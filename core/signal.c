@@ -1,0 +1,67 @@
+//
+// Signal delivery for Neva OS
+//
+// Implements signal pending check and delivery by forging trap frames.
+//
+
+#include "signal.h"
+#include "thread.h"
+#include "mmu.h"
+#include "debug.h"
+#include <stdint.h>
+#include <stddef.h>
+
+// Check if a signal is pending and not blocked.
+// Returns the lowest pending signal number, or 0 if none.
+int signal_check_pending(NevaThread* t) {
+    if (!t || !t->address_space) return 0;
+    if (t->signals.in_signal) return 0;  // No nested signals
+
+    uint32_t deliverable = t->signals.pending & ~t->signals.blocked;
+    if (deliverable == 0) return 0;
+
+    for (int sig = 1; sig < NSIG; sig++) {
+        if (deliverable & (1U << sig)) {
+            return sig;
+        }
+    }
+    return 0;
+}
+
+// Deliver a signal by modifying the trap frame.
+// Saves the current frame, forges a new one to enter the signal handler.
+uint64_t signal_deliver(TrapFrame* frame, int sig, NevaThread* t) {
+    sighandler_t handler = t->signals.handlers[sig];
+
+    if (handler == SIG_IGN) {
+        t->signals.pending &= ~(1U << sig);
+        return (uint64_t)frame;
+    }
+
+    if (handler == SIG_DFL) {
+        // Default action: terminate (handled by caller via scheduler_kill_current)
+        return (uint64_t)frame;
+    }
+
+    // Save the current trap frame for sigreturn
+    uint8_t* dst = (uint8_t*)&t->signals.saved_frame;
+    const uint8_t* src = (const uint8_t*)frame;
+    for (size_t i = 0; i < sizeof(TrapFrame); i++) {
+        dst[i] = src[i];
+    }
+
+    t->signals.in_signal = 1;
+    t->signals.pending &= ~(1U << sig);
+
+    // Forge new frame to enter signal handler
+    uint8_t* fp = (uint8_t*)frame;
+    for (size_t i = 0; i < sizeof(TrapFrame); i++) fp[i] = 0;
+
+    frame->elr_el1 = (uintptr_t)handler;           // Enter handler
+    frame->x[0] = (uint64_t)sig;                    // Argument: signal number
+    frame->lr = USER_SIGTRAMP_BASE;                  // Return to trampoline → sigreturn
+    frame->sp_el0 = t->signals.saved_frame.sp_el0;  // Keep same stack
+    frame->spsr_el1 = 0x340;                         // EL0t, IRQ unmasked
+
+    return (uint64_t)frame;
+}

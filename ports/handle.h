@@ -1,0 +1,49 @@
+//
+// Created by cv2 on 27.03.2026.
+//
+
+#pragma once
+#include <stdint.h>
+#include "object.h"
+
+// A handle is an opaque integer representing an object in the kernel.
+typedef uint32_t neva_handle_t;
+
+#define NEVA_INVALID_HANDLE 0
+
+// Per-process handle table size
+#define PROCESS_MAX_HANDLES 32
+
+// Capability rights for handle entries
+#define HANDLE_RIGHT_READ     (1U << 0)
+#define HANDLE_RIGHT_WRITE    (1U << 1)
+#define HANDLE_RIGHT_RPC      (1U << 2)
+#define HANDLE_RIGHT_TRANSFER (1U << 3)
+#define HANDLE_RIGHT_ALL      (HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | \
+                               HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER)
+
+// Per-process handle table entry
+typedef struct {
+    NevaObject* obj;
+    uint32_t rights;
+} HandleEntry;
+
+// Forward declaration
+struct NevaThread;
+
+// Core contract: The Handle Manager maps handles to objects securely.
+neva_handle_t handle_register(NevaObject* obj);
+NevaObject* handle_resolve(neva_handle_t handle);
+void handle_release(neva_handle_t handle);
+void handle_replace(neva_handle_t handle, NevaObject* obj);
+
+// Per-process handle table operations.
+// For kernel threads (t->handles == NULL), these fall through to the global table.
+int           handle_table_init(struct NevaThread* t);
+neva_handle_t process_handle_register(struct NevaThread* t, NevaObject* obj, uint32_t rights);
+NevaObject*   process_handle_resolve(struct NevaThread* t, neva_handle_t handle, uint32_t required_rights);
+neva_handle_t process_handle_copy(struct NevaThread* t, neva_handle_t src, uint32_t attenuated_rights);
+void          process_handle_release_all(struct NevaThread* t);
+
+// Revoke a capability from other processes (0 = all other processes)
+int           process_handle_revoke(struct NevaThread* caller, neva_handle_t handle, uint32_t target_pid);

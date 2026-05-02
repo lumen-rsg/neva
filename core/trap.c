@@ -1,0 +1,1314 @@
+#include "handle.h"
+#include "thread.h"
+#include "console.h"
+#include "debug.h"
+#include "mmu.h"
+#include "prng.h"
+#include "pmm.h"
+#include "nameserver.h"
+#include "irq.h"
+#include "gic.h"
+#include "signal.h"
+#include "cpulocal.h"
+#include "elf.h"
+
+// Forward declarations
+extern uint64_t task_spawn_ext(const char* name, const char* argv_buf, size_t argv_len);
+extern uint64_t vfs_open_binary(const char* name, void** out_buf, uint32_t* out_size);
+extern void timer_rearm(void);
+extern IConsole* g_console;
+extern int signal_check_pending(NevaThread* t);
+extern uint64_t signal_deliver(TrapFrame* frame, int sig, NevaThread* t);
+extern void* kmalloc(size_t size);
+extern void kfree(void* ptr);
+
+uint64_t handle_sync_trap(TrapFrame* frame) {
+    uint64_t esr;
+    __asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
+    uint32_t exception_class = esr >> 26;
+
+    // Detect EL1 faults — if the fault happened in kernel code (not user SVC),
+    // trying to call scheduler_kill_current() would self-deadlock if g_sched_lock
+    // is already held.  Panic with diagnostics instead.
+    if (exception_class != 0x15) {
+        uint64_t spsr = frame->spsr_el1;
+        uint64_t el = spsr & 0xF;  // M[3:0]: 0=EL0t, 4=EL1t, 5=EL1h
+        if (el == 4 || el == 5) {
+            // EL1 synchronous fault — kernel panic
+            LOG_ERROR0("PANIC: EL1 fault!\n");
+            LOG_ERROR_X("  ESR=", esr);
+            LOG_ERROR_X("  ELR=", frame->elr_el1);
+            LOG_ERROR_X("  SPSR=", spsr);
+            LOG_ERROR_U("  EC=", exception_class);
+            {
+                uint64_t _far;
+                __asm__ volatile("mrs %0, far_el1" : "=r"(_far));
+                LOG_ERROR_X("  FAR=", _far);
+            }
+            LOG_ERROR0("\n  Halting.\n");
+            while (1) __asm__ volatile("wfe");
+        }
+    }
+
+    if (exception_class == 0x15) { // SVC
+        uint64_t syscall_nr = frame->x[8];
+
+        switch (syscall_nr) {
+        case 1: { // RPC
+                NevaThread* current = scheduler_current_thread();
+                NevaObject* obj = process_handle_resolve(current, (neva_handle_t)frame->x[0],
+                                                          HANDLE_RIGHT_RPC);
+                if (obj && obj->vtable->rpc) {
+                    NevaMessage msg = { frame->x[1], frame->x[2], frame->x[3], frame->x[4] };
+                    frame->x[0] = obj->vtable->rpc(obj, &msg);
+                } else { frame->x[0] = (uint64_t)-1; }
+                break;
+        }
+        case 2: // YIELD
+            return scheduler_switch((uint64_t)frame);
+
+        case 3: // SPAWN(name_ptr, argv_buf, argv_len)
+            frame->x[0] = task_spawn_ext((const char*)frame->x[0],
+                                          (const char*)frame->x[1],
+                                          (size_t)frame->x[2]);
+            break;
+
+        case 4: // EXIT — thread is done, kill it
+            scheduler_kill_current();
+            break;
+
+        case 5: { // GETPID
+            NevaThread* current = scheduler_current_thread();
+            frame->x[0] = current->id;
+            break;
+        }
+
+        case 6: { // WAIT(pid) — polling: yield until child is dead, then reap
+            NevaThread* current = scheduler_current_thread();
+            uint32_t child_pid = (uint32_t)frame->x[0];
+            // Check if child exists and is dead
+            int found = 0;
+            extern int scheduler_is_child_dead(uint32_t parent_pid, uint32_t child_pid);
+            found = scheduler_is_child_dead(current->id, child_pid);
+            if (found == 1) {
+                extern int scheduler_reap_child(uint32_t parent_pid, uint32_t child_pid);
+                scheduler_reap_child(current->id, child_pid);
+                frame->x[0] = 0; // Child has exited
+            } else if (found == -1) {
+                frame->x[0] = (uint64_t)-1; // Not our child
+            } else {
+                // Child still alive — set retry status and yield
+                frame->x[0] = 1;  // 1 = child alive, user space must retry
+                return scheduler_switch((uint64_t)frame);
+            }
+            break;
+        }
+
+        case 7: { // SBRK(increment)
+            NevaThread* current = scheduler_current_thread();
+            int64_t incr = (int64_t)frame->x[0];
+            uintptr_t old_brk = current->brk_base;
+            if (incr > 0 && current->address_space) {
+                // Resource limit check
+                if ((old_brk + (uintptr_t)incr) > current->brk_limit) {
+                    frame->x[0] = (uint64_t)-1;
+                    return (uint64_t)frame;
+                }
+                // Map new pages from old_brk to old_brk + incr
+                uintptr_t start = (old_brk + 0xFFF) & ~((uintptr_t)0xFFF);
+                uintptr_t end = (old_brk + (uintptr_t)incr + 0xFFF) & ~((uintptr_t)0xFFF);
+                for (uintptr_t va = start; va < end; va += MMU_PAGE_SIZE) {
+                    uintptr_t phys = pmm_alloc_page();
+                    if (phys == 0) {
+                        frame->x[0] = (uint64_t)-1;
+                        return (uint64_t)frame;
+                    }
+                    mmu_map_page(current->address_space, va, phys, PTE_USER_RW);
+                }
+                current->brk_base += (uintptr_t)incr;
+            }
+            frame->x[0] = old_brk;
+            break;
+        }
+
+        // ====================================================================
+        // IPC: Cross-process message passing (CALL / RECV / REPLY)
+        // ====================================================================
+
+        case 8: { // IPC_CALL(target_pid, method, arg0, arg1, transfer_handle[, buf_len])
+            NevaThread* caller = scheduler_current_thread();
+            uint32_t target_pid = (uint32_t)frame->x[0];
+            NevaThread* target = scheduler_find_by_pid(target_pid);
+
+            if (!target || target->state == THREAD_DEAD) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+
+            // Store message in caller's IPC fields
+            caller->ipc_msg.method = (uint32_t)frame->x[1];
+            caller->ipc_msg.arg0   = frame->x[2];
+            caller->ipc_msg.arg1   = frame->x[3];
+            caller->ipc_msg.arg2   = 0;
+            caller->ipc_peer       = target_pid;
+
+            // Handle optional data buffer (x5 = buffer length, 0 = none)
+            uint32_t buf_len = (uint32_t)frame->x[5];
+            caller->ipc_buf_paddr = 0;
+            caller->ipc_buf_len = 0;
+            caller->ipc_buf_caller_va = 0;
+            if (buf_len > 0 && buf_len <= (MMU_PAGE_SIZE - 8)) {
+                // Validate user pointer range
+                uintptr_t buf_va = (uintptr_t)frame->x[2];
+                int valid = 1;
+                if (buf_va < USER_CODE_BASE) valid = 0;
+                if (buf_va + buf_len < buf_va) valid = 0;  // overflow check
+                if (valid) {
+                    uintptr_t paddr = pmm_alloc_page();
+                    if (paddr) {
+                        // Copy from caller's VA into the physical page
+                        // The kernel runs with caller's TTBR0 active, so
+                        // the identity-mapped physical address is accessible
+                        // but the user VA is also directly readable.
+                        const uint8_t* src = (const uint8_t*)buf_va;
+                        uint8_t* dst = (uint8_t*)paddr;
+                        for (uint32_t i = 0; i < buf_len; i++) {
+                            dst[i] = src[i];
+                        }
+                        caller->ipc_buf_paddr = paddr;
+                        caller->ipc_buf_len = buf_len;
+                        caller->ipc_buf_caller_va = buf_va;
+                        caller->ipc_msg.arg2 = buf_len;
+                    }
+                }
+            }
+
+            // Handle optional handle transfer
+            caller->ipc_transfer_handle = 0;
+            neva_handle_t transfer_h = (neva_handle_t)frame->x[4];
+            NevaObject* transfer_obj = NULL;
+            if (transfer_h != 0) {
+                transfer_obj = process_handle_resolve(caller, transfer_h,
+                                                       HANDLE_RIGHT_TRANSFER);
+                if (!transfer_obj) {
+                    if (caller->ipc_buf_paddr) pmm_free_page(caller->ipc_buf_paddr);
+                    caller->ipc_buf_paddr = 0;
+                    caller->ipc_buf_len = 0;
+                    caller->ipc_buf_caller_va = 0;
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
+                caller->ipc_transfer_handle = transfer_h;
+            }
+
+            if (target->state == THREAD_BLOCKED && target->ipc_state == IPC_RECEIVING) {
+                // Target is already waiting — deliver immediately
+                target->ipc_msg = caller->ipc_msg;
+                target->ipc_peer = caller->id;
+
+                // Transfer buffer page to target context
+                target->ipc_buf_paddr = caller->ipc_buf_paddr;
+                target->ipc_buf_len = caller->ipc_buf_len;
+
+                // Transfer handle into target's table
+                if (transfer_obj) {
+                    target->ipc_transfer_handle =
+                        process_handle_register(target, transfer_obj, HANDLE_RIGHT_ALL);
+                } else {
+                    target->ipc_transfer_handle = 0;
+                }
+
+                // Map buffer page into target's address space if present
+                if (target->ipc_buf_paddr && target->address_space) {
+                    mmu_map_page(target->address_space, USER_IPCBUF_BASE,
+                                 target->ipc_buf_paddr, PTE_USER_RW);
+                }
+
+                // Deliver results to target's trap frame
+                TrapFrame* target_frame = (TrapFrame*)(target->kernel_sp);
+                target_frame->x[1] = target->ipc_msg.method;
+                target_frame->x[2] = target->ipc_msg.arg0;
+                target_frame->x[3] = target->ipc_msg.arg1;
+                target_frame->x[4] = target->ipc_transfer_handle;
+                target_frame->x[0] = caller->id; // from_pid
+                target_frame->x[5] = target->ipc_buf_len;
+
+                scheduler_unblock(target);
+            }
+
+            // Block caller (waiting for REPLY)
+            caller->state = THREAD_BLOCKED;
+            caller->ipc_state = IPC_CALLING;
+
+            // Switch to next runnable thread
+            return scheduler_switch((uint64_t)frame);
+        }
+
+        case 9: { // IPC_RECV() — block until a message arrives
+            NevaThread* receiver = scheduler_current_thread();
+
+            // Check if any thread is blocked CALLING to us (synchronous)
+            NevaThread* sender = NULL;
+            for (int i = 0; i < 16; i++) {
+                extern NevaThread* scheduler_get_thread(int idx);
+                NevaThread* t = scheduler_get_thread(i);
+                if (!t) break;
+                if (t->state == THREAD_BLOCKED && t->ipc_state == IPC_CALLING
+                    && t->ipc_peer == receiver->id) {
+                    sender = t;
+                    break;
+                }
+            }
+
+            // If no sync sender, check async slots for pending messages
+            int async_slot_idx = -1;
+            NevaThread* async_sender = NULL;
+            if (!sender) {
+                for (int i = 0; i < 16 && !async_sender; i++) {
+                    NevaThread* t = scheduler_get_thread(i);
+                    if (!t) break;
+                    for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {
+                        if (t->async_slots[s].target_pid == receiver->id
+                            && !t->async_slots[s].completed) {
+                            async_sender = t;
+                            async_slot_idx = s;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (sender) {
+                // Deliver sender's message to receiver
+                frame->x[0] = sender->id;              // from_pid
+                frame->x[1] = sender->ipc_msg.method;
+                frame->x[2] = sender->ipc_msg.arg0;
+                frame->x[3] = sender->ipc_msg.arg1;
+
+                // Transfer handle
+                NevaObject* transfer_obj = NULL;
+                if (sender->ipc_transfer_handle != 0) {
+                    transfer_obj = process_handle_resolve(sender,
+                        sender->ipc_transfer_handle, 0);
+                    if (transfer_obj) {
+                        neva_handle_t new_h =
+                            process_handle_register(receiver, transfer_obj, HANDLE_RIGHT_ALL);
+                        frame->x[4] = new_h;
+                    } else {
+                        frame->x[4] = 0;
+                    }
+                } else {
+                    frame->x[4] = 0;
+                }
+
+                // Map buffer page into receiver's address space if sender has one
+                if (sender->ipc_buf_paddr && receiver->address_space) {
+                    mmu_map_page(receiver->address_space, USER_IPCBUF_BASE,
+                                 sender->ipc_buf_paddr, PTE_USER_RW);
+                    receiver->ipc_buf_paddr = sender->ipc_buf_paddr;
+                    receiver->ipc_buf_len = sender->ipc_buf_len;
+                    frame->x[5] = sender->ipc_buf_len;
+                } else {
+                    receiver->ipc_buf_paddr = 0;
+                    receiver->ipc_buf_len = 0;
+                    frame->x[5] = 0;
+                }
+
+                // Store who sent this, so REPLY can unblock them
+                receiver->ipc_peer = sender->id;
+                receiver->ipc_recv_async = 0;
+                // Sender stays blocked (IPC_CALLING) until REPLY
+            } else if (async_sender && async_slot_idx >= 0) {
+                // Deliver async sender's message to receiver
+                AsyncIpcSlot* slot = &async_sender->async_slots[async_slot_idx];
+                frame->x[0] = async_sender->id;        // from_pid
+                frame->x[1] = slot->msg.method;
+                frame->x[2] = slot->msg.arg0;
+                frame->x[3] = slot->msg.arg1;
+
+                // Transfer handle from async slot
+                if (slot->transfer_handle != 0) {
+                    NevaObject* t_obj = process_handle_resolve(async_sender,
+                        slot->transfer_handle, 0);
+                    if (t_obj) {
+                        neva_handle_t new_h =
+                            process_handle_register(receiver, t_obj, HANDLE_RIGHT_ALL);
+                        frame->x[4] = new_h;
+                    } else {
+                        frame->x[4] = 0;
+                    }
+                } else {
+                    frame->x[4] = 0;
+                }
+
+                // Map buffer if async sender had one
+                if (slot->buf_paddr && receiver->address_space) {
+                    mmu_map_page(receiver->address_space, USER_IPCBUF_BASE,
+                                 slot->buf_paddr, PTE_USER_RW);
+                    receiver->ipc_buf_paddr = slot->buf_paddr;
+                    receiver->ipc_buf_len = slot->buf_len;
+                    frame->x[5] = slot->buf_len;
+                } else {
+                    receiver->ipc_buf_paddr = 0;
+                    receiver->ipc_buf_len = 0;
+                    frame->x[5] = 0;
+                }
+
+                // Store who sent this so REPLY routes to the async slot
+                receiver->ipc_peer = async_sender->id;
+                receiver->ipc_recv_async = 1;
+            } else {
+                // No sender waiting — block until one arrives
+                receiver->state = THREAD_BLOCKED;
+                receiver->ipc_state = IPC_RECEIVING;
+                return scheduler_switch((uint64_t)frame);
+            }
+            break;
+        }
+
+        case 10: { // IPC_REPLY(retval, reply_handle)
+            NevaThread* replier = scheduler_current_thread();
+            uint64_t retval = frame->x[0];
+            neva_handle_t reply_handle = (neva_handle_t)frame->x[1];
+
+            if (replier->ipc_peer == 0) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+
+            // Find the caller we're replying to
+            NevaThread* caller = scheduler_find_by_pid(replier->ipc_peer);
+            if (!caller) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+
+            // Use the flag set during IPC_RECV to determine reply type
+            int was_sync = !replier->ipc_recv_async;
+
+            if (was_sync) {
+                // Synchronous reply path
+                // Copy buffer data back to caller's original VA before freeing
+                if (replier->ipc_buf_paddr && caller->ipc_buf_caller_va
+                    && caller->ipc_buf_len > 0 && caller->address_space) {
+                    uint32_t copy_len = caller->ipc_buf_len;
+                    const uint8_t* src = (const uint8_t*)replier->ipc_buf_paddr;
+                    for (uint32_t off = 0; off < copy_len; ) {
+                        uintptr_t page_va = caller->ipc_buf_caller_va + off;
+                        uintptr_t page_off = page_va & (MMU_PAGE_SIZE - 1);
+                        uint32_t chunk = MMU_PAGE_SIZE - page_off;
+                        if (chunk > copy_len - off) chunk = copy_len - off;
+                        uintptr_t dst_paddr =
+                            mmu_get_physical(caller->address_space, page_va);
+                        if (dst_paddr) {
+                            uint8_t* dst = (uint8_t*)dst_paddr;
+                            for (uint32_t i = 0; i < chunk; i++)
+                                dst[i] = src[off + i];
+                        }
+                        off += chunk;
+                    }
+                }
+                // Free the buffer page: unmap from replier then release
+                if (replier->ipc_buf_paddr) {
+                    if (replier->address_space) {
+                        mmu_unmap_page(replier->address_space, USER_IPCBUF_BASE);
+                    }
+                    pmm_free_page(replier->ipc_buf_paddr);
+                    replier->ipc_buf_paddr = 0;
+                    replier->ipc_buf_len = 0;
+                }
+                // Clear caller's buffer reference (physical page already freed)
+                caller->ipc_buf_paddr = 0;
+                caller->ipc_buf_len = 0;
+                caller->ipc_buf_caller_va = 0;
+
+                // Optionally transfer a handle back to the caller
+                neva_handle_t caller_new_handle = 0;
+                if (reply_handle != 0) {
+                    NevaObject* reply_obj = process_handle_resolve(replier, reply_handle,
+                                                                     HANDLE_RIGHT_TRANSFER);
+                    if (reply_obj) {
+                        caller_new_handle = process_handle_register(caller, reply_obj,
+                                                                      HANDLE_RIGHT_ALL);
+                    }
+                }
+
+                // Unblock the caller with the return value and optional handle
+                TrapFrame* caller_frame = (TrapFrame*)(caller->kernel_sp);
+                caller_frame->x[0] = retval;
+                caller_frame->x[1] = caller_new_handle;
+                caller->ipc_state = IPC_NONE;
+                caller->ipc_peer = 0;
+                scheduler_unblock(caller);
+            } else {
+                // Async reply: find the matching slot
+                int was_async = 0;
+                for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {
+                    if (caller->async_slots[s].target_pid == replier->id
+                        && !caller->async_slots[s].completed) {
+                        caller->async_slots[s].retval = retval;
+                        caller->async_slots[s].completed = 1;
+                        was_async = 1;
+
+                        // Free buffer if the async call had one
+                        if (caller->async_slots[s].buf_paddr) {
+                            pmm_free_page(caller->async_slots[s].buf_paddr);
+                            caller->async_slots[s].buf_paddr = 0;
+                            caller->async_slots[s].buf_len = 0;
+                        }
+
+                        // If caller is blocked in IPC_WAIT for this slot, unblock
+                        if (caller->state == THREAD_BLOCKED
+                            && caller->ipc_state == IPC_ASYNC_WAITING) {
+                            if (caller->ipc_wait_slot == 0xFF
+                                || caller->ipc_wait_slot == s) {
+                                TrapFrame* caller_frame = (TrapFrame*)(caller->kernel_sp);
+                                if (caller->ipc_wait_slot == 0xFF) {
+                                    caller_frame->x[0] = ((uint64_t)s << 32) | retval;
+                                } else {
+                                    caller_frame->x[0] = retval;
+                                }
+                                caller->ipc_state = IPC_NONE;
+                                caller->ipc_peer = 0;
+                                caller->ipc_wait_slot = 0xFF;
+                                scheduler_unblock(caller);
+                            }
+                        }
+                        break;
+                    }
+                }
+                if (!was_async) {
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
+            }
+
+            // Clear our own IPC state
+            replier->ipc_peer = 0;
+            replier->ipc_state = IPC_NONE;
+            replier->ipc_recv_async = 0;
+            frame->x[0] = 0;
+            break;
+        }
+
+        // ====================================================================
+        // Nameserver: Service registry (REGISTER / LOOKUP)
+        // ====================================================================
+
+        case 11: { // NS_REGISTER(name_ptr, handle, rights)
+            NevaThread* current = scheduler_current_thread();
+            const char* name = (const char*)frame->x[0];
+            neva_handle_t h = (neva_handle_t)frame->x[1];
+            uint32_t rights = (uint32_t)frame->x[2];
+
+            // Resolve the handle in caller's table
+            NevaObject* obj = process_handle_resolve(current, h, HANDLE_RIGHT_TRANSFER);
+            if (!obj) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+
+            frame->x[0] = (uint64_t)ns_register(name, obj, rights, current->id);
+            break;
+        }
+
+        case 12: { // NS_LOOKUP(name_ptr)
+            NevaThread* current = scheduler_current_thread();
+            const char* name = (const char*)frame->x[0];
+            uint32_t rights = 0;
+
+            NevaObject* obj = ns_lookup(name, &rights);
+            if (!obj) {
+                frame->x[0] = NEVA_INVALID_HANDLE;
+                break;
+            }
+
+            // Register the found object in caller's handle table
+            neva_handle_t h = process_handle_register(current, obj, rights);
+            frame->x[0] = h;
+            break;
+        }
+
+        case 13: { // SLEEP(ms)
+            NevaThread* current = scheduler_current_thread();
+            uint64_t ms = frame->x[0];
+            if (ms == 0) return scheduler_switch((uint64_t)frame);  // yield
+            // system_uptime_ticks increments by 1 per timer interrupt (1 ms),
+            // so wakeup_time is in the same unit.
+            extern uint64_t scheduler_uptime_ticks_get(void);
+            current->wakeup_time = scheduler_uptime_ticks_get() + ms;
+            current->state = THREAD_BLOCKED;
+            current->ipc_state = IPC_NONE;
+            return scheduler_switch((uint64_t)frame);
+        }
+
+        // ====================================================================
+        // Signals: SIGACTION / SIGRETURN / KILL
+        // ====================================================================
+
+        case 14: { // SIGACTION(sig, handler)
+            NevaThread* current = scheduler_current_thread();
+            int sig = (int)frame->x[0];
+            sighandler_t new_handler = (sighandler_t)frame->x[1];
+
+            if (sig <= 0 || sig >= NSIG) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+            if (sig == SIGKILL) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+
+            sighandler_t old = current->signals.handlers[sig];
+            current->signals.handlers[sig] = new_handler;
+            frame->x[0] = (uint64_t)old;
+            break;
+        }
+
+        case 15: { // SIGRETURN — restore saved frame
+            NevaThread* current = scheduler_current_thread();
+            if (!current->signals.in_signal) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+            // Restore saved frame
+            uint8_t* dst = (uint8_t*)frame;
+            const uint8_t* src = (const uint8_t*)&current->signals.saved_frame;
+            for (size_t i = 0; i < sizeof(TrapFrame); i++) {
+                dst[i] = src[i];
+            }
+            current->signals.in_signal = 0;
+            break;
+        }
+
+        case 16: { // KILL(pid, sig)
+            uint32_t target_pid = (uint32_t)frame->x[0];
+            int sig = (int)frame->x[1];
+
+            if (sig <= 0 || sig >= NSIG) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+
+            NevaThread* target = scheduler_find_by_pid(target_pid);
+            if (!target || target->state == THREAD_DEAD) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+
+            target->signals.pending |= (1U << sig);
+
+            // SIGKILL cannot be caught — kill immediately
+            if (sig == SIGKILL) {
+                target->state = THREAD_DEAD;
+            }
+
+            // If target is blocked, unblock so it can receive the signal
+            if (target->state == THREAD_BLOCKED) {
+                scheduler_unblock(target);
+            }
+
+            frame->x[0] = 0;
+            break;
+        }
+
+        case 17: { // FORK
+                NevaThread* parent = scheduler_current_thread();
+                if (!parent || !parent->address_space) {
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
+                if (scheduler_thread_count() >= 16) {
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
+
+                // Allocate child thread struct + kernel stack
+                NevaThread* child = (NevaThread*)kmalloc(sizeof(NevaThread));
+                uint8_t* child_kstack = (uint8_t*)kmalloc(8192);
+                if (!child || !child_kstack) {
+                    if (child) kfree(child);
+                    if (child_kstack) kfree(child_kstack);
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
+
+                // Create child address space
+                AddressSpace* child_as = mmu_create_address_space();
+                if (!child_as) {
+                    kfree(child);
+                    kfree(child_kstack);
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
+                mmu_copy_kernel_mapping(child_as);
+
+                // Eager-copy user pages
+                if (mmu_fork_user_mapping(child_as, parent->address_space) < 0) {
+                    mmu_destroy_user_mapping(child_as);
+                    mmu_destroy_address_space(child_as);
+                    kfree(child);
+                    kfree(child_kstack);
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
+
+                // Copy TrapFrame to child's kernel stack, child returns 0
+                TrapFrame* child_frame = (TrapFrame*)(child_kstack + 8192 - sizeof(TrapFrame));
+                uint8_t* dst = (uint8_t*)child_frame;
+                const uint8_t* src = (const uint8_t*)frame;
+                for (size_t i = 0; i < sizeof(TrapFrame); i++) dst[i] = src[i];
+                child_frame->x[0] = 0;  // Child returns 0 from fork()
+
+                // Initialize child thread struct
+                object_init(&child->base, NULL);
+                child->id = scheduler_alloc_pid();
+                child->parent_pid = parent->id;
+                child->address_space = child_as;
+                child->brk_base = parent->brk_base;
+                child->brk_limit = parent->brk_limit;
+                child->k_stack = child_kstack;
+                child->kernel_sp = (uint64_t)child_frame;
+                child->priority = parent->priority;
+                child->state = THREAD_READY;
+
+                // Zero IPC state
+                child->ipc_peer = 0;
+                child->ipc_state = IPC_NONE;
+                child->ipc_transfer_handle = 0;
+                child->ipc_retval = 0;
+                child->ipc_buf_paddr = 0;
+                child->ipc_buf_len = 0;
+                child->ipc_buf_caller_va = 0;
+                child->ipc_recv_async = 0;
+                child->wakeup_time = 0;
+
+                // Zero async IPC state
+                for (int a = 0; a < IPC_ASYNC_SLOTS; a++) {
+                    child->async_slots[a].target_pid = 0;
+                }
+                child->async_count = 0;
+                child->ipc_wait_slot = 0xFF;
+
+                // Duplicate handle table
+                handle_table_init(child);
+                for (uint32_t h = 1; h < parent->handle_count; h++) {
+                    if (parent->handles[h].obj) {
+                        process_handle_register(child, parent->handles[h].obj,
+                                                parent->handles[h].rights);
+                    }
+                }
+
+                // Copy signal handlers only (not pending/blocked/in_signal/saved_frame)
+                for (int sig = 0; sig < NSIG; sig++) {
+                    child->signals.handlers[sig] = parent->signals.handlers[sig];
+                }
+                child->signals.pending = 0;
+                child->signals.blocked = 0;
+                child->signals.in_signal = 0;
+
+                // Track process-owned allocations for cleanup on exit
+                child->owned_allocs = NULL;  // Zeroed by kmalloc, but be explicit
+                extern void kmalloc_track(void* ptr, NevaThread* owner);
+                kmalloc_track(child, child);
+                kmalloc_track(child_kstack, child);
+
+                // Add child to scheduler
+                scheduler_add_thread(child);
+
+                // Return child PID to parent
+                frame->x[0] = (uint64_t)child->id;
+                break;
+        }
+
+        case 18: { // EXEC(name_ptr, argv_buf, argv_len)
+                NevaThread* current = scheduler_current_thread();
+                if (!current || !current->address_space) {
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
+
+                // Copy binary name from user space BEFORE destroying mappings
+                const char* name_user = (const char*)frame->x[0];
+                char name_buf[64];
+                int name_len = 0;
+                while (name_len < 63 && name_user[name_len] != '\0') {
+                    name_buf[name_len] = name_user[name_len];
+                    name_len++;
+                }
+                name_buf[name_len] = '\0';
+                if (name_len == 0) { frame->x[0] = (uint64_t)-1; break; }
+
+                // Copy argv from user space
+                const char* argv_user = (const char*)frame->x[1];
+                size_t argv_len = (size_t)frame->x[2];
+                char argv_buf[128];
+                if (argv_user && argv_len > 0 && argv_len < 128) {
+                    for (size_t i = 0; i < argv_len && i < 127; i++) {
+                        argv_buf[i] = argv_user[i];
+                    }
+                    argv_buf[argv_len < 128 ? argv_len : 127] = '\0';
+                } else {
+                    argv_buf[0] = '\0';
+                    argv_len = 0;
+                }
+
+                // Open binary and read into kernel memory
+                void* code_mem = NULL;
+                uint32_t file_size = 0;
+                if (vfs_open_binary(name_buf, &code_mem, &file_size) != 0) {
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
+
+                // Point of no return: clear user mappings but keep page table structure.
+                // We must NOT use mmu_destroy_user_mapping here because PGD[0] is
+                // deep-copied (non-shared) and contains both kernel and user entries.
+                // Freeing the page table pages would destroy kernel identity mappings.
+                // Instead, just zero the user PTE entries and free the data pages.
+                {
+                    AddressSpace* as = current->address_space;
+                    for (int pgd_i = 0; pgd_i < MMU_PTE_PER_TABLE; pgd_i++) {
+                        uint64_t pgd_entry = as->pgd[pgd_i];
+                        if (!(pgd_entry & PTE_VALID) || !(pgd_entry & PTE_TABLE)) continue;
+                        uint64_t* pud = (uint64_t*)(pgd_entry & ~0xFFFULL);
+                        for (int pud_i = 0; pud_i < MMU_PTE_PER_TABLE; pud_i++) {
+                            if (!(pud[pud_i] & PTE_VALID) || !(pud[pud_i] & PTE_TABLE)) continue;
+                            uint64_t* pmd = (uint64_t*)(pud[pud_i] & ~0xFFFULL);
+                            for (int pmd_i = 0; pmd_i < MMU_PTE_PER_TABLE; pmd_i++) {
+                                if (!(pmd[pmd_i] & PTE_VALID) || !(pmd[pmd_i] & PTE_TABLE)) continue;
+                                uint64_t* pte = (uint64_t*)(pmd[pmd_i] & ~0xFFFULL);
+                                for (int pte_i = 0; pte_i < MMU_PTE_PER_TABLE; pte_i++) {
+                                    if (!(pte[pte_i] & PTE_VALID)) continue;
+                                    if (!(pte[pte_i] & PTE_USER)) continue;
+                                    uintptr_t paddr = pte[pte_i] & ~0xFFFULL;
+                                    pmm_free_page(paddr);
+                                    pte[pte_i] = 0;
+                                }
+                            }
+                        }
+                    }
+                    mmu_tlb_invalidate_all();
+                }
+
+                // Load new ELF into existing address space with ASLR bias
+                uintptr_t exec_bias = (uintptr_t)prng_range_aligned(
+                    0x10000ULL, 0x07B00000ULL, MMU_PAGE_SIZE);
+                ElfLoadResult elf_result;
+                if (elf_load(current->address_space, code_mem, file_size,
+                             exec_bias, &elf_result) < 0) {
+                    kfree(code_mem);
+                    // Unrecoverable: user mappings destroyed, new ELF failed
+                    scheduler_kill_current();
+                }
+                kfree(code_mem);
+
+                // Map user stack
+                uintptr_t stack_phys = pmm_alloc_page();
+                if (stack_phys == 0) scheduler_kill_current();
+                mmu_map_page(current->address_space, USER_STACK_BASE, stack_phys, PTE_USER_RW);
+
+                // Map exit trampoline
+                uintptr_t trampoline_phys = pmm_alloc_page();
+                if (trampoline_phys == 0) scheduler_kill_current();
+                uint8_t* trampoline_dst = (uint8_t*)trampoline_phys;
+                for (size_t i = 0; i < MMU_PAGE_SIZE; i++) trampoline_dst[i] = 0;
+                // mov x8, #4; svc #0
+                trampoline_dst[0] = 0x48; trampoline_dst[1] = 0x00;
+                trampoline_dst[2] = 0x80; trampoline_dst[3] = 0xD2;
+                trampoline_dst[4] = 0x01; trampoline_dst[5] = 0x00;
+                trampoline_dst[6] = 0x00; trampoline_dst[7] = 0xD4;
+                mmu_map_page(current->address_space, USER_TRAMPOLINE_BASE,
+                             trampoline_phys, PTE_USER_RX);
+                uintptr_t sigtramp_phys = pmm_alloc_page();
+                if (sigtramp_phys == 0) scheduler_kill_current();
+                uint8_t* sigtramp_dst = (uint8_t*)sigtramp_phys;
+                for (size_t i = 0; i < MMU_PAGE_SIZE; i++) sigtramp_dst[i] = 0;
+                // mov x8, #15; svc #0
+                sigtramp_dst[0] = 0xE8; sigtramp_dst[1] = 0x01;
+                sigtramp_dst[2] = 0x80; sigtramp_dst[3] = 0xD2;
+                sigtramp_dst[4] = 0x01; sigtramp_dst[5] = 0x00;
+                sigtramp_dst[6] = 0x00; sigtramp_dst[7] = 0xD4;
+                mmu_map_page(current->address_space, USER_SIGTRAMP_BASE,
+                             sigtramp_phys, PTE_USER_RX);
+                int actual_argc = 0;
+                if (argv_len > 0) {
+                    uintptr_t argv_phys = pmm_alloc_page();
+                    if (argv_phys) {
+                        uint8_t* page = (uint8_t*)argv_phys;
+                        for (size_t i = 0; i < MMU_PAGE_SIZE; i++) page[i] = 0;
+
+                        const char* p = argv_buf;
+                        int starts[16];
+                        int lens[16];
+                        while (*p && actual_argc < 16) {
+                            while (*p == ' ') p++;
+                            if (*p == '\0') break;
+                            starts[actual_argc] = (int)(p - argv_buf);
+                            while (*p && *p != ' ') p++;
+                            lens[actual_argc] = (int)(p - argv_buf) - starts[actual_argc];
+                            actual_argc++;
+                        }
+
+                        size_t ptr_area = (size_t)(actual_argc + 1) * sizeof(uint64_t);
+                        size_t str_offset = ptr_area;
+                        uint64_t* ptrs = (uint64_t*)page;
+                        for (int i = 0; i < actual_argc; i++) {
+                            ptrs[i] = USER_ARGV_BASE + str_offset;
+                            for (int j = 0; j < lens[i]; j++) {
+                                page[str_offset++] = (uint8_t)argv_buf[starts[i] + j];
+                            }
+                            page[str_offset++] = '\0';
+                        }
+                        ptrs[actual_argc] = 0;
+                        mmu_map_page(current->address_space, USER_ARGV_BASE,
+                                     argv_phys, PTE_USER_RW);
+                    }
+                }
+
+                // Update process state
+                current->brk_base = elf_result.brk_base;
+                current->brk_limit = elf_result.brk_base + (4 * MMU_PAGE_SIZE);
+
+                // Reset signal state
+                uint8_t* sig = (uint8_t*)&current->signals;
+                for (size_t i = 0; i < sizeof(SignalState); i++) sig[i] = 0;
+
+                // Reset IPC state
+                current->ipc_peer = 0;
+                current->ipc_state = IPC_NONE;
+                current->ipc_transfer_handle = 0;
+                current->ipc_retval = 0;
+                current->ipc_buf_paddr = 0;
+                current->ipc_buf_len = 0;
+                current->ipc_buf_caller_va = 0;
+                current->ipc_recv_async = 0;
+                current->wakeup_time = 0;
+
+                // Reset async IPC state
+                for (int a = 0; a < IPC_ASYNC_SLOTS; a++) {
+                    current->async_slots[a].target_pid = 0;
+                }
+                current->async_count = 0;
+                current->ipc_wait_slot = 0xFF;
+
+                // Forge new TrapFrame on current kernel stack
+                uint8_t* fp = (uint8_t*)frame;
+                for (size_t i = 0; i < sizeof(TrapFrame); i++) fp[i] = 0;
+                frame->elr_el1 = elf_result.entry_point;
+                frame->sp_el0 = USER_STACK_BASE + MMU_PAGE_SIZE;
+                frame->spsr_el1 = 0x340;  // EL0t, IRQ unmasked
+                frame->lr = USER_TRAMPOLINE_BASE;
+                frame->x[0] = (uint64_t)actual_argc;
+                frame->x[1] = (actual_argc > 0) ? USER_ARGV_BASE : 0;
+
+                // TLB flush for the new mappings
+                mmu_tlb_invalidate_all();
+                break;
+        }
+
+        // ====================================================================
+        // Async IPC: non-blocking send + wait for reply
+        // ====================================================================
+
+        case 19: { // IPC_ASYNC_CALL(target_pid, method, arg0, arg1, transfer_handle[, buf_len])
+            NevaThread* caller = scheduler_current_thread();
+            uint32_t target_pid = (uint32_t)frame->x[0];
+            NevaThread* target = scheduler_find_by_pid(target_pid);
+
+            if (!target || target->state == THREAD_DEAD) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+
+            // Find a free async slot
+            int slot_idx = -1;
+            for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {
+                if (caller->async_slots[s].target_pid == 0) {
+                    slot_idx = s;
+                    break;
+                }
+            }
+            if (slot_idx < 0) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+
+            AsyncIpcSlot* slot = &caller->async_slots[slot_idx];
+            slot->target_pid = target_pid;
+            slot->msg.method = (uint32_t)frame->x[1];
+            slot->msg.arg0   = frame->x[2];
+            slot->msg.arg1   = frame->x[3];
+            slot->msg.arg2   = 0;
+            slot->transfer_handle = 0;
+            slot->buf_paddr = 0;
+            slot->buf_len = 0;
+            slot->retval = 0;
+            slot->completed = 0;
+            caller->async_count++;
+
+            // Handle optional handle transfer
+            neva_handle_t transfer_h = (neva_handle_t)frame->x[4];
+            if (transfer_h != 0) {
+                NevaObject* t_obj = process_handle_resolve(caller, transfer_h,
+                                                            HANDLE_RIGHT_TRANSFER);
+                if (!t_obj) {
+                    slot->target_pid = 0;
+                    caller->async_count--;
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
+                slot->transfer_handle = transfer_h;
+            }
+
+            // Handle optional data buffer (x5)
+            uint32_t buf_len = (uint32_t)frame->x[5];
+            if (buf_len > 0 && buf_len <= (MMU_PAGE_SIZE - 8)) {
+                uintptr_t buf_va = (uintptr_t)frame->x[2];
+                if (buf_va >= USER_CODE_BASE) {
+                    uintptr_t paddr = pmm_alloc_page();
+                    if (paddr) {
+                        const uint8_t* src = (const uint8_t*)buf_va;
+                        uint8_t* dst = (uint8_t*)paddr;
+                        for (uint32_t i = 0; i < buf_len; i++) {
+                            dst[i] = src[i];
+                        }
+                        slot->buf_paddr = paddr;
+                        slot->buf_len = buf_len;
+                        slot->msg.arg2 = buf_len;
+                    }
+                }
+            }
+
+            // If target is already RECEIVING, deliver immediately
+            if (target->state == THREAD_BLOCKED && target->ipc_state == IPC_RECEIVING) {
+                TrapFrame* target_frame = (TrapFrame*)(target->kernel_sp);
+                target_frame->x[0] = caller->id;
+                target_frame->x[1] = slot->msg.method;
+                target_frame->x[2] = slot->msg.arg0;
+                target_frame->x[3] = slot->msg.arg1;
+
+                // Transfer handle into target's table
+                if (slot->transfer_handle != 0) {
+                    NevaObject* t_obj = process_handle_resolve(caller,
+                        slot->transfer_handle, 0);
+                    if (t_obj) {
+                        target_frame->x[4] =
+                            process_handle_register(target, t_obj, HANDLE_RIGHT_ALL);
+                    } else {
+                        target_frame->x[4] = 0;
+                    }
+                } else {
+                    target_frame->x[4] = 0;
+                }
+
+                // Map buffer if present
+                if (slot->buf_paddr && target->address_space) {
+                    mmu_map_page(target->address_space, USER_IPCBUF_BASE,
+                                 slot->buf_paddr, PTE_USER_RW);
+                    target_frame->x[5] = slot->buf_len;
+                    target->ipc_buf_paddr = slot->buf_paddr;
+                    target->ipc_buf_len = slot->buf_len;
+                } else {
+                    target_frame->x[5] = 0;
+                    target->ipc_buf_paddr = 0;
+                    target->ipc_buf_len = 0;
+                }
+
+                target->ipc_peer = caller->id;
+                target->ipc_recv_async = 1;  // So REPLY takes the async path
+                scheduler_unblock(target);
+            }
+
+            // Return slot index — caller continues executing
+            frame->x[0] = (uint64_t)slot_idx;
+            break;
+        }
+
+        case 20: { // IPC_WAIT(slot_id_or_neg1)
+            NevaThread* waiter = scheduler_current_thread();
+            uint64_t slot_param = frame->x[0];
+
+            if (slot_param == (uint64_t)-1) {
+                // Wait for any completed async slot
+                for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {
+                    if (waiter->async_slots[s].target_pid != 0
+                        && waiter->async_slots[s].completed) {
+                        uint64_t ret = ((uint64_t)s << 32) | waiter->async_slots[s].retval;
+                        // Free buffer if any
+                        if (waiter->async_slots[s].buf_paddr) {
+                            pmm_free_page(waiter->async_slots[s].buf_paddr);
+                        }
+                        waiter->async_slots[s].target_pid = 0;
+                        waiter->async_count--;
+                        frame->x[0] = ret;
+                        goto ipc_wait_done;
+                    }
+                }
+                // No completed slot yet — block
+                waiter->state = THREAD_BLOCKED;
+                waiter->ipc_state = IPC_ASYNC_WAITING;
+                waiter->ipc_wait_slot = 0xFF;
+                return scheduler_switch((uint64_t)frame);
+            } else {
+                int s = (int)slot_param;
+                if (s < 0 || s >= IPC_ASYNC_SLOTS || waiter->async_slots[s].target_pid == 0) {
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
+                if (waiter->async_slots[s].completed) {
+                    uint64_t ret = waiter->async_slots[s].retval;
+                    if (waiter->async_slots[s].buf_paddr) {
+                        pmm_free_page(waiter->async_slots[s].buf_paddr);
+                    }
+                    waiter->async_slots[s].target_pid = 0;
+                    waiter->async_count--;
+                    frame->x[0] = ret;
+                } else {
+                    // Block waiting for this specific slot
+                    waiter->state = THREAD_BLOCKED;
+                    waiter->ipc_state = IPC_ASYNC_WAITING;
+                    waiter->ipc_wait_slot = (uint8_t)s;
+                    return scheduler_switch((uint64_t)frame);
+                }
+            }
+            ipc_wait_done:
+            break;
+        }
+
+        // ====================================================================
+        // Capability Revocation
+        // ====================================================================
+
+        case 21: { // REVOKE(handle, target_pid)
+            NevaThread* current = scheduler_current_thread();
+            neva_handle_t handle = (neva_handle_t)frame->x[0];
+            uint32_t target_pid = (uint32_t)frame->x[1];
+            frame->x[0] = (uint64_t)process_handle_revoke(current, handle, target_pid);
+            break;
+        }
+
+        // ====================================================================
+        // IPC: Non-blocking receive (returns -1 if nothing pending)
+        // ====================================================================
+
+        case 22: { // IPC_POLL() — non-blocking IPC receive
+            NevaThread* receiver = scheduler_current_thread();
+
+            // Check if any thread is blocked CALLING to us (synchronous)
+            NevaThread* sender = NULL;
+            for (int i = 0; i < 16; i++) {
+                extern NevaThread* scheduler_get_thread(int idx);
+                NevaThread* t = scheduler_get_thread(i);
+                if (!t) break;
+                if (t->state == THREAD_BLOCKED && t->ipc_state == IPC_CALLING
+                    && t->ipc_peer == receiver->id) {
+                    sender = t;
+                    break;
+                }
+            }
+
+            // If no sync sender, check async slots for pending messages
+            int async_slot_idx = -1;
+            NevaThread* async_sender = NULL;
+            if (!sender) {
+                for (int i = 0; i < 16 && !async_sender; i++) {
+                    NevaThread* t = scheduler_get_thread(i);
+                    if (!t) break;
+                    for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {
+                        if (t->async_slots[s].target_pid == receiver->id
+                            && !t->async_slots[s].completed) {
+                            async_sender = t;
+                            async_slot_idx = s;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (sender) {
+                // Deliver sender's message to receiver
+                frame->x[0] = sender->id;              // from_pid
+                frame->x[1] = sender->ipc_msg.method;
+                frame->x[2] = sender->ipc_msg.arg0;
+                frame->x[3] = sender->ipc_msg.arg1;
+
+                // Transfer handle
+                NevaObject* transfer_obj = NULL;
+                if (sender->ipc_transfer_handle != 0) {
+                    transfer_obj = process_handle_resolve(sender,
+                        sender->ipc_transfer_handle, 0);
+                    if (transfer_obj) {
+                        neva_handle_t new_h =
+                            process_handle_register(receiver, transfer_obj, HANDLE_RIGHT_ALL);
+                        frame->x[4] = new_h;
+                    } else {
+                        frame->x[4] = 0;
+                    }
+                } else {
+                    frame->x[4] = 0;
+                }
+
+                // Map buffer page into receiver's address space if sender has one
+                if (sender->ipc_buf_paddr && receiver->address_space) {
+                    mmu_map_page(receiver->address_space, USER_IPCBUF_BASE,
+                                 sender->ipc_buf_paddr, PTE_USER_RW);
+                    receiver->ipc_buf_paddr = sender->ipc_buf_paddr;
+                    receiver->ipc_buf_len = sender->ipc_buf_len;
+                    receiver->ipc_buf_caller_va = sender->ipc_buf_caller_va;
+                    frame->x[5] = sender->ipc_buf_len;
+                } else {
+                    receiver->ipc_buf_paddr = 0;
+                    receiver->ipc_buf_len = 0;
+                    receiver->ipc_buf_caller_va = 0;
+                    frame->x[5] = 0;
+                }
+
+                // Store who sent this, so REPLY can unblock them
+                receiver->ipc_peer = sender->id;
+                receiver->ipc_recv_async = 0;
+            } else if (async_sender && async_slot_idx >= 0) {
+                // Deliver async sender's message to receiver
+                AsyncIpcSlot* slot = &async_sender->async_slots[async_slot_idx];
+                frame->x[0] = async_sender->id;        // from_pid
+                frame->x[1] = slot->msg.method;
+                frame->x[2] = slot->msg.arg0;
+                frame->x[3] = slot->msg.arg1;
+
+                // Transfer handle from async slot
+                if (slot->transfer_handle != 0) {
+                    NevaObject* t_obj = process_handle_resolve(async_sender,
+                        slot->transfer_handle, 0);
+                    if (t_obj) {
+                        neva_handle_t new_h =
+                            process_handle_register(receiver, t_obj, HANDLE_RIGHT_ALL);
+                        frame->x[4] = new_h;
+                    } else {
+                        frame->x[4] = 0;
+                    }
+                } else {
+                    frame->x[4] = 0;
+                }
+
+                // Map buffer if async sender had one
+                if (slot->buf_paddr && receiver->address_space) {
+                    mmu_map_page(receiver->address_space, USER_IPCBUF_BASE,
+                                 slot->buf_paddr, PTE_USER_RW);
+                    receiver->ipc_buf_paddr = slot->buf_paddr;
+                    receiver->ipc_buf_len = slot->buf_len;
+                    frame->x[5] = slot->buf_len;
+                } else {
+                    receiver->ipc_buf_paddr = 0;
+                    receiver->ipc_buf_len = 0;
+                    frame->x[5] = 0;
+                }
+
+                // Store who sent this so REPLY routes to the async slot
+                receiver->ipc_peer = async_sender->id;
+                receiver->ipc_recv_async = 1;
+            } else {
+                // No sender waiting — return -1 without blocking
+                frame->x[0] = (uint64_t)-1;
+                frame->x[1] = 0;
+                frame->x[2] = 0;
+                frame->x[3] = 0;
+                frame->x[4] = 0;
+                frame->x[5] = 0;
+            }
+            break;
+        }
+
+        }
+    } else {
+        // Fault in current thread
+        NevaThread* current = scheduler_current_thread();
+
+        // If user process has SIGSEGV handler, deliver signal instead of killing
+        if (current && current->address_space
+            && current->signals.handlers[SIGSEGV] != SIG_DFL
+            && current->signals.handlers[SIGSEGV] != SIG_IGN
+            && !current->signals.in_signal) {
+            current->signals.pending |= (1U << SIGSEGV);
+            int sig = signal_check_pending(current);
+            if (sig > 0) {
+                uint64_t new_sp = signal_deliver(frame, sig, current);
+                // Advance saved ELR past the faulting instruction so sigreturn
+                // resumes at the next instruction instead of re-faulting.
+                current->signals.saved_frame.elr_el1 += 4;
+                return new_sp;
+            }
+        }
+
+        // No handler — kill the faulting thread
+        LOG_ERROR0("Thread fault");
+        LOG_ERROR_X("  ESR=", esr);
+        LOG_ERROR_X("  ELR=", frame->elr_el1);
+
+        scheduler_kill_current();
+    }
+
+    // Check for pending signals on return to userspace
+    {
+        NevaThread* current = scheduler_current_thread();
+        if (current && current->address_space) {
+            int sig = signal_check_pending(current);
+            if (sig > 0) {
+                // If default action and no handler, kill
+                if (current->signals.handlers[sig] == SIG_DFL) {
+                    LOG_INFO_U("Signal ", sig);
+                    LOG_INFO0(" (default) — terminating\n");
+                    current->signals.pending &= ~(1U << sig);
+                    scheduler_kill_current();
+                }
+                return signal_deliver(frame, sig, current);
+            }
+        }
+    }
+
+    return (uint64_t)frame;
+}
+
+// ============================================================================
+// IRQ Handler — called from irq_handler in vectors.S
+// Dispatches interrupts via registered handlers.
+// Returns the new stack pointer (same mechanism as scheduler_switch).
+// ============================================================================
+// Debug: count unhandled IRQs and last unknown INTID
+volatile uint32_t g_unhandled_irq_count;
+volatile uint32_t g_last_unknown_intid;
+volatile uint32_t g_irq75_seen;      // INTID 75 acknowledged in handle_irq
+volatile uint32_t g_irq_nontimer;    // count of non-timer (INTID!=30) IRQs
+
+uint64_t handle_irq(TrapFrame* frame) {
+    uint32_t intid = gic_acknowledge();
+
+    CpuLocal* cl = cpulocal_get();
+    cl->preempt_requested = 0;
+
+    if (intid == 75) g_irq75_seen++;
+    if (intid != 30) g_irq_nontimer++;
+
+    // Check if handler exists before dispatch
+    extern int irq_has_handler(uint32_t intid);
+    if (!irq_has_handler(intid)) {
+        g_unhandled_irq_count++;
+        g_last_unknown_intid = intid;
+    }
+
+    irq_dispatch(intid);
+    gic_end_of_interrupt(intid);
+
+    if (cl->preempt_requested) {
+        cl->preempt_requested = 0;
+        // Don't switch threads before the scheduler is formally started.
+        // During kernel init, virtio-blk enables IRQs, so the timer can
+        // fire before scheduler_start() — prevent premature context switch.
+        extern volatile int g_scheduler_active;
+        if (g_scheduler_active) {
+            return scheduler_switch((uint64_t)frame);
+        }
+    }
+
+    return (uint64_t)frame;
+}

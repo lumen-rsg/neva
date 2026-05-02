@@ -1,0 +1,121 @@
+#pragma once
+#include "mmu.h"
+#include "object.h"
+#include "handle.h"
+#include "signal.h"
+#include <stdint.h>
+
+// Thread lifecycle states
+typedef enum {
+    THREAD_READY,    // Runnable, waiting for CPU time
+    THREAD_RUNNING,  // Currently executing
+    THREAD_BLOCKED,  // Waiting for an event (future: I/O, sleep)
+    THREAD_DEAD,     // Exited or killed — scheduler skips these
+} ThreadState;
+
+// Thread priority levels
+typedef enum {
+    THREAD_PRIORITY_HIGH = 0,  // Kernel services, drivers
+    THREAD_PRIORITY_LOW  = 1,  // User applications
+    THREAD_PRIORITY_COUNT      // Number of priority levels
+} ThreadPriority;
+
+// This exactly matches our ARM64 Assembly stack layout.
+typedef struct {
+    uint64_t x[30];    // x0-x29 (240 bytes)
+    uint64_t lr;       // x30    (8 bytes)
+    uint64_t sp_el0;   // User Stack Pointer (8 bytes)
+    uint64_t elr_el1;  // Program Counter (8 bytes)
+    uint64_t spsr_el1; // CPU State (8 bytes)
+} TrapFrame; // Total: 272 bytes (Perfectly aligned to 16 bytes!)
+
+// Per-thread signal state
+typedef struct {
+    sighandler_t handlers[NSIG];     // Registered handlers
+    uint32_t     pending;            // Bitmask of pending signals
+    uint32_t     blocked;            // Bitmask of blocked signals
+    TrapFrame    saved_frame;        // Saved frame for sigreturn
+    int          in_signal;          // 1 = currently in signal handler
+} SignalState;
+
+// IPC blocking reasons (used when state == THREAD_BLOCKED)
+#define IPC_NONE      0
+#define IPC_CALLING   1   // Blocked waiting for target to RECV + REPLY
+#define IPC_RECEIVING 2   // Blocked waiting for any sender to CALL
+#define IPC_ASYNC_WAITING 3  // Blocked in IPC_WAIT for async reply
+
+// Async IPC slot state
+#define IPC_ASYNC_SLOTS 4
+
+typedef struct AsyncIpcSlot {
+    uint32_t    target_pid;      // 0 = slot free
+    NevaMessage msg;
+    neva_handle_t transfer_handle;
+    uintptr_t   buf_paddr;       // Data buffer physical page (0 = none)
+    uint32_t    buf_len;         // Data buffer length
+    uint64_t    retval;          // Filled when reply arrives
+    uint8_t     completed;       // 1 = reply received, not yet collected
+} AsyncIpcSlot;
+
+// A Thread is a NevaObject!
+typedef struct NevaThread {
+    NevaObject base;
+    uint64_t kernel_sp;          // Saved SP when thread is suspended
+    AddressSpace* address_space; // NULL = kernel thread, non-NULL = user process
+    uint32_t id;
+    uint32_t parent_pid;         // 0 = kernel-spawned
+    ThreadState state;
+    ThreadPriority priority;
+    HandleEntry* handles;        // Per-process handle table (NULL = use global)
+    uint32_t handle_count;       // Next free slot in handles[]
+    uintptr_t brk_base;          // Process break address (for SBRK)
+    uintptr_t brk_limit;         // Maximum brk address (resource limit)
+    void* k_stack;               // Kernel stack pointer (for cleanup on exit)
+
+    // IPC state (cross-process message passing)
+    uint32_t ipc_peer;           // PID of IPC partner (0 = none)
+    NevaMessage ipc_msg;         // Message being transferred
+    neva_handle_t ipc_transfer_handle; // Handle to transfer (0 = none)
+    uint64_t ipc_retval;         // Reply value set by REPLY
+    uint8_t ipc_state;           // IPC_NONE, IPC_CALLING, IPC_RECEIVING
+    uint8_t ipc_recv_async;      // 1 = last RECV was from an async sender
+    uintptr_t ipc_buf_paddr;     // Physical page holding buffer data (0 = none)
+    uint32_t  ipc_buf_len;       // Actual data length in buffer
+    uintptr_t ipc_buf_caller_va; // Caller's original VA for buffer copy-back (0 = none)
+
+    // Async IPC (Phase 2: non-blocking send)
+    AsyncIpcSlot async_slots[IPC_ASYNC_SLOTS];
+    uint8_t     async_count;     // Number of in-use async slots
+    uint8_t     ipc_wait_slot;   // Slot being waited on in IPC_WAIT (0xFF = any)
+
+    // Sleep/wakeup support
+    uint64_t wakeup_time;        // Absolute tick count for timed wakeup (0 = none)
+
+    // Per-thread memory ownership tracking
+    void* owned_allocs;          // Head of intrusive linked list (BlockHeader*, opaque here)
+
+    // Signal handling
+    SignalState signals;         // Signal state (handlers, pending, saved frame)
+} NevaThread;
+
+// Scheduler Contract
+void scheduler_add_thread(NevaThread* thread);
+uint64_t scheduler_switch(uint64_t current_sp);
+[[noreturn]] void scheduler_start(void);
+[[noreturn]] void scheduler_kill_current(void);
+NevaThread* scheduler_current_thread(void);
+uint32_t scheduler_alloc_pid(void);
+int scheduler_thread_count(void);
+int scheduler_reap_child(uint32_t parent_pid, uint32_t child_pid);
+
+// IPC helpers (used by trap handler)
+NevaThread* scheduler_find_by_pid(uint32_t pid);
+void scheduler_unblock(NevaThread* t);
+NevaThread* scheduler_get_thread(int idx);
+
+// Timer tick — check sleeping threads, increment uptime
+void scheduler_tick(void);
+uint64_t scheduler_uptime_ms(void);
+
+// Idle loop entry point for secondary CPUs
+void scheduler_idle(void);

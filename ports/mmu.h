@@ -1,0 +1,157 @@
+//
+// ARM64 MMU Interface for Neva Microkernel
+// 4-level page table management for 48-bit virtual addresses.
+// Uses 4 KB granule: PGD → PUD → PMD → PTE.
+//
+
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+// ============================================================================
+// Page Table Constants
+// ============================================================================
+
+#define MMU_PAGE_SHIFT      12
+#define MMU_PAGE_SIZE       (1ULL << MMU_PAGE_SHIFT)   // 4096
+
+#define MMU_PTE_PER_TABLE   512
+#define MMU_TABLE_SIZE      (MMU_PTE_PER_TABLE * sizeof(uint64_t)) // 4096
+
+// Virtual address split (48-bit VA, 4 levels × 9 bits + 12 offset)
+#define MMU_VA_BITS         48
+#define MMU_PGD_SHIFT       39
+#define MMU_PUD_SHIFT       30
+#define MMU_PMD_SHIFT       21
+#define MMU_PTE_SHIFT       12
+
+// Canonical address boundaries
+#define MMU_USER_VA_TOP     0x0000FFFFFFFFFFFFULL
+#define MMU_KERNEL_VA_BASE  0xFFFF000000000000ULL
+
+// ============================================================================
+// PTE Flags
+// ============================================================================
+
+// Bit positions in ARM64 PTE (block/page descriptor)
+#define PTE_VALID       (1ULL << 0)   // Entry is valid
+#define PTE_TABLE       (1ULL << 1)   // Entry is a table (not a block)
+#define PTE_AF          (1ULL << 10)  // Access Flag (must be set)
+#define PTE_NG          (1ULL << 11)  // Non-Global (TLB tagged by ASID)
+#define PTE_PXN         (1ULL << 53)  // Privileged Execute Never
+#define PTE_UXN         (1ULL << 54)  // Unprivileged Execute Never
+
+// Shareability attributes (bits [9:8])
+#define PTE_INNER_SH    (3ULL << 8)   // Inner Shareable
+#define PTE_OUTER_SH    (2ULL << 8)   // Outer Shareable
+
+// Access permissions
+#define PTE_RO          (1ULL << 7)   // AP[2]: Read-Only
+#define PTE_USER        (1ULL << 6)   // AP[1]: Accessible from EL0
+
+// MAIR attribute indices — must match MAIR_EL1 programming in mmu.c:
+//   MAIR attr[0] = 0x00 (Device-nGnRnE)
+//   MAIR attr[1] = 0xFF (Normal Write-Back Cacheable)
+//   MAIR attr[2] = 0x44 (Normal Non-Cacheable)
+// PTE bits [4:2] = AttrIndx[2:0]
+#define PTE_ATTR_DEVICE     (0ULL << 2)  // MAIR index 0: Device-nGnRnE
+#define PTE_ATTR_NORMAL     (1ULL << 2)  // MAIR index 1: Normal WB Cacheable
+#define PTE_ATTR_NORMAL_NC  (2ULL << 2)  // MAIR index 2: Normal Non-Cacheable
+
+// Convenience flag combinations
+#define PTE_KERNEL_EXEC     (PTE_VALID | PTE_AF | PTE_INNER_SH | PTE_ATTR_NORMAL)
+#define PTE_KERNEL_RW       (PTE_VALID | PTE_AF | PTE_INNER_SH | PTE_ATTR_NORMAL | PTE_PXN | PTE_UXN)
+#define PTE_KERNEL_RX       (PTE_VALID | PTE_AF | PTE_RO | PTE_INNER_SH | PTE_ATTR_NORMAL | PTE_UXN)
+#define PTE_KERNEL_RO       (PTE_VALID | PTE_AF | PTE_RO | PTE_INNER_SH | PTE_ATTR_NORMAL | PTE_PXN | PTE_UXN)
+#define PTE_DEVICE          (PTE_VALID | PTE_AF | PTE_INNER_SH | PTE_ATTR_DEVICE | PTE_PXN | PTE_UXN)
+#define PTE_USER_RW         (PTE_VALID | PTE_AF | PTE_USER | PTE_INNER_SH | PTE_ATTR_NORMAL | PTE_PXN | PTE_UXN)
+#define PTE_USER_RO         (PTE_VALID | PTE_AF | PTE_USER | PTE_RO | PTE_INNER_SH | PTE_ATTR_NORMAL | PTE_PXN | PTE_UXN)
+#define PTE_USER_RX         (PTE_VALID | PTE_AF | PTE_USER | PTE_RO | PTE_INNER_SH | PTE_ATTR_NORMAL | PTE_PXN)
+// PTE_USER_EXEC maps RWX — do not use for code pages. Use PTE_USER_RX instead.
+#define PTE_USER_EXEC       (PTE_VALID | PTE_AF | PTE_USER | PTE_INNER_SH | PTE_ATTR_NORMAL)
+
+// ============================================================================
+// Address Space
+// ============================================================================
+
+typedef struct AddressSpace {
+    uint64_t* pgd;          // Root page table (PGD) — 512 entries
+    uint64_t  asid;         // Address Space ID for TLB tagging
+    uintptr_t user_base;    // Start of user-mapped region
+    size_t    user_size;    // Size of user-mapped region
+} AddressSpace;
+
+// ============================================================================
+// MMU API
+// ============================================================================
+
+// Initialize the MMU subsystem and enable identity mapping.
+// ram_base/ram_size: the physical RAM range to identity-map.
+void mmu_init(uintptr_t ram_base, size_t ram_size);
+
+// Create a new empty address space (allocates a PGD)
+AddressSpace* mmu_create_address_space(void);
+
+// Destroy an address space and free all page tables
+void mmu_destroy_address_space(AddressSpace* as);
+
+// Free all user-mapped pages and page tables (skips kernel-shared entries)
+void mmu_destroy_user_mapping(AddressSpace* as);
+
+// Copy all user-mapped pages from parent to child (eager fork).
+// Child must already have kernel mappings. Returns 0 on success, -1 on OOM.
+int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent);
+
+// Map a single page: virtual → physical with given flags
+int mmu_map_page(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr, uint64_t flags);
+
+// Remap a single page: overwrite existing PTE flags (keeps same physical address)
+int mmu_remap_page(AddressSpace* as, uintptr_t vaddr, uint64_t flags);
+
+// Unmap a single page (returns the physical address that was mapped, or 0)
+uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr);
+
+// Get the physical address mapped at a virtual address (0 if not mapped)
+uintptr_t mmu_get_physical(AddressSpace* as, uintptr_t vaddr);
+
+// Map a range of pages (convenience wrapper)
+int mmu_map_range(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr,
+                  size_t num_pages, uint64_t flags);
+
+// Identity-map a range (vaddr == paddr)
+int mmu_identity_map(AddressSpace* as, uintptr_t start, uintptr_t end, uint64_t flags);
+
+// ============================================================================
+// TLB Maintenance
+// ============================================================================
+
+void mmu_tlb_invalidate_all(void);
+void mmu_tlb_invalidate_page(uintptr_t vaddr);
+void mmu_tlb_invalidate_asid(uint64_t asid);
+
+// ============================================================================
+// Hardware Control
+// ============================================================================
+
+// Enable the MMU using the given address space's PGD
+void mmu_enable(AddressSpace* as);
+
+// Enable MMU on a secondary CPU using the shared kernel page tables
+void mmu_enable_secondary(void);
+
+// Get the kernel's master address space (identity-mapped)
+AddressSpace* mmu_kernel_address_space(void);
+
+// Copy all kernel page table entries into a process PGD (shares L1-L3 pages)
+void mmu_copy_kernel_mapping(AddressSpace* dest);
+
+// ============================================================================
+// User Process Memory Layout
+// ============================================================================
+
+#define USER_CODE_BASE       0x0000000000010000ULL   // User code entry point (1 page)
+#define USER_STACK_BASE      0x000000007F000000ULL   // User stack (1 page, grows down)
+#define USER_TRAMPOLINE_BASE 0x0000000007E00000ULL   // Exit trampoline page
+#define USER_ARGV_BASE       0x0000000007D80000ULL   // Argv data page
+#define USER_IPCBUF_BASE     0x0000000007C80000ULL   // IPC buffer receive window (1 page)
+#define USER_SIGTRAMP_BASE   0x0000000007D00000ULL   // Signal return trampoline page

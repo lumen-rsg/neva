@@ -1,0 +1,604 @@
+#include "console.h"
+#include "debug.h"
+#include "elf.h"
+#include "handle.h"
+#include "mmu.h"
+#include "pmm.h"
+#include "thread.h"
+#include "vfs.h"
+#include "block.h"
+#include "nameserver.h"
+#include "net.h"
+#include "irq.h"
+#include "gic.h"
+#include "driver.h"
+#include "dtb.h"
+#include "cpulocal.h"
+#include "spinlock.h"
+#include "prng.h"
+#include "kmsg.h"
+#include "devfs.h"
+#include <stdint.h>
+#include <stddef.h>
+
+/* --- Kernel Forward Declarations --- */
+extern IConsole* pl011_uart_init(void);
+extern void load_vectors(void);
+extern IVfs* ramfs_init(void);
+extern NevaObject* system_init(void);
+extern void* kmalloc(size_t size);
+extern void kfree(void* ptr);
+extern void kmalloc_early_init(void);
+extern void kmalloc_init_dynamic(void);
+extern void scheduler_add_thread(NevaThread* thread);
+extern void scheduler_start(void);
+extern void gic_init(void);
+extern void timer_init(void);
+extern void timer_init_cpu(void);
+
+// Linker symbol: first address after kernel image + stack
+extern char __end[];
+
+// QEMU virt default RAM configuration
+#define QEMU_VIRT_RAM_BASE  0x40000000UL
+#define QEMU_VIRT_RAM_SIZE  (128U * 1024 * 1024) // 128 MB
+
+/* Global Kernel Console Pointer */
+IConsole* g_console = NULL;
+
+/* Track VFS handle numbers for task_spawn */
+#define MAX_VFS_HANDLES 4
+static neva_handle_t g_vfs_handles[MAX_VFS_HANDLES];
+static int g_vfs_count = 0;
+
+static void register_vfs_handle(neva_handle_t h) {
+    if (g_vfs_count < MAX_VFS_HANDLES) {
+        g_vfs_handles[g_vfs_count++] = h;
+    }
+}
+
+// Exit trampoline: mov x8, #4; svc #0
+static const uint8_t exit_trampoline[] = {
+    0x48, 0x00, 0x80, 0xd2,  // mov x8, #4
+    0x01, 0x00, 0x00, 0xd4   // svc #0
+};
+
+/*
+ * KERNEL SPACE: setup_user_thread
+ * Creates a user process with its own address space, running at EL0.
+ * The ELF loader has already mapped code segments into the address space.
+ * This function maps the stack, the exit trampoline, and forges the TrapFrame.
+ */
+static void setup_user_thread(NevaThread* t, uintptr_t entry_point,
+                              AddressSpace* as, uint8_t* k_stack,
+                              uint32_t id, uintptr_t brk_base,
+                              const char* argv_buf, size_t argv_len) {
+    object_init(&t->base, NULL);
+    t->id = id;
+    t->address_space = as;
+    t->brk_base = brk_base;
+    t->brk_limit = brk_base + (64 * MMU_PAGE_SIZE);  // Default: 256 KB heap
+    t->k_stack = k_stack;
+
+    // Zero signal state (all handlers = SIG_DFL, no pending/blocked)
+    uint8_t* sig = (uint8_t*)&t->signals;
+    for (size_t i = 0; i < sizeof(SignalState); i++) sig[i] = 0;
+
+    // 1. Map the stack page at USER_STACK_BASE
+    uintptr_t stack_phys = pmm_alloc_page();
+    if (stack_phys == 0) {
+        LOG_ERROR0("setup_user_thread: failed to alloc stack page\n");
+        return;
+    }
+    mmu_map_page(as, USER_STACK_BASE, stack_phys, PTE_USER_RW);
+
+    // 2. Map the exit trampoline page at USER_TRAMPOLINE_BASE
+    uintptr_t trampoline_phys = pmm_alloc_page();
+    if (trampoline_phys == 0) {
+        LOG_ERROR0("setup_user_thread: failed to alloc trampoline page\n");
+        return;
+    }
+    uint8_t* trampoline_dst = (uint8_t*)trampoline_phys;
+    for (size_t i = 0; i < MMU_PAGE_SIZE; i++) trampoline_dst[i] = 0;
+    for (size_t i = 0; i < sizeof(exit_trampoline); i++) {
+        trampoline_dst[i] = exit_trampoline[i];
+    }
+    mmu_map_page(as, USER_TRAMPOLINE_BASE, trampoline_phys, PTE_USER_RX);
+
+    // 2b. Map the signal return trampoline at USER_SIGTRAMP_BASE
+    //     mov x8, #15; svc #0  (SYS_SIGRETURN)
+    uintptr_t sigtramp_phys = pmm_alloc_page();
+    if (sigtramp_phys == 0) {
+        LOG_ERROR0("setup_user_thread: failed to alloc sigtramp page\n");
+        return;
+    }
+    uint8_t* sigtramp_dst = (uint8_t*)sigtramp_phys;
+    for (size_t i = 0; i < MMU_PAGE_SIZE; i++) sigtramp_dst[i] = 0;
+    // mov x8, #15 = 0xD28001E8; svc #0 = 0xD4000001
+    sigtramp_dst[0] = 0xE8; sigtramp_dst[1] = 0x01;
+    sigtramp_dst[2] = 0x80; sigtramp_dst[3] = 0xD2;
+    sigtramp_dst[4] = 0x01; sigtramp_dst[5] = 0x00;
+    sigtramp_dst[6] = 0x00; sigtramp_dst[7] = 0xD4;
+    mmu_map_page(as, USER_SIGTRAMP_BASE, sigtramp_phys, PTE_USER_RX);
+
+    // 3. Map argv page and build C-style argv array
+    //    Layout: [ptr0][ptr1]...[ptrN][NULL]  followed by  "str0\0str1\0..."
+    int actual_argc = 0;
+    if (argv_buf && argv_len > 0) {
+        uintptr_t argv_phys = pmm_alloc_page();
+        if (argv_phys) {
+            uint8_t* page = (uint8_t*)argv_phys;
+            for (size_t i = 0; i < MMU_PAGE_SIZE; i++) page[i] = 0;
+
+            // First pass: count tokens in "name arg1 arg2 ..."
+            // argv_buf from the shell is: tokens[1] tokens[2] ... (no program name)
+            // We prepend the program name from argv_buf itself (first token).
+            // Actually argv_buf already contains "name arg1 arg2 ..."
+            const char* p = argv_buf;
+            int starts[16];
+            int lens[16];
+            actual_argc = 0;
+            while (*p && actual_argc < 16) {
+                while (*p == ' ') p++;
+                if (*p == '\0') break;
+                starts[actual_argc] = (int)(p - argv_buf);
+                while (*p && *p != ' ') p++;
+                lens[actual_argc] = (int)(p - argv_buf) - starts[actual_argc];
+                actual_argc++;
+            }
+
+            // Build the argv array on the page:
+            // [char* ptr0][char* ptr1]...[char* NULL] [string data...]
+            // Pointers area: (actual_argc + 1) * 8 bytes (NULL terminated)
+            size_t ptr_area = (size_t)(actual_argc + 1) * sizeof(uint64_t);
+            size_t str_offset = ptr_area;
+            uint64_t* ptrs = (uint64_t*)page;
+
+            for (int i = 0; i < actual_argc; i++) {
+                ptrs[i] = USER_ARGV_BASE + str_offset;
+                for (int j = 0; j < lens[i]; j++) {
+                    page[str_offset++] = (uint8_t)argv_buf[starts[i] + j];
+                }
+                page[str_offset++] = '\0';
+            }
+            ptrs[actual_argc] = 0;  // NULL terminator
+
+            mmu_map_page(as, USER_ARGV_BASE, argv_phys, PTE_USER_RW);
+        }
+    } else {
+        actual_argc = 0;
+    }
+
+    // 4. Forge TrapFrame for EL0t entry
+    TrapFrame* frame = (TrapFrame*)(k_stack + 8192 - sizeof(TrapFrame));
+    uint8_t* p = (uint8_t*)frame;
+    for (size_t i = 0; i < sizeof(TrapFrame); i++) p[i] = 0;
+
+    frame->elr_el1 = entry_point;                       // Entry from ELF
+    frame->sp_el0 = USER_STACK_BASE + MMU_PAGE_SIZE;    // Stack top (grows down)
+    frame->spsr_el1 = 0x340;                            // EL0t, IRQ unmasked
+    frame->lr = USER_TRAMPOLINE_BASE;                   // On ret → EXIT syscall
+    frame->x[0] = (uint64_t)actual_argc;                // argc
+    frame->x[1] = (actual_argc > 0) ? USER_ARGV_BASE : 0;  // argv
+
+    t->kernel_sp = (uint64_t)frame;
+}
+
+static inline void sys_yield(void) {
+    register uint64_t x8 __asm__("x8") = 2; // Syscall 2: YIELD
+    __asm__ volatile("svc #0" : : "r"(x8) : "memory");
+}
+
+
+/*
+ * KERNEL SPACE: task_spawn_ext
+ * Backend for Syscall 3 (SPAWN).
+ * Reads an ELF binary from the VFS, loads it, and creates a user process.
+ * argv_buf is a flat space-separated string of arguments (may be NULL).
+ */
+// Shared helper: open a binary from any registered VFS and read into kernel memory.
+// On success, returns 0 and sets *out_buf / *out_size. Caller must kfree the buffer.
+uint64_t vfs_open_binary(const char* name, void** out_buf, uint32_t* out_size) {
+    NevaMessage open_msg = { .method = 1, .arg0 = (uint64_t)name };
+    neva_handle_t file_h = 0;
+
+    for (int i = 0; i < g_vfs_count; i++) {
+        NevaObject* vfs_obj = handle_resolve(g_vfs_handles[i]);
+        if (!vfs_obj) continue;
+        file_h = (neva_handle_t)vfs_obj->vtable->rpc(vfs_obj, &open_msg);
+        if (file_h != 0) break;
+    }
+    if (file_h == 0) return (uint64_t)-1;
+
+    NevaObject* file_obj = handle_resolve(file_h);
+    NevaMessage size_msg = { .method = 4, .arg0 = 0 };
+    uint32_t file_size = (uint32_t)file_obj->vtable->rpc(file_obj, &size_msg);
+    if (file_size == 0 || file_size > 65536) return (uint64_t)-1;
+
+    void* code_mem = kmalloc(file_size);
+    if (!code_mem) return (uint64_t)-1;
+    NevaMessage read_msg = { .method = 1, .arg0 = (uint64_t)code_mem, .arg1 = file_size };
+    file_obj->vtable->rpc(file_obj, &read_msg);
+
+    // Release the file handle — don't leak RamFile in the global table
+    handle_release(file_h);
+
+    *out_buf = code_mem;
+    *out_size = file_size;
+    return 0;
+}
+
+uint64_t task_spawn_ext(const char* name, const char* argv_buf, size_t argv_len) {
+    // 1. Open binary from VFS and read into kernel memory
+    void* code_mem = NULL;
+    uint32_t file_size = 0;
+    if (vfs_open_binary(name, &code_mem, &file_size) != 0) return (uint64_t)-1;
+
+    // 5. Create per-process address space and copy kernel mapping
+    AddressSpace* as = mmu_create_address_space();
+    if (!as) {
+        kfree(code_mem);
+        return (uint64_t)-1;
+    }
+    mmu_copy_kernel_mapping(as);
+
+    // 6. Load ELF segments into the address space with ASLR bias
+    //    Random bias between 0x10000 and 0x07B00000, page-aligned.
+    //    Upper bound stays below fixed user mappings at 0x07C80000.
+    uintptr_t load_bias = (uintptr_t)prng_range_aligned(
+        0x10000ULL, 0x07B00000ULL, MMU_PAGE_SIZE);
+    ElfLoadResult elf_result;
+    if (elf_load(as, code_mem, file_size, load_bias, &elf_result) < 0) {
+        kfree(code_mem);
+        mmu_destroy_user_mapping(as);
+        mmu_destroy_address_space(as);
+        kfree(as);
+        return (uint64_t)-1;
+    }
+    kfree(code_mem);
+
+    // 7. Allocate thread resources
+    NevaThread* t = (NevaThread*)kmalloc(sizeof(NevaThread));
+    uint8_t* k_stack = (uint8_t*)kmalloc(8192);
+    if (!t || !k_stack) {
+        return (uint64_t)-1;
+    }
+
+    uint32_t pid = scheduler_alloc_pid();
+
+    // Zero IPC/sleep/async state (kmalloc returns uninitialized memory;
+    // the FORK path does this explicitly but SPAWN was missing it).
+    t->ipc_peer = 0;
+    t->ipc_state = IPC_NONE;
+    t->ipc_transfer_handle = 0;
+    t->ipc_retval = 0;
+    t->ipc_buf_paddr = 0;
+    t->ipc_buf_len = 0;
+    t->ipc_buf_caller_va = 0;
+    t->ipc_recv_async = 0;
+    t->wakeup_time = 0;
+    for (int a = 0; a < IPC_ASYNC_SLOTS; a++) {
+        t->async_slots[a].target_pid = 0;
+    }
+    t->async_count = 0;
+    t->ipc_wait_slot = 0xFF;
+    t->owned_allocs = NULL;
+
+    // Track process-owned allocations for cleanup on exit
+    extern void kmalloc_track(void* ptr, NevaThread* owner);
+    kmalloc_track(t, t);        // Thread struct owns itself
+    kmalloc_track(k_stack, t);  // Kernel stack owned by thread
+
+    // 8. Create user process
+    setup_user_thread(t, elf_result.entry_point, as, k_stack, pid,
+                      elf_result.brk_base, argv_buf, argv_len);
+
+    // 9. Initialize per-process handle table and inherit standard handles
+    handle_table_init(t);
+    process_handle_register(t, handle_resolve(1), HANDLE_RIGHT_ALL);  // Console -> slot 1
+    process_handle_register(t, handle_resolve(2), HANDLE_RIGHT_ALL);  // VFS -> slot 2
+    process_handle_register(t, handle_resolve(3), HANDLE_RIGHT_ALL);  // System -> slot 3
+
+    // 10. Set parent, priority, and hand to scheduler
+    NevaThread* current = scheduler_current_thread();
+    t->parent_pid = current ? current->id : 0;
+    t->id = pid;
+    t->priority = THREAD_PRIORITY_LOW;
+
+    scheduler_add_thread(t);
+
+    return (uint64_t)pid; // Success — return child PID
+}
+
+// Boot all secondary CPUs by setting their online flag and waking them.
+// With QEMU -smp N, all CPUs start at _start simultaneously — secondaries
+// spin-wait on g_cpu_locals[cpu_id].online. We just set the flag and SEV.
+static void smp_boot_secondaries(const DtbInfo* hw) {
+    if (g_cpu_count <= 1) {
+        LOG_INFO0("smp: single cpu.\n");
+        return;
+    }
+
+    (void)hw;  // MPIDR values from hw not needed — QEMU uses Aff0 = cpu_id
+
+    for (uint32_t i = 1; i < g_cpu_count; i++) {
+        LOG_INFO_U("smp: waking cpu ", i);
+        g_cpu_locals[i].online = 1;
+        __asm__ volatile("sev" ::: "memory");
+
+        // Brief delay to let the secondary initialize before waking the next one
+        for (volatile int j = 0; j < 100000; j++) {}
+    }
+}
+
+// Secondary CPU entry point. Called from boot.S after per-CPU stack + TPIDR setup.
+void kmain_secondary(uint32_t cpu_id) {
+    // 1. Per-CPU data (TPIDR_EL1 already set by boot.S, but fill the struct)
+    cpulocal_init(cpu_id);
+
+    // 2. Enable MMU using shared kernel page tables
+    mmu_enable_secondary();
+
+    // 3. Load exception vectors (same table, per-CPU VBAR_EL1)
+    load_vectors();
+
+    // 4. Initialize this CPU's GIC redistributor and CPU interface
+    gic_init_cpu(cpu_id);
+
+    // 5. Initialize this CPU's timer
+    timer_init_cpu();
+
+    // 6. Mark this CPU online
+    g_cpu_locals[cpu_id].online = 1;
+
+    LOG_INFO_U("smp: cpu ", cpu_id);
+    LOG_INFO0(" online\n");
+
+    // 7. Enable IRQs and enter the scheduler idle loop
+    irq_enable();
+    scheduler_idle();
+
+    // Should never return
+    while (1) __asm__ volatile("wfe");
+}
+
+
+/*
+ * ============================================================================
+ * KERNEL ENTRY POINT
+ * ============================================================================
+ */
+void kmain(uintptr_t dtb_base) {
+    // 0. Initialize CPU 0's per-CPU data (TPIDR_EL1)
+    cpulocal_init(0);
+    g_cpu_locals[0].online = 1;
+
+    // 0a. Initialize kernel log buffer (before any LOG output)
+    kmsg_init();
+
+    // 0b. Initialize bootstrap heap (static BSS, for early allocations)
+    kmalloc_early_init();
+
+    // 1. Initialize Hardware Adapters (Ports implementation)
+    g_console = pl011_uart_init();
+    load_vectors();
+
+    // 1a. Initialize IRQ dispatch table (before any interrupt source)
+    irq_init();
+
+    // 2. Register Secure Handles (The "Capabilities")
+    handle_register(&g_console->base);      // Handle 1
+    IVfs* ramfs_vfs = ramfs_init();
+    neva_handle_t ramfs_h = handle_register(&ramfs_vfs->base);  // Handle 2
+    handle_register(system_init());         // Handle 3
+
+    LOG_INFO0("booting neva microkernel...\n");
+    LOG_INFO0("free-list allocator ready..\n");
+
+    // 2a. Parse DTB for hardware discovery
+    // QEMU virt may pass DTB in x0 (depends on version), or place it in RAM
+    // right after the kernel image. Scan for FDT magic as a fallback.
+    if (dtb_base == 0) {
+        uintptr_t scan = (uintptr_t)__end;
+        scan = (scan + 3) & ~3UL;  // Align to 4 bytes
+        for (uintptr_t addr = scan; addr < scan + 0x100000; addr += 4) {
+            uint32_t magic = *(volatile uint32_t*)addr;
+            if (magic == 0xEDFE0DD0U) {  // FDT magic (big-endian)
+                dtb_base = addr;
+                break;
+            }
+        }
+    }
+    LOG_INFO_U("devicetree base=", dtb_base);
+    static DtbInfo hw;
+    int has_dtb = (dtb_base != 0) ? dtb_parse(dtb_base, &hw) : -1;
+
+    uintptr_t ram_base = (has_dtb == 0 && hw.ram_base != 0) ? hw.ram_base : QEMU_VIRT_RAM_BASE;
+    size_t    ram_size = (has_dtb == 0 && hw.ram_size != 0) ? hw.ram_size : QEMU_VIRT_RAM_SIZE;
+
+    // 2a-1. Set runtime CPU count from DTB (cap at MAX_CPUS)
+    if (has_dtb == 0 && hw.cpu_count > 0) {
+        g_cpu_count = (hw.cpu_count > MAX_CPUS) ? MAX_CPUS : hw.cpu_count;
+    } else if (has_dtb != 0) {
+        // No DTB available — use hardcoded QEMU virt SMP defaults.
+        // QEMU virt always uses PSCI HVC and contiguous MPIDR Aff0 values.
+        g_cpu_count = MAX_CPUS;
+        for (uint32_t i = 0; i < MAX_CPUS; i++) {
+            hw.cpu_mpidr[i] = i;
+        }
+        hw.psci_conduit = 1;  // HVC
+    }
+    LOG_INFO_U("smp: cpu count=", g_cpu_count);
+
+    // 2b. Initialize Physical Memory Manager (manages all RAM above kernel)
+    // If DTB was provided, advance PMM start past the DTB blob.
+    uintptr_t pmm_start = (uintptr_t)__end;
+    if (dtb_base != 0) {
+        uint32_t dtb_size_be = *(volatile uint32_t*)(dtb_base + 4);
+        uint32_t dtb_size = (__builtin_bswap32(dtb_size_be) + 0xFFF) & ~0xFFFUL;
+        uintptr_t after_dtb = (dtb_base + dtb_size + 0xFFF) & ~0xFFFUL;
+        if (after_dtb > pmm_start) pmm_start = after_dtb;
+    }
+    pmm_init(ram_base, ram_size, pmm_start);
+
+    // 2c. Initialize MMU (identity-map RAM + devices, enable caches)
+    mmu_init(ram_base, ram_size);
+
+    // 2c-2. Initialize dynamic heap (allocates 1 MB from PMM)
+    kmalloc_init_dynamic();
+
+    // 2c. Initialize interrupt controller
+    gic_init();
+    LOG_INFO0("GICv3 initialized.\n");
+
+    // 2d. Driver framework — register and probe all drivers
+    extern IDriver* timer_get_driver(void);
+    driver_register(timer_get_driver());
+    driver_probe_all();
+    LOG_INFO0("generic timer initialized.\n");
+
+    // 2d-1. Seed PRNG from hardware timer counter for ASLR
+    {
+        uint64_t cntpct;
+        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cntpct));
+        prng_seed(cntpct);
+    }
+
+    // 2e. Probe virtio-blk devices and mount filesystems
+    IVfs* fat_vfs = NULL;
+    IVfs* ext4_vfs = NULL;
+    neva_handle_t fat32_h = 0;
+    neva_handle_t ext4_h = 0;
+    {
+        extern IVfs* fat32_mount(IBlockDevice* block_dev);
+        extern IVfs* ext4_mount(IBlockDevice* block_dev);
+
+        // Try up to 2 block devices
+        for (int dev_idx = 0; dev_idx < 2; dev_idx++) {
+            IBlockDevice* blk = (dev_idx == 0)
+                ? virtio_blk_init() : virtio_blk_init_nth(1);
+            if (!blk) break;
+            handle_register(&blk->base);
+
+            // Try FAT32 first
+            if (!fat_vfs) {
+                fat_vfs = fat32_mount(blk);
+                if (fat_vfs) {
+                    fat32_h = handle_register(&fat_vfs->base);
+                    LOG_INFO0("fat32: mounted.\n");
+                    continue;
+                }
+            }
+
+            // Try ext4
+            if (!ext4_vfs) {
+                ext4_vfs = ext4_mount(blk);
+                if (ext4_vfs) {
+                    ext4_h = handle_register(&ext4_vfs->base);
+                    LOG_INFO0("ext4: mounted.\n");
+                    continue;
+                }
+            }
+        }
+
+        if (!fat_vfs) LOG_INFO0("fat32: no valid filesystem found.\n");
+        if (!ext4_vfs) LOG_INFO0("ext4: no valid filesystem found.\n");
+    }
+
+    // 2f. Create unified mount VFS
+    IVfs* mountvfs = mountvfs_init();
+    mountvfs_add(mountvfs, "bin", ramfs_vfs, ramfs_h);
+    if (fat_vfs) mountvfs_add(mountvfs, "mnt/sd", fat_vfs, fat32_h);
+    if (ext4_vfs) mountvfs_add(mountvfs, "mnt/ext4", ext4_vfs, ext4_h);
+    neva_handle_t mountvfs_h = handle_register(&mountvfs->base);
+    register_vfs_handle(mountvfs_h);
+    LOG_INFO0("mount vfs: initialized.\n");
+
+    // 2f-2. Initialize devfs and mount at /dev
+    IVfs* devfs = devfs_init();
+    neva_handle_t devfs_h = handle_register(&devfs->base);
+    devfs_add(devfs, "console", "console", DEVFS_TYPE_CHAR);
+    devfs_add(devfs, "kmsg",    "kmsg",    DEVFS_TYPE_MISC);
+    mountvfs_add(mountvfs, "dev", devfs, devfs_h);
+    LOG_INFO0("devfs: initialized.\n");
+
+    // 2g. Initialize nameserver and register built-in services
+    ns_init();
+    ns_register("console", &g_console->base, HANDLE_RIGHT_ALL, 0);
+    ns_register("vfs", &mountvfs->base, HANDLE_RIGHT_ALL, 0);
+    ns_register("ramfs", handle_resolve(ramfs_h), HANDLE_RIGHT_ALL, 0);
+    ns_register("system", handle_resolve(3), HANDLE_RIGHT_ALL, 0);
+    if (fat_vfs) ns_register("fat32", &fat_vfs->base, HANDLE_RIGHT_ALL, 0);
+    if (ext4_vfs) ns_register("ext4", &ext4_vfs->base, HANDLE_RIGHT_ALL, 0);
+
+    // 2g-1. Register kmsg device in nameserver
+    {
+        extern uint32_t kmsg_file_open(void);
+        // Create a persistent kmsg reader and register it
+        // We register the object directly — kmsg_file_open creates a fresh instance
+        // For the nameserver entry, we need a stable object. Create one now.
+        uint32_t kmsg_h = kmsg_file_open();
+        if (kmsg_h) {
+            extern NevaObject* handle_resolve(uint32_t handle);
+            ns_register("kmsg", handle_resolve(kmsg_h), HANDLE_RIGHT_ALL, 0);
+        }
+    }
+    LOG_INFO0("nameserver: initialized.\n");
+
+    // 2h. Initialize virtio-gpu (framebuffer display)
+    extern void virtio_gpu_init(void);
+    virtio_gpu_init();
+
+    // 2h-2. Initialize virtio-input (keyboard + mouse)
+    extern void virtio_input_init(void);
+    virtio_input_init();
+
+    // 2h-3. Initialize virtio-console (serial port over virtio)
+    extern IConsole* virtio_console_init(void);
+    IConsole* virtio_con = virtio_console_init();
+    if (virtio_con) {
+        ns_register("virtio-console", &virtio_con->base, HANDLE_RIGHT_ALL, 0);
+    }
+
+    // 2h-4. Initialize virtio-net (network interface)
+    extern INetDevice* virtio_net_init(void);
+    INetDevice* net_dev = virtio_net_init();
+    if (net_dev) {
+        ns_register("net0", &net_dev->base, HANDLE_RIGHT_ALL, 0);
+        devfs_add(devfs, "net0", "net0", DEVFS_TYPE_NET);
+    }
+
+    // 2i. Initialize framebuffer console and multi-console
+    extern IConsole* fb_console_init(void);
+    extern IConsole* multi_console_init(IConsole* uart, IConsole* fb);
+    IConsole* fb_console = fb_console_init();
+    if (fb_console) {
+        IConsole* uart = g_console;
+        g_console = multi_console_init(uart, fb_console);
+
+        // Update handle 1 so user-space RPC reaches the multi-console
+        // (was registered with UART earlier; now forwards to UART + FB)
+        extern void handle_replace(uint32_t handle, NevaObject* obj);
+        handle_replace(1, &g_console->base);
+    }
+
+    // 3. Spawn nameserver (userspace IPC-based service registry) before init
+    // The kernel-internal nameserver is already populated with bootstrap services.
+    // The userspace nameserver can extend this with dynamic registrations.
+    task_spawn_ext("nameserv", NULL, 0);
+
+    // 3b. Spawn init process (user-space shell) from ramfs
+    task_spawn_ext("init", NULL, 0);
+
+    // 3b. Boot secondary CPUs (after all kernel init is complete)
+    // Enable SMP-safe locking just before secondaries start running kernel code
+    pmm_enable_smp();
+    smp_boot_secondaries(&hw);
+
+    // 4. Hand off control to the Scheduler
+    scheduler_start();
+
+    // Never reached
+    while(1);
+
+}

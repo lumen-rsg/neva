@@ -1,0 +1,627 @@
+//
+// Created by cv2 on 21.04.2026.
+//
+// ARM64 MMU implementation — 4-level page table management.
+// Provides identity mapping for kernel, per-process address spaces for user.
+// Uses 4 KB granule with 48-bit virtual addresses (4 × 9-bit + 12-bit).
+//
+
+#include "mmu.h"
+#include "pmm.h"
+#include "debug.h"
+#include <stdint.h>
+#include <stddef.h>
+
+// ============================================================================
+// MAIR_EL1 Configuration
+// ============================================================================
+
+// Attribute encoding for MAIR_EL1 (each attribute is 8 bits):
+//   attr[0] = 0x00 → Device-nGnRnE
+//   attr[1] = 0xFF → Normal Write-Back Read-Allocate Write-Allocate
+//   attr[2] = 0x44 → Normal Non-Cacheable
+//   attr[3] = 0xFF → Normal WB (alias for future use)
+
+#define MAIR_EL1_VALUE \
+    ((0x00ULL << 0)  |  \
+     (0xFFULL << 8)  |  \
+     (0x44ULL << 16) |  \
+     (0xFFULL << 24))
+
+// ============================================================================
+// TCR_EL1 Configuration
+// ============================================================================
+
+// 48-bit VA, 4 KB granule, Inner Shareable, Write-Back cacheable walks
+// T0SZ=16 (2^48 user VA), T1SZ=16 (kernel VA)
+// TG0=4KB, TG1=4KB, IPS=64GB (PA size 36 bits)
+#define TCR_EL1_VALUE \
+    ((16ULL)          |  /* T0SZ */       \
+     (16ULL << 16)    |  /* T1SZ */       \
+     (1ULL << 8)      |  /* IRGN0: WB */  \
+     (1ULL << 10)     |  /* ORGN0: WB */  \
+     (3ULL << 12)     |  /* SH0: Inner */ \
+     (1ULL << 24)     |  /* IRGN1: WB */  \
+     (1ULL << 26)     |  /* ORGN1: WB */  \
+     (3ULL << 28)     |  /* SH1: Inner */ \
+     (0ULL << 14)     |  /* TG0: 4KB */   \
+     (2ULL << 30)     |  /* TG1: 4KB */   \
+     (5ULL << 32))       /* IPS: 64 GB */
+
+// ============================================================================
+// Internal State
+// ============================================================================
+
+static AddressSpace kernel_as = { 0 };
+static uint64_t next_asid = 1;
+
+// ============================================================================
+// Page Table Helpers
+// ============================================================================
+
+static inline unsigned int pgd_index(uintptr_t vaddr) {
+    return (vaddr >> MMU_PGD_SHIFT) & 0x1FF;
+}
+static inline unsigned int pud_index(uintptr_t vaddr) {
+    return (vaddr >> MMU_PUD_SHIFT) & 0x1FF;
+}
+static inline unsigned int pmd_index(uintptr_t vaddr) {
+    return (vaddr >> MMU_PMD_SHIFT) & 0x1FF;
+}
+static inline unsigned int pte_index(uintptr_t vaddr) {
+    return (vaddr >> MMU_PTE_SHIFT) & 0x1FF;
+}
+
+static inline int is_table(uint64_t pte) {
+    return (pte & PTE_VALID) && (pte & PTE_TABLE);
+}
+
+static inline uintptr_t pte_to_paddr(uint64_t pte) {
+    return pte & ((1ULL << 48) - 1) & ~((1ULL << 12) - 1);
+}
+
+static inline uint64_t make_table_entry(uintptr_t paddr) {
+    return PTE_VALID | PTE_TABLE | paddr;
+}
+
+static inline uint64_t make_page_entry(uintptr_t paddr, uint64_t flags) {
+    // ARMv8-A spec: level 3 page descriptors MUST have bit[1]=1
+    // Without it, the entry is "reserved" and causes a translation fault.
+    return flags | paddr | PTE_TABLE;
+}
+
+// Allocate a zeroed page table (4 KB = 512 entries)
+static uint64_t* alloc_table(void) {
+    uintptr_t paddr = pmm_alloc_page();
+    if (paddr == 0) return NULL;
+
+    uint64_t* table = (uint64_t*)paddr;
+    for (int i = 0; i < MMU_PTE_PER_TABLE; i++) {
+        table[i] = 0;
+    }
+    return table;
+}
+
+// ============================================================================
+// Page Table Walking
+// ============================================================================
+
+// Walk the 4-level page table. If `alloc` is true, allocate missing levels.
+// Returns pointer to the leaf PTE, or NULL on failure.
+static uint64_t* walk_table(uint64_t* pgd, uintptr_t vaddr, int alloc) {
+    // Level 0: PGD → PUD
+    uint64_t pte0 = pgd[pgd_index(vaddr)];
+    uint64_t* pud;
+    if (is_table(pte0)) {
+        pud = (uint64_t*)pte_to_paddr(pte0);
+    } else if (pte0 == 0 && alloc) {
+        pud = alloc_table();
+        if (!pud) return NULL;
+        pgd[pgd_index(vaddr)] = make_table_entry((uintptr_t)pud);
+    } else {
+        return NULL;
+    }
+
+    // Level 1: PUD → PMD
+    uint64_t pte1 = pud[pud_index(vaddr)];
+    uint64_t* pmd;
+    if (is_table(pte1)) {
+        pmd = (uint64_t*)pte_to_paddr(pte1);
+    } else if (pte1 == 0 && alloc) {
+        pmd = alloc_table();
+        if (!pmd) return NULL;
+        pud[pud_index(vaddr)] = make_table_entry((uintptr_t)pmd);
+    } else {
+        return NULL;
+    }
+
+    // Level 2: PMD → PTE table
+    uint64_t pte2 = pmd[pmd_index(vaddr)];
+    uint64_t* pte_table;
+    if (is_table(pte2)) {
+        pte_table = (uint64_t*)pte_to_paddr(pte2);
+    } else if (pte2 == 0 && alloc) {
+        pte_table = alloc_table();
+        if (!pte_table) return NULL;
+        pmd[pmd_index(vaddr)] = make_table_entry((uintptr_t)pte_table);
+    } else {
+        return NULL;
+    }
+
+    // Level 3: leaf PTE
+    return &pte_table[pte_index(vaddr)];
+}
+
+// ============================================================================
+// Public API: Mapping
+// ============================================================================
+
+int mmu_map_page(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr, uint64_t flags) {
+    if (!as || !as->pgd) return -1;
+    if ((vaddr & (MMU_PAGE_SIZE - 1)) != 0) return -1;
+    if ((paddr & (MMU_PAGE_SIZE - 1)) != 0) return -1;
+
+    uint64_t* pte = walk_table(as->pgd, vaddr, 1);
+    if (!pte) return -1;
+
+    if (*pte & PTE_VALID) {
+        LOG_WARN0("mmu_map_page: already mapped\n");
+        return -1;
+    }
+
+    *pte = make_page_entry(paddr, flags);
+    return 0;
+}
+
+int mmu_remap_page(AddressSpace* as, uintptr_t vaddr, uint64_t flags) {
+    if (!as || !as->pgd) return -1;
+
+    uint64_t* pte = walk_table(as->pgd, vaddr, 0);
+    if (!pte || !(*pte & PTE_VALID)) return -1;
+
+    uintptr_t paddr = pte_to_paddr(*pte);
+    *pte = make_page_entry(paddr, flags);
+
+    // Flush stale TLB entry for this page
+    mmu_tlb_invalidate_page(vaddr);
+    return 0;
+}
+
+uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr) {
+    if (!as || !as->pgd) return 0;
+
+    uint64_t* pte = walk_table(as->pgd, vaddr, 0);
+    if (!pte || !(*pte & PTE_VALID)) return 0;
+
+    uintptr_t paddr = pte_to_paddr(*pte);
+    *pte = 0;
+    mmu_tlb_invalidate_page(vaddr);
+    return paddr;
+}
+
+uintptr_t mmu_get_physical(AddressSpace* as, uintptr_t vaddr) {
+    if (!as || !as->pgd) return 0;
+
+    uint64_t* pte = walk_table(as->pgd, vaddr, 0);
+    if (!pte || !(*pte & PTE_VALID)) return 0;
+
+    return pte_to_paddr(*pte);
+}
+
+int mmu_map_range(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr,
+                  size_t num_pages, uint64_t flags) {
+    for (size_t i = 0; i < num_pages; i++) {
+        int rc = mmu_map_page(as, vaddr + i * MMU_PAGE_SIZE,
+                              paddr + i * MMU_PAGE_SIZE, flags);
+        if (rc < 0) return rc;
+    }
+    return 0;
+}
+
+int mmu_identity_map(AddressSpace* as, uintptr_t start, uintptr_t end, uint64_t flags) {
+    uintptr_t vstart = start & ~((uintptr_t)MMU_PAGE_SIZE - 1);
+    uintptr_t vend   = (end + MMU_PAGE_SIZE - 1) & ~((uintptr_t)MMU_PAGE_SIZE - 1);
+    size_t num_pages = (vend - vstart) / MMU_PAGE_SIZE;
+
+    return mmu_map_range(as, vstart, vstart, num_pages, flags);
+}
+
+// ============================================================================
+// Address Space Management
+// ============================================================================
+
+AddressSpace* mmu_create_address_space(void) {
+    extern void* kmalloc(size_t size);
+
+    AddressSpace* as = (AddressSpace*)kmalloc(sizeof(AddressSpace));
+    if (!as) return NULL;
+
+    as->pgd = alloc_table();
+    if (!as->pgd) return NULL;
+
+    as->asid = next_asid++;
+    as->user_base = 0;
+    as->user_size = 0;
+
+    return as;
+}
+
+void mmu_copy_kernel_mapping(AddressSpace* dest) {
+    if (!dest || !dest->pgd) return;
+
+    AddressSpace* kern = mmu_kernel_address_space();
+
+    // Deep-copy PGD[0] page tables, filtering to keep only kernel entries
+    // (those without PTE_USER bit).  This ensures user mappings from one
+    // process don't leak into another.
+
+    for (int i = 0; i < MMU_PTE_PER_TABLE; i++) {
+        uint64_t entry = kern->pgd[i];
+        if (!is_table(entry)) continue;
+
+        if (i == 0) {
+            // PGD[0] covers 0x0000000000000000 – 0x0000007FFFFFFFFF.
+            // Deep-copy the page table chain so user mappings are isolated.
+            // Keep only kernel entries (device MMIO + kernel RAM).
+            uint64_t* kern_pud = (uint64_t*)pte_to_paddr(entry);
+            uint64_t* new_pud = alloc_table();
+            if (!new_pud) continue;
+
+            for (int j = 0; j < MMU_PTE_PER_TABLE; j++) {
+                if (!is_table(kern_pud[j])) {
+                    new_pud[j] = 0;
+                    continue;
+                }
+
+                uint64_t* kern_pmd = (uint64_t*)pte_to_paddr(kern_pud[j]);
+                uint64_t* new_pmd = alloc_table();
+                if (!new_pmd) continue;
+                int pmd_has_entries = 0;
+
+                for (int k = 0; k < MMU_PTE_PER_TABLE; k++) {
+                    if (!is_table(kern_pmd[k])) {
+                        new_pmd[k] = 0;
+                        continue;
+                    }
+
+                    uint64_t* kern_pte = (uint64_t*)pte_to_paddr(kern_pmd[k]);
+                    uint64_t* new_pte = alloc_table();
+                    if (!new_pte) continue;
+                    int pte_has_entries = 0;
+
+                    for (int l = 0; l < MMU_PTE_PER_TABLE; l++) {
+                        if (!(kern_pte[l] & PTE_VALID)) {
+                            new_pte[l] = 0;
+                            continue;
+                        }
+                        // Keep kernel entries (no PTE_USER); skip user entries
+                        if (!(kern_pte[l] & PTE_USER)) {
+                            new_pte[l] = kern_pte[l];
+                            pte_has_entries = 1;
+                        } else {
+                            new_pte[l] = 0;
+                        }
+                    }
+                    if (pte_has_entries) {
+                        new_pmd[k] = make_table_entry((uintptr_t)new_pte);
+                        pmd_has_entries = 1;
+                    } else {
+                        // No entries — free the empty PTE table
+                        pmm_free_page((uintptr_t)new_pte);
+                        new_pmd[k] = 0;
+                    }
+                }
+                if (pmd_has_entries) {
+                    new_pud[j] = make_table_entry((uintptr_t)new_pmd);
+                } else {
+                    pmm_free_page((uintptr_t)new_pmd);
+                    new_pud[j] = 0;
+                }
+            }
+            dest->pgd[i] = make_table_entry((uintptr_t)new_pud);
+        } else {
+            // PGD[1+] — pure kernel, share directly
+            dest->pgd[i] = entry;
+        }
+    }
+}
+
+void mmu_destroy_address_space(AddressSpace* as) {
+    if (!as) return;
+    if (as->pgd) {
+        pmm_free_page((uintptr_t)as->pgd);
+    }
+}
+
+// ============================================================================
+// Fork: Eager-copy all user pages from parent to child
+// ============================================================================
+
+// Walk parent's page tables and copy every user-mapped page into child.
+// The child's address space must already have kernel mappings (via
+// mmu_copy_kernel_mapping).  On failure (OOM), returns -1.  The caller
+// is responsible for tearing down the child's partial address space.
+int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent) {
+    if (!child || !child->pgd || !parent || !parent->pgd) return -1;
+
+    for (int pgd_i = 0; pgd_i < MMU_PTE_PER_TABLE; pgd_i++) {
+        uint64_t pgd_entry = parent->pgd[pgd_i];
+        if (!is_table(pgd_entry)) continue;
+
+        uint64_t* pud = (uint64_t*)pte_to_paddr(pgd_entry);
+        for (int pud_i = 0; pud_i < MMU_PTE_PER_TABLE; pud_i++) {
+            if (!is_table(pud[pud_i])) continue;
+            uint64_t* pmd = (uint64_t*)pte_to_paddr(pud[pud_i]);
+
+            for (int pmd_i = 0; pmd_i < MMU_PTE_PER_TABLE; pmd_i++) {
+                if (!is_table(pmd[pmd_i])) continue;
+                uint64_t* pte_table = (uint64_t*)pte_to_paddr(pmd[pmd_i]);
+
+                for (int pte_i = 0; pte_i < MMU_PTE_PER_TABLE; pte_i++) {
+                    uint64_t pte = pte_table[pte_i];
+                    if (!(pte & PTE_VALID)) continue;
+                    if (!(pte & PTE_USER)) continue;  // Skip kernel entries
+
+                    // Reconstruct virtual address
+                    uintptr_t vaddr = ((uintptr_t)pgd_i << MMU_PGD_SHIFT) |
+                                      ((uintptr_t)pud_i << MMU_PUD_SHIFT) |
+                                      ((uintptr_t)pmd_i << MMU_PMD_SHIFT) |
+                                      ((uintptr_t)pte_i << MMU_PTE_SHIFT);
+
+                    // Extract flags (everything except the physical address)
+                    uint64_t flags = pte & ~0x0000FFFFFFFFF000ULL;
+
+                    // Allocate new physical page and copy contents
+                    uintptr_t src_paddr = pte_to_paddr(pte);
+                    uintptr_t new_page = pmm_alloc_page();
+                    if (new_page == 0) return -1;
+
+                    // Copy page data
+                    uint8_t* src = (uint8_t*)src_paddr;
+                    uint8_t* dst = (uint8_t*)new_page;
+                    for (size_t i = 0; i < MMU_PAGE_SIZE; i++) {
+                        dst[i] = src[i];
+                    }
+
+                    // Map in child address space
+                    if (mmu_map_page(child, vaddr, new_page, flags) < 0) {
+                        pmm_free_page(new_page);
+                        return -1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+// Free user-mapped physical pages in the lower half of the address space.
+//
+// Because PGD[0] is shared with the kernel (both kernel RAM at 0x40000000
+// and user code at 0x10000 fall in the same 512 GB region), the PUD/PMD/PTE
+// tables under PGD[0] are shared. We must NOT free those shared tables.
+// Instead, we walk the shared tables and free only the physical pages mapped
+// at user VAs (below the kernel's RAM base), then clear those PTE entries.
+//
+// For PGD entries that are NOT shared (user-only), we free the entire subtree.
+void mmu_destroy_user_mapping(AddressSpace* as) {
+    if (!as || !as->pgd) return;
+
+    AddressSpace* kern = mmu_kernel_address_space();
+    uintptr_t ram_base = 0x40000000UL; // Kernel RAM start — user VA boundary
+
+    for (int pgd_i = 0; pgd_i < MMU_PTE_PER_TABLE; pgd_i++) {
+        uint64_t pgd_entry = as->pgd[pgd_i];
+        if (!is_table(pgd_entry)) continue;
+
+        int shared = (pgd_entry == kern->pgd[pgd_i]);
+
+        uint64_t* pud = (uint64_t*)pte_to_paddr(pgd_entry);
+
+        for (int pud_i = 0; pud_i < MMU_PTE_PER_TABLE; pud_i++) {
+            if (!is_table(pud[pud_i])) continue;
+            uint64_t* pmd = (uint64_t*)pte_to_paddr(pud[pud_i]);
+
+            for (int pmd_i = 0; pmd_i < MMU_PTE_PER_TABLE; pmd_i++) {
+                if (!is_table(pmd[pmd_i])) continue;
+                uint64_t* pte_table = (uint64_t*)pte_to_paddr(pmd[pmd_i]);
+
+                for (int pte_i = 0; pte_i < MMU_PTE_PER_TABLE; pte_i++) {
+                    if (!(pte_table[pte_i] & PTE_VALID)) continue;
+
+                    // Compute the VA of this PTE
+                    uintptr_t va = ((uintptr_t)pgd_i << MMU_PGD_SHIFT) |
+                                   ((uintptr_t)pud_i << MMU_PUD_SHIFT) |
+                                   ((uintptr_t)pmd_i << MMU_PMD_SHIFT) |
+                                   ((uintptr_t)pte_i << MMU_PTE_SHIFT);
+
+                    // Only free pages in user VA space (below kernel RAM)
+                    if (va < ram_base) {
+                        uintptr_t paddr = pte_to_paddr(pte_table[pte_i]);
+                        pmm_free_page(paddr);
+                        pte_table[pte_i] = 0; // Clear the entry
+                    }
+                }
+
+                // For non-shared subtrees, free the PTE table page
+                if (!shared) pmm_free_page((uintptr_t)pte_table);
+            }
+            if (!shared) pmm_free_page((uintptr_t)pmd);
+        }
+        if (!shared) {
+            pmm_free_page((uintptr_t)pud);
+            as->pgd[pgd_i] = 0;
+        }
+    }
+
+    // Flush stale TLB entries for user VAs
+    mmu_tlb_invalidate_all();
+}
+
+// ============================================================================
+// TLB Maintenance
+// ============================================================================
+
+void mmu_tlb_invalidate_all(void) {
+    __asm__ volatile(
+        "tlbi vmalle1is\n"   // Invalidate all non-global TLB entries (EL1, inner shareable)
+        "dsb ish\n"          // Data Synchronization Barrier (inner shareable)
+        "isb\n"              // Instruction Synchronization Barrier
+    ::: "memory");
+}
+
+void mmu_tlb_invalidate_page(uintptr_t vaddr) {
+    uint64_t val = (vaddr >> 12) & 0xFFFFFFFFFFFFULL;
+    __asm__ volatile(
+        "tlbi vaae1is, %0\n"
+        "dsb ish\n"
+        "isb\n"
+    : : "r"(val) : "memory");
+}
+
+void mmu_tlb_invalidate_asid(uint64_t asid) {
+    uint64_t val = asid << 48;
+    __asm__ volatile(
+        "tlbi aside1is, %0\n"
+        "dsb ish\n"
+        "isb\n"
+    : : "r"(val) : "memory");
+}
+
+// ============================================================================
+// MMU Enable
+// ============================================================================
+
+void mmu_enable(AddressSpace* as) {
+    if (!as || !as->pgd) return;
+
+    uint64_t mair  = MAIR_EL1_VALUE;
+    uint64_t tcr   = TCR_EL1_VALUE;
+    uint64_t ttbr0 = ((uint64_t)as->asid << 48) | (uintptr_t)as->pgd;
+    uint64_t ttbr1 = ((uint64_t)as->asid << 48) | (uintptr_t)as->pgd;
+
+    // All MMU configuration in a single asm block to prevent the compiler
+    // from inserting memory accesses between system register writes.
+    uint64_t sctlr;
+    __asm__ volatile(
+        // 1. Configure memory attributes
+        "msr mair_el1, %[mair]\n"
+        "isb\n"
+        // 2. Configure translation control
+        "msr tcr_el1, %[tcr]\n"
+        "isb\n"
+        // 3. Set page table roots
+        "msr ttbr0_el1, %[ttbr0]\n"
+        "isb\n"
+        "msr ttbr1_el1, %[ttbr1]\n"
+        "isb\n"
+        // 4. Flush stale TLB entries
+        "tlbi vmalle1is\n"
+        "dsb ish\n"
+        "isb\n"
+        // 5. Enable MMU + caches (read-modify-write to preserve SPAN etc.)
+        "mrs %[sctlr], sctlr_el1\n"
+        "orr %[sctlr], %[sctlr], %[mmu_bits]\n"
+        "msr sctlr_el1, %[sctlr]\n"
+        "isb\n"
+        : [sctlr] "=r"(sctlr)
+        : [mair] "r"(mair), [tcr] "r"(tcr),
+          [ttbr0] "r"(ttbr0), [ttbr1] "r"(ttbr1),
+          [mmu_bits] "r"((uint64_t)((1ULL << 0) | (1ULL << 2) | (1ULL << 12)))
+        : "memory"
+    );
+}
+
+// Enable MMU on a secondary CPU using the shared kernel page tables.
+// Called after PSCI secondary CPU entry, with MMU still off.
+void mmu_enable_secondary(void) {
+    AddressSpace* as = &kernel_as;
+    uint64_t mair  = MAIR_EL1_VALUE;
+    uint64_t tcr   = TCR_EL1_VALUE;
+    uint64_t ttbr0 = ((uint64_t)as->asid << 48) | (uintptr_t)as->pgd;
+    uint64_t ttbr1 = ((uint64_t)as->asid << 48) | (uintptr_t)as->pgd;
+
+    uint64_t sctlr;
+    __asm__ volatile(
+        "msr mair_el1, %[mair]\n"
+        "isb\n"
+        "msr tcr_el1, %[tcr]\n"
+        "isb\n"
+        "msr ttbr0_el1, %[ttbr0]\n"
+        "isb\n"
+        "msr ttbr1_el1, %[ttbr1]\n"
+        "isb\n"
+        "tlbi vmalle1is\n"
+        "dsb ish\n"
+        "isb\n"
+        "mrs %[sctlr], sctlr_el1\n"
+        "orr %[sctlr], %[sctlr], %[mmu_bits]\n"
+        "msr sctlr_el1, %[sctlr]\n"
+        "isb\n"
+        : [sctlr] "=r"(sctlr)
+        : [mair] "r"(mair), [tcr] "r"(tcr),
+          [ttbr0] "r"(ttbr0), [ttbr1] "r"(ttbr1),
+          [mmu_bits] "r"((uint64_t)((1ULL << 0) | (1ULL << 2) | (1ULL << 12)))
+        : "memory"
+    );
+}
+
+AddressSpace* mmu_kernel_address_space(void) {
+    return &kernel_as;
+}
+
+// ============================================================================
+// Initialization
+// ============================================================================
+
+void mmu_init(uintptr_t ram_base, size_t ram_size) {
+    // Allocate the kernel PGD
+    kernel_as.pgd = alloc_table();
+    if (!kernel_as.pgd) {
+        LOG_ERROR0("MMU: Failed to allocate kernel PGD.\n");
+        return;
+    }
+
+    kernel_as.asid = 0;
+    kernel_as.user_base = 0;
+    kernel_as.user_size = 0;
+
+    // Identity-map RAM as kernel-only (RWX initially, tightened below).
+    mmu_identity_map(&kernel_as, ram_base, ram_base + ram_size, PTE_KERNEL_EXEC);
+
+    // Harden: remap kernel .text as read-only + executable, .rodata as read-only.
+    extern char __text_end[];
+    extern char __rodata_end[];
+    uintptr_t text_end_page = ((uintptr_t)__text_end + 0xFFFULL) & ~0xFFFULL;
+    uintptr_t rodata_end_page = ((uintptr_t)__rodata_end + 0xFFFULL) & ~0xFFFULL;
+
+    if (text_end_page > ram_base) {
+        for (uintptr_t va = ram_base; va < text_end_page; va += MMU_PAGE_SIZE) {
+            mmu_remap_page(&kernel_as, va, PTE_KERNEL_RX);
+        }
+    }
+    if (rodata_end_page > text_end_page) {
+        for (uintptr_t va = text_end_page; va < rodata_end_page; va += MMU_PAGE_SIZE) {
+            mmu_remap_page(&kernel_as, va, PTE_KERNEL_RO);
+        }
+    }
+
+    // Map device MMIO regions with device attributes (kernel-only).
+    // UART0: 0x09000000
+    mmu_identity_map(&kernel_as, 0x09000000UL, 0x09001000UL, PTE_DEVICE);
+    // GICv3 Distributor: 0x08000000
+    mmu_identity_map(&kernel_as, 0x08000000UL, 0x08010000UL, PTE_DEVICE);
+    // GICv3 Redistributor: 0x080A0000 - 0x08120000 (4 CPUs * 128KB)
+    mmu_identity_map(&kernel_as, 0x080A0000UL, 0x08120000UL, PTE_DEVICE);
+    // Virtio-MMIO: 0x0A000000 (transports 0-31, 16KB)
+    mmu_identity_map(&kernel_as, 0x0A000000UL, 0x0A004000UL, PTE_DEVICE);
+
+    LOG_INFO0("MMU: Kernel page tables created.\n");
+    LOG_INFO_U("  RAM identity-mapped: ", ram_size);
+    LOG_INFO0(" bytes\n");
+
+    // Enable the MMU
+    mmu_enable(&kernel_as);
+
+    LOG_INFO0("MMU: Enabled (identity mapping, caches on).\n");
+}

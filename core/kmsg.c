@@ -1,0 +1,197 @@
+#include "kmsg.h"
+#include "spinlock.h"
+#include "console.h"
+#include <stddef.h>
+
+// Log levels (must match debug.h LogLevel values)
+#define KMSG_LEVEL_DEBUG 0
+#define KMSG_LEVEL_INFO  1
+#define KMSG_LEVEL_WARN  2
+#define KMSG_LEVEL_ERROR 3
+
+#define KMSG_RING_SIZE 16384  // 16 KB
+
+static struct {
+    char     ring[KMSG_RING_SIZE];
+    uint32_t head;            // Next write position (wraps)
+    uint32_t total_written;   // Monotonically increasing byte count
+    SpinLock lock;
+    int      initialized;
+} g_kmsg;
+
+// Console for dual-output
+extern IConsole* g_console;
+
+// Read the ARM generic timer counter directly. This is a free-running
+// 64-bit counter that starts at power-on, independent of timer IRQs.
+static inline uint64_t read_cntpct(void) {
+    uint64_t val;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(val));
+    return val;
+}
+
+// Timer frequency — 62.5 MHz on QEMU virt. We read it once from the
+// system register (CNTFRQ_EL0) during init.
+static uint32_t g_timer_freq_khz;  // frequency in kHz (to avoid 64-bit division)
+
+// Convert raw counter ticks to milliseconds.
+static uint32_t ticks_to_ms(uint64_t ticks) {
+    if (g_timer_freq_khz == 0) return 0;
+    // ticks / (freq_hz / 1000) = ticks / freq_khz = ms
+    // Do the division in 32-bit since freq_khz fits in 32 bits.
+    uint32_t freq_khz = g_timer_freq_khz;
+    return (uint32_t)(ticks / freq_khz);
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+// Write a single byte into the ring buffer at the current head position.
+// Caller must hold the lock.
+static void ring_putc(char c) {
+    g_kmsg.ring[g_kmsg.head] = c;
+    g_kmsg.head = (g_kmsg.head + 1) % KMSG_RING_SIZE;
+    g_kmsg.total_written++;
+}
+
+// Write a string into the ring buffer. Returns the number of bytes written.
+static size_t ring_write(const char* s, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        ring_putc(s[i]);
+    }
+    return len;
+}
+
+// Format an unsigned 32-bit value as decimal into buf.
+// Returns number of characters written.
+static int fmt_u32(char* buf, uint32_t val) {
+    char tmp[10];
+    int pos = 0;
+    if (val == 0) {
+        buf[0] = '0';
+        return 1;
+    }
+    while (val > 0) {
+        tmp[pos++] = '0' + (val % 10);
+        val /= 10;
+    }
+    for (int i = pos - 1; i >= 0; i--) {
+        buf[pos - 1 - i] = tmp[i];
+    }
+    return pos;
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+void kmsg_init(void) {
+    spinlock_init(&g_kmsg.lock);
+    g_kmsg.head = 0;
+    g_kmsg.total_written = 0;
+    g_kmsg.initialized = 1;
+
+    // Read timer frequency from the system register (written by firmware/QEMU)
+    {
+        uint64_t freq;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        g_timer_freq_khz = (uint32_t)(freq / 1000);
+    }
+
+    // Zero the ring for clean reads
+    for (int i = 0; i < KMSG_RING_SIZE; i++) {
+        g_kmsg.ring[i] = 0;
+    }
+}
+
+void kmsg_write(int level, const char* msg) {
+    (void)level;  // Level tag is already embedded in the message by LOG macros
+    if (!g_kmsg.initialized) {
+        // Before init — output to console only if available
+        if (g_console) console_print(g_console, msg);
+        return;
+    }
+
+    // Format the timestamp prefix: [SSSSS.mmm]
+    // Uses the hardware cycle counter (CNTPCT_EL0), which runs from power-on.
+    char prefix[16];
+    int ppos = 0;
+    {
+        uint32_t ms = ticks_to_ms(read_cntpct());
+        uint32_t secs = ms / 1000;
+        uint32_t frac = ms % 1000;
+
+        prefix[ppos++] = '[';
+        ppos += fmt_u32(&prefix[ppos], secs);
+        prefix[ppos++] = '.';
+        // Zero-pad milliseconds to 3 digits
+        if (frac < 100) prefix[ppos++] = '0';
+        if (frac < 10)  prefix[ppos++] = '0';
+        ppos += fmt_u32(&prefix[ppos], frac);
+        prefix[ppos++] = ']';
+        prefix[ppos++] = ' ';
+    }
+
+    // Measure message length
+    size_t msg_len = 0;
+    while (msg[msg_len]) msg_len++;
+
+    // Write to ring buffer under lock
+    uint64_t flags = spinlock_acquire_irqsave(&g_kmsg.lock);
+    ring_write(prefix, (size_t)ppos);
+    ring_write(msg, msg_len);
+    spinlock_release(&g_kmsg.lock);
+    spinlock_irq_restore(flags);
+
+    // Console output (outside lock to avoid lock ordering issues)
+    if (g_console) {
+        console_print(g_console, prefix);
+        console_print(g_console, msg);
+    }
+}
+
+size_t kmsg_read(char* buf, size_t bufsize, size_t offset) {
+    if (!g_kmsg.initialized || bufsize == 0) return 0;
+
+    // Hold the lock to get a consistent snapshot of head and total_written,
+    // and to prevent concurrent writes from tearing our reads.
+    uint64_t flags = spinlock_acquire_irqsave(&g_kmsg.lock);
+
+    // Clamp offset to the oldest available data
+    if (g_kmsg.total_written > KMSG_RING_SIZE) {
+        size_t oldest = g_kmsg.total_written - KMSG_RING_SIZE;
+        if (offset < oldest) offset = oldest;
+    }
+
+    // Nothing to read if offset is at or past the write head
+    if (offset >= g_kmsg.total_written) {
+        spinlock_release(&g_kmsg.lock);
+        spinlock_irq_restore(flags);
+        return 0;
+    }
+
+    // Calculate how many bytes we can read
+    size_t available = g_kmsg.total_written - offset;
+    size_t to_read = (bufsize < available) ? bufsize : available;
+
+    // Copy from ring buffer
+    uint32_t start = (uint32_t)(offset % KMSG_RING_SIZE);
+    for (size_t i = 0; i < to_read; i++) {
+        buf[i] = g_kmsg.ring[(start + (uint32_t)i) % KMSG_RING_SIZE];
+    }
+
+    spinlock_release(&g_kmsg.lock);
+    spinlock_irq_restore(flags);
+
+    return to_read;
+}
+
+size_t kmsg_total_written(void) {
+    // Read under lock for consistency
+    uint64_t flags = spinlock_acquire_irqsave(&g_kmsg.lock);
+    size_t total = g_kmsg.total_written;
+    spinlock_release(&g_kmsg.lock);
+    spinlock_irq_restore(flags);
+    return total;
+}

@@ -1,0 +1,329 @@
+//
+// Virtio-Input Driver for Neva OS (QEMU virt, ARM64)
+//
+// Interrupt-driven driver for virtio-input (device_id=18).
+// Handles keyboard (EV_KEY) and mouse (EV_REL + buttons).
+// Keyboard characters are buffered in a ring for console getc().
+// Mouse state is accumulated for future GUI use.
+//
+
+#include "input.h"
+#include "debug.h"
+#include "virtio_mmio.h"
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+#include "keymap.h"
+
+extern void* kmalloc(size_t size);
+
+// ============================================================================
+// Driver State
+// ============================================================================
+
+#define VIRTIO_INPUT_QUEUE_SIZE  64
+
+typedef struct {
+    IInputDevice   interface;
+    VirtioTransport vt;
+
+    // Per-descriptor event buffers
+    InputEvent*    event_bufs;
+
+    // Shared input state (pointers to globals)
+    volatile uint32_t* kbd_head_ptr;
+    volatile uint32_t* kbd_tail_ptr;
+    char*              kbd_buf;
+    uint8_t*           shift_state_ptr;
+    uint8_t*           ctrl_state_ptr;
+    uint8_t*           caps_lock_ptr;
+    MouseState*        mouse_ptr;
+} VirtioInputDev;
+
+// Global singleton — accessed by fb_console for getc()
+IInputDevice* g_input_dev;
+
+// Debug counters
+volatile uint32_t g_irq_count;
+volatile uint32_t g_key_count;
+
+// Debug state — store first device's info for diagnostics
+// Non-static: accessed by core/system.c via extern for diagnostics
+VirtioInputDev* g_debug_dev;
+uint32_t g_debug_spi;
+
+// SPI base for virtio interrupts (QEMU virt assigns SPI 48+)
+#define VIRTIO_INPUT_SPI_BASE 48
+
+// ============================================================================
+// Keyboard Event Processing (called from IRQ context)
+// ============================================================================
+
+static void input_process_key(VirtioInputDev* dev, const InputEvent* ev) {
+    uint16_t code = ev->code;
+    uint32_t value = ev->value;  // 1=press, 0=release, 2=repeat
+
+    // Track modifiers
+    if (code == KEY_LEFTSHIFT) {
+        if (value) *dev->shift_state_ptr |= 1; else *dev->shift_state_ptr &= ~1;
+        return;
+    }
+    if (code == KEY_RIGHTSHIFT) {
+        if (value) *dev->shift_state_ptr |= 2; else *dev->shift_state_ptr &= ~2;
+        return;
+    }
+    if (code == KEY_CAPSLOCK && value == 1) {
+        *dev->caps_lock_ptr ^= 1;
+        return;
+    }
+    if (code == KEY_LEFTCTRL) {
+        if (value) *dev->ctrl_state_ptr |= 1; else *dev->ctrl_state_ptr &= ~1;
+        return;
+    }
+
+    // Only produce characters on press or repeat
+    if (value == 0) return;
+    if (code >= KEYMAP_MAX) return;
+
+    int shifted = *dev->shift_state_ptr ||
+                  (*dev->caps_lock_ptr && code >= KEY_A && code <= KEY_Z);
+    char ch = shifted ? keymap_shifted[code] : keymap_unshifted[code];
+    if (ch == 0) return;
+
+    // Ctrl+A-Z → control characters 1-26
+    if (*dev->ctrl_state_ptr && ch >= 'a' && ch <= 'z') ch = ch - 'a' + 1;
+    if (*dev->ctrl_state_ptr && ch >= 'A' && ch <= 'Z') ch = ch - 'A' + 1;
+
+    // Enqueue to shared ring buffer
+    uint32_t tail = *dev->kbd_tail_ptr;
+    uint32_t next_tail = (tail + 1) % KBD_BUF_SIZE;
+    if (next_tail != *dev->kbd_head_ptr) {
+        dev->kbd_buf[tail] = ch;
+        *dev->kbd_tail_ptr = next_tail;
+        g_key_count++;
+    }
+}
+
+// ============================================================================
+// Mouse Event Processing (called from IRQ context)
+// ============================================================================
+
+static void input_process_rel(VirtioInputDev* dev, const InputEvent* ev) {
+    switch (ev->code) {
+    case REL_X:     dev->mouse_ptr->x += (int32_t)ev->value; break;
+    case REL_Y:     dev->mouse_ptr->y += (int32_t)ev->value; break;
+    case REL_WHEEL: dev->mouse_ptr->wheel += (int32_t)ev->value; break;
+    }
+}
+
+static void input_process_btn(VirtioInputDev* dev, const InputEvent* ev) {
+    uint8_t bit = 0;
+    switch (ev->code) {
+    case BTN_LEFT:   bit = 1; break;
+    case BTN_RIGHT:  bit = 2; break;
+    case BTN_MIDDLE: bit = 4; break;
+    default: return;
+    }
+    if (ev->value) dev->mouse_ptr->buttons |= bit;
+    else           dev->mouse_ptr->buttons &= ~bit;
+}
+
+// ============================================================================
+// IRQ Handler
+// ============================================================================
+
+static void virtio_input_irq_handler(uint32_t intid, void* ctx) {
+    (void)intid;
+    VirtioInputDev* dev = (VirtioInputDev*)ctx;
+
+    g_irq_count++;  // Count entry regardless of istatus
+
+    // Check and acknowledge virtio interrupt
+    uint32_t istatus = virtio_interrupt_status(&dev->vt);
+    if (!(istatus & 1)) return;  // Not a used-ring notification
+    virtio_ack_interrupt(&dev->vt);
+
+    // Drain all events from the used ring
+    VirtioTransport* vt = &dev->vt;
+    uint16_t recycled = 0;
+    while (vt->used_idx != vt->used->idx) {
+        uint16_t slot = vt->used_idx % vt->queue_size;
+        uint16_t desc_idx = (uint16_t)vt->used->ring[slot].id;
+        InputEvent* ev = &dev->event_bufs[desc_idx];
+
+        // Route event
+        if (ev->type == EV_KEY) {
+            if (ev->code < BTN_LEFT) {
+                input_process_key(dev, ev);
+            } else {
+                input_process_btn(dev, ev);
+            }
+        } else if (ev->type == EV_REL) {
+            input_process_rel(dev, ev);
+        }
+        // EV_SYN: no action needed
+
+        // Recycle descriptor: re-add to avail ring
+        vt->desc[desc_idx].flags = VRING_DESC_F_WRITE;
+        vt->desc[desc_idx].len = sizeof(InputEvent);
+        vt->avail->ring[vt->avail_idx % vt->queue_size] = desc_idx;
+        vt->avail_idx++;
+        recycled++;
+
+        vt->used_idx++;
+    }
+
+    // Notify device that buffers are available again
+    if (recycled > 0) {
+        __asm__ volatile("dmb ish" ::: "memory");
+        vt->avail->idx = vt->avail_idx;
+        __asm__ volatile("dmb ish" ::: "memory");
+        virtio_write(vt->mmio_base, VIRTIO_MMIO_QUEUE_NOTIFY, vt->queue_sel);
+    }
+}
+
+// ============================================================================
+// Shared input state (all input devices feed into the same buffers)
+// ============================================================================
+
+static volatile uint32_t g_kbd_head;
+static volatile uint32_t g_kbd_tail;
+static char              g_kbd_buf[KBD_BUF_SIZE];
+static uint8_t           g_shift_state;
+static uint8_t           g_ctrl_state;
+static uint8_t           g_caps_lock;
+static MouseState        g_mouse;
+
+// ============================================================================
+// IInputDevice VTable
+// ============================================================================
+
+static char virtio_input_getc(IInputDevice* self) {
+    (void)self;
+    if (g_kbd_head == g_kbd_tail) return 0;
+    char ch = g_kbd_buf[g_kbd_head];
+    g_kbd_head = (g_kbd_head + 1) % KBD_BUF_SIZE;
+    return ch;
+}
+
+static void virtio_input_get_mouse(IInputDevice* self, MouseState* out) {
+    (void)self;
+    *out = g_mouse;
+}
+
+static const IInputDeviceVTable virtio_input_vtable = {
+    .base_vtable = {
+        .rpc = NULL,
+        .get_type = NULL,
+        .destroy = NULL,
+    },
+    .getc = virtio_input_getc,
+    .get_mouse = virtio_input_get_mouse,
+};
+
+// ============================================================================
+// Initialization
+// ============================================================================
+
+// Initialize a single virtio-input device at the given transport.
+// Returns the VirtioInputDev or NULL on failure.
+static VirtioInputDev* init_one_input(VirtioTransport* base_vt) {
+    LOG_INFO0("virtio-input: device found\n");
+
+    if (virtio_device_init(base_vt, VIRTIO_DEVICE_ID_INPUT, 0) < 0) {
+        LOG_ERROR0("virtio-input: device init failed\n");
+        return NULL;
+    }
+
+    // Allocate device struct
+    VirtioInputDev* dev = (VirtioInputDev*)kmalloc(sizeof(VirtioInputDev));
+    if (!dev) return NULL;
+    uint8_t* dp = (uint8_t*)dev;
+    for (size_t i = 0; i < sizeof(VirtioInputDev); i++) dp[i] = 0;
+
+    dev->vt = *base_vt;
+
+    // Point to shared input state
+    dev->kbd_head_ptr = &g_kbd_head;
+    dev->kbd_tail_ptr = &g_kbd_tail;
+    dev->kbd_buf = g_kbd_buf;
+    dev->shift_state_ptr = &g_shift_state;
+    dev->ctrl_state_ptr = &g_ctrl_state;
+    dev->caps_lock_ptr = &g_caps_lock;
+    dev->mouse_ptr = &g_mouse;
+
+    // Setup eventq (queue 0)
+    if (virtio_setup_queue(&dev->vt, 0, VIRTIO_INPUT_QUEUE_SIZE) < 0) {
+        LOG_ERROR0("virtio-input: queue setup failed\n");
+        return NULL;
+    }
+
+    // Allocate event buffers
+    dev->event_bufs = (InputEvent*)kmalloc(dev->vt.queue_size * sizeof(InputEvent));
+    if (!dev->event_bufs) return NULL;
+    uint8_t* ebp = (uint8_t*)dev->event_bufs;
+    for (size_t i = 0; i < (size_t)dev->vt.queue_size * sizeof(InputEvent); i++) ebp[i] = 0;
+
+    // Pre-populate ALL descriptors with device-writable buffers
+    for (uint32_t i = 0; i < dev->vt.queue_size; i++) {
+        dev->vt.desc[i].addr = (uint64_t)(uintptr_t)&dev->event_bufs[i];
+        dev->vt.desc[i].len = sizeof(InputEvent);
+        dev->vt.desc[i].flags = VRING_DESC_F_WRITE;
+        dev->vt.desc[i].next = 0;
+        dev->vt.avail->ring[i] = (uint16_t)i;
+    }
+    dev->vt.avail_idx = (uint16_t)dev->vt.queue_size;
+    __asm__ volatile("dmb ish" ::: "memory");
+    dev->vt.avail->idx = (uint16_t)dev->vt.queue_size;
+    __asm__ volatile("dmb ish" ::: "memory");
+
+    // Enable GIC interrupt + register handler
+    uint32_t spi_id = VIRTIO_INPUT_SPI_BASE + dev->vt.transport_idx;
+    int rc = virtio_register_irq(&dev->vt, VIRTIO_INPUT_SPI_BASE,
+                                  virtio_input_irq_handler, dev);
+    LOG_INFO_U("virtio-input: spi=", spi_id);
+    LOG_INFO_U(" irq_reg=", (uint32_t)rc);
+    LOG_INFO_X(" mmio=", (uint32_t)dev->vt.mmio_base);
+
+    // Store for diagnostics
+    if (!g_debug_dev) {
+        g_debug_dev = dev;
+        g_debug_spi = spi_id;
+    }
+
+    // DRIVER_OK
+    virtio_driver_ok(&dev->vt);
+
+    object_init(&dev->interface.base, (const INevaObjectVTable*)&virtio_input_vtable);
+
+    LOG_INFO0("virtio-input: initialized\n");
+    return dev;
+}
+
+void virtio_input_init(void) {
+    int found = 0;
+    int skip = 0;
+
+    // Scan for all virtio-input devices
+    while (1) {
+        VirtioTransport vt;
+        if (virtio_scan(VIRTIO_DEVICE_ID_INPUT, skip, &vt) < 0) break;
+
+        VirtioInputDev* dev = init_one_input(&vt);
+        if (dev && !g_input_dev) {
+            g_input_dev = &dev->interface;
+        }
+        LOG_INFO_U("virtio-input: found dev_id=18 at transport ", vt.transport_idx);
+        found++;
+        skip++;
+    }
+
+    if (found == 0) {
+        LOG_INFO0("virtio-input: no device found\n");
+    } else {
+        LOG_INFO_U("virtio-input: total devices=", (uint32_t)found);
+        LOG_INFO_U(" g_input_dev=", (uint32_t)(uintptr_t)g_input_dev);
+        LOG_INFO_U(" irq_count_addr=", (uint32_t)(uintptr_t)&g_irq_count);
+    }
+}
