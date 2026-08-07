@@ -12,6 +12,11 @@
 #include "cpulocal.h"
 #include "elf.h"
 #include "shm.h"
+#include "user_access.h"
+
+#define SYSCALL_BINARY_NAME_MAX 64
+#define SYSCALL_SERVICE_NAME_MAX 32
+#define SYSCALL_ARGV_MAX 128
 
 // Forward declarations
 extern uint64_t task_spawn_ext(const char* name, const char* argv_buf, size_t argv_len);
@@ -27,6 +32,34 @@ extern void kfree(void* ptr);
 extern NevaObject* ipc_console_create(uint32_t server_pid);
 extern uint64_t ipc_console_forward(NevaObject* obj, void* frame, NevaThread* caller);
 extern int strcmp(const char* s1, const char* s2);
+
+static int copy_syscall_string(NevaThread* current, uintptr_t user_string,
+                               char* kernel_string, size_t kernel_size) {
+    if (!current || !current->address_space || user_string == 0) return -1;
+
+    int length = copy_string_from_user(current->address_space, kernel_string,
+                                       kernel_size, user_string);
+    return (length > 0) ? length : -1;
+}
+
+static int copy_syscall_argv(NevaThread* current, uintptr_t user_argv,
+                             size_t user_argv_len, char* kernel_argv,
+                             size_t kernel_argv_size) {
+    if (!kernel_argv || kernel_argv_size == 0) return -1;
+    kernel_argv[0] = '\0';
+
+    if (user_argv_len == 0) return 0;
+    if (!current || !current->address_space || user_argv == 0
+        || user_argv_len >= kernel_argv_size) {
+        return -1;
+    }
+    if (copy_from_user(current->address_space, kernel_argv, user_argv,
+                       user_argv_len) < 0) {
+        return -1;
+    }
+    kernel_argv[user_argv_len] = '\0';
+    return 0;
+}
 
 uint64_t handle_sync_trap(TrapFrame* frame) {
     uint64_t esr;
@@ -78,11 +111,23 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         case 2: // YIELD
             return scheduler_switch((uint64_t)frame);
 
-        case 3: // SPAWN(name_ptr, argv_buf, argv_len)
-            frame->x[0] = task_spawn_ext((const char*)frame->x[0],
-                                          (const char*)frame->x[1],
-                                          (size_t)frame->x[2]);
+        case 3: { // SPAWN(name_ptr, argv_buf, argv_len)
+            NevaThread* current = scheduler_current_thread();
+            char name[SYSCALL_BINARY_NAME_MAX];
+            char argv[SYSCALL_ARGV_MAX];
+            size_t argv_len = (size_t)frame->x[2];
+
+            if (copy_syscall_string(current, (uintptr_t)frame->x[0], name,
+                                    sizeof(name)) < 0
+                || copy_syscall_argv(current, (uintptr_t)frame->x[1], argv_len,
+                                     argv, sizeof(argv)) < 0) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+
+            frame->x[0] = task_spawn_ext(name, argv_len > 0 ? argv : NULL, argv_len);
             break;
+        }
 
         case 4: // EXIT(code) — thread is done, kill it with exit code
             scheduler_kill_current((int)frame->x[0]);
@@ -509,9 +554,15 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
         case 11: { // NS_REGISTER(name_ptr, handle, rights)
             NevaThread* current = scheduler_current_thread();
-            const char* name = (const char*)frame->x[0];
+            char name[SYSCALL_SERVICE_NAME_MAX];
             neva_handle_t h = (neva_handle_t)frame->x[1];
             uint32_t rights = (uint32_t)frame->x[2];
+
+            if (copy_syscall_string(current, (uintptr_t)frame->x[0], name,
+                                    sizeof(name)) < 0) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
 
             // Resolve the handle in caller's table
             NevaObject* obj = process_handle_resolve(current, h, HANDLE_RIGHT_TRANSFER);
@@ -526,8 +577,14 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
         case 12: { // NS_LOOKUP(name_ptr)
             NevaThread* current = scheduler_current_thread();
-            const char* name = (const char*)frame->x[0];
+            char name[SYSCALL_SERVICE_NAME_MAX];
             uint32_t rights = 0;
+
+            if (copy_syscall_string(current, (uintptr_t)frame->x[0], name,
+                                    sizeof(name)) < 0) {
+                frame->x[0] = NEVA_INVALID_HANDLE;
+                break;
+            }
 
             NevaObject* obj = ns_lookup(name, &rights);
             if (!obj) {
@@ -758,29 +815,16 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     break;
                 }
 
-                // Copy binary name from user space BEFORE destroying mappings
-                const char* name_user = (const char*)frame->x[0];
-                char name_buf[64];
-                int name_len = 0;
-                while (name_len < 63 && name_user[name_len] != '\0') {
-                    name_buf[name_len] = name_user[name_len];
-                    name_len++;
-                }
-                name_buf[name_len] = '\0';
-                if (name_len == 0) { frame->x[0] = (uint64_t)-1; break; }
-
-                // Copy argv from user space
-                const char* argv_user = (const char*)frame->x[1];
+                // Copy all user input before destroying the current mappings.
+                char name_buf[SYSCALL_BINARY_NAME_MAX];
                 size_t argv_len = (size_t)frame->x[2];
-                char argv_buf[128];
-                if (argv_user && argv_len > 0 && argv_len < 128) {
-                    for (size_t i = 0; i < argv_len && i < 127; i++) {
-                        argv_buf[i] = argv_user[i];
-                    }
-                    argv_buf[argv_len < 128 ? argv_len : 127] = '\0';
-                } else {
-                    argv_buf[0] = '\0';
-                    argv_len = 0;
+                char argv_buf[SYSCALL_ARGV_MAX];
+                if (copy_syscall_string(current, (uintptr_t)frame->x[0], name_buf,
+                                        sizeof(name_buf)) < 0
+                    || copy_syscall_argv(current, (uintptr_t)frame->x[1], argv_len,
+                                         argv_buf, sizeof(argv_buf)) < 0) {
+                    frame->x[0] = (uint64_t)-1;
+                    break;
                 }
 
                 // Open binary and read into kernel memory
@@ -1459,10 +1503,18 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
         case 37: { // SPAWN_WITH_CONSOLE(name, console_handle, argv_buf, argv_len)
             NevaThread* current = scheduler_current_thread();
-            const char* name = (const char*)frame->x[0];
+            char name[SYSCALL_BINARY_NAME_MAX];
             neva_handle_t console_h = (neva_handle_t)frame->x[1];
-            const char* argv_buf = (const char*)frame->x[2];
             size_t argv_len = (size_t)frame->x[3];
+            char argv_buf[SYSCALL_ARGV_MAX];
+
+            if (copy_syscall_string(current, (uintptr_t)frame->x[0], name,
+                                    sizeof(name)) < 0
+                || copy_syscall_argv(current, (uintptr_t)frame->x[2], argv_len,
+                                     argv_buf, sizeof(argv_buf)) < 0) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
 
             // Resolve the console handle to a kernel object
             NevaObject* console_obj = process_handle_resolve(current, console_h, 0);
@@ -1471,7 +1523,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 break;
             }
 
-            frame->x[0] = task_spawn_ext_with_console(name, argv_buf, argv_len, console_obj);
+            frame->x[0] = task_spawn_ext_with_console(
+                name, argv_len > 0 ? argv_buf : NULL, argv_len, console_obj);
             break;
         }
 

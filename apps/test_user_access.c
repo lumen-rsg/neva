@@ -1,10 +1,20 @@
 //
-// test_user_access — Adversarial tests for kernel-to-userspace copies.
+// test_user_access — Adversarial tests for the EL0 memory boundary.
 //
 
 #include "libneva.h"
 
 static const uint64_t g_read_only_output[4] = { 0, 0, 0, 0 };
+static const char g_unterminated_name[64] = {
+    'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x',
+    'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x',
+    'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x',
+    'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x',
+    'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x',
+    'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x',
+    'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x',
+    'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x',
+};
 
 void main(void) {
     int failed = 0;
@@ -32,6 +42,43 @@ void main(void) {
                      (uint64_t)(uintptr_t)g_read_only_output, sizeof(g_read_only_output));
     if (result != (uint64_t)-1) {
         neva_println("USER_ACCESS_TEST: FAIL read-only address accepted");
+        failed++;
+    }
+
+    const char* unmapped = (const char*)0x30000000ULL;
+    const char* kernel = (const char*)0x40000000ULL;
+
+    if (sys_spawn(unmapped) != (uint64_t)-1
+        || sys_spawn(kernel) != (uint64_t)-1
+        || sys_spawn(g_unterminated_name) != (uint64_t)-1
+        || sys_spawn_argv("sysinfo", unmapped, 1) != (uint64_t)-1) {
+        neva_println("USER_ACCESS_TEST: FAIL SPAWN input accepted");
+        failed++;
+    }
+
+    if (sys_exec(unmapped, NULL, 0) != -1
+        || sys_exec("ps", unmapped, 1) != -1) {
+        neva_println("USER_ACCESS_TEST: FAIL EXEC input accepted");
+        failed++;
+    }
+
+    if (sys_ns_lookup(unmapped) != 0
+        || sys_ns_lookup(kernel) != 0
+        || sys_ns_lookup(g_unterminated_name) != 0) {
+        neva_println("USER_ACCESS_TEST: FAIL NS_LOOKUP input accepted");
+        failed++;
+    }
+
+    uint32_t console = sys_ns_lookup("console");
+    if (console == 0 || sys_ns_register(unmapped, console, 0) != -1) {
+        neva_println("USER_ACCESS_TEST: FAIL NS_REGISTER input accepted");
+        failed++;
+    }
+
+    if (console != 0
+        && (sys_spawn_with_console(unmapped, console, NULL, 0) != (uint64_t)-1
+            || sys_spawn_with_console("shell", console, unmapped, 1) != (uint64_t)-1)) {
+        neva_println("USER_ACCESS_TEST: FAIL SPAWN_WITH_CONSOLE input accepted");
         failed++;
     }
 

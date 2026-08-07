@@ -36,6 +36,8 @@ Progress:
   for cross-page, read-only, unmapped, overflowing, and unterminated ranges.
 - [x] Converted System process/memory/debug output RPCs to validated copies and
   added an EL0 adversarial test for valid, kernel, unmapped, and read-only output.
+- [x] Copied and bounded all EL0 strings and argv buffers for spawn, exec,
+  nameserver register/lookup, and spawn-with-console before kernel state changes.
 - [ ] Convert every pointer-bearing syscall and object RPC to the new boundary.
 - [ ] Add recoverable fault fixups and enable PAN after direct accesses are gone.
 
