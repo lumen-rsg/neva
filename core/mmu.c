@@ -208,6 +208,20 @@ uintptr_t mmu_get_physical(AddressSpace* as, uintptr_t vaddr) {
     return pte_to_paddr(*pte);
 }
 
+int mmu_translate_user(AddressSpace* as, uintptr_t vaddr, int write_access,
+                       uintptr_t* out_paddr) {
+    if (!as || !as->pgd || !out_paddr) return -1;
+    if (vaddr > MMU_USER_VA_TOP) return -1;
+
+    uint64_t* pte = walk_table(as->pgd, vaddr, 0);
+    if (!pte || !(*pte & PTE_VALID) || !(*pte & PTE_USER)) return -1;
+    if (write_access && (*pte & PTE_RO)) return -1;
+
+    uintptr_t page_offset = vaddr & (MMU_PAGE_SIZE - 1);
+    *out_paddr = pte_to_paddr(*pte) + page_offset;
+    return 0;
+}
+
 int mmu_map_range(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr,
                   size_t num_pages, uint64_t flags) {
     for (size_t i = 0; i < num_pages; i++) {

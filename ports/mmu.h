@@ -114,6 +114,12 @@ uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr);
 // Get the physical address mapped at a virtual address (0 if not mapped)
 uintptr_t mmu_get_physical(AddressSpace* as, uintptr_t vaddr);
 
+// Translate an EL0-accessible virtual address. The returned physical address
+// includes the page offset. If write_access is non-zero, read-only mappings are
+// rejected. Returns 0 on success, -1 for an invalid or inaccessible mapping.
+int mmu_translate_user(AddressSpace* as, uintptr_t vaddr, int write_access,
+                       uintptr_t* out_paddr);
+
 // Map a range of pages (convenience wrapper)
 int mmu_map_range(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr,
                   size_t num_pages, uint64_t flags);

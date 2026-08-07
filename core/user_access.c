@@ -1,0 +1,105 @@
+//
+// Safe userspace memory access implementation for Neva Microkernel.
+//
+
+#include "user_access.h"
+
+static int user_range_valid(uintptr_t address, size_t size) {
+    if (size == 0) return 1;
+    if (address > MMU_USER_VA_TOP) return 0;
+
+    uintptr_t last = address + size - 1;
+    if (last < address || last > MMU_USER_VA_TOP) return 0;
+    return 1;
+}
+
+static size_t page_chunk_size(uintptr_t address, size_t remaining) {
+    size_t page_remaining = MMU_PAGE_SIZE - (address & (MMU_PAGE_SIZE - 1));
+    return (remaining < page_remaining) ? remaining : page_remaining;
+}
+
+static int user_range_accessible(AddressSpace* as, uintptr_t address, size_t size,
+                                 int write_access) {
+    if (!as || !user_range_valid(address, size)) return 0;
+
+    size_t checked = 0;
+    while (checked < size) {
+        uintptr_t current = address + checked;
+        uintptr_t paddr;
+        if (mmu_translate_user(as, current, write_access, &paddr) < 0) return 0;
+        checked += page_chunk_size(current, size - checked);
+    }
+    return 1;
+}
+
+int copy_from_user(AddressSpace* as, void* kernel_dst, uintptr_t user_src,
+                   size_t size) {
+    if (size == 0) return 0;
+    if (!kernel_dst || !user_range_accessible(as, user_src, size, 0)) return -1;
+
+    uint8_t* dst = (uint8_t*)kernel_dst;
+    size_t copied = 0;
+    while (copied < size) {
+        uintptr_t current = user_src + copied;
+        uintptr_t paddr;
+        if (mmu_translate_user(as, current, 0, &paddr) < 0) return -1;
+
+        size_t chunk = page_chunk_size(current, size - copied);
+        const uint8_t* src = (const uint8_t*)paddr;
+        for (size_t i = 0; i < chunk; i++) {
+            dst[copied + i] = src[i];
+        }
+        copied += chunk;
+    }
+    return 0;
+}
+
+int copy_to_user(AddressSpace* as, uintptr_t user_dst, const void* kernel_src,
+                 size_t size) {
+    if (size == 0) return 0;
+    if (!kernel_src || !user_range_accessible(as, user_dst, size, 1)) return -1;
+
+    const uint8_t* src = (const uint8_t*)kernel_src;
+    size_t copied = 0;
+    while (copied < size) {
+        uintptr_t current = user_dst + copied;
+        uintptr_t paddr;
+        if (mmu_translate_user(as, current, 1, &paddr) < 0) return -1;
+
+        size_t chunk = page_chunk_size(current, size - copied);
+        uint8_t* dst = (uint8_t*)paddr;
+        for (size_t i = 0; i < chunk; i++) {
+            dst[i] = src[copied + i];
+        }
+        copied += chunk;
+    }
+    return 0;
+}
+
+int copy_string_from_user(AddressSpace* as, char* kernel_dst, size_t dst_size,
+                          uintptr_t user_src) {
+    if (!kernel_dst || dst_size == 0) return -1;
+    kernel_dst[0] = '\0';
+    if (!as || user_src > MMU_USER_VA_TOP) return -1;
+
+    for (size_t copied = 0; copied < dst_size - 1; copied++) {
+        uintptr_t current = user_src + copied;
+        if (current < user_src || current > MMU_USER_VA_TOP) {
+            kernel_dst[copied] = '\0';
+            return -1;
+        }
+
+        uintptr_t paddr;
+        if (mmu_translate_user(as, current, 0, &paddr) < 0) {
+            kernel_dst[copied] = '\0';
+            return -1;
+        }
+
+        char value = *(const char*)paddr;
+        kernel_dst[copied] = value;
+        if (value == '\0') return (int)copied;
+    }
+
+    kernel_dst[dst_size - 1] = '\0';
+    return -1;
+}

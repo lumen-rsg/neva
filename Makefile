@@ -31,8 +31,11 @@ APP_CFLAGS += -I$(APP_DIR) -I$(APP_DIR)/libsilt
 APP_ASFLAGS = -march=armv8-a -ffreestanding
 APP_LDFLAGS = -n -T $(APP_DIR)/user.ld -nostdlib -static
 
+HOST_CC ?= cc
+HOST_TEST_BUILD = $(BUILD_DIR)/host-tests
+
 # --- Kernel Source Files ---
-SRCS_C   = core/kmain.c core/handle.c core/trap.c core/ipc_console.c adapters/arm64_pl011_uart.c core/scheduler.c core/ramfs.c core/mountvfs.c core/lib.c core/memory.c core/system.c core/block.c core/fat32.c core/ext4.c core/nevfs.c adapters/arm64_gicv3.c adapters/arm64_generic_timer.c core/pmm.c core/mmu.c core/elf.c adapters/virtio_mmio.c adapters/arm64_virtio_blk.c adapters/arm64_virtio_gpu.c adapters/arm64_virtio_input.c adapters/arm64_fb_console.c adapters/arm64_multi_console.c adapters/arm64_virtio_console.c adapters/arm64_virtio_net.c core/nameserver.c core/irq.c core/driver.c core/dtb.c core/stack_protector.c core/signal.c core/spinlock.c core/cpulocal.c core/prng.c core/kmsg.c core/kmsg_file.c core/devfs.c core/procfs.c core/shm.c adapters/arm64_fbdev.c
+SRCS_C   = core/kmain.c core/handle.c core/trap.c core/ipc_console.c adapters/arm64_pl011_uart.c core/scheduler.c core/ramfs.c core/mountvfs.c core/lib.c core/memory.c core/system.c core/block.c core/fat32.c core/ext4.c core/nevfs.c adapters/arm64_gicv3.c adapters/arm64_generic_timer.c core/pmm.c core/mmu.c core/user_access.c core/elf.c adapters/virtio_mmio.c adapters/arm64_virtio_blk.c adapters/arm64_virtio_gpu.c adapters/arm64_virtio_input.c adapters/arm64_fb_console.c adapters/arm64_multi_console.c adapters/arm64_virtio_console.c adapters/arm64_virtio_net.c core/nameserver.c core/irq.c core/driver.c core/dtb.c core/stack_protector.c core/signal.c core/spinlock.c core/cpulocal.c core/prng.c core/kmsg.c core/kmsg_file.c core/devfs.c core/procfs.c core/shm.c adapters/arm64_fbdev.c
 SRCS_ASM = boot/boot.S boot/vectors.S
 
 # --- User Apps ---
@@ -67,6 +70,13 @@ OBJS = $(SRCS_ASM:%.S=$(BUILD_DIR)/%.o) $(SRCS_C:%.c=$(BUILD_DIR)/%.o)
 TARGET = $(BUILD_DIR)/neva.elf
 
 all: $(TARGET)
+
+host-test-user-access: $(HOST_TEST_BUILD)/user_access_test
+	$(HOST_TEST_BUILD)/user_access_test
+
+$(HOST_TEST_BUILD)/user_access_test: core/user_access.c tests/host/user_access_test.c
+	@mkdir -p $(@D)
+	$(HOST_CC) -std=c2x -Wall -Wextra -Wpedantic -Werror -Iports $^ -o $@
 
 # Build kernel (depends on generated app headers for ramfs embedding)
 $(TARGET): $(OBJS)

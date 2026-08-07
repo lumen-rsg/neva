@@ -30,6 +30,13 @@ Required work:
 - Add recoverable user-access fault handling and enable ARM PAN.
 - Remove or capability-gate debug RPCs that expose kernel addresses.
 
+Progress:
+
+- [x] Added page-aware translation, byte/string copy primitives, and host tests
+  for cross-page, read-only, unmapped, overflowing, and unterminated ranges.
+- [ ] Convert every pointer-bearing syscall and object RPC to the new boundary.
+- [ ] Add recoverable fault fixups and enable PAN after direct accesses are gone.
+
 Acceptance:
 
 - Invalid, unmapped, overflowing, cross-page, read-only, and kernel-address
