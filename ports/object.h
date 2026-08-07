@@ -3,16 +3,18 @@
 #include <stdint.h>
 #include <stddef.h>
 
+struct NevaThread;
+
 // 1. The universal Neva RPC Message
 typedef struct {
     uint32_t method;
     uint64_t arg0;
     uint64_t arg1;
     uint64_t arg2;
+    struct NevaThread* caller; // NULL for trusted kernel-internal RPCs
 } NevaMessage;
 
 typedef struct NevaObject NevaObject;
-struct NevaThread;
 
 // Capability reference: tracks which process holds a handle to which object
 typedef struct CapRef {

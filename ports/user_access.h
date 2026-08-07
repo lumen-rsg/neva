@@ -5,6 +5,7 @@
 #pragma once
 
 #include "mmu.h"
+#include "object.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -29,3 +30,12 @@ int copy_to_user(AddressSpace* as, uintptr_t user_dst, const void* kernel_src,
 // Returns the string length on success or -1 for an invalid range or missing NUL.
 int copy_string_from_user(AddressSpace* as, char* kernel_dst, size_t dst_size,
                           uintptr_t user_src);
+
+// RPC-aware variants use the caller address space for EL0-originated messages
+// and ordinary kernel pointers for trusted kernel-internal messages.
+int copy_from_rpc(const NevaMessage* msg, void* kernel_dst, uintptr_t source,
+                  size_t size);
+int copy_to_rpc(const NevaMessage* msg, uintptr_t destination,
+                const void* kernel_src, size_t size);
+int copy_string_from_rpc(const NevaMessage* msg, char* kernel_dst,
+                         size_t dst_size, uintptr_t source);

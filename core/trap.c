@@ -103,7 +103,13 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                         strcmp(obj->vtable->get_type(obj), "ipc_console") == 0) {
                         return ipc_console_forward(obj, frame, current);
                     }
-                    NevaMessage msg = { frame->x[1], frame->x[2], frame->x[3], frame->x[4] };
+                    NevaMessage msg = {
+                        .method = (uint32_t)frame->x[1],
+                        .arg0 = frame->x[2],
+                        .arg1 = frame->x[3],
+                        .arg2 = frame->x[4],
+                        .caller = current,
+                    };
                     frame->x[0] = obj->vtable->rpc(obj, &msg);
                 } else { frame->x[0] = (uint64_t)-1; }
                 break;
@@ -237,6 +243,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             caller->ipc_msg.arg0 = frame->x[2];
             caller->ipc_msg.arg1 = frame->x[3];
             caller->ipc_msg.arg2 = buf_len;
+            caller->ipc_msg.caller = NULL;
             caller->ipc_peer = target_pid;
             caller->ipc_buf_paddr = buf_paddr;
             caller->ipc_buf_len = buf_len;
@@ -1030,6 +1037,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             slot->msg.arg0 = frame->x[2];
             slot->msg.arg1 = frame->x[3];
             slot->msg.arg2 = buf_len;
+            slot->msg.caller = NULL;
             slot->transfer_handle = transfer_h;
             slot->buf_paddr = buf_paddr;
             slot->buf_len = buf_len;

@@ -75,6 +75,19 @@ void main(void) {
         failed++;
     }
 
+    char unterminated_console[512];
+    for (size_t i = 0; i < sizeof(unterminated_console); i++) {
+        unterminated_console[i] = 'x';
+    }
+    if (console == 0
+        || sys_rpc(console, CONSOLE_RPC_PRINT, (uint64_t)unmapped, 0) != (uint64_t)-1
+        || sys_rpc(console, CONSOLE_RPC_PRINT, (uint64_t)kernel, 0) != (uint64_t)-1
+        || sys_rpc(console, CONSOLE_RPC_PRINT,
+                   (uint64_t)unterminated_console, 0) != (uint64_t)-1) {
+        neva_println("USER_ACCESS_TEST: FAIL console string boundary");
+        failed++;
+    }
+
     if (console != 0
         && (sys_spawn_with_console(unmapped, console, NULL, 0) != (uint64_t)-1
             || sys_spawn_with_console("shell", console, unmapped, 1) != (uint64_t)-1)) {

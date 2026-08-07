@@ -7,6 +7,7 @@
 
 #include "console.h"
 #include "object.h"
+#include "user_access.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -123,7 +124,14 @@ static uint64_t multi_rpc(NevaObject* self, const NevaMessage* msg) {
 
     switch (msg->method) {
     case CONSOLE_RPC_PUTC:        multi_putc(console, (char)msg->arg0); return 0;
-    case CONSOLE_RPC_PRINT:       multi_print(console, (const char*)msg->arg0); return 0;
+    case CONSOLE_RPC_PRINT: {
+        char text[512];
+        if (copy_string_from_rpc(msg, text, sizeof(text), (uintptr_t)msg->arg0) < 0) {
+            return (uint64_t)-1;
+        }
+        multi_print(console, text);
+        return 0;
+    }
     case CONSOLE_RPC_GETC:        return (uint64_t)multi_getc(console);
     case CONSOLE_RPC_SET_CURSOR:  multi_set_cursor(console, (uint32_t)msg->arg0, (uint32_t)msg->arg1); return 0;
     case CONSOLE_RPC_GET_CURSOR:  return multi_get_cursor(console);

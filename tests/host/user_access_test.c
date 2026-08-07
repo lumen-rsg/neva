@@ -1,4 +1,5 @@
 #include "mmu.h"
+#include "thread.h"
 #include "user_access.h"
 
 #include <stdint.h>
@@ -123,6 +124,30 @@ int main(void) {
                      "string crossing into unmapped page rejected");
     failed += expect(string[0] == 'z' && string[1] == '\0',
                      "partially copied invalid string remains terminated");
+
+    NevaThread caller = { .address_space = &as };
+    NevaMessage user_rpc = { .caller = &caller };
+    NevaMessage kernel_rpc = { .caller = NULL };
+    g_page_2_mapped = 1;
+    g_page_1[0] = 'r';
+    g_page_1[1] = 'p';
+    g_page_1[2] = 'c';
+    g_page_1[3] = '\0';
+    failed += expect(copy_string_from_rpc(&user_rpc, string, sizeof(string),
+                                          TEST_PAGE_1) == 3,
+                     "RPC caller context copies user string");
+    failed += expect(string[0] == 'r' && string[1] == 'p' && string[2] == 'c',
+                     "RPC user string content");
+
+    const char kernel_string[] = "kernel";
+    failed += expect(copy_string_from_rpc(&kernel_rpc, string, sizeof(string),
+                                          (uintptr_t)kernel_string) == 6,
+                     "kernel RPC string uses trusted pointer");
+
+    g_page_1_writable = 0;
+    failed += expect(copy_to_rpc(&user_rpc, TEST_PAGE_1, source, sizeof(source)) == -1,
+                     "RPC output rejects read-only user range");
+    g_page_1_writable = 1;
 
     if (failed != 0) return 1;
     printf("user_access_test: PASS\n");

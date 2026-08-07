@@ -42,6 +42,8 @@ Progress:
   page-aware copies with validated writable copy-back and adversarial tests.
 - [x] Converted supplementary-group credential syscalls to atomic validated
   copies and verified invalid buffers cannot change the caller's groups.
+- [x] Added explicit RPC caller context and converted Console PRINT to a bounded
+  copied string with invalid, kernel-address, and unterminated EL0 tests.
 - [ ] Convert every pointer-bearing syscall and object RPC to the new boundary.
 - [ ] Add recoverable fault fixups and enable PAN after direct accesses are gone.
 

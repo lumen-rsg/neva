@@ -1,4 +1,5 @@
 #include "console.h"
+#include "user_access.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -43,7 +44,14 @@ static uint64_t pl011_rpc(NevaObject* self, const NevaMessage* msg) {
 
     switch (msg->method) {
     case CONSOLE_RPC_PUTC:        pl011_putc(console, (char)msg->arg0); return 0;
-    case CONSOLE_RPC_PRINT:       pl011_print(console, (const char*)msg->arg0); return 0;
+    case CONSOLE_RPC_PRINT: {
+        char text[512];
+        if (copy_string_from_rpc(msg, text, sizeof(text), (uintptr_t)msg->arg0) < 0) {
+            return (uint64_t)-1;
+        }
+        pl011_print(console, text);
+        return 0;
+    }
     case CONSOLE_RPC_GETC:        return (uint64_t)pl011_getc(console);
     case CONSOLE_RPC_SET_CURSOR:  return 0;  // no-op on UART
     case CONSOLE_RPC_GET_CURSOR:  return 0;
@@ -88,4 +96,3 @@ IConsole* pl011_uart_init(void) {
     object_init(&global_uart.console.base, (const INevaObjectVTable*)&pl011_vtable);
     return &global_uart.console;
 }
-

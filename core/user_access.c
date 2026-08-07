@@ -3,6 +3,7 @@
 //
 
 #include "user_access.h"
+#include "thread.h"
 
 static int user_range_valid(uintptr_t address, size_t size) {
     if (size == 0) return 1;
@@ -100,6 +101,53 @@ int copy_string_from_user(AddressSpace* as, char* kernel_dst, size_t dst_size,
         if (value == '\0') return (int)copied;
     }
 
+    kernel_dst[dst_size - 1] = '\0';
+    return -1;
+}
+
+int copy_from_rpc(const NevaMessage* msg, void* kernel_dst, uintptr_t source,
+                  size_t size) {
+    if (!msg || (size > 0 && !kernel_dst)) return -1;
+    if (msg->caller) {
+        return copy_from_user(msg->caller->address_space, kernel_dst, source, size);
+    }
+
+    const uint8_t* src = (const uint8_t*)source;
+    uint8_t* dst = (uint8_t*)kernel_dst;
+    if (size > 0 && !src) return -1;
+    for (size_t i = 0; i < size; i++) dst[i] = src[i];
+    return 0;
+}
+
+int copy_to_rpc(const NevaMessage* msg, uintptr_t destination,
+                const void* kernel_src, size_t size) {
+    if (!msg || (size > 0 && !kernel_src)) return -1;
+    if (msg->caller) {
+        return copy_to_user(msg->caller->address_space, destination, kernel_src, size);
+    }
+
+    uint8_t* dst = (uint8_t*)destination;
+    const uint8_t* src = (const uint8_t*)kernel_src;
+    if (size > 0 && !dst) return -1;
+    for (size_t i = 0; i < size; i++) dst[i] = src[i];
+    return 0;
+}
+
+int copy_string_from_rpc(const NevaMessage* msg, char* kernel_dst,
+                         size_t dst_size, uintptr_t source) {
+    if (!msg || !kernel_dst || dst_size == 0) return -1;
+    if (msg->caller) {
+        return copy_string_from_user(msg->caller->address_space, kernel_dst,
+                                     dst_size, source);
+    }
+
+    const char* src = (const char*)source;
+    kernel_dst[0] = '\0';
+    if (!src) return -1;
+    for (size_t i = 0; i < dst_size - 1; i++) {
+        kernel_dst[i] = src[i];
+        if (src[i] == '\0') return (int)i;
+    }
     kernel_dst[dst_size - 1] = '\0';
     return -1;
 }

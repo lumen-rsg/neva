@@ -8,6 +8,7 @@
 //
 
 #include "console.h"
+#include "user_access.h"
 #include "debug.h"
 #include "virtio_mmio.h"
 #include "nameserver.h"
@@ -138,8 +139,14 @@ static uint64_t virtio_console_rpc(NevaObject* self, const NevaMessage* msg) {
         virtio_console_putc((IConsole*)self, (char)msg->arg0);
         return 0;
     case CONSOLE_RPC_PRINT:
-        virtio_console_print((IConsole*)self, (const char*)(uintptr_t)msg->arg0);
+    {
+        char text[512];
+        if (copy_string_from_rpc(msg, text, sizeof(text), (uintptr_t)msg->arg0) < 0) {
+            return (uint64_t)-1;
+        }
+        virtio_console_print((IConsole*)self, text);
         return 0;
+    }
     case CONSOLE_RPC_GETC:
         return (uint64_t)(unsigned char)virtio_console_getc((IConsole*)self);
     }
