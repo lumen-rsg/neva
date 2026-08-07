@@ -34,6 +34,8 @@ Progress:
 
 - [x] Added page-aware translation, byte/string copy primitives, and host tests
   for cross-page, read-only, unmapped, overflowing, and unterminated ranges.
+- [x] Converted System process/memory/debug output RPCs to validated copies and
+  added an EL0 adversarial test for valid, kernel, unmapped, and read-only output.
 - [ ] Convert every pointer-bearing syscall and object RPC to the new boundary.
 - [ ] Add recoverable fault fixups and enable PAN after direct accesses are gone.
 

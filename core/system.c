@@ -9,6 +9,7 @@
 #include "cpulocal.h"
 #include "debug.h"
 #include "system.h"
+#include "user_access.h"
 #include <stdint.h>
 
 // Process info entry: 24 bytes
@@ -21,6 +22,13 @@ typedef struct {
     uint32_t _pad;
 } ProcInfoEntry;
 
+static int system_copy_to_caller(uintptr_t user_dst, const void* kernel_src,
+                                 size_t size) {
+    NevaThread* caller = scheduler_current_thread();
+    if (!caller || !caller->address_space) return -1;
+    return copy_to_user(caller->address_space, user_dst, kernel_src, size);
+}
+
 static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
     (void)self;
     if (msg->method == SYSTEM_RPC_GET_CPU_ID) {
@@ -31,20 +39,20 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
         return scheduler_uptime_ms();
     }
     if (msg->method == SYSTEM_RPC_PROC_LIST) {
-        uint8_t* buf = (uint8_t*)msg->arg0;
+        uintptr_t user_buf = (uintptr_t)msg->arg0;
         size_t buf_size = (size_t)msg->arg1;
-        if (!buf || buf_size < sizeof(ProcInfoEntry)) return 0;
+        if (buf_size < sizeof(ProcInfoEntry)) return 0;
 
+        ProcInfoEntry entries[32];
+        size_t max_entries = buf_size / sizeof(ProcInfoEntry);
+        if (max_entries > 32) max_entries = 32;
         int count = 0;
         extern NevaThread* scheduler_get_thread(int idx);
-        for (int i = 0; i < 32; i++) {
+        for (int i = 0; i < 32 && (size_t)count < max_entries; i++) {
             NevaThread* t = scheduler_get_thread(i);
-            if (!t) break;
+            if (!t) continue;
 
-            size_t needed = (size_t)(count + 1) * sizeof(ProcInfoEntry);
-            if (needed > buf_size) break;
-
-            ProcInfoEntry* entry = (ProcInfoEntry*)(buf + count * sizeof(ProcInfoEntry));
+            ProcInfoEntry* entry = &entries[count];
             entry->pid = t->id;
             entry->state = (uint32_t)t->state;
             entry->parent_pid = t->parent_pid;
@@ -53,22 +61,27 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
             entry->_pad = 0;
             count++;
         }
+        if (count > 0 && system_copy_to_caller(user_buf, entries,
+                                               (size_t)count * sizeof(ProcInfoEntry)) < 0) {
+            return (uint64_t)-1;
+        }
         return (uint64_t)count;
     }
     if (msg->method == SYSTEM_RPC_MEM_INFO) {
-        uint64_t* info = (uint64_t*)msg->arg0;
-        if (!info) return (uint64_t)-1;
-
         extern size_t kmalloc_get_used(void);
         extern size_t kmalloc_get_size(void);
         extern size_t pmm_free_count(void);
         extern size_t pmm_total_count(void);
 
+        uint64_t info[4];
         info[0] = (uint64_t)kmalloc_get_used();
         info[1] = (uint64_t)kmalloc_get_size();
         info[2] = (uint64_t)pmm_free_count();
         info[3] = (uint64_t)pmm_total_count();
 
+        if (system_copy_to_caller((uintptr_t)msg->arg0, info, sizeof(info)) < 0) {
+            return (uint64_t)-1;
+        }
         return 4;
     }
     if (msg->method == SYSTEM_RPC_KBD_DEBUG) {
@@ -97,8 +110,7 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
             uint32_t queue_size;
         } *dev = (void*)g_debug_dev;
 
-        uint64_t* info = (uint64_t*)msg->arg0;
-        if (!info) return (uint64_t)-1;
+        uint64_t info[20] = { 0 };
 
         info[0] = (uint64_t)g_irq_count;
         info[1] = (uint64_t)g_key_count;
@@ -214,6 +226,9 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
         info[19] = ((uint64_t)g_irq_nontimer << 32) |
                    ((uint64_t)g_unhandled_irq_count << 16) | (uint64_t)g_last_unknown_intid;
 
+        if (system_copy_to_caller((uintptr_t)msg->arg0, info, sizeof(info)) < 0) {
+            return (uint64_t)-1;
+        }
         return 20;
     }
     if (msg->method == SYSTEM_RPC_RANDOM) {
