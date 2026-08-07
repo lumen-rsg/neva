@@ -78,6 +78,10 @@ int main(void) {
     }
 
     g_page_1_writable = 0;
+    failed += expect(user_range_accessible(&as, TEST_PAGE_1 - 1, 2, 0) == 1,
+                     "read-only range permits reads");
+    failed += expect(user_range_accessible(&as, TEST_PAGE_1 - 1, 2, 1) == 0,
+                     "read-only range rejects write validation");
     g_page_0[MMU_PAGE_SIZE - 1] = 0x33;
     failed += expect(copy_to_user(&as, TEST_PAGE_1 - 1, source, 2) == -1,
                      "read-only second page rejects write");

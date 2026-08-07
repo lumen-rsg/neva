@@ -58,10 +58,18 @@ void main(void) {
     parent_pid = my_pid - 1;
 
     // Send a buffered message to parent
-    const char* payload = "hello from child!";
+    char payload[] = "hello from child!";
     neva_print("[buf_child] sending buffered message to pid=");
     neva_print_int(parent_pid);
     neva_print("\n");
+
+    uint64_t invalid = sys_ipc_call_buf(parent_pid, 41,
+                                        (const void*)0x30000000ULL, 16, 0, 0);
+    uint64_t oversized = sys_ipc_call_buf(parent_pid, 41, payload, 4096, 0, 0);
+    if (invalid != (uint64_t)-1 || oversized != (uint64_t)-1) {
+        neva_println("[buf_child] FAIL: invalid buffer accepted");
+        sys_exit(0);
+    }
 
     uint64_t result = sys_ipc_call_buf(parent_pid, 42,
                                         payload, 18, 0, 0);
@@ -74,6 +82,11 @@ void main(void) {
     neva_print("[buf_child] call returned: ");
     neva_print_int(result);
     neva_print("\n");
+
+    if (payload[0] != 'H') {
+        neva_println("[buf_child] FAIL: reply buffer was not copied back");
+        sys_exit(0);
+    }
 
     neva_println("[buf_child] PASS");
 }

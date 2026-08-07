@@ -37,7 +37,7 @@ void main(void) {
 
     // Test 2: Read buffer data from the fixed mapping
     if (msg.buf_len > 0 && pass) {
-        const char* buf = (const char*)USER_IPCBUF_BASE;
+        char* buf = (char*)USER_IPCBUF_BASE;
         // Verify the expected string
         const char* expected = "hello from child!";
         int match = 1;
@@ -52,6 +52,7 @@ void main(void) {
             neva_println("[buf_parent] FAIL: buffer content mismatch");
             pass = 0;
         }
+        buf[0] = 'H';
     }
 
     // Test 3: Reply to child (unblocks it)

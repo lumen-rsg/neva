@@ -278,7 +278,8 @@ static inline uint64_t sys_ipc_call(uint32_t target_pid, uint32_t method,
 }
 
 // IPC: Send a message with a data buffer to target_pid.
-// buf points to user data of buf_len bytes (max 4088).
+// buf points to user data of buf_len bytes (max 4088). Writable buffers are
+// copied back on reply; read-only buffers are treated as input-only.
 // x2 carries the buffer pointer, x5 carries the buffer length.
 static inline uint64_t sys_ipc_call_buf(uint32_t target_pid, uint32_t method,
                                          const void* buf, uint32_t buf_len,
@@ -379,6 +380,23 @@ static inline int64_t sys_ipc_async_call(uint32_t target_pid, uint32_t method,
     register uint64_t x3 __asm__("x3") = arg1;
     register uint64_t x4 __asm__("x4") = transfer_handle;
     register uint64_t x5 __asm__("x5") = 0; // no buffer
+    register uint64_t x8 __asm__("x8") = SYS_IPC_ASYNC_CALL;
+    __asm__ volatile("svc #0" : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");
+    return (int64_t)x0;
+}
+
+// Async IPC with a copied input buffer. Returns slot_id (0-3) or -1.
+static inline int64_t sys_ipc_async_call_buf(uint32_t target_pid, uint32_t method,
+                                             const void* buf, uint32_t buf_len,
+                                             uint64_t arg1,
+                                             uint32_t transfer_handle) {
+    register uint64_t x0 __asm__("x0") = target_pid;
+    register uint64_t x1 __asm__("x1") = method;
+    register uint64_t x2 __asm__("x2") = (uint64_t)buf;
+    register uint64_t x3 __asm__("x3") = arg1;
+    register uint64_t x4 __asm__("x4") = transfer_handle;
+    register uint64_t x5 __asm__("x5") = buf_len;
     register uint64_t x8 __asm__("x8") = SYS_IPC_ASYNC_CALL;
     __asm__ volatile("svc #0" : "+r"(x0)
         : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");

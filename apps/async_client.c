@@ -18,6 +18,13 @@ void main(void) {
 
     int pass = 1;
 
+    int64_t invalid_slot = sys_ipc_async_call_buf(
+        parent_pid, 1, (const void*)0x30000000ULL, 16, 0, 0);
+    if (invalid_slot != -1) {
+        neva_println("[async_cli] FAIL: invalid buffer accepted");
+        pass = 0;
+    }
+
     // Send async call #1 (method=10, expect reply 1000)
     int64_t slot1 = sys_ipc_async_call(parent_pid, 10, 0, 0, 0);
     neva_print("[async_cli] async slot1=");

@@ -38,6 +38,8 @@ Progress:
   added an EL0 adversarial test for valid, kernel, unmapped, and read-only output.
 - [x] Copied and bounded all EL0 strings and argv buffers for spawn, exec,
   nameserver register/lookup, and spawn-with-console before kernel state changes.
+- [x] Converted synchronous and asynchronous IPC buffers to transactional,
+  page-aware copies with validated writable copy-back and adversarial tests.
 - [ ] Convert every pointer-bearing syscall and object RPC to the new boundary.
 - [ ] Add recoverable fault fixups and enable PAN after direct accesses are gone.
 

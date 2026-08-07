@@ -8,6 +8,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Validate an entire EL0 range without accessing it. Writable validation also
+// requires every leaf PTE to permit user writes.
+// Returns 1 when accessible or 0 for an invalid, unmapped, or protected range.
+int user_range_accessible(AddressSpace* as, uintptr_t address, size_t size,
+                          int write_access);
+
 // Copy bytes from an EL0-readable range into kernel memory.
 // Returns 0 on success or -1 if any page is invalid or inaccessible.
 int copy_from_user(AddressSpace* as, void* kernel_dst, uintptr_t user_src,

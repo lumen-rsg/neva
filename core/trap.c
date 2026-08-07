@@ -202,61 +202,51 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 break;
             }
 
-            // Store message in caller's IPC fields
-            caller->ipc_msg.method = (uint32_t)frame->x[1];
-            caller->ipc_msg.arg0   = frame->x[2];
-            caller->ipc_msg.arg1   = frame->x[3];
-            caller->ipc_msg.arg2   = 0;
-            caller->ipc_peer       = target_pid;
-
-            // Handle optional data buffer (x5 = buffer length, 0 = none)
-            uint32_t buf_len = (uint32_t)frame->x[5];
-            caller->ipc_buf_paddr = 0;
-            caller->ipc_buf_len = 0;
-            caller->ipc_buf_caller_va = 0;
-            if (buf_len > 0 && buf_len <= (MMU_PAGE_SIZE - 8)) {
-                // Validate user pointer range
-                uintptr_t buf_va = (uintptr_t)frame->x[2];
-                int valid = 1;
-                if (buf_va < USER_CODE_BASE) valid = 0;
-                if (buf_va + buf_len < buf_va) valid = 0;  // overflow check
-                if (valid) {
-                    uintptr_t paddr = pmm_alloc_page();
-                    if (paddr) {
-                        // Copy from caller's VA into the physical page
-                        // The kernel runs with caller's TTBR0 active, so
-                        // the identity-mapped physical address is accessible
-                        // but the user VA is also directly readable.
-                        const uint8_t* src = (const uint8_t*)buf_va;
-                        uint8_t* dst = (uint8_t*)paddr;
-                        for (uint32_t i = 0; i < buf_len; i++) {
-                            dst[i] = src[i];
-                        }
-                        caller->ipc_buf_paddr = paddr;
-                        caller->ipc_buf_len = buf_len;
-                        caller->ipc_buf_caller_va = buf_va;
-                        caller->ipc_msg.arg2 = buf_len;
-                    }
-                }
-            }
-
-            // Handle optional handle transfer
-            caller->ipc_transfer_handle = 0;
             neva_handle_t transfer_h = (neva_handle_t)frame->x[4];
             NevaObject* transfer_obj = NULL;
             if (transfer_h != 0) {
                 transfer_obj = process_handle_resolve(caller, transfer_h,
                                                        HANDLE_RIGHT_TRANSFER);
                 if (!transfer_obj) {
-                    if (caller->ipc_buf_paddr) pmm_free_page(caller->ipc_buf_paddr);
-                    caller->ipc_buf_paddr = 0;
-                    caller->ipc_buf_len = 0;
-                    caller->ipc_buf_caller_va = 0;
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
-                caller->ipc_transfer_handle = transfer_h;
             }
+
+            // Handle optional data buffer (x5 = buffer length, 0 = none)
+            uint32_t buf_len = (uint32_t)frame->x[5];
+            uintptr_t buf_va = (uintptr_t)frame->x[2];
+            uintptr_t buf_paddr = 0;
+            if (buf_len > (MMU_PAGE_SIZE - 8)) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+            if (buf_len > 0) {
+                buf_paddr = pmm_alloc_page();
+                if (buf_paddr == 0
+                    || copy_from_user(caller->address_space, (void*)buf_paddr,
+                                      buf_va, buf_len) < 0) {
+                    if (buf_paddr != 0) pmm_free_page(buf_paddr);
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
+            }
+
+            // Commit IPC state only after all fallible validation and copying.
+            caller->ipc_msg.method = (uint32_t)frame->x[1];
+            caller->ipc_msg.arg0 = frame->x[2];
+            caller->ipc_msg.arg1 = frame->x[3];
+            caller->ipc_msg.arg2 = buf_len;
+            caller->ipc_peer = target_pid;
+            caller->ipc_buf_paddr = buf_paddr;
+            caller->ipc_buf_len = buf_len;
+            // Read-only buffers are input-only. Writable buffers are copied
+            // back on reply after another full destination validation.
+            caller->ipc_buf_caller_va =
+                buf_len > 0
+                && user_range_accessible(caller->address_space, buf_va, buf_len, 1)
+                    ? buf_va : 0;
+            caller->ipc_transfer_handle = transfer_h;
 
             if (target->state == THREAD_BLOCKED && target->ipc_state == IPC_RECEIVING) {
                 // Target is already waiting — deliver immediately
@@ -448,21 +438,10 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 // Copy buffer data back to caller's original VA before freeing
                 if (replier->ipc_buf_paddr && caller->ipc_buf_caller_va
                     && caller->ipc_buf_len > 0 && caller->address_space) {
-                    uint32_t copy_len = caller->ipc_buf_len;
-                    const uint8_t* src = (const uint8_t*)replier->ipc_buf_paddr;
-                    for (uint32_t off = 0; off < copy_len; ) {
-                        uintptr_t page_va = caller->ipc_buf_caller_va + off;
-                        uintptr_t page_off = page_va & (MMU_PAGE_SIZE - 1);
-                        uint32_t chunk = MMU_PAGE_SIZE - page_off;
-                        if (chunk > copy_len - off) chunk = copy_len - off;
-                        uintptr_t dst_paddr =
-                            mmu_get_physical(caller->address_space, page_va);
-                        if (dst_paddr) {
-                            uint8_t* dst = (uint8_t*)dst_paddr;
-                            for (uint32_t i = 0; i < chunk; i++)
-                                dst[i] = src[off + i];
-                        }
-                        off += chunk;
+                    if (copy_to_user(caller->address_space, caller->ipc_buf_caller_va,
+                                     (const void*)replier->ipc_buf_paddr,
+                                     caller->ipc_buf_len) < 0) {
+                        retval = (uint64_t)-1;
                     }
                 }
                 // Free the buffer page: unmap from replier then release
@@ -1015,51 +994,48 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 break;
             }
 
-            AsyncIpcSlot* slot = &caller->async_slots[slot_idx];
-            slot->target_pid = target_pid;
-            slot->msg.method = (uint32_t)frame->x[1];
-            slot->msg.arg0   = frame->x[2];
-            slot->msg.arg1   = frame->x[3];
-            slot->msg.arg2   = 0;
-            slot->transfer_handle = 0;
-            slot->buf_paddr = 0;
-            slot->buf_len = 0;
-            slot->retval = 0;
-            slot->completed = 0;
-            caller->async_count++;
-
             // Handle optional handle transfer
             neva_handle_t transfer_h = (neva_handle_t)frame->x[4];
             if (transfer_h != 0) {
                 NevaObject* t_obj = process_handle_resolve(caller, transfer_h,
                                                             HANDLE_RIGHT_TRANSFER);
                 if (!t_obj) {
-                    slot->target_pid = 0;
-                    caller->async_count--;
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
-                slot->transfer_handle = transfer_h;
             }
 
             // Handle optional data buffer (x5)
             uint32_t buf_len = (uint32_t)frame->x[5];
-            if (buf_len > 0 && buf_len <= (MMU_PAGE_SIZE - 8)) {
-                uintptr_t buf_va = (uintptr_t)frame->x[2];
-                if (buf_va >= USER_CODE_BASE) {
-                    uintptr_t paddr = pmm_alloc_page();
-                    if (paddr) {
-                        const uint8_t* src = (const uint8_t*)buf_va;
-                        uint8_t* dst = (uint8_t*)paddr;
-                        for (uint32_t i = 0; i < buf_len; i++) {
-                            dst[i] = src[i];
-                        }
-                        slot->buf_paddr = paddr;
-                        slot->buf_len = buf_len;
-                        slot->msg.arg2 = buf_len;
-                    }
+            uintptr_t buf_paddr = 0;
+            if (buf_len > (MMU_PAGE_SIZE - 8)) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+            if (buf_len > 0) {
+                buf_paddr = pmm_alloc_page();
+                if (buf_paddr == 0
+                    || copy_from_user(caller->address_space, (void*)buf_paddr,
+                                      (uintptr_t)frame->x[2], buf_len) < 0) {
+                    if (buf_paddr != 0) pmm_free_page(buf_paddr);
+                    frame->x[0] = (uint64_t)-1;
+                    break;
                 }
             }
+
+            // Commit the slot only after validation succeeds.
+            AsyncIpcSlot* slot = &caller->async_slots[slot_idx];
+            slot->target_pid = target_pid;
+            slot->msg.method = (uint32_t)frame->x[1];
+            slot->msg.arg0 = frame->x[2];
+            slot->msg.arg1 = frame->x[3];
+            slot->msg.arg2 = buf_len;
+            slot->transfer_handle = transfer_h;
+            slot->buf_paddr = buf_paddr;
+            slot->buf_len = buf_len;
+            slot->retval = 0;
+            slot->completed = 0;
+            caller->async_count++;
 
             // If target is already RECEIVING, deliver immediately
             if (target->state == THREAD_BLOCKED && target->ipc_state == IPC_RECEIVING) {

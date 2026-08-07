@@ -18,8 +18,8 @@ static size_t page_chunk_size(uintptr_t address, size_t remaining) {
     return (remaining < page_remaining) ? remaining : page_remaining;
 }
 
-static int user_range_accessible(AddressSpace* as, uintptr_t address, size_t size,
-                                 int write_access) {
+int user_range_accessible(AddressSpace* as, uintptr_t address, size_t size,
+                          int write_access) {
     if (!as || !user_range_valid(address, size)) return 0;
 
     size_t checked = 0;
