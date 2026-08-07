@@ -1,0 +1,13 @@
+# macOS metadata
+._*
+
+# Build outputs
+/build/
+
+# IDE and local agent settings
+/.idea/
+/.claude/
+
+# Python bytecode
+__pycache__/
+*.py[cod]

@@ -15,7 +15,7 @@ void main(void) {
         neva_print(" parent=");
         neva_print_int(parent_pid);
         neva_print("\n");
-        sys_exit();
+        sys_exit(0);
     } else if (result > 0) {
         // Parent process
         neva_print("PARENT: child_pid=");
@@ -23,11 +23,11 @@ void main(void) {
         neva_print("\n");
         sys_wait((uint32_t)result);
         neva_print("FORK_TEST: PASS\n");
-        sys_exit();
+        sys_exit(0);
     } else {
         neva_print("FORK_TEST: FAIL (fork returned ");
         neva_print_int((uint64_t)result);
         neva_print(")\n");
-        sys_exit();
+        sys_exit(0);
     }
 }

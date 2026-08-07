@@ -11,9 +11,12 @@
 #include "signal.h"
 #include "cpulocal.h"
 #include "elf.h"
+#include "shm.h"
 
 // Forward declarations
 extern uint64_t task_spawn_ext(const char* name, const char* argv_buf, size_t argv_len);
+extern uint64_t task_spawn_ext_with_console(const char* name, const char* argv_buf,
+                                             size_t argv_len, NevaObject* console_obj);
 extern uint64_t vfs_open_binary(const char* name, void** out_buf, uint32_t* out_size);
 extern void timer_rearm(void);
 extern IConsole* g_console;
@@ -21,6 +24,9 @@ extern int signal_check_pending(NevaThread* t);
 extern uint64_t signal_deliver(TrapFrame* frame, int sig, NevaThread* t);
 extern void* kmalloc(size_t size);
 extern void kfree(void* ptr);
+extern NevaObject* ipc_console_create(uint32_t server_pid);
+extern uint64_t ipc_console_forward(NevaObject* obj, void* frame, NevaThread* caller);
+extern int strcmp(const char* s1, const char* s2);
 
 uint64_t handle_sync_trap(TrapFrame* frame) {
     uint64_t esr;
@@ -59,6 +65,11 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 NevaObject* obj = process_handle_resolve(current, (neva_handle_t)frame->x[0],
                                                           HANDLE_RIGHT_RPC);
                 if (obj && obj->vtable->rpc) {
+                    // Intercept IpcConsole — forward RPC as IPC to server
+                    if (obj->vtable->get_type &&
+                        strcmp(obj->vtable->get_type(obj), "ipc_console") == 0) {
+                        return ipc_console_forward(obj, frame, current);
+                    }
                     NevaMessage msg = { frame->x[1], frame->x[2], frame->x[3], frame->x[4] };
                     frame->x[0] = obj->vtable->rpc(obj, &msg);
                 } else { frame->x[0] = (uint64_t)-1; }
@@ -73,8 +84,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                                           (size_t)frame->x[2]);
             break;
 
-        case 4: // EXIT — thread is done, kill it
-            scheduler_kill_current();
+        case 4: // EXIT(code) — thread is done, kill it with exit code
+            scheduler_kill_current((int)frame->x[0]);
             break;
 
         case 5: { // GETPID
@@ -87,17 +98,18 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             NevaThread* current = scheduler_current_thread();
             uint32_t child_pid = (uint32_t)frame->x[0];
             // Check if child exists and is dead
+            int child_exit_code = 0;
             int found = 0;
-            extern int scheduler_is_child_dead(uint32_t parent_pid, uint32_t child_pid);
-            found = scheduler_is_child_dead(current->id, child_pid);
+            extern int scheduler_is_child_dead(uint32_t parent_pid, uint32_t child_pid, int* out_exit_code);
+            found = scheduler_is_child_dead(current->id, child_pid, &child_exit_code);
             if (found == 1) {
                 extern int scheduler_reap_child(uint32_t parent_pid, uint32_t child_pid);
                 scheduler_reap_child(current->id, child_pid);
-                frame->x[0] = 0; // Child has exited
+                frame->x[0] = (uint64_t)child_exit_code; // Return exit code
             } else if (found == -1) {
                 frame->x[0] = (uint64_t)-1; // Not our child
             } else {
-                // Child still alive — set retry status and yield
+                // Child still alive — yield and retry
                 frame->x[0] = 1;  // 1 = child alive, user space must retry
                 return scheduler_switch((uint64_t)frame);
             }
@@ -249,10 +261,10 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
             // Check if any thread is blocked CALLING to us (synchronous)
             NevaThread* sender = NULL;
-            for (int i = 0; i < 16; i++) {
+            for (int i = 0; i < 32; i++) {
                 extern NevaThread* scheduler_get_thread(int idx);
                 NevaThread* t = scheduler_get_thread(i);
-                if (!t) break;
+                if (!t) continue;
                 if (t->state == THREAD_BLOCKED && t->ipc_state == IPC_CALLING
                     && t->ipc_peer == receiver->id) {
                     sender = t;
@@ -266,7 +278,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             if (!sender) {
                 for (int i = 0; i < 16 && !async_sender; i++) {
                     NevaThread* t = scheduler_get_thread(i);
-                    if (!t) break;
+                    if (!t) continue;
                     for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {
                         if (t->async_slots[s].target_pid == receiver->id
                             && !t->async_slots[s].completed) {
@@ -619,14 +631,14 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
-                if (scheduler_thread_count() >= 16) {
+                if (scheduler_thread_count() >= 32) {
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
 
                 // Allocate child thread struct + kernel stack
                 NevaThread* child = (NevaThread*)kmalloc(sizeof(NevaThread));
-                uint8_t* child_kstack = (uint8_t*)kmalloc(8192);
+                uint8_t* child_kstack = (uint8_t*)kmalloc(16384);
                 if (!child || !child_kstack) {
                     if (child) kfree(child);
                     if (child_kstack) kfree(child_kstack);
@@ -655,7 +667,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 }
 
                 // Copy TrapFrame to child's kernel stack, child returns 0
-                TrapFrame* child_frame = (TrapFrame*)(child_kstack + 8192 - sizeof(TrapFrame));
+                TrapFrame* child_frame = (TrapFrame*)(child_kstack + 16384 - sizeof(TrapFrame));
                 uint8_t* dst = (uint8_t*)child_frame;
                 const uint8_t* src = (const uint8_t*)frame;
                 for (size_t i = 0; i < sizeof(TrapFrame); i++) dst[i] = src[i];
@@ -700,6 +712,12 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     }
                 }
 
+                // Initialize SHM mapping tracking (fork does not inherit SHM mappings)
+                for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
+                    child->shm_mappings[i].handle = 0;
+                }
+                child->shm_next_vaddr = 0;
+
                 // Copy signal handlers only (not pending/blocked/in_signal/saved_frame)
                 for (int sig = 0; sig < NSIG; sig++) {
                     child->signals.handlers[sig] = parent->signals.handlers[sig];
@@ -707,6 +725,17 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 child->signals.pending = 0;
                 child->signals.blocked = 0;
                 child->signals.in_signal = 0;
+
+                // Inherit credentials from parent
+                child->uid = parent->uid;
+                child->gid = parent->gid;
+                child->euid = parent->euid;
+                child->egid = parent->egid;
+                child->suid = parent->suid;
+                child->sgid = parent->sgid;
+                child->ngroups = parent->ngroups;
+                for (int gi = 0; gi < parent->ngroups && gi < 16; gi++)
+                    child->groups[gi] = parent->groups[gi];
 
                 // Track process-owned allocations for cleanup on exit
                 child->owned_allocs = NULL;  // Zeroed by kmalloc, but be explicit
@@ -792,26 +821,28 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     mmu_tlb_invalidate_all();
                 }
 
-                // Load new ELF into existing address space with ASLR bias
-                uintptr_t exec_bias = (uintptr_t)prng_range_aligned(
-                    0x10000ULL, 0x07B00000ULL, MMU_PAGE_SIZE);
+                // Load new ELF into existing address space (no ASLR for static exec)
+                uintptr_t exec_bias = 0;
                 ElfLoadResult elf_result;
                 if (elf_load(current->address_space, code_mem, file_size,
                              exec_bias, &elf_result) < 0) {
                     kfree(code_mem);
                     // Unrecoverable: user mappings destroyed, new ELF failed
-                    scheduler_kill_current();
+                    scheduler_kill_current(1);
                 }
                 kfree(code_mem);
 
-                // Map user stack
-                uintptr_t stack_phys = pmm_alloc_page();
-                if (stack_phys == 0) scheduler_kill_current();
-                mmu_map_page(current->address_space, USER_STACK_BASE, stack_phys, PTE_USER_RW);
+                // Map user stack (16 pages = 64 KB)
+                for (int i = 0; i < 16; i++) {
+                    uintptr_t stack_phys = pmm_alloc_page();
+                    if (stack_phys == 0) scheduler_kill_current(1);
+                    mmu_map_page(current->address_space,
+                                 USER_STACK_BASE + (i * MMU_PAGE_SIZE), stack_phys, PTE_USER_RW);
+                }
 
                 // Map exit trampoline
                 uintptr_t trampoline_phys = pmm_alloc_page();
-                if (trampoline_phys == 0) scheduler_kill_current();
+                if (trampoline_phys == 0) scheduler_kill_current(1);
                 uint8_t* trampoline_dst = (uint8_t*)trampoline_phys;
                 for (size_t i = 0; i < MMU_PAGE_SIZE; i++) trampoline_dst[i] = 0;
                 // mov x8, #4; svc #0
@@ -822,7 +853,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 mmu_map_page(current->address_space, USER_TRAMPOLINE_BASE,
                              trampoline_phys, PTE_USER_RX);
                 uintptr_t sigtramp_phys = pmm_alloc_page();
-                if (sigtramp_phys == 0) scheduler_kill_current();
+                if (sigtramp_phys == 0) scheduler_kill_current(1);
                 uint8_t* sigtramp_dst = (uint8_t*)sigtramp_phys;
                 for (size_t i = 0; i < MMU_PAGE_SIZE; i++) sigtramp_dst[i] = 0;
                 // mov x8, #15; svc #0
@@ -869,7 +900,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
                 // Update process state
                 current->brk_base = elf_result.brk_base;
-                current->brk_limit = elf_result.brk_base + (4 * MMU_PAGE_SIZE);
+                current->brk_limit = elf_result.brk_base + (2048 * MMU_PAGE_SIZE);
 
                 // Reset signal state
                 uint8_t* sig = (uint8_t*)&current->signals;
@@ -893,16 +924,21 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 current->async_count = 0;
                 current->ipc_wait_slot = 0xFF;
 
+                // Reset SHM mapping tracking
+                for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
+                    current->shm_mappings[i].handle = 0;
+                }
+                current->shm_next_vaddr = 0;
+
                 // Forge new TrapFrame on current kernel stack
                 uint8_t* fp = (uint8_t*)frame;
                 for (size_t i = 0; i < sizeof(TrapFrame); i++) fp[i] = 0;
                 frame->elr_el1 = elf_result.entry_point;
-                frame->sp_el0 = USER_STACK_BASE + MMU_PAGE_SIZE;
+                frame->sp_el0 = USER_STACK_BASE + (16 * MMU_PAGE_SIZE);
                 frame->spsr_el1 = 0x340;  // EL0t, IRQ unmasked
                 frame->lr = USER_TRAMPOLINE_BASE;
                 frame->x[0] = (uint64_t)actual_argc;
                 frame->x[1] = (actual_argc > 0) ? USER_ARGV_BASE : 0;
-
                 // TLB flush for the new mappings
                 mmu_tlb_invalidate_all();
                 break;
@@ -1098,10 +1134,10 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
             // Check if any thread is blocked CALLING to us (synchronous)
             NevaThread* sender = NULL;
-            for (int i = 0; i < 16; i++) {
+            for (int i = 0; i < 32; i++) {
                 extern NevaThread* scheduler_get_thread(int idx);
                 NevaThread* t = scheduler_get_thread(i);
-                if (!t) break;
+                if (!t) continue;
                 if (t->state == THREAD_BLOCKED && t->ipc_state == IPC_CALLING
                     && t->ipc_peer == receiver->id) {
                     sender = t;
@@ -1115,7 +1151,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             if (!sender) {
                 for (int i = 0; i < 16 && !async_sender; i++) {
                     NevaThread* t = scheduler_get_thread(i);
-                    if (!t) break;
+                    if (!t) continue;
                     for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {
                         if (t->async_slots[s].target_pid == receiver->id
                             && !t->async_slots[s].completed) {
@@ -1219,6 +1255,226 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
+        // ====================================================================
+        // User Identity
+        // ====================================================================
+
+        case 23: { // GETUID
+            NevaThread* current = scheduler_current_thread();
+            frame->x[0] = (uint64_t)current->uid;
+            break;
+        }
+
+        case 24: { // GETGID
+            NevaThread* current = scheduler_current_thread();
+            frame->x[0] = (uint64_t)current->gid;
+            break;
+        }
+
+        case 25: { // SETUID(uid) — POSIX rules
+            NevaThread* current = scheduler_current_thread();
+            uint16_t new_uid = (uint16_t)frame->x[0];
+            if (current->euid == 0) {
+                // Root: set all three
+                current->uid = new_uid;
+                current->euid = new_uid;
+                current->suid = new_uid;
+                frame->x[0] = 0;
+            } else if (new_uid == current->uid || new_uid == current->euid
+                       || new_uid == current->suid) {
+                // Non-root: can only set euid to one of the saved values
+                current->euid = new_uid;
+                frame->x[0] = 0;
+            } else {
+                frame->x[0] = (uint64_t)-1;
+            }
+            break;
+        }
+
+        case 26: { // SETGID(gid) — POSIX rules
+            NevaThread* current = scheduler_current_thread();
+            uint16_t new_gid = (uint16_t)frame->x[0];
+            if (current->egid == 0) {
+                current->gid = new_gid;
+                current->egid = new_gid;
+                current->sgid = new_gid;
+                frame->x[0] = 0;
+            } else if (new_gid == current->gid || new_gid == current->egid
+                       || new_gid == current->sgid) {
+                current->egid = new_gid;
+                frame->x[0] = 0;
+            } else {
+                frame->x[0] = (uint64_t)-1;
+            }
+            break;
+        }
+
+        case 27: { // GETEUID
+            NevaThread* current = scheduler_current_thread();
+            frame->x[0] = (uint64_t)current->euid;
+            break;
+        }
+
+        case 28: { // GETEGID
+            NevaThread* current = scheduler_current_thread();
+            frame->x[0] = (uint64_t)current->egid;
+            break;
+        }
+
+        case 29: { // SETEUID(euid)
+            NevaThread* current = scheduler_current_thread();
+            uint16_t new_euid = (uint16_t)frame->x[0];
+            if (current->euid == 0 || new_euid == current->uid
+                || new_euid == current->suid) {
+                current->euid = new_euid;
+                frame->x[0] = 0;
+            } else {
+                frame->x[0] = (uint64_t)-1;
+            }
+            break;
+        }
+
+        case 30: { // SETEGID(egid)
+            NevaThread* current = scheduler_current_thread();
+            uint16_t new_egid = (uint16_t)frame->x[0];
+            if (current->egid == 0 || new_egid == current->gid
+                || new_egid == current->sgid) {
+                current->egid = new_egid;
+                frame->x[0] = 0;
+            } else {
+                frame->x[0] = (uint64_t)-1;
+            }
+            break;
+        }
+
+        case 31: { // GETGROUPS(buf, max_count)
+            NevaThread* current = scheduler_current_thread();
+            uint16_t* buf = (uint16_t*)frame->x[0];
+            int max_count = (int)frame->x[1];
+            int count = current->ngroups;
+            if (count > max_count) count = max_count;
+            for (int i = 0; i < count; i++)
+                buf[i] = current->groups[i];
+            frame->x[0] = (uint64_t)current->ngroups;
+            break;
+        }
+
+        case 32: { // SETGROUPS(buf, count) — root only
+            NevaThread* current = scheduler_current_thread();
+            if (current->euid != 0) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+            uint16_t* buf = (uint16_t*)frame->x[0];
+            int count = (int)frame->x[1];
+            if (count < 0 || count > 16) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+            for (int i = 0; i < count; i++)
+                current->groups[i] = buf[i];
+            current->ngroups = (uint8_t)count;
+            frame->x[0] = 0;
+            break;
+        }
+
+        // ====================================================================
+        // Shared Memory
+        // ====================================================================
+
+        case 33: { // SHM_CREATE(size, flags)
+            size_t size = (size_t)frame->x[0];
+            (void)frame->x[1]; // flags (currently unused)
+            NevaThread* current = scheduler_current_thread();
+
+            ShmRegion* shm = shm_create(size);
+            if (!shm) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+
+            neva_handle_t h = process_handle_register(current, &shm->base,
+                                                       HANDLE_RIGHT_ALL);
+            if (h == NEVA_INVALID_HANDLE) {
+                // Destroy via vtable
+                if (shm->base.vtable->destroy)
+                    shm->base.vtable->destroy(&shm->base);
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+            frame->x[0] = (uint64_t)h;
+            break;
+        }
+
+        case 34: { // SHM_MAP(handle, vaddr_hint, flags)
+            neva_handle_t handle = (neva_handle_t)frame->x[0];
+            (void)frame->x[1]; // vaddr_hint (currently unused, auto-assign)
+            (void)frame->x[2]; // flags (currently unused)
+            NevaThread* current = scheduler_current_thread();
+
+            NevaObject* obj = process_handle_resolve(current, handle,
+                                                      HANDLE_RIGHT_READ);
+            if (!obj || obj->vtable->get_type(obj)[0] != 's') {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+
+            ShmRegion* shm = (ShmRegion*)obj;
+            uintptr_t vaddr = shm_map(current, shm, handle);
+            frame->x[0] = (uint64_t)vaddr;
+            break;
+        }
+
+        case 35: { // SHM_UNMAP(handle)
+            neva_handle_t handle = (neva_handle_t)frame->x[0];
+            NevaThread* current = scheduler_current_thread();
+
+            int rc = shm_unmap(current, handle);
+            if (rc == 0) {
+                // Release the handle manually
+                if (current->handles && handle < current->handle_count) {
+                    NevaObject* obj = current->handles[handle].obj;
+                    if (obj) {
+                        obj->ref_count--;
+                        current->handles[handle].obj = NULL;
+                        current->handles[handle].rights = 0;
+                    }
+                }
+            }
+            frame->x[0] = (uint64_t)rc;
+            break;
+        }
+
+        case 36: { // CREATE_IPC_CONSOLE — creates an IpcConsole proxy object
+            NevaThread* current = scheduler_current_thread();
+            NevaObject* ipc_obj = ipc_console_create(current->id);
+            if (!ipc_obj) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+            neva_handle_t h = process_handle_register(current, ipc_obj, HANDLE_RIGHT_ALL);
+            frame->x[0] = (uint64_t)h;
+            break;
+        }
+
+        case 37: { // SPAWN_WITH_CONSOLE(name, console_handle, argv_buf, argv_len)
+            NevaThread* current = scheduler_current_thread();
+            const char* name = (const char*)frame->x[0];
+            neva_handle_t console_h = (neva_handle_t)frame->x[1];
+            const char* argv_buf = (const char*)frame->x[2];
+            size_t argv_len = (size_t)frame->x[3];
+
+            // Resolve the console handle to a kernel object
+            NevaObject* console_obj = process_handle_resolve(current, console_h, 0);
+            if (!console_obj) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+
+            frame->x[0] = task_spawn_ext_with_console(name, argv_buf, argv_len, console_obj);
+            break;
+        }
+
         }
     } else {
         // Fault in current thread
@@ -1244,8 +1500,10 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         LOG_ERROR0("Thread fault");
         LOG_ERROR_X("  ESR=", esr);
         LOG_ERROR_X("  ELR=", frame->elr_el1);
+        LOG_ERROR_X("  EC=", (esr >> 26) & 0x3F);
+        LOG_ERROR_X("  spsr=", frame->spsr_el1);
 
-        scheduler_kill_current();
+        scheduler_kill_current(1);
     }
 
     // Check for pending signals on return to userspace
@@ -1259,7 +1517,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     LOG_INFO_U("Signal ", sig);
                     LOG_INFO0(" (default) — terminating\n");
                     current->signals.pending &= ~(1U << sig);
-                    scheduler_kill_current();
+                    scheduler_kill_current(128 + sig);
                 }
                 return signal_deliver(frame, sig, current);
             }

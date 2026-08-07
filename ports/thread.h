@@ -3,6 +3,7 @@
 #include "object.h"
 #include "handle.h"
 #include "signal.h"
+#include "shm.h"
 #include <stdint.h>
 
 // Thread lifecycle states
@@ -65,6 +66,7 @@ typedef struct NevaThread {
     uint32_t id;
     uint32_t parent_pid;         // 0 = kernel-spawned
     ThreadState state;
+    int32_t exit_code;            // Exit code (set by sys_exit, read by sys_wait)
     ThreadPriority priority;
     HandleEntry* handles;        // Per-process handle table (NULL = use global)
     uint32_t handle_count;       // Next free slot in handles[]
@@ -94,15 +96,33 @@ typedef struct NevaThread {
     // Per-thread memory ownership tracking
     void* owned_allocs;          // Head of intrusive linked list (BlockHeader*, opaque here)
 
+    // User identity (POSIX-like credentials)
+    uint16_t uid;               // Real UID (0 = root)
+    uint16_t gid;               // Real GID (0 = root group)
+    uint16_t euid;              // Effective UID (used for permission checks)
+    uint16_t egid;              // Effective GID (used for permission checks)
+    uint16_t suid;              // Saved UID (for restoring after setuid)
+    uint16_t sgid;              // Saved GID (for restoring after setgid)
+    uint16_t groups[16];        // Supplementary groups
+    uint8_t  ngroups;           // Number of supplementary groups (max 16)
+
     // Signal handling
     SignalState signals;         // Signal state (handlers, pending, saved frame)
+
+    // FP/NEON register state (32 × 128-bit = 512 bytes)
+    uint64_t fp_regs[64];        // Q0-Q31 saved here (2 × uint64_t per Q register)
+    uint8_t  fp_used;            // 1 = this thread has used FP registers
+
+    // Shared memory mapping tracking
+    ShmMapping shm_mappings[SHM_MAX_MAPPINGS]; // Active SHM mappings
+    uintptr_t  shm_next_vaddr;   // Next available VA for SHM mapping
 } NevaThread;
 
 // Scheduler Contract
 void scheduler_add_thread(NevaThread* thread);
 uint64_t scheduler_switch(uint64_t current_sp);
 [[noreturn]] void scheduler_start(void);
-[[noreturn]] void scheduler_kill_current(void);
+[[noreturn]] void scheduler_kill_current(int exit_code);
 NevaThread* scheduler_current_thread(void);
 uint32_t scheduler_alloc_pid(void);
 int scheduler_thread_count(void);

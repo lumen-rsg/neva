@@ -1,5 +1,6 @@
 #include "kmsg.h"
 #include "object.h"
+#include "vfs.h"
 #include "handle.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -18,7 +19,7 @@ static uint64_t kmsg_file_rpc(NevaObject* self, const NevaMessage* msg) {
     KMsgFile* f = (KMsgFile*)self;
 
     switch (msg->method) {
-    case 1: { // READ(buf, max_size)
+    case FILE_RPC_READ: {
         char* buf = (char*)msg->arg0;
         uint32_t max_size = (uint32_t)msg->arg1;
         if (!buf || max_size == 0) return 0;
@@ -27,7 +28,7 @@ static uint64_t kmsg_file_rpc(NevaObject* self, const NevaMessage* msg) {
         f->read_offset += n;
         return (uint64_t)n;
     }
-    case 4: // SIZE — total bytes written
+    case FILE_RPC_SIZE:
         return (uint64_t)kmsg_total_written();
     }
 

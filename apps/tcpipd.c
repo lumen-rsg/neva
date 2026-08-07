@@ -292,11 +292,11 @@ static uint16_t alloc_ephemeral_port(void) {
 // ============================================================================
 
 static int net_send(const uint8_t* frame, uint32_t len) {
-    return (int)sys_rpc(g_net_h, 1, (uint64_t)frame, (uint64_t)len);
+    return (int)sys_rpc(g_net_h, NET_RPC_SEND, (uint64_t)frame, (uint64_t)len);
 }
 
 static int net_recv(uint8_t* buf, uint32_t size) {
-    return (int)sys_rpc(g_net_h, 2, (uint64_t)buf, (uint64_t)size);
+    return (int)sys_rpc(g_net_h, NET_RPC_RECV, (uint64_t)buf, (uint64_t)size);
 }
 
 // ============================================================================
@@ -1416,11 +1416,11 @@ void main(void) {
     g_net_h = sys_ns_lookup("net0");
     if (g_net_h == 0) {
         neva_println("tcpipd: net0 not found");
-        sys_exit();
+        sys_exit(0);
     }
 
     // Get MAC address
-    sys_rpc(g_net_h, 3, (uint64_t)g_mac, 0);
+    sys_rpc(g_net_h, NET_RPC_GET_MAC, (uint64_t)g_mac, 0);
     neva_print("tcpipd: MAC=");
     for (int i = 0; i < 6; i++) {
         const char* hex = "0123456789ABCDEF";

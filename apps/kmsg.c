@@ -19,7 +19,7 @@ void main(void) {
     int total = 0;
 
     for (;;) {
-        int n = (int)sys_rpc(kmsg_h, 1, (uint64_t)buf, sizeof(buf) - 1);
+        int n = (int)sys_rpc(kmsg_h, FILE_RPC_READ, (uint64_t)buf, sizeof(buf) - 1);
         if (n <= 0) break;
         buf[n] = '\0';
         neva_print(buf);

@@ -44,6 +44,12 @@ typedef struct {
 // Global singleton — accessed by fb_console for getc()
 IInputDevice* g_input_dev;
 
+// Raw event ring buffer for compositor access
+#define RAW_EVENT_BUF_SIZE 256
+static InputEvent g_raw_events[RAW_EVENT_BUF_SIZE];
+static volatile uint32_t g_raw_head;
+static volatile uint32_t g_raw_tail;
+
 // Debug counters
 volatile uint32_t g_irq_count;
 volatile uint32_t g_key_count;
@@ -89,7 +95,15 @@ static void input_process_key(VirtioInputDev* dev, const InputEvent* ev) {
     int shifted = *dev->shift_state_ptr ||
                   (*dev->caps_lock_ptr && code >= KEY_A && code <= KEY_Z);
     char ch = shifted ? keymap_shifted[code] : keymap_unshifted[code];
-    if (ch == 0) return;
+
+    // Navigation keys: produce private codes bypassing keymap
+    if (ch == 0) {
+        if (code == KEY_UP)         ch = (char)0x80;
+        else if (code == KEY_DOWN)  ch = (char)0x81;
+        else if (code == KEY_LEFT)  ch = (char)0x82;
+        else if (code == KEY_RIGHT) ch = (char)0x83;
+        else return;
+    }
 
     // Ctrl+A-Z → control characters 1-26
     if (*dev->ctrl_state_ptr && ch >= 'a' && ch <= 'z') ch = ch - 'a' + 1;
@@ -152,6 +166,16 @@ static void virtio_input_irq_handler(uint32_t intid, void* ctx) {
         uint16_t desc_idx = (uint16_t)vt->used->ring[slot].id;
         InputEvent* ev = &dev->event_bufs[desc_idx];
 
+        // Capture raw event for compositor (before decoding)
+        if (ev->type == EV_KEY || ev->type == EV_REL) {
+            uint32_t raw_tail = g_raw_tail;
+            uint32_t next_tail = (raw_tail + 1) % RAW_EVENT_BUF_SIZE;
+            if (next_tail != g_raw_head) {
+                g_raw_events[raw_tail] = *ev;
+                g_raw_tail = next_tail;
+            }
+        }
+
         // Route event
         if (ev->type == EV_KEY) {
             if (ev->code < BTN_LEFT) {
@@ -199,6 +223,35 @@ static MouseState        g_mouse;
 // IInputDevice VTable
 // ============================================================================
 
+// RPC method numbers for input device
+#define INPUT_RPC_GET_RAW   10  // arg0=buf_ptr, arg1=buf_size -> count of events
+
+// RPC handler — allows compositor to poll raw events via sys_rpc
+static uint64_t virtio_input_rpc(NevaObject* self, const NevaMessage* msg) {
+    (void)self;
+
+    if (msg->method == INPUT_RPC_GET_RAW) {
+        InputEvent* buf = (InputEvent*)(uintptr_t)msg->arg0;
+        uint32_t max_events = (uint32_t)msg->arg1;
+        if (!buf || max_events == 0) return 0;
+
+        uint32_t count = 0;
+        while (g_raw_head != g_raw_tail && count < max_events) {
+            buf[count] = g_raw_events[g_raw_head];
+            g_raw_head = (g_raw_head + 1) % RAW_EVENT_BUF_SIZE;
+            count++;
+        }
+        return (uint64_t)count;
+    }
+
+    return (uint64_t)-1;
+}
+
+static const char* virtio_input_get_type(NevaObject* self) {
+    (void)self;
+    return "input";
+}
+
 static char virtio_input_getc(IInputDevice* self) {
     (void)self;
     if (g_kbd_head == g_kbd_tail) return 0;
@@ -214,8 +267,8 @@ static void virtio_input_get_mouse(IInputDevice* self, MouseState* out) {
 
 static const IInputDeviceVTable virtio_input_vtable = {
     .base_vtable = {
-        .rpc = NULL,
-        .get_type = NULL,
+        .rpc = virtio_input_rpc,
+        .get_type = virtio_input_get_type,
         .destroy = NULL,
     },
     .getc = virtio_input_getc,

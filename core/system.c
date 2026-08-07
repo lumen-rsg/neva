@@ -8,33 +8,36 @@
 #include "thread.h"
 #include "cpulocal.h"
 #include "debug.h"
+#include "system.h"
 #include <stdint.h>
 
-// Process info entry: 16 bytes
+// Process info entry: 24 bytes
 typedef struct {
     uint32_t pid;
     uint32_t state;
     uint32_t parent_pid;
+    uint32_t uid;
+    uint32_t gid;
     uint32_t _pad;
 } ProcInfoEntry;
 
 static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
     (void)self;
-    if (msg->method == 1) { // Method 1: Get CPU ID
+    if (msg->method == SYSTEM_RPC_GET_CPU_ID) {
         return cpulocal_get()->cpu_id;
     }
-    if (msg->method == 2) { // Method 2: Uptime (ms since boot)
+    if (msg->method == SYSTEM_RPC_UPTIME) {
         extern uint64_t scheduler_uptime_ms(void);
         return scheduler_uptime_ms();
     }
-    if (msg->method == 3) { // Method 3: Process list
+    if (msg->method == SYSTEM_RPC_PROC_LIST) {
         uint8_t* buf = (uint8_t*)msg->arg0;
         size_t buf_size = (size_t)msg->arg1;
-        if (!buf || buf_size < 16) return 0;
+        if (!buf || buf_size < sizeof(ProcInfoEntry)) return 0;
 
         int count = 0;
         extern NevaThread* scheduler_get_thread(int idx);
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < 32; i++) {
             NevaThread* t = scheduler_get_thread(i);
             if (!t) break;
 
@@ -45,12 +48,14 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
             entry->pid = t->id;
             entry->state = (uint32_t)t->state;
             entry->parent_pid = t->parent_pid;
+            entry->uid = (uint32_t)t->euid;
+            entry->gid = (uint32_t)t->egid;
             entry->_pad = 0;
             count++;
         }
         return (uint64_t)count;
     }
-    if (msg->method == 4) { // Method 4: Memory info
+    if (msg->method == SYSTEM_RPC_MEM_INFO) {
         uint64_t* info = (uint64_t*)msg->arg0;
         if (!info) return (uint64_t)-1;
 
@@ -66,7 +71,7 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
 
         return 4;
     }
-    if (msg->method == 5) { // Method 5: Keyboard debug info
+    if (msg->method == SYSTEM_RPC_KBD_DEBUG) {
         // layout: info[0]=irq_count, info[1]=key_count, info[2]=g_input_dev
         //         info[3]=used_idx(driver), info[4]=used_idx(device), info[5]=spi
         //         info[6]=transport_idx, info[7]=mmio_base
@@ -210,6 +215,10 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
                    ((uint64_t)g_unhandled_irq_count << 16) | (uint64_t)g_last_unknown_intid;
 
         return 20;
+    }
+    if (msg->method == SYSTEM_RPC_RANDOM) {
+        extern uint64_t prng_next(void);
+        return prng_next();
     }
     return 0;
 }

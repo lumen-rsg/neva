@@ -9,6 +9,7 @@
 #include "block.h"
 #include "nameserver.h"
 #include "net.h"
+#include "input.h"
 #include "irq.h"
 #include "gic.h"
 #include "driver.h"
@@ -18,6 +19,8 @@
 #include "prng.h"
 #include "kmsg.h"
 #include "devfs.h"
+#include "nevfs.h"
+#include "system.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -25,9 +28,9 @@
 extern IConsole* pl011_uart_init(void);
 extern void load_vectors(void);
 extern IVfs* ramfs_init(void);
-extern NevaObject* system_init(void);
 extern void* kmalloc(size_t size);
 extern void kfree(void* ptr);
+extern size_t strlen(const char* s);
 extern void kmalloc_early_init(void);
 extern void kmalloc_init_dynamic(void);
 extern void scheduler_add_thread(NevaThread* thread);
@@ -77,20 +80,22 @@ static void setup_user_thread(NevaThread* t, uintptr_t entry_point,
     t->id = id;
     t->address_space = as;
     t->brk_base = brk_base;
-    t->brk_limit = brk_base + (64 * MMU_PAGE_SIZE);  // Default: 256 KB heap
+    t->brk_limit = brk_base + (2048 * MMU_PAGE_SIZE);  // Default: 8 MB heap
     t->k_stack = k_stack;
 
     // Zero signal state (all handlers = SIG_DFL, no pending/blocked)
     uint8_t* sig = (uint8_t*)&t->signals;
     for (size_t i = 0; i < sizeof(SignalState); i++) sig[i] = 0;
 
-    // 1. Map the stack page at USER_STACK_BASE
-    uintptr_t stack_phys = pmm_alloc_page();
-    if (stack_phys == 0) {
-        LOG_ERROR0("setup_user_thread: failed to alloc stack page\n");
-        return;
+    // 1. Map the stack pages at USER_STACK_BASE (16 pages = 64 KB)
+    for (int i = 0; i < 16; i++) {
+        uintptr_t stack_phys = pmm_alloc_page();
+        if (stack_phys == 0) {
+            LOG_ERROR0("setup_user_thread: failed to alloc stack page\n");
+            return;
+        }
+        mmu_map_page(as, USER_STACK_BASE + (i * MMU_PAGE_SIZE), stack_phys, PTE_USER_RW);
     }
-    mmu_map_page(as, USER_STACK_BASE, stack_phys, PTE_USER_RW);
 
     // 2. Map the exit trampoline page at USER_TRAMPOLINE_BASE
     uintptr_t trampoline_phys = pmm_alloc_page();
@@ -170,12 +175,12 @@ static void setup_user_thread(NevaThread* t, uintptr_t entry_point,
     }
 
     // 4. Forge TrapFrame for EL0t entry
-    TrapFrame* frame = (TrapFrame*)(k_stack + 8192 - sizeof(TrapFrame));
+    TrapFrame* frame = (TrapFrame*)(k_stack + 16384 - sizeof(TrapFrame));
     uint8_t* p = (uint8_t*)frame;
     for (size_t i = 0; i < sizeof(TrapFrame); i++) p[i] = 0;
 
     frame->elr_el1 = entry_point;                       // Entry from ELF
-    frame->sp_el0 = USER_STACK_BASE + MMU_PAGE_SIZE;    // Stack top (grows down)
+    frame->sp_el0 = USER_STACK_BASE + (16 * MMU_PAGE_SIZE);  // Stack top (64 KB, grows down)
     frame->spsr_el1 = 0x340;                            // EL0t, IRQ unmasked
     frame->lr = USER_TRAMPOLINE_BASE;                   // On ret → EXIT syscall
     frame->x[0] = (uint64_t)actual_argc;                // argc
@@ -199,25 +204,51 @@ static inline void sys_yield(void) {
 // Shared helper: open a binary from any registered VFS and read into kernel memory.
 // On success, returns 0 and sets *out_buf / *out_size. Caller must kfree the buffer.
 uint64_t vfs_open_binary(const char* name, void** out_buf, uint32_t* out_size) {
-    NevaMessage open_msg = { .method = 1, .arg0 = (uint64_t)name };
     neva_handle_t file_h = 0;
+    size_t nlen = strlen(name);
 
-    for (int i = 0; i < g_vfs_count; i++) {
-        NevaObject* vfs_obj = handle_resolve(g_vfs_handles[i]);
-        if (!vfs_obj) continue;
-        file_h = (neva_handle_t)vfs_obj->vtable->rpc(vfs_obj, &open_msg);
-        if (file_h != 0) break;
+    // Try "/bin/<name>" first — uses path-based resolution to target ramfs
+    // specifically, avoiding bare-name matches against procfs/devfs entries.
+    if (nlen > 0 && nlen < 60 && name[0] != '/') {
+        char prefixed[68];
+        const char prefix[] = "/bin/";
+        for (int i = 0; i < 5; i++) prefixed[i] = prefix[i];
+        for (size_t i = 0; i < nlen; i++) prefixed[5 + i] = name[i];
+        prefixed[5 + nlen] = '\0';
+        NevaMessage pmsg = { .method = VFS_RPC_OPEN, .arg0 = (uint64_t)prefixed };
+        for (int i = 0; i < g_vfs_count; i++) {
+            NevaObject* vfs_obj = handle_resolve(g_vfs_handles[i]);
+            if (!vfs_obj) continue;
+            file_h = (neva_handle_t)vfs_obj->vtable->rpc(vfs_obj, &pmsg);
+            if (file_h != 0) break;
+        }
     }
-    if (file_h == 0) return (uint64_t)-1;
+
+    // Fallback: try the name as-is (works for full paths, bare names on other mounts)
+    if (file_h == 0) {
+        NevaMessage open_msg = { .method = VFS_RPC_OPEN, .arg0 = (uint64_t)name };
+        for (int i = 0; i < g_vfs_count; i++) {
+            NevaObject* vfs_obj = handle_resolve(g_vfs_handles[i]);
+            if (!vfs_obj) continue;
+            file_h = (neva_handle_t)vfs_obj->vtable->rpc(vfs_obj, &open_msg);
+            if (file_h != 0) break;
+        }
+    }
+
+    if (file_h == 0 || file_h == (neva_handle_t)-1) return (uint64_t)-1;
 
     NevaObject* file_obj = handle_resolve(file_h);
-    NevaMessage size_msg = { .method = 4, .arg0 = 0 };
+    if (!file_obj) {
+        LOG_ERROR_U("vfs_open_binary: handle_resolve failed, handle=", file_h);
+        return (uint64_t)-1;
+    }
+    NevaMessage size_msg = { .method = FILE_RPC_SIZE, .arg0 = 0 };
     uint32_t file_size = (uint32_t)file_obj->vtable->rpc(file_obj, &size_msg);
-    if (file_size == 0 || file_size > 65536) return (uint64_t)-1;
+    if (file_size == 0 || file_size > (8 * 1024 * 1024)) return (uint64_t)-1;
 
     void* code_mem = kmalloc(file_size);
     if (!code_mem) return (uint64_t)-1;
-    NevaMessage read_msg = { .method = 1, .arg0 = (uint64_t)code_mem, .arg1 = file_size };
+    NevaMessage read_msg = { .method = FILE_RPC_READ, .arg0 = (uint64_t)code_mem, .arg1 = file_size };
     file_obj->vtable->rpc(file_obj, &read_msg);
 
     // Release the file handle — don't leak RamFile in the global table
@@ -228,7 +259,8 @@ uint64_t vfs_open_binary(const char* name, void** out_buf, uint32_t* out_size) {
     return 0;
 }
 
-uint64_t task_spawn_ext(const char* name, const char* argv_buf, size_t argv_len) {
+static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
+                                     size_t argv_len, NevaObject* console_obj) {
     // 1. Open binary from VFS and read into kernel memory
     void* code_mem = NULL;
     uint32_t file_size = 0;
@@ -242,11 +274,10 @@ uint64_t task_spawn_ext(const char* name, const char* argv_buf, size_t argv_len)
     }
     mmu_copy_kernel_mapping(as);
 
-    // 6. Load ELF segments into the address space with ASLR bias
-    //    Random bias between 0x10000 and 0x07B00000, page-aligned.
-    //    Upper bound stays below fixed user mappings at 0x07C80000.
-    uintptr_t load_bias = (uintptr_t)prng_range_aligned(
-        0x10000ULL, 0x07B00000ULL, MMU_PAGE_SIZE);
+    //    ASLR bias: disabled for static executables (no relocation processing).
+    //    Non-PIE binaries use absolute addresses in data segment which break
+    //    with non-zero load_bias. TODO: enable for PIE binaries.
+    uintptr_t load_bias = 0;
     ElfLoadResult elf_result;
     if (elf_load(as, code_mem, file_size, load_bias, &elf_result) < 0) {
         kfree(code_mem);
@@ -259,7 +290,7 @@ uint64_t task_spawn_ext(const char* name, const char* argv_buf, size_t argv_len)
 
     // 7. Allocate thread resources
     NevaThread* t = (NevaThread*)kmalloc(sizeof(NevaThread));
-    uint8_t* k_stack = (uint8_t*)kmalloc(8192);
+    uint8_t* k_stack = (uint8_t*)kmalloc(16384);
     if (!t || !k_stack) {
         return (uint64_t)-1;
     }
@@ -295,19 +326,59 @@ uint64_t task_spawn_ext(const char* name, const char* argv_buf, size_t argv_len)
 
     // 9. Initialize per-process handle table and inherit standard handles
     handle_table_init(t);
-    process_handle_register(t, handle_resolve(1), HANDLE_RIGHT_ALL);  // Console -> slot 1
+    // Resolve parent thread early (needed for handle inheritance and later setup)
+    NevaThread* current = scheduler_current_thread();
+    // Handle 1: use custom console (IpcConsole) if provided, otherwise inherit
+    // from parent process's handle table (so IPC console proxies chain correctly),
+    // falling back to the global console for kernel-spawned processes.
+    if (console_obj) {
+        process_handle_register(t, console_obj, HANDLE_RIGHT_ALL);   // Custom console -> slot 1
+    } else {
+        NevaObject* parent_console = current
+            ? process_handle_resolve(current, 1, 0) : NULL;
+        process_handle_register(t,
+            parent_console ? parent_console : handle_resolve(1),
+            HANDLE_RIGHT_ALL);
+    }
     process_handle_register(t, handle_resolve(2), HANDLE_RIGHT_ALL);  // VFS -> slot 2
     process_handle_register(t, handle_resolve(3), HANDLE_RIGHT_ALL);  // System -> slot 3
 
+    // Initialize SHM mapping tracking
+    for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
+        t->shm_mappings[i].handle = 0;
+    }
+    t->shm_next_vaddr = 0;
+
     // 10. Set parent, priority, and hand to scheduler
-    NevaThread* current = scheduler_current_thread();
     t->parent_pid = current ? current->id : 0;
     t->id = pid;
     t->priority = THREAD_PRIORITY_LOW;
 
+    // Inherit credentials from parent (kernel threads are uid=0 by default)
+    t->uid  = current ? current->uid  : 0;
+    t->gid  = current ? current->gid  : 0;
+    t->euid = current ? current->euid : 0;
+    t->egid = current ? current->egid : 0;
+    t->suid = current ? current->suid : 0;
+    t->sgid = current ? current->sgid : 0;
+    t->ngroups = current ? current->ngroups : 0;
+    if (current) {
+        for (int gi = 0; gi < current->ngroups && gi < 16; gi++)
+            t->groups[gi] = current->groups[gi];
+    }
+
     scheduler_add_thread(t);
 
     return (uint64_t)pid; // Success — return child PID
+}
+
+uint64_t task_spawn_ext(const char* name, const char* argv_buf, size_t argv_len) {
+    return task_spawn_internal(name, argv_buf, argv_len, NULL);
+}
+
+uint64_t task_spawn_ext_with_console(const char* name, const char* argv_buf,
+                                      size_t argv_len, NevaObject* console_obj) {
+    return task_spawn_internal(name, argv_buf, argv_len, console_obj);
 }
 
 // Boot all secondary CPUs by setting their online flag and waking them.
@@ -467,16 +538,18 @@ void kmain(uintptr_t dtb_base) {
     // 2e. Probe virtio-blk devices and mount filesystems
     IVfs* fat_vfs = NULL;
     IVfs* ext4_vfs = NULL;
+    IVfs* nevfs_vfs = NULL;
     neva_handle_t fat32_h = 0;
     neva_handle_t ext4_h = 0;
+    neva_handle_t nevfs_h = 0;
     {
         extern IVfs* fat32_mount(IBlockDevice* block_dev);
         extern IVfs* ext4_mount(IBlockDevice* block_dev);
 
-        // Try up to 2 block devices
-        for (int dev_idx = 0; dev_idx < 2; dev_idx++) {
+        // Try up to 3 block devices
+        for (int dev_idx = 0; dev_idx < 3; dev_idx++) {
             IBlockDevice* blk = (dev_idx == 0)
-                ? virtio_blk_init() : virtio_blk_init_nth(1);
+                ? virtio_blk_init() : virtio_blk_init_nth(dev_idx);
             if (!blk) break;
             handle_register(&blk->base);
 
@@ -499,15 +572,35 @@ void kmain(uintptr_t dtb_base) {
                     continue;
                 }
             }
+
+            // Try nevfs
+            if (!nevfs_vfs) {
+                nevfs_vfs = nevfs_mount(blk);
+                if (nevfs_vfs) {
+                    nevfs_h = handle_register(&nevfs_vfs->base);
+                    LOG_INFO0("nevfs: mounted.\n");
+                    continue;
+                }
+            }
         }
 
         if (!fat_vfs) LOG_INFO0("fat32: no valid filesystem found.\n");
         if (!ext4_vfs) LOG_INFO0("ext4: no valid filesystem found.\n");
+        if (!nevfs_vfs) LOG_INFO0("nevfs: no valid filesystem found.\n");
     }
 
     // 2f. Create unified mount VFS
     IVfs* mountvfs = mountvfs_init();
-    mountvfs_add(mountvfs, "bin", ramfs_vfs, ramfs_h);
+    if (nevfs_vfs) {
+        // Normal boot: nevfs disk is root, ramfs at /boot for recovery
+        mountvfs_add(mountvfs, "", nevfs_vfs, nevfs_h);      // root = disk
+        mountvfs_add(mountvfs, "boot", ramfs_vfs, ramfs_h);  // /boot = ramfs
+        LOG_INFO0("boot: nevfs mounted as root (/)\n");
+    } else {
+        // Fallback: no disk found, ramfs is root (recovery mode)
+        mountvfs_add(mountvfs, "", ramfs_vfs, ramfs_h);      // root = ramfs
+        LOG_WARN0("boot: no nevfs found, ramfs recovery mode\n");
+    }
     if (fat_vfs) mountvfs_add(mountvfs, "mnt/sd", fat_vfs, fat32_h);
     if (ext4_vfs) mountvfs_add(mountvfs, "mnt/ext4", ext4_vfs, ext4_h);
     neva_handle_t mountvfs_h = handle_register(&mountvfs->base);
@@ -522,6 +615,19 @@ void kmain(uintptr_t dtb_base) {
     mountvfs_add(mountvfs, "dev", devfs, devfs_h);
     LOG_INFO0("devfs: initialized.\n");
 
+    // 2f-3. Initialize procfs and mount at /proc
+    {
+        extern IVfs* procfs_init(void);
+        extern int procfs_add(IVfs*, const char*, uint32_t);
+        IVfs* procfs = procfs_init();
+        neva_handle_t procfs_h = handle_register(&procfs->base);
+        procfs_add(procfs, "uptime",  1);  // PROCFS_TYPE_UPTIME
+        procfs_add(procfs, "meminfo", 2);  // PROCFS_TYPE_MEMINFO
+        procfs_add(procfs, "version", 3);  // PROCFS_TYPE_VERSION
+        mountvfs_add(mountvfs, "proc", procfs, procfs_h);
+        LOG_INFO0("procfs: initialized.\n");
+    }
+
     // 2g. Initialize nameserver and register built-in services
     ns_init();
     ns_register("console", &g_console->base, HANDLE_RIGHT_ALL, 0);
@@ -530,6 +636,7 @@ void kmain(uintptr_t dtb_base) {
     ns_register("system", handle_resolve(3), HANDLE_RIGHT_ALL, 0);
     if (fat_vfs) ns_register("fat32", &fat_vfs->base, HANDLE_RIGHT_ALL, 0);
     if (ext4_vfs) ns_register("ext4", &ext4_vfs->base, HANDLE_RIGHT_ALL, 0);
+    if (nevfs_vfs) ns_register("nevfs", &nevfs_vfs->base, HANDLE_RIGHT_ALL, 0);
 
     // 2g-1. Register kmsg device in nameserver
     {
@@ -549,9 +656,19 @@ void kmain(uintptr_t dtb_base) {
     extern void virtio_gpu_init(void);
     virtio_gpu_init();
 
+    // 2h-1. Initialize framebuffer device object (fb0)
+    extern void fbdev_init(void);
+    fbdev_init();
+
     // 2h-2. Initialize virtio-input (keyboard + mouse)
     extern void virtio_input_init(void);
     virtio_input_init();
+
+    // Register input device as "input0" in nameserver (for compositor)
+    extern IInputDevice* g_input_dev;
+    if (g_input_dev) {
+        ns_register("input0", &g_input_dev->base, HANDLE_RIGHT_ALL, 0);
+    }
 
     // 2h-3. Initialize virtio-console (serial port over virtio)
     extern IConsole* virtio_console_init(void);
@@ -587,7 +704,7 @@ void kmain(uintptr_t dtb_base) {
     // The userspace nameserver can extend this with dynamic registrations.
     task_spawn_ext("nameserv", NULL, 0);
 
-    // 3b. Spawn init process (user-space shell) from ramfs
+    // 3b. Spawn init process from root filesystem
     task_spawn_ext("init", NULL, 0);
 
     // 3b. Boot secondary CPUs (after all kernel init is complete)

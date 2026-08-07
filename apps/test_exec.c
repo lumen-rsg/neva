@@ -16,5 +16,5 @@ void main(void) {
     neva_print("EXEC_TEST: FAIL (exec returned ");
     neva_print_int((uint64_t)ret);
     neva_print(")\n");
-    sys_exit();
+    sys_exit(0);
 }

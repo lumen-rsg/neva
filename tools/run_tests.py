@@ -73,7 +73,7 @@ def send(cmd):
 
 # Wait for shell prompt
 print("--- Waiting for boot ---", flush=True)
-if not read_until(b'neva> ', 30):
+if not read_until(b'nsh> ', 30):
     print("BOOT FAILED!")
     proc.kill()
     sys.exit(1)
@@ -83,14 +83,14 @@ print("\n--- Running tests ---", flush=True)
 # (command, expected, wait_seconds)
 tests = [
     ('help',                      b'Commands:',           2),
-    ('cat hello.txt',             b'Hello from Neva!',    2),
+    ('cat /etc/hello.txt',        b'Hello from Neva!',    2),
     ('cat test.txt',              b'Hello from',          2),
     ('run sysinfo',               b'Hello from sysinfo',  4),
     ('run echo hello world',      b'hello world',         4),
     ('ps',                        b'PID',                 3),
     ('meminfo',                   b'Heap:',               3),
     ('run test',                  b'0 failed',            10),
-    ('cp hello.txt COPY.TXT',     b'bytes copied',        6),
+    ('cp /etc/hello.txt COPY.TXT',b'bytes copied',        6),
     ('cat COPY.TXT',              b'Hello from Neva!',    3),
     ('rm COPY.TXT',               b'deleted',             6),
     ('run test_signal',           b'SIGNAL_TEST: PASS',   5),

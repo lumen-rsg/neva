@@ -38,7 +38,7 @@ static uint64_t devfs_rpc(NevaObject* self, const NevaMessage* msg) {
     DevVfs* dv = (DevVfs*)self;
 
     switch (msg->method) {
-    case 1: { // OPEN(path)
+    case VFS_RPC_OPEN: {
         const char* path = (const char*)msg->arg0;
         if (!path) return 0;
 
@@ -60,7 +60,7 @@ static uint64_t devfs_rpc(NevaObject* self, const NevaMessage* msg) {
         return 0;  // Device not found
     }
 
-    case 2: { // LIST(buf, size)
+    case VFS_RPC_LIST: {
         char* buf = (char*)msg->arg0;
         size_t buf_size = (size_t)msg->arg1;
         size_t written = 0;
@@ -78,8 +78,8 @@ static uint64_t devfs_rpc(NevaObject* self, const NevaMessage* msg) {
     }
 
     // CREATE and UNLINK are not supported for devfs
-    case 3:  // CREATE
-    case 4:  // UNLINK
+    case VFS_RPC_CREATE:
+    case VFS_RPC_UNLINK:
         return (uint64_t)-1;
     }
 

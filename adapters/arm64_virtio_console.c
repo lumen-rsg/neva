@@ -134,13 +134,13 @@ static char virtio_console_getc(IConsole* self) {
 // RPC dispatch
 static uint64_t virtio_console_rpc(NevaObject* self, const NevaMessage* msg) {
     switch (msg->method) {
-    case 1: // PUTC
+    case CONSOLE_RPC_PUTC:
         virtio_console_putc((IConsole*)self, (char)msg->arg0);
         return 0;
-    case 2: // PRINT
+    case CONSOLE_RPC_PRINT:
         virtio_console_print((IConsole*)self, (const char*)(uintptr_t)msg->arg0);
         return 0;
-    case 3: // GETC
+    case CONSOLE_RPC_GETC:
         return (uint64_t)(unsigned char)virtio_console_getc((IConsole*)self);
     }
     return (uint64_t)-1;

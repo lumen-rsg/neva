@@ -10,5 +10,5 @@ void main(int argc, char* argv[]) {
         neva_print(argv[i]);
     }
     neva_putc('\n');
-    sys_exit();
+    sys_exit(0);
 }

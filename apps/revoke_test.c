@@ -21,7 +21,7 @@ void main(void) {
     int64_t fork_ret = sys_fork();
     if (fork_ret < 0) {
         neva_println("[revoke] FAIL: fork failed");
-        sys_exit();
+        sys_exit(0);
     }
 
     if (fork_ret == 0) {
@@ -36,7 +36,7 @@ void main(void) {
         // the kernel resolves the handle. A fault return is OK, what matters
         // is it doesn't return -1 (which means handle invalid).
         char buf[64];
-        uint64_t r1 = sys_rpc(vfs_h, 2, (uint64_t)buf, 64);
+        uint64_t r1 = sys_rpc(vfs_h, VFS_RPC_LIST, (uint64_t)buf, 64);
         neva_print("[revoke_child] pre-revoke rpc result=");
         neva_print_int((int)r1);
         neva_print("\n");
@@ -49,7 +49,7 @@ void main(void) {
         sys_yield();
 
         // Try using the handle after revocation (should fail)
-        uint64_t r2 = sys_rpc(vfs_h, 2, (uint64_t)buf, 64);
+        uint64_t r2 = sys_rpc(vfs_h, VFS_RPC_LIST, (uint64_t)buf, 64);
         neva_print("[revoke_child] post-revoke rpc result=");
         neva_print_int((int)r2);
         neva_print("\n");
@@ -66,7 +66,7 @@ void main(void) {
         } else {
             neva_println("[revoke_child] FAIL");
         }
-        sys_exit();
+        sys_exit(0);
     }
 
     // === PARENT ===

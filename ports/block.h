@@ -9,21 +9,28 @@
 
 #define BLOCK_SIZE 512  // Standard sector size
 
+// Block device RPC method numbers
+typedef enum {
+    BLOCK_RPC_READ     = 1,  // arg0=sector, arg1=buffer, arg2=count -> sectors read
+    BLOCK_RPC_WRITE    = 2,  // arg0=sector, arg1=buffer, arg2=count -> sectors written
+    BLOCK_RPC_GET_SIZE = 3,  // returns total sector count
+} BlockRpc;
+
 // --- The Block Device Contract ---
 typedef struct IBlockDevice IBlockDevice;
 
 typedef struct {
     INevaObjectVTable base_vtable;
-    
-    // Read sectors into buffer (method 1)
+
+    // Read sectors into buffer (BLOCK_RPC_READ)
     // Returns: number of sectors read, or -1 on error
     int (*read)(IBlockDevice* self, uint32_t sector, void* buffer, uint32_t count);
-    
-    // Write sectors from buffer (method 2)
-    // Returns: number of sectors written, or -1 on error  
+
+    // Write sectors from buffer (BLOCK_RPC_WRITE)
+    // Returns: number of sectors written, or -1 on error
     int (*write)(IBlockDevice* self, uint32_t sector, const void* buffer, uint32_t count);
-    
-    // Get total number of sectors (method 3)
+
+    // Get total number of sectors (BLOCK_RPC_GET_SIZE)
     uint64_t (*get_size)(IBlockDevice* self);
 } IBlockDeviceVTable;
 

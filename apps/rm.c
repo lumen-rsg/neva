@@ -11,7 +11,7 @@
 void main(int argc, char* argv[]) {
     if (argc < 2) {
         neva_println("Usage: rm <file>");
-        sys_exit();
+        sys_exit(1);
     }
 
     const char* path = argv[1];
@@ -19,10 +19,10 @@ void main(int argc, char* argv[]) {
     uint32_t vfs_h = sys_ns_lookup("vfs");
     if (vfs_h == 0) {
         neva_println("rm: VFS not found");
-        sys_exit();
+        sys_exit(1);
     }
 
-    uint64_t ret = sys_rpc(vfs_h, 4, (uint64_t)path, 0);
+    uint64_t ret = sys_rpc(vfs_h, VFS_RPC_UNLINK, (uint64_t)path, 0);
     if (ret == (uint64_t)-1) {
         neva_print("rm: ");
         neva_print(path);
@@ -32,5 +32,5 @@ void main(int argc, char* argv[]) {
         neva_println(path);
     }
 
-    sys_exit();
+    sys_exit(0);
 }

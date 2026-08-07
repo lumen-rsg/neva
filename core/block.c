@@ -59,17 +59,17 @@ static uint64_t ram_block_rpc(NevaObject* self, const NevaMessage* msg) {
     IBlockDevice* dev = (IBlockDevice*)self;
     
     switch (msg->method) {
-        case 1: // READ
-            return ram_block_read(dev, 
-                                  (uint32_t)(msg->arg0 & 0xFFFFFFFF), 
-                                  (void*)msg->arg1, 
+        case BLOCK_RPC_READ:
+            return ram_block_read(dev,
+                                  (uint32_t)(msg->arg0 & 0xFFFFFFFF),
+                                  (void*)msg->arg1,
                                   (uint32_t)(msg->arg2 & 0xFFFFFFFF));
-        case 2: // WRITE
+        case BLOCK_RPC_WRITE:
             return ram_block_write(dev,
                                    (uint32_t)(msg->arg0 & 0xFFFFFFFF),
                                    (const void*)msg->arg1,
                                    (uint32_t)(msg->arg2 & 0xFFFFFFFF));
-        case 3: // GET_SIZE
+        case BLOCK_RPC_GET_SIZE:
             return ram_block_get_size(dev);
         default:
             return -1;

@@ -1,0 +1,320 @@
+# AGENTS.md — Neva Microkernel Development Guide
+
+> This document serves as the canonical reference for the project's architecture,
+> coding conventions, and development roadmap. All contributions should follow these
+> guidelines.
+
+---
+
+## Table of Contents
+
+1. [Project Overview](#project-overview)
+2. [Architecture](#architecture)
+3. [Codestyle Map](#codestyle-map)
+4. [Build System](#build-system)
+
+
+---
+
+## Project Overview
+
+**Neva** is a hexagonal-architecture ARM64 microkernel. It targets the QEMU virt machine
+(`0x40000000`, Cortex-A72) and is written in freestanding C23 with ARM64 assembly for
+boot and trap handling.
+
+The core design principle: **everything is a `NevaObject` with a vtable**. Userspace
+interacts with kernel objects exclusively through opaque capability handles and RPC
+dispatch via SVC syscalls.
+
+---
+
+## Architecture
+
+### Directory Layout
+
+```
+ports/       Interface definitions (pure contracts — no implementation, no state)
+adapters/    Hardware-specific implementations of port interfaces
+core/        Kernel business logic (scheduler, memory, VFS, handle table, syscalls, ELF loader)
+boot/        ARM64 assembly: reset vector, exception vector table, context save/restore
+apps/        User-space applications (built as ELF binaries, embedded into ramfs)
+```
+
+### The Hexagonal Core
+
+```
+┌─────────────────────────────────────────────┐
+│                  Shell (EL0)                 │
+│   Shell ──SVC──► Syscall ──RPC──► Objects   │
+└──────────────────────┬──────────────────────┘
+                       │ SVC #0
+┌──────────────────────▼──────────────────────┐
+│                Kernel Core (EL1)             │
+│                                              │
+│  ┌──────────┐  ┌──────────┐  ┌───────────┐  │
+│  │ Scheduler│  │ Handles  │  │ ELF Loader│  │
+│  └──────────┘  └──────────┘  └───────────┘  │
+│  ┌──────────┐  ┌──────────┐                 │
+│  │ IPC Ring │  │Nameserver│                 │
+│  └──────────┘  └──────────┘                 │
+│                                              │
+│  Ports (interfaces):                         │
+│    object.h  console.h  vfs.h  block.h       │
+│    thread.h  handle.h  mmu.h  pmm.h  elf.h   │
+│    nameserver.h  irq.h  driver.h  dtb.h      │
+│    gic.h  debug.h  lib.h  memory.h           │
+└──────────────────────┬──────────────────────┘
+                       │
+┌──────────────────────▼──────────────────────┐
+│             Adapters (Hardware)              │
+│   arm64_pl011_uart.c    (console driver)    │
+│   arm64_gicv3.c         (interrupt ctrl)    │
+│   arm64_generic_timer.c (scheduler timer)   │
+│   arm64_virtio_blk.c    (block device)      │
+└─────────────────────────────────────────────┘
+```
+
+> **Note:** The shell runs at EL0 as the init process (first user-space program,
+> spawned by the kernel from ramfs). All user processes run at EL0 with per-process
+> address spaces and W^X enforcement (`PTE_USER_RX` for code, `PTE_USER_RW` for data).
+> Each user process has its own TTBR0 page table, 32-slot handle table, and signal state.
+> The kernel spawns "init" from ramfs at boot via `task_spawn_ext("init", NULL, 0)`.
+> Kernel `.text` and `.rodata` are mapped read-only after boot. Stack canaries enabled
+> for both kernel and user code. Process heap growth is bounded by `brk_limit`.
+> `mmu_copy_kernel_mapping` deep-copies PGD[0] page tables, filtering to kernel-only
+> entries (no `PTE_USER` bit), so user mappings are isolated across processes.
+
+### Object Model
+
+Every kernel object follows this pattern:
+
+1. **Inherit** `NevaObject` as the first struct member (C-style inheritance).
+2. **VTable** is a `static const` struct of function pointers, shared across all instances.
+3. **RPC dispatch**: `obj->vtable->rpc(obj, &msg)` is the universal method call mechanism.
+4. **Reference counting**: `ref_count` field managed by the handle table.
+5. **Initialization**: always via `object_init(&obj->base, &vtable)`.
+
+### Syscall ABI (ARM64)
+
+| Register | Role |
+|----------|------|
+| `x8` | Syscall number |
+| `x0` | Handle (arg 0) / Return value |
+| `x1` | Method (arg 1) |
+| `x2` | Arg 2 |
+| `x3` | Arg 3 |
+
+| Syscall | x8 | Description |
+|---------|-----|-------------|
+| RPC | 1 | Call a method on a handle (args: x0=handle, x1=method, x2=arg0, x3=arg1) |
+| YIELD | 2 | Cooperative context switch |
+| SPAWN | 3 | Create a new process from VFS binary (x0=name, x1=argv_buf, x2=argv_len) |
+| EXIT | 4 | Terminate current thread |
+| GETPID | 5 | Return current process ID |
+| WAIT | 6 | Wait for child process to exit (polling) |
+| SBRK | 7 | Expand process heap |
+| IPC_CALL | 8 | Send IPC message to target PID (x0=pid, x1=method, x2=arg0, x3=arg1, x4=handle) |
+| IPC_RECV | 9 | Receive IPC message (returns: x0=from_pid, x1-x3=msg, x4=handle) |
+| IPC_REPLY | 10 | Reply to last received message (x0=retval) |
+| NS_REGISTER | 11 | Register service name (x0=name, x1=handle, x2=rights) |
+| NS_LOOKUP | 12 | Look up service by name (x0=name, returns handle) |
+| SLEEP | 13 | Sleep for N milliseconds (x0=ms, blocks current thread) |
+| SIGACTION | 14 | Register signal handler (x0=sig, x1=handler, returns old handler) |
+| SIGRETURN | 15 | Return from signal handler (restores saved trap frame) |
+| KILL | 16 | Send signal to process (x0=pid, x1=sig) |
+| FORK | 17 | Fork process (eager copy) |
+| EXEC | 18 | Replace process image |
+| IPC_ASYNC_CALL | 19 | Non-blocking IPC send (returns slot_id 0-3) |
+| IPC_WAIT | 20 | Wait for async IPC reply (x0=slot or -1) |
+| REVOKE | 21 | Revoke capability (x0=handle, x1=target_pid, 0=all) |
+
+### Handle Table
+
+Handles are opaque `uint32_t` capability tokens. The kernel maps them to `NevaObject*`
+via per-process tables (32 slots each) with associated capability rights. Kernel threads
+use a global table (1024 slots, no rights tracking). Slot 0 is always invalid.
+Userspace never sees pointers — only handle numbers.
+
+Each per-process handle entry is a `HandleEntry { NevaObject* obj; uint32_t rights; }`.
+Rights: `HANDLE_RIGHT_READ`, `WRITE`, `RPC`, `TRANSFER`. RPC syscall checks `HANDLE_RIGHT_RPC`
+before dispatching. Handles can be attenuated via `process_handle_copy()`.
+
+User processes inherit handles 1–3 (console, VFS, system) with `HANDLE_RIGHT_ALL` at spawn time.
+Kernel handles: 1=console, 2=ramfs, 3=system. Additional handles registered dynamically
+for block devices (virtio-blk), FAT32 VFS, and ext4 VFS. Handle numbers vary based on
+probe order. `g_vfs_handles[]` tracks VFS handles for `task_spawn_ext`.
+Services registered in nameserver: `console`, `ramfs`, `system`, `fat32`, `ext4`.
+
+User apps discover VFS handles via `sys_ns_lookup("ramfs")` / `sys_ns_lookup("fat32")` instead
+of hardcoding handle numbers.
+
+---
+
+## Codestyle Map
+
+### Language & Compiler
+
+- **Standard**: C23 (`-std=c2x`) with ARM64 assembly (GNU AS).
+- **Compiler**: `aarch64-elf-gcc` (freestanding, no stdlib).
+- **Flags**: `-Wall -Wextra -Wpedantic -Werror` — zero warnings allowed.
+- **FPU**: Disabled (`-mgeneral-regs-only`). No floating-point in kernel.
+
+### Naming Conventions
+
+| Element | Style | Examples |
+|---------|-------|---------|
+| Types / Structs | PascalCase | `NevaObject`, `TrapFrame`, `Fat32BootSector` |
+| Interface types | `I` prefix + PascalCase | `IConsole`, `IVfs`, `IBlockDevice`, `IFile` |
+| VTable types | `*VTable` suffix | `IConsoleVTable`, `INevaObjectVTable` |
+| Functions (public) | snake_case | `handle_register`, `scheduler_start`, `ramfs_init` |
+| Functions (file-local) | `static` + snake_case | `static void pl011_putc(...)` |
+| Macros / Constants | UPPER_SNAKE_CASE | `MAX_HANDLES`, `BLOCK_SIZE`, `UART0_BASE` |
+| Global variables | `g_` prefix | `g_console`, `g_block_device` |
+| Struct members | snake_case | `kernel_sp`, `ref_count`, `boot_sector` |
+| Typedef enums | PascalCase + UPPER_VALUES | `BlockDeviceType { BLOCK_DEV_TYPE_RAM }` |
+| Syscall wrappers (userspace) | `sys_` prefix | `sys_rpc`, `sys_yield`, `sys_spawn` |
+
+### File Organization Rules
+
+| Directory | Purpose | Rules |
+|-----------|---------|-------|
+| `ports/` | Pure interface definitions | **No implementation. No state. No `#include` of `core/` or `adapters/`.** |
+| `core/` | Kernel business logic | Implements `ports/` interfaces. May include `ports/` headers. |
+| `adapters/` | Hardware-specific code | Implements `ports/` interfaces for specific hardware. |
+| `boot/` | Assembly bootstrap | `.S` files only. Must not depend on C headers. |
+| `apps/` | User-space programs | No access to kernel internals. Use raw `svc` instructions. |
+
+### Object Implementation Pattern
+
+When creating a new kernel object, follow this template:
+
+```c
+// 1. Define the extended struct (inherits NevaObject)
+typedef struct {
+    IMyInterface interface;  // or NevaObject base;
+    // private fields here
+    int my_state;
+} MyConcreteType;
+
+// 2. Implement methods (static)
+static uint64_t my_rpc(NevaObject* self, const NevaMessage* msg) {
+    MyConcreteType* obj = (MyConcreteType*)self;
+    // dispatch msg->method
+    return 0;
+}
+
+// 3. Define the vtable (static const)
+static const IMyInterfaceVTable my_vtable = {
+    .base_vtable = {
+        .rpc      = my_rpc,
+        .get_type = NULL,    // optional
+        .destroy  = NULL     // optional
+    },
+    // interface-specific methods...
+};
+
+// 4. Public init function
+IMyInterface* my_thing_init(void) {
+    static MyConcreteType instance;  // or kmalloc()
+    object_init(&instance.interface.base,
+                (const INevaObjectVTable*)&my_vtable);
+    return &instance.interface;
+}
+```
+
+### RPC Message Convention
+
+RPC messages use `NevaMessage { method, arg0, arg1, arg2 }`. Method numbers are
+per-interface, defined as typed enums in port headers. Userspace mirrors these as
+`#define` constants in `libneva.h`.
+
+| Interface | Enum Type | Header | Methods |
+|-----------|-----------|--------|---------|
+| Console | `ConsoleRpc` | `ports/console.h` | `PUTC`=1, `PRINT`=2, `GETC`=3 |
+| VFS | `VfsRpc` | `ports/vfs.h` | `OPEN`=1, `LIST`=2, `CREATE`=3, `UNLINK`=4, `MKDIR`=5, `RMDIR`=6, `RENAME`=7, `LINK`=8 |
+| File | `FileRpc` | `ports/vfs.h` | `READ`=1, `WRITE`=2, `CLOSE`=3, `SIZE`=4, `SEEK`=5, `STAT`=6, `CHMOD`=7, `CHOWN`=8 |
+| Block | `BlockRpc` | `ports/block.h` | `READ`=1, `WRITE`=2, `GET_SIZE`=3 |
+| Net | `NetRpc` | `ports/net.h` | `SEND`=1, `RECV`=2, `GET_MAC`=3, `GET_STATUS`=4 |
+| System | `SystemRpc` | `ports/system.h` | `GET_CPU_ID`=1, `UPTIME`=2, `PROC_LIST`=3, `MEM_INFO`=4, `KBD_DEBUG`=5, `RANDOM`=6 |
+
+### Error Handling
+
+- Functions return `(uint64_t)-1` for errors.
+- Handle functions return `NEVA_INVALID_HANDLE` (0) on failure.
+- There is no `errno` yet. Prefer explicit return codes.
+- Always `NULL`-check pointers returned from `kmalloc()`.
+- Panic on truly unrecoverable errors (direct UART write + hang).
+
+### Memory Rules
+
+- `kmalloc()` returns **zeroed, 16-byte aligned** memory. Do not redundant-zero.
+- `kfree()` is available for individual allocations (free-list allocator with coalescing).
+- Stack sizes are currently fixed at 4096 bytes per thread.
+- Kernel heap is 128 KB. Be frugal.
+
+### Comment Style
+
+```c
+// Single-line comments use // (not /* */)
+// Prefer explaining WHY, not WHAT.
+
+// Section banners for major blocks:
+// ============================================================================
+// FAT32 File Operations
+// ============================================================================
+
+// File headers:
+//
+// Created by <author> on <date>.
+//
+```
+
+### Assembly Style
+
+- Use descriptive labels: `.L_primary_cpu`, `.L_bss_loop` (local), `vector_table` (global).
+- Macros for repetitive patterns: `ventry`, `save_context`, `restore_context`.
+- Comment every instruction that isn't obvious.
+- Align vector table to 2048 bytes (ARM64 requirement).
+- TrapFrame size must stay at exactly 272 bytes.
+
+### Formatting
+
+- Indent: 4 spaces (no tabs in C; tabs in assembly are fine).
+- Braces: K&R style (opening brace on same line for functions in C).
+- Line length: aim for 100 chars; hard limit at 120.
+- Trailing commas in multi-line initializers.
+- One empty line between function definitions.
+
+---
+
+## Build System
+
+### Prerequisites
+
+- `aarch64-elf-gcc` (via Homebrew: `brew install aarch64-elf-gcc`)
+- QEMU: `qemu-system-aarch64`
+
+### Targets
+
+```bash
+make          # Build → build/neva.elf
+make clean    # Remove build/
+make run      # Build + run in QEMU (nographic)
+make debug    # Clean build with LOG_LEVEL=0 + QEMU verbose logging
+```
+
+### Adding New Source Files
+
+1. Create the `.c` file in the appropriate directory (`core/`, `adapters/`, etc.).
+2. Add the path to `SRCS_C` in the `Makefile`.
+3. If it defines a public interface, create a header in `ports/`.
+4. Include paths are already configured for `ports/`, `core/`, `adapters/`.
+
+### Linker Script
+
+- Kernel loaded at `0x40000000` (QEMU virt start).
+- `.text.boot` section placed first (contains `_start`).
+- 64 KB stack reserved at end.
+- BSS boundaries (`__bss_start`, `__bss_end`) used by `boot.S`.
+
+---

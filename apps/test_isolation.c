@@ -15,7 +15,7 @@ void main(void) {
     char* p = (char*)sys_sbrk(4096);
     if (p == (char*)(uint64_t)-1) {
         neva_println("ISOLATION_TEST: FAIL (sbrk failed)");
-        sys_exit();
+        sys_exit(0);
     }
 
     // Write a magic pattern
@@ -39,5 +39,5 @@ void main(void) {
         neva_println("ISOLATION_TEST: FAIL (memory corrupted)");
     }
 
-    sys_exit();
+    sys_exit(0);
 }

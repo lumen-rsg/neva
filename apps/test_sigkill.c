@@ -19,5 +19,5 @@ void main(void) {
         neva_println("SIGKILL_TEST: FAIL (handler was accepted)");
     }
 
-    sys_exit();
+    sys_exit(0);
 }

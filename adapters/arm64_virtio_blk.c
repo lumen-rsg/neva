@@ -124,11 +124,11 @@ static uint64_t virtio_blk_get_size_block(IBlockDevice* self) {
 // RPC dispatch
 static uint64_t virtio_blk_rpc(NevaObject* self, const NevaMessage* msg) {
     switch (msg->method) {
-    case 1: return (uint64_t)virtio_blk_read_block((IBlockDevice*)self,
+    case BLOCK_RPC_READ: return (uint64_t)virtio_blk_read_block((IBlockDevice*)self,
                 (uint32_t)msg->arg0, (void*)msg->arg1, (uint32_t)msg->arg2);
-    case 2: return (uint64_t)virtio_blk_write_block((IBlockDevice*)self,
+    case BLOCK_RPC_WRITE: return (uint64_t)virtio_blk_write_block((IBlockDevice*)self,
                 (uint32_t)msg->arg0, (const void*)msg->arg1, (uint32_t)msg->arg2);
-    case 3: return ((VirtioBlkDev*)self)->num_sectors;
+    case BLOCK_RPC_GET_SIZE: return ((VirtioBlkDev*)self)->num_sectors;
     }
     return (uint64_t)-1;
 }

@@ -32,10 +32,12 @@ _Static_assert(sizeof(VirtioNetHdr) == 10, "VirtioNetHdr must be 10 bytes");
 // ============================================================================
 
 // RPC method numbers
-#define NET_RPC_SEND      1   // arg0=buf_ptr, arg1=buf_len
-#define NET_RPC_RECV      2   // arg0=buf_ptr, arg1=buf_size
-#define NET_RPC_GET_MAC   3   // arg0=mac_out_ptr (6 bytes)
-#define NET_RPC_GET_STATUS 4  // returns link status byte
+typedef enum {
+    NET_RPC_SEND       = 1,  // arg0=buf_ptr, arg1=buf_len
+    NET_RPC_RECV       = 2,  // arg0=buf_ptr, arg1=buf_size
+    NET_RPC_GET_MAC    = 3,  // arg0=mac_out_ptr (6 bytes)
+    NET_RPC_GET_STATUS = 4,  // returns link status byte
+} NetRpc;
 
 typedef struct INetDevice INetDevice;
 

@@ -12,7 +12,7 @@ void main(void) {
     uint64_t child_pid = sys_spawn("ipc_buf_child");
     if (child_pid == (uint64_t)-1) {
         neva_println("[buf_parent] FAIL: could not spawn child");
-        sys_exit();
+        sys_exit(0);
     }
 
     // Wait for child's buffered message

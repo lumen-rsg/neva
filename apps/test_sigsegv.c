@@ -31,5 +31,5 @@ void main(void) {
         neva_println("SIGSEGV_TEST: FAIL (did not recover)");
     }
 
-    sys_exit();
+    sys_exit(0);
 }

@@ -4,6 +4,7 @@
 
 // External kernel utilities
 extern int strcmp(const char* s1, const char* s2);
+extern int strncmp(const char* s1, const char* s2, size_t n);
 extern size_t strlen(const char* s);
 extern void* kmalloc(size_t size);
 extern void  kfree(void* ptr);
@@ -33,12 +34,12 @@ static void ramfile_destroy(NevaObject* self) {
 static uint64_t ramfile_rpc(NevaObject* self, const NevaMessage* msg) {
     RamFile* f = (RamFile*)self;
     switch (msg->method) {
-    case 1: { // READ: arg0=buffer, arg1=max_size
+    case FILE_RPC_READ: {
         uint32_t max_size = (uint32_t)msg->arg1;
         if (max_size == 0) max_size = f->size;
         return (uint64_t)ramfile_read((IFile*)self, (char*)msg->arg0, max_size);
     }
-    case 4: // SIZE: return file size
+    case FILE_RPC_SIZE:
         return f->size;
     }
     return (uint64_t)-1;
@@ -62,7 +63,7 @@ typedef struct {
 static uint64_t ramfs_rpc(NevaObject* self, const NevaMessage* msg) {
     (void)self;
 
-    if (msg->method == 1) { // Method 1: OPEN
+    if (msg->method == VFS_RPC_OPEN) {
         const char* path = (const char*)msg->arg0;
 
         for (int i = 0; root_dir[i].name != NULL; i++) {
@@ -81,16 +82,71 @@ static uint64_t ramfs_rpc(NevaObject* self, const NevaMessage* msg) {
         return 0;  // File not found
     }
 
-    if (msg->method == 2) { // Method 2: LIST
+    if (msg->method == VFS_RPC_LIST) {
         char* buf = (char*)msg->arg0;
         size_t buf_size = (size_t)msg->arg1;
+        const char* subpath = (const char*)msg->arg2;
         size_t written = 0;
 
-        for (int i = 0; root_dir[i].name != NULL; i++) {
-            size_t nlen = strlen(root_dir[i].name);
-            if (written + nlen + 1 > buf_size) break;
-            for (size_t j = 0; j < nlen; j++) buf[written++] = root_dir[i].name[j];
-            buf[written++] = '\n';
+        // Collect unique components for dedup (max 32 top-level dirs/files)
+        char seen[32][24];
+        int seen_count = 0;
+
+        if (subpath && subpath[0] != '\0') {
+            // List children of a subdirectory (e.g. subpath="bin")
+            size_t prefix_len = strlen(subpath);
+            for (int i = 0; root_dir[i].name != NULL; i++) {
+                const char* name = root_dir[i].name;
+                // Must start with "subpath/"
+                if (strncmp(name, subpath, prefix_len) != 0 || name[prefix_len] != '/')
+                    continue;
+                const char* rest = name + prefix_len + 1; // skip the '/'
+                // Extract next component (up to '/' or end)
+                int clen = 0;
+                while (rest[clen] && rest[clen] != '/' && clen < 23) clen++;
+                if (clen == 0) continue;
+                // Dedup
+                int dup = 0;
+                for (int d = 0; d < seen_count; d++) {
+                    if (strncmp(seen[d], rest, (size_t)clen) == 0 && seen[d][clen] == '\0') {
+                        dup = 1; break;
+                    }
+                }
+                if (dup) continue;
+                if (seen_count < 32) {
+                    for (int c = 0; c < clen; c++) seen[seen_count][c] = rest[c];
+                    seen[seen_count][clen] = '\0';
+                    seen_count++;
+                }
+                if (written + (size_t)clen + 1 > buf_size) break;
+                for (int c = 0; c < clen; c++) buf[written++] = rest[c];
+                buf[written++] = '\n';
+            }
+        } else {
+            // List top-level entries (root listing)
+            for (int i = 0; root_dir[i].name != NULL; i++) {
+                const char* name = root_dir[i].name;
+                // Extract first component (up to '/' or end)
+                int clen = 0;
+                while (name[clen] && name[clen] != '/' && clen < 23) clen++;
+                if (clen == 0) continue;
+                // Dedup
+                int dup = 0;
+                for (int d = 0; d < seen_count; d++) {
+                    if (strncmp(seen[d], name, (size_t)clen) == 0 && seen[d][clen] == '\0') {
+                        dup = 1; break;
+                    }
+                }
+                if (dup) continue;
+                if (seen_count < 32) {
+                    for (int c = 0; c < clen; c++) seen[seen_count][c] = name[c];
+                    seen[seen_count][clen] = '\0';
+                    seen_count++;
+                }
+                if (written + (size_t)clen + 1 > buf_size) break;
+                for (int c = 0; c < clen; c++) buf[written++] = name[c];
+                buf[written++] = '\n';
+            }
         }
         if (written < buf_size) buf[written] = '\0';
         return (uint64_t)written;

@@ -655,19 +655,19 @@ static uint64_t fat32_file_rpc(NevaObject* self, const NevaMessage* msg) {
     Fat32File* f = (Fat32File*)self;
 
     switch (msg->method) {
-    case 1: { // READ: arg0=buffer, arg1=max_size
+    case FILE_RPC_READ: {
         uint32_t max_size = (uint32_t)msg->arg1;
         if (max_size == 0) max_size = 64;
         return (uint64_t)fat32_file_read_internal(f, (char*)msg->arg0, max_size);
     }
-    case 2: { // WRITE: arg0=buffer, arg1=size
+    case FILE_RPC_WRITE: {
         return (uint64_t)fat32_file_write_internal(f, (const char*)msg->arg0, (uint32_t)msg->arg1);
     }
-    case 3:   // CLOSE — handled by handle release → destroy
+    case FILE_RPC_CLOSE:
         return 0;
-    case 4:   // SIZE
+    case FILE_RPC_SIZE:
         return f->file_size;
-    case 5: { // SEEK: arg0=position
+    case FILE_RPC_SEEK: {
         uint64_t pos = msg->arg0;
         if (pos > f->file_size) pos = f->file_size;
         f->position = pos;
@@ -690,7 +690,7 @@ static const IFileVTable fat32_file_vtable = {
 static uint64_t fat32_volume_rpc(NevaObject* self, const NevaMessage* msg) {
     Fat32Volume* vol = (Fat32Volume*)self;
 
-    if (msg->method == 1) { // OPEN: arg0=path
+    if (msg->method == VFS_RPC_OPEN) {
         const char* path = (const char*)msg->arg0;
 
         DirEntry entry;
@@ -714,7 +714,7 @@ static uint64_t fat32_volume_rpc(NevaObject* self, const NevaMessage* msg) {
         return handle_register(&f->interface.base);
     }
 
-    if (msg->method == 2) { // LIST: arg0=buffer, arg1=buffer_size
+    if (msg->method == VFS_RPC_LIST) {
         char* buf = (char*)msg->arg0;
         size_t buf_size = (size_t)msg->arg1;
         if (!buf || buf_size == 0) return 0;
@@ -731,7 +731,7 @@ static uint64_t fat32_volume_rpc(NevaObject* self, const NevaMessage* msg) {
         return ctx.written;
     }
 
-    if (msg->method == 3) { // CREATE: arg0=path
+    if (msg->method == VFS_RPC_CREATE) {
         const char* path = (const char*)msg->arg0;
         const char* filename;
         uint32_t parent_cluster = resolve_parent(vol->dev, vol, path, &filename);
@@ -826,7 +826,7 @@ static uint64_t fat32_volume_rpc(NevaObject* self, const NevaMessage* msg) {
         return (uint64_t)-1;
     }
 
-    if (msg->method == 4) { // UNLINK: arg0=path
+    if (msg->method == VFS_RPC_UNLINK) {
         const char* path = (const char*)msg->arg0;
 
         DirEntry entry;

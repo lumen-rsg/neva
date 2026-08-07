@@ -1095,20 +1095,20 @@ static void ext4_file_destroy(NevaObject* self) {
 static uint64_t ext4_file_rpc(NevaObject* self, const NevaMessage* msg) {
     Ext4File* f = (Ext4File*)self;
 
-    if (msg->method == 1) { // READ: arg0=buffer, arg1=max_size
+    if (msg->method == FILE_RPC_READ) {
         char* buf = (char*)msg->arg0;
         uint32_t size = (uint32_t)msg->arg1;
         if (!buf) return 0;
         if (size == 0) size = 128;
         return (uint64_t)ext4_file_read_internal(f, buf, size);
     }
-    if (msg->method == 3) { // CLOSE
+    if (msg->method == FILE_RPC_CLOSE) {
         return 0;
     }
-    if (msg->method == 4) { // SIZE
+    if (msg->method == FILE_RPC_SIZE) {
         return f->file_size;
     }
-    if (msg->method == 5) { // SEEK: arg0=position
+    if (msg->method == FILE_RPC_SEEK) {
         uint64_t pos = msg->arg0;
         if (pos > f->file_size) pos = f->file_size;
         f->position = pos;
@@ -1131,7 +1131,7 @@ static const IFileVTable ext4_file_vtable = {
 static uint64_t ext4_volume_rpc(NevaObject* self, const NevaMessage* msg) {
     Ext4Volume* vol = (Ext4Volume*)self;
 
-    if (msg->method == 1) { // OPEN: arg0=path
+    if (msg->method == VFS_RPC_OPEN) {
         const char* path = (const char*)msg->arg0;
 
         Ext4DirEntryParsed entry;
@@ -1165,7 +1165,7 @@ static uint64_t ext4_volume_rpc(NevaObject* self, const NevaMessage* msg) {
         return handle_register(&f->interface.base);
     }
 
-    if (msg->method == 2) { // LIST: arg0=buffer, arg1=buffer_size, arg2=path (optional)
+    if (msg->method == VFS_RPC_LIST) {
         char* buf = (char*)msg->arg0;
         size_t buf_size = (size_t)msg->arg1;
         if (!buf || buf_size == 0) return 0;

@@ -12,6 +12,6 @@
 _start:
     // x0 = argc, x1 = argv (set by kernel in TrapFrame)
     bl      main
-    // main() returned — exit cleanly
+    // main() returned — exit with its return value in x0
     mov     x8, #4          // SYS_EXIT
     svc     #0

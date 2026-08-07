@@ -7,5 +7,5 @@
 
 void main(void) {
     neva_println("Hello from sysinfo (ELF)!");
-    sys_exit();
+    sys_exit(0);
 }

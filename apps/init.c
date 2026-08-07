@@ -79,8 +79,66 @@ void main(void) {
     // Resolve VFS handle (kernel nameserver already has "vfs" registered)
     uint32_t vfs_h = sys_ns_lookup("vfs");
 
+    // --- First-boot setup: ensure /etc config files exist and are populated ---
+    {
+        // Check if passwd exists and is non-empty
+        int need_setup = 1;
+        uint32_t check_h = (uint32_t)sys_rpc(vfs_h, VFS_RPC_OPEN, (uint64_t)"/etc/passwd", 0);
+        if (check_h) {
+            // File exists — check if it has content
+            uint64_t sz = sys_rpc(check_h, FILE_RPC_SIZE, 0, 0); // FILE_RPC_SIZE
+            sys_rpc(check_h, FILE_RPC_CLOSE, 0, 0); // close
+            if (sz > 0) need_setup = 0;
+        }
+
+        if (need_setup) {
+            neva_println("init: setting up /etc on nevfs");
+
+            // Create directories (may already exist, that's OK)
+            sys_rpc(vfs_h, VFS_RPC_MKDIR, (uint64_t)"/etc", 0);
+            sys_rpc(vfs_h, VFS_RPC_MKDIR, (uint64_t)"/home", 0);
+            sys_rpc(vfs_h, VFS_RPC_MKDIR, (uint64_t)"/root", 0);
+
+            // Write /etc/passwd (CREATE replaces if exists)
+            {
+                const char* passwd = "root:x:0:0:root:/root:/bin/nsh\n";
+                uint32_t ph = (uint32_t)sys_rpc(vfs_h, VFS_RPC_CREATE, (uint64_t)"/etc/passwd", 0);
+                if (ph) {
+                    int wlen = (int)sys_rpc(ph, FILE_RPC_WRITE, (uint64_t)passwd, (uint64_t)strlen(passwd));
+                    sys_rpc(ph, FILE_RPC_CLOSE, 0, 0); // close
+                    if (wlen <= 0) neva_println("init: WARNING: passwd write failed");
+                } else {
+                    neva_println("init: WARNING: passwd create failed");
+                }
+            }
+
+            // Write /etc/shadow
+            {
+                const char* shadow = "root::0:0:99999:7:::\n";
+                uint32_t sh = (uint32_t)sys_rpc(vfs_h, VFS_RPC_CREATE, (uint64_t)"/etc/shadow", 0);
+                if (sh) {
+                    int wlen = (int)sys_rpc(sh, FILE_RPC_WRITE, (uint64_t)shadow, (uint64_t)strlen(shadow));
+                    sys_rpc(sh, FILE_RPC_CLOSE, 0, 0);
+                    if (wlen <= 0) neva_println("init: WARNING: shadow write failed");
+                }
+            }
+
+            // Write /etc/group
+            {
+                const char* group = "root:x:0:\n";
+                uint32_t gh = (uint32_t)sys_rpc(vfs_h, VFS_RPC_CREATE, (uint64_t)"/etc/group", 0);
+                if (gh) {
+                    sys_rpc(gh, FILE_RPC_WRITE, (uint64_t)group, (uint64_t)strlen(group));
+                    sys_rpc(gh, FILE_RPC_CLOSE, 0, 0);
+                }
+            }
+
+            neva_println("init: setup complete");
+        }
+    }
+
     // Open init.cfg (bare name — searches all mounts, finds in ramfs)
-    uint32_t cfg_h = (uint32_t)sys_rpc(vfs_h, 1, (uint64_t)"init.cfg", 0);
+    uint32_t cfg_h = (uint32_t)sys_rpc(vfs_h, VFS_RPC_OPEN, (uint64_t)"/etc/init.cfg", 0);
     if (cfg_h == 0) {
         neva_println("init: no init.cfg found, launching shell");
         sys_spawn("shell");
@@ -90,7 +148,7 @@ void main(void) {
     // Read config file
     char cfg_buf[512];
     for (int i = 0; i < 511; i++) cfg_buf[i] = 0;
-    int cfg_len = (int)sys_rpc(cfg_h, 1, (uint64_t)cfg_buf, 511);
+    int cfg_len = (int)sys_rpc(cfg_h, FILE_RPC_READ, (uint64_t)cfg_buf, 511);
     if (cfg_len <= 0) {
         neva_println("init: failed to read init.cfg, launching shell");
         sys_spawn("shell");

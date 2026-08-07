@@ -15,5 +15,5 @@ void main(void) {
     volatile int* p = (int*)0;
     *p = 42;  // NULL dereference -> data abort -> process killed
     neva_println("SHOULD NOT REACH HERE");
-    sys_exit();
+    sys_exit(0);
 }

@@ -24,5 +24,5 @@ void main(void) {
     sys_ipc_reply(0x42, 0);
 
     neva_println("IPC_PARENT: PASS");
-    sys_exit();
+    sys_exit(0);
 }

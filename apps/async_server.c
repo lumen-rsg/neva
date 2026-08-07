@@ -12,7 +12,7 @@ void main(void) {
     uint64_t child_pid = sys_spawn("async_client");
     if (child_pid == (uint64_t)-1) {
         neva_println("[async_srv] FAIL: could not spawn child");
-        sys_exit();
+        sys_exit(0);
     }
 
     int pass = 1;

@@ -68,7 +68,7 @@ void main(void) {
 
     if (result == (uint64_t)-1) {
         neva_println("[buf_child] FAIL: ipc_call_buf returned -1");
-        sys_exit();
+        sys_exit(0);
     }
 
     neva_print("[buf_child] call returned: ");

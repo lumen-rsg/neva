@@ -202,6 +202,13 @@ void virtio_gpu_get_fb_info(void** fb_mem, uint32_t* width, uint32_t* height) {
     if (height) *height = g_gpu_dev->height;
 }
 
+// Expose framebuffer page array for the fbdev wrapper
+uintptr_t* virtio_gpu_get_fb_pages(uint32_t* out_count) {
+    if (!g_gpu_dev) { *out_count = 0; return NULL; }
+    *out_count = (uint32_t)g_gpu_dev->fb_page_count;
+    return g_gpu_dev->fb_pages;
+}
+
 // Get a pointer to the pixel at (x, y) in the framebuffer.
 // Pages are identity-mapped, so each page's physical address is a valid VA.
 uint32_t* virtio_gpu_fb_pixel_ptr(uint32_t x, uint32_t y) {

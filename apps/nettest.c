@@ -27,19 +27,19 @@ void main(void) {
     uint32_t net_h = sys_ns_lookup("net0");
     if (net_h == 0) {
         neva_println("nettest: net0 not found");
-        sys_exit();
+        sys_exit(0);
     }
 
     // Get MAC address
     uint8_t mac[6];
-    sys_rpc(net_h, 3, (uint64_t)mac, 0);
+    sys_rpc(net_h, NET_RPC_GET_MAC, (uint64_t)mac, 0);
 
     neva_print("nettest: MAC = ");
     print_mac(mac);
     neva_putc('\n');
 
     // Get link status
-    uint64_t status = sys_rpc(net_h, 4, 0, 0);
+    uint64_t status = sys_rpc(net_h, NET_RPC_GET_STATUS, 0, 0);
     neva_print("nettest: link status = 0x");
     print_hex_byte((uint8_t)status);
     neva_putc('\n');
@@ -60,7 +60,7 @@ void main(void) {
         frame[14 + i] = (uint8_t)payload[i];
 
     // Send the frame
-    int rc = (int)sys_rpc(net_h, 1, (uint64_t)frame, sizeof(frame));
+    int rc = (int)sys_rpc(net_h, NET_RPC_SEND, (uint64_t)frame, sizeof(frame));
     neva_print("nettest: send returned ");
     neva_print_int((uint64_t)rc);
     neva_putc('\n');
@@ -69,7 +69,7 @@ void main(void) {
     neva_println("nettest: waiting for packets...");
     uint8_t rxbuf[1514];
     while (1) {
-        int len = (int)sys_rpc(net_h, 2, (uint64_t)rxbuf, sizeof(rxbuf));
+        int len = (int)sys_rpc(net_h, NET_RPC_RECV, (uint64_t)rxbuf, sizeof(rxbuf));
         if (len > 14) {
             neva_print("nettest: ");
             neva_print_int((uint64_t)len);

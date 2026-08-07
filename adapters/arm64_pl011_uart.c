@@ -42,10 +42,16 @@ static uint64_t pl011_rpc(NevaObject* self, const NevaMessage* msg) {
     IConsole* console = (IConsole*)self;
 
     switch (msg->method) {
-    case 1: pl011_putc(console, (char)msg->arg0); return 0;
-    case 2: pl011_print(console, (const char*)msg->arg0); return 0;
-        // NEW: Method 3 is GETC
-    case 3: return (uint64_t)pl011_getc(console);
+    case CONSOLE_RPC_PUTC:        pl011_putc(console, (char)msg->arg0); return 0;
+    case CONSOLE_RPC_PRINT:       pl011_print(console, (const char*)msg->arg0); return 0;
+    case CONSOLE_RPC_GETC:        return (uint64_t)pl011_getc(console);
+    case CONSOLE_RPC_SET_CURSOR:  return 0;  // no-op on UART
+    case CONSOLE_RPC_GET_CURSOR:  return 0;
+    case CONSOLE_RPC_GET_SIZE:    return ((uint64_t)24 << 32) | 80;
+    case CONSOLE_RPC_CLEAR:       return 0;
+    case CONSOLE_RPC_CLEAR_LINE:  return 0;
+    case CONSOLE_RPC_PUT_AT:      return 0;
+    case CONSOLE_RPC_SHOW_CURSOR: return 0;
     default: return (uint64_t)-1;
     }
 }

@@ -24,9 +24,16 @@ void main(void) {
     neva_println("");
     neva_println("======================");
 
-    char buffer[64];
+    char buffer[128];
     while (1) {
-        neva_print("nsh> ");
+        // User-aware prompt
+        uint16_t euid = neva_geteuid();
+        if (euid == 0) {
+            neva_print("# ");
+        } else {
+            neva_print_int(euid);
+            neva_print("$ ");
+        }
         int len = neva_readline(buffer, sizeof(buffer));
         if (len == 0) continue;
 
@@ -35,8 +42,10 @@ void main(void) {
         if (ntokens == 0) continue;
 
         if (strcmp(tokens[0], "help") == 0) {
-            neva_println("Commands: help, about, ls [path], cat <file>, cp <src> <dest>, rm <file>, run <file>, ps, meminfo, kbdstat, kmsg");
-            neva_println("  Paths: /bin/..., /dev/..., /mnt/sd/..., /mnt/ext4/...  (bare names search all mounts)");
+            neva_println("Built-ins: help, about, ls [path], cat <file>, chmod, mkdir, chown,");
+            neva_println("  kbdstat, exit");
+            neva_println("External: cp, rm, mv, touch, ln, ps, meminfo, kmsg, uname, sleep,");
+            neva_println("  hostname, id, whoami, passwd, su, adduser, echo, ...");
         }
         else if (strcmp(tokens[0], "about") == 0) {
             neva_println("nsh: neva shell v1.0");
@@ -46,7 +55,7 @@ void main(void) {
             for (int i = 0; i < 512; i++) lsbuf[i] = 0;
             if (ntokens == 1) {
                 // ls — list all files from all mounts
-                int n = (int)sys_rpc(vfs_h, 2, (uint64_t)lsbuf, sizeof(lsbuf));
+                int n = (int)sys_rpc(vfs_h, VFS_RPC_LIST, (uint64_t)lsbuf, sizeof(lsbuf));
                 if (n > 0) neva_print(lsbuf);
             } else {
                 // ls <path> — list a specific mount or directory
@@ -59,91 +68,72 @@ void main(void) {
                     path[j] = tokens[1][i];
                 }
                 path[j] = '\0';
-                int n = (int)sys_rpc5(vfs_h, 2, (uint64_t)lsbuf, sizeof(lsbuf), (uint64_t)path);
+                int n = (int)sys_rpc5(vfs_h, VFS_RPC_LIST, (uint64_t)lsbuf, sizeof(lsbuf), (uint64_t)path);
                 if (n > 0) neva_print(lsbuf);
                 else neva_println("Not found.");
             }
         }
         else if (strcmp(tokens[0], "cat") == 0 && ntokens > 1) {
             // Open file via unified VFS (handles both bare names and /mount/path)
-            uint32_t file_h = (uint32_t)sys_rpc(vfs_h, 1, (uint64_t)tokens[1], 0);
+            uint32_t file_h = (uint32_t)sys_rpc(vfs_h, VFS_RPC_OPEN, (uint64_t)tokens[1], 0);
             if (file_h > 0) {
                 char fb[128];
                 for (int i = 0; i < 128; i++) fb[i] = 0;
-                sys_rpc(file_h, 1, (uint64_t)fb, 0);
+                sys_rpc(file_h, FILE_RPC_READ, (uint64_t)fb, 0);
                 neva_println(fb);
             } else {
                 neva_println("File not found.");
             }
         }
-        else if (strcmp(tokens[0], "run") == 0 && ntokens > 1) {
-            // Build argv buffer: tokens[1] tokens[2] ... tokens[n-1]
-            char argv_buf[128];
-            int pos = 0;
-            for (int i = 1; i < ntokens && pos < 120; i++) {
-                if (i > 1) argv_buf[pos++] = ' ';
-                int tlen = (int)strlen(tokens[i]);
-                for (int j = 0; j < tlen && pos < 127; j++) {
-                    argv_buf[pos++] = tokens[i][j];
-                }
-            }
-            argv_buf[pos] = '\0';
-
-            neva_print("Launching: ");
-            neva_println(tokens[1]);
-            if (sys_spawn_argv(tokens[1], argv_buf, (size_t)pos) != 0) {
-                neva_println("Execution failed.");
-            }
-        }
-        else if (strcmp(tokens[0], "cp") == 0 && ntokens > 2) {
-            char argv_buf[128];
-            int pos = 0;
-            for (int i = 0; i < ntokens && pos < 120; i++) {
-                if (i > 0) argv_buf[pos++] = ' ';
-                int tlen = (int)strlen(tokens[i]);
-                for (int j = 0; j < tlen && pos < 127; j++) {
-                    argv_buf[pos++] = tokens[i][j];
-                }
-            }
-            argv_buf[pos] = '\0';
-            sys_spawn_argv("cp", argv_buf, (size_t)pos);
-            sys_yield();
-            sys_yield();
-        }
-        else if (strcmp(tokens[0], "rm") == 0 && ntokens > 1) {
-            char argv_buf[128];
-            int pos = 0;
-            for (int i = 0; i < ntokens && pos < 120; i++) {
-                if (i > 0) argv_buf[pos++] = ' ';
-                int tlen = (int)strlen(tokens[i]);
-                for (int j = 0; j < tlen && pos < 127; j++) {
-                    argv_buf[pos++] = tokens[i][j];
-                }
-            }
-            argv_buf[pos] = '\0';
-            sys_spawn_argv("rm", argv_buf, (size_t)pos);
-            sys_yield();
-            sys_yield();
-        }
         else if (strcmp(tokens[0], "exit") == 0) {
             neva_println("Goodbye.");
-            sys_exit();
+            sys_exit(0);
         }
-        else if (strcmp(tokens[0], "ps") == 0) {
-            uint64_t pid = sys_spawn("ps");
-            if ((int64_t)pid > 0) sys_wait((uint32_t)pid);
+        else if (strcmp(tokens[0], "chmod") == 0 && ntokens > 2) {
+            // chmod <mode> <path> — open file, call FILE_RPC_CHMOD
+            uint32_t file_h = (uint32_t)sys_rpc(vfs_h, VFS_RPC_OPEN, (uint64_t)tokens[2], 0);
+            if (file_h == 0) {
+                neva_println("File not found.");
+            } else {
+                // Parse mode (octal number)
+                uint16_t mode = 0;
+                for (int i = 0; tokens[1][i]; i++) {
+                    if (tokens[1][i] >= '0' && tokens[1][i] <= '7')
+                        mode = mode * 8 + (tokens[1][i] - '0');
+                }
+                uint64_t result = sys_rpc(file_h, FILE_RPC_CHMOD, (uint64_t)mode, 0);
+                if ((int64_t)result < 0) neva_println("Permission denied.");
+                else neva_println("Mode changed.");
+                sys_rpc(file_h, FILE_RPC_CLOSE, 0, 0);
+            }
         }
-        else if (strcmp(tokens[0], "meminfo") == 0) {
-            uint64_t pid = sys_spawn("meminfo");
-            if ((int64_t)pid > 0) sys_wait((uint32_t)pid);
+        else if (strcmp(tokens[0], "mkdir") == 0 && ntokens > 1) {
+            int64_t result = (int64_t)sys_rpc(vfs_h, VFS_RPC_MKDIR, (uint64_t)tokens[1], 0);
+            if (result < 0) neva_println("mkdir failed.");
+            else neva_println("Directory created.");
         }
-        else if (strcmp(tokens[0], "kmsg") == 0) {
-            uint64_t pid = sys_spawn("kmsg");
-            if ((int64_t)pid > 0) sys_wait((uint32_t)pid);
+        else if (strcmp(tokens[0], "chown") == 0 && ntokens > 3) {
+            // chown <uid> <gid> <path>
+            uint32_t file_h = (uint32_t)sys_rpc(vfs_h, VFS_RPC_OPEN, (uint64_t)tokens[3], 0);
+            if (file_h == 0) {
+                neva_println("File not found.");
+            } else {
+                uint16_t new_uid = 0, new_gid = 0;
+                for (int i = 0; tokens[1][i]; i++)
+                    if (tokens[1][i] >= '0' && tokens[1][i] <= '9')
+                        new_uid = new_uid * 10 + (tokens[1][i] - '0');
+                for (int i = 0; tokens[2][i]; i++)
+                    if (tokens[2][i] >= '0' && tokens[2][i] <= '9')
+                        new_gid = new_gid * 10 + (tokens[2][i] - '0');
+                uint64_t result = sys_rpc(file_h, FILE_RPC_CHOWN, (uint64_t)new_uid, (uint64_t)new_gid);
+                if ((int64_t)result < 0) neva_println("Permission denied.");
+                else neva_println("Owner changed.");
+                sys_rpc(file_h, FILE_RPC_CLOSE, 0, 0);
+            }
         }
         else if (strcmp(tokens[0], "kbdstat") == 0) {
             uint64_t info[20];
-            sys_rpc(3, 5, (uint64_t)info, 0);
+            sys_rpc(3, SYSTEM_RPC_KBD_DEBUG, (uint64_t)info, 0);
             neva_print("irq=");
             neva_print_int(info[0]);
             neva_print(" keys=");
@@ -302,8 +292,25 @@ void main(void) {
             neva_print("\n");
         }
         else {
-            neva_print("Unknown: ");
-            neva_println(tokens[0]);
+            // Fallback: try to spawn as external binary via /bin/<name>
+            char argv_buf[128];
+            int pos = 0;
+            for (int i = 0; i < ntokens && pos < 120; i++) {
+                if (i > 0) argv_buf[pos++] = ' ';
+                int tlen = (int)strlen(tokens[i]);
+                for (int j = 0; j < tlen && pos < 127; j++) {
+                    argv_buf[pos++] = tokens[i][j];
+                }
+            }
+            argv_buf[pos] = '\0';
+
+            uint64_t pid = sys_spawn_argv(tokens[0], argv_buf, (size_t)pos);
+            if ((int64_t)pid > 0) {
+                sys_wait((uint32_t)pid);
+            } else {
+                neva_print("Unknown: ");
+                neva_println(tokens[0]);
+            }
         }
     }
 }

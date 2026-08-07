@@ -105,14 +105,22 @@ int elf_load(AddressSpace* as, const void* image, size_t image_size,
             for (size_t j = 0; j < MMU_PAGE_SIZE; j++) dst[j] = 0;
 
             // Copy segment data that falls within this page
-            uintptr_t page_offset = va - seg_start;  // Offset into the segment
-            if (page_offset < ph->p_filesz) {
-                size_t copy_len = MMU_PAGE_SIZE;
-                if (page_offset + copy_len > ph->p_filesz) {
-                    copy_len = (size_t)(ph->p_filesz - page_offset);
-                }
+            // Handles segments that don't start on page boundaries.
+            // seg_data covers [seg_start, seg_start + p_filesz)
+            // This page covers [va, va + PAGE_SIZE)
+            uintptr_t seg_data_start = seg_start;
+            uintptr_t seg_data_end = seg_start + ph->p_filesz;
+            uintptr_t page_end_addr = va + MMU_PAGE_SIZE;
+
+            uintptr_t copy_start = (va > seg_data_start) ? va : seg_data_start;
+            uintptr_t copy_end = (page_end_addr < seg_data_end) ? page_end_addr : seg_data_end;
+
+            if (copy_start < copy_end) {
+                size_t dst_off = (size_t)(copy_start - va);
+                size_t src_off = (size_t)(copy_start - seg_start);
+                size_t copy_len = (size_t)(copy_end - copy_start);
                 for (size_t j = 0; j < copy_len; j++) {
-                    dst[j] = seg_data[page_offset + j];
+                    dst[dst_off + j] = seg_data[src_off + j];
                 }
             }
             // BSS region (memsz > filesz) is already zeroed from the memset above

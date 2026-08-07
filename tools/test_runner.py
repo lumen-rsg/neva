@@ -43,7 +43,7 @@ TESTS = [
     ('help', [b'Commands:'], 'help'),
 
     # Phase 4: ramfs file read
-    ('cat hello.txt', [b'Hello from Neva!'], 'cat_hello_txt'),
+    ('cat /etc/hello.txt', [b'Hello from Neva!'], 'cat_hello_txt'),
 
     # Phase 4/9: disk file read
     ('cat test.txt', [b'Hello from'], 'cat_test_txt'),

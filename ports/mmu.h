@@ -154,4 +154,5 @@ void mmu_copy_kernel_mapping(AddressSpace* dest);
 #define USER_TRAMPOLINE_BASE 0x0000000007E00000ULL   // Exit trampoline page
 #define USER_ARGV_BASE       0x0000000007D80000ULL   // Argv data page
 #define USER_IPCBUF_BASE     0x0000000007C80000ULL   // IPC buffer receive window (1 page)
+#define USER_SHM_BASE        0x0000000004000000ULL   // Shared memory mapping region (up to ~60 MB)
 #define USER_SIGTRAMP_BASE   0x0000000007D00000ULL   // Signal return trampoline page

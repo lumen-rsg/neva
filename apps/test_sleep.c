@@ -8,5 +8,5 @@ void main(void) {
     neva_println("SLEEP_TEST: sleeping 500ms...");
     sys_sleep(500);
     neva_println("SLEEP_TEST: PASS (woke up)");
-    sys_exit();
+    sys_exit(0);
 }

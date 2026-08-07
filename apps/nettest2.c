@@ -52,7 +52,7 @@ void main(void) {
 
     if (tcpipd_pid == 0) {
         neva_println("nettest2: tcpipd not found (is it running?)");
-        sys_exit();
+        sys_exit(0);
     }
 
     neva_print("nettest2: tcpipd at pid=");
@@ -70,7 +70,7 @@ void main(void) {
     int udp_sock = tcpip_socket(tcpipd_pid, SOCK_DGRAM);
     if (udp_sock < 0) {
         neva_println("nettest2: UDP socket failed");
-        sys_exit();
+        sys_exit(0);
     }
     neva_print("nettest2: UDP socket created, id=");
     neva_print_int((uint64_t)udp_sock);
@@ -100,7 +100,7 @@ void main(void) {
     int tcp_sock = tcpip_socket(tcpipd_pid, SOCK_STREAM);
     if (tcp_sock < 0) {
         neva_println("nettest2: TCP socket failed");
-        sys_exit();
+        sys_exit(0);
     }
     neva_print("nettest2: TCP socket created, id=");
     neva_print_int((uint64_t)tcp_sock);

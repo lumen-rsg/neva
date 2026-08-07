@@ -1,0 +1,160 @@
+//
+// ipc_console.c — IPC Console Proxy kernel object
+//
+// Forwards sys_rpc() calls to a userspace server process via IPC.
+// Used by the terminal emulator to intercept the shell's console I/O.
+//
+
+#include "object.h"
+#include "thread.h"
+#include "handle.h"
+#include "console.h"
+#include "pmm.h"
+#include "mmu.h"
+#include <stdint.h>
+#include <stddef.h>
+
+// Forward declarations for scheduler functions
+extern NevaThread* scheduler_current_thread(void);
+extern NevaThread* scheduler_find_by_pid(uint32_t pid);
+extern void scheduler_unblock(NevaThread* t);
+extern NevaThread* scheduler_get_thread(int idx);
+extern uint64_t scheduler_switch(uint64_t current_sp);
+extern void* kmalloc(size_t size);
+
+// ============================================================================
+// IpcConsole type
+// ============================================================================
+
+typedef struct {
+    NevaObject base;
+    uint32_t server_pid;
+} IpcConsole;
+
+static const char* ipc_console_get_type(NevaObject* obj) {
+    (void)obj;
+    return "ipc_console";
+}
+
+static void ipc_console_destroy(NevaObject* obj) {
+    // kfree handled by ref_count / cap_ref cleanup
+    (void)obj;
+}
+
+static uint64_t ipc_console_rpc(NevaObject* obj, const NevaMessage* msg) {
+    // Should never be called — intercepted by trap.c before dispatch.
+    (void)obj; (void)msg;
+    return (uint64_t)-1;
+}
+
+static const INevaObjectVTable ipc_console_vtable = {
+    .destroy  = ipc_console_destroy,
+    .get_type = ipc_console_get_type,
+    .rpc      = ipc_console_rpc,
+};
+
+// ============================================================================
+// Public API
+// ============================================================================
+
+NevaObject* ipc_console_create(uint32_t server_pid) {
+    IpcConsole* ic = (IpcConsole*)kmalloc(sizeof(IpcConsole));
+    if (!ic) return NULL;
+    object_init(&ic->base, &ipc_console_vtable);
+    ic->server_pid = server_pid;
+    return &ic->base;
+}
+
+// Forward an RPC call as IPC to the server process.
+// Called from trap.c case 1 when an IpcConsole handle is detected.
+// Uses `return scheduler_switch()` to block the caller — IPC_REPLY unblocks.
+uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* caller) {
+    IpcConsole* ic = (IpcConsole*)obj;
+    TrapFrame* frame = (TrapFrame*)frame_ptr;
+
+    // 1. Find the server thread
+    NevaThread* server = scheduler_find_by_pid(ic->server_pid);
+    if (!server || server->state == THREAD_DEAD) {
+        frame->x[0] = (uint64_t)-1;
+        return 0; // don't context switch, just return error
+    }
+
+    // 2. Populate caller's IPC state from the trap frame
+    //    frame layout for RPC: x[1]=method, x[2]=arg0, x[3]=arg1, x[4]=arg2
+    caller->ipc_msg.method = (uint32_t)frame->x[1];
+    caller->ipc_msg.arg0   = frame->x[2];
+    caller->ipc_msg.arg1   = frame->x[3];
+    caller->ipc_msg.arg2   = 0;
+    caller->ipc_peer       = ic->server_pid;
+    caller->ipc_transfer_handle = 0;
+
+    // 3. Handle CONSOLE_RPC_PRINT: read string from caller's VA into buffer page
+    caller->ipc_buf_paddr = 0;
+    caller->ipc_buf_len = 0;
+    caller->ipc_buf_caller_va = 0;
+
+    if (caller->ipc_msg.method == CONSOLE_RPC_PRINT) {
+        // arg0 is a string pointer in the caller's address space
+        uintptr_t str_va = (uintptr_t)frame->x[2];
+        if (str_va != 0) {
+            // Read the string directly — kernel has caller's TTBR0 active
+            const char* str = (const char*)str_va;
+            uint32_t slen = 0;
+            while (str[slen] && slen < (MMU_PAGE_SIZE - 8)) slen++;
+
+            if (slen > 0) {
+                uintptr_t paddr = pmm_alloc_page();
+                if (paddr) {
+                    // Copy string to the physical page
+                    const uint8_t* src = (const uint8_t*)str_va;
+                    uint8_t* dst = (uint8_t*)paddr;
+                    for (uint32_t i = 0; i < slen; i++) dst[i] = src[i];
+                    dst[slen] = '\0'; // null-terminate
+
+                    caller->ipc_buf_paddr = paddr;
+                    caller->ipc_buf_len = slen;
+                    caller->ipc_buf_caller_va = str_va;
+                    caller->ipc_msg.arg2 = slen;
+                }
+            }
+        }
+    }
+
+    // 4. Block the caller
+    caller->state = THREAD_BLOCKED;
+    caller->ipc_state = IPC_CALLING;
+
+    // 5. Try to deliver immediately if server is waiting for IPC
+    if (server->state == THREAD_BLOCKED && server->ipc_state == IPC_RECEIVING) {
+        // Deliver message to server's saved frame (same layout as case 9 in trap.c)
+        TrapFrame* sf = &server->signals.saved_frame;
+        sf->x[0] = caller->id;                        // from_pid
+        sf->x[1] = caller->ipc_msg.method;            // method
+        sf->x[2] = caller->ipc_msg.arg0;              // arg0
+        sf->x[3] = caller->ipc_msg.arg1;              // arg1
+        sf->x[4] = 0;                                 // no handle transfer
+        sf->x[5] = caller->ipc_buf_len;               // buf_len
+
+        // Map buffer page into server's address space
+        if (caller->ipc_buf_paddr && server->address_space) {
+            mmu_map_page(server->address_space, USER_IPCBUF_BASE,
+                         caller->ipc_buf_paddr, PTE_USER_RW);
+            server->ipc_buf_paddr = caller->ipc_buf_paddr;
+            server->ipc_buf_len = caller->ipc_buf_len;
+        } else {
+            server->ipc_buf_paddr = 0;
+            server->ipc_buf_len = 0;
+        }
+
+        server->ipc_peer = caller->id;
+        server->ipc_recv_async = 0;
+        server->ipc_state = IPC_NONE;
+        scheduler_unblock(server);
+    }
+    // If server is not waiting, the message stays in caller's ipc_msg.
+    // When server later calls sys_ipc_recv or sys_ipc_poll, it will find
+    // the caller in IPC_CALLING state (standard IPC rendezvous).
+
+    // 6. Context switch — blocks until IPC_REPLY wakes the caller
+    return scheduler_switch((uint64_t)frame);
+}

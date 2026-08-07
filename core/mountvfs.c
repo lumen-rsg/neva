@@ -94,7 +94,7 @@ static uint64_t mountvfs_rpc(NevaObject* self, const NevaMessage* msg) {
     MountVfs* mv = (MountVfs*)self;
 
     switch (msg->method) {
-    case 1: { // OPEN(path)
+    case VFS_RPC_OPEN: {
         const char* path = (const char*)msg->arg0;
         const char* subpath = NULL;
         int mi = mountvfs_resolve(path, mv, &subpath);
@@ -102,7 +102,7 @@ static uint64_t mountvfs_rpc(NevaObject* self, const NevaMessage* msg) {
         if (mi >= 0) {
             // Mounted path: forward to specific VFS
             NevaObject* vfs_obj = &mv->mounts[mi].vfs->base;
-            NevaMessage fwd = { .method = 1, .arg0 = (uint64_t)subpath,
+            NevaMessage fwd = { .method = VFS_RPC_OPEN, .arg0 = (uint64_t)subpath,
                                 .arg1 = 0, .arg2 = 0 };
             return vfs_obj->vtable->rpc(vfs_obj, &fwd);
         }
@@ -111,7 +111,7 @@ static uint64_t mountvfs_rpc(NevaObject* self, const NevaMessage* msg) {
             // Bare name: try all mounts in order
             for (int i = 0; i < mv->mount_count; i++) {
                 NevaObject* vfs_obj = &mv->mounts[i].vfs->base;
-                NevaMessage fwd = { .method = 1, .arg0 = (uint64_t)path,
+                NevaMessage fwd = { .method = VFS_RPC_OPEN, .arg0 = (uint64_t)path,
                                     .arg1 = 0, .arg2 = 0 };
                 uint64_t result = vfs_obj->vtable->rpc(vfs_obj, &fwd);
                 if (result != 0 && result != (uint64_t)-1) return result;
@@ -120,39 +120,159 @@ static uint64_t mountvfs_rpc(NevaObject* self, const NevaMessage* msg) {
         return 0;
     }
 
-    case 2: { // LIST(buf, size, [path])
+    case VFS_RPC_LIST: {
         char* buf = (char*)msg->arg0;
         size_t buf_size = (size_t)msg->arg1;
         const char* list_path = (const char*)msg->arg2;
 
         if (list_path == NULL || list_path[0] == '\0') {
-            // No path: concatenate listings from all mounts
+            // Root listing: synthesize directory entries from mounts + root fs
             size_t written = 0;
+
+            // 1. Ask root mount for its top-level entries (bin, etc, ...)
             for (int i = 0; i < mv->mount_count; i++) {
+                if (!mv->mounts[i].is_root) continue;
                 NevaObject* vfs_obj = &mv->mounts[i].vfs->base;
-                NevaMessage fwd = { .method = 2,
-                                    .arg0 = (uint64_t)(buf + written),
-                                    .arg1 = (uint64_t)(buf_size - written),
+                NevaMessage fwd = { .method = VFS_RPC_LIST,
+                                    .arg0 = (uint64_t)buf,
+                                    .arg1 = (uint64_t)buf_size,
                                     .arg2 = 0 };
                 uint64_t n = vfs_obj->vtable->rpc(vfs_obj, &fwd);
-                if (n > 0) written += (size_t)n;
+                if (n > 0) written = (size_t)n;
+                break;
             }
+
+            // 2. Collect top-level components from non-root mounts
+            //    e.g. "dev" -> "dev", "mnt/sd" -> "mnt", "proc" -> "proc"
+            char seen[16][24];
+            int seen_count = 0;
+
+            for (int i = 0; i < mv->mount_count; i++) {
+                if (mv->mounts[i].is_root) continue;
+                const char* mp = mv->mounts[i].path;
+                // Extract first component
+                int clen = 0;
+                while (mp[clen] && mp[clen] != '/' && clen < 23) clen++;
+                if (clen == 0) continue;
+
+                // Dedup against already-seen entries
+                int dup = 0;
+                for (int d = 0; d < seen_count; d++) {
+                    if (__builtin_memcmp(seen[d], mp, (size_t)clen) == 0
+                        && seen[d][clen] == '\0') {
+                        dup = 1; break;
+                    }
+                }
+                if (dup) continue;
+
+                // Also dedup against what root mount already wrote into buf
+                // (in case root mount also lists "dev" etc.)
+                {
+                    const char* p = buf;
+                    while (p < buf + written) {
+                        int elen = 0;
+                        while (p + elen < buf + written && p[elen] != '\n') elen++;
+                        if (elen == clen && __builtin_memcmp(p, mp, (size_t)clen) == 0) {
+                            dup = 1; break;
+                        }
+                        p += elen + 1;
+                    }
+                }
+                if (dup) continue;
+
+                // Save for dedup
+                for (int c = 0; c < clen; c++) seen[seen_count][c] = mp[c];
+                seen[seen_count][clen] = '\0';
+                seen_count++;
+
+                // Append to buffer
+                if (written + (size_t)clen + 1 > buf_size) break;
+                for (int c = 0; c < clen; c++) buf[written++] = mp[c];
+                buf[written++] = '\n';
+            }
+            if (written < buf_size) buf[written] = '\0';
             return (uint64_t)written;
         }
 
-        // Path-based listing: resolve mount, forward
+        // Path-based listing
         const char* subpath = NULL;
         int mi = mountvfs_resolve(list_path, mv, &subpath);
-        if (mi < 0) return 0;
 
-        NevaObject* vfs_obj = &mv->mounts[mi].vfs->base;
-        NevaMessage fwd = { .method = 2, .arg0 = msg->arg0,
-                            .arg1 = msg->arg1, .arg2 = (uint64_t)subpath };
-        return vfs_obj->vtable->rpc(vfs_obj, &fwd);
+        if (mi >= 0 && !mv->mounts[mi].is_root) {
+            // Resolved to a specific non-root mount — forward
+            NevaObject* vfs_obj = &mv->mounts[mi].vfs->base;
+            NevaMessage fwd = { .method = VFS_RPC_LIST, .arg0 = msg->arg0,
+                                .arg1 = msg->arg1, .arg2 = (uint64_t)subpath };
+            return vfs_obj->vtable->rpc(vfs_obj, &fwd);
+        }
+
+        // Root mount or no mount matched — try mid-path listing first
+        // (e.g. "/mnt" should list sub-mounts "sd", "ext4")
+        {
+            const char* p = list_path;
+            if (*p == '/') p++;  // skip leading /
+            size_t plen = strlen(p);
+            if (plen > 0) {
+                size_t written = 0;
+                char seen[16][24];
+                int seen_count = 0;
+
+                for (int i = 0; i < mv->mount_count; i++) {
+                    if (mv->mounts[i].is_root) continue;
+                    const char* mp = mv->mounts[i].path;
+                    size_t mlen = (size_t)mv->mounts[i].path_len;
+
+                    // Check if mount path starts with "p/"
+                    if (mlen <= plen) continue;
+                    if (mp[plen] != '/') continue;
+                    if (__builtin_memcmp(mp, p, plen) != 0) continue;
+
+                    // Extract next component after the prefix
+                    const char* rest = mp + plen + 1;
+                    int clen = 0;
+                    while (rest[clen] && rest[clen] != '/' && clen < 23) clen++;
+                    if (clen == 0) continue;
+
+                    // Dedup
+                    int dup = 0;
+                    for (int d = 0; d < seen_count; d++) {
+                        if (__builtin_memcmp(seen[d], rest, (size_t)clen) == 0
+                            && seen[d][clen] == '\0') {
+                            dup = 1; break;
+                        }
+                    }
+                    if (dup) continue;
+                    for (int c = 0; c < clen; c++) seen[seen_count][c] = rest[c];
+                    seen[seen_count][clen] = '\0';
+                    seen_count++;
+
+                    if (written + (size_t)clen + 1 > buf_size) break;
+                    for (int c = 0; c < clen; c++) buf[written++] = rest[c];
+                    buf[written++] = '\n';
+                }
+                if (written > 0) {
+                    if (written < buf_size) buf[written] = '\0';
+                    return (uint64_t)written;
+                }
+            }
+        }
+
+        // Fall through to root mount if mid-path found nothing
+        if (mi >= 0) {
+            NevaObject* vfs_obj = &mv->mounts[mi].vfs->base;
+            NevaMessage fwd = { .method = VFS_RPC_LIST, .arg0 = msg->arg0,
+                                .arg1 = msg->arg1, .arg2 = (uint64_t)subpath };
+            return vfs_obj->vtable->rpc(vfs_obj, &fwd);
+        }
+        return 0;
     }
 
-    case 3:   // CREATE(path)
-    case 4: { // UNLINK(path)
+    case VFS_RPC_CREATE:
+    case VFS_RPC_UNLINK:
+    case VFS_RPC_MKDIR:
+    case VFS_RPC_RMDIR:
+    case VFS_RPC_RENAME:
+    case VFS_RPC_LINK: {
         const char* path = (const char*)msg->arg0;
         const char* subpath = NULL;
         int mi = mountvfs_resolve(path, mv, &subpath);
@@ -160,9 +280,19 @@ static uint64_t mountvfs_rpc(NevaObject* self, const NevaMessage* msg) {
         if (mi >= 0) {
             // Mounted path: forward to specific VFS
             NevaObject* vfs_obj = &mv->mounts[mi].vfs->base;
+            // For RENAME/LINK, also strip the mount prefix from arg1
+            uint64_t fwd_arg1 = msg->arg1;
+            if ((msg->method == VFS_RPC_RENAME || msg->method == VFS_RPC_LINK) && msg->arg1) {
+                const char* path2 = (const char*)msg->arg1;
+                const char* subpath2 = NULL;
+                int mi2 = mountvfs_resolve(path2, mv, &subpath2);
+                if (mi2 == mi) fwd_arg1 = (uint64_t)subpath2;
+                else fwd_arg1 = (uint64_t)path2;
+            }
             NevaMessage fwd = { .method = msg->method,
                                 .arg0 = (uint64_t)subpath,
-                                .arg1 = 0, .arg2 = 0 };
+                                .arg1 = fwd_arg1,
+                                .arg2 = 0 };
             return vfs_obj->vtable->rpc(vfs_obj, &fwd);
         }
 

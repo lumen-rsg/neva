@@ -87,6 +87,12 @@ _Static_assert(sizeof(InputEvent) == 8, "InputEvent must be 8 bytes");
 #define KEY_SPACE     57
 #define KEY_CAPSLOCK  58
 
+// Navigation keys (Linux evdev keycodes)
+#define KEY_UP        103
+#define KEY_LEFT      105
+#define KEY_RIGHT     106
+#define KEY_DOWN      108
+
 // Mouse button codes (in EV_KEY space)
 #define BTN_LEFT     0x110
 #define BTN_RIGHT    0x111
@@ -124,6 +130,9 @@ typedef struct {
     // Snapshot current mouse state
     void (*get_mouse)(IInputDevice* self, MouseState* out);
 } IInputDeviceVTable;
+
+// Input device RPC methods (via sys_rpc)
+#define INPUT_RPC_GET_RAW   10  // arg0=buf_ptr, arg1=max_count -> event count
 
 struct IInputDevice {
     NevaObject base;

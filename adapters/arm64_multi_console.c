@@ -2,7 +2,7 @@
 // Multi-Console for Neva OS
 //
 // Wraps two IConsole* (UART + framebuffer) into one IConsole
-// that forwards writes to both. Reads go to UART only.
+// that forwards writes to both. Reads go to framebuffer first, then UART.
 //
 
 #include "console.h"
@@ -51,15 +51,89 @@ static char multi_getc(IConsole* self) {
     return 0;
 }
 
-// RPC dispatch — same method numbers as pl011_rpc:
-//   method 1 = putc(arg0), method 2 = print(arg0), method 3 = getc()
+// ============================================================================
+// Extended Console Operations — forward to framebuffer only
+// ============================================================================
+
+static void multi_set_cursor(IConsole* self, uint32_t row, uint32_t col) {
+    MultiConsole* mc = (MultiConsole*)self;
+    if (mc->fb) {
+        const IConsoleVTable* vt = (const IConsoleVTable*)mc->fb->base.vtable;
+        vt->set_cursor(mc->fb, row, col);
+    }
+}
+
+static uint64_t multi_get_cursor(IConsole* self) {
+    MultiConsole* mc = (MultiConsole*)self;
+    if (mc->fb) {
+        const IConsoleVTable* vt = (const IConsoleVTable*)mc->fb->base.vtable;
+        return vt->get_cursor(mc->fb);
+    }
+    return 0;
+}
+
+static uint64_t multi_get_size(IConsole* self) {
+    MultiConsole* mc = (MultiConsole*)self;
+    if (mc->fb) {
+        const IConsoleVTable* vt = (const IConsoleVTable*)mc->fb->base.vtable;
+        return vt->get_size(mc->fb);
+    }
+    // Default for UART-only
+    return ((uint64_t)24 << 32) | 80;
+}
+
+static void multi_clear(IConsole* self) {
+    MultiConsole* mc = (MultiConsole*)self;
+    if (mc->fb) {
+        const IConsoleVTable* vt = (const IConsoleVTable*)mc->fb->base.vtable;
+        vt->clear(mc->fb);
+    }
+}
+
+static void multi_clear_line(IConsole* self, int mode) {
+    MultiConsole* mc = (MultiConsole*)self;
+    if (mc->fb) {
+        const IConsoleVTable* vt = (const IConsoleVTable*)mc->fb->base.vtable;
+        vt->clear_line(mc->fb, mode);
+    }
+}
+
+static void multi_put_at(IConsole* self, char c, uint32_t row, uint32_t col) {
+    MultiConsole* mc = (MultiConsole*)self;
+    if (mc->fb) {
+        const IConsoleVTable* vt = (const IConsoleVTable*)mc->fb->base.vtable;
+        vt->put_at(mc->fb, c, row, col);
+    }
+}
+
+static void multi_show_cursor(IConsole* self, int visible) {
+    MultiConsole* mc = (MultiConsole*)self;
+    if (mc->fb) {
+        const IConsoleVTable* vt = (const IConsoleVTable*)mc->fb->base.vtable;
+        vt->show_cursor(mc->fb, visible);
+    }
+}
+
+// ============================================================================
+// RPC Dispatch
+// ============================================================================
+
 static uint64_t multi_rpc(NevaObject* self, const NevaMessage* msg) {
     IConsole* console = (IConsole*)self;
 
     switch (msg->method) {
-    case 1: multi_putc(console, (char)msg->arg0); return 0;
-    case 2: multi_print(console, (const char*)msg->arg0); return 0;
-    case 3: return (uint64_t)multi_getc(console);
+    case CONSOLE_RPC_PUTC:        multi_putc(console, (char)msg->arg0); return 0;
+    case CONSOLE_RPC_PRINT:       multi_print(console, (const char*)msg->arg0); return 0;
+    case CONSOLE_RPC_GETC:        return (uint64_t)multi_getc(console);
+    case CONSOLE_RPC_SET_CURSOR:  multi_set_cursor(console, (uint32_t)msg->arg0, (uint32_t)msg->arg1); return 0;
+    case CONSOLE_RPC_GET_CURSOR:  return multi_get_cursor(console);
+    case CONSOLE_RPC_GET_SIZE:    return multi_get_size(console);
+    case CONSOLE_RPC_CLEAR:       multi_clear(console); return 0;
+    case CONSOLE_RPC_CLEAR_LINE:  multi_clear_line(console, (int)msg->arg0); return 0;
+    case CONSOLE_RPC_PUT_AT:      multi_put_at(console, (char)msg->arg0,
+                                                 (uint32_t)(msg->arg1 >> 16),
+                                                 (uint32_t)(msg->arg1 & 0xFFFF)); return 0;
+    case CONSOLE_RPC_SHOW_CURSOR: multi_show_cursor(console, (int)msg->arg0); return 0;
     default: return (uint64_t)-1;
     }
 }
@@ -73,6 +147,13 @@ static const IConsoleVTable multi_console_vtable = {
     .putc = multi_putc,
     .print = multi_print,
     .getc = multi_getc,
+    .set_cursor = multi_set_cursor,
+    .get_cursor = multi_get_cursor,
+    .get_size = multi_get_size,
+    .clear = multi_clear,
+    .clear_line = multi_clear_line,
+    .put_at = multi_put_at,
+    .show_cursor = multi_show_cursor,
 };
 
 IConsole* multi_console_init(IConsole* uart, IConsole* fb) {

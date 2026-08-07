@@ -59,7 +59,7 @@ void main(int argc, char* argv[]) {
 
     // TEST 9: RPC to console (PRINT method)
     if (console_h != 0) {
-        uint64_t rpc_ret = sys_rpc(console_h, 2, (uint64_t)"rpc_ok\n", 0);
+        uint64_t rpc_ret = sys_rpc(console_h, CONSOLE_RPC_PRINT, (uint64_t)"rpc_ok\n", 0);
         check("RPC_CONSOLE", rpc_ret != (uint64_t)-1);
     } else {
         check("RPC_CONSOLE", 0);
@@ -67,13 +67,13 @@ void main(int argc, char* argv[]) {
 
     // TEST 10: File open from ramfs
     if (ramfs_h != 0) {
-        uint32_t file_h = (uint32_t)sys_rpc(ramfs_h, 1, (uint64_t)"hello.txt", 0);
+        uint32_t file_h = (uint32_t)sys_rpc(ramfs_h, VFS_RPC_OPEN, (uint64_t)"etc/hello.txt", 0);
         check("FILE_OPEN", file_h != 0);
 
         if (file_h != 0) {
             char buf[128];
             for (int i = 0; i < 128; i++) buf[i] = 0;
-            sys_rpc(file_h, 1, (uint64_t)buf, sizeof(buf));
+            sys_rpc(file_h, FILE_RPC_READ, (uint64_t)buf, sizeof(buf));
             check("FILE_READ", buf[0] == 'H');  // "Hello from Neva!"
         }
     } else {
@@ -83,12 +83,10 @@ void main(int argc, char* argv[]) {
 
     // TEST 11: WAIT — spawn sysinfo and wait for it
     uint64_t spawn_ret = sys_spawn("sysinfo");
-    // sys_spawn returns 0 on success, -1 on failure (it's a void return
-    // in kmain but the convention is 0=ok). The child PID is not directly
-    // returned — we don't know it. So we yield a few times to let it run.
+    // sys_spawn returns child PID (>0) on success, (uint64_t)-1 on failure
     sys_yield();
     sys_yield();
-    check("SPAWN", spawn_ret == 0);
+    check("SPAWN", spawn_ret != 0 && spawn_ret != (uint64_t)-1);
 
     // Summary
     neva_print("\nResults: ");
@@ -97,5 +95,5 @@ void main(int argc, char* argv[]) {
     neva_print_int(fail_count);
     neva_println(" failed.");
 
-    sys_exit();
+    sys_exit(0);
 }

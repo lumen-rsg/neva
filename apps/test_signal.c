@@ -40,5 +40,5 @@ void main(void) {
         neva_println("SIGNAL_TEST: FAIL");
     }
 
-    sys_exit();
+    sys_exit(0);
 }

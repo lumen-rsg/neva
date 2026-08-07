@@ -31,6 +31,101 @@
 #define SYS_IPC_WAIT    20
 #define SYS_REVOKE      21
 #define SYS_IPC_POLL    22
+#define SYS_GETUID      23
+#define SYS_GETGID      24
+#define SYS_SETUID      25
+#define SYS_SETGID      26
+#define SYS_GETEUID     27
+#define SYS_GETEGID     28
+#define SYS_SETEUID     29
+#define SYS_SETEGID     30
+#define SYS_GETGROUPS   31
+#define SYS_SETGROUPS   32
+#define SYS_SHM_CREATE  33
+#define SYS_SHM_MAP     34
+#define SYS_SHM_UNMAP   35
+#define SYS_CREATE_IPC_CONSOLE  36
+#define SYS_SPAWN_WITH_CONSOLE  37
+
+// ============================================================================
+// RPC Method Numbers (mirrored from kernel port headers)
+// ============================================================================
+
+// Console RPC methods (ports/console.h)
+#define CONSOLE_RPC_PUTC        1   // arg0 = char
+#define CONSOLE_RPC_PRINT       2   // arg0 = string pointer
+#define CONSOLE_RPC_GETC        3   // returns char (0 if none)
+#define CONSOLE_RPC_SET_CURSOR  4   // arg0 = row, arg1 = col
+#define CONSOLE_RPC_GET_CURSOR  5   // returns (row << 32) | col
+#define CONSOLE_RPC_GET_SIZE    6   // returns (rows << 32) | cols
+#define CONSOLE_RPC_CLEAR       7   // clears entire screen
+#define CONSOLE_RPC_CLEAR_LINE  8   // arg0: 0=cursor-to-EOL, 1=whole-line
+#define CONSOLE_RPC_PUT_AT      9   // arg0 = char, arg1 = (row << 16) | col
+#define CONSOLE_RPC_SHOW_CURSOR 10  // arg0: 1=show, 0=hide
+
+// Navigation key codes (produced by kernel input driver)
+#define NEVA_KEY_UP    0x80
+#define NEVA_KEY_DOWN  0x81
+#define NEVA_KEY_LEFT  0x82
+#define NEVA_KEY_RIGHT 0x83
+
+// System RPC methods (ports/system.h)
+#define SYSTEM_RPC_GET_CPU_ID  1  // returns current CPU ID
+#define SYSTEM_RPC_UPTIME      2  // returns milliseconds since boot
+#define SYSTEM_RPC_PROC_LIST   3  // arg0 = buf, arg1 = size -> count
+#define SYSTEM_RPC_MEM_INFO    4  // arg0 = uint64_t[4] out
+#define SYSTEM_RPC_KBD_DEBUG   5  // arg0 = uint64_t[20] out -> debug diagnostics
+#define SYSTEM_RPC_RANDOM      6  // returns prng_next()
+
+// Framebuffer device RPC methods (ports/fb.h)
+#define FB_RPC_GET_INFO  1   // returns (width << 32) | height
+#define FB_RPC_MAP       2   // returns SHM handle wrapping framebuffer
+#define FB_RPC_FLUSH     3   // arg0=x, arg1=y, arg2=(w<<16)|h
+
+// Input device RPC methods (ports/input.h)
+#define INPUT_RPC_GET_RAW   10  // arg0=buf_ptr, arg1=max_count -> event count
+
+// Input event types and constants (mirrored from ports/input.h)
+typedef struct {
+    uint16_t type;
+    uint16_t code;
+    uint32_t value;
+} NevaInputEvent;
+
+#define NEVA_EV_KEY    0x01
+#define NEVA_EV_REL    0x02
+#define NEVA_REL_X     0x00
+#define NEVA_REL_Y     0x01
+#define NEVA_REL_WHEEL 0x08
+#define NEVA_BTN_LEFT     0x110
+#define NEVA_BTN_RIGHT    0x111
+#define NEVA_BTN_MIDDLE   0x112
+
+// VFS RPC methods (ports/vfs.h)
+#define VFS_RPC_OPEN    1   // arg0 = path -> returns file handle
+#define VFS_RPC_LIST    2   // arg0 = buf, arg1 = size, arg2 = subpath -> bytes written
+#define VFS_RPC_CREATE  3   // arg0 = path -> handle or -1
+#define VFS_RPC_UNLINK  4   // arg0 = path -> 0 or -1
+#define VFS_RPC_MKDIR   5   // arg0 = path -> 0 or -1
+#define VFS_RPC_RMDIR   6   // arg0 = path -> 0 or -1
+#define VFS_RPC_RENAME  7   // arg0 = old_path, arg1 = new_path -> 0 or -1
+#define VFS_RPC_LINK    8   // arg0 = existing_path, arg1 = new_path -> 0 or -1
+
+// File RPC methods (ports/vfs.h)
+#define FILE_RPC_READ   1   // arg0 = buf, arg1 = max_size -> bytes read
+#define FILE_RPC_WRITE  2   // arg0 = buf, arg1 = size -> bytes written
+#define FILE_RPC_CLOSE  3
+#define FILE_RPC_SIZE   4   // -> file size
+#define FILE_RPC_SEEK   5   // arg0 = position -> new position
+#define FILE_RPC_STAT   6   // -> {mode, uid, gid, size, flags} packed
+#define FILE_RPC_CHMOD  7   // arg0 = new_mode -> 0 or -1
+#define FILE_RPC_CHOWN  8   // arg0 = uid, arg1 = gid -> 0 or -1
+
+// Net RPC methods (ports/net.h)
+#define NET_RPC_SEND       1   // arg0 = buf_ptr, arg1 = buf_len
+#define NET_RPC_RECV       2   // arg0 = buf_ptr, arg1 = buf_size
+#define NET_RPC_GET_MAC    3   // arg0 = mac_out_ptr (6 bytes)
+#define NET_RPC_GET_STATUS 4   // returns link status byte
 
 static inline uint64_t sys_rpc(uint32_t handle, uint32_t method,
                                 uint64_t arg0, uint64_t arg1) {
@@ -79,9 +174,10 @@ static inline uint64_t sys_spawn(const char* name) {
     return sys_spawn_argv(name, NULL, 0);
 }
 
-static inline void __attribute__((noreturn)) sys_exit(void) {
+static inline void __attribute__((noreturn)) sys_exit(int code) {
+    register uint64_t x0 __asm__("x0") = (uint64_t)(int64_t)code;
     register uint64_t x8 __asm__("x8") = SYS_EXIT;
-    __asm__ volatile("svc #0" : : "r"(x8) : "memory");
+    __asm__ volatile("svc #0" : : "r"(x0), "r"(x8) : "memory");
     __builtin_unreachable();
 }
 
@@ -112,6 +208,57 @@ static inline void* sys_sbrk(intptr_t increment) {
     return (void*)x0;
 }
 
+// Shared Memory: Create a shared memory region of the given size.
+// Returns a handle (or 0 on failure) that can be transferred via IPC.
+static inline uint32_t sys_shm_create(size_t size) {
+    register uint64_t x0 __asm__("x0") = (uint64_t)size;
+    register uint64_t x8 __asm__("x8") = SYS_SHM_CREATE;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+    return (uint32_t)x0;
+}
+
+// Shared Memory: Map a shared memory handle into the caller's address space.
+// Returns the virtual address where the region was mapped (or -1 on failure).
+static inline void* sys_shm_map(uint32_t handle) {
+    register uint64_t x0 __asm__("x0") = (uint64_t)handle;
+    register uint64_t x8 __asm__("x8") = SYS_SHM_MAP;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+    return (void*)x0;
+}
+
+// Shared Memory: Unmap and release a shared memory mapping.
+// Returns 0 on success, -1 on failure.
+static inline int sys_shm_unmap(uint32_t handle) {
+    register uint64_t x0 __asm__("x0") = (uint64_t)handle;
+    register uint64_t x8 __asm__("x8") = SYS_SHM_UNMAP;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+    return (int)x0;
+}
+
+// Create an IPC console proxy object. The calling process becomes the server.
+// Returns a handle number, or -1 on failure.
+static inline int64_t sys_create_ipc_console(void) {
+    register uint64_t x0 __asm__("x0");
+    register uint64_t x8 __asm__("x8") = SYS_CREATE_IPC_CONSOLE;
+    __asm__ volatile("svc #0" : "=r"(x0) : "r"(x8) : "memory");
+    return (int64_t)x0;
+}
+
+// Spawn a process with a custom console handle as the child's handle 1.
+static inline uint64_t sys_spawn_with_console(const char* name,
+                                               uint32_t console_handle,
+                                               const char* argv_buf,
+                                               size_t argv_len) {
+    register uint64_t x0 __asm__("x0") = (uint64_t)name;
+    register uint64_t x1 __asm__("x1") = (uint64_t)console_handle;
+    register uint64_t x2 __asm__("x2") = (uint64_t)argv_buf;
+    register uint64_t x3 __asm__("x3") = (uint64_t)argv_len;
+    register uint64_t x8 __asm__("x8") = SYS_SPAWN_WITH_CONSOLE;
+    __asm__ volatile("svc #0" : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory");
+    return x0;
+}
+
 // IPC: Send a message to target_pid, optionally transferring a handle.
 // Blocks until the target receives (RECV) and replies (REPLY).
 // Returns the reply value.
@@ -123,9 +270,10 @@ static inline uint64_t sys_ipc_call(uint32_t target_pid, uint32_t method,
     register uint64_t x2 __asm__("x2") = arg0;
     register uint64_t x3 __asm__("x3") = arg1;
     register uint64_t x4 __asm__("x4") = transfer_handle;
+    register uint64_t x5 __asm__("x5") = 0; // no buffer
     register uint64_t x8 __asm__("x8") = SYS_IPC_CALL;
     __asm__ volatile("svc #0" : "+r"(x0)
-        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8) : "memory");
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");
     return x0;
 }
 
@@ -293,6 +441,14 @@ void neva_putc(char c);
 char neva_getc(void);
 int neva_readline(char* buf, int max);
 
+// Extended console operations
+void neva_set_cursor(uint32_t row, uint32_t col);
+uint64_t neva_get_screen_size(void);
+void neva_clear_screen(void);
+void neva_clear_line(int mode);
+void neva_put_at(char c, uint32_t row, uint32_t col);
+void neva_show_cursor(int visible);
+
 // ============================================================================
 // String Tokenization (implemented in libneva.c)
 // ============================================================================
@@ -369,6 +525,116 @@ static inline int sys_exec(const char* name, const char* argv_buf, size_t argv_l
     register uint64_t x8 __asm__("x8") = SYS_EXEC;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
     return (int)x0;
+}
+
+// ============================================================================
+// User Identity Wrappers
+// ============================================================================
+
+static inline uint16_t neva_getuid(void) {
+    register uint64_t x8 __asm__("x8") = SYS_GETUID;
+    __asm__ volatile("svc #0" : : "r"(x8) : "memory");
+    register uint64_t x0 __asm__("x0");
+    __asm__ volatile("" : "=r"(x0));
+    return (uint16_t)x0;
+}
+
+static inline uint16_t neva_getgid(void) {
+    register uint64_t x8 __asm__("x8") = SYS_GETGID;
+    __asm__ volatile("svc #0" : : "r"(x8) : "memory");
+    register uint64_t x0 __asm__("x0");
+    __asm__ volatile("" : "=r"(x0));
+    return (uint16_t)x0;
+}
+
+static inline int neva_setuid(uint16_t uid) {
+    register uint64_t x0 __asm__("x0") = (uint64_t)uid;
+    register uint64_t x8 __asm__("x8") = SYS_SETUID;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+    return (int)x0;
+}
+
+static inline int neva_setgid(uint16_t gid) {
+    register uint64_t x0 __asm__("x0") = (uint64_t)gid;
+    register uint64_t x8 __asm__("x8") = SYS_SETGID;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+    return (int)x0;
+}
+
+static inline uint16_t neva_geteuid(void) {
+    register uint64_t x8 __asm__("x8") = SYS_GETEUID;
+    __asm__ volatile("svc #0" : : "r"(x8) : "memory");
+    register uint64_t x0 __asm__("x0");
+    __asm__ volatile("" : "=r"(x0));
+    return (uint16_t)x0;
+}
+
+static inline uint16_t neva_getegid(void) {
+    register uint64_t x8 __asm__("x8") = SYS_GETEGID;
+    __asm__ volatile("svc #0" : : "r"(x8) : "memory");
+    register uint64_t x0 __asm__("x0");
+    __asm__ volatile("" : "=r"(x0));
+    return (uint16_t)x0;
+}
+
+static inline int neva_seteuid(uint16_t euid) {
+    register uint64_t x0 __asm__("x0") = (uint64_t)euid;
+    register uint64_t x8 __asm__("x8") = SYS_SETEUID;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+    return (int)x0;
+}
+
+static inline int neva_setegid(uint16_t egid) {
+    register uint64_t x0 __asm__("x0") = (uint64_t)egid;
+    register uint64_t x8 __asm__("x8") = SYS_SETEGID;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+    return (int)x0;
+}
+
+static inline int neva_getgroups(uint16_t* buf, int max) {
+    register uint64_t x0 __asm__("x0") = (uint64_t)buf;
+    register uint64_t x1 __asm__("x1") = (uint64_t)max;
+    register uint64_t x8 __asm__("x8") = SYS_GETGROUPS;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory");
+    return (int)x0;
+}
+
+static inline int neva_setgroups(const uint16_t* buf, int count) {
+    register uint64_t x0 __asm__("x0") = (uint64_t)buf;
+    register uint64_t x1 __asm__("x1") = (uint64_t)count;
+    register uint64_t x8 __asm__("x8") = SYS_SETGROUPS;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory");
+    return (int)x0;
+}
+
+// ============================================================================
+// SHA-256 and Hex Helpers
+// ============================================================================
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t count;
+    uint8_t  buffer[64];
+} Sha256Ctx;
+
+void sha256_init(Sha256Ctx* ctx);
+void sha256_update(Sha256Ctx* ctx, const uint8_t* data, size_t len);
+void sha256_final(Sha256Ctx* ctx, uint8_t hash[32]);
+void sha256(const uint8_t* data, size_t len, uint8_t hash[32]);
+
+void bytes_to_hex(const uint8_t* data, size_t len, char* out);
+int hex_to_bytes(const char* hex, uint8_t* out, size_t out_max);
+
+// ============================================================================
+// I/O Extensions
+// ============================================================================
+
+// Read line with masked echo (for password input). mask=0 for no echo.
+int neva_readline_mask(char* buf, int max, char mask);
+
+// Get random bytes from kernel PRNG
+static inline uint64_t neva_random(void) {
+    return sys_rpc(3, SYSTEM_RPC_RANDOM, 0, 0);
 }
 
 // ============================================================================

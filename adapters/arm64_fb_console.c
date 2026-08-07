@@ -126,6 +126,12 @@ static void cursor_hide(void) {
     g_fb_console.cursor_on = false;
 }
 
+void fb_console_set_cursor_enabled(int enabled) {
+    if (!g_fb_console.initialized) return;
+    if (!enabled && g_fb_console.cursor_on) cursor_hide();
+    g_fb_console.cursor_enabled = enabled;
+}
+
 void fb_console_blink_tick(void) {
     if (!g_fb_console.cursor_enabled) return;
     if (++g_fb_console.blink_ms >= 500) {
@@ -206,6 +212,75 @@ static char fb_getc(IConsole* self) {
     return 0;
 }
 
+// ============================================================================
+// Extended Console Operations (cursor control, clear, put_at)
+// ============================================================================
+
+static void fb_set_cursor(IConsole* self, uint32_t row, uint32_t col) {
+    (void)self;
+    if (!g_fb_console.initialized) return;
+    cursor_hide();
+    if (row < g_fb_console.rows) g_fb_console.cursor_y = row;
+    if (col < g_fb_console.cols) g_fb_console.cursor_x = col;
+}
+
+static uint64_t fb_get_cursor(IConsole* self) {
+    (void)self;
+    return ((uint64_t)g_fb_console.cursor_y << 32) | g_fb_console.cursor_x;
+}
+
+static uint64_t fb_get_size(IConsole* self) {
+    (void)self;
+    return ((uint64_t)g_fb_console.rows << 32) | g_fb_console.cols;
+}
+
+static void fb_clear(IConsole* self) {
+    (void)self;
+    if (!g_fb_console.initialized) return;
+    cursor_hide();
+    size_t total_pixels = (size_t)g_fb_console.fb_width * g_fb_console.fb_height;
+    virtio_gpu_fb_fill(0, g_fb_console.bg_color, total_pixels);
+    virtio_gpu_flush_rect(0, 0, g_fb_console.fb_width, g_fb_console.fb_height);
+    g_fb_console.cursor_x = 0;
+    g_fb_console.cursor_y = 0;
+}
+
+static void fb_clear_line(IConsole* self, int mode) {
+    (void)self;
+    if (!g_fb_console.initialized) return;
+    uint32_t start_col, end_col;
+    if (mode == 1) {
+        start_col = 0;
+        end_col = g_fb_console.cols;
+    } else {
+        start_col = g_fb_console.cursor_x;
+        end_col = g_fb_console.cols;
+    }
+    for (uint32_t c = start_col; c < end_col; c++) {
+        fb_draw_char(' ', c, g_fb_console.cursor_y);
+    }
+    if (end_col > start_col) {
+        virtio_gpu_flush_rect(start_col * 8, g_fb_console.cursor_y * 16,
+                              (end_col - start_col) * 8, 16);
+    }
+}
+
+static void fb_put_at(IConsole* self, char c, uint32_t row, uint32_t col) {
+    (void)self;
+    if (!g_fb_console.initialized) return;
+    if (row >= g_fb_console.rows || col >= g_fb_console.cols) return;
+    if (c < 32 || c > 126) c = '?';
+    fb_draw_char(c, col, row);
+    virtio_gpu_flush_rect(col * 8, row * 16, 8, 16);
+}
+
+static void fb_show_cursor(IConsole* self, int visible) {
+    (void)self;
+    if (!g_fb_console.initialized) return;
+    g_fb_console.cursor_enabled = visible;
+    if (!visible) cursor_hide();
+}
+
 static const IConsoleVTable fb_console_vtable = {
     .base_vtable = {
         .rpc = NULL,
@@ -215,6 +290,13 @@ static const IConsoleVTable fb_console_vtable = {
     .putc = fb_putc,
     .print = fb_print,
     .getc = fb_getc,
+    .set_cursor = fb_set_cursor,
+    .get_cursor = fb_get_cursor,
+    .get_size = fb_get_size,
+    .clear = fb_clear,
+    .clear_line = fb_clear_line,
+    .put_at = fb_put_at,
+    .show_cursor = fb_show_cursor,
 };
 
 // ============================================================================
