@@ -1,0 +1,198 @@
+# Neva Kernel Soundness Audit
+
+Status: active
+
+This audit records release-blocking soundness issues, major technical debt, and
+missing platform features found during the 2026-08-07 source and QEMU review.
+Items remain open until their acceptance criteria are verified. A smoke-test pass
+alone is not sufficient evidence for memory-safety or concurrency findings.
+
+## Release policy
+
+Neva is not release-sound while any P0 item remains open. New feature work should
+be limited until the syscall boundary, capabilities, page ownership, and SMP
+thread lifecycle have explicit invariants and adversarial tests.
+
+## P0 — release blockers
+
+### [ ] P0.1 Safe userspace-memory boundary
+
+Raw EL0 pointers currently reach kernel object vtables and direct syscalls.
+Malformed pointers can fault at EL1, and kernel virtual addresses can be supplied
+as RPC buffers. The kernel has no complete `copy_from_user`/`copy_to_user`
+boundary or recoverable `EFAULT` mechanism.
+
+Required work:
+
+- Add page-aware user range validation and copy/string helpers.
+- Require leaf PTEs to be user-accessible and writable for kernel-to-user copies.
+- Convert every syscall and RPC implementation that consumes an EL0 pointer.
+- Add recoverable user-access fault handling and enable ARM PAN.
+- Remove or capability-gate debug RPCs that expose kernel addresses.
+
+Acceptance:
+
+- Invalid, unmapped, overflowing, cross-page, read-only, and kernel-address
+  pointers return errors without changing kernel state or halting a CPU.
+- Automated negative tests cover every pointer-bearing syscall and RPC method.
+
+### [ ] P0.2 Typed, process-local capability handles
+
+Process handle resolution falls back to the global handle table. Runtime testing
+confirmed that a revoked handle can resolve to an unrelated global object and
+invoke the wrong vtable. File opens also return global handles, handle transfer
+amplifies rights, and object close/refcount behavior is inconsistent.
+
+Required work:
+
+- Remove userspace fallback to the global handle table.
+- Return all userspace objects through the caller's process table.
+- Add type tags, generation counters, explicit close, and reusable slots.
+- Intersect transferred rights with source rights and enforce method-level rights.
+- Make handle tables, capability references, and object lifetimes SMP-safe.
+- Fail capability creation if its revocation tracking cannot be allocated.
+
+Acceptance:
+
+- Stale, revoked, guessed, or wrong-type handles cannot resolve or dispatch.
+- Repeated open/close cycles do not leak objects or exhaust global handles.
+- Revocation tests verify object identity and produce no driver activity.
+
+### [ ] P0.3 Physical-page ownership for VM, SHM, and IPC
+
+Address-space teardown frees every user-mapped physical page without knowing
+whether it is private, shared, borrowed, pinned, or device-backed. IPC and SHM
+also free pages independently, enabling double-free and dangling mappings.
+
+Required work:
+
+- Add physical-frame ownership, reference counts, pinning, and backing type.
+- Track mappings as VM areas rather than inferring ownership from virtual address.
+- Correct IPC window replacement, unmap, page-offset copyback, and failure paths.
+- Respect read-only versus writable SHM grants.
+- Make exec and exit teardown order explicit and transactional.
+
+Acceptance:
+
+- Shared pages survive one participant exiting and are freed exactly once.
+- Receivers cannot retain access to completed/freed IPC pages.
+- Fork, exec, revoke, and process exit pass page-accounting stress tests.
+
+### [ ] P0.4 SMP-safe thread lifecycle
+
+Remote SIGKILL can mark a thread dead while it runs on another CPU, and current
+thread teardown can free the kernel stack it is still executing on. Several
+scheduler lookups return unpinned pointers after releasing the scheduler lock.
+
+Required work:
+
+- Introduce DYING, ZOMBIE, and REAPABLE lifecycle states.
+- Track the CPU running each thread and use an IPI/deferred-death protocol.
+- Reclaim stacks and thread objects only from a safe reaper context.
+- Lock PID allocation and provide stable references for cross-CPU lookup.
+- Fix TTBR barriers, ASID rollover, and secondary CPU FP/SIMD initialization.
+
+Acceptance:
+
+- Spawn, kill, fault, wait, and orphan-reaping stress passes on 1, 4, and 8 CPUs.
+- No executing stack, address space, or thread object can be reclaimed.
+
+## P1 — major correctness and security debt
+
+### [ ] P1.1 Harden ELF loading and process construction
+
+- Validate ELF type/version/header sizes, `filesz <= memsz`, all arithmetic,
+  user address limits, alignment, overlaps, and executable entry placement.
+- Make spawn/exec rollback complete and make exec image replacement transactional.
+- Bound argv parsing by its supplied length and destination page.
+- Check every page allocation, map, handle registration, and read result.
+- Enforce executable permission and add PIE/ASLR when relocation support exists.
+
+### [ ] P1.2 Harden PMM and kernel heap metadata
+
+- Distinguish allocated and free buddy heads and detect wrong-order/double frees.
+- Validate heap block boundaries, state, size arithmetic, and interior pointers.
+- Unlink freed allocations from owner lists and remove the 128-entry cleanup cap.
+- Add allocator invariant checks and randomized allocation stress tests.
+
+### [ ] P1.3 Serialize and harden device drivers
+
+- Protect virtio request state and queues across CPUs.
+- Restore prior interrupt state rather than unconditionally enabling IRQs.
+- Correct virtio v2 64-bit feature negotiation and require VERSION_1.
+- Add reset/timeout recovery and validate DMA buffer lifetime and contiguity.
+- Lock IRQ registration/dispatch and define duplicate-PPI semantics.
+
+### [ ] P1.4 Validate filesystems and add crash consistency
+
+- Validate every FAT32, ext4, and NevFS geometry value against the device size.
+- Fail closed on unsupported ext4 feature flags and corrupt metadata.
+- Fix NevFS close use-after-free and FAT32/ext4 close leaks.
+- Serialize filesystem mutations and define atomic rename/write behavior.
+- Add journaling or another recovery protocol, write barriers, fsck, and
+  power-loss/fault-injection tests.
+
+### [ ] P1.5 Correct timekeeping and CPU discovery
+
+- Derive timer quantum from CNTFRQ rather than a QEMU-specific constant.
+- Use the architectural counter for monotonic deadlines and uptime.
+- Define whether accounting is per-CPU or system-wide; do not sum timer IRQs.
+- Parse/validate DTB bounds and CPU topology; do not assume four CPUs.
+- Bring up secondary CPUs through PSCI where required and verify each timer.
+
+### [ ] P1.6 Repair authentication and process authority
+
+- Create `/etc/shadow` as mode 0600 and lock the initial root account.
+- Replace single SHA-256 with a password KDF and constant-time comparison.
+- Provide a privileged authentication service or narrowly scoped credential cap.
+- Authorize signals, process inspection, nameserver registration, and IPC.
+- Replace ambient PID IPC with endpoint capabilities and add peer-death handling.
+
+### [ ] P1.7 Make logging and diagnostics memory-safe
+
+- NUL-terminate formatted log prefixes and serialize complete console records.
+- Remove raw kernel/device pointer disclosure from production interfaces.
+- Add structured panic records, register/backtrace capture, and per-CPU logs.
+
+### [ ] P1.8 Reproducible build and trustworthy tests
+
+- Pin or containerize the cross toolchain and remove the Homebrew libgcc path.
+- Avoid mutating input ELFs and fixed global `/tmp` directories in Make rules.
+- Add header dependency generation and RX/R/RW kernel program headers.
+- Replace stale prompt-based scripts and reset output per test command.
+- Test current NevFS boot media, IPC pairing, real exec completion, revocation
+  identity, hostile pointers, resource exhaustion, SMP races, and corrupt disks.
+- Fuzz ELF, DTB, filesystem, and protocol parsers using host-side harnesses.
+
+## Architectural roadmap
+
+### [ ] A. Decide and document the kernel model
+
+If drivers and filesystems remain at EL1, describe Neva as a modular,
+capability-oriented kernel. For a true microkernel, keep EL1 limited to address
+spaces, scheduling, IPC, IRQ routing, and capability enforcement.
+
+### [ ] B. Move services to isolated EL0 processes
+
+Recommended order: nameserver, block driver, filesystems, input/GPU, networking,
+then process policy. Add IRQ/DMA capabilities, restart supervision, and bounded
+bootstrap authority.
+
+### [ ] C. Complete virtual memory and process primitives
+
+Add guard pages, `mmap`/`munmap`/`mprotect`, copy-on-write fork, demand paging,
+memory quotas, page cache, blocking wait/events, process groups, sessions, TTYs,
+and close-on-exec semantics.
+
+## Observed verification baseline
+
+- Existing image boots in QEMU with one and four vCPUs and mounts NevFS, ext4,
+  and FAT32.
+- The main userspace self-test reported 12 passed and 0 failed.
+- Signal, fault isolation, sleep, fork, exec, and buffered IPC smoke tests ran.
+- Revocation printed PASS but dispatched to an unrelated global object and caused
+  a virtio block timeout; the test is not a valid capability-safety check.
+- One-vCPU boot incorrectly reported four CPUs when DTB discovery failed.
+- Corrupted log prefixes were reproduced on one CPU.
+- A clean rebuild was not verified because the configured cross compiler is not
+  installed in the audit environment.
