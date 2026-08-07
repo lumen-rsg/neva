@@ -40,6 +40,8 @@ Progress:
   nameserver register/lookup, and spawn-with-console before kernel state changes.
 - [x] Converted synchronous and asynchronous IPC buffers to transactional,
   page-aware copies with validated writable copy-back and adversarial tests.
+- [x] Converted supplementary-group credential syscalls to atomic validated
+  copies and verified invalid buffers cannot change the caller's groups.
 - [ ] Convert every pointer-bearing syscall and object RPC to the new boundary.
 - [ ] Add recoverable fault fixups and enable PAN after direct accesses are gone.
 

@@ -1369,12 +1369,20 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
         case 31: { // GETGROUPS(buf, max_count)
             NevaThread* current = scheduler_current_thread();
-            uint16_t* buf = (uint16_t*)frame->x[0];
-            int max_count = (int)frame->x[1];
+            uint64_t max_count = frame->x[1];
+            if (max_count > 16) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+
             int count = current->ngroups;
-            if (count > max_count) count = max_count;
-            for (int i = 0; i < count; i++)
-                buf[i] = current->groups[i];
+            if ((uint64_t)count > max_count) count = (int)max_count;
+            if (count > 0
+                && copy_to_user(current->address_space, (uintptr_t)frame->x[0],
+                                current->groups, (size_t)count * sizeof(uint16_t)) < 0) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
             frame->x[0] = (uint64_t)current->ngroups;
             break;
         }
@@ -1385,14 +1393,23 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
-            uint16_t* buf = (uint16_t*)frame->x[0];
-            int count = (int)frame->x[1];
-            if (count < 0 || count > 16) {
+            uint64_t count = frame->x[1];
+            if (count > 16) {
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
-            for (int i = 0; i < count; i++)
-                current->groups[i] = buf[i];
+
+            uint16_t groups[16];
+            if (count > 0
+                && copy_from_user(current->address_space, groups,
+                                  (uintptr_t)frame->x[0],
+                                  (size_t)count * sizeof(uint16_t)) < 0) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+            for (uint64_t i = 0; i < count; i++) {
+                current->groups[i] = groups[i];
+            }
             current->ngroups = (uint8_t)count;
             frame->x[0] = 0;
             break;
