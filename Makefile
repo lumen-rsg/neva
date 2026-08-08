@@ -1,6 +1,13 @@
 # --- Toolchain Selection ---
-# Assumes brew install aarch64-elf-gcc
-CROSS_COMPILE = aarch64-elf-
+# Prefer the pinned Arm bare-metal toolchain in the user-local install path.
+# Override ARM_GNU_ROOT or CROSS_COMPILE for another host or installation.
+ARM_GNU_VERSION ?= 15.3.rel1
+ARM_GNU_HOST    ?= $(shell uname -m)
+ARM_GNU_BASE    ?= $(HOME)/.local/opt
+ARM_GNU_NAME    := arm-gnu-toolchain-$(ARM_GNU_VERSION)-$(ARM_GNU_HOST)-aarch64-none-elf
+ARM_GNU_ROOT    ?= $(ARM_GNU_BASE)/$(ARM_GNU_NAME)
+CROSS_COMPILE   ?= $(strip $(if $(wildcard $(ARM_GNU_ROOT)/bin/aarch64-none-elf-gcc), \
+                      $(ARM_GNU_ROOT)/bin/aarch64-none-elf-, aarch64-none-elf-))
 CC      = $(CROSS_COMPILE)gcc
 AS      = $(CROSS_COMPILE)gcc
 LD      = $(CROSS_COMPILE)ld
@@ -160,7 +167,7 @@ $(APP_BUILD)/tcc.o: $(TCC_DIR)/tcc.c
 	$(CC) $(TCC_CFLAGS) -c $< -o $@
 
 # libgcc — soft-float functions needed by TCC (double/long double arithmetic)
-LIBGCC = /opt/homebrew/Cellar/aarch64-elf-gcc/15.2.0/lib/gcc/aarch64-elf/15.2.0/libgcc.a
+LIBGCC = $(shell $(CC) -print-libgcc-file-name)
 
 # Link TCC binary: crt0 + libneva + libsilt + adapter + tcc + libgcc
 $(APP_BUILD)/tcc.elf: $(APP_BUILD)/crt0.o $(APP_BUILD)/libneva.o $(LIBSILT_OBJ) $(APP_BUILD)/tcc_adapter.o $(APP_BUILD)/tcc.o

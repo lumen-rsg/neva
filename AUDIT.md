@@ -187,6 +187,11 @@ Acceptance:
   identity, hostile pointers, resource exhaustion, SMP races, and corrupt disks.
 - Fuzz ELF, DTB, filesystem, and protocol parsers using host-side harnesses.
 
+Progress:
+
+- [x] Pinned Arm GNU Toolchain 15.3.Rel1 discovery for Linux hosts and derive
+  `libgcc.a` from the selected compiler instead of a Homebrew installation path.
+
 ## Architectural roadmap
 
 ### [ ] A. Decide and document the kernel model
