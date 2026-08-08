@@ -26,6 +26,7 @@ CFLAGS  = -march=armv8-a -ffreestanding -nostdlib -mgeneral-regs-only
 CFLAGS += -Wall -Wextra -Wpedantic -Werror -std=c2x -g
 CFLAGS += -fstack-protector-strong
 CFLAGS += -I$(SRC_DIR)/ports -I$(SRC_DIR)/core -I$(SRC_DIR)/adapters -I$(APP_BUILD)
+CFLAGS += $(EXTRA_CFLAGS)
 
 ASFLAGS = -march=armv8-a -ffreestanding -nostdlib
 
@@ -42,7 +43,7 @@ HOST_CC ?= cc
 HOST_TEST_BUILD = $(BUILD_DIR)/host-tests
 
 # --- Kernel Source Files ---
-SRCS_C   = core/kmain.c core/handle.c core/trap.c core/ipc_console.c adapters/arm64_pl011_uart.c core/scheduler.c core/ramfs.c core/mountvfs.c core/vfs_user_access.c core/lib.c core/memory.c core/system.c core/block.c core/block_user_access.c core/fat32.c core/ext4.c core/nevfs.c adapters/arm64_gicv3.c adapters/arm64_generic_timer.c core/pmm.c core/mmu.c core/user_access.c core/elf.c adapters/virtio_mmio.c adapters/arm64_virtio_blk.c adapters/arm64_virtio_gpu.c adapters/arm64_virtio_input.c adapters/arm64_fb_console.c adapters/arm64_multi_console.c adapters/arm64_virtio_console.c adapters/arm64_virtio_net.c core/nameserver.c core/irq.c core/driver.c core/dtb.c core/stack_protector.c core/signal.c core/spinlock.c core/cpulocal.c core/prng.c core/kmsg.c core/kmsg_file.c core/devfs.c core/procfs.c core/shm.c adapters/arm64_fbdev.c
+SRCS_C   = core/kmain.c core/handle.c core/trap.c core/ipc_console.c adapters/arm64_pl011_uart.c adapters/arm64_fault_access.c core/scheduler.c core/ramfs.c core/mountvfs.c core/vfs_user_access.c core/lib.c core/memory.c core/system.c core/block.c core/block_user_access.c core/fat32.c core/ext4.c core/nevfs.c adapters/arm64_gicv3.c adapters/arm64_generic_timer.c core/pmm.c core/mmu.c core/user_access.c core/elf.c adapters/virtio_mmio.c adapters/arm64_virtio_blk.c adapters/arm64_virtio_gpu.c adapters/arm64_virtio_input.c adapters/arm64_fb_console.c adapters/arm64_multi_console.c adapters/arm64_virtio_console.c adapters/arm64_virtio_net.c core/nameserver.c core/irq.c core/driver.c core/dtb.c core/stack_protector.c core/signal.c core/spinlock.c core/cpulocal.c core/prng.c core/kmsg.c core/kmsg_file.c core/devfs.c core/procfs.c core/shm.c adapters/arm64_fbdev.c
 SRCS_ASM = boot/boot.S boot/vectors.S
 
 # --- User Apps ---
@@ -80,6 +81,11 @@ all: $(TARGET)
 
 host-test-user-access: $(HOST_TEST_BUILD)/user_access_test
 	$(HOST_TEST_BUILD)/user_access_test
+
+fault-access-test:
+	$(MAKE) BUILD_DIR=build/fault-access \
+		EXTRA_CFLAGS=-DNEVA_FAULT_ACCESS_SELF_TEST all
+	python3 tools/run_fault_access_test.py build/fault-access/neva.elf
 
 $(HOST_TEST_BUILD)/user_access_test: core/user_access.c core/block_user_access.c tests/host/user_access_test.c
 	@mkdir -p $(@D)
@@ -225,16 +231,16 @@ $(APP_BUILD)/%_elf.h: $(APP_BUILD)/%.elf
 $(BUILD_DIR)/core/ramfs.o: $(foreach app,$(BOOTSTRAP_APPS),$(APP_BUILD)/$(app)_elf.h)
 
 # Generate ramfs_entries.inc: auto-generates the root_dir[] table from BOOTSTRAP_APPS list
-$(APP_BUILD)/ramfs_entries.inc: $(foreach app,$(BOOTSTRAP_APPS),$(APP_BUILD)/$(app)_elf.h)
+$(APP_BUILD)/ramfs_entries.inc: Makefile $(foreach app,$(BOOTSTRAP_APPS),$(APP_BUILD)/$(app)_elf.h)
 	@mkdir -p $(@D)
 	@echo '#pragma once' > $@
 	@for app in $(BOOTSTRAP_APPS); do echo "#include \"$${app}_elf.h\"" >> $@; done
 	@echo '' >> $@
 	@echo 'static StaticFile root_dir[] = {' >> $@
-	@echo '    {"etc/hello.txt", "Hello from Neva!\\n", 18},' >> $@
-	@echo '    {"etc/init.cfg", "service shell\\n", 14},' >> $@
+	@echo '    {"etc/hello.txt", "Hello from Neva!\n", 17},' >> $@
+	@echo '    {"etc/init.cfg", "service shell\n", 14},' >> $@
 	@for app in $(BOOTSTRAP_APPS); do \
-		var=$$(grep 'unsigned char build_apps_' $(APP_BUILD)/$${app}_elf.h \
+		var=$$(grep '^unsigned char ' $(APP_BUILD)/$${app}_elf.h \
 		      | head -1 | sed 's/.*unsigned char //' | sed 's/\[.*//'); \
 		echo "    {\"bin/$${app}\", (const char*)$${var}, sizeof($${var})}," >> $@; \
 	done
@@ -310,4 +316,4 @@ nevfs.img: apps tcc-runtime
 test: all disk.img ext4.img
 	python3 tools/run_tests.py
 
-.PHONY: all clean run run-smp1 run-gui debug apps test disk.img ext4.img nevfs.img
+.PHONY: all clean run run-smp1 run-gui debug apps test fault-access-test disk.img ext4.img nevfs.img

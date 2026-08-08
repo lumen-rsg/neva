@@ -3,6 +3,7 @@
 //
 
 #include "user_access.h"
+#include "fault_access.h"
 #include "thread.h"
 
 static int user_range_valid(uintptr_t address, size_t size) {
@@ -48,7 +49,9 @@ int copy_from_user(AddressSpace* as, void* kernel_dst, uintptr_t user_src,
         size_t chunk = page_chunk_size(current, size - copied);
         const uint8_t* src = (const uint8_t*)paddr;
         for (size_t i = 0; i < chunk; i++) {
-            dst[copied + i] = src[i];
+            uint8_t value;
+            if (fault_access_load_u8(&src[i], &value) < 0) return -1;
+            dst[copied + i] = value;
         }
         copied += chunk;
     }
@@ -70,7 +73,7 @@ int copy_to_user(AddressSpace* as, uintptr_t user_dst, const void* kernel_src,
         size_t chunk = page_chunk_size(current, size - copied);
         uint8_t* dst = (uint8_t*)paddr;
         for (size_t i = 0; i < chunk; i++) {
-            dst[i] = src[copied + i];
+            if (fault_access_store_u8(&dst[i], src[copied + i]) < 0) return -1;
         }
         copied += chunk;
     }
@@ -96,7 +99,12 @@ int copy_string_from_user(AddressSpace* as, char* kernel_dst, size_t dst_size,
             return -1;
         }
 
-        char value = *(const char*)paddr;
+        uint8_t byte;
+        if (fault_access_load_u8((const uint8_t*)paddr, &byte) < 0) {
+            kernel_dst[copied] = '\0';
+            return -1;
+        }
+        char value = (char)byte;
         kernel_dst[copied] = value;
         if (value == '\0') return (int)copied;
     }

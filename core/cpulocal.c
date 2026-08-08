@@ -3,6 +3,9 @@
 CpuLocal g_cpu_locals[MAX_CPUS];
 uint32_t g_cpu_count = 1;  // Default to 1 CPU until DTB is parsed
 
+// boot.S uses this stride before C initialization is available.
+static_assert(sizeof(CpuLocal) == 40, "update boot.S CpuLocal stride");
+
 void cpulocal_init(uint32_t cpu_id) {
     CpuLocal* cl = &g_cpu_locals[cpu_id];
     cl->cpu_id = cpu_id;
@@ -10,6 +13,7 @@ void cpulocal_init(uint32_t cpu_id) {
     cl->current_thread = NULL;
     cl->idle_sp = 0;
     cl->preempt_requested = 0;
+    cl->user_access_fixup = 0;
 
     // Read our MPIDR affinity for reference
     uint64_t mpidr;

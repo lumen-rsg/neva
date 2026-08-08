@@ -14,6 +14,7 @@ typedef struct CpuLocal {
     NevaThread* current_thread;    // Thread currently running on this CPU
     uint64_t    idle_sp;           // Saved SP for idle loop (no thread running)
     int         preempt_requested; // Per-CPU preempt flag
+    volatile uintptr_t user_access_fixup; // Armed EL1 data-abort recovery PC
 } CpuLocal;
 
 // Global per-CPU data array. Extern-accessible for assembly.

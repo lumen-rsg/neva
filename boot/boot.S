@@ -27,7 +27,7 @@ _start:
 
     /* Load &g_cpu_locals[cpu_id] and set TPIDR_EL1 */
     ldr     x1, =g_cpu_locals
-    mov     x2, #32                  // sizeof(CpuLocal) = 32 bytes
+    mov     x2, #40                  // sizeof(CpuLocal), guarded by C static assert
     mul     x2, x20, x2
     add     x1, x1, x2
     msr     tpidr_el1, x1

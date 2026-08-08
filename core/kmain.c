@@ -21,6 +21,7 @@
 #include "devfs.h"
 #include "nevfs.h"
 #include "system.h"
+#include "fault_access.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -45,6 +46,25 @@ extern char __end[];
 // QEMU virt default RAM configuration
 #define QEMU_VIRT_RAM_BASE  0x40000000UL
 #define QEMU_VIRT_RAM_SIZE  (128U * 1024 * 1024) // 128 MB
+
+#ifdef NEVA_FAULT_ACCESS_SELF_TEST
+static void run_fault_access_self_test(void) {
+    // QEMU's default 128 MB RAM ends at 0x48000000, leaving this address
+    // deliberately unmapped by mmu_init(). Both accesses must return EFAULT.
+    uint8_t value = 0;
+    uint8_t* unmapped = (uint8_t*)0x50000000UL;
+    int load_result = fault_access_load_u8(unmapped, &value);
+    int store_result = fault_access_store_u8(unmapped, 0xA5);
+    CpuLocal* cpu = cpulocal_get();
+
+    if (load_result == -1 && store_result == -1
+        && cpu && cpu->user_access_fixup == 0) {
+        LOG_INFO0("FAULT_ACCESS_TEST: PASS\n");
+    } else {
+        LOG_ERROR0("FAULT_ACCESS_TEST: FAIL\n");
+    }
+}
+#endif
 
 /* Global Kernel Console Pointer */
 IConsole* g_console = NULL;
@@ -514,6 +534,10 @@ void kmain(uintptr_t dtb_base) {
 
     // 2c. Initialize MMU (identity-map RAM + devices, enable caches)
     mmu_init(ram_base, ram_size);
+
+#ifdef NEVA_FAULT_ACCESS_SELF_TEST
+    run_fault_access_self_test();
+#endif
 
     // 2c-2. Initialize dynamic heap (allocates 1 MB from PMM)
     kmalloc_init_dynamic();

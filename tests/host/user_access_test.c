@@ -24,6 +24,18 @@ static uintptr_t g_block_original_buffer;
 static uint8_t g_block_write_first;
 static uint8_t g_block_write_last;
 
+int fault_access_load_u8(const uint8_t* source, uint8_t* value) {
+    if (!source || !value) return -1;
+    *value = *source;
+    return 0;
+}
+
+int fault_access_store_u8(uint8_t* destination, uint8_t value) {
+    if (!destination) return -1;
+    *destination = value;
+    return 0;
+}
+
 void* kmalloc(size_t size) {
     return malloc(size);
 }

@@ -66,6 +66,19 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
     __asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
     uint32_t exception_class = esr >> 26;
 
+    // A data abort raised by an explicitly armed boundary access is an EFAULT,
+    // not a kernel panic. Only current-EL data aborts are recoverable, and the
+    // per-CPU target is cleared before returning to the assembly fixup label.
+    if (exception_class == 0x25) {
+        CpuLocal* cpu = cpulocal_get();
+        uintptr_t fixup = cpu ? cpu->user_access_fixup : 0;
+        if (fixup != 0) {
+            cpu->user_access_fixup = 0;
+            frame->elr_el1 = fixup;
+            return (uint64_t)frame;
+        }
+    }
+
     // Detect EL1 faults — if the fault happened in kernel code (not user SVC),
     // trying to call scheduler_kill_current() would self-deadlock if g_sched_lock
     // is already held.  Panic with diagnostics instead.

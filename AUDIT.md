@@ -15,12 +15,12 @@ thread lifecycle have explicit invariants and adversarial tests.
 
 ## P0 — release blockers
 
-### [ ] P0.1 Safe userspace-memory boundary
+### [x] P0.1 Safe userspace-memory boundary
 
-Raw EL0 pointers currently reach kernel object vtables and direct syscalls.
-Malformed pointers can fault at EL1, and kernel virtual addresses can be supplied
-as RPC buffers. The kernel has no complete `copy_from_user`/`copy_to_user`
-boundary or recoverable `EFAULT` mechanism.
+Raw EL0 pointers previously reached kernel object vtables and direct syscalls.
+Malformed pointers could fault at EL1, and kernel virtual addresses could be
+supplied as RPC buffers. The remediated boundary now validates and marshals
+those pointers and converts armed access faults into recoverable errors.
 
 Required work:
 
@@ -61,7 +61,9 @@ Progress:
 - [x] Convert every pointer-bearing syscall and object RPC to the new boundary.
 - [x] Enable hardware PAN on every supporting CPU, with exception entry keeping
   PAN asserted; retain a detected fallback for ARMv8.0 targets without FEAT_PAN.
-- [ ] Add recoverable fault fixups for boundary copies.
+- [x] Added per-CPU recoverable EL1 data-abort fixups around translated byte
+  loads/stores, with IRQ/FIQ masking while armed and a QEMU fault-injection
+  target that verifies unmapped reads and writes return errors without halting.
 
 Acceptance:
 
