@@ -6,6 +6,8 @@
 
 #include "object.h"
 
+#define CONSOLE_RPC_TEXT_MAX 512U
+
 // Forward declare the console interface
 typedef struct IConsole IConsole;
 
@@ -49,4 +51,3 @@ static inline void console_print(IConsole* console, const char* str) {
     const IConsoleVTable* vtable = (const IConsoleVTable*)console->base.vtable;
     vtable->print(console, str);
 }
-

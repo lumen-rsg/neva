@@ -144,6 +144,18 @@ void main(void) {
         failed++;
     }
 
+    int64_t ipc_console = sys_create_ipc_console();
+    if (ipc_console < 0
+        || sys_rpc((uint32_t)ipc_console, CONSOLE_RPC_PRINT,
+                   (uint64_t)unmapped, 0) != (uint64_t)-1
+        || sys_rpc((uint32_t)ipc_console, CONSOLE_RPC_PRINT,
+                   (uint64_t)kernel, 0) != (uint64_t)-1
+        || sys_rpc((uint32_t)ipc_console, CONSOLE_RPC_PRINT,
+                   (uint64_t)unterminated_console, 0) != (uint64_t)-1) {
+        neva_println("USER_ACCESS_TEST: FAIL IPC console string boundary");
+        failed++;
+    }
+
     if (console != 0
         && (sys_spawn_with_console(unmapped, console, NULL, 0) != (uint64_t)-1
             || sys_spawn_with_console("shell", console, unmapped, 1) != (uint64_t)-1)) {

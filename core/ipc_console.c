@@ -11,6 +11,7 @@
 #include "console.h"
 #include "pmm.h"
 #include "mmu.h"
+#include "user_access.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -76,48 +77,54 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
     NevaThread* server = scheduler_find_by_pid(ic->server_pid);
     if (!server || server->state == THREAD_DEAD) {
         frame->x[0] = (uint64_t)-1;
-        return 0; // don't context switch, just return error
+        return (uint64_t)frame;
     }
 
-    // 2. Populate caller's IPC state from the trap frame
+    // 2. Marshal PRINT before changing IPC state. The proxy bypasses ordinary
+    // object dispatch, so it must enforce the EL0 boundary itself.
+    uintptr_t print_page = 0;
+    uint32_t print_length = 0;
+    if ((uint32_t)frame->x[1] == CONSOLE_RPC_PRINT) {
+        char print_text[CONSOLE_RPC_TEXT_MAX];
+        int length = copy_string_from_user(caller->address_space, print_text,
+                                           sizeof(print_text),
+                                           (uintptr_t)frame->x[2]);
+        if (length < 0) {
+            frame->x[0] = (uint64_t)-1;
+            return (uint64_t)frame;
+        }
+
+        print_length = (uint32_t)length;
+        if (print_length > 0) {
+            print_page = pmm_alloc_page();
+            if (!print_page) {
+                frame->x[0] = (uint64_t)-1;
+                return (uint64_t)frame;
+            }
+
+            uint8_t* destination = (uint8_t*)print_page;
+            for (uint32_t i = 0; i <= print_length; i++) {
+                destination[i] = (uint8_t)print_text[i];
+            }
+        }
+    }
+
+    // 3. Populate caller's IPC state from the trap frame
     //    frame layout for RPC: x[1]=method, x[2]=arg0, x[3]=arg1, x[4]=arg2
     caller->ipc_msg.method = (uint32_t)frame->x[1];
     caller->ipc_msg.arg0   = frame->x[2];
     caller->ipc_msg.arg1   = frame->x[3];
     caller->ipc_msg.arg2   = 0;
+    caller->ipc_msg.caller = NULL;
     caller->ipc_peer       = ic->server_pid;
     caller->ipc_transfer_handle = 0;
 
-    // 3. Handle CONSOLE_RPC_PRINT: read string from caller's VA into buffer page
-    caller->ipc_buf_paddr = 0;
-    caller->ipc_buf_len = 0;
+    caller->ipc_buf_paddr = print_page;
+    caller->ipc_buf_len = print_length;
     caller->ipc_buf_caller_va = 0;
-
     if (caller->ipc_msg.method == CONSOLE_RPC_PRINT) {
-        // arg0 is a string pointer in the caller's address space
-        uintptr_t str_va = (uintptr_t)frame->x[2];
-        if (str_va != 0) {
-            // Read the string directly — kernel has caller's TTBR0 active
-            const char* str = (const char*)str_va;
-            uint32_t slen = 0;
-            while (str[slen] && slen < (MMU_PAGE_SIZE - 8)) slen++;
-
-            if (slen > 0) {
-                uintptr_t paddr = pmm_alloc_page();
-                if (paddr) {
-                    // Copy string to the physical page
-                    const uint8_t* src = (const uint8_t*)str_va;
-                    uint8_t* dst = (uint8_t*)paddr;
-                    for (uint32_t i = 0; i < slen; i++) dst[i] = src[i];
-                    dst[slen] = '\0'; // null-terminate
-
-                    caller->ipc_buf_paddr = paddr;
-                    caller->ipc_buf_len = slen;
-                    caller->ipc_buf_caller_va = str_va;
-                    caller->ipc_msg.arg2 = slen;
-                }
-            }
-        }
+        caller->ipc_msg.arg0 = print_page ? USER_IPCBUF_BASE : 0;
+        caller->ipc_msg.arg2 = print_length;
     }
 
     // 4. Block the caller

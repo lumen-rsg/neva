@@ -45,7 +45,7 @@ static uint64_t pl011_rpc(NevaObject* self, const NevaMessage* msg) {
     switch (msg->method) {
     case CONSOLE_RPC_PUTC:        pl011_putc(console, (char)msg->arg0); return 0;
     case CONSOLE_RPC_PRINT: {
-        char text[512];
+        char text[CONSOLE_RPC_TEXT_MAX];
         if (copy_string_from_rpc(msg, text, sizeof(text), (uintptr_t)msg->arg0) < 0) {
             return (uint64_t)-1;
         }
