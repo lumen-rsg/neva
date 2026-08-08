@@ -3,7 +3,7 @@
 # Override ARM_GNU_ROOT or CROSS_COMPILE for another host or installation.
 ARM_GNU_VERSION ?= 15.3.rel1
 ARM_GNU_HOST    ?= $(shell uname -m)
-ARM_GNU_BASE    ?= $(HOME)/.local/opt
+ARM_GNU_BASE    ?= $(HOME)/.local/share/toolchains
 ARM_GNU_NAME    := arm-gnu-toolchain-$(ARM_GNU_VERSION)-$(ARM_GNU_HOST)-aarch64-none-elf
 ARM_GNU_ROOT    ?= $(ARM_GNU_BASE)/$(ARM_GNU_NAME)
 CROSS_COMPILE   ?= $(strip $(if $(wildcard $(ARM_GNU_ROOT)/bin/aarch64-none-elf-gcc), \

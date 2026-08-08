@@ -189,8 +189,9 @@ Acceptance:
 
 Progress:
 
-- [x] Pinned Arm GNU Toolchain 15.3.Rel1 discovery for Linux hosts and derive
-  `libgcc.a` from the selected compiler instead of a Homebrew installation path.
+- [x] Pinned Arm GNU Toolchain 15.3.Rel1 discovery from the durable user-local
+  toolchain directory and derive `libgcc.a` from the selected compiler instead
+  of a Homebrew installation path.
 
 ## Architectural roadmap
 
