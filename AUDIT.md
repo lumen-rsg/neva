@@ -48,6 +48,8 @@ Progress:
   allocating pages or changing rendezvous state.
 - [x] Validated signal handlers as aligned EL0 executable addresses before
   changing signal state, with unmapped, kernel, NX, and misaligned tests.
+- [x] Made SIGSEGV recovery exercise one explicit faulting instruction so the
+  handler/sigreturn test remains valid under optimizing compilers.
 - [x] Converted network and raw-input RPC buffers to validated bounce copies so
   bad output pointers cannot consume queues and bad input cannot reach DMA.
 - [x] Converted file data RPCs across ramfs, FAT32, ext4, NevFS, procfs, and

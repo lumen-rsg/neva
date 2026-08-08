@@ -21,8 +21,11 @@ void main(void) {
     sys_sigaction(SIGSEGV, sigsegv_handler);
     neva_println("SIGSEGV handler installed, about to fault...");
 
-    volatile int* p = (int*)0;
-    *p = 42;  // Triggers data abort -> SIGSEGV -> handler
+    // Use one explicit faulting instruction. A C null dereference is undefined
+    // behavior, so an optimizing compiler may place a BRK after the store and
+    // turn recovery into a second-fault loop.
+    uintptr_t fault_address = 0;
+    __asm__ volatile("str wzr, [%0]" : : "r"(fault_address) : "memory");
 
     // After sigreturn from handler, we land here
     if (recovered) {
