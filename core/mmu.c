@@ -222,6 +222,14 @@ int mmu_translate_user(AddressSpace* as, uintptr_t vaddr, int write_access,
     return 0;
 }
 
+int mmu_user_executable(AddressSpace* as, uintptr_t vaddr) {
+    if (!as || !as->pgd || vaddr > MMU_USER_VA_TOP) return 0;
+
+    uint64_t* pte = walk_table(as->pgd, vaddr, 0);
+    if (!pte || !(*pte & PTE_VALID) || !(*pte & PTE_USER)) return 0;
+    return (*pte & PTE_UXN) == 0;
+}
+
 int mmu_map_range(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr,
                   size_t num_pages, uint64_t flags) {
     for (size_t i = 0; i < num_pages; i++) {

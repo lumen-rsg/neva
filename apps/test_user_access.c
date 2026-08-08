@@ -5,6 +5,7 @@
 #include "libneva.h"
 
 static const uint64_t g_read_only_output[4] = { 0, 0, 0, 0 };
+static uint64_t g_writable_handler_target;
 static char g_vfs_list_output[4096];
 static const char g_unterminated_name[64] = {
     'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x',
@@ -16,6 +17,10 @@ static const char g_unterminated_name[64] = {
     'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x',
     'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x',
 };
+
+static void valid_signal_handler(int sig) {
+    (void)sig;
+}
 
 static int check_file_read_boundary(uint32_t file, char expected) {
     const uintptr_t unmapped = 0x30000000ULL;
@@ -160,6 +165,23 @@ void main(void) {
         && (sys_spawn_with_console(unmapped, console, NULL, 0) != (uint64_t)-1
             || sys_spawn_with_console("shell", console, unmapped, 1) != (uint64_t)-1)) {
         neva_println("USER_ACCESS_TEST: FAIL SPAWN_WITH_CONSOLE input accepted");
+        failed++;
+    }
+
+    sighandler_t old_handler = sys_sigaction(SIGUSR2, valid_signal_handler);
+    if (old_handler == (sighandler_t)(uint64_t)-1
+        || sys_sigaction(SIGUSR2, (sighandler_t)(uintptr_t)unmapped)
+               != (sighandler_t)(uint64_t)-1
+        || sys_sigaction(SIGUSR2, (sighandler_t)(uintptr_t)kernel)
+               != (sighandler_t)(uint64_t)-1
+        || sys_sigaction(SIGUSR2,
+                         (sighandler_t)(uintptr_t)&g_writable_handler_target)
+               != (sighandler_t)(uint64_t)-1
+        || sys_sigaction(SIGUSR2,
+                         (sighandler_t)((uintptr_t)valid_signal_handler + 1))
+               != (sighandler_t)(uint64_t)-1
+        || sys_sigaction(SIGUSR2, old_handler) != valid_signal_handler) {
+        neva_println("USER_ACCESS_TEST: FAIL signal handler boundary");
         failed++;
     }
 

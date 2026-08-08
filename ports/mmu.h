@@ -120,6 +120,9 @@ uintptr_t mmu_get_physical(AddressSpace* as, uintptr_t vaddr);
 int mmu_translate_user(AddressSpace* as, uintptr_t vaddr, int write_access,
                        uintptr_t* out_paddr);
 
+// Return 1 only when vaddr resolves to an EL0-accessible executable page.
+int mmu_user_executable(AddressSpace* as, uintptr_t vaddr);
+
 // Map a range of pages (convenience wrapper)
 int mmu_map_range(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr,
                   size_t num_pages, uint64_t flags);

@@ -614,6 +614,14 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
+            uintptr_t handler_address = (uintptr_t)new_handler;
+            if (new_handler != SIG_DFL && new_handler != SIG_IGN
+                && ((handler_address & 3U) != 0
+                    || !mmu_user_executable(current->address_space,
+                                            handler_address))) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
 
             sighandler_t old = current->signals.handlers[sig];
             current->signals.handlers[sig] = new_handler;
