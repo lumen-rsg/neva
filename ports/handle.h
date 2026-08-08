@@ -42,6 +42,8 @@ void handle_replace(neva_handle_t handle, NevaObject* obj);
 int           handle_table_init(struct NevaThread* t);
 neva_handle_t process_handle_register(struct NevaThread* t, NevaObject* obj, uint32_t rights);
 NevaObject*   process_handle_resolve(struct NevaThread* t, neva_handle_t handle, uint32_t required_rights);
+int           process_handle_get_rights(struct NevaThread* t, neva_handle_t handle,
+                                        uint32_t* rights_out);
 neva_handle_t process_handle_copy(struct NevaThread* t, neva_handle_t src, uint32_t attenuated_rights);
 neva_handle_t process_handle_transfer(struct NevaThread* source,
                                       struct NevaThread* destination,

@@ -98,6 +98,8 @@ Progress:
 - [x] Routed every synchronous, asynchronous, polling, and reply IPC handle
   delivery through one attenuation primitive that requires transfer authority
   and intersects requested rights with the sender's rights.
+- [x] Intersected kernel nameserver registration rights with the registering
+  capability and added an EL0 chained-registration amplification test.
 
 Acceptance:
 

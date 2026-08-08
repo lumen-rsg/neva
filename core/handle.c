@@ -145,6 +145,16 @@ NevaObject* process_handle_resolve(NevaThread* t, neva_handle_t handle, uint32_t
     return NULL;
 }
 
+int process_handle_get_rights(NevaThread* t, neva_handle_t handle,
+                              uint32_t* rights_out) {
+    if (!t || !t->handles || !rights_out || handle == NEVA_INVALID_HANDLE
+        || handle >= t->handle_count || !t->handles[handle].obj) {
+        return -1;
+    }
+    *rights_out = t->handles[handle].rights;
+    return 0;
+}
+
 neva_handle_t process_handle_copy(NevaThread* t, neva_handle_t src, uint32_t attenuated_rights) {
     if (!t || !t->handles) return NEVA_INVALID_HANDLE;
     if (src == NEVA_INVALID_HANDLE || src >= t->handle_count) return NEVA_INVALID_HANDLE;

@@ -99,6 +99,12 @@ int main(void) {
     failed += expect(process_handle_resolve(&transfer_destination, received,
                                             HANDLE_RIGHT_READ) == NULL,
                      "transferred capability cannot gain source-missing rights");
+    uint32_t received_rights = 0;
+    failed += expect(process_handle_get_rights(&transfer_destination, received,
+                                               &received_rights) == 0
+                     && received_rights
+                        == (HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER),
+                     "reported transfer rights equal attenuated source rights");
 
     NevaObject immobile_object;
     object_init(&immobile_object, &test_vtable);

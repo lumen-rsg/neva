@@ -7,6 +7,12 @@
 
 #include "libneva.h"
 
+#define TEST_RIGHT_READ     (1U << 0)
+#define TEST_RIGHT_RPC      (1U << 2)
+#define TEST_RIGHT_TRANSFER (1U << 3)
+#define TEST_RIGHT_ALL      (TEST_RIGHT_READ | (1U << 1) | \
+                             TEST_RIGHT_RPC | TEST_RIGHT_TRANSFER)
+
 void main(void) {
     neva_println("[revoke] starting test");
     int pass = 1;
@@ -16,6 +22,26 @@ void main(void) {
     neva_print("[revoke] vfs handle=");
     neva_print_int(vfs_h);
     neva_print("\n");
+
+    // Register an attenuated VFS capability, then try to amplify it through a
+    // second registration. The final handle must still lack RPC authority.
+    int attenuated_rc = sys_ns_register(
+        "revoke-vfs-attenuated", vfs_h,
+        TEST_RIGHT_READ | TEST_RIGHT_TRANSFER);
+    uint32_t attenuated_h = sys_ns_lookup("revoke-vfs-attenuated");
+    int chained_rc = sys_ns_register(
+        "revoke-vfs-chained", attenuated_h, TEST_RIGHT_ALL);
+    uint32_t chained_h = sys_ns_lookup("revoke-vfs-chained");
+    char list_buf[16];
+    uint64_t amplified_rpc = sys_rpc(
+        chained_h, VFS_RPC_LIST, (uint64_t)list_buf, sizeof(list_buf));
+    if (attenuated_rc != 0 || attenuated_h == 0 || chained_rc != 0
+        || chained_h == 0 || amplified_rpc != (uint64_t)-1) {
+        neva_println("[revoke] FAIL: nameserver amplified rights");
+        pass = 0;
+    } else {
+        neva_println("[revoke] nameserver rights attenuation PASS");
+    }
 
     // Fork a child
     int64_t fork_ret = sys_fork();

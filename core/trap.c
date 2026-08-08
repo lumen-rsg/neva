@@ -549,11 +549,13 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
             // Resolve the handle in caller's table
             NevaObject* obj = process_handle_resolve(current, h, HANDLE_RIGHT_TRANSFER);
-            if (!obj) {
+            uint32_t source_rights = 0;
+            if (!obj || process_handle_get_rights(current, h, &source_rights) < 0) {
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
 
+            rights &= source_rights;
             frame->x[0] = (uint64_t)ns_register(name, obj, rights, current->id);
             break;
         }
