@@ -34,8 +34,8 @@ Progress:
 
 - [x] Added page-aware translation, byte/string copy primitives, and host tests
   for cross-page, read-only, unmapped, overflowing, and unterminated ranges.
-- [x] Converted System process/memory/debug output RPCs to validated copies and
-  added an EL0 adversarial test for valid, kernel, unmapped, and read-only output.
+- [x] Bound System process/memory/debug output copies to the explicit RPC caller
+  and covered every output method with valid, unmapped, and read-only EL0 tests.
 - [x] Copied and bounded all EL0 strings and argv buffers for spawn, exec,
   nameserver register/lookup, and spawn-with-console before kernel state changes.
 - [x] Converted synchronous and asynchronous IPC buffers to transactional,

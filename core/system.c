@@ -22,11 +22,9 @@ typedef struct {
     uint32_t _pad;
 } ProcInfoEntry;
 
-static int system_copy_to_caller(uintptr_t user_dst, const void* kernel_src,
-                                 size_t size) {
-    NevaThread* caller = scheduler_current_thread();
-    if (!caller || !caller->address_space) return -1;
-    return copy_to_user(caller->address_space, user_dst, kernel_src, size);
+static int system_copy_to_caller(const NevaMessage* msg, uintptr_t destination,
+                                 const void* source, size_t size) {
+    return copy_to_rpc(msg, destination, source, size);
 }
 
 static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
@@ -61,7 +59,7 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
             entry->_pad = 0;
             count++;
         }
-        if (count > 0 && system_copy_to_caller(user_buf, entries,
+        if (count > 0 && system_copy_to_caller(msg, user_buf, entries,
                                                (size_t)count * sizeof(ProcInfoEntry)) < 0) {
             return (uint64_t)-1;
         }
@@ -79,7 +77,8 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
         info[2] = (uint64_t)pmm_free_count();
         info[3] = (uint64_t)pmm_total_count();
 
-        if (system_copy_to_caller((uintptr_t)msg->arg0, info, sizeof(info)) < 0) {
+        if (system_copy_to_caller(msg, (uintptr_t)msg->arg0,
+                                  info, sizeof(info)) < 0) {
             return (uint64_t)-1;
         }
         return 4;
@@ -226,7 +225,8 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
         info[19] = ((uint64_t)g_irq_nontimer << 32) |
                    ((uint64_t)g_unhandled_irq_count << 16) | (uint64_t)g_last_unknown_intid;
 
-        if (system_copy_to_caller((uintptr_t)msg->arg0, info, sizeof(info)) < 0) {
+        if (system_copy_to_caller(msg, (uintptr_t)msg->arg0,
+                                  info, sizeof(info)) < 0) {
             return (uint64_t)-1;
         }
         return 20;

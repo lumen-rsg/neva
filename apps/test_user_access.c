@@ -80,6 +80,8 @@ static int check_vfs_boundary(uint32_t vfs, const char* valid_path) {
 void main(void) {
     int failed = 0;
     uint64_t info[4] = { 0, 0, 0, 0 };
+    const char* unmapped = (const char*)0x30000000ULL;
+    const char* kernel = (const char*)0x40000000ULL;
 
     uint64_t result = sys_rpc(3, SYSTEM_RPC_MEM_INFO, (uint64_t)info, sizeof(info));
     if (result != 4 || info[1] == 0 || info[3] == 0) {
@@ -106,8 +108,24 @@ void main(void) {
         failed++;
     }
 
-    const char* unmapped = (const char*)0x30000000ULL;
-    const char* kernel = (const char*)0x40000000ULL;
+    uint64_t process_entries[96] = { 0 };
+    uint64_t debug_info[20] = { 0 };
+    if (sys_rpc(3, SYSTEM_RPC_PROC_LIST,
+                (uint64_t)(uintptr_t)process_entries,
+                sizeof(process_entries)) == (uint64_t)-1
+        || sys_rpc(3, SYSTEM_RPC_PROC_LIST,
+                   (uint64_t)(uintptr_t)unmapped, 24) != (uint64_t)-1
+        || sys_rpc(3, SYSTEM_RPC_PROC_LIST,
+                   (uint64_t)(uintptr_t)g_read_only_output, 24) != (uint64_t)-1
+        || sys_rpc(3, SYSTEM_RPC_KBD_DEBUG,
+                   (uint64_t)(uintptr_t)debug_info, 0) != 20
+        || sys_rpc(3, SYSTEM_RPC_KBD_DEBUG,
+                   (uint64_t)(uintptr_t)unmapped, 0) != (uint64_t)-1
+        || sys_rpc(3, SYSTEM_RPC_KBD_DEBUG,
+                   (uint64_t)(uintptr_t)g_read_only_output, 0) != (uint64_t)-1) {
+        neva_println("USER_ACCESS_TEST: FAIL System RPC output boundary");
+        failed++;
+    }
 
     if (sys_spawn(unmapped) != (uint64_t)-1
         || sys_spawn(kernel) != (uint64_t)-1
