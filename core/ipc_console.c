@@ -61,7 +61,8 @@ static const INevaObjectVTable ipc_console_vtable = {
 NevaObject* ipc_console_create(uint32_t server_pid) {
     IpcConsole* ic = (IpcConsole*)kmalloc(sizeof(IpcConsole));
     if (!ic) return NULL;
-    object_init(&ic->base, &ipc_console_vtable);
+    object_init_typed(&ic->base, &ipc_console_vtable,
+                      NEVA_OBJECT_IPC_CONSOLE);
     ic->server_pid = server_pid;
     return &ic->base;
 }

@@ -92,7 +92,7 @@ ShmRegion* shm_create(size_t size) {
         shm->pages[i] = paddr;
     }
 
-    object_init(&shm->base, &shm_vtable);
+    object_init_typed(&shm->base, &shm_vtable, NEVA_OBJECT_SHM);
     shm->page_count = page_count;
     shm->refcount   = 0;
     shm->owns_pages = 1;
@@ -115,7 +115,7 @@ ShmRegion* shm_create_from_pages(uintptr_t* pages, uint32_t page_count) {
         shm->pages[i] = pages[i];
     }
 
-    object_init(&shm->base, &shm_vtable);
+    object_init_typed(&shm->base, &shm_vtable, NEVA_OBJECT_SHM);
     shm->page_count = page_count;
     shm->refcount   = 0;
     shm->owns_pages = 0; // Borrowed pages — don't free on destroy
@@ -187,10 +187,9 @@ int shm_unmap(NevaThread* t, uint32_t handle) {
     if (!mapping) return -1;
 
     // Resolve the ShmRegion object
-    NevaObject* obj = process_handle_resolve(t, handle, HANDLE_RIGHT_READ);
-    if (!obj || obj->vtable->get_type(obj) != ((const char*)0)) {
-        // Try resolving without type check — get_type returns "shm"
-    }
+    NevaObject* obj = process_handle_resolve_typed(
+        t, handle, HANDLE_RIGHT_READ, NEVA_OBJECT_SHM);
+    if (!obj) return -1;
 
     // Unmap pages from address space
     for (uint32_t i = 0; i < mapping->page_count; i++) {

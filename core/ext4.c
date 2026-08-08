@@ -1171,8 +1171,9 @@ static uint64_t ext4_volume_rpc_trusted(NevaObject* self, const NevaMessage* msg
         if (!f) return 0;
         for (size_t i = 0; i < sizeof(Ext4File); i++) ((uint8_t*)f)[i] = 0;
 
-        object_init(&f->interface.base,
-                    (const INevaObjectVTable*)&ext4_file_vtable);
+        object_init_typed(&f->interface.base,
+                          (const INevaObjectVTable*)&ext4_file_vtable,
+                          NEVA_OBJECT_FILE);
         f->dev = vol->dev;
         f->volume = vol;
         f->file_size = entry.file_size;
@@ -1261,8 +1262,9 @@ IVfs* ext4_mount(IBlockDevice* block_dev) {
     if (!vol) return NULL;
     for (size_t i = 0; i < sizeof(Ext4Volume); i++) ((uint8_t*)vol)[i] = 0;
 
-    object_init(&vol->interface.base,
-                (const INevaObjectVTable*)&ext4_volume_vtable);
+    object_init_typed(&vol->interface.base,
+                      (const INevaObjectVTable*)&ext4_volume_vtable,
+                      NEVA_OBJECT_VFS);
     vol->dev = block_dev;
     vol->block_size = block_size;
     vol->sectors_per_block = block_size / 512;

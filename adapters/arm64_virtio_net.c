@@ -356,8 +356,9 @@ INetDevice* virtio_net_init(void) {
     virtio_driver_ok(&dev->rx_vt);
 
     // Initialize object
-    object_init(&dev->interface.base,
-                (const INevaObjectVTable*)&virtio_net_vtable);
+    object_init_typed(&dev->interface.base,
+                      (const INevaObjectVTable*)&virtio_net_vtable,
+                      NEVA_OBJECT_NET);
 
     LOG_INFO0("virtio-net: initialized\n");
     return &dev->interface;

@@ -93,7 +93,9 @@ static const IDriverVTable timer_driver_vtable = {
 
 // Legacy API — used by kmain before driver framework is fully wired
 void timer_init(void) {
-    object_init(&timer_drv.driver.base, (const INevaObjectVTable*)&timer_driver_vtable);
+    object_init_typed(&timer_drv.driver.base,
+                      (const INevaObjectVTable*)&timer_driver_vtable,
+                      NEVA_OBJECT_DRIVER);
     timer_start((IDriver*)&timer_drv);
 }
 
@@ -127,6 +129,8 @@ uint64_t timer_get_frequency(void) {
 
 // Expose the driver instance for registration
 IDriver* timer_get_driver(void) {
-    object_init(&timer_drv.driver.base, (const INevaObjectVTable*)&timer_driver_vtable);
+    object_init_typed(&timer_drv.driver.base,
+                      (const INevaObjectVTable*)&timer_driver_vtable,
+                      NEVA_OBJECT_DRIVER);
     return &timer_drv.driver;
 }

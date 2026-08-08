@@ -90,10 +90,12 @@ Every kernel object follows this pattern:
 
 1. **Inherit** `NevaObject` as the first struct member (C-style inheritance).
 2. **VTable** is a `static const` struct of function pointers, shared across all instances.
-3. **RPC dispatch**: `obj->vtable->rpc(obj, &msg)` is the universal method call mechanism.
+3. **RPC dispatch**: `obj->vtable->rpc(obj, &msg)` is the universal method call mechanism;
+   userspace dispatch first enforces the object's type-specific method rights.
 4. **Reference counting**: `object_init()` starts unowned at zero; handle tables and
    durable registries acquire references, and the last release invokes `destroy`.
-5. **Initialization**: always via `object_init(&obj->base, &vtable)`.
+5. **Initialization**: RPC-visible objects use `object_init_typed()` with the
+   correct family; internal untyped objects may use `object_init()`.
 
 ### Syscall ABI (ARM64)
 
@@ -137,10 +139,12 @@ via per-process tables (32 slots each) with associated capability rights. Kernel
 use a global table (1024 slots, no rights tracking). Slot 0 is always invalid.
 Userspace never sees pointers — only handle numbers.
 
-Each per-process handle entry stores its `NevaObject*`, rights, and generation. Opaque
+Each object has a `NevaObjectType` tag. Each per-process handle entry stores its
+`NevaObject*`, rights, and generation. Opaque
 tokens encode the slot and generation so a closed or revoked token cannot alias a reused slot.
-Rights: `HANDLE_RIGHT_READ`, `WRITE`, `RPC`, `TRANSFER`. RPC syscall checks `HANDLE_RIGHT_RPC`
-before dispatching. Handles can be attenuated via `process_handle_copy()`.
+Rights: `HANDLE_RIGHT_READ`, `WRITE`, `RPC`, `TRANSFER`. RPC syscall checks `RPC` plus
+the tagged object's method-specific `READ` or `WRITE` requirement before dispatching.
+Handles can be attenuated via `process_handle_copy()`.
 
 User processes inherit handles 1–3 (console, VFS, system) with `HANDLE_RIGHT_ALL` at spawn time.
 Kernel handles: 1=console, 2=ramfs, 3=system. Additional handles registered dynamically
@@ -219,8 +223,9 @@ static const IMyInterfaceVTable my_vtable = {
 // 4. Public init function
 IMyInterface* my_thing_init(void) {
     static MyConcreteType instance;  // or kmalloc()
-    object_init(&instance.interface.base,
-                (const INevaObjectVTable*)&my_vtable);
+    object_init_typed(&instance.interface.base,
+                      (const INevaObjectVTable*)&my_vtable,
+                      NEVA_OBJECT_UNKNOWN); // Choose the concrete RPC family.
     return &instance.interface;
 }
 ```

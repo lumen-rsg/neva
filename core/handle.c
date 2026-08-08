@@ -5,6 +5,13 @@
 #include "handle.h"
 #include "thread.h"
 #include "object.h"
+#include "block.h"
+#include "console.h"
+#include "fb.h"
+#include "input.h"
+#include "net.h"
+#include "system.h"
+#include "vfs.h"
 
 #define MAX_HANDLES 1024
 #define PROCESS_HANDLE_SLOT_BITS 5U
@@ -50,6 +57,51 @@ static HandleEntry* process_handle_entry(NevaThread* t, neva_handle_t handle) {
         return NULL;
     }
     return entry;
+}
+
+static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
+    switch (type) {
+    case NEVA_OBJECT_CONSOLE:
+    case NEVA_OBJECT_IPC_CONSOLE:
+        switch (method) {
+        case CONSOLE_RPC_GETC:
+        case CONSOLE_RPC_GET_CURSOR:
+        case CONSOLE_RPC_GET_SIZE:
+            return HANDLE_RIGHT_READ;
+        case CONSOLE_RPC_PUTC:
+        case CONSOLE_RPC_PRINT:
+        case CONSOLE_RPC_SET_CURSOR:
+        case CONSOLE_RPC_CLEAR:
+        case CONSOLE_RPC_CLEAR_LINE:
+        case CONSOLE_RPC_PUT_AT:
+        case CONSOLE_RPC_SHOW_CURSOR:
+            return HANDLE_RIGHT_WRITE;
+        default:
+            return 0;
+        }
+    case NEVA_OBJECT_VFS:
+        return (method == VFS_RPC_OPEN || method == VFS_RPC_LIST)
+            ? HANDLE_RIGHT_READ : HANDLE_RIGHT_WRITE;
+    case NEVA_OBJECT_FILE:
+        return (method == FILE_RPC_WRITE || method == FILE_RPC_CHMOD
+                || method == FILE_RPC_CHOWN)
+            ? HANDLE_RIGHT_WRITE
+            : (method == FILE_RPC_CLOSE ? 0 : HANDLE_RIGHT_READ);
+    case NEVA_OBJECT_BLOCK:
+        return method == BLOCK_RPC_WRITE ? HANDLE_RIGHT_WRITE : HANDLE_RIGHT_READ;
+    case NEVA_OBJECT_NET:
+        return method == NET_RPC_SEND ? HANDLE_RIGHT_WRITE : HANDLE_RIGHT_READ;
+    case NEVA_OBJECT_INPUT:
+    case NEVA_OBJECT_SYSTEM:
+        return HANDLE_RIGHT_READ;
+    case NEVA_OBJECT_FRAMEBUFFER:
+        return method == FB_RPC_FLUSH ? HANDLE_RIGHT_WRITE : HANDLE_RIGHT_READ;
+    case NEVA_OBJECT_UNKNOWN:
+    case NEVA_OBJECT_SHM:
+    case NEVA_OBJECT_DRIVER:
+    default:
+        return 0;
+    }
 }
 
 // Insert a CapRef tracking node for a per-process handle slot.
@@ -198,6 +250,28 @@ NevaObject* process_handle_resolve(NevaThread* t, neva_handle_t handle, uint32_t
     return entry->obj;
 }
 
+NevaObject* process_handle_resolve_typed(NevaThread* t,
+                                         neva_handle_t handle,
+                                         uint32_t required_rights,
+                                         NevaObjectType expected_type) {
+    NevaObject* obj = process_handle_resolve(t, handle, required_rights);
+    return obj && obj->type == expected_type ? obj : NULL;
+}
+
+NevaObject* process_handle_resolve_rpc(NevaThread* t,
+                                       neva_handle_t handle,
+                                       uint32_t method,
+                                       uint32_t* rights_out) {
+    HandleEntry* entry = process_handle_entry(t, handle);
+    if (!entry) return NULL;
+
+    uint32_t required = HANDLE_RIGHT_RPC
+        | rpc_method_rights(entry->obj->type, method);
+    if ((entry->rights & required) != required) return NULL;
+    if (rights_out) *rights_out = entry->rights;
+    return entry->obj;
+}
+
 int process_handle_get_rights(NevaThread* t, neva_handle_t handle,
                               uint32_t* rights_out) {
     if (!rights_out) return -1;
@@ -205,6 +279,22 @@ int process_handle_get_rights(NevaThread* t, neva_handle_t handle,
     if (!entry) return -1;
     *rights_out = entry->rights;
     return 0;
+}
+
+int process_handle_attenuate(NevaThread* t, neva_handle_t handle,
+                             uint32_t requested_rights) {
+    HandleEntry* entry = process_handle_entry(t, handle);
+    if (!entry) return -1;
+
+    uint32_t slot = process_handle_slot(handle);
+    entry->rights &= requested_rights;
+    for (CapRef* ref = entry->obj->cap_refs; ref; ref = ref->next) {
+        if (ref->holder == t && ref->slot == slot) {
+            ref->rights = entry->rights;
+            return 0;
+        }
+    }
+    return -1;
 }
 
 neva_handle_t process_handle_copy(NevaThread* t, neva_handle_t src, uint32_t attenuated_rights) {

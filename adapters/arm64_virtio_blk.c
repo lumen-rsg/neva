@@ -202,7 +202,9 @@ IBlockDevice* virtio_blk_init_nth(int skip_count) {
     virtio_driver_ok(&dev->vt);
 
     // Initialize object
-    object_init(&dev->interface.base, (const INevaObjectVTable*)&virtio_blk_vtable);
+    object_init_typed(&dev->interface.base,
+                      (const INevaObjectVTable*)&virtio_blk_vtable,
+                      NEVA_OBJECT_BLOCK);
 
     LOG_INFO_U("virtio-blk: online, sectors=", dev->num_sectors);
     LOG_INFO_U(" (", dev->num_sectors / 2);

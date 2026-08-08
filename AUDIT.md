@@ -108,6 +108,10 @@ Progress:
 - [x] Made object references count published handles and registry ownership,
   recycled the global VFS staging table, and destroyed file/proxy objects on the
   last close; the EL0 lifecycle loop now also proves stable kernel-heap usage.
+- [x] Tagged every kernel object family and centralized RPC method authorization
+  for READ/WRITE/RPC rights. Typed SHM and console boundaries reject wrong-family
+  handles, while VFS/framebuffer results retain the source capability's rights;
+  host and EL0 tests prove read-only capabilities cannot create or write.
 
 Acceptance:
 

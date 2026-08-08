@@ -5,6 +5,21 @@
 
 struct NevaThread;
 
+typedef enum {
+    NEVA_OBJECT_UNKNOWN = 0,
+    NEVA_OBJECT_CONSOLE,
+    NEVA_OBJECT_IPC_CONSOLE,
+    NEVA_OBJECT_VFS,
+    NEVA_OBJECT_FILE,
+    NEVA_OBJECT_BLOCK,
+    NEVA_OBJECT_NET,
+    NEVA_OBJECT_INPUT,
+    NEVA_OBJECT_SYSTEM,
+    NEVA_OBJECT_SHM,
+    NEVA_OBJECT_FRAMEBUFFER,
+    NEVA_OBJECT_DRIVER,
+} NevaObjectType;
+
 // 1. The universal Neva RPC Message
 typedef struct {
     uint32_t method;
@@ -13,6 +28,9 @@ typedef struct {
     uint64_t arg2;
     struct NevaThread* caller; // NULL for trusted kernel-internal RPCs
 } NevaMessage;
+
+_Static_assert(sizeof(NevaMessage) == 40,
+               "NevaMessage layout is embedded in scheduler state");
 
 typedef struct NevaObject NevaObject;
 
@@ -36,13 +54,24 @@ typedef struct {
 struct NevaObject {
     const INevaObjectVTable* vtable;
     uint32_t ref_count;
+    NevaObjectType type;
     CapRef*  cap_refs;     // Linked list of capability holders (NULL = none)
 };
 
-static inline void object_init(NevaObject* obj, const INevaObjectVTable* vtable) {
+_Static_assert(sizeof(NevaObject) == 24,
+               "NevaObject type tag must remain inside existing alignment");
+
+static inline void object_init_typed(NevaObject* obj,
+                                     const INevaObjectVTable* vtable,
+                                     NevaObjectType type) {
     obj->vtable = vtable;
     // Constructors return an unowned object. Handle publication acquires the
     // first reference; closing the last handle therefore reaches zero.
     obj->ref_count = 0;
+    obj->type = type;
     obj->cap_refs = NULL;
+}
+
+static inline void object_init(NevaObject* obj, const INevaObjectVTable* vtable) {
+    object_init_typed(obj, vtable, NEVA_OBJECT_UNKNOWN);
 }

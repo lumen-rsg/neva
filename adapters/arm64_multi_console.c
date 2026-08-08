@@ -167,7 +167,8 @@ static const IConsoleVTable multi_console_vtable = {
 IConsole* multi_console_init(IConsole* uart, IConsole* fb) {
     g_multi_console.uart = uart;
     g_multi_console.fb = fb;
-    object_init(&g_multi_console.console.base,
-                (const INevaObjectVTable*)&multi_console_vtable);
+    object_init_typed(&g_multi_console.console.base,
+                      (const INevaObjectVTable*)&multi_console_vtable,
+                      NEVA_OBJECT_CONSOLE);
     return &g_multi_console.console;
 }

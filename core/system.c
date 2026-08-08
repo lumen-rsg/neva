@@ -246,6 +246,7 @@ static const INevaObjectVTable system_vtable = {
 static NevaObject global_system_obj;
 
 NevaObject* system_init(void) {
-    object_init(&global_system_obj, &system_vtable);
+    object_init_typed(&global_system_obj, &system_vtable,
+                      NEVA_OBJECT_SYSTEM);
     return &global_system_obj;
 }

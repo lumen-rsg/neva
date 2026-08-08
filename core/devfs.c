@@ -107,8 +107,9 @@ IVfs* devfs_init(void) {
         global_devvfs.entries[i].active = 0;
     }
     global_devvfs.entry_count = 0;
-    object_init(&global_devvfs.interface.base,
-                (const INevaObjectVTable*)&devfs_vtable);
+    object_init_typed(&global_devvfs.interface.base,
+                      (const INevaObjectVTable*)&devfs_vtable,
+                      NEVA_OBJECT_VFS);
     return &global_devvfs.interface;
 }
 

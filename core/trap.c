@@ -11,8 +11,10 @@
 #include "signal.h"
 #include "cpulocal.h"
 #include "elf.h"
+#include "fb.h"
 #include "shm.h"
 #include "user_access.h"
+#include "vfs.h"
 
 #define SYSCALL_BINARY_NAME_MAX 64
 #define SYSCALL_SERVICE_NAME_MAX 32
@@ -32,7 +34,6 @@ extern void* kmalloc(size_t size);
 extern void kfree(void* ptr);
 extern NevaObject* ipc_console_create(uint32_t server_pid);
 extern uint64_t ipc_console_forward(NevaObject* obj, void* frame, NevaThread* caller);
-extern int strcmp(const char* s1, const char* s2);
 
 static int copy_syscall_string(NevaThread* current, uintptr_t user_string,
                                char* kernel_string, size_t kernel_size) {
@@ -109,12 +110,13 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         switch (syscall_nr) {
         case 1: { // RPC
                 NevaThread* current = scheduler_current_thread();
-                NevaObject* obj = process_handle_resolve(current, (neva_handle_t)frame->x[0],
-                                                          HANDLE_RIGHT_RPC);
+                uint32_t capability_rights = 0;
+                NevaObject* obj = process_handle_resolve_rpc(
+                    current, (neva_handle_t)frame->x[0],
+                    (uint32_t)frame->x[1], &capability_rights);
                 if (obj && obj->vtable->rpc) {
                     // Intercept IpcConsole — forward RPC as IPC to server
-                    if (obj->vtable->get_type &&
-                        strcmp(obj->vtable->get_type(obj), "ipc_console") == 0) {
+                    if (obj->type == NEVA_OBJECT_IPC_CONSOLE) {
                         return ipc_console_forward(obj, frame, current);
                     }
                     NevaMessage msg = {
@@ -124,7 +126,26 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                         .arg2 = frame->x[4],
                         .caller = current,
                     };
-                    frame->x[0] = obj->vtable->rpc(obj, &msg);
+                    uint64_t result = obj->vtable->rpc(obj, &msg);
+                    int returns_handle = (obj->type == NEVA_OBJECT_VFS
+                                          && (msg.method == VFS_RPC_OPEN
+                                              || msg.method == VFS_RPC_CREATE))
+                        || (obj->type == NEVA_OBJECT_FRAMEBUFFER
+                            && msg.method == FB_RPC_MAP);
+                    if (returns_handle && result != NEVA_INVALID_HANDLE
+                        && result != (uint64_t)-1) {
+                        if (result > UINT32_MAX
+                            || process_handle_attenuate(
+                                   current, (neva_handle_t)result,
+                                   capability_rights) < 0) {
+                            if (result <= UINT32_MAX) {
+                                process_handle_release(
+                                    current, (neva_handle_t)result);
+                            }
+                            result = (uint64_t)-1;
+                        }
+                    }
+                    frame->x[0] = result;
                 } else { frame->x[0] = (uint64_t)-1; }
                 break;
         }
@@ -1451,9 +1472,9 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             (void)frame->x[2]; // flags (currently unused)
             NevaThread* current = scheduler_current_thread();
 
-            NevaObject* obj = process_handle_resolve(current, handle,
-                                                      HANDLE_RIGHT_READ);
-            if (!obj || obj->vtable->get_type(obj)[0] != 's') {
+            NevaObject* obj = process_handle_resolve_typed(
+                current, handle, HANDLE_RIGHT_READ, NEVA_OBJECT_SHM);
+            if (!obj) {
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
@@ -1511,6 +1532,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 current, console_h, HANDLE_RIGHT_TRANSFER);
             uint32_t console_rights = 0;
             if (!console_obj
+                || (console_obj->type != NEVA_OBJECT_CONSOLE
+                    && console_obj->type != NEVA_OBJECT_IPC_CONSOLE)
                 || process_handle_get_rights(current, console_h,
                                              &console_rights) < 0) {
                 frame->x[0] = (uint64_t)-1;

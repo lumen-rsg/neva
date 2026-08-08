@@ -339,8 +339,9 @@ IVfs* mountvfs_init(void) {
         global_mountvfs.mounts[i].is_root = 0;
     }
     global_mountvfs.mount_count = 0;
-    object_init(&global_mountvfs.interface.base,
-                (const INevaObjectVTable*)&mountvfs_vtable);
+    object_init_typed(&global_mountvfs.interface.base,
+                      (const INevaObjectVTable*)&mountvfs_vtable,
+                      NEVA_OBJECT_VFS);
     return &global_mountvfs.interface;
 }
 

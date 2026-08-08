@@ -326,7 +326,9 @@ IConsole* fb_console_init(void) {
     g_fb_console.cursor_on = false;
     g_fb_console.blink_ms = 0;
 
-    object_init(&g_fb_console.console.base, (const INevaObjectVTable*)&fb_console_vtable);
+    object_init_typed(&g_fb_console.console.base,
+                      (const INevaObjectVTable*)&fb_console_vtable,
+                      NEVA_OBJECT_CONSOLE);
 
     LOG_INFO_U("fb_console: ", g_fb_console.cols);
     LOG_INFO_U("x", g_fb_console.rows);

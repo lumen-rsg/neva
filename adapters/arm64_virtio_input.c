@@ -359,7 +359,9 @@ static VirtioInputDev* init_one_input(VirtioTransport* base_vt) {
     // DRIVER_OK
     virtio_driver_ok(&dev->vt);
 
-    object_init(&dev->interface.base, (const INevaObjectVTable*)&virtio_input_vtable);
+    object_init_typed(&dev->interface.base,
+                      (const INevaObjectVTable*)&virtio_input_vtable,
+                      NEVA_OBJECT_INPUT);
 
     LOG_INFO0("virtio-input: initialized\n");
     return dev;

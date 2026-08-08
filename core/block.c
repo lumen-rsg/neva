@@ -100,7 +100,9 @@ IBlockDevice* block_device_ram_init(uint8_t* buffer, uint64_t num_sectors) {
     RamBlockDevice* dev = (RamBlockDevice*)kmalloc(sizeof(RamBlockDevice));
     if (!dev) return NULL;
     
-    object_init(&dev->interface.base, (const INevaObjectVTable*)&ram_block_vtable);
+    object_init_typed(&dev->interface.base,
+                      (const INevaObjectVTable*)&ram_block_vtable,
+                      NEVA_OBJECT_BLOCK);
     dev->buffer = buffer;
     dev->num_sectors = num_sectors;
     

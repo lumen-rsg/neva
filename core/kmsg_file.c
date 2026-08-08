@@ -71,7 +71,7 @@ uint32_t kmsg_file_open(void) {
     KMsgFile* f = (KMsgFile*)kmalloc(sizeof(KMsgFile));
     if (!f) return 0;
 
-    object_init(&f->base, &kmsg_file_vtable);
+    object_init_typed(&f->base, &kmsg_file_vtable, NEVA_OBJECT_FILE);
     f->read_offset = 0;
 
     return handle_register_owned(&f->base);

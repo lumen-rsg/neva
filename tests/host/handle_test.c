@@ -1,5 +1,6 @@
 #include "handle.h"
 #include "thread.h"
+#include "vfs.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -136,6 +137,28 @@ int main(void) {
                          &transfer_source, &transfer_destination, immobile,
                          HANDLE_RIGHT_ALL) == NEVA_INVALID_HANDLE,
                      "capability without transfer right cannot be transferred");
+
+    NevaObject read_only_file_object;
+    object_init_typed(&read_only_file_object, &test_vtable,
+                      NEVA_OBJECT_FILE);
+    neva_handle_t read_only_file = process_handle_register(
+        &transfer_source, &read_only_file_object,
+        HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC);
+    uint32_t authorized_rights = 0;
+    failed += expect(process_handle_resolve_rpc(
+                         &transfer_source, read_only_file, FILE_RPC_READ,
+                         &authorized_rights) == &read_only_file_object
+                     && authorized_rights
+                        == (HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC),
+                     "read-only file capability authorizes read method");
+    failed += expect(process_handle_resolve_rpc(
+                         &transfer_source, read_only_file, FILE_RPC_WRITE,
+                         NULL) == NULL,
+                     "read-only file capability rejects write method");
+    failed += expect(process_handle_resolve_typed(
+                         &transfer_source, read_only_file, HANDLE_RIGHT_READ,
+                         NEVA_OBJECT_VFS) == NULL,
+                     "typed resolution rejects wrong object family");
 
     NevaObject replacement_object;
     object_init(&replacement_object, &test_vtable);

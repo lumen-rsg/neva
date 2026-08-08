@@ -91,7 +91,9 @@ static uint64_t ramfs_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
                 RamFile* new_file = (RamFile*)kmalloc(sizeof(RamFile));
                 if (!new_file) return 0;
 
-                object_init(&new_file->interface.base, (const INevaObjectVTable*)&ramfile_vtable);
+                object_init_typed(&new_file->interface.base,
+                                  (const INevaObjectVTable*)&ramfile_vtable,
+                                  NEVA_OBJECT_FILE);
                 new_file->data = root_dir[i].content;
                 new_file->size = root_dir[i].size;
 
@@ -184,6 +186,8 @@ static const IVfsVTable ramfs_vtable = {
 
 static IVfs global_ramfs;
 IVfs* ramfs_init(void) {
-    object_init(&global_ramfs.base, (const INevaObjectVTable*)&ramfs_vtable);
+    object_init_typed(&global_ramfs.base,
+                      (const INevaObjectVTable*)&ramfs_vtable,
+                      NEVA_OBJECT_VFS);
     return &global_ramfs;
 }

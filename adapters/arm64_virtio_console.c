@@ -234,7 +234,9 @@ IConsole* virtio_console_init(void) {
     virtio_driver_ok(&dev->rx_vt);
 
     // Initialize object
-    object_init(&dev->interface.base, (const INevaObjectVTable*)&virtio_console_vtable);
+    object_init_typed(&dev->interface.base,
+                      (const INevaObjectVTable*)&virtio_console_vtable,
+                      NEVA_OBJECT_CONSOLE);
 
     g_virtio_console = dev;
 

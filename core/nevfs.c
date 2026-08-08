@@ -1280,7 +1280,8 @@ static uint64_t nevfs_open_file(NevfsVolume* vol, uint32_t ino, NevfsInode* inod
     if (!f) return (uint64_t)-1;
 
     memset(f, 0, sizeof(NevfsFile));
-    object_init(&f->interface.base, &nevfs_file_vtable);
+    object_init_typed(&f->interface.base, &nevfs_file_vtable,
+                      NEVA_OBJECT_FILE);
     f->dev = vol->dev;
     f->volume = vol;
     f->inode_num = ino;
@@ -1756,7 +1757,9 @@ IVfs* nevfs_mount(IBlockDevice* dev) {
     if (!vol) return NULL;
     memset(vol, 0, sizeof(NevfsVolume));
 
-    object_init(&vol->interface.base, (const INevaObjectVTable*)&nevfs_volume_vtable);
+    object_init_typed(&vol->interface.base,
+                      (const INevaObjectVTable*)&nevfs_volume_vtable,
+                      NEVA_OBJECT_VFS);
     vol->dev = dev;
     vol->block_size = sb->s_block_size;
     vol->sectors_per_block = vol->block_size / BLOCK_SIZE;

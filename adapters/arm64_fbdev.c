@@ -104,7 +104,7 @@ void fbdev_init(void) {
 
     fb_available = 1;
 
-    object_init(&fb0_obj, &fbdev_vtable);
+    object_init_typed(&fb0_obj, &fbdev_vtable, NEVA_OBJECT_FRAMEBUFFER);
 
     extern void ns_register(const char* name, NevaObject* obj, uint32_t rights, uint32_t target_pid);
     ns_register("fb0", &fb0_obj, HANDLE_RIGHT_ALL, 0);

@@ -732,7 +732,9 @@ static uint64_t fat32_volume_rpc_trusted(NevaObject* self, const NevaMessage* ms
         if (!f) return 0;
         for (size_t i = 0; i < sizeof(Fat32File); i++) ((uint8_t*)f)[i] = 0;
 
-        object_init(&f->interface.base, (const INevaObjectVTable*)&fat32_file_vtable);
+        object_init_typed(&f->interface.base,
+                          (const INevaObjectVTable*)&fat32_file_vtable,
+                          NEVA_OBJECT_FILE);
         f->dev = vol->dev;
         f->volume = vol;
         f->start_cluster = entry.first_cluster;
@@ -831,8 +833,10 @@ static uint64_t fat32_volume_rpc_trusted(NevaObject* self, const NevaMessage* ms
                         for (size_t i = 0; i < sizeof(Fat32File); i++)
                             ((uint8_t*)f)[i] = 0;
 
-                        object_init(&f->interface.base,
-                                    (const INevaObjectVTable*)&fat32_file_vtable);
+                        object_init_typed(
+                            &f->interface.base,
+                            (const INevaObjectVTable*)&fat32_file_vtable,
+                            NEVA_OBJECT_FILE);
                         f->dev = vol->dev;
                         f->volume = vol;
                         f->start_cluster = new_cluster;
@@ -914,7 +918,9 @@ IVfs* fat32_mount(IBlockDevice* block_dev) {
     if (!vol) return NULL;
     for (size_t i = 0; i < sizeof(Fat32Volume); i++) ((uint8_t*)vol)[i] = 0;
 
-    object_init(&vol->interface.base, (const INevaObjectVTable*)&fat32_volume_vtable);
+    object_init_typed(&vol->interface.base,
+                      (const INevaObjectVTable*)&fat32_volume_vtable,
+                      NEVA_OBJECT_VFS);
     vol->dev = block_dev;
     vol->sectors_per_cluster = bs->sectors_per_cluster;
     vol->cluster_size = (uint32_t)bs->sectors_per_cluster * BLOCK_SIZE;

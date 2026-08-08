@@ -150,8 +150,9 @@ static uint64_t procfs_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
             if (strcmp(path, pv->entries[i].name) == 0) {
                 ProcFile* pf = (ProcFile*)kmalloc(sizeof(ProcFile));
                 if (!pf) return 0;
-                object_init(&pf->interface.base,
-                            (const INevaObjectVTable*)&procfile_vtable);
+                object_init_typed(&pf->interface.base,
+                                  (const INevaObjectVTable*)&procfile_vtable,
+                                  NEVA_OBJECT_FILE);
                 pf->type = pv->entries[i].type;
                 return (uint64_t)handle_register_owned(&pf->interface.base);
             }
@@ -203,8 +204,9 @@ IVfs* procfs_init(void) {
     for (int i = 0; i < PROCFS_MAX_ENTRIES; i++)
         global_procvfs.entries[i].active = 0;
     global_procvfs.entry_count = 0;
-    object_init(&global_procvfs.interface.base,
-                (const INevaObjectVTable*)&procfs_vtable);
+    object_init_typed(&global_procvfs.interface.base,
+                      (const INevaObjectVTable*)&procfs_vtable,
+                      NEVA_OBJECT_VFS);
     return &global_procvfs.interface;
 }
 

@@ -93,6 +93,8 @@ IConsole* pl011_uart_init(void) {
     // 4. Enable UART (bit 0), Transmit (bit 8), Receive (bit 9)
     *UART0_CR = (1 << 0) | (1 << 8) | (1 << 9);
 
-    object_init(&global_uart.console.base, (const INevaObjectVTable*)&pl011_vtable);
+    object_init_typed(&global_uart.console.base,
+                      (const INevaObjectVTable*)&pl011_vtable,
+                      NEVA_OBJECT_CONSOLE);
     return &global_uart.console;
 }
