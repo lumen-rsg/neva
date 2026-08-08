@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #define BLOCK_SIZE 512  // Standard sector size
+#define BLOCK_RPC_MAX_SECTORS 8U  // Bound one userspace RPC to one 4 KiB page
 
 // Block device RPC method numbers
 typedef enum {

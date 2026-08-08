@@ -6,6 +6,7 @@
 //
 
 #include "block.h"
+#include "block_user_access.h"
 #include "debug.h"
 #include "virtio_mmio.h"
 #include "irq.h"
@@ -57,6 +58,9 @@ typedef struct {
 static int virtio_blk_submit_request(VirtioBlkDev* dev, uint32_t type,
                                       uint32_t sector, void* buffer,
                                       uint32_t count) {
+    if ((uint64_t)sector + count > dev->num_sectors) return -1;
+    if (count == 0) return 0;
+
     VirtioTransport* vt = &dev->vt;
 
     dev->req_hdr.type = type;
@@ -122,7 +126,7 @@ static uint64_t virtio_blk_get_size_block(IBlockDevice* self) {
 }
 
 // RPC dispatch
-static uint64_t virtio_blk_rpc(NevaObject* self, const NevaMessage* msg) {
+static uint64_t virtio_blk_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
     switch (msg->method) {
     case BLOCK_RPC_READ: return (uint64_t)virtio_blk_read_block((IBlockDevice*)self,
                 (uint32_t)msg->arg0, (void*)msg->arg1, (uint32_t)msg->arg2);
@@ -131,6 +135,10 @@ static uint64_t virtio_blk_rpc(NevaObject* self, const NevaMessage* msg) {
     case BLOCK_RPC_GET_SIZE: return ((VirtioBlkDev*)self)->num_sectors;
     }
     return (uint64_t)-1;
+}
+
+static uint64_t virtio_blk_rpc(NevaObject* self, const NevaMessage* msg) {
+    return block_dispatch_with_user_copy(self, msg, virtio_blk_rpc_trusted);
 }
 
 static const IBlockDeviceVTable virtio_blk_vtable = {

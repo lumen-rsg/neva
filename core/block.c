@@ -4,6 +4,7 @@
 //
 
 #include "block.h"
+#include "block_user_access.h"
 #include <stddef.h>
 
 typedef struct {
@@ -17,7 +18,7 @@ typedef struct {
 static int ram_block_read(IBlockDevice* self, uint32_t sector, void* buffer, uint32_t count) {
     RamBlockDevice* dev = (RamBlockDevice*)self;
     
-    if (sector + count > dev->num_sectors) {
+    if ((uint64_t)sector + count > dev->num_sectors) {
         return -1;  // Out of bounds
     }
     
@@ -35,7 +36,7 @@ static int ram_block_read(IBlockDevice* self, uint32_t sector, void* buffer, uin
 static int ram_block_write(IBlockDevice* self, uint32_t sector, const void* buffer, uint32_t count) {
     RamBlockDevice* dev = (RamBlockDevice*)self;
     
-    if (sector + count > dev->num_sectors) {
+    if ((uint64_t)sector + count > dev->num_sectors) {
         return -1;  // Out of bounds
     }
     
@@ -55,7 +56,7 @@ static uint64_t ram_block_get_size(IBlockDevice* self) {
     return dev->num_sectors;
 }
 
-static uint64_t ram_block_rpc(NevaObject* self, const NevaMessage* msg) {
+static uint64_t ram_block_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
     IBlockDevice* dev = (IBlockDevice*)self;
     
     switch (msg->method) {
@@ -74,6 +75,10 @@ static uint64_t ram_block_rpc(NevaObject* self, const NevaMessage* msg) {
         default:
             return -1;
     }
+}
+
+static uint64_t ram_block_rpc(NevaObject* self, const NevaMessage* msg) {
+    return block_dispatch_with_user_copy(self, msg, ram_block_rpc_trusted);
 }
 
 static const IBlockDeviceVTable ram_block_vtable = {

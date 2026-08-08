@@ -1,9 +1,12 @@
+#include "block.h"
+#include "block_user_access.h"
 #include "mmu.h"
 #include "thread.h"
 #include "user_access.h"
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #define TEST_PAGE_0 0x0000000000010000ULL
 #define TEST_PAGE_1 (TEST_PAGE_0 + MMU_PAGE_SIZE)
@@ -14,6 +17,39 @@ static uint8_t g_page_1[MMU_PAGE_SIZE];
 static uint8_t g_page_2[MMU_PAGE_SIZE];
 static int g_page_1_writable = 1;
 static int g_page_2_mapped = 1;
+static int g_block_calls;
+static int g_block_caller_cleared;
+static int g_block_uses_bounce;
+static uintptr_t g_block_original_buffer;
+static uint8_t g_block_write_first;
+static uint8_t g_block_write_last;
+
+void* kmalloc(size_t size) {
+    return malloc(size);
+}
+
+void kfree(void* ptr) {
+    free(ptr);
+}
+
+static uint64_t mock_block_rpc(NevaObject* self, const NevaMessage* msg) {
+    (void)self;
+    g_block_calls++;
+    g_block_caller_cleared = msg->caller == NULL;
+    g_block_uses_bounce = (uintptr_t)msg->arg1 != g_block_original_buffer;
+
+    size_t byte_count = (size_t)msg->arg2 * BLOCK_SIZE;
+    uint8_t* buffer = (uint8_t*)(uintptr_t)msg->arg1;
+    if (msg->method == BLOCK_RPC_READ) {
+        for (size_t i = 0; i < byte_count; i++) {
+            buffer[i] = (uint8_t)(0x40U + (i & 0x3FU));
+        }
+    } else if (msg->method == BLOCK_RPC_WRITE && byte_count > 0) {
+        g_block_write_first = buffer[0];
+        g_block_write_last = buffer[byte_count - 1];
+    }
+    return msg->arg2;
+}
 
 int mmu_translate_user(AddressSpace* as, uintptr_t vaddr, int write_access,
                        uintptr_t* out_paddr) {
@@ -151,6 +187,110 @@ int main(void) {
                                           sizeof(source), 1) == 0,
                      "RPC range validation rejects read-only output");
     g_page_1_writable = 1;
+
+    NevaObject block = { 0 };
+    uintptr_t block_buffer = TEST_PAGE_1 - (BLOCK_SIZE / 2);
+    for (size_t i = 0; i < BLOCK_SIZE / 2; i++) {
+        g_page_0[MMU_PAGE_SIZE - (BLOCK_SIZE / 2) + i] = (uint8_t)(i & 0xFF);
+        g_page_1[i] = (uint8_t)((i + 1) & 0xFF);
+    }
+
+    g_block_calls = 0;
+    g_block_original_buffer = block_buffer;
+    NevaMessage block_write = {
+        .method = BLOCK_RPC_WRITE,
+        .arg0 = 7,
+        .arg1 = block_buffer,
+        .arg2 = 1,
+        .caller = &caller,
+    };
+    failed += expect(block_dispatch_with_user_copy(&block, &block_write,
+                                                    mock_block_rpc) == 1,
+                     "block write RPC succeeds");
+    failed += expect(g_block_calls == 1 && g_block_caller_cleared
+                          && g_block_uses_bounce,
+                     "block write RPC replaces EL0 pointer");
+    failed += expect(g_block_write_first == 0 && g_block_write_last == 0,
+                     "block write bounce preserves cross-page content");
+
+    for (size_t i = 0; i < BLOCK_SIZE / 2; i++) {
+        g_page_0[MMU_PAGE_SIZE - (BLOCK_SIZE / 2) + i] = 0;
+        g_page_1[i] = 0;
+    }
+    g_block_calls = 0;
+    NevaMessage block_read = block_write;
+    block_read.method = BLOCK_RPC_READ;
+    failed += expect(block_dispatch_with_user_copy(&block, &block_read,
+                                                    mock_block_rpc) == 1,
+                     "block read RPC succeeds");
+    failed += expect(g_block_calls == 1 && g_block_caller_cleared
+                          && g_block_uses_bounce,
+                     "block read RPC replaces EL0 pointer");
+    failed += expect(g_page_0[MMU_PAGE_SIZE - (BLOCK_SIZE / 2)] == 0x40
+                          && g_page_1[(BLOCK_SIZE / 2) - 1] == 0x7F,
+                     "block read bounce copies cross-page output");
+
+    g_page_1_writable = 0;
+    g_block_calls = 0;
+    block_read.arg1 = TEST_PAGE_1;
+    failed += expect(block_dispatch_with_user_copy(&block, &block_read,
+                                                    mock_block_rpc) == (uint64_t)-1,
+                     "block read rejects read-only output");
+    failed += expect(g_block_calls == 0,
+                     "invalid block read does not reach device");
+    g_page_1_writable = 1;
+
+    g_page_2_mapped = 0;
+    g_block_calls = 0;
+    block_write.arg1 = TEST_PAGE_2 - (BLOCK_SIZE / 2);
+    failed += expect(block_dispatch_with_user_copy(&block, &block_write,
+                                                    mock_block_rpc) == (uint64_t)-1,
+                     "block write rejects cross-page unmapped input");
+    failed += expect(g_block_calls == 0,
+                     "invalid block write does not reach device");
+    g_page_2_mapped = 1;
+
+    g_block_calls = 0;
+    block_write.arg1 = MMU_KERNEL_VA_BASE;
+    failed += expect(block_dispatch_with_user_copy(&block, &block_write,
+                                                    mock_block_rpc) == (uint64_t)-1,
+                     "block write rejects kernel input address");
+    failed += expect(g_block_calls == 0,
+                     "kernel-address block RPC does not reach device");
+
+    g_block_calls = 0;
+    block_write.arg1 = block_buffer;
+    block_write.arg2 = BLOCK_RPC_MAX_SECTORS + 1;
+    failed += expect(block_dispatch_with_user_copy(&block, &block_write,
+                                                    mock_block_rpc) == (uint64_t)-1,
+                     "oversized block RPC rejected");
+    failed += expect(g_block_calls == 0,
+                     "oversized block RPC does not reach device");
+
+    g_block_calls = 0;
+    block_write.arg2 = 1;
+    block_write.arg0 = (uint64_t)UINT32_MAX + 1;
+    failed += expect(block_dispatch_with_user_copy(&block, &block_write,
+                                                    mock_block_rpc) == (uint64_t)-1,
+                     "wide block sector rejected instead of truncated");
+    failed += expect(g_block_calls == 0,
+                     "wide block sector does not reach device");
+
+    uint8_t kernel_block[BLOCK_SIZE] = { 0 };
+    NevaMessage kernel_block_write = {
+        .method = BLOCK_RPC_WRITE,
+        .arg0 = 0,
+        .arg1 = (uintptr_t)kernel_block,
+        .arg2 = 1,
+        .caller = NULL,
+    };
+    g_block_calls = 0;
+    g_block_original_buffer = (uintptr_t)kernel_block;
+    failed += expect(block_dispatch_with_user_copy(&block, &kernel_block_write,
+                                                    mock_block_rpc) == 1,
+                     "kernel block RPC remains trusted");
+    failed += expect(g_block_calls == 1 && !g_block_uses_bounce,
+                     "kernel block RPC pointer passes through");
 
     if (failed != 0) return 1;
     printf("user_access_test: PASS\n");

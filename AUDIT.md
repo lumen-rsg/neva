@@ -50,6 +50,8 @@ Progress:
   kmsg to bounded bounce copies with position-preserving adversarial tests.
 - [x] Centralized VFS path, directory-list, and mutation RPC marshalling for
   unified and direct filesystem access with state-preserving negative tests.
+- [x] Converted RAM and virtio block READ/WRITE RPC buffers to bounded bounce
+  copies so EL0 pointers cannot reach storage code or DMA descriptors.
 - [ ] Convert every pointer-bearing syscall and object RPC to the new boundary.
 - [ ] Add recoverable fault fixups and enable PAN after direct accesses are gone.
 
