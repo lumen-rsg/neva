@@ -13,6 +13,7 @@
 #include "debug.h"
 #include "pmm.h"
 #include "mmu.h"
+#include "user_access.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -1096,10 +1097,26 @@ static uint64_t ext4_file_rpc(NevaObject* self, const NevaMessage* msg) {
     Ext4File* f = (Ext4File*)self;
 
     if (msg->method == FILE_RPC_READ) {
-        char* buf = (char*)msg->arg0;
         uint32_t size = (uint32_t)msg->arg1;
-        if (!buf) return 0;
         if (size == 0) size = 128;
+        if (msg->caller) {
+            if (size > FILE_RPC_IO_MAX) size = FILE_RPC_IO_MAX;
+            if (!rpc_range_accessible(msg, (uintptr_t)msg->arg0, size, 1)) {
+                return (uint64_t)-1;
+            }
+            char* data = (char*)kmalloc(FILE_RPC_IO_MAX);
+            if (!data) return (uint64_t)-1;
+            int read = ext4_file_read_internal(f, data, size);
+            if (read < 0
+                || copy_to_rpc(msg, (uintptr_t)msg->arg0, data, (size_t)read) < 0) {
+                kfree(data);
+                return (uint64_t)-1;
+            }
+            kfree(data);
+            return (uint64_t)read;
+        }
+        char* buf = (char*)msg->arg0;
+        if (!buf) return 0;
         return (uint64_t)ext4_file_read_internal(f, buf, size);
     }
     if (msg->method == FILE_RPC_CLOSE) {

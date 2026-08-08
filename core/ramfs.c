@@ -1,5 +1,6 @@
 #include "vfs.h"
 #include "handle.h"
+#include "user_access.h"
 #include <stddef.h>
 
 // External kernel utilities
@@ -37,6 +38,23 @@ static uint64_t ramfile_rpc(NevaObject* self, const NevaMessage* msg) {
     case FILE_RPC_READ: {
         uint32_t max_size = (uint32_t)msg->arg1;
         if (max_size == 0) max_size = f->size;
+        if (msg->caller) {
+            if (max_size > FILE_RPC_IO_MAX) max_size = FILE_RPC_IO_MAX;
+            uint32_t output_size = (max_size < f->size) ? max_size : f->size;
+            if (!rpc_range_accessible(msg, (uintptr_t)msg->arg0, output_size, 1)) {
+                return (uint64_t)-1;
+            }
+            char* data = (char*)kmalloc(FILE_RPC_IO_MAX);
+            if (!data) return (uint64_t)-1;
+            int read = ramfile_read((IFile*)self, data, max_size);
+            if (read < 0
+                || copy_to_rpc(msg, (uintptr_t)msg->arg0, data, (size_t)read) < 0) {
+                kfree(data);
+                return (uint64_t)-1;
+            }
+            kfree(data);
+            return (uint64_t)read;
+        }
         return (uint64_t)ramfile_read((IFile*)self, (char*)msg->arg0, max_size);
     }
     case FILE_RPC_SIZE:

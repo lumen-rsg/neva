@@ -8,6 +8,7 @@
 #include "handle.h"
 #include "debug.h"
 #include "thread.h"
+#include "user_access.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -1146,8 +1147,25 @@ static uint64_t nevfs_file_rpc(NevaObject* obj, const NevaMessage* msg) {
 
     if (msg->method == FILE_RPC_READ) {
         // READ(buf, max_size)
-        char* buf = (char*)msg->arg0;
         uint32_t max_size = (uint32_t)msg->arg1;
+        if (msg->caller) {
+            if (max_size > FILE_RPC_IO_MAX) max_size = FILE_RPC_IO_MAX;
+            if (!rpc_range_accessible(msg, (uintptr_t)msg->arg0, max_size, 1)) {
+                return (uint64_t)-1;
+            }
+            char* data = (char*)kmalloc(FILE_RPC_IO_MAX);
+            if (!data) return (uint64_t)-1;
+            int read = nevfs_file_read_internal(f->volume, &f->inode,
+                                                &f->position, data, max_size);
+            if (read < 0
+                || copy_to_rpc(msg, (uintptr_t)msg->arg0, data, (size_t)read) < 0) {
+                kfree(data);
+                return (uint64_t)-1;
+            }
+            kfree(data);
+            return (uint64_t)read;
+        }
+        char* buf = (char*)msg->arg0;
         return (uint64_t)nevfs_file_read_internal(f->volume, &f->inode,
                                                    &f->position, buf, max_size);
     }
@@ -1155,15 +1173,28 @@ static uint64_t nevfs_file_rpc(NevaObject* obj, const NevaMessage* msg) {
     if (msg->method == FILE_RPC_WRITE) {
         // WRITE(buf, size)
         if (!f->writable) return (uint64_t)-1;
+        if (msg->caller && msg->arg1 > FILE_RPC_IO_MAX) return (uint64_t)-1;
+        uint32_t size = (uint32_t)msg->arg1;
+        char* data = NULL;
+        const char* buf = (const char*)msg->arg0;
+        if (msg->caller) {
+            data = (char*)kmalloc(FILE_RPC_IO_MAX);
+            if (!data) return (uint64_t)-1;
+            if (copy_from_rpc(msg, data, (uintptr_t)msg->arg0, size) < 0) {
+                kfree(data);
+                return (uint64_t)-1;
+            }
+            buf = data;
+        }
         // Check append-only flag
         if (f->inode.i_flags & NEVFS_FL_APPEND) {
             f->position = f->inode.i_size;
         }
-        const char* buf = (const char*)msg->arg0;
-        uint32_t size = (uint32_t)msg->arg1;
-        return (uint64_t)nevfs_file_write_internal(f->volume, f->inode_num,
-                                                    &f->inode, &f->position,
-                                                    buf, size);
+        uint64_t result = (uint64_t)nevfs_file_write_internal(f->volume, f->inode_num,
+                                                              &f->inode, &f->position,
+                                                              buf, size);
+        if (data) kfree(data);
+        return result;
     }
 
     if (msg->method == FILE_RPC_CLOSE) {

@@ -46,6 +46,8 @@ Progress:
   copied string with invalid, kernel-address, and unterminated EL0 tests.
 - [x] Converted network and raw-input RPC buffers to validated bounce copies so
   bad output pointers cannot consume queues and bad input cannot reach DMA.
+- [x] Converted file data RPCs across ramfs, FAT32, ext4, NevFS, procfs, and
+  kmsg to bounded bounce copies with position-preserving adversarial tests.
 - [ ] Convert every pointer-bearing syscall and object RPC to the new boundary.
 - [ ] Add recoverable fault fixups and enable PAN after direct accesses are gone.
 

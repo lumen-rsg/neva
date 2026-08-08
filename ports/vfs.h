@@ -5,6 +5,8 @@
 #pragma once
 #include "object.h"
 
+#define FILE_RPC_IO_MAX 4096U
+
 // --- The File Object Contract ---
 typedef struct IFile IFile;
 typedef struct {

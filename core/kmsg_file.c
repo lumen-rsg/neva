@@ -2,6 +2,7 @@
 #include "object.h"
 #include "vfs.h"
 #include "handle.h"
+#include "user_access.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -9,6 +10,7 @@
 // object. Each open() creates a new instance with read_offset = 0.
 
 extern void* kmalloc(size_t size);
+extern void kfree(void* ptr);
 
 typedef struct {
     NevaObject base;
@@ -20,10 +22,28 @@ static uint64_t kmsg_file_rpc(NevaObject* self, const NevaMessage* msg) {
 
     switch (msg->method) {
     case FILE_RPC_READ: {
-        char* buf = (char*)msg->arg0;
         uint32_t max_size = (uint32_t)msg->arg1;
-        if (!buf || max_size == 0) return 0;
+        if (max_size == 0) return 0;
 
+        if (msg->caller) {
+            if (max_size > FILE_RPC_IO_MAX) max_size = FILE_RPC_IO_MAX;
+            if (!rpc_range_accessible(msg, (uintptr_t)msg->arg0, max_size, 1)) {
+                return (uint64_t)-1;
+            }
+            char* data = (char*)kmalloc(FILE_RPC_IO_MAX);
+            if (!data) return (uint64_t)-1;
+            size_t n = kmsg_read(data, (size_t)max_size, f->read_offset);
+            if (copy_to_rpc(msg, (uintptr_t)msg->arg0, data, n) < 0) {
+                kfree(data);
+                return (uint64_t)-1;
+            }
+            kfree(data);
+            f->read_offset += n;
+            return (uint64_t)n;
+        }
+
+        char* buf = (char*)msg->arg0;
+        if (!buf) return 0;
         size_t n = kmsg_read(buf, (size_t)max_size, f->read_offset);
         f->read_offset += n;
         return (uint64_t)n;

@@ -8,6 +8,7 @@
 #include "block.h"
 #include "handle.h"
 #include "debug.h"
+#include "user_access.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -658,9 +659,38 @@ static uint64_t fat32_file_rpc(NevaObject* self, const NevaMessage* msg) {
     case FILE_RPC_READ: {
         uint32_t max_size = (uint32_t)msg->arg1;
         if (max_size == 0) max_size = 64;
+        if (msg->caller) {
+            if (max_size > FILE_RPC_IO_MAX) max_size = FILE_RPC_IO_MAX;
+            if (!rpc_range_accessible(msg, (uintptr_t)msg->arg0, max_size, 1)) {
+                return (uint64_t)-1;
+            }
+            char* data = (char*)kmalloc(FILE_RPC_IO_MAX);
+            if (!data) return (uint64_t)-1;
+            int read = fat32_file_read_internal(f, data, max_size);
+            if (read < 0
+                || copy_to_rpc(msg, (uintptr_t)msg->arg0, data, (size_t)read) < 0) {
+                kfree(data);
+                return (uint64_t)-1;
+            }
+            kfree(data);
+            return (uint64_t)read;
+        }
         return (uint64_t)fat32_file_read_internal(f, (char*)msg->arg0, max_size);
     }
     case FILE_RPC_WRITE: {
+        if (msg->caller && msg->arg1 > FILE_RPC_IO_MAX) return (uint64_t)-1;
+        uint32_t size = (uint32_t)msg->arg1;
+        if (msg->caller) {
+            char* data = (char*)kmalloc(FILE_RPC_IO_MAX);
+            if (!data) return (uint64_t)-1;
+            if (copy_from_rpc(msg, data, (uintptr_t)msg->arg0, size) < 0) {
+                kfree(data);
+                return (uint64_t)-1;
+            }
+            uint64_t result = (uint64_t)fat32_file_write_internal(f, data, size);
+            kfree(data);
+            return result;
+        }
         return (uint64_t)fat32_file_write_internal(f, (const char*)msg->arg0, (uint32_t)msg->arg1);
     }
     case FILE_RPC_CLOSE:

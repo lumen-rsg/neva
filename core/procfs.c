@@ -1,6 +1,7 @@
 #include "procfs.h"
 #include "handle.h"
 #include "object.h"
+#include "user_access.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -54,9 +55,6 @@ static uint64_t procfile_rpc(NevaObject* self, const NevaMessage* msg) {
 
     switch (msg->method) {
     case FILE_RPC_READ: {
-        char* buf = (char*)msg->arg0;
-        if (!buf) return 0;
-
         char tmp[128];
         int len = 0;
 
@@ -103,8 +101,9 @@ static uint64_t procfile_rpc(NevaObject* self, const NevaMessage* msg) {
         uint32_t max_size = (uint32_t)msg->arg1;
         if (max_size == 0) max_size = (uint32_t)len;
         uint32_t to_copy = ((uint32_t)len < max_size) ? (uint32_t)len : max_size;
-        for (uint32_t i = 0; i < to_copy; i++)
-            buf[i] = tmp[i];
+        if (copy_to_rpc(msg, (uintptr_t)msg->arg0, tmp, to_copy) < 0) {
+            return (uint64_t)-1;
+        }
         return (uint64_t)to_copy;
     }
     case FILE_RPC_SIZE: {

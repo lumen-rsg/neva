@@ -16,6 +16,27 @@ static const char g_unterminated_name[64] = {
     'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x',
 };
 
+static int check_file_read_boundary(uint32_t file, char expected) {
+    const uintptr_t unmapped = 0x30000000ULL;
+    const uintptr_t kernel = 0x40000000ULL;
+    char output[16] = { 0 };
+
+    if (file == 0 || file == (uint32_t)-1) return -1;
+    if (sys_rpc(file, FILE_RPC_READ, unmapped, sizeof(output)) != (uint64_t)-1
+        || sys_rpc(file, FILE_RPC_READ, kernel, sizeof(output)) != (uint64_t)-1
+        || sys_rpc(file, FILE_RPC_READ,
+                   (uint64_t)(uintptr_t)g_read_only_output,
+                   sizeof(output)) != (uint64_t)-1) {
+        return -1;
+    }
+
+    uint64_t read = sys_rpc(file, FILE_RPC_READ,
+                            (uint64_t)(uintptr_t)output, sizeof(output));
+    if (read == 0 || read == (uint64_t)-1) return -1;
+    if (expected != '\0' && output[0] != expected) return -1;
+    return 0;
+}
+
 void main(void) {
     int failed = 0;
     uint64_t info[4] = { 0, 0, 0, 0 };
@@ -120,6 +141,56 @@ void main(void) {
             neva_println("USER_ACCESS_TEST: FAIL input buffer boundary");
             failed++;
         }
+    }
+
+    uint32_t ramfs = sys_ns_lookup("ramfs");
+    uint32_t fat32 = sys_ns_lookup("fat32");
+    uint32_t ext4 = sys_ns_lookup("ext4");
+    uint32_t nevfs = sys_ns_lookup("nevfs");
+    uint32_t vfs = sys_ns_lookup("vfs");
+    uint32_t kmsg = sys_ns_lookup("kmsg");
+
+    uint32_t ram_file = (uint32_t)sys_rpc(ramfs, VFS_RPC_OPEN,
+                                           (uint64_t)(uintptr_t)"etc/hello.txt", 0);
+    uint32_t fat_file = (uint32_t)sys_rpc(fat32, VFS_RPC_OPEN,
+                                           (uint64_t)(uintptr_t)"test.txt", 0);
+    uint32_t ext_file = (uint32_t)sys_rpc(ext4, VFS_RPC_OPEN,
+                                           (uint64_t)(uintptr_t)"test.txt", 0);
+    uint32_t nev_file = (uint32_t)sys_rpc(nevfs, VFS_RPC_OPEN,
+                                           (uint64_t)(uintptr_t)"etc/passwd", 0);
+    uint32_t proc_file = (uint32_t)sys_rpc(vfs, VFS_RPC_OPEN,
+                                            (uint64_t)(uintptr_t)"/proc/version", 0);
+
+    if (check_file_read_boundary(ram_file, 'H') < 0
+        || check_file_read_boundary(fat_file, 'H') < 0
+        || check_file_read_boundary(ext_file, 'H') < 0
+        || check_file_read_boundary(nev_file, 'r') < 0
+        || check_file_read_boundary(proc_file, 'n') < 0
+        || check_file_read_boundary(kmsg, '\0') < 0) {
+        neva_println("USER_ACCESS_TEST: FAIL file read boundary");
+        failed++;
+    }
+
+    uint32_t write_file = (uint32_t)sys_rpc(vfs, VFS_RPC_CREATE,
+                                             (uint64_t)(uintptr_t)"/tmp/user-access.tmp", 0);
+    static const char valid_write[] = "safe";
+    if (write_file == 0 || write_file == (uint32_t)-1
+        || sys_rpc(write_file, FILE_RPC_WRITE,
+                   (uint64_t)(uintptr_t)unmapped, sizeof(valid_write) - 1) != (uint64_t)-1
+        || sys_rpc(write_file, FILE_RPC_WRITE,
+                   (uint64_t)(uintptr_t)kernel, sizeof(valid_write) - 1) != (uint64_t)-1
+        || sys_rpc(write_file, FILE_RPC_WRITE,
+                   (uint64_t)(uintptr_t)valid_write, 4097) != (uint64_t)-1
+        || sys_rpc(write_file, FILE_RPC_WRITE,
+                   (uint64_t)(uintptr_t)valid_write, 0x100000004ULL) != (uint64_t)-1
+        || sys_rpc(write_file, FILE_RPC_SIZE, 0, 0) != 0
+        || sys_rpc(write_file, FILE_RPC_WRITE,
+                   (uint64_t)(uintptr_t)g_read_only_output, 4) != 4
+        || sys_rpc(write_file, FILE_RPC_WRITE,
+                   (uint64_t)(uintptr_t)valid_write, sizeof(valid_write) - 1) != 4
+        || sys_rpc(write_file, FILE_RPC_SIZE, 0, 0) != 8) {
+        neva_println("USER_ACCESS_TEST: FAIL file write boundary");
+        failed++;
     }
 
     uint16_t original_groups[16];
