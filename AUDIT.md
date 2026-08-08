@@ -48,6 +48,8 @@ Progress:
   bad output pointers cannot consume queues and bad input cannot reach DMA.
 - [x] Converted file data RPCs across ramfs, FAT32, ext4, NevFS, procfs, and
   kmsg to bounded bounce copies with position-preserving adversarial tests.
+- [x] Centralized VFS path, directory-list, and mutation RPC marshalling for
+  unified and direct filesystem access with state-preserving negative tests.
 - [ ] Convert every pointer-bearing syscall and object RPC to the new boundary.
 - [ ] Add recoverable fault fixups and enable PAN after direct accesses are gone.
 

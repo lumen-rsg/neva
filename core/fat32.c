@@ -9,6 +9,7 @@
 #include "handle.h"
 #include "debug.h"
 #include "user_access.h"
+#include "vfs_user_access.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -717,7 +718,7 @@ static const IFileVTable fat32_file_vtable = {
 // FAT32 Volume Operations (IVfs)
 // ============================================================================
 
-static uint64_t fat32_volume_rpc(NevaObject* self, const NevaMessage* msg) {
+static uint64_t fat32_volume_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
     Fat32Volume* vol = (Fat32Volume*)self;
 
     if (msg->method == VFS_RPC_OPEN) {
@@ -882,6 +883,10 @@ static uint64_t fat32_volume_rpc(NevaObject* self, const NevaMessage* msg) {
     }
 
     return 0;
+}
+
+static uint64_t fat32_volume_rpc(NevaObject* self, const NevaMessage* msg) {
+    return vfs_dispatch_with_user_copy(self, msg, fat32_volume_rpc_trusted);
 }
 
 static const IVfsVTable fat32_volume_vtable = {

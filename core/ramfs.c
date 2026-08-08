@@ -1,6 +1,7 @@
 #include "vfs.h"
 #include "handle.h"
 #include "user_access.h"
+#include "vfs_user_access.h"
 #include <stddef.h>
 
 // External kernel utilities
@@ -78,7 +79,7 @@ typedef struct {
 // Auto-generated: includes all app ELF headers and the root_dir[] table
 #include "ramfs_entries.inc"
 
-static uint64_t ramfs_rpc(NevaObject* self, const NevaMessage* msg) {
+static uint64_t ramfs_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
     (void)self;
 
     if (msg->method == VFS_RPC_OPEN) {
@@ -171,6 +172,10 @@ static uint64_t ramfs_rpc(NevaObject* self, const NevaMessage* msg) {
     }
 
     return (uint64_t)-1;
+}
+
+static uint64_t ramfs_rpc(NevaObject* self, const NevaMessage* msg) {
+    return vfs_dispatch_with_user_copy(self, msg, ramfs_rpc_trusted);
 }
 
 static const IVfsVTable ramfs_vtable = {

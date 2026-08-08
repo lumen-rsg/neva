@@ -2,6 +2,7 @@
 #include "handle.h"
 #include "object.h"
 #include "user_access.h"
+#include "vfs_user_access.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -136,7 +137,7 @@ typedef struct {
     int        entry_count;
 } ProcVfs;
 
-static uint64_t procfs_rpc(NevaObject* self, const NevaMessage* msg) {
+static uint64_t procfs_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
     ProcVfs* pv = (ProcVfs*)self;
 
     switch (msg->method) {
@@ -181,6 +182,10 @@ static uint64_t procfs_rpc(NevaObject* self, const NevaMessage* msg) {
     }
 
     return (uint64_t)-1;
+}
+
+static uint64_t procfs_rpc(NevaObject* self, const NevaMessage* msg) {
+    return vfs_dispatch_with_user_copy(self, msg, procfs_rpc_trusted);
 }
 
 // --- VTable ---

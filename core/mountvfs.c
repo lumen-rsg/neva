@@ -1,6 +1,7 @@
 #include "vfs.h"
 #include "handle.h"
 #include "object.h"
+#include "vfs_user_access.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -90,7 +91,7 @@ static int mountvfs_resolve(const char* path, const MountVfs* mv,
 
 // --- RPC Dispatch ---
 
-static uint64_t mountvfs_rpc(NevaObject* self, const NevaMessage* msg) {
+static uint64_t mountvfs_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
     MountVfs* mv = (MountVfs*)self;
 
     switch (msg->method) {
@@ -312,6 +313,10 @@ static uint64_t mountvfs_rpc(NevaObject* self, const NevaMessage* msg) {
     }
 
     return (uint64_t)-1;
+}
+
+static uint64_t mountvfs_rpc(NevaObject* self, const NevaMessage* msg) {
+    return vfs_dispatch_with_user_copy(self, msg, mountvfs_rpc_trusted);
 }
 
 // --- VTable ---

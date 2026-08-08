@@ -9,6 +9,7 @@
 #include "debug.h"
 #include "thread.h"
 #include "user_access.h"
+#include "vfs_user_access.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -1261,6 +1262,7 @@ static uint64_t nevfs_file_rpc(NevaObject* obj, const NevaMessage* msg) {
 // ============================================================================
 
 static uint64_t nevfs_volume_rpc(NevaObject* obj, const NevaMessage* msg);
+static uint64_t nevfs_volume_rpc_trusted(NevaObject* obj, const NevaMessage* msg);
 
 static const IVfsVTable nevfs_volume_vtable = {
     .base_vtable = { .rpc = nevfs_volume_rpc, .get_type = NULL, .destroy = NULL },
@@ -1307,7 +1309,7 @@ static int list_cb(const NevfsDirEntry* entry, const char* name, void* ctx) {
     return 0;
 }
 
-static uint64_t nevfs_volume_rpc(NevaObject* obj, const NevaMessage* msg) {
+static uint64_t nevfs_volume_rpc_trusted(NevaObject* obj, const NevaMessage* msg) {
     NevfsVolume* vol = (NevfsVolume*)obj;
 
     // OPEN(path)
@@ -1715,6 +1717,10 @@ static uint64_t nevfs_volume_rpc(NevaObject* obj, const NevaMessage* msg) {
     }
 
     return (uint64_t)-1;
+}
+
+static uint64_t nevfs_volume_rpc(NevaObject* obj, const NevaMessage* msg) {
+    return vfs_dispatch_with_user_copy(obj, msg, nevfs_volume_rpc_trusted);
 }
 
 // ============================================================================

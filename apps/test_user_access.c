@@ -5,6 +5,7 @@
 #include "libneva.h"
 
 static const uint64_t g_read_only_output[4] = { 0, 0, 0, 0 };
+static char g_vfs_list_output[4096];
 static const char g_unterminated_name[64] = {
     'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x',
     'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x',
@@ -34,6 +35,40 @@ static int check_file_read_boundary(uint32_t file, char expected) {
                             (uint64_t)(uintptr_t)output, sizeof(output));
     if (read == 0 || read == (uint64_t)-1) return -1;
     if (expected != '\0' && output[0] != expected) return -1;
+    return 0;
+}
+
+static int check_vfs_boundary(uint32_t vfs, const char* valid_path) {
+    const uintptr_t unmapped = 0x30000000ULL;
+    const uintptr_t kernel = 0x40000000ULL;
+    char unterminated_path[512];
+    for (size_t i = 0; i < sizeof(unterminated_path); i++) {
+        unterminated_path[i] = 'x';
+    }
+
+    if (vfs == 0 || vfs == (uint32_t)-1) return -1;
+    if (sys_rpc(vfs, VFS_RPC_OPEN, unmapped, 0) != (uint64_t)-1
+        || sys_rpc(vfs, VFS_RPC_OPEN, kernel, 0) != (uint64_t)-1
+        || sys_rpc(vfs, VFS_RPC_OPEN,
+                   (uint64_t)(uintptr_t)unterminated_path, 0) != (uint64_t)-1
+        || sys_rpc5(vfs, VFS_RPC_LIST, unmapped, 64, 0) != (uint64_t)-1
+        || sys_rpc5(vfs, VFS_RPC_LIST,
+                    (uint64_t)(uintptr_t)g_read_only_output, 64, 0) != (uint64_t)-1
+        || sys_rpc5(vfs, VFS_RPC_LIST,
+                    (uint64_t)(uintptr_t)g_vfs_list_output,
+                    sizeof(g_vfs_list_output), unmapped) != (uint64_t)-1) {
+        return -1;
+    }
+
+    uint64_t opened = sys_rpc(vfs, VFS_RPC_OPEN,
+                              (uint64_t)(uintptr_t)valid_path, 0);
+    uint64_t listed = sys_rpc5(vfs, VFS_RPC_LIST,
+                               (uint64_t)(uintptr_t)g_vfs_list_output,
+                               sizeof(g_vfs_list_output), 0);
+    if (opened == 0 || opened == (uint64_t)-1
+        || listed == 0 || listed == (uint64_t)-1) {
+        return -1;
+    }
     return 0;
 }
 
@@ -150,6 +185,15 @@ void main(void) {
     uint32_t vfs = sys_ns_lookup("vfs");
     uint32_t kmsg = sys_ns_lookup("kmsg");
 
+    if (check_vfs_boundary(ramfs, "etc/hello.txt") < 0
+        || check_vfs_boundary(fat32, "test.txt") < 0
+        || check_vfs_boundary(ext4, "test.txt") < 0
+        || check_vfs_boundary(nevfs, "etc/passwd") < 0
+        || check_vfs_boundary(vfs, "/etc/passwd") < 0) {
+        neva_println("USER_ACCESS_TEST: FAIL VFS path/list boundary");
+        failed++;
+    }
+
     uint32_t ram_file = (uint32_t)sys_rpc(ramfs, VFS_RPC_OPEN,
                                            (uint64_t)(uintptr_t)"etc/hello.txt", 0);
     uint32_t fat_file = (uint32_t)sys_rpc(fat32, VFS_RPC_OPEN,
@@ -190,6 +234,31 @@ void main(void) {
                    (uint64_t)(uintptr_t)valid_write, sizeof(valid_write) - 1) != 4
         || sys_rpc(write_file, FILE_RPC_SIZE, 0, 0) != 8) {
         neva_println("USER_ACCESS_TEST: FAIL file write boundary");
+        failed++;
+    }
+
+    if (sys_rpc(vfs, VFS_RPC_CREATE, (uint64_t)(uintptr_t)unmapped, 0) != (uint64_t)-1
+        || sys_rpc(vfs, VFS_RPC_UNLINK, (uint64_t)(uintptr_t)unmapped, 0) != (uint64_t)-1
+        || sys_rpc(vfs, VFS_RPC_MKDIR, (uint64_t)(uintptr_t)unmapped, 0) != (uint64_t)-1
+        || sys_rpc(vfs, VFS_RPC_RMDIR, (uint64_t)(uintptr_t)unmapped, 0) != (uint64_t)-1
+        || sys_rpc(vfs, VFS_RPC_RENAME,
+                   (uint64_t)(uintptr_t)"/tmp/user-access.tmp",
+                   (uint64_t)(uintptr_t)unmapped) != (uint64_t)-1
+        || sys_rpc(vfs, VFS_RPC_LINK,
+                   (uint64_t)(uintptr_t)"/tmp/user-access.tmp",
+                   (uint64_t)(uintptr_t)unmapped) != (uint64_t)-1
+        || sys_rpc(vfs, VFS_RPC_LINK,
+                   (uint64_t)(uintptr_t)"/tmp/user-access.tmp",
+                   (uint64_t)(uintptr_t)"/tmp/user-access.link") != 0
+        || sys_rpc(vfs, VFS_RPC_UNLINK,
+                   (uint64_t)(uintptr_t)"/tmp/user-access.link", 0) != 0
+        || sys_rpc(vfs, VFS_RPC_UNLINK,
+                   (uint64_t)(uintptr_t)"/tmp/user-access.tmp", 0) != 0
+        || sys_rpc(vfs, VFS_RPC_MKDIR,
+                   (uint64_t)(uintptr_t)"/tmp/user-access.dir", 0) != 0
+        || sys_rpc(vfs, VFS_RPC_RMDIR,
+                   (uint64_t)(uintptr_t)"/tmp/user-access.dir", 0) != 0) {
+        neva_println("USER_ACCESS_TEST: FAIL VFS mutation boundary");
         failed++;
     }
 

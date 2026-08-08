@@ -2,6 +2,7 @@
 #include "handle.h"
 #include "nameserver.h"
 #include "object.h"
+#include "vfs_user_access.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -34,7 +35,7 @@ typedef struct {
 
 // --- RPC Dispatch ---
 
-static uint64_t devfs_rpc(NevaObject* self, const NevaMessage* msg) {
+static uint64_t devfs_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
     DevVfs* dv = (DevVfs*)self;
 
     switch (msg->method) {
@@ -84,6 +85,10 @@ static uint64_t devfs_rpc(NevaObject* self, const NevaMessage* msg) {
     }
 
     return (uint64_t)-1;
+}
+
+static uint64_t devfs_rpc(NevaObject* self, const NevaMessage* msg) {
+    return vfs_dispatch_with_user_copy(self, msg, devfs_rpc_trusted);
 }
 
 // --- VTable ---

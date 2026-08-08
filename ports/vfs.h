@@ -6,6 +6,8 @@
 #include "object.h"
 
 #define FILE_RPC_IO_MAX 4096U
+#define VFS_RPC_LIST_MAX 4096U
+#define VFS_RPC_PATH_MAX 512U
 
 // --- The File Object Contract ---
 typedef struct IFile IFile;

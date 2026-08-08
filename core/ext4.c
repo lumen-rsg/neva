@@ -14,6 +14,7 @@
 #include "pmm.h"
 #include "mmu.h"
 #include "user_access.h"
+#include "vfs_user_access.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -1145,7 +1146,7 @@ static const IFileVTable ext4_file_vtable = {
 // Volume Operations (IVfs)
 // ============================================================================
 
-static uint64_t ext4_volume_rpc(NevaObject* self, const NevaMessage* msg) {
+static uint64_t ext4_volume_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
     Ext4Volume* vol = (Ext4Volume*)self;
 
     if (msg->method == VFS_RPC_OPEN) {
@@ -1209,6 +1210,10 @@ static uint64_t ext4_volume_rpc(NevaObject* self, const NevaMessage* msg) {
     }
 
     return 0;
+}
+
+static uint64_t ext4_volume_rpc(NevaObject* self, const NevaMessage* msg) {
+    return vfs_dispatch_with_user_copy(self, msg, ext4_volume_rpc_trusted);
 }
 
 static const IVfsVTable ext4_volume_vtable = {

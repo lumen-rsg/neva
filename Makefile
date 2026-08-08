@@ -35,7 +35,7 @@ HOST_CC ?= cc
 HOST_TEST_BUILD = $(BUILD_DIR)/host-tests
 
 # --- Kernel Source Files ---
-SRCS_C   = core/kmain.c core/handle.c core/trap.c core/ipc_console.c adapters/arm64_pl011_uart.c core/scheduler.c core/ramfs.c core/mountvfs.c core/lib.c core/memory.c core/system.c core/block.c core/fat32.c core/ext4.c core/nevfs.c adapters/arm64_gicv3.c adapters/arm64_generic_timer.c core/pmm.c core/mmu.c core/user_access.c core/elf.c adapters/virtio_mmio.c adapters/arm64_virtio_blk.c adapters/arm64_virtio_gpu.c adapters/arm64_virtio_input.c adapters/arm64_fb_console.c adapters/arm64_multi_console.c adapters/arm64_virtio_console.c adapters/arm64_virtio_net.c core/nameserver.c core/irq.c core/driver.c core/dtb.c core/stack_protector.c core/signal.c core/spinlock.c core/cpulocal.c core/prng.c core/kmsg.c core/kmsg_file.c core/devfs.c core/procfs.c core/shm.c adapters/arm64_fbdev.c
+SRCS_C   = core/kmain.c core/handle.c core/trap.c core/ipc_console.c adapters/arm64_pl011_uart.c core/scheduler.c core/ramfs.c core/mountvfs.c core/vfs_user_access.c core/lib.c core/memory.c core/system.c core/block.c core/fat32.c core/ext4.c core/nevfs.c adapters/arm64_gicv3.c adapters/arm64_generic_timer.c core/pmm.c core/mmu.c core/user_access.c core/elf.c adapters/virtio_mmio.c adapters/arm64_virtio_blk.c adapters/arm64_virtio_gpu.c adapters/arm64_virtio_input.c adapters/arm64_fb_console.c adapters/arm64_multi_console.c adapters/arm64_virtio_console.c adapters/arm64_virtio_net.c core/nameserver.c core/irq.c core/driver.c core/dtb.c core/stack_protector.c core/signal.c core/spinlock.c core/cpulocal.c core/prng.c core/kmsg.c core/kmsg_file.c core/devfs.c core/procfs.c core/shm.c adapters/arm64_fbdev.c
 SRCS_ASM = boot/boot.S boot/vectors.S
 
 # --- User Apps ---
