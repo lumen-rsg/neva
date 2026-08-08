@@ -179,6 +179,6 @@ def create_fat32_image(output_path, size_mb=1):
 
 
 if __name__ == '__main__':
-    output = sys.argv[1] if len(sys.argv) > 1 else 'build/disk.img'
+    output = sys.argv[1] if len(sys.argv) > 1 else 'build-meson/disk.img'
     size = int(sys.argv[2]) if len(sys.argv) > 2 else 1
     create_fat32_image(output, size)

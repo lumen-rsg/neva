@@ -167,7 +167,7 @@ of hardcoding handle numbers.
 ### Language & Compiler
 
 - **Standard**: C23 (`-std=c2x`) with ARM64 assembly (GNU AS).
-- **Compiler**: `aarch64-elf-gcc` (freestanding, no stdlib).
+- **Compiler**: `aarch64-none-elf-gcc` (freestanding, no stdlib).
 - **Flags**: `-Wall -Wextra -Wpedantic -Werror` — zero warnings allowed.
 - **FPU**: Disabled (`-mgeneral-regs-only`). No floating-point in kernel.
 
@@ -313,22 +313,33 @@ per-interface, defined as typed enums in port headers. Userspace mirrors these a
 
 ### Prerequisites
 
-- `aarch64-elf-gcc` (via Homebrew: `brew install aarch64-elf-gcc`)
+- Meson 1.3 or newer and Ninja
+- `aarch64-none-elf-gcc` (the setup helper also discovers the pinned user-local Arm GNU toolchain)
 - QEMU: `qemu-system-aarch64`
 
-### Targets
+### Configure, Build, and Run
 
 ```bash
-make          # Build → build/neva.elf
-make clean    # Remove build/
-make run      # Build + run in QEMU (nographic)
-make debug    # Clean build with LOG_LEVEL=0 + QEMU verbose logging
+python3 tools/setup_meson.py             # Configure → build-meson/
+meson compile -C build-meson             # Build kernel, apps, and filesystem images
+meson test -C build-meson --print-errorlogs  # Run native host tests
+meson compile -C build-meson run         # Build + run in QEMU (4 CPUs, nographic)
+meson compile -C build-meson run-smp1    # Build + run with one CPU
+meson compile -C build-meson run-gui     # Build + run with virtio GPU/input
+meson compile -C build-meson debug       # Verbose kernel/QEMU debug run
+meson compile -C build-meson fault-access-test  # Fault-recovery integration test
+meson compile -C build-meson qemu-test   # Automated UART/QEMU regression suite
 ```
+
+Set `ARM_GNU_ROOT` or `CROSS_COMPILE` before running the setup helper to select a
+different bare-metal toolchain. Meson options can follow `--`, for example:
+`python3 tools/setup_meson.py build-debug -- -Dkernel_log_level=0`.
 
 ### Adding New Source Files
 
 1. Create the `.c` file in the appropriate directory (`core/`, `adapters/`, etc.).
-2. Add the path to `SRCS_C` in the `Makefile`.
+2. Add the path to `kernel_sources` in the root `meson.build`, or to `app_names` in
+   `apps/meson.build` for a userspace application.
 3. If it defines a public interface, create a header in `ports/`.
 4. Include paths are already configured for `ports/`, `core/`, `adapters/`.
 

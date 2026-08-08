@@ -7,7 +7,9 @@ set -e
 cd "$(dirname "$0")/.."
 
 # Build everything
-make nevfs.img 2>&1 | tail -5
+NEVA_BUILD_DIR="${NEVA_BUILD_DIR:-build-meson}"
+python3 tools/setup_meson.py "$NEVA_BUILD_DIR"
+meson compile -C "$NEVA_BUILD_DIR"
 
 echo "=== Starting QEMU for TCC test ==="
 
@@ -19,10 +21,10 @@ mkfifo "$PIPE"
 # Start QEMU, reading input from pipe, capturing output
 timeout 120 qemu-system-aarch64 \
     -M virt,gic-version=3 -cpu cortex-a72 -smp 1 -nographic \
-    -kernel build/neva.elf \
-    -drive file=build/disk.img,format=raw,if=none,id=hd0 -device virtio-blk-device,drive=hd0 \
-    -drive file=build/ext4.img,format=raw,if=none,id=hd1 -device virtio-blk-device,drive=hd1 \
-    -drive file=build/nevfs.img,format=raw,if=none,id=hd2 -device virtio-blk-device,drive=hd2 \
+    -kernel "$NEVA_BUILD_DIR/neva.elf" \
+    -drive file="$NEVA_BUILD_DIR/disk.img",format=raw,if=none,id=hd0 -device virtio-blk-device,drive=hd0 \
+    -drive file="$NEVA_BUILD_DIR/ext4.img",format=raw,if=none,id=hd1 -device virtio-blk-device,drive=hd1 \
+    -drive file="$NEVA_BUILD_DIR/nevfs.img",format=raw,if=none,id=hd2 -device virtio-blk-device,drive=hd2 \
     -netdev user,id=net0 -device virtio-net-device,netdev=net0 \
     < "$PIPE" 2>&1 | tee "$TMPDIR/qemu_output.log" &
 QEMU_PID=$!
@@ -52,7 +54,7 @@ send_line "ls -l /tmp/hello" 3
 send_line "/tmp/hello" 5
 
 # Check exit code
-send_line "echo $?" 3
+send_line 'echo $?' 3
 
 # Exit
 send_line "exit" 2

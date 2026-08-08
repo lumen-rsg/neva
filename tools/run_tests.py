@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
 """Quick QEMU test runner for Neva OS."""
 
+from pathlib import Path
 import subprocess, time, os, sys, select
 
 os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+build_dir = Path(
+    sys.argv[1] if len(sys.argv) > 1
+    else os.environ.get('NEVA_BUILD_DIR', 'build-meson')
+).resolve()
 
 proc = subprocess.Popen(
     ['qemu-system-aarch64', '-M', 'virt,gic-version=3', '-cpu', 'cortex-a72',
-     '-nographic', '-kernel', 'build/neva.elf',
-     '-drive', 'file=build/disk.img,format=raw,if=none,id=hd0',
+     '-nographic', '-kernel', str(build_dir / 'neva.elf'),
+     '-drive', f'file={build_dir / "disk.img"},format=raw,if=none,id=hd0',
      '-device', 'virtio-blk-device,drive=hd0',
-     '-drive', 'file=build/ext4.img,format=raw,if=none,id=hd1',
-     '-device', 'virtio-blk-device,drive=hd1'],
+     '-drive', f'file={build_dir / "ext4.img"},format=raw,if=none,id=hd1',
+     '-device', 'virtio-blk-device,drive=hd1',
+     '-drive', f'file={build_dir / "nevfs.img"},format=raw,if=none,id=hd2',
+     '-device', 'virtio-blk-device,drive=hd2'],
     stdin=subprocess.PIPE,
     stdout=subprocess.PIPE,
     stderr=subprocess.STDOUT,
@@ -73,7 +80,7 @@ def send(cmd):
 
 # Wait for shell prompt
 print("--- Waiting for boot ---", flush=True)
-if not read_until(b'nsh> ', 30):
+if not read_until(b'# ', 30):
     print("BOOT FAILED!")
     proc.kill()
     sys.exit(1)
@@ -82,25 +89,25 @@ print("\n--- Running tests ---", flush=True)
 
 # (command, expected, wait_seconds)
 tests = [
-    ('help',                      b'Commands:',           2),
-    ('cat /etc/hello.txt',        b'Hello from Neva!',    2),
+    ('help',                      b'Built-ins:',          2),
+    ('cat /boot/etc/hello.txt',   b'Hello from Neva!',    2),
     ('cat test.txt',              b'Hello from',          2),
-    ('run sysinfo',               b'Hello from sysinfo',  4),
-    ('run echo hello world',      b'hello world',         4),
+    ('sysinfo',                   b'Hello from sysinfo',  4),
+    ('echo hello world',          b'hello world',         4),
     ('ps',                        b'PID',                 3),
     ('meminfo',                   b'Heap:',               3),
-    ('run test',                  b'0 failed',            10),
-    ('cp /etc/hello.txt COPY.TXT',b'bytes copied',        6),
+    ('test',                      b'0 failed',            10),
+    ('cp /boot/etc/hello.txt COPY.TXT', b'bytes copied',  6),
     ('cat COPY.TXT',              b'Hello from Neva!',    3),
     ('rm COPY.TXT',               b'deleted',             6),
-    ('run test_signal',           b'SIGNAL_TEST: PASS',   5),
-    ('run test_sigsegv',          b'SIGSEGV_TEST: PASS',  5),
-    ('run test_sigkill',          b'SIGKILL_TEST: PASS',  4),
-    ('run test_sleep',            b'SLEEP_TEST: PASS',    5),
-    ('run test_fault',            b'About to fault',      4),
-    ('run test_isolation',        b'ISOLATION_TEST: PASS', 6),
-    ('run test_fork',             b'FORK_TEST: PASS',     8),
-    ('run test_exec',             b'EXEC_TEST',           8),
+    ('test_signal',               b'SIGNAL_TEST: PASS',   5),
+    ('test_sigsegv',              b'SIGSEGV_TEST: PASS',  5),
+    ('test_sigkill',              b'SIGKILL_TEST: PASS',  4),
+    ('test_sleep',                b'SLEEP_TEST: PASS',    5),
+    ('test_fault',                b'About to fault',      4),
+    ('test_isolation',            b'ISOLATION_TEST: PASS', 6),
+    ('test_fork',                 b'FORK_TEST: PASS',     8),
+    ('test_exec',                 b'EXEC_TEST',           8),
 ]
 
 passed = 0

@@ -12,7 +12,7 @@ MARKER = b"FAULT_ACCESS_TEST: PASS"
 
 
 def main() -> int:
-    kernel = sys.argv[1] if len(sys.argv) > 1 else "build/fault-access/neva.elf"
+    kernel = sys.argv[1] if len(sys.argv) > 1 else "build-meson/neva-fault-access.elf"
     process = subprocess.Popen(
         [
             "qemu-system-aarch64",

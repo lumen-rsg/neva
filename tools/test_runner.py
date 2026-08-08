@@ -5,31 +5,42 @@ Neva OS Automated Test Runner
 Builds the kernel, launches QEMU, and validates UART output
 against expected test results for all 9 roadmap phases.
 
-Usage: python3 tools/test_runner.py
+Usage: python3 tools/test_runner.py [build-directory] [--skip-build]
 """
 
+import os
+from pathlib import Path
+import select
 import subprocess
 import sys
 import time
-import os
 
 # ============================================================================
 # Configuration
 # ============================================================================
 
-QEMU_CMD = [
-    'qemu-system-aarch64',
-    '-M', 'virt,gic-version=3',
-    '-cpu', 'cortex-a72',
-    '-nographic',
-    '-kernel', 'build/neva.elf',
-    '-drive', 'file=build/disk.img,if=none,id=hd0',
-    '-device', 'virtio-blk-device,drive=hd0',
-    '-drive', 'file=build/ext4.img,if=none,id=hd1',
-    '-device', 'virtio-blk-device,drive=hd1',
-]
+SOURCE_DIR = Path(__file__).resolve().parent.parent
+POSITIONAL_ARGS = [arg for arg in sys.argv[1:] if not arg.startswith('--')]
+BUILD_DIR = Path(POSITIONAL_ARGS[0] if POSITIONAL_ARGS else "build-meson").resolve()
+SKIP_BUILD = '--skip-build' in sys.argv[1:]
 
-PROMPT = b'neva> '
+
+def qemu_command():
+    return [
+        'qemu-system-aarch64',
+        '-M', 'virt,gic-version=3',
+        '-cpu', 'cortex-a72',
+        '-nographic',
+        '-kernel', str(BUILD_DIR / 'neva.elf'),
+        '-drive', f'file={BUILD_DIR / "disk.img"},format=raw,if=none,id=hd0',
+        '-device', 'virtio-blk-device,drive=hd0',
+        '-drive', f'file={BUILD_DIR / "ext4.img"},format=raw,if=none,id=hd1',
+        '-device', 'virtio-blk-device,drive=hd1',
+        '-drive', f'file={BUILD_DIR / "nevfs.img"},format=raw,if=none,id=hd2',
+        '-device', 'virtio-blk-device,drive=hd2',
+    ]
+
+PROMPT = b'# '
 TIMEOUT_PER_CMD = 10  # seconds to wait for each command response
 TOTAL_TIMEOUT = 120   # seconds for the entire test run
 
@@ -40,19 +51,19 @@ TOTAL_TIMEOUT = 120   # seconds for the entire test run
 # Each test: (command, list_of_expected_substrings, test_name)
 TESTS = [
     # Phase 7: Userspace
-    ('help', [b'Commands:'], 'help'),
+    ('help', [b'Built-ins:'], 'help'),
 
     # Phase 4: ramfs file read
-    ('cat /etc/hello.txt', [b'Hello from Neva!'], 'cat_hello_txt'),
+    ('cat /boot/etc/hello.txt', [b'Hello from Neva!'], 'cat_hello_txt'),
 
     # Phase 4/9: disk file read
     ('cat test.txt', [b'Hello from'], 'cat_test_txt'),
 
     # Phase 3: ELF loader
-    ('run sysinfo', [b'Hello from sysinfo (ELF)!'], 'run_sysinfo'),
+    ('sysinfo', [b'Hello from sysinfo (ELF)!'], 'run_sysinfo'),
 
     # Phase 8: argv passing
-    ('run echo hello world', [b'hello world'], 'echo_argv'),
+    ('echo hello world', [b'hello world'], 'echo_argv'),
 
     # Phase 1: thread states
     ('ps', [b'PID'], 'ps'),
@@ -61,7 +72,7 @@ TESTS = [
     ('meminfo', [b'Heap:', b'Pages:'], 'meminfo'),
 
     # Phase 3/5/6/8: unified self-test
-    ('run test', [
+    ('test', [
         b'GETPID ... PASS',
         b'SBRK_BASIC ... PASS',
         b'SBRK_LIMIT ... PASS',
@@ -77,35 +88,35 @@ TESTS = [
     ], 'self_test'),
 
     # Phase 8: signal delivery
-    ('run test_signal', [b'SIGNAL_TEST: PASS'], 'signal_test'),
+    ('test_signal', [b'SIGNAL_TEST: PASS'], 'signal_test'),
 
     # Phase 8: SIGSEGV recovery
-    ('run test_sigsegv', [b'SIGSEGV_TEST: PASS'], 'sigsegv_test'),
+    ('test_sigsegv', [b'SIGSEGV_TEST: PASS'], 'sigsegv_test'),
 
     # Phase 8: SIGKILL uncatchable
-    ('run test_sigkill', [b'SIGKILL_TEST: PASS'], 'sigkill_test'),
+    ('test_sigkill', [b'SIGKILL_TEST: PASS'], 'sigkill_test'),
 
     # Phase 6: sleep
-    ('run test_sleep', [b'SLEEP_TEST: PASS'], 'sleep_test'),
+    ('test_sleep', [b'SLEEP_TEST: PASS'], 'sleep_test'),
 
     # Phase 2: exception handling (fault kills process, shell continues)
-    ('run test_fault', [b'About to fault...'], 'fault_test'),
+    ('test_fault', [b'About to fault...'], 'fault_test'),
 
     # Phase 2/9: address space isolation
-    ('run test_isolation', [b'ISOLATION_TEST: PASS'], 'isolation_test'),
+    ('test_isolation', [b'ISOLATION_TEST: PASS'], 'isolation_test'),
 ]
 
 # Boot log checks (phase verification via kernel messages)
 BOOT_CHECKS = [
-    (b'Hexagonal Core Online.', 'Phase 1: kernel init'),
+    (b'booting neva microkernel', 'Phase 1: kernel init'),
     (b'MMU: Enabled', 'Phase 2: MMU enabled'),
-    (b'GICv3 Initialized', 'Phase 6: GICv3'),
-    (b'Generic Timer Initialized', 'Phase 1: timer'),
+    (b'GICv3 initialized', 'Phase 6: GICv3'),
+    (b'generic timer initialized', 'Phase 1: timer'),
     (b'virtio-blk: device found', 'Phase 4: virtio-blk'),
-    (b'FAT32: mounted', 'Phase 4: FAT32'),
+    (b'fat32: mounted', 'Phase 4: FAT32'),
     (b'ext4: mounted', 'Phase 9: ext4'),
-    (b'Nameserver: initialized', 'Phase 5: nameserver'),
-    (b'Spawning init', 'Phase 7: init spawn'),
+    (b'nameserver: initialized', 'Phase 5: nameserver'),
+    (b'init: service manager starting', 'Phase 7: init spawn'),
 ]
 
 
@@ -120,26 +131,28 @@ class QemuSession:
 
     def start(self):
         self.proc = subprocess.Popen(
-            QEMU_CMD,
+            qemu_command(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
         self.output = b''
 
-    def read_until(self, marker, timeout=TIMEOUT_PER_CMD):
+    def read_until(self, marker, timeout=TIMEOUT_PER_CMD, start_offset=0):
         """Read from QEMU stdout until marker is found or timeout."""
         start = time.time()
         while time.time() - start < timeout:
             if self.proc.stdout is None:
                 break
-            chunk = self.proc.stdout.read(1)
-            if chunk:
+            remaining = timeout - (time.time() - start)
+            ready, _, _ = select.select([self.proc.stdout], [], [], min(remaining, 0.5))
+            if ready:
+                chunk = os.read(self.proc.stdout.fileno(), 4096)
+                if not chunk:
+                    break
                 self.output += chunk
-                if marker in self.output:
-                    return True
-            else:
-                break
+            if marker in self.output[start_offset:]:
+                return True
         return False
 
     def send(self, cmd):
@@ -172,30 +185,27 @@ def run_tests():
     results = []
 
     # Build
-    print("=== Building Neva kernel ===")
-    build = subprocess.run(
-        ['make', 'clean'],
-        capture_output=True, text=True,
-    )
-    build = subprocess.run(
-        ['make'],
-        capture_output=True, text=True,
-    )
-    if build.returncode != 0:
-        print("BUILD FAILED:")
-        print(build.stdout)
-        print(build.stderr)
-        return 1
-    print("Build succeeded.")
-
-    # Generate disk images
-    for img_cmd in [['make', 'disk.img'], ['make', 'ext4.img']]:
-        r = subprocess.run(img_cmd, capture_output=True, text=True)
-        if r.returncode != 0:
-            print(f"Image generation failed: {' '.join(img_cmd)}")
-            print(r.stdout)
-            print(r.stderr)
+    if not SKIP_BUILD:
+        print("=== Building Neva kernel ===")
+        setup = subprocess.run(
+            [sys.executable, str(SOURCE_DIR / 'tools/setup_meson.py'), str(BUILD_DIR)],
+            capture_output=True, text=True,
+        )
+        if setup.returncode != 0:
+            print("CONFIGURATION FAILED:")
+            print(setup.stdout)
+            print(setup.stderr)
             return 1
+        build = subprocess.run(
+            ['meson', 'compile', '-C', str(BUILD_DIR)],
+            capture_output=True, text=True,
+        )
+        if build.returncode != 0:
+            print("BUILD FAILED:")
+            print(build.stdout)
+            print(build.stderr)
+            return 1
+        print("Build succeeded.")
 
     # Launch QEMU
     print("\n=== Launching QEMU ===")
@@ -203,7 +213,7 @@ def run_tests():
         session.start()
     except FileNotFoundError:
         print("ERROR: qemu-system-aarch64 not found. Install with:")
-        print("  brew install qemu")
+        print("  sudo dnf install qemu-system-aarch64-core")
         return 1
 
     # Wait for shell prompt (boot complete)
@@ -231,17 +241,22 @@ def run_tests():
         if len(session.output) > 16384:
             session.output = session.output[-4096:]
 
+        command_start = len(session.output)
         session.send(cmd)
 
         # Wait for the prompt to return
-        if not session.read_until(PROMPT, timeout=TIMEOUT_PER_CMD):
+        if not session.read_until(
+            PROMPT,
+            timeout=TIMEOUT_PER_CMD,
+            start_offset=command_start,
+        ):
             print(f"  [FAIL] {test_name}: timed out waiting for prompt after '{cmd}'")
             failed += 1
             results.append((test_name, False, "timeout"))
             continue
 
         # Get output for this command
-        cmd_output = session.get_output_since(PROMPT)
+        cmd_output = session.output[command_start:]
 
         # Check all expectations
         all_pass = True
@@ -265,9 +280,10 @@ def run_tests():
     ipc_parent_pid = None
 
     # Launch parent (it will print its PID)
-    session.send('run ipc_parent')
+    ipc_start = len(session.output)
+    session.send('ipc_parent')
     # Read until we see "waiting for message" or prompt
-    if not session.read_until(b'waiting for message', timeout=5):
+    if not session.read_until(b'waiting for message', timeout=5, start_offset=ipc_start):
         print("  [FAIL] ipc: parent did not start listening")
         failed += 1
     else:
@@ -302,5 +318,5 @@ def run_tests():
 
 
 if __name__ == '__main__':
-    os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    os.chdir(SOURCE_DIR)
     sys.exit(run_tests())

@@ -1,0 +1,8 @@
+option(
+    'kernel_log_level',
+    type: 'integer',
+    min: 0,
+    max: 3,
+    value: 1,
+    description: 'Compile-time kernel log threshold (0=debug, 3=error)',
+)

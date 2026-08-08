@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
+from pathlib import Path
 import subprocess, time, os, select, sys
+
+build_dir = Path(os.environ.get('NEVA_BUILD_DIR', 'build-meson')).resolve()
 
 proc = subprocess.Popen(
     ['qemu-system-aarch64','-M','virt,gic-version=3','-cpu','cortex-a72','-nographic',
-     '-kernel','build/neva.elf',
-     '-drive','file=build/disk.img,format=raw,if=none,id=hd0','-device','virtio-blk-device,drive=hd0',
-     '-drive','file=build/ext4.img,format=raw,if=none,id=hd1','-device','virtio-blk-device,drive=hd1'],
+     '-kernel', str(build_dir / 'neva.elf'),
+     '-drive', f'file={build_dir / "disk.img"},format=raw,if=none,id=hd0','-device','virtio-blk-device,drive=hd0',
+     '-drive', f'file={build_dir / "ext4.img"},format=raw,if=none,id=hd1','-device','virtio-blk-device,drive=hd1',
+     '-drive', f'file={build_dir / "nevfs.img"},format=raw,if=none,id=hd2','-device','virtio-blk-device,drive=hd2'],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
 
 out = b''
@@ -32,20 +36,20 @@ def drain(secs):
             else: break
 
 # Boot
-read_until(b'neva> ', 30)
+read_until(b'# ', 30)
 print("=== BOOT OUTPUT ===", flush=True)
 sys.stdout.buffer.write(out)
 sys.stdout.buffer.flush()
-print("\n=== SENDING: run sysinfo ===", flush=True)
+print("\n=== SENDING: sysinfo ===", flush=True)
 
 out = b''
-proc.stdin.write(b'run sysinfo\n')
+proc.stdin.write(b'sysinfo\n')
 proc.stdin.flush()
 
 # Wait 8 seconds and capture output
 drain(8)
 
-print("=== OUTPUT AFTER run sysinfo ===", flush=True)
+print("=== OUTPUT AFTER sysinfo ===", flush=True)
 sys.stdout.buffer.write(out)
 sys.stdout.buffer.flush()
 print("\n=== DONE ===", flush=True)

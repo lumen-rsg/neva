@@ -439,6 +439,6 @@ def create_ext4_image(output_path, size_mb=1):
 
 
 if __name__ == '__main__':
-    output = sys.argv[1] if len(sys.argv) > 1 else 'build/ext4.img'
+    output = sys.argv[1] if len(sys.argv) > 1 else 'build-meson/ext4.img'
     size = int(sys.argv[2]) if len(sys.argv) > 2 else 1
     create_ext4_image(output, size)

@@ -1,0 +1,259 @@
+project(
+    'neva-microkernel',
+    'c',
+    version: '0.1.0',
+    meson_version: '>=1.3.0',
+    default_options: [
+        'c_std=c2x',
+        'warning_level=1',
+        'b_pie=false',
+        'b_staticpic=false',
+    ],
+)
+
+if not meson.is_cross_build()
+    error('Neva is a bare-metal target. Configure with tools/setup_meson.py.')
+endif
+
+python = find_program('python3')
+cross_cc = find_program('aarch64-none-elf-gcc')
+cross_ld = find_program('aarch64-none-elf-ld')
+cross_ar = find_program('aarch64-none-elf-ar')
+cross_strip = find_program('aarch64-none-elf-strip')
+qemu = find_program('qemu-system-aarch64', required: false)
+
+source_root = meson.project_source_root()
+build_root = meson.project_build_root()
+
+kernel_base_c_args = [
+    '-march=armv8-a',
+    '-ffreestanding',
+    '-nostdlib',
+    '-mgeneral-regs-only',
+    '-Wall',
+    '-Wextra',
+    '-Wpedantic',
+    '-Werror',
+    '-g',
+    '-fstack-protector-strong',
+]
+kernel_c_args = kernel_base_c_args + [
+    '-DLOG_LEVEL=' + get_option('kernel_log_level').to_string(),
+]
+kernel_link_args = [
+    '-nostdlib',
+    '-static',
+    '-T' + source_root / 'linker.ld',
+]
+
+kernel_include_dirs = include_directories('ports', 'core', 'adapters', 'apps')
+
+kernel_sources = files(
+    'boot/boot.S',
+    'boot/vectors.S',
+    'core/kmain.c',
+    'core/handle.c',
+    'core/trap.c',
+    'core/ipc_console.c',
+    'adapters/arm64_pl011_uart.c',
+    'adapters/arm64_fault_access.c',
+    'core/scheduler.c',
+    'core/ramfs.c',
+    'core/mountvfs.c',
+    'core/vfs_user_access.c',
+    'core/lib.c',
+    'core/memory.c',
+    'core/system.c',
+    'core/block.c',
+    'core/block_user_access.c',
+    'core/fat32.c',
+    'core/ext4.c',
+    'core/nevfs.c',
+    'adapters/arm64_gicv3.c',
+    'adapters/arm64_generic_timer.c',
+    'core/pmm.c',
+    'core/mmu.c',
+    'core/user_access.c',
+    'core/elf.c',
+    'adapters/virtio_mmio.c',
+    'adapters/arm64_virtio_blk.c',
+    'adapters/arm64_virtio_gpu.c',
+    'adapters/arm64_virtio_input.c',
+    'adapters/arm64_fb_console.c',
+    'adapters/arm64_multi_console.c',
+    'adapters/arm64_virtio_console.c',
+    'adapters/arm64_virtio_net.c',
+    'core/nameserver.c',
+    'core/irq.c',
+    'core/driver.c',
+    'core/dtb.c',
+    'core/stack_protector.c',
+    'core/signal.c',
+    'core/spinlock.c',
+    'core/cpulocal.c',
+    'core/prng.c',
+    'core/kmsg.c',
+    'core/kmsg_file.c',
+    'core/devfs.c',
+    'core/procfs.c',
+    'core/shm.c',
+    'adapters/arm64_fbdev.c',
+)
+
+subdir('apps')
+
+kernel_sources += bootstrap_elf_headers
+kernel_sources += [ramfs_entries]
+
+kernel = executable(
+    'neva',
+    kernel_sources,
+    name_prefix: '',
+    name_suffix: 'elf',
+    include_directories: kernel_include_dirs,
+    c_args: kernel_c_args,
+    link_args: kernel_link_args,
+    link_depends: files('linker.ld'),
+    install: false,
+)
+
+debug_kernel = executable(
+    'neva-debug',
+    kernel_sources,
+    name_prefix: '',
+    name_suffix: 'elf',
+    include_directories: kernel_include_dirs,
+    c_args: kernel_base_c_args + ['-DLOG_LEVEL=0'],
+    link_args: kernel_link_args,
+    link_depends: files('linker.ld'),
+    build_by_default: false,
+    install: false,
+)
+
+fault_access_kernel = executable(
+    'neva-fault-access',
+    kernel_sources,
+    name_prefix: '',
+    name_suffix: 'elf',
+    include_directories: kernel_include_dirs,
+    c_args: kernel_c_args + ['-DNEVA_FAULT_ACCESS_SELF_TEST'],
+    link_args: kernel_link_args,
+    link_depends: files('linker.ld'),
+    build_by_default: false,
+    install: false,
+)
+
+fat32_image = custom_target(
+    'fat32-image',
+    output: 'disk.img',
+    command: [python, files('tools/mkfat32.py'), '@OUTPUT@'],
+    build_by_default: true,
+)
+
+ext4_image = custom_target(
+    'ext4-image',
+    output: 'ext4.img',
+    command: [python, files('tools/mkext4.py'), '@OUTPUT@'],
+    build_by_default: true,
+)
+
+nevfs_image = custom_target(
+    'nevfs-image',
+    output: 'nevfs.img',
+    command: [
+        python,
+        files('tools/mknevfs.py'),
+        '@OUTPUT@',
+        '8',
+        '--bin-dir', build_root / 'apps',
+        '--apps', ' '.join(app_names),
+        '--populate', source_root / 'tools/tcc_test',
+    ],
+    depends: app_targets + tcc_runtime_targets,
+    build_by_default: true,
+)
+
+subdir('tests/host')
+
+if qemu.found()
+    qemu_runner = files('tools/run_qemu.py')
+    run_target(
+        'run',
+        command: [
+            python, qemu_runner,
+            '--kernel', kernel,
+            '--disk', fat32_image,
+            '--ext4', ext4_image,
+            '--nevfs', nevfs_image,
+            '--smp', '4',
+        ],
+        depends: [kernel, fat32_image, ext4_image, nevfs_image],
+    )
+    run_target(
+        'run-smp1',
+        command: [
+            python, qemu_runner,
+            '--kernel', kernel,
+            '--disk', fat32_image,
+            '--ext4', ext4_image,
+            '--nevfs', nevfs_image,
+            '--smp', '1',
+        ],
+        depends: [kernel, fat32_image, ext4_image, nevfs_image],
+    )
+    run_target(
+        'run-gui',
+        command: [
+            python, qemu_runner,
+            '--kernel', kernel,
+            '--disk', fat32_image,
+            '--ext4', ext4_image,
+            '--nevfs', nevfs_image,
+            '--smp', '4',
+            '--gui',
+        ],
+        depends: [kernel, fat32_image, ext4_image, nevfs_image],
+    )
+    run_target(
+        'debug',
+        command: [
+            python, qemu_runner,
+            '--kernel', debug_kernel,
+            '--disk', fat32_image,
+            '--ext4', ext4_image,
+            '--nevfs', nevfs_image,
+            '--smp', '4',
+            '--debug',
+        ],
+        depends: [debug_kernel, fat32_image, ext4_image, nevfs_image],
+    )
+    run_target(
+        'fault-access-test',
+        command: [
+            python,
+            files('tools/run_fault_access_test.py'),
+            fault_access_kernel,
+        ],
+        depends: fault_access_kernel,
+    )
+    run_target(
+        'qemu-test',
+        command: [
+            python,
+            files('tools/test_runner.py'),
+            build_root,
+            '--skip-build',
+        ],
+        depends: [kernel, fat32_image, ext4_image, nevfs_image],
+    )
+endif
+
+summary(
+    {
+        'Cross compiler': meson.get_compiler('c').get_id(),
+        'Kernel': kernel.full_path(),
+        'Userspace applications': app_names.length(),
+        'QEMU run targets': qemu.found(),
+    },
+    section: 'Neva build',
+)
