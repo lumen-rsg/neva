@@ -147,6 +147,9 @@ int main(void) {
     g_page_1_writable = 0;
     failed += expect(copy_to_rpc(&user_rpc, TEST_PAGE_1, source, sizeof(source)) == -1,
                      "RPC output rejects read-only user range");
+    failed += expect(rpc_range_accessible(&user_rpc, TEST_PAGE_1,
+                                          sizeof(source), 1) == 0,
+                     "RPC range validation rejects read-only output");
     g_page_1_writable = 1;
 
     if (failed != 0) return 1;

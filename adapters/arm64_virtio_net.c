@@ -15,6 +15,7 @@
 #include "nameserver.h"
 #include "handle.h"
 #include "irq.h"
+#include "user_access.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -195,15 +196,42 @@ static uint64_t virtio_net_rpc(NevaObject* self, const NevaMessage* msg) {
     VirtioNetDev* dev = (VirtioNetDev*)self;
 
     switch (msg->method) {
-    case NET_RPC_SEND:
-        return (uint64_t)virtio_net_send(&dev->interface,
-                   (const uint8_t*)(uintptr_t)msg->arg0, (uint32_t)msg->arg1);
-    case NET_RPC_RECV:
-        return (uint64_t)virtio_net_recv(&dev->interface,
-                   (uint8_t*)(uintptr_t)msg->arg0, (uint32_t)msg->arg1);
-    case NET_RPC_GET_MAC:
-        return (uint64_t)virtio_net_get_mac(&dev->interface,
-                   (uint8_t*)(uintptr_t)msg->arg0);
+    case NET_RPC_SEND: {
+        uint32_t len = (uint32_t)msg->arg1;
+        uint8_t packet[VIRTIO_NET_ETH_MAX_MTU];
+        if (len == 0 || len > sizeof(packet)
+            || copy_from_rpc(msg, packet, (uintptr_t)msg->arg0, len) < 0) {
+            return (uint64_t)-1;
+        }
+        return (uint64_t)virtio_net_send(&dev->interface, packet, len);
+    }
+    case NET_RPC_RECV: {
+        uint32_t capacity = (uint32_t)msg->arg1;
+        if (capacity == 0) return 0;
+        if (capacity > VIRTIO_NET_ETH_MAX_MTU) capacity = VIRTIO_NET_ETH_MAX_MTU;
+        if (!rpc_range_accessible(msg, (uintptr_t)msg->arg0, capacity, 1)) {
+            return (uint64_t)-1;
+        }
+
+        uint8_t packet[VIRTIO_NET_ETH_MAX_MTU];
+        int received = virtio_net_recv(&dev->interface, packet, capacity);
+        if (received <= 0) return (uint64_t)received;
+        if (copy_to_rpc(msg, (uintptr_t)msg->arg0, packet, (size_t)received) < 0) {
+            return (uint64_t)-1;
+        }
+        return (uint64_t)received;
+    }
+    case NET_RPC_GET_MAC: {
+        uint8_t mac[6];
+        if (!rpc_range_accessible(msg, (uintptr_t)msg->arg0, sizeof(mac), 1)) {
+            return (uint64_t)-1;
+        }
+        if (virtio_net_get_mac(&dev->interface, mac) < 0
+            || copy_to_rpc(msg, (uintptr_t)msg->arg0, mac, sizeof(mac)) < 0) {
+            return (uint64_t)-1;
+        }
+        return 0;
+    }
     case NET_RPC_GET_STATUS:
         return (uint64_t)virtio_net_get_status(&dev->interface);
     }

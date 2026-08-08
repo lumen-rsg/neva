@@ -39,3 +39,5 @@ int copy_to_rpc(const NevaMessage* msg, uintptr_t destination,
                 const void* kernel_src, size_t size);
 int copy_string_from_rpc(const NevaMessage* msg, char* kernel_dst,
                          size_t dst_size, uintptr_t source);
+int rpc_range_accessible(const NevaMessage* msg, uintptr_t address,
+                         size_t size, int write_access);

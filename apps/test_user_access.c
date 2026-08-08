@@ -95,6 +95,33 @@ void main(void) {
         failed++;
     }
 
+    uint32_t net = sys_ns_lookup("net0");
+    if (net != 0) {
+        uint8_t mac[6];
+        if (sys_rpc(net, NET_RPC_GET_MAC, (uint64_t)mac, 0) != 0
+            || sys_rpc(net, NET_RPC_GET_MAC, (uint64_t)unmapped, 0) != (uint64_t)-1
+            || sys_rpc(net, NET_RPC_GET_MAC,
+                       (uint64_t)g_read_only_output, 0) != (uint64_t)-1
+            || sys_rpc(net, NET_RPC_SEND, (uint64_t)unmapped, 64) != (uint64_t)-1
+            || sys_rpc(net, NET_RPC_RECV, (uint64_t)unmapped, 64) != (uint64_t)-1) {
+            neva_println("USER_ACCESS_TEST: FAIL network buffer boundary");
+            failed++;
+        }
+    }
+
+    uint32_t input = sys_ns_lookup("input0");
+    if (input != 0) {
+        NevaInputEvent event;
+        if (sys_rpc(input, INPUT_RPC_GET_RAW, (uint64_t)&event, 1) == (uint64_t)-1
+            || sys_rpc(input, INPUT_RPC_GET_RAW,
+                       (uint64_t)unmapped, 1) != (uint64_t)-1
+            || sys_rpc(input, INPUT_RPC_GET_RAW,
+                       (uint64_t)g_read_only_output, 1) != (uint64_t)-1) {
+            neva_println("USER_ACCESS_TEST: FAIL input buffer boundary");
+            failed++;
+        }
+    }
+
     uint16_t original_groups[16];
     int original_group_count = neva_getgroups(original_groups, 16);
     if (neva_geteuid() == 0 && original_group_count >= 0) {

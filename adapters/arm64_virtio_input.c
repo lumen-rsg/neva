@@ -8,6 +8,7 @@
 //
 
 #include "input.h"
+#include "user_access.h"
 #include "debug.h"
 #include "virtio_mmio.h"
 #include <stdint.h>
@@ -231,15 +232,25 @@ static uint64_t virtio_input_rpc(NevaObject* self, const NevaMessage* msg) {
     (void)self;
 
     if (msg->method == INPUT_RPC_GET_RAW) {
-        InputEvent* buf = (InputEvent*)(uintptr_t)msg->arg0;
         uint32_t max_events = (uint32_t)msg->arg1;
-        if (!buf || max_events == 0) return 0;
+        if (max_events == 0) return 0;
+        if (max_events > RAW_EVENT_BUF_SIZE) max_events = RAW_EVENT_BUF_SIZE;
+        size_t output_size = (size_t)max_events * sizeof(InputEvent);
+        if (!rpc_range_accessible(msg, (uintptr_t)msg->arg0, output_size, 1)) {
+            return (uint64_t)-1;
+        }
 
+        InputEvent events[RAW_EVENT_BUF_SIZE];
         uint32_t count = 0;
         while (g_raw_head != g_raw_tail && count < max_events) {
-            buf[count] = g_raw_events[g_raw_head];
+            events[count] = g_raw_events[g_raw_head];
             g_raw_head = (g_raw_head + 1) % RAW_EVENT_BUF_SIZE;
             count++;
+        }
+        if (count > 0
+            && copy_to_rpc(msg, (uintptr_t)msg->arg0, events,
+                           (size_t)count * sizeof(InputEvent)) < 0) {
+            return (uint64_t)-1;
         }
         return (uint64_t)count;
     }

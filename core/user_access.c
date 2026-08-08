@@ -151,3 +151,14 @@ int copy_string_from_rpc(const NevaMessage* msg, char* kernel_dst,
     kernel_dst[dst_size - 1] = '\0';
     return -1;
 }
+
+int rpc_range_accessible(const NevaMessage* msg, uintptr_t address,
+                         size_t size, int write_access) {
+    if (!msg) return 0;
+    if (msg->caller) {
+        return user_range_accessible(msg->caller->address_space, address,
+                                     size, write_access);
+    }
+    if (size == 0) return 1;
+    return address != 0 && address + size - 1 >= address;
+}
