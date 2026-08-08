@@ -73,9 +73,14 @@ NevaObject* ipc_console_create(uint32_t server_pid) {
 uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* caller) {
     IpcConsole* ic = (IpcConsole*)obj;
     TrapFrame* frame = (TrapFrame*)frame_ptr;
+    uint32_t server_pid = ic->server_pid;
+    // The trap dispatcher transfers its pinned reference here. Nothing below
+    // needs the proxy after copying its immutable server identity, so release
+    // it before any path can context-switch indefinitely.
+    object_release(obj);
 
     // 1. Find the server thread
-    NevaThread* server = scheduler_find_by_pid(ic->server_pid);
+    NevaThread* server = scheduler_find_by_pid(server_pid);
     if (!server || server->state == THREAD_DEAD) {
         frame->x[0] = (uint64_t)-1;
         return (uint64_t)frame;
@@ -117,7 +122,7 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
     caller->ipc_msg.arg1   = frame->x[3];
     caller->ipc_msg.arg2   = 0;
     caller->ipc_msg.caller = NULL;
-    caller->ipc_peer       = ic->server_pid;
+    caller->ipc_peer       = server_pid;
     caller->ipc_transfer_handle = 0;
 
     caller->ipc_buf_paddr = print_page;

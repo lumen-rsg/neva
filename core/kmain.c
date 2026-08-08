@@ -237,9 +237,10 @@ uint64_t vfs_open_binary(const char* name, void** out_buf, uint32_t* out_size) {
         prefixed[5 + nlen] = '\0';
         NevaMessage pmsg = { .method = VFS_RPC_OPEN, .arg0 = (uint64_t)prefixed };
         for (int i = 0; i < g_vfs_count; i++) {
-            NevaObject* vfs_obj = handle_resolve(g_vfs_handles[i]);
+            NevaObject* vfs_obj = handle_acquire(g_vfs_handles[i]);
             if (!vfs_obj) continue;
             file_h = (neva_handle_t)vfs_obj->vtable->rpc(vfs_obj, &pmsg);
+            object_release(vfs_obj);
             if (file_h != 0) break;
         }
     }
@@ -248,31 +249,42 @@ uint64_t vfs_open_binary(const char* name, void** out_buf, uint32_t* out_size) {
     if (file_h == 0) {
         NevaMessage open_msg = { .method = VFS_RPC_OPEN, .arg0 = (uint64_t)name };
         for (int i = 0; i < g_vfs_count; i++) {
-            NevaObject* vfs_obj = handle_resolve(g_vfs_handles[i]);
+            NevaObject* vfs_obj = handle_acquire(g_vfs_handles[i]);
             if (!vfs_obj) continue;
             file_h = (neva_handle_t)vfs_obj->vtable->rpc(vfs_obj, &open_msg);
+            object_release(vfs_obj);
             if (file_h != 0) break;
         }
     }
 
     if (file_h == 0 || file_h == (neva_handle_t)-1) return (uint64_t)-1;
 
-    NevaObject* file_obj = handle_resolve(file_h);
+    NevaObject* file_obj = handle_acquire(file_h);
     if (!file_obj) {
-        LOG_ERROR_U("vfs_open_binary: handle_resolve failed, handle=", file_h);
+        LOG_ERROR_U("vfs_open_binary: handle_acquire failed, handle=", file_h);
+        handle_release(file_h);
         return (uint64_t)-1;
     }
     NevaMessage size_msg = { .method = FILE_RPC_SIZE, .arg0 = 0 };
     uint32_t file_size = (uint32_t)file_obj->vtable->rpc(file_obj, &size_msg);
-    if (file_size == 0 || file_size > (8 * 1024 * 1024)) return (uint64_t)-1;
+    if (file_size == 0 || file_size > (8 * 1024 * 1024)) {
+        handle_release(file_h);
+        object_release(file_obj);
+        return (uint64_t)-1;
+    }
 
     void* code_mem = kmalloc(file_size);
-    if (!code_mem) return (uint64_t)-1;
+    if (!code_mem) {
+        handle_release(file_h);
+        object_release(file_obj);
+        return (uint64_t)-1;
+    }
     NevaMessage read_msg = { .method = FILE_RPC_READ, .arg0 = (uint64_t)code_mem, .arg1 = file_size };
     file_obj->vtable->rpc(file_obj, &read_msg);
 
     // Release the file handle — don't leak RamFile in the global table
     handle_release(file_h);
+    object_release(file_obj);
 
     *out_buf = code_mem;
     *out_size = file_size;
@@ -355,19 +367,20 @@ static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
     if (console_obj) {
         process_handle_register(t, console_obj, console_rights); // Custom console -> slot 1
     } else {
-        NevaObject* parent_console = current
-            ? process_handle_resolve(current, 1, 0) : NULL;
         uint32_t inherited_rights = HANDLE_RIGHT_ALL;
-        if (parent_console
-            && process_handle_get_rights(current, 1, &inherited_rights) < 0) {
-            return (uint64_t)-1;
-        }
-        process_handle_register(t,
-            parent_console ? parent_console : handle_resolve(1),
-            inherited_rights);
+        NevaObject* parent_console = current
+            ? process_handle_acquire(current, 1, 0, &inherited_rights) : NULL;
+        NevaObject* inherited_console = parent_console
+            ? parent_console : handle_acquire(1);
+        process_handle_register(t, inherited_console, inherited_rights);
+        object_release(inherited_console);
     }
-    process_handle_register(t, handle_resolve(2), HANDLE_RIGHT_ALL);  // VFS -> slot 2
-    process_handle_register(t, handle_resolve(3), HANDLE_RIGHT_ALL);  // System -> slot 3
+    NevaObject* inherited_vfs = handle_acquire(2);
+    process_handle_register(t, inherited_vfs, HANDLE_RIGHT_ALL);  // VFS -> slot 2
+    object_release(inherited_vfs);
+    NevaObject* inherited_system = handle_acquire(3);
+    process_handle_register(t, inherited_system, HANDLE_RIGHT_ALL);  // System -> slot 3
+    object_release(inherited_system);
 
     // Initialize SHM mapping tracking
     for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
@@ -664,8 +677,12 @@ void kmain(uintptr_t dtb_base) {
     ns_init();
     ns_register("console", &g_console->base, HANDLE_RIGHT_ALL, 0);
     ns_register("vfs", &mountvfs->base, HANDLE_RIGHT_ALL, 0);
-    ns_register("ramfs", handle_resolve(ramfs_h), HANDLE_RIGHT_ALL, 0);
-    ns_register("system", handle_resolve(3), HANDLE_RIGHT_ALL, 0);
+    NevaObject* ramfs_service = handle_acquire(ramfs_h);
+    ns_register("ramfs", ramfs_service, HANDLE_RIGHT_ALL, 0);
+    object_release(ramfs_service);
+    NevaObject* system_service = handle_acquire(3);
+    ns_register("system", system_service, HANDLE_RIGHT_ALL, 0);
+    object_release(system_service);
     if (fat_vfs) ns_register("fat32", &fat_vfs->base, HANDLE_RIGHT_ALL, 0);
     if (ext4_vfs) ns_register("ext4", &ext4_vfs->base, HANDLE_RIGHT_ALL, 0);
     if (nevfs_vfs) ns_register("nevfs", &nevfs_vfs->base, HANDLE_RIGHT_ALL, 0);
@@ -678,8 +695,9 @@ void kmain(uintptr_t dtb_base) {
         // For the nameserver entry, we need a stable object. Create one now.
         uint32_t kmsg_h = kmsg_file_open();
         if (kmsg_h) {
-            extern NevaObject* handle_resolve(uint32_t handle);
-            ns_register("kmsg", handle_resolve(kmsg_h), HANDLE_RIGHT_ALL, 0);
+            NevaObject* kmsg_service = handle_acquire(kmsg_h);
+            ns_register("kmsg", kmsg_service, HANDLE_RIGHT_ALL, 0);
+            object_release(kmsg_service);
         }
     }
     LOG_INFO0("nameserver: initialized.\n");

@@ -94,9 +94,10 @@ $(HOST_TEST_BUILD)/user_access_test: core/user_access.c core/block_user_access.c
 	@mkdir -p $(@D)
 	$(HOST_CC) -std=c2x -Wall -Wextra -Wpedantic -Werror -Iports -Icore $^ -o $@
 
-$(HOST_TEST_BUILD)/handle_test: core/handle.c tests/host/handle_test.c
+$(HOST_TEST_BUILD)/handle_test: core/handle.c core/spinlock.c tests/host/handle_test.c
 	@mkdir -p $(@D)
-	$(HOST_CC) -std=c2x -Wall -Wextra -Wpedantic -Werror -Iports -Icore $^ -o $@
+	$(HOST_CC) -std=c2x -Wall -Wextra -Wpedantic -Werror -pthread \
+		-DNEVA_HOST_TEST -Iports -Icore $^ -o $@
 
 # Build kernel (depends on generated app headers for ramfs embedding)
 $(TARGET): $(OBJS)

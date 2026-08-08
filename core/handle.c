@@ -12,6 +12,7 @@
 #include "net.h"
 #include "system.h"
 #include "vfs.h"
+#include "spinlock.h"
 
 #define MAX_HANDLES 1024
 #define PROCESS_HANDLE_SLOT_BITS 5U
@@ -25,6 +26,12 @@
 // Index 0 is reserved for NEVA_INVALID_HANDLE
 static NevaObject* handle_table[MAX_HANDLES] = { 0 };
 static neva_handle_t next_free = 1;
+static SpinLock capability_lock = { 0 };
+
+static void capability_unlock(uint64_t irq_state) {
+    spinlock_release(&capability_lock);
+    spinlock_irq_restore(irq_state);
+}
 
 // Forward declarations for kernel heap
 extern void* kmalloc(size_t size);
@@ -46,7 +53,9 @@ static void process_handle_advance_generation(HandleEntry* entry) {
     entry->generation = (entry->generation + 1U) & PROCESS_HANDLE_GENERATION_MASK;
 }
 
-static HandleEntry* process_handle_entry(NevaThread* t, neva_handle_t handle) {
+// All helpers suffixed with _locked require capability_lock to be held.
+static HandleEntry* process_handle_entry_locked(NevaThread* t,
+                                                 neva_handle_t handle) {
     if (!t || !t->handles || handle == NEVA_INVALID_HANDLE) return NULL;
 
     uint32_t slot = process_handle_slot(handle);
@@ -106,8 +115,8 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
 
 // Insert a CapRef tracking node for a per-process handle slot.
 // The caller must not publish the handle unless this succeeds.
-static int capref_insert(NevaObject* obj, NevaThread* holder,
-                         uint32_t slot, uint32_t rights) {
+static int capref_insert_locked(NevaObject* obj, NevaThread* holder,
+                                uint32_t slot, uint32_t rights) {
     CapRef* ref = (CapRef*)kmalloc(sizeof(CapRef));
     if (!ref) return -1;
     ref->holder = holder;
@@ -119,7 +128,8 @@ static int capref_insert(NevaObject* obj, NevaThread* holder,
 }
 
 // Remove a specific CapRef from the linked list
-static void capref_remove(NevaObject* obj, NevaThread* holder, uint32_t slot) {
+static void capref_remove_locked(NevaObject* obj, NevaThread* holder,
+                                 uint32_t slot) {
     CapRef** pp = &obj->cap_refs;
     while (*pp) {
         CapRef* cur = *pp;
@@ -132,9 +142,7 @@ static void capref_remove(NevaObject* obj, NevaThread* holder, uint32_t slot) {
     }
 }
 
-neva_handle_t handle_register(NevaObject* obj) {
-    if (!obj) return NEVA_INVALID_HANDLE;
-
+static neva_handle_t handle_register_locked(NevaObject* obj) {
     for (uint32_t attempts = 0; attempts < MAX_HANDLES - 1; attempts++) {
         neva_handle_t h = next_free;
         next_free++;
@@ -148,46 +156,84 @@ neva_handle_t handle_register(NevaObject* obj) {
     return NEVA_INVALID_HANDLE;
 }
 
+static NevaObject* object_drop_locked(NevaObject* obj) {
+    if (!obj || obj->ref_count == 0) return NULL;
+    obj->ref_count--;
+    return obj->ref_count == 0 && obj->vtable && obj->vtable->destroy
+        ? obj : NULL;
+}
+
+static void object_destroy(NevaObject* obj) {
+    if (obj) obj->vtable->destroy(obj);
+}
+
+neva_handle_t handle_register(NevaObject* obj) {
+    if (!obj) return NEVA_INVALID_HANDLE;
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    neva_handle_t handle = handle_register_locked(obj);
+    capability_unlock(irq_state);
+    return handle;
+}
+
 neva_handle_t handle_register_owned(NevaObject* obj) {
     neva_handle_t h = handle_register(obj);
-    if (h == NEVA_INVALID_HANDLE && obj && obj->ref_count == 0
-        && obj->vtable && obj->vtable->destroy) {
+    // Owned registration is only for newly constructed, unpublished objects;
+    // the caller transfers that constructor reference even on failure.
+    if (h == NEVA_INVALID_HANDLE && obj && obj->vtable
+        && obj->vtable->destroy) {
         obj->vtable->destroy(obj);
     }
     return h;
 }
 
-NevaObject* handle_resolve(neva_handle_t handle) {
-    if (handle == NEVA_INVALID_HANDLE || handle >= MAX_HANDLES) return 0;
-    return handle_table[handle];
+NevaObject* handle_acquire(neva_handle_t handle) {
+    if (handle == NEVA_INVALID_HANDLE || handle >= MAX_HANDLES) return NULL;
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    NevaObject* obj = handle_table[handle];
+    if (obj) obj->ref_count++;
+    capability_unlock(irq_state);
+    return obj;
+}
+
+NevaObject* object_acquire(NevaObject* obj) {
+    if (!obj) return NULL;
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    obj->ref_count++;
+    capability_unlock(irq_state);
+    return obj;
+}
+
+void object_release(NevaObject* obj) {
+    if (!obj) return;
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    NevaObject* destroy = object_drop_locked(obj);
+    capability_unlock(irq_state);
+    object_destroy(destroy);
 }
 
 void handle_release(neva_handle_t handle) {
     if (handle == NEVA_INVALID_HANDLE || handle >= MAX_HANDLES) return;
-
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
     NevaObject* obj = handle_table[handle];
-    if (obj) {
-        obj->ref_count--;
-        if (obj->ref_count == 0 && obj->vtable && obj->vtable->destroy) {
-            obj->vtable->destroy(obj);
-        }
-        handle_table[handle] = 0;
-    }
+    handle_table[handle] = NULL;
+    NevaObject* destroy = object_drop_locked(obj);
+    capability_unlock(irq_state);
+    object_destroy(destroy);
 }
 
 // Replace the object at an existing handle slot (keeps the same handle number).
 void handle_replace(neva_handle_t handle, NevaObject* obj) {
     if (handle == NEVA_INVALID_HANDLE || handle >= MAX_HANDLES || !obj) return;
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
     NevaObject* old = handle_table[handle];
-    if (old == obj) return;
-    if (old) {
-        old->ref_count--;
-        if (old->ref_count == 0 && old->vtable && old->vtable->destroy) {
-            old->vtable->destroy(old);
-        }
+    NevaObject* destroy = NULL;
+    if (old != obj) {
+        obj->ref_count++;
+        handle_table[handle] = obj;
+        destroy = object_drop_locked(old);
     }
-    handle_table[handle] = obj;
-    obj->ref_count++;
+    capability_unlock(irq_state);
+    object_destroy(destroy);
 }
 
 // ============================================================================
@@ -195,30 +241,33 @@ void handle_replace(neva_handle_t handle, NevaObject* obj) {
 // ============================================================================
 
 int handle_table_init(NevaThread* t) {
+    if (!t) return -1;
     // Allocate handle table: slot 0 = invalid, slots 1..31 available
-    t->handles = (HandleEntry*)kmalloc(PROCESS_MAX_HANDLES * sizeof(HandleEntry));
-    if (!t->handles) return -1;
+    HandleEntry* handles = (HandleEntry*)kmalloc(
+        PROCESS_MAX_HANDLES * sizeof(HandleEntry));
+    if (!handles) return -1;
 
     // Zero all slots
     for (int i = 0; i < PROCESS_MAX_HANDLES; i++) {
-        t->handles[i].obj = NULL;
-        t->handles[i].rights = 0;
-        t->handles[i].generation = 0;
+        handles[i].obj = NULL;
+        handles[i].rights = 0;
+        handles[i].generation = 0;
     }
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    t->handles = handles;
     t->handle_count = 1; // Slot 0 is reserved (invalid)
+    capability_unlock(irq_state);
     return 0;
 }
 
-neva_handle_t process_handle_register(NevaThread* t, NevaObject* obj, uint32_t rights) {
-    if (!obj) return NEVA_INVALID_HANDLE;
-
-    // Kernel thread: use global table (no rights tracking)
-    if (!t || !t->handles) return handle_register(obj);
-
+static neva_handle_t process_handle_register_locked(NevaThread* t,
+                                                     NevaObject* obj,
+                                                     uint32_t rights) {
+    if (!t || !t->handles) return handle_register_locked(obj);
     // Try to recycle a freed slot before bumping handle_count
     for (uint32_t i = 1; i < t->handle_count; i++) {
         if (t->handles[i].obj == NULL) {
-            if (capref_insert(obj, t, i, rights) < 0) {
+            if (capref_insert_locked(obj, t, i, rights) < 0) {
                 return NEVA_INVALID_HANDLE;
             }
             t->handles[i].obj = obj;
@@ -231,7 +280,7 @@ neva_handle_t process_handle_register(NevaThread* t, NevaObject* obj, uint32_t r
     if (t->handle_count >= PROCESS_MAX_HANDLES) return NEVA_INVALID_HANDLE;
 
     neva_handle_t h = t->handle_count;
-    if (capref_insert(obj, t, h, rights) < 0) {
+    if (capref_insert_locked(obj, t, h, rights) < 0) {
         return NEVA_INVALID_HANDLE;
     }
     t->handle_count++;
@@ -241,108 +290,170 @@ neva_handle_t process_handle_register(NevaThread* t, NevaObject* obj, uint32_t r
     return process_handle_encode(h, t->handles[h].generation);
 }
 
-NevaObject* process_handle_resolve(NevaThread* t, neva_handle_t handle, uint32_t required_rights) {
-    // Kernel thread: use global table (no rights check)
-    if (!t || !t->handles) return handle_resolve(handle);
-
-    HandleEntry* entry = process_handle_entry(t, handle);
-    if (!entry || (entry->rights & required_rights) != required_rights) return NULL;
-    return entry->obj;
+neva_handle_t process_handle_register(NevaThread* t, NevaObject* obj,
+                                      uint32_t rights) {
+    if (!obj) return NEVA_INVALID_HANDLE;
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    neva_handle_t handle = process_handle_register_locked(t, obj, rights);
+    capability_unlock(irq_state);
+    return handle;
 }
 
-NevaObject* process_handle_resolve_typed(NevaThread* t,
+NevaObject* process_handle_acquire(NevaThread* t, neva_handle_t handle,
+                                   uint32_t required_rights,
+                                   uint32_t* rights_out) {
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    NevaObject* obj = NULL;
+    uint32_t rights = HANDLE_RIGHT_ALL;
+    if (!t || !t->handles) {
+        if (handle != NEVA_INVALID_HANDLE && handle < MAX_HANDLES) {
+            obj = handle_table[handle];
+        }
+    } else {
+        HandleEntry* entry = process_handle_entry_locked(t, handle);
+        if (entry && (entry->rights & required_rights) == required_rights) {
+            obj = entry->obj;
+            rights = entry->rights;
+        }
+    }
+    if (obj) obj->ref_count++;
+    if (obj && rights_out) *rights_out = rights;
+    capability_unlock(irq_state);
+    return obj;
+}
+
+NevaObject* process_handle_acquire_typed(NevaThread* t,
                                          neva_handle_t handle,
                                          uint32_t required_rights,
-                                         NevaObjectType expected_type) {
-    NevaObject* obj = process_handle_resolve(t, handle, required_rights);
-    return obj && obj->type == expected_type ? obj : NULL;
+                                         NevaObjectType expected_type,
+                                         uint32_t* rights_out) {
+    NevaObject* obj = process_handle_acquire(t, handle, required_rights,
+                                             rights_out);
+    if (obj && obj->type != expected_type) {
+        object_release(obj);
+        return NULL;
+    }
+    return obj;
 }
 
-NevaObject* process_handle_resolve_rpc(NevaThread* t,
+NevaObject* process_handle_acquire_rpc(NevaThread* t,
                                        neva_handle_t handle,
                                        uint32_t method,
                                        uint32_t* rights_out) {
-    HandleEntry* entry = process_handle_entry(t, handle);
-    if (!entry) return NULL;
-
-    uint32_t required = HANDLE_RIGHT_RPC
-        | rpc_method_rights(entry->obj->type, method);
-    if ((entry->rights & required) != required) return NULL;
-    if (rights_out) *rights_out = entry->rights;
-    return entry->obj;
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    HandleEntry* entry = process_handle_entry_locked(t, handle);
+    NevaObject* obj = NULL;
+    if (entry) {
+        uint32_t required = HANDLE_RIGHT_RPC
+            | rpc_method_rights(entry->obj->type, method);
+        if ((entry->rights & required) == required) {
+            obj = entry->obj;
+            obj->ref_count++;
+            if (rights_out) *rights_out = entry->rights;
+        }
+    }
+    capability_unlock(irq_state);
+    return obj;
 }
 
 int process_handle_get_rights(NevaThread* t, neva_handle_t handle,
                               uint32_t* rights_out) {
     if (!rights_out) return -1;
-    HandleEntry* entry = process_handle_entry(t, handle);
-    if (!entry) return -1;
-    *rights_out = entry->rights;
-    return 0;
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    HandleEntry* entry = process_handle_entry_locked(t, handle);
+    int result = -1;
+    if (entry) {
+        *rights_out = entry->rights;
+        result = 0;
+    }
+    capability_unlock(irq_state);
+    return result;
 }
 
 int process_handle_attenuate(NevaThread* t, neva_handle_t handle,
                              uint32_t requested_rights) {
-    HandleEntry* entry = process_handle_entry(t, handle);
-    if (!entry) return -1;
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    HandleEntry* entry = process_handle_entry_locked(t, handle);
+    if (!entry) {
+        capability_unlock(irq_state);
+        return -1;
+    }
 
     uint32_t slot = process_handle_slot(handle);
     entry->rights &= requested_rights;
     for (CapRef* ref = entry->obj->cap_refs; ref; ref = ref->next) {
         if (ref->holder == t && ref->slot == slot) {
             ref->rights = entry->rights;
+            capability_unlock(irq_state);
             return 0;
         }
     }
+    capability_unlock(irq_state);
     return -1;
 }
 
 neva_handle_t process_handle_copy(NevaThread* t, neva_handle_t src, uint32_t attenuated_rights) {
-    HandleEntry* entry = process_handle_entry(t, src);
-    if (!entry) return NEVA_INVALID_HANDLE;
-
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    HandleEntry* entry = process_handle_entry_locked(t, src);
+    if (!entry) {
+        capability_unlock(irq_state);
+        return NEVA_INVALID_HANDLE;
+    }
     // Attenuate: can only reduce rights, never add new ones
     uint32_t new_rights = entry->rights & attenuated_rights;
-    return process_handle_register(t, entry->obj, new_rights);
+    neva_handle_t handle = process_handle_register_locked(t, entry->obj,
+                                                           new_rights);
+    capability_unlock(irq_state);
+    return handle;
 }
 
 neva_handle_t process_handle_transfer(NevaThread* source,
                                       NevaThread* destination,
                                       neva_handle_t source_handle,
                                       uint32_t requested_rights) {
-    if (!source || !source->handles || !destination || !destination->handles) {
+    if (!source || !destination) {
         return NEVA_INVALID_HANDLE;
     }
-    HandleEntry* entry = process_handle_entry(source, source_handle);
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    HandleEntry* entry = process_handle_entry_locked(source, source_handle);
     if (!entry || (entry->rights & HANDLE_RIGHT_TRANSFER) == 0) {
+        capability_unlock(irq_state);
         return NEVA_INVALID_HANDLE;
     }
 
     uint32_t transferred_rights = entry->rights & requested_rights;
-    return process_handle_register(destination, entry->obj, transferred_rights);
+    neva_handle_t handle = process_handle_register_locked(
+        destination, entry->obj, transferred_rights);
+    capability_unlock(irq_state);
+    return handle;
 }
 
 int process_handle_release(NevaThread* t, neva_handle_t handle) {
-    HandleEntry* entry = process_handle_entry(t, handle);
-    if (!entry) return -1;
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    HandleEntry* entry = process_handle_entry_locked(t, handle);
+    if (!entry) {
+        capability_unlock(irq_state);
+        return -1;
+    }
 
     uint32_t slot = process_handle_slot(handle);
     NevaObject* obj = entry->obj;
-    capref_remove(obj, t, slot);
+    capref_remove_locked(obj, t, slot);
     entry->obj = NULL;
     entry->rights = 0;
     process_handle_advance_generation(entry);
 
-    obj->ref_count--;
-    if (obj->ref_count == 0 && obj->vtable && obj->vtable->destroy) {
-        obj->vtable->destroy(obj);
-    }
+    NevaObject* destroy = object_drop_locked(obj);
+    capability_unlock(irq_state);
+    object_destroy(destroy);
     return 0;
 }
 
 int process_handle_clone_all(NevaThread* destination, const NevaThread* source) {
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
     if (!destination || !destination->handles || !source || !source->handles
         || destination->handle_count != 1) {
+        capability_unlock(irq_state);
         return -1;
     }
 
@@ -353,54 +464,76 @@ int process_handle_clone_all(NevaThread* destination, const NevaThread* source) 
         destination_entry->generation = source_entry->generation;
         if (!source_entry->obj) continue;
 
-        if (capref_insert(source_entry->obj, destination, slot,
-                          source_entry->rights) < 0) {
+        if (capref_insert_locked(source_entry->obj, destination, slot,
+                                 source_entry->rights) < 0) {
             for (uint32_t rollback = 1; rollback < slot; rollback++) {
                 HandleEntry* rollback_entry = &destination->handles[rollback];
                 if (!rollback_entry->obj) continue;
-                capref_remove(rollback_entry->obj, destination, rollback);
+                capref_remove_locked(rollback_entry->obj, destination,
+                                     rollback);
                 rollback_entry->obj->ref_count--;
                 rollback_entry->obj = NULL;
                 rollback_entry->rights = 0;
             }
             destination->handle_count = 1;
+            capability_unlock(irq_state);
             return -1;
         }
         destination_entry->obj = source_entry->obj;
         destination_entry->rights = source_entry->rights;
         destination_entry->obj->ref_count++;
     }
+    capability_unlock(irq_state);
     return 0;
 }
 
 void process_handle_release_all(NevaThread* t) {
-    if (!t || !t->handles) return;
+    if (!t) return;
+    NevaObject* destroy[PROCESS_MAX_HANDLES - 1] = { 0 };
+    uint32_t destroy_count = 0;
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    if (!t->handles) {
+        capability_unlock(irq_state);
+        return;
+    }
+    HandleEntry* handles = t->handles;
 
     for (uint32_t i = 1; i < t->handle_count; i++) {
-        NevaObject* obj = t->handles[i].obj;
+        NevaObject* obj = handles[i].obj;
         if (obj) {
-            capref_remove(obj, t, i);
-            obj->ref_count--;
-            if (obj->ref_count == 0 && obj->vtable && obj->vtable->destroy) {
-                obj->vtable->destroy(obj);
-            }
+            capref_remove_locked(obj, t, i);
+            NevaObject* dead = object_drop_locked(obj);
+            if (dead) destroy[destroy_count++] = dead;
         }
     }
-    kfree(t->handles);
     t->handles = NULL;
+    t->handle_count = 0;
+    capability_unlock(irq_state);
+    for (uint32_t i = 0; i < destroy_count; i++) object_destroy(destroy[i]);
+    kfree(handles);
 }
 
 // Revoke a capability from other processes (or all processes)
 // Returns 0 on success, -1 on error
 int process_handle_revoke(NevaThread* caller, neva_handle_t handle, uint32_t target_pid) {
-    if (!caller || !caller->handles) return -1;
-    HandleEntry* caller_entry = process_handle_entry(caller, handle);
-    if (!caller_entry) return -1;
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    if (!caller || !caller->handles) {
+        capability_unlock(irq_state);
+        return -1;
+    }
+    HandleEntry* caller_entry = process_handle_entry_locked(caller, handle);
+    if (!caller_entry) {
+        capability_unlock(irq_state);
+        return -1;
+    }
 
     NevaObject* obj = caller_entry->obj;
 
     // Caller must have TRANSFER right to revoke
-    if ((caller_entry->rights & HANDLE_RIGHT_TRANSFER) == 0) return -1;
+    if ((caller_entry->rights & HANDLE_RIGHT_TRANSFER) == 0) {
+        capability_unlock(irq_state);
+        return -1;
+    }
 
     // Walk the CapRef list and revoke matching entries
     CapRef** pp = &obj->cap_refs;
@@ -425,9 +558,10 @@ int process_handle_revoke(NevaThread* caller, neva_handle_t handle, uint32_t tar
     }
 
     // If ref_count hit zero, destroy
-    if (obj->ref_count == 0 && obj->vtable && obj->vtable->destroy) {
-        obj->vtable->destroy(obj);
-    }
+    NevaObject* destroy = obj->ref_count == 0 && obj->vtable
+        && obj->vtable->destroy ? obj : NULL;
+    capability_unlock(irq_state);
+    object_destroy(destroy);
 
     return 0;
 }

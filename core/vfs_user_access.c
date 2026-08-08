@@ -23,12 +23,13 @@ static uint64_t promote_open_handle(const NevaMessage* msg, uint64_t result) {
     if (result > UINT32_MAX) return (uint64_t)-1;
 
     neva_handle_t global_handle = (neva_handle_t)result;
-    NevaObject* object = handle_resolve(global_handle);
+    NevaObject* object = handle_acquire(global_handle);
     if (!object) return (uint64_t)-1;
 
     neva_handle_t process_handle = process_handle_register(
         msg->caller, object, HANDLE_RIGHT_ALL);
     handle_release(global_handle);
+    object_release(object);
     return process_handle != NEVA_INVALID_HANDLE
         ? (uint64_t)process_handle : (uint64_t)-1;
 }

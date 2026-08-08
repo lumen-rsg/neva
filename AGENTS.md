@@ -146,6 +146,11 @@ Rights: `HANDLE_RIGHT_READ`, `WRITE`, `RPC`, `TRANSFER`. RPC syscall checks `RPC
 the tagged object's method-specific `READ` or `WRITE` requirement before dispatching.
 Handles can be attenuated via `process_handle_copy()`.
 
+Handle tables, capability-reference lists, and object reference counts share an
+IRQ-safe capability lock. Handle consumers acquire a pinned object reference for
+the full operation and release it afterward; last-reference destructors always run
+outside the lock.
+
 User processes inherit handles 1–3 (console, VFS, system) with `HANDLE_RIGHT_ALL` at spawn time.
 Kernel handles: 1=console, 2=ramfs, 3=system. Additional handles registered dynamically
 for block devices (virtio-blk), FAT32 VFS, and ext4 VFS. Handle numbers vary based on

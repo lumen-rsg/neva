@@ -187,8 +187,8 @@ int shm_unmap(NevaThread* t, uint32_t handle) {
     if (!mapping) return -1;
 
     // Resolve the ShmRegion object
-    NevaObject* obj = process_handle_resolve_typed(
-        t, handle, HANDLE_RIGHT_READ, NEVA_OBJECT_SHM);
+    NevaObject* obj = process_handle_acquire_typed(
+        t, handle, HANDLE_RIGHT_READ, NEVA_OBJECT_SHM, NULL);
     if (!obj) return -1;
 
     // Unmap pages from address space
@@ -212,5 +212,6 @@ int shm_unmap(NevaThread* t, uint32_t handle) {
     mapping->vaddr      = 0;
     mapping->page_count = 0;
 
+    object_release(obj);
     return 0;
 }

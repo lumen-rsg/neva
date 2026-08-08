@@ -316,9 +316,7 @@ static void free_zombie_list(NevaThread** list, int count) {
     extern void kfree_thread_owned(NevaThread* owner);
     for (int i = 0; i < count; i++) {
         // Free address space, handles, IPC buffers if not already done
-        if (list[i]->handles) {
-            process_handle_release_all(list[i]);
-        }
+        process_handle_release_all(list[i]);
         if (list[i]->ipc_buf_paddr) {
             pmm_free_page(list[i]->ipc_buf_paddr);
         }
@@ -438,9 +436,7 @@ int scheduler_reap_child(uint32_t parent_pid, uint32_t child_pid) {
             mmu_destroy_address_space(dead_as);
             kfree(dead_as);
         }
-        if (dead && dead->handles) {
-            process_handle_release_all(dead);
-        }
+        if (dead) process_handle_release_all(dead);
         if (dead && dead->ipc_buf_paddr) {
             pmm_free_page(dead->ipc_buf_paddr);
         }
@@ -521,9 +517,7 @@ int scheduler_reap_child(uint32_t parent_pid, uint32_t child_pid) {
         mmu_destroy_address_space(dead_as);
         kfree(dead_as);  // Free the AddressSpace struct itself
     }
-    if (dead && dead->handles) {
-        process_handle_release_all(dead);
-    }
+    if (dead) process_handle_release_all(dead);
 
     // Free any held IPC buffer page to prevent leaks
     if (dead && dead->ipc_buf_paddr) {

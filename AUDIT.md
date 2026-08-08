@@ -71,7 +71,7 @@ Acceptance:
   pointers return errors without changing kernel state or halting a CPU.
 - Automated negative tests cover every pointer-bearing syscall and RPC method.
 
-### [ ] P0.2 Typed, process-local capability handles
+### [x] P0.2 Typed, process-local capability handles
 
 Process handle resolution falls back to the global handle table. Runtime testing
 confirmed that a revoked handle can resolve to an unrelated global object and
@@ -112,6 +112,12 @@ Progress:
   for READ/WRITE/RPC rights. Typed SHM and console boundaries reject wrong-family
   handles, while VFS/framebuffer results retain the source capability's rights;
   host and EL0 tests prove read-only capabilities cannot create or write.
+- [x] Serialized global and process handle tables, capability-reference lists,
+  registry ownership, and object reference counts with IRQ-safe locks. Handle
+  consumers now pin objects across dispatch instead of retaining borrowed
+  pointers, and last-reference destructors run after unlocking. A concurrent
+  host revoke/RPC race plus 4-CPU QEMU revocation, close, userspace-boundary,
+  and fork tests pass without premature destruction or deadlock.
 
 Acceptance:
 

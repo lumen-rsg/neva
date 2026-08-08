@@ -35,20 +35,29 @@ struct NevaThread;
 // Core contract: The Handle Manager maps handles to objects securely.
 neva_handle_t handle_register(NevaObject* obj);
 neva_handle_t handle_register_owned(NevaObject* obj);
-NevaObject* handle_resolve(neva_handle_t handle);
+// Acquire functions pin the returned object until object_release().
+NevaObject* handle_acquire(neva_handle_t handle);
 void handle_release(neva_handle_t handle);
 void handle_replace(neva_handle_t handle, NevaObject* obj);
+NevaObject* object_acquire(NevaObject* obj);
+void object_release(NevaObject* obj);
 
 // Per-process handle table operations.
 // For kernel threads (t->handles == NULL), these fall through to the global table.
 int           handle_table_init(struct NevaThread* t);
 neva_handle_t process_handle_register(struct NevaThread* t, NevaObject* obj, uint32_t rights);
-NevaObject*   process_handle_resolve(struct NevaThread* t, neva_handle_t handle, uint32_t required_rights);
-NevaObject*   process_handle_resolve_typed(struct NevaThread* t,
+// Process acquire functions atomically validate the token/rights and pin the
+// object. The caller must pair every non-NULL result with object_release().
+NevaObject*   process_handle_acquire(struct NevaThread* t,
+                                     neva_handle_t handle,
+                                     uint32_t required_rights,
+                                     uint32_t* rights_out);
+NevaObject*   process_handle_acquire_typed(struct NevaThread* t,
                                            neva_handle_t handle,
                                            uint32_t required_rights,
-                                           NevaObjectType expected_type);
-NevaObject*   process_handle_resolve_rpc(struct NevaThread* t,
+                                           NevaObjectType expected_type,
+                                           uint32_t* rights_out);
+NevaObject*   process_handle_acquire_rpc(struct NevaThread* t,
                                          neva_handle_t handle,
                                          uint32_t method,
                                          uint32_t* rights_out);

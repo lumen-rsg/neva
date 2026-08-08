@@ -111,12 +111,14 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         case 1: { // RPC
                 NevaThread* current = scheduler_current_thread();
                 uint32_t capability_rights = 0;
-                NevaObject* obj = process_handle_resolve_rpc(
+                NevaObject* obj = process_handle_acquire_rpc(
                     current, (neva_handle_t)frame->x[0],
                     (uint32_t)frame->x[1], &capability_rights);
                 if (obj && obj->vtable->rpc) {
                     // Intercept IpcConsole — forward RPC as IPC to server
                     if (obj->type == NEVA_OBJECT_IPC_CONSOLE) {
+                        // ipc_console_forward consumes this pinned reference
+                        // before it can context-switch the caller.
                         return ipc_console_forward(obj, frame, current);
                     }
                     NevaMessage msg = {
@@ -146,7 +148,11 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                         }
                     }
                     frame->x[0] = result;
-                } else { frame->x[0] = (uint64_t)-1; }
+                    object_release(obj);
+                } else {
+                    if (obj) object_release(obj);
+                    frame->x[0] = (uint64_t)-1;
+                }
                 break;
         }
         case 2: // YIELD
@@ -244,11 +250,12 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             }
 
             neva_handle_t transfer_h = (neva_handle_t)frame->x[4];
-            NevaObject* transfer_obj = NULL;
+            int transfer_requested = transfer_h != 0;
             if (transfer_h != 0) {
-                transfer_obj = process_handle_resolve(caller, transfer_h,
-                                                       HANDLE_RIGHT_TRANSFER);
-                if (!transfer_obj) {
+                uint32_t transfer_rights = 0;
+                if (process_handle_get_rights(caller, transfer_h,
+                                              &transfer_rights) < 0
+                    || (transfer_rights & HANDLE_RIGHT_TRANSFER) == 0) {
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
@@ -300,7 +307,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 target->ipc_buf_len = caller->ipc_buf_len;
 
                 // Transfer handle into target's table
-                if (transfer_obj) {
+                if (transfer_requested) {
                     target->ipc_transfer_handle =
                         process_handle_transfer(caller, target, transfer_h,
                                                 HANDLE_RIGHT_ALL);
@@ -570,15 +577,17 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             }
 
             // Resolve the handle in caller's table
-            NevaObject* obj = process_handle_resolve(current, h, HANDLE_RIGHT_TRANSFER);
             uint32_t source_rights = 0;
-            if (!obj || process_handle_get_rights(current, h, &source_rights) < 0) {
+            NevaObject* obj = process_handle_acquire(
+                current, h, HANDLE_RIGHT_TRANSFER, &source_rights);
+            if (!obj) {
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
 
             rights &= source_rights;
             frame->x[0] = (uint64_t)ns_register(name, obj, rights, current->id);
+            object_release(obj);
             break;
         }
 
@@ -1037,9 +1046,10 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             // Handle optional handle transfer
             neva_handle_t transfer_h = (neva_handle_t)frame->x[4];
             if (transfer_h != 0) {
-                NevaObject* t_obj = process_handle_resolve(caller, transfer_h,
-                                                            HANDLE_RIGHT_TRANSFER);
-                if (!t_obj) {
+                uint32_t transfer_rights = 0;
+                if (process_handle_get_rights(caller, transfer_h,
+                                              &transfer_rights) < 0
+                    || (transfer_rights & HANDLE_RIGHT_TRANSFER) == 0) {
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
@@ -1472,8 +1482,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             (void)frame->x[2]; // flags (currently unused)
             NevaThread* current = scheduler_current_thread();
 
-            NevaObject* obj = process_handle_resolve_typed(
-                current, handle, HANDLE_RIGHT_READ, NEVA_OBJECT_SHM);
+            NevaObject* obj = process_handle_acquire_typed(
+                current, handle, HANDLE_RIGHT_READ, NEVA_OBJECT_SHM, NULL);
             if (!obj) {
                 frame->x[0] = (uint64_t)-1;
                 break;
@@ -1481,6 +1491,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
             ShmRegion* shm = (ShmRegion*)obj;
             uintptr_t vaddr = shm_map(current, shm, handle);
+            object_release(obj);
             frame->x[0] = (uint64_t)vaddr;
             break;
         }
@@ -1528,14 +1539,13 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             }
 
             // Resolve the console handle to a kernel object
-            NevaObject* console_obj = process_handle_resolve(
-                current, console_h, HANDLE_RIGHT_TRANSFER);
             uint32_t console_rights = 0;
+            NevaObject* console_obj = process_handle_acquire(
+                current, console_h, HANDLE_RIGHT_TRANSFER, &console_rights);
             if (!console_obj
                 || (console_obj->type != NEVA_OBJECT_CONSOLE
-                    && console_obj->type != NEVA_OBJECT_IPC_CONSOLE)
-                || process_handle_get_rights(current, console_h,
-                                             &console_rights) < 0) {
+                    && console_obj->type != NEVA_OBJECT_IPC_CONSOLE)) {
+                if (console_obj) object_release(console_obj);
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
@@ -1543,6 +1553,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             frame->x[0] = task_spawn_ext_with_console(
                 name, argv_len > 0 ? argv_buf : NULL, argv_len, console_obj,
                 console_rights);
+            object_release(console_obj);
             break;
         }
 

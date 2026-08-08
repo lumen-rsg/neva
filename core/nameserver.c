@@ -1,5 +1,7 @@
 #include "nameserver.h"
 #include "debug.h"
+#include "handle.h"
+#include "spinlock.h"
 
 #include <stdint.h>
 #include <stddef.h>
@@ -17,12 +19,16 @@ typedef struct {
 
 static ServiceEntry services[MAX_SERVICES];
 static int service_count = 0;
+static SpinLock service_lock = { 0 };
 
 void ns_init(void) {
+    uint64_t irq_state = spinlock_acquire_irqsave(&service_lock);
     for (int i = 0; i < MAX_SERVICES; i++) {
         services[i].active = 0;
     }
     service_count = 0;
+    spinlock_release(&service_lock);
+    spinlock_irq_restore(irq_state);
 }
 
 int ns_register(const char* name, NevaObject* obj, uint32_t rights, uint32_t owner_pid) {
@@ -32,6 +38,7 @@ int ns_register(const char* name, NevaObject* obj, uint32_t rights, uint32_t own
     int len = 0;
     while (name[len] && len < MAX_NAME_LEN) len++;
     if (len == 0 || len >= MAX_NAME_LEN) return -1;
+    uint64_t irq_state = spinlock_acquire_irqsave(&service_lock);
 
     // Check for duplicate
     for (int i = 0; i < MAX_SERVICES; i++) {
@@ -40,18 +47,30 @@ int ns_register(const char* name, NevaObject* obj, uint32_t rights, uint32_t own
             for (int j = 0; j <= len; j++) {
                 if (services[i].name[j] != name[j]) { match = 0; break; }
             }
-            if (match) return -1; // Duplicate name
+            if (match) {
+                spinlock_release(&service_lock);
+                spinlock_irq_restore(irq_state);
+                return -1; // Duplicate name
+            }
         }
     }
 
     // Find a free slot
-    if (service_count >= MAX_SERVICES) return -1;
+    if (service_count >= MAX_SERVICES) {
+        spinlock_release(&service_lock);
+        spinlock_irq_restore(irq_state);
+        return -1;
+    }
 
     int slot = -1;
     for (int i = 0; i < MAX_SERVICES; i++) {
         if (!services[i].active) { slot = i; break; }
     }
-    if (slot < 0) return -1;
+    if (slot < 0) {
+        spinlock_release(&service_lock);
+        spinlock_irq_restore(irq_state);
+        return -1;
+    }
 
     // Fill the entry
     for (int i = 0; i <= len; i++) services[slot].name[i] = name[i];
@@ -61,8 +80,10 @@ int ns_register(const char* name, NevaObject* obj, uint32_t rights, uint32_t own
     services[slot].active = 1;
     // Registry entries own an object reference independently of the
     // registering process capability.
-    obj->ref_count++;
+    object_acquire(obj);
     service_count++;
+    spinlock_release(&service_lock);
+    spinlock_irq_restore(irq_state);
 
     return 0;
 }
@@ -72,6 +93,7 @@ NevaObject* ns_lookup(const char* name, uint32_t* rights_out) {
 
     int len = 0;
     while (name[len] && len < MAX_NAME_LEN) len++;
+    uint64_t irq_state = spinlock_acquire_irqsave(&service_lock);
 
     for (int i = 0; i < MAX_SERVICES; i++) {
         if (!services[i].active) continue;
@@ -82,8 +104,13 @@ NevaObject* ns_lookup(const char* name, uint32_t* rights_out) {
         }
         if (match) {
             if (rights_out) *rights_out = services[i].rights;
-            return services[i].obj;
+            NevaObject* obj = services[i].obj;
+            spinlock_release(&service_lock);
+            spinlock_irq_restore(irq_state);
+            return obj;
         }
     }
+    spinlock_release(&service_lock);
+    spinlock_irq_restore(irq_state);
     return NULL;
 }
