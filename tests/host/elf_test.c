@@ -1,0 +1,312 @@
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "debug.h"
+#include "elf.h"
+#include "mmu.h"
+#include "pmm.h"
+
+#define IMAGE_SIZE  0x3000U
+#define TEST_PAGES  8
+#define TEST_MAPPINGS 8
+
+typedef struct {
+    uintptr_t vaddr;
+    uintptr_t paddr;
+    uint64_t flags;
+    int active;
+} TestMapping;
+
+static _Alignas(Elf64_Ehdr) uint8_t g_image[IMAGE_SIZE];
+static _Alignas(MMU_PAGE_SIZE) uint8_t g_pages[TEST_PAGES][MMU_PAGE_SIZE];
+static int g_page_used[TEST_PAGES];
+static TestMapping g_mappings[TEST_MAPPINGS];
+static int g_allocations;
+static int g_frees;
+static int g_unmaps;
+static int g_allocation_limit;
+static int g_map_fail_after;
+static AddressSpace g_address_space;
+
+IConsole* g_console = NULL;
+
+void kmsg_write(int level, const char* msg) {
+    (void)level;
+    (void)msg;
+}
+
+static void reset_environment(void) {
+    memset(g_page_used, 0, sizeof(g_page_used));
+    memset(g_mappings, 0, sizeof(g_mappings));
+    g_allocations = 0;
+    g_frees = 0;
+    g_unmaps = 0;
+    g_allocation_limit = TEST_PAGES;
+    g_map_fail_after = TEST_MAPPINGS;
+    memset(&g_address_space, 0, sizeof(g_address_space));
+}
+
+uintptr_t pmm_alloc_page(void) {
+    if (g_allocations >= g_allocation_limit) return 0;
+    for (int i = 0; i < TEST_PAGES; i++) {
+        if (!g_page_used[i]) {
+            g_page_used[i] = 1;
+            g_allocations++;
+            memset(g_pages[i], 0xCC, MMU_PAGE_SIZE);
+            return (uintptr_t)g_pages[i];
+        }
+    }
+    return 0;
+}
+
+void pmm_free_page(uintptr_t paddr) {
+    for (int i = 0; i < TEST_PAGES; i++) {
+        if (paddr == (uintptr_t)g_pages[i] && g_page_used[i]) {
+            g_page_used[i] = 0;
+            g_frees++;
+            return;
+        }
+    }
+}
+
+int mmu_map_page(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr,
+                 uint64_t flags) {
+    if (as != &g_address_space) return -1;
+    int active_count = 0;
+    for (int i = 0; i < TEST_MAPPINGS; i++) {
+        if (g_mappings[i].active) {
+            active_count++;
+            if (g_mappings[i].vaddr == vaddr) return -1;
+        }
+    }
+    if (active_count >= g_map_fail_after) return -1;
+    for (int i = 0; i < TEST_MAPPINGS; i++) {
+        if (!g_mappings[i].active) {
+            g_mappings[i] = (TestMapping){
+                .vaddr = vaddr,
+                .paddr = paddr,
+                .flags = flags,
+                .active = 1,
+            };
+            return 0;
+        }
+    }
+    return -1;
+}
+
+uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr) {
+    if (as != &g_address_space) return 0;
+    for (int i = 0; i < TEST_MAPPINGS; i++) {
+        if (g_mappings[i].active && g_mappings[i].vaddr == vaddr) {
+            g_mappings[i].active = 0;
+            g_unmaps++;
+            return g_mappings[i].paddr;
+        }
+    }
+    return 0;
+}
+
+static int active_mapping_count(void) {
+    int count = 0;
+    for (int i = 0; i < TEST_MAPPINGS; i++) {
+        if (g_mappings[i].active) count++;
+    }
+    return count;
+}
+
+static TestMapping* find_mapping(uintptr_t vaddr) {
+    for (int i = 0; i < TEST_MAPPINGS; i++) {
+        if (g_mappings[i].active && g_mappings[i].vaddr == vaddr) {
+            return &g_mappings[i];
+        }
+    }
+    return NULL;
+}
+
+static void make_valid_image(void) {
+    memset(g_image, 0, sizeof(g_image));
+    Elf64_Ehdr* hdr = (Elf64_Ehdr*)g_image;
+    hdr->e_ident[0] = ELFMAG0;
+    hdr->e_ident[1] = ELFMAG1;
+    hdr->e_ident[2] = ELFMAG2;
+    hdr->e_ident[3] = ELFMAG3;
+    hdr->e_ident[4] = ELFCLASS64;
+    hdr->e_ident[5] = ELFDATA2LSB;
+    hdr->e_ident[EI_VERSION] = EV_CURRENT;
+    hdr->e_type = ET_EXEC;
+    hdr->e_machine = EM_AARCH64;
+    hdr->e_version = EV_CURRENT;
+    hdr->e_entry = USER_CODE_BASE;
+    hdr->e_phoff = sizeof(*hdr);
+    hdr->e_ehsize = sizeof(*hdr);
+    hdr->e_phentsize = sizeof(Elf64_Phdr);
+    hdr->e_phnum = 2;
+
+    Elf64_Phdr* ph = (Elf64_Phdr*)(g_image + hdr->e_phoff);
+    ph[0].p_type = PT_LOAD;
+    ph[0].p_flags = PF_R | PF_X;
+    ph[0].p_offset = 0x1000;
+    ph[0].p_vaddr = USER_CODE_BASE;
+    ph[0].p_filesz = 4;
+    ph[0].p_memsz = MMU_PAGE_SIZE;
+    ph[0].p_align = MMU_PAGE_SIZE;
+    ph[1].p_type = PT_LOAD;
+    ph[1].p_flags = PF_R | PF_W;
+    ph[1].p_offset = 0x2000;
+    ph[1].p_vaddr = USER_CODE_BASE + MMU_PAGE_SIZE;
+    ph[1].p_filesz = 4;
+    ph[1].p_memsz = MMU_PAGE_SIZE;
+    ph[1].p_align = MMU_PAGE_SIZE;
+
+    g_image[0x1000] = 0x11;
+    g_image[0x1001] = 0x22;
+    g_image[0x1002] = 0x33;
+    g_image[0x1003] = 0x44;
+    g_image[0x2000] = 0xAA;
+    g_image[0x2001] = 0xBB;
+    g_image[0x2002] = 0xCC;
+    g_image[0x2003] = 0xDD;
+}
+
+static int expect_rejected(const char* name, size_t image_size,
+                           uintptr_t load_bias) {
+    ElfLoadResult result = { .entry_point = 0xDEAD, .brk_base = 0xBEEF };
+    int rc = elf_load(&g_address_space, g_image, image_size, load_bias, &result);
+    if (rc != -1 || g_allocations != 0 || g_frees != 0
+        || active_mapping_count() != 0
+        || result.entry_point != 0xDEAD || result.brk_base != 0xBEEF) {
+        printf("elf_test: rejected case failed: %s\n", name);
+        return -1;
+    }
+    return 0;
+}
+
+#define REJECT_CASE(name, mutation)                                         \
+    do {                                                                    \
+        reset_environment();                                                \
+        make_valid_image();                                                 \
+        mutation;                                                           \
+        if (expect_rejected(name, sizeof(g_image), 0) < 0) return 1;        \
+    } while (0)
+
+int main(void) {
+    reset_environment();
+    make_valid_image();
+    ElfLoadResult result = { 0 };
+    if (elf_load(&g_address_space, g_image, sizeof(g_image), 0, &result) != 0
+        || result.entry_point != USER_CODE_BASE
+        || result.brk_base != USER_CODE_BASE + 2 * MMU_PAGE_SIZE
+        || active_mapping_count() != 2) {
+        puts("elf_test: valid image failed");
+        return 1;
+    }
+    TestMapping* text = find_mapping(USER_CODE_BASE);
+    TestMapping* data = find_mapping(USER_CODE_BASE + MMU_PAGE_SIZE);
+    if (!text || !data
+        || text->flags != PTE_USER_PRIVATE_RX
+        || data->flags != PTE_USER_PRIVATE_RW
+        || memcmp((void*)text->paddr, &g_image[0x1000], 4) != 0
+        || memcmp((void*)data->paddr, &g_image[0x2000], 4) != 0
+        || ((uint8_t*)text->paddr)[4] != 0
+        || ((uint8_t*)data->paddr)[4] != 0) {
+        puts("elf_test: mapping content or permissions failed");
+        return 1;
+    }
+
+    reset_environment();
+    make_valid_image();
+    if (expect_rejected("truncated header", sizeof(Elf64_Ehdr) - 1, 0) < 0) return 1;
+    REJECT_CASE("bad magic", ((Elf64_Ehdr*)g_image)->e_ident[0] = 0);
+    REJECT_CASE("ident version", ((Elf64_Ehdr*)g_image)->e_ident[EI_VERSION] = 0);
+    REJECT_CASE("format version", ((Elf64_Ehdr*)g_image)->e_version = 0);
+    REJECT_CASE("file type", ((Elf64_Ehdr*)g_image)->e_type = 3);
+
+    reset_environment();
+    make_valid_image();
+    if (expect_rejected("load bias", sizeof(g_image), MMU_PAGE_SIZE) < 0) return 1;
+
+    REJECT_CASE("machine", ((Elf64_Ehdr*)g_image)->e_machine = 0);
+    REJECT_CASE("ELF header size", ((Elf64_Ehdr*)g_image)->e_ehsize = 0);
+    REJECT_CASE("program header size", ((Elf64_Ehdr*)g_image)->e_phentsize = 0);
+    REJECT_CASE("program header offset", ((Elf64_Ehdr*)g_image)->e_phoff = UINT64_MAX);
+    REJECT_CASE("no program headers", ((Elf64_Ehdr*)g_image)->e_phnum = 0);
+    REJECT_CASE("too many program headers", ((Elf64_Ehdr*)g_image)->e_phnum = 65);
+
+    REJECT_CASE("filesz exceeds memsz",
+                ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[0].p_filesz
+                    = MMU_PAGE_SIZE + 1);
+    REJECT_CASE("segment data bounds",
+                ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[0].p_offset
+                    = UINT64_MAX);
+    REJECT_CASE("write executable",
+                ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[0].p_flags
+                    = PF_R | PF_W | PF_X);
+    REJECT_CASE("unreadable segment",
+                ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[1].p_flags = PF_W);
+    REJECT_CASE("non-power alignment",
+                ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[0].p_align = 3);
+    REJECT_CASE("incongruent alignment",
+                ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[0].p_offset = 0x1008);
+    REJECT_CASE("address overflow",
+                ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[0].p_vaddr
+                    = UINT64_MAX - 0x7FF);
+    REJECT_CASE("below image range",
+                ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[0].p_vaddr = 0);
+    REJECT_CASE("reserved SHM range",
+                ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[1].p_vaddr
+                    = USER_SHM_BASE);
+    REJECT_CASE("overlapping pages",
+                ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[1].p_vaddr
+                    = USER_CODE_BASE);
+    REJECT_CASE("non-executable entry", ((Elf64_Ehdr*)g_image)->e_entry
+                    = USER_CODE_BASE + MMU_PAGE_SIZE);
+    REJECT_CASE("no load segments",
+                ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[0].p_type = 0;
+                ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[1].p_type = 0);
+
+    reset_environment();
+    make_valid_image();
+    g_allocation_limit = 1;
+    result = (ElfLoadResult){ .entry_point = 0xDEAD, .brk_base = 0xBEEF };
+    if (elf_load(&g_address_space, g_image, sizeof(g_image), 0, &result) != -1
+        || g_allocations != 1 || g_frees != 1 || g_unmaps != 1
+        || active_mapping_count() != 0
+        || result.entry_point != 0xDEAD || result.brk_base != 0xBEEF) {
+        puts("elf_test: allocation rollback failed");
+        return 1;
+    }
+
+    reset_environment();
+    make_valid_image();
+    g_map_fail_after = 1;
+    result = (ElfLoadResult){ .entry_point = 0xDEAD, .brk_base = 0xBEEF };
+    if (elf_load(&g_address_space, g_image, sizeof(g_image), 0, &result) != -1
+        || g_allocations != 2 || g_frees != 2 || g_unmaps != 1
+        || active_mapping_count() != 0
+        || result.entry_point != 0xDEAD || result.brk_base != 0xBEEF) {
+        puts("elf_test: map rollback failed");
+        return 1;
+    }
+
+    reset_environment();
+    make_valid_image();
+    g_mappings[0] = (TestMapping){
+        .vaddr = USER_CODE_BASE,
+        .paddr = 0x12345000,
+        .flags = PTE_USER_PRIVATE_RX,
+        .active = 1,
+    };
+    result = (ElfLoadResult){ .entry_point = 0xDEAD, .brk_base = 0xBEEF };
+    if (elf_load(&g_address_space, g_image, sizeof(g_image), 0, &result) != -1
+        || g_allocations != 1 || g_frees != 1 || g_unmaps != 0
+        || active_mapping_count() != 1 || !g_mappings[0].active
+        || result.entry_point != 0xDEAD || result.brk_base != 0xBEEF) {
+        puts("elf_test: existing mapping preservation failed");
+        return 1;
+    }
+
+    puts("elf_test: PASS");
+    return 0;
+}

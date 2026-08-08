@@ -85,6 +85,9 @@ host-test-user-access: $(HOST_TEST_BUILD)/user_access_test
 host-test-handles: $(HOST_TEST_BUILD)/handle_test
 	$(HOST_TEST_BUILD)/handle_test
 
+host-test-elf: $(HOST_TEST_BUILD)/elf_test
+	$(HOST_TEST_BUILD)/elf_test
+
 fault-access-test:
 	$(MAKE) BUILD_DIR=build/fault-access \
 		EXTRA_CFLAGS=-DNEVA_FAULT_ACCESS_SELF_TEST all
@@ -97,6 +100,11 @@ $(HOST_TEST_BUILD)/user_access_test: core/user_access.c core/block_user_access.c
 $(HOST_TEST_BUILD)/handle_test: core/handle.c core/spinlock.c tests/host/handle_test.c
 	@mkdir -p $(@D)
 	$(HOST_CC) -std=c2x -Wall -Wextra -Wpedantic -Werror -pthread \
+		-DNEVA_HOST_TEST -Iports -Icore $^ -o $@
+
+$(HOST_TEST_BUILD)/elf_test: core/elf.c tests/host/elf_test.c
+	@mkdir -p $(@D)
+	$(HOST_CC) -std=c2x -Wall -Wextra -Wpedantic -Werror \
 		-DNEVA_HOST_TEST -Iports -Icore $^ -o $@
 
 # Build kernel (depends on generated app headers for ramfs embedding)

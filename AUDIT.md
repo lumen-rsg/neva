@@ -184,6 +184,16 @@ Acceptance:
 - Check every page allocation, map, handle registration, and read result.
 - Enforce executable permission and add PIE/ASLR when relocation support exists.
 
+Progress:
+
+- [x] Made static AArch64 ELF loading a two-pass transaction: headers and
+  segments are copied into aligned locals and validated for type/version,
+  sizes, bounded arithmetic, alignment, W^X permissions, image-range and page
+  overlap, and an entry inside an executable segment before any mapping occurs.
+  PMM and map failures now roll back every frame mapped by the load. Host
+  fault-injection covers malformed images and both rollback paths; 4-vCPU QEMU
+  boot, exec, libsilt, and page-accounting regressions pass.
+
 ### [ ] P1.2 Harden PMM and kernel heap metadata
 
 - Distinguish allocated and free buddy heads and detect wrong-order/double frees.

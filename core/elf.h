@@ -16,8 +16,13 @@ typedef struct AddressSpace AddressSpace;
 #define ELFMAG1     'E'
 #define ELFMAG2     'L'
 #define ELFMAG3     'F'
+#define EI_VERSION  6
 #define ELFCLASS64  2
 #define ELFDATA2LSB 1
+
+// File and format versions
+#define ET_EXEC     2
+#define EV_CURRENT  1
 
 // Machine types
 #define EM_AARCH64  183

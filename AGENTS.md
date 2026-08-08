@@ -267,6 +267,10 @@ per-interface, defined as typed enums in port headers. Userspace mirrors these a
   devices retain ownership of their mappings.
 - Fork eagerly copies private EL0 mappings and omits externally backed SHM,
   IPC, and device windows; those subsystems must reconstruct mappings explicitly.
+- The ELF loader accepts static AArch64 `ET_EXEC` images at zero load bias.
+  It validates the complete image before mapping, requires W^X segments and an
+  executable entry point, confines load pages below `USER_SHM_BASE`, and rolls
+  back its own mappings on any load failure.
 - Stack sizes are currently fixed at 4096 bytes per thread.
 - Kernel heap is 128 KB. Be frugal.
 
