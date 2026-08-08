@@ -59,7 +59,9 @@ Progress:
 - [x] Converted RAM and virtio block READ/WRITE RPC buffers to bounded bounce
   copies so EL0 pointers cannot reach storage code or DMA descriptors.
 - [x] Convert every pointer-bearing syscall and object RPC to the new boundary.
-- [ ] Add recoverable fault fixups and enable PAN after direct accesses are gone.
+- [x] Enable hardware PAN on every supporting CPU, with exception entry keeping
+  PAN asserted; retain a detected fallback for ARMv8.0 targets without FEAT_PAN.
+- [ ] Add recoverable fault fixups for boundary copies.
 
 Acceptance:
 

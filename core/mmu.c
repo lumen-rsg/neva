@@ -48,12 +48,38 @@
      (2ULL << 30)     |  /* TG1: 4KB */   \
      (5ULL << 32))       /* IPS: 64 GB */
 
+#define ID_AA64MMFR1_PAN_SHIFT 20U
+#define ID_AA64MMFR1_PAN_MASK  0xFULL
+#define SCTLR_EL1_SPAN         (1ULL << 23)
+
 // ============================================================================
 // Internal State
 // ============================================================================
 
 static AddressSpace kernel_as = { 0 };
 static uint64_t next_asid = 1;
+
+static int enable_pan_if_supported(void) {
+    uint64_t mmfr1;
+    __asm__ volatile("mrs %0, id_aa64mmfr1_el1" : "=r"(mmfr1));
+    if (((mmfr1 >> ID_AA64MMFR1_PAN_SHIFT) & ID_AA64MMFR1_PAN_MASK) == 0) {
+        return 0;
+    }
+
+    // SPAN=0 makes exceptions from EL0 enter EL1 with PSTATE.PAN set. Set PAN
+    // for the current EL1 context as well. The raw encoding keeps the baseline
+    // compiler target at ARMv8-A while execution remains feature-gated.
+    uint64_t sctlr;
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+    sctlr &= ~SCTLR_EL1_SPAN;
+    __asm__ volatile(
+        "msr sctlr_el1, %0\n"
+        "isb\n"
+        ".inst 0xd500419f\n" // msr pan, #1
+        "isb\n"
+        : : "r"(sctlr) : "memory");
+    return 1;
+}
 
 // ============================================================================
 // Page Table Helpers
@@ -552,6 +578,11 @@ void mmu_enable(AddressSpace* as) {
           [mmu_bits] "r"((uint64_t)((1ULL << 0) | (1ULL << 2) | (1ULL << 12)))
         : "memory"
     );
+    if (enable_pan_if_supported()) {
+        LOG_INFO0("MMU: PAN enabled.\n");
+    } else {
+        LOG_WARN0("MMU: PAN unavailable on this CPU.\n");
+    }
 }
 
 // Enable MMU on a secondary CPU using the shared kernel page tables.
@@ -586,6 +617,7 @@ void mmu_enable_secondary(void) {
           [mmu_bits] "r"((uint64_t)((1ULL << 0) | (1ULL << 2) | (1ULL << 12)))
         : "memory"
     );
+    (void)enable_pan_if_supported();
 }
 
 AddressSpace* mmu_kernel_address_space(void) {
