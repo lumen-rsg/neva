@@ -43,6 +43,10 @@ int           handle_table_init(struct NevaThread* t);
 neva_handle_t process_handle_register(struct NevaThread* t, NevaObject* obj, uint32_t rights);
 NevaObject*   process_handle_resolve(struct NevaThread* t, neva_handle_t handle, uint32_t required_rights);
 neva_handle_t process_handle_copy(struct NevaThread* t, neva_handle_t src, uint32_t attenuated_rights);
+neva_handle_t process_handle_transfer(struct NevaThread* source,
+                                      struct NevaThread* destination,
+                                      neva_handle_t source_handle,
+                                      uint32_t requested_rights);
 void          process_handle_release_all(struct NevaThread* t);
 
 // Revoke a capability from other processes (0 = all other processes)

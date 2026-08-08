@@ -280,7 +280,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 // Transfer handle into target's table
                 if (transfer_obj) {
                     target->ipc_transfer_handle =
-                        process_handle_register(target, transfer_obj, HANDLE_RIGHT_ALL);
+                        process_handle_transfer(caller, target, transfer_h,
+                                                HANDLE_RIGHT_ALL);
                 } else {
                     target->ipc_transfer_handle = 0;
                 }
@@ -353,17 +354,10 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 frame->x[3] = sender->ipc_msg.arg1;
 
                 // Transfer handle
-                NevaObject* transfer_obj = NULL;
                 if (sender->ipc_transfer_handle != 0) {
-                    transfer_obj = process_handle_resolve(sender,
-                        sender->ipc_transfer_handle, 0);
-                    if (transfer_obj) {
-                        neva_handle_t new_h =
-                            process_handle_register(receiver, transfer_obj, HANDLE_RIGHT_ALL);
-                        frame->x[4] = new_h;
-                    } else {
-                        frame->x[4] = 0;
-                    }
+                    frame->x[4] = process_handle_transfer(
+                        sender, receiver, sender->ipc_transfer_handle,
+                        HANDLE_RIGHT_ALL);
                 } else {
                     frame->x[4] = 0;
                 }
@@ -395,15 +389,9 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
                 // Transfer handle from async slot
                 if (slot->transfer_handle != 0) {
-                    NevaObject* t_obj = process_handle_resolve(async_sender,
-                        slot->transfer_handle, 0);
-                    if (t_obj) {
-                        neva_handle_t new_h =
-                            process_handle_register(receiver, t_obj, HANDLE_RIGHT_ALL);
-                        frame->x[4] = new_h;
-                    } else {
-                        frame->x[4] = 0;
-                    }
+                    frame->x[4] = process_handle_transfer(
+                        async_sender, receiver, slot->transfer_handle,
+                        HANDLE_RIGHT_ALL);
                 } else {
                     frame->x[4] = 0;
                 }
@@ -481,12 +469,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 // Optionally transfer a handle back to the caller
                 neva_handle_t caller_new_handle = 0;
                 if (reply_handle != 0) {
-                    NevaObject* reply_obj = process_handle_resolve(replier, reply_handle,
-                                                                     HANDLE_RIGHT_TRANSFER);
-                    if (reply_obj) {
-                        caller_new_handle = process_handle_register(caller, reply_obj,
-                                                                      HANDLE_RIGHT_ALL);
-                    }
+                    caller_new_handle = process_handle_transfer(
+                        replier, caller, reply_handle, HANDLE_RIGHT_ALL);
                 }
 
                 // Unblock the caller with the return value and optional handle
@@ -1076,14 +1060,9 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
                 // Transfer handle into target's table
                 if (slot->transfer_handle != 0) {
-                    NevaObject* t_obj = process_handle_resolve(caller,
-                        slot->transfer_handle, 0);
-                    if (t_obj) {
-                        target_frame->x[4] =
-                            process_handle_register(target, t_obj, HANDLE_RIGHT_ALL);
-                    } else {
-                        target_frame->x[4] = 0;
-                    }
+                    target_frame->x[4] = process_handle_transfer(
+                        caller, target, slot->transfer_handle,
+                        HANDLE_RIGHT_ALL);
                 } else {
                     target_frame->x[4] = 0;
                 }
@@ -1220,17 +1199,10 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 frame->x[3] = sender->ipc_msg.arg1;
 
                 // Transfer handle
-                NevaObject* transfer_obj = NULL;
                 if (sender->ipc_transfer_handle != 0) {
-                    transfer_obj = process_handle_resolve(sender,
-                        sender->ipc_transfer_handle, 0);
-                    if (transfer_obj) {
-                        neva_handle_t new_h =
-                            process_handle_register(receiver, transfer_obj, HANDLE_RIGHT_ALL);
-                        frame->x[4] = new_h;
-                    } else {
-                        frame->x[4] = 0;
-                    }
+                    frame->x[4] = process_handle_transfer(
+                        sender, receiver, sender->ipc_transfer_handle,
+                        HANDLE_RIGHT_ALL);
                 } else {
                     frame->x[4] = 0;
                 }
@@ -1263,15 +1235,9 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
                 // Transfer handle from async slot
                 if (slot->transfer_handle != 0) {
-                    NevaObject* t_obj = process_handle_resolve(async_sender,
-                        slot->transfer_handle, 0);
-                    if (t_obj) {
-                        neva_handle_t new_h =
-                            process_handle_register(receiver, t_obj, HANDLE_RIGHT_ALL);
-                        frame->x[4] = new_h;
-                    } else {
-                        frame->x[4] = 0;
-                    }
+                    frame->x[4] = process_handle_transfer(
+                        async_sender, receiver, slot->transfer_handle,
+                        HANDLE_RIGHT_ALL);
                 } else {
                     frame->x[4] = 0;
                 }

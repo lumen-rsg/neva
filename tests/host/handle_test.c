@@ -79,8 +79,40 @@ int main(void) {
                      && allocation_failure_object.cap_refs == NULL,
                      "tracking failure leaves handle and object state unchanged");
 
+    NevaThread transfer_source = { .id = 20 };
+    NevaThread transfer_destination = { .id = 21 };
+    NevaObject transfer_object;
+    object_init(&transfer_object, &test_vtable);
+    failed += expect(handle_table_init(&transfer_source) == 0
+                     && handle_table_init(&transfer_destination) == 0,
+                     "transfer process tables initialized");
+    neva_handle_t attenuated = process_handle_register(
+        &transfer_source, &transfer_object,
+        HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER);
+    neva_handle_t received = process_handle_transfer(
+        &transfer_source, &transfer_destination, attenuated, HANDLE_RIGHT_ALL);
+    failed += expect(received != NEVA_INVALID_HANDLE
+                     && process_handle_resolve(&transfer_destination, received,
+                                               HANDLE_RIGHT_RPC)
+                        == &transfer_object,
+                     "transferred capability keeps source RPC right");
+    failed += expect(process_handle_resolve(&transfer_destination, received,
+                                            HANDLE_RIGHT_READ) == NULL,
+                     "transferred capability cannot gain source-missing rights");
+
+    NevaObject immobile_object;
+    object_init(&immobile_object, &test_vtable);
+    neva_handle_t immobile = process_handle_register(
+        &transfer_source, &immobile_object, HANDLE_RIGHT_RPC);
+    failed += expect(process_handle_transfer(
+                         &transfer_source, &transfer_destination, immobile,
+                         HANDLE_RIGHT_ALL) == NEVA_INVALID_HANDLE,
+                     "capability without transfer right cannot be transferred");
+
     process_handle_release_all(&child);
     process_handle_release_all(&parent);
+    process_handle_release_all(&transfer_destination);
+    process_handle_release_all(&transfer_source);
     handle_release(global_handle);
 
     if (failed != 0) return 1;

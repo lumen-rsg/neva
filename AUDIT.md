@@ -95,6 +95,9 @@ Progress:
   unrelated global object.
 - [x] Made per-process handle registration fail atomically when its capability
   reference cannot be allocated, with allocation-failure state checks.
+- [x] Routed every synchronous, asynchronous, polling, and reply IPC handle
+  delivery through one attenuation primitive that requires transfer authority
+  and intersects requested rights with the sender's rights.
 
 Acceptance:
 

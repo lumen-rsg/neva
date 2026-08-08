@@ -155,6 +155,27 @@ neva_handle_t process_handle_copy(NevaThread* t, neva_handle_t src, uint32_t att
     return process_handle_register(t, t->handles[src].obj, new_rights);
 }
 
+neva_handle_t process_handle_transfer(NevaThread* source,
+                                      NevaThread* destination,
+                                      neva_handle_t source_handle,
+                                      uint32_t requested_rights) {
+    if (!source || !source->handles || !destination || !destination->handles) {
+        return NEVA_INVALID_HANDLE;
+    }
+    if (source_handle == NEVA_INVALID_HANDLE
+        || source_handle >= source->handle_count) {
+        return NEVA_INVALID_HANDLE;
+    }
+
+    HandleEntry* entry = &source->handles[source_handle];
+    if (!entry->obj || (entry->rights & HANDLE_RIGHT_TRANSFER) == 0) {
+        return NEVA_INVALID_HANDLE;
+    }
+
+    uint32_t transferred_rights = entry->rights & requested_rights;
+    return process_handle_register(destination, entry->obj, transferred_rights);
+}
+
 void process_handle_release_all(NevaThread* t) {
     if (!t || !t->handles) return;
 
