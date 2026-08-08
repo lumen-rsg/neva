@@ -34,6 +34,7 @@ struct NevaThread;
 
 // Core contract: The Handle Manager maps handles to objects securely.
 neva_handle_t handle_register(NevaObject* obj);
+neva_handle_t handle_register_owned(NevaObject* obj);
 NevaObject* handle_resolve(neva_handle_t handle);
 void handle_release(neva_handle_t handle);
 void handle_replace(neva_handle_t handle, NevaObject* obj);

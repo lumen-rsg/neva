@@ -1288,7 +1288,7 @@ static uint64_t nevfs_open_file(NevfsVolume* vol, uint32_t ino, NevfsInode* inod
     f->position = 0;
     f->writable = writable;
 
-    return (uint64_t)handle_register(&f->interface.base);
+    return (uint64_t)handle_register_owned(&f->interface.base);
 }
 
 // Context for list callback

@@ -742,7 +742,7 @@ static uint64_t fat32_volume_rpc_trusted(NevaObject* self, const NevaMessage* ms
         f->dir_entry_sector = entry.entry_sector;
         f->dir_entry_offset = entry.entry_offset;
 
-        return handle_register(&f->interface.base);
+        return handle_register_owned(&f->interface.base);
     }
 
     if (msg->method == VFS_RPC_LIST) {
@@ -842,7 +842,7 @@ static uint64_t fat32_volume_rpc_trusted(NevaObject* self, const NevaMessage* ms
                         f->dir_entry_sector = sector + s;
                         f->dir_entry_offset = e * 32;
 
-                        return handle_register(&f->interface.base);
+                        return handle_register_owned(&f->interface.base);
                     }
                 }
             }

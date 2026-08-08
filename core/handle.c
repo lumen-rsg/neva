@@ -81,12 +81,27 @@ static void capref_remove(NevaObject* obj, NevaThread* holder, uint32_t slot) {
 }
 
 neva_handle_t handle_register(NevaObject* obj) {
-    if (!obj || next_free >= MAX_HANDLES) return NEVA_INVALID_HANDLE;
+    if (!obj) return NEVA_INVALID_HANDLE;
 
-    neva_handle_t h = next_free++;
-    handle_table[h] = obj;
-    // Increment the object's reference count!
-    obj->ref_count++;
+    for (uint32_t attempts = 0; attempts < MAX_HANDLES - 1; attempts++) {
+        neva_handle_t h = next_free;
+        next_free++;
+        if (next_free >= MAX_HANDLES) next_free = 1;
+        if (handle_table[h]) continue;
+
+        handle_table[h] = obj;
+        obj->ref_count++;
+        return h;
+    }
+    return NEVA_INVALID_HANDLE;
+}
+
+neva_handle_t handle_register_owned(NevaObject* obj) {
+    neva_handle_t h = handle_register(obj);
+    if (h == NEVA_INVALID_HANDLE && obj && obj->ref_count == 0
+        && obj->vtable && obj->vtable->destroy) {
+        obj->vtable->destroy(obj);
+    }
     return h;
 }
 
@@ -101,7 +116,7 @@ void handle_release(neva_handle_t handle) {
     NevaObject* obj = handle_table[handle];
     if (obj) {
         obj->ref_count--;
-        if (obj->ref_count == 0 && obj->vtable->destroy) {
+        if (obj->ref_count == 0 && obj->vtable && obj->vtable->destroy) {
             obj->vtable->destroy(obj);
         }
         handle_table[handle] = 0;
@@ -112,7 +127,13 @@ void handle_release(neva_handle_t handle) {
 void handle_replace(neva_handle_t handle, NevaObject* obj) {
     if (handle == NEVA_INVALID_HANDLE || handle >= MAX_HANDLES || !obj) return;
     NevaObject* old = handle_table[handle];
-    if (old) old->ref_count--;
+    if (old == obj) return;
+    if (old) {
+        old->ref_count--;
+        if (old->ref_count == 0 && old->vtable && old->vtable->destroy) {
+            old->vtable->destroy(old);
+        }
+    }
     handle_table[handle] = obj;
     obj->ref_count++;
 }
@@ -223,7 +244,7 @@ int process_handle_release(NevaThread* t, neva_handle_t handle) {
     process_handle_advance_generation(entry);
 
     obj->ref_count--;
-    if (obj->ref_count == 0 && obj->vtable->destroy) {
+    if (obj->ref_count == 0 && obj->vtable && obj->vtable->destroy) {
         obj->vtable->destroy(obj);
     }
     return 0;
@@ -270,7 +291,7 @@ void process_handle_release_all(NevaThread* t) {
         if (obj) {
             capref_remove(obj, t, i);
             obj->ref_count--;
-            if (obj->ref_count == 0 && obj->vtable->destroy) {
+            if (obj->ref_count == 0 && obj->vtable && obj->vtable->destroy) {
                 obj->vtable->destroy(obj);
             }
         }
@@ -314,7 +335,7 @@ int process_handle_revoke(NevaThread* caller, neva_handle_t handle, uint32_t tar
     }
 
     // If ref_count hit zero, destroy
-    if (obj->ref_count == 0 && obj->vtable->destroy) {
+    if (obj->ref_count == 0 && obj->vtable && obj->vtable->destroy) {
         obj->vtable->destroy(obj);
     }
 

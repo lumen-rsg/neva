@@ -41,6 +41,8 @@ struct NevaObject {
 
 static inline void object_init(NevaObject* obj, const INevaObjectVTable* vtable) {
     obj->vtable = vtable;
-    obj->ref_count = 1;
+    // Constructors return an unowned object. Handle publication acquires the
+    // first reference; closing the last handle therefore reaches zero.
+    obj->ref_count = 0;
     obj->cap_refs = NULL;
 }

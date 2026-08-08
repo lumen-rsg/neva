@@ -1484,6 +1484,9 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 break;
             }
             neva_handle_t h = process_handle_register(current, ipc_obj, HANDLE_RIGHT_ALL);
+            if (h == NEVA_INVALID_HANDLE && ipc_obj->vtable->destroy) {
+                ipc_obj->vtable->destroy(ipc_obj);
+            }
             frame->x[0] = (uint64_t)h;
             break;
         }

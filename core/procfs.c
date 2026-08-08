@@ -153,7 +153,7 @@ static uint64_t procfs_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
                 object_init(&pf->interface.base,
                             (const INevaObjectVTable*)&procfile_vtable);
                 pf->type = pv->entries[i].type;
-                return (uint64_t)handle_register(&pf->interface.base);
+                return (uint64_t)handle_register_owned(&pf->interface.base);
             }
         }
         return 0;

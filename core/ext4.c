@@ -1180,7 +1180,7 @@ static uint64_t ext4_volume_rpc_trusted(NevaObject* self, const NevaMessage* msg
         for (int i = 0; i < 15; i++)
             f->extent_root[i] = rd32(&inode->i_block[i]);
 
-        return handle_register(&f->interface.base);
+        return handle_register_owned(&f->interface.base);
     }
 
     if (msg->method == VFS_RPC_LIST) {

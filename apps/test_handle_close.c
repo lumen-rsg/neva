@@ -7,8 +7,12 @@
 void main(void) {
     uint32_t vfs = sys_ns_lookup("vfs");
     uint32_t previous = 0;
+    uint64_t before[4] = { 0, 0, 0, 0 };
+    uint64_t after[4] = { 0, 0, 0, 0 };
 
-    if (vfs == 0) {
+    if (vfs == 0
+        || sys_rpc(3, SYSTEM_RPC_MEM_INFO, (uint64_t)(uintptr_t)before,
+                   sizeof(before)) != 4) {
         neva_println("HANDLE_CLOSE_TEST: FAIL vfs lookup");
         sys_exit(1);
     }
@@ -27,6 +31,13 @@ void main(void) {
             sys_exit(1);
         }
         previous = file;
+    }
+
+    if (sys_rpc(3, SYSTEM_RPC_MEM_INFO, (uint64_t)(uintptr_t)after,
+                sizeof(after)) != 4
+        || after[0] != before[0]) {
+        neva_println("HANDLE_CLOSE_TEST: FAIL object leak");
+        sys_exit(1);
     }
 
     neva_println("HANDLE_CLOSE_TEST: PASS");

@@ -59,6 +59,9 @@ int ns_register(const char* name, NevaObject* obj, uint32_t rights, uint32_t own
     services[slot].rights = rights;
     services[slot].owner_pid = owner_pid;
     services[slot].active = 1;
+    // Registry entries own an object reference independently of the
+    // registering process capability.
+    obj->ref_count++;
     service_count++;
 
     return 0;

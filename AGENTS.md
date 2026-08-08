@@ -91,7 +91,8 @@ Every kernel object follows this pattern:
 1. **Inherit** `NevaObject` as the first struct member (C-style inheritance).
 2. **VTable** is a `static const` struct of function pointers, shared across all instances.
 3. **RPC dispatch**: `obj->vtable->rpc(obj, &msg)` is the universal method call mechanism.
-4. **Reference counting**: `ref_count` field managed by the handle table.
+4. **Reference counting**: `object_init()` starts unowned at zero; handle tables and
+   durable registries acquire references, and the last release invokes `destroy`.
 5. **Initialization**: always via `object_init(&obj->base, &vtable)`.
 
 ### Syscall ABI (ARM64)

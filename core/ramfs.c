@@ -95,7 +95,7 @@ static uint64_t ramfs_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
                 new_file->data = root_dir[i].content;
                 new_file->size = root_dir[i].size;
 
-                return handle_register(&new_file->interface.base);
+                return handle_register_owned(&new_file->interface.base);
             }
         }
         return 0;  // File not found

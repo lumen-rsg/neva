@@ -105,6 +105,9 @@ Progress:
 - [x] Added generation-encoded process handles and an explicit close syscall;
   fork preserves opaque values, SHM uses the common release path, and 64 EL0
   open/close cycles prove slot reuse without stale-token aliasing or exhaustion.
+- [x] Made object references count published handles and registry ownership,
+  recycled the global VFS staging table, and destroyed file/proxy objects on the
+  last close; the EL0 lifecycle loop now also proves stable kernel-heap usage.
 
 Acceptance:
 

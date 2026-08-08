@@ -22,6 +22,7 @@ extern void scheduler_unblock(NevaThread* t);
 extern NevaThread* scheduler_get_thread(int idx);
 extern uint64_t scheduler_switch(uint64_t current_sp);
 extern void* kmalloc(size_t size);
+extern void kfree(void* ptr);
 
 // ============================================================================
 // IpcConsole type
@@ -38,8 +39,7 @@ static const char* ipc_console_get_type(NevaObject* obj) {
 }
 
 static void ipc_console_destroy(NevaObject* obj) {
-    // kfree handled by ref_count / cap_ref cleanup
-    (void)obj;
+    kfree(obj);
 }
 
 static uint64_t ipc_console_rpc(NevaObject* obj, const NevaMessage* msg) {

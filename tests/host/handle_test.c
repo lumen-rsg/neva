@@ -6,6 +6,12 @@
 #include <stdlib.h>
 
 static int g_fail_allocation;
+static int g_destroy_count;
+
+static void count_destroy(NevaObject* object) {
+    (void)object;
+    g_destroy_count++;
+}
 
 void* kmalloc(size_t size) {
     if (g_fail_allocation) {
@@ -47,12 +53,28 @@ int main(void) {
                      && handle_table_init(&child) == 0,
                      "process tables initialized");
 
+    static const INevaObjectVTable lifetime_vtable = {
+        .destroy = count_destroy,
+    };
+    NevaObject lifetime_object;
+    object_init(&lifetime_object, &lifetime_vtable);
+    neva_handle_t lifetime_handle = process_handle_register(
+        &parent, &lifetime_object, HANDLE_RIGHT_RPC);
+    failed += expect(lifetime_handle != NEVA_INVALID_HANDLE
+                     && lifetime_object.ref_count == 1,
+                     "first handle acquires sole object reference");
+    failed += expect(process_handle_release(&parent, lifetime_handle) == 0
+                     && lifetime_object.ref_count == 0
+                     && g_destroy_count == 1,
+                     "last close destroys an unowned object exactly once");
+
     neva_handle_t parent_handle = process_handle_register(
         &parent, &capability_object, HANDLE_RIGHT_ALL);
     neva_handle_t child_handle = process_handle_register(
         &child, &capability_object, HANDLE_RIGHT_ALL);
-    failed += expect(parent_handle == global_handle && child_handle == global_handle,
-                     "fixture creates colliding local and global slots");
+    failed += expect(parent_handle != NEVA_INVALID_HANDLE
+                     && child_handle == global_handle,
+                     "fixture creates a child/global handle collision");
     failed += expect(process_handle_resolve(&child, child_handle,
                                             HANDLE_RIGHT_RPC)
                      == &capability_object,
@@ -150,6 +172,16 @@ int main(void) {
     process_handle_release_all(&transfer_source);
     process_handle_release_all(&clone);
     handle_release(global_handle);
+
+    NevaObject recycled_global;
+    object_init(&recycled_global, &test_vtable);
+    for (int i = 0; i < 2 * 1024; i++) {
+        neva_handle_t recycled = handle_register(&recycled_global);
+        failed += expect(recycled != NEVA_INVALID_HANDLE,
+                         "released global handle slots remain reusable");
+        if (recycled == NEVA_INVALID_HANDLE) break;
+        handle_release(recycled);
+    }
 
     if (failed != 0) return 1;
     printf("handle_test: PASS\n");

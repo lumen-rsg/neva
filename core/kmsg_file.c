@@ -56,10 +56,7 @@ static uint64_t kmsg_file_rpc(NevaObject* self, const NevaMessage* msg) {
 }
 
 static void kmsg_file_destroy(NevaObject* self) {
-    // KMsgFile is kmalloc'd — free it
-    // We can't call kfree here since it may not exist yet.
-    // For now, ref counting handles lifecycle; memory is small.
-    (void)self;
+    kfree(self);
 }
 
 static const INevaObjectVTable kmsg_file_vtable = {
@@ -77,5 +74,5 @@ uint32_t kmsg_file_open(void) {
     object_init(&f->base, &kmsg_file_vtable);
     f->read_offset = 0;
 
-    return handle_register(&f->base);
+    return handle_register_owned(&f->base);
 }
