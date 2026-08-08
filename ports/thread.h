@@ -119,7 +119,8 @@ typedef struct NevaThread {
 } NevaThread;
 
 // Scheduler Contract
-void scheduler_add_thread(NevaThread* thread);
+// Publishes a constructed thread, or returns -1 without taking ownership.
+int scheduler_add_thread(NevaThread* thread);
 uint64_t scheduler_switch(uint64_t current_sp);
 [[noreturn]] void scheduler_start(void);
 [[noreturn]] void scheduler_kill_current(int exit_code);

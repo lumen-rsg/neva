@@ -246,6 +246,17 @@ if qemu.found()
         ],
         depends: [kernel, fat32_image, ext4_image, nevfs_image],
     )
+    run_target(
+        'qemu-test-smp4',
+        command: [
+            python,
+            files('tools/test_runner.py'),
+            build_root,
+            '--skip-build',
+            '--smp=4',
+        ],
+        depends: [kernel, fat32_image, ext4_image, nevfs_image],
+    )
 endif
 
 summary(

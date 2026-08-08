@@ -193,6 +193,12 @@ Progress:
   PMM and map failures now roll back every frame mapped by the load. Host
   fault-injection covers malformed images and both rollback paths; 4-vCPU QEMU
   boot, exec, libsilt, and page-accounting regressions pass.
+- [x] Made spawn construction fail atomically on short executable reads, kernel
+  mapping copies, stack/trampoline/argv mappings, capability inheritance, and a
+  full scheduler. Argv parsing now obeys both its supplied length and the
+  destination-page layout. Oversized argv and repeated scheduler-full spawn
+  attempts preserve exact heap and PMM usage on 1- and 4-vCPU QEMU, and every
+  rejected child is fully unpublished and reclaimed.
 
 ### [ ] P1.2 Harden PMM and kernel heap metadata
 

@@ -37,6 +37,7 @@ app_names = [
     'test_console_rights',
     'test_handle_close',
     'test_page_ownership',
+    'test_spawn_rollback',
     'ipc_parent',
     'ipc_child',
     'test_isolation',

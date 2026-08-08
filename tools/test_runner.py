@@ -23,6 +23,11 @@ SOURCE_DIR = Path(__file__).resolve().parent.parent
 POSITIONAL_ARGS = [arg for arg in sys.argv[1:] if not arg.startswith('--')]
 BUILD_DIR = Path(POSITIONAL_ARGS[0] if POSITIONAL_ARGS else "build-meson").resolve()
 SKIP_BUILD = '--skip-build' in sys.argv[1:]
+SMP = next(
+    (int(arg.removeprefix('--smp=')) for arg in sys.argv[1:]
+     if arg.startswith('--smp=')),
+    1,
+)
 
 
 def qemu_command():
@@ -30,6 +35,7 @@ def qemu_command():
         'qemu-system-aarch64',
         '-M', 'virt,gic-version=3',
         '-cpu', 'cortex-a72',
+        '-smp', str(SMP),
         '-nographic',
         '-kernel', str(BUILD_DIR / 'neva.elf'),
         '-drive', f'file={BUILD_DIR / "disk.img"},format=raw,if=none,id=hd0',
@@ -104,6 +110,9 @@ TESTS = [
 
     # Phase 2/9: address space isolation
     ('test_isolation', [b'ISOLATION_TEST: PASS'], 'isolation_test'),
+
+    # P1.1: scheduler-full spawn rollback must not leak heap or PMM pages.
+    ('test_spawn_rollback', [b'SPAWN_ROLLBACK_TEST: PASS'], 'spawn_rollback'),
 ]
 
 # Boot log checks (phase verification via kernel messages)

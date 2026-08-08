@@ -329,6 +329,7 @@ meson compile -C build-meson run-gui     # Build + run with virtio GPU/input
 meson compile -C build-meson debug       # Verbose kernel/QEMU debug run
 meson compile -C build-meson fault-access-test  # Fault-recovery integration test
 meson compile -C build-meson qemu-test   # Automated UART/QEMU regression suite
+meson compile -C build-meson qemu-test-smp4  # Same regression suite on four CPUs
 ```
 
 Set `ARM_GNU_ROOT` or `CROSS_COMPILE` before running the setup helper to select a

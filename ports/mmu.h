@@ -172,8 +172,9 @@ void mmu_enable_secondary(void);
 // Get the kernel's master address space (identity-mapped)
 AddressSpace* mmu_kernel_address_space(void);
 
-// Copy all kernel page table entries into a process PGD (shares L1-L3 pages)
-void mmu_copy_kernel_mapping(AddressSpace* dest);
+// Copy kernel mappings into a process PGD. Returns -1 after rolling back any
+// partially copied private table hierarchy when a page allocation fails.
+int mmu_copy_kernel_mapping(AddressSpace* dest);
 
 // ============================================================================
 // User Process Memory Layout

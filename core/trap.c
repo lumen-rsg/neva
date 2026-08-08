@@ -736,7 +736,14 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
-                mmu_copy_kernel_mapping(child_as);
+                if (mmu_copy_kernel_mapping(child_as) < 0) {
+                    mmu_destroy_address_space(child_as);
+                    kfree(child_as);
+                    kfree(child);
+                    kfree(child_kstack);
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
 
                 // Eager-copy user pages
                 if (mmu_fork_user_mapping(child_as, parent->address_space) < 0) {
@@ -830,7 +837,16 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 kmalloc_track(child_kstack, child);
 
                 // Add child to scheduler
-                scheduler_add_thread(child);
+                if (scheduler_add_thread(child) < 0) {
+                    process_handle_release_all(child);
+                    mmu_destroy_user_mapping(child_as);
+                    mmu_destroy_address_space(child_as);
+                    kfree(child_as);
+                    extern void kfree_thread_owned(NevaThread* owner);
+                    kfree_thread_owned(child);
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
 
                 // Return child PID to parent
                 frame->x[0] = (uint64_t)child->id;

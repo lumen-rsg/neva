@@ -46,7 +46,8 @@ static void switch_ttbr0(AddressSpace* as) {
     __asm__ volatile("msr ttbr0_el1, %0" : : "r"(ttbr0) : "memory");
 }
 
-void scheduler_add_thread(NevaThread* thread) {
+int scheduler_add_thread(NevaThread* thread) {
+    if (!thread) return -1;
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
 
     // Find a free slot (NULL entry) or append
@@ -61,9 +62,11 @@ void scheduler_add_thread(NevaThread* thread) {
         slot = thread_count++;
     }
 
+    int result = -1;
     if (slot >= 0) {
         thread->state = THREAD_READY;
         threads[slot] = thread;
+        result = 0;
     } else {
         LOG_ERROR0("sched: no thread slots!\n");
     }
@@ -71,7 +74,8 @@ void scheduler_add_thread(NevaThread* thread) {
     spinlock_irq_restore(flags);
 
     // Wake any idle secondary CPUs so they can pick up the new thread
-    __asm__ volatile("sev" ::: "memory");
+    if (result == 0) __asm__ volatile("sev" ::: "memory");
+    return result;
 }
 
 NevaThread* scheduler_current_thread(void) {

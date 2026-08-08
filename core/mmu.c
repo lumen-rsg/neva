@@ -285,7 +285,11 @@ AddressSpace* mmu_create_address_space(void) {
     if (!as) return NULL;
 
     as->pgd = alloc_table();
-    if (!as->pgd) return NULL;
+    if (!as->pgd) {
+        extern void kfree(void* ptr);
+        kfree(as);
+        return NULL;
+    }
 
     as->asid = next_asid++;
     as->user_base = 0;
@@ -294,8 +298,8 @@ AddressSpace* mmu_create_address_space(void) {
     return as;
 }
 
-void mmu_copy_kernel_mapping(AddressSpace* dest) {
-    if (!dest || !dest->pgd) return;
+int mmu_copy_kernel_mapping(AddressSpace* dest) {
+    if (!dest || !dest->pgd) return -1;
 
     AddressSpace* kern = mmu_kernel_address_space();
 
@@ -313,7 +317,8 @@ void mmu_copy_kernel_mapping(AddressSpace* dest) {
             // Keep only kernel entries (device MMIO + kernel RAM).
             uint64_t* kern_pud = (uint64_t*)pte_to_paddr(entry);
             uint64_t* new_pud = alloc_table();
-            if (!new_pud) continue;
+            if (!new_pud) return -1;
+            dest->pgd[i] = make_table_entry((uintptr_t)new_pud);
 
             for (int j = 0; j < MMU_PTE_PER_TABLE; j++) {
                 if (!is_table(kern_pud[j])) {
@@ -323,7 +328,11 @@ void mmu_copy_kernel_mapping(AddressSpace* dest) {
 
                 uint64_t* kern_pmd = (uint64_t*)pte_to_paddr(kern_pud[j]);
                 uint64_t* new_pmd = alloc_table();
-                if (!new_pmd) continue;
+                if (!new_pmd) {
+                    mmu_destroy_user_mapping(dest);
+                    return -1;
+                }
+                new_pud[j] = make_table_entry((uintptr_t)new_pmd);
                 int pmd_has_entries = 0;
 
                 for (int k = 0; k < MMU_PTE_PER_TABLE; k++) {
@@ -334,7 +343,11 @@ void mmu_copy_kernel_mapping(AddressSpace* dest) {
 
                     uint64_t* kern_pte = (uint64_t*)pte_to_paddr(kern_pmd[k]);
                     uint64_t* new_pte = alloc_table();
-                    if (!new_pte) continue;
+                    if (!new_pte) {
+                        mmu_destroy_user_mapping(dest);
+                        return -1;
+                    }
+                    new_pmd[k] = make_table_entry((uintptr_t)new_pte);
                     int pte_has_entries = 0;
 
                     for (int l = 0; l < MMU_PTE_PER_TABLE; l++) {
@@ -366,12 +379,12 @@ void mmu_copy_kernel_mapping(AddressSpace* dest) {
                     new_pud[j] = 0;
                 }
             }
-            dest->pgd[i] = make_table_entry((uintptr_t)new_pud);
         } else {
             // PGD[1+] — pure kernel, share directly
             dest->pgd[i] = entry;
         }
     }
+    return 0;
 }
 
 void mmu_destroy_address_space(AddressSpace* as) {

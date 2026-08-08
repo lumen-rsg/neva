@@ -34,7 +34,6 @@ extern void kfree(void* ptr);
 extern size_t strlen(const char* s);
 extern void kmalloc_early_init(void);
 extern void kmalloc_init_dynamic(void);
-extern void scheduler_add_thread(NevaThread* thread);
 extern void scheduler_start(void);
 extern void gic_init(void);
 extern void timer_init(void);
@@ -92,10 +91,12 @@ static const uint8_t exit_trampoline[] = {
  * The ELF loader has already mapped code segments into the address space.
  * This function maps the stack, the exit trampoline, and forges the TrapFrame.
  */
-static void setup_user_thread(NevaThread* t, uintptr_t entry_point,
-                              AddressSpace* as, uint8_t* k_stack,
-                              uint32_t id, uintptr_t brk_base,
-                              const char* argv_buf, size_t argv_len) {
+static int setup_user_thread(NevaThread* t, uintptr_t entry_point,
+                             AddressSpace* as, uint8_t* k_stack,
+                             uint32_t id, uintptr_t brk_base,
+                             const char* argv_buf, size_t argv_len) {
+    if (!t || !as || !k_stack || (argv_len > 0 && !argv_buf)) return -1;
+
     object_init(&t->base, NULL);
     t->id = id;
     t->address_space = as;
@@ -112,32 +113,38 @@ static void setup_user_thread(NevaThread* t, uintptr_t entry_point,
         uintptr_t stack_phys = pmm_alloc_page();
         if (stack_phys == 0) {
             LOG_ERROR0("setup_user_thread: failed to alloc stack page\n");
-            return;
+            return -1;
         }
-        mmu_map_page(as, USER_STACK_BASE + (i * MMU_PAGE_SIZE), stack_phys,
-                     PTE_USER_PRIVATE_RW);
+        if (mmu_map_page(as, USER_STACK_BASE + (i * MMU_PAGE_SIZE),
+                         stack_phys, PTE_USER_PRIVATE_RW) < 0) {
+            pmm_free_page(stack_phys);
+            return -1;
+        }
     }
 
     // 2. Map the exit trampoline page at USER_TRAMPOLINE_BASE
     uintptr_t trampoline_phys = pmm_alloc_page();
     if (trampoline_phys == 0) {
         LOG_ERROR0("setup_user_thread: failed to alloc trampoline page\n");
-        return;
+        return -1;
     }
     uint8_t* trampoline_dst = (uint8_t*)trampoline_phys;
     for (size_t i = 0; i < MMU_PAGE_SIZE; i++) trampoline_dst[i] = 0;
     for (size_t i = 0; i < sizeof(exit_trampoline); i++) {
         trampoline_dst[i] = exit_trampoline[i];
     }
-    mmu_map_page(as, USER_TRAMPOLINE_BASE, trampoline_phys,
-                 PTE_USER_PRIVATE_RX);
+    if (mmu_map_page(as, USER_TRAMPOLINE_BASE, trampoline_phys,
+                     PTE_USER_PRIVATE_RX) < 0) {
+        pmm_free_page(trampoline_phys);
+        return -1;
+    }
 
     // 2b. Map the signal return trampoline at USER_SIGTRAMP_BASE
     //     mov x8, #15; svc #0  (SYS_SIGRETURN)
     uintptr_t sigtramp_phys = pmm_alloc_page();
     if (sigtramp_phys == 0) {
         LOG_ERROR0("setup_user_thread: failed to alloc sigtramp page\n");
-        return;
+        return -1;
     }
     uint8_t* sigtramp_dst = (uint8_t*)sigtramp_phys;
     for (size_t i = 0; i < MMU_PAGE_SIZE; i++) sigtramp_dst[i] = 0;
@@ -146,56 +153,60 @@ static void setup_user_thread(NevaThread* t, uintptr_t entry_point,
     sigtramp_dst[2] = 0x80; sigtramp_dst[3] = 0xD2;
     sigtramp_dst[4] = 0x01; sigtramp_dst[5] = 0x00;
     sigtramp_dst[6] = 0x00; sigtramp_dst[7] = 0xD4;
-    mmu_map_page(as, USER_SIGTRAMP_BASE, sigtramp_phys,
-                 PTE_USER_PRIVATE_RX);
+    if (mmu_map_page(as, USER_SIGTRAMP_BASE, sigtramp_phys,
+                     PTE_USER_PRIVATE_RX) < 0) {
+        pmm_free_page(sigtramp_phys);
+        return -1;
+    }
 
     // 3. Map argv page and build C-style argv array
     //    Layout: [ptr0][ptr1]...[ptrN][NULL]  followed by  "str0\0str1\0..."
     int actual_argc = 0;
     if (argv_buf && argv_len > 0) {
-        uintptr_t argv_phys = pmm_alloc_page();
-        if (argv_phys) {
-            uint8_t* page = (uint8_t*)argv_phys;
-            for (size_t i = 0; i < MMU_PAGE_SIZE; i++) page[i] = 0;
+        size_t offset = 0;
+        size_t starts[16];
+        size_t lens[16];
+        size_t string_bytes = 0;
 
-            // First pass: count tokens in "name arg1 arg2 ..."
-            // argv_buf from the shell is: tokens[1] tokens[2] ... (no program name)
-            // We prepend the program name from argv_buf itself (first token).
-            // Actually argv_buf already contains "name arg1 arg2 ..."
-            const char* p = argv_buf;
-            int starts[16];
-            int lens[16];
-            actual_argc = 0;
-            while (*p && actual_argc < 16) {
-                while (*p == ' ') p++;
-                if (*p == '\0') break;
-                starts[actual_argc] = (int)(p - argv_buf);
-                while (*p && *p != ' ') p++;
-                lens[actual_argc] = (int)(p - argv_buf) - starts[actual_argc];
-                actual_argc++;
-            }
+        while (offset < argv_len) {
+            while (offset < argv_len && argv_buf[offset] == ' ') offset++;
+            if (offset == argv_len) break;
+            if (actual_argc == 16) return -1;
 
-            // Build the argv array on the page:
-            // [char* ptr0][char* ptr1]...[char* NULL] [string data...]
-            // Pointers area: (actual_argc + 1) * 8 bytes (NULL terminated)
-            size_t ptr_area = (size_t)(actual_argc + 1) * sizeof(uint64_t);
-            size_t str_offset = ptr_area;
-            uint64_t* ptrs = (uint64_t*)page;
-
-            for (int i = 0; i < actual_argc; i++) {
-                ptrs[i] = USER_ARGV_BASE + str_offset;
-                for (int j = 0; j < lens[i]; j++) {
-                    page[str_offset++] = (uint8_t)argv_buf[starts[i] + j];
-                }
-                page[str_offset++] = '\0';
-            }
-            ptrs[actual_argc] = 0;  // NULL terminator
-
-            mmu_map_page(as, USER_ARGV_BASE, argv_phys,
-                         PTE_USER_PRIVATE_RW);
+            starts[actual_argc] = offset;
+            while (offset < argv_len && argv_buf[offset] != ' ') offset++;
+            lens[actual_argc] = offset - starts[actual_argc];
+            string_bytes += lens[actual_argc] + 1;
+            actual_argc++;
         }
-    } else {
-        actual_argc = 0;
+
+        size_t ptr_area = (size_t)(actual_argc + 1) * sizeof(uint64_t);
+        if (ptr_area > MMU_PAGE_SIZE || string_bytes > MMU_PAGE_SIZE - ptr_area) {
+            return -1;
+        }
+
+        uintptr_t argv_phys = pmm_alloc_page();
+        if (!argv_phys) return -1;
+
+        uint8_t* page = (uint8_t*)argv_phys;
+        for (size_t i = 0; i < MMU_PAGE_SIZE; i++) page[i] = 0;
+
+        size_t str_offset = ptr_area;
+        uint64_t* ptrs = (uint64_t*)page;
+        for (int i = 0; i < actual_argc; i++) {
+            ptrs[i] = USER_ARGV_BASE + str_offset;
+            for (size_t j = 0; j < lens[i]; j++) {
+                page[str_offset++] = (uint8_t)argv_buf[starts[i] + j];
+            }
+            page[str_offset++] = '\0';
+        }
+        ptrs[actual_argc] = 0;
+
+        if (mmu_map_page(as, USER_ARGV_BASE, argv_phys,
+                         PTE_USER_PRIVATE_RW) < 0) {
+            pmm_free_page(argv_phys);
+            return -1;
+        }
     }
 
     // 4. Forge TrapFrame for EL0t entry
@@ -211,6 +222,19 @@ static void setup_user_thread(NevaThread* t, uintptr_t entry_point,
     frame->x[1] = (actual_argc > 0) ? USER_ARGV_BASE : 0;  // argv
 
     t->kernel_sp = (uint64_t)frame;
+    return 0;
+}
+
+static void destroy_unpublished_process(NevaThread* thread, uint8_t* kernel_stack,
+                                        AddressSpace* address_space) {
+    if (thread && thread->handles) process_handle_release_all(thread);
+    if (address_space) {
+        mmu_destroy_user_mapping(address_space);
+        mmu_destroy_address_space(address_space);
+        kfree(address_space);
+    }
+    if (kernel_stack) kfree(kernel_stack);
+    if (thread) kfree(thread);
 }
 
 static inline void sys_yield(void) {
@@ -284,11 +308,16 @@ uint64_t vfs_open_binary(const char* name, void** out_buf, uint32_t* out_size) {
         return (uint64_t)-1;
     }
     NevaMessage read_msg = { .method = FILE_RPC_READ, .arg0 = (uint64_t)code_mem, .arg1 = file_size };
-    file_obj->vtable->rpc(file_obj, &read_msg);
+    uint64_t bytes_read = file_obj->vtable->rpc(file_obj, &read_msg);
 
     // Release the file handle — don't leak RamFile in the global table
     handle_release(file_h);
     object_release(file_obj);
+
+    if (bytes_read != file_size) {
+        kfree(code_mem);
+        return (uint64_t)-1;
+    }
 
     *out_buf = code_mem;
     *out_size = file_size;
@@ -309,7 +338,12 @@ static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
         kfree(code_mem);
         return (uint64_t)-1;
     }
-    mmu_copy_kernel_mapping(as);
+    if (mmu_copy_kernel_mapping(as) < 0) {
+        kfree(code_mem);
+        mmu_destroy_address_space(as);
+        kfree(as);
+        return (uint64_t)-1;
+    }
 
     //    ASLR bias: disabled for static executables (no relocation processing).
     //    Non-PIE binaries use absolute addresses in data segment which break
@@ -329,6 +363,7 @@ static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
     NevaThread* t = (NevaThread*)kmalloc(sizeof(NevaThread));
     uint8_t* k_stack = (uint8_t*)kmalloc(16384);
     if (!t || !k_stack) {
+        destroy_unpublished_process(t, k_stack, as);
         return (uint64_t)-1;
     }
 
@@ -352,39 +387,59 @@ static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
     t->ipc_wait_slot = 0xFF;
     t->owned_allocs = NULL;
 
-    // Track process-owned allocations for cleanup on exit
-    extern void kmalloc_track(void* ptr, NevaThread* owner);
-    kmalloc_track(t, t);        // Thread struct owns itself
-    kmalloc_track(k_stack, t);  // Kernel stack owned by thread
-
     // 8. Create user process
-    setup_user_thread(t, elf_result.entry_point, as, k_stack, pid,
-                      elf_result.brk_base, argv_buf, argv_len);
+    if (setup_user_thread(t, elf_result.entry_point, as, k_stack, pid,
+                          elf_result.brk_base, argv_buf, argv_len) < 0) {
+        destroy_unpublished_process(t, k_stack, as);
+        return (uint64_t)-1;
+    }
 
     // 9. Initialize per-process handle table and inherit standard handles
-    handle_table_init(t);
+    if (handle_table_init(t) < 0) {
+        destroy_unpublished_process(t, k_stack, as);
+        return (uint64_t)-1;
+    }
     // Resolve parent thread early (needed for handle inheritance and later setup)
     NevaThread* current = scheduler_current_thread();
     // Handle 1: use custom console (IpcConsole) if provided, otherwise inherit
     // from parent process's handle table (so IPC console proxies chain correctly),
     // falling back to the global console for kernel-spawned processes.
     if (console_obj) {
-        process_handle_register(t, console_obj, console_rights); // Custom console -> slot 1
+        if (process_handle_register(t, console_obj, console_rights)
+            == NEVA_INVALID_HANDLE) {
+            destroy_unpublished_process(t, k_stack, as);
+            return (uint64_t)-1;
+        }
     } else {
         uint32_t inherited_rights = HANDLE_RIGHT_ALL;
         NevaObject* parent_console = current
             ? process_handle_acquire(current, 1, 0, &inherited_rights) : NULL;
         NevaObject* inherited_console = parent_console
             ? parent_console : handle_acquire(1);
-        process_handle_register(t, inherited_console, inherited_rights);
+        neva_handle_t console_handle = process_handle_register(
+            t, inherited_console, inherited_rights);
         object_release(inherited_console);
+        if (console_handle == NEVA_INVALID_HANDLE) {
+            destroy_unpublished_process(t, k_stack, as);
+            return (uint64_t)-1;
+        }
     }
     NevaObject* inherited_vfs = handle_acquire(2);
-    process_handle_register(t, inherited_vfs, HANDLE_RIGHT_ALL);  // VFS -> slot 2
+    neva_handle_t vfs_handle = process_handle_register(
+        t, inherited_vfs, HANDLE_RIGHT_ALL);
     object_release(inherited_vfs);
+    if (vfs_handle == NEVA_INVALID_HANDLE) {
+        destroy_unpublished_process(t, k_stack, as);
+        return (uint64_t)-1;
+    }
     NevaObject* inherited_system = handle_acquire(3);
-    process_handle_register(t, inherited_system, HANDLE_RIGHT_ALL);  // System -> slot 3
+    neva_handle_t system_handle = process_handle_register(
+        t, inherited_system, HANDLE_RIGHT_ALL);
     object_release(inherited_system);
+    if (system_handle == NEVA_INVALID_HANDLE) {
+        destroy_unpublished_process(t, k_stack, as);
+        return (uint64_t)-1;
+    }
 
     // Initialize SHM mapping tracking
     for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
@@ -410,7 +465,20 @@ static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
             t->groups[gi] = current->groups[gi];
     }
 
-    scheduler_add_thread(t);
+    // Track process-owned allocations only after construction is complete.
+    extern void kmalloc_track(void* ptr, NevaThread* owner);
+    extern void kfree_thread_owned(NevaThread* owner);
+    kmalloc_track(t, t);
+    kmalloc_track(k_stack, t);
+
+    if (scheduler_add_thread(t) < 0) {
+        process_handle_release_all(t);
+        mmu_destroy_user_mapping(as);
+        mmu_destroy_address_space(as);
+        kfree(as);
+        kfree_thread_owned(t);
+        return (uint64_t)-1;
+    }
 
     return (uint64_t)pid; // Success — return child PID
 }
