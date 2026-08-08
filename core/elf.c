@@ -45,12 +45,12 @@ static int elf_validate(const Elf64_Ehdr* hdr, size_t image_size) {
 // Map ELF segment flags to ARM64 PTE flags
 static uint64_t elf_flags_to_pte(uint32_t p_flags) {
     if (p_flags & PF_X) {
-        return PTE_USER_RX;   // Read + Execute only (W^X)
+        return PTE_USER_PRIVATE_RX;   // Read + Execute only (W^X)
     }
     if (p_flags & PF_W) {
-        return PTE_USER_RW;
+        return PTE_USER_PRIVATE_RW;
     }
-    return PTE_USER_RO;
+    return PTE_USER_PRIVATE_RO;
 }
 
 int elf_load(AddressSpace* as, const void* image, size_t image_size,

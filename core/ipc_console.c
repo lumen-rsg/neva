@@ -151,7 +151,7 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
         // Map buffer page into server's address space
         if (caller->ipc_buf_paddr && server->address_space) {
             mmu_map_page(server->address_space, USER_IPCBUF_BASE,
-                         caller->ipc_buf_paddr, PTE_USER_RW);
+                         caller->ipc_buf_paddr, PTE_USER_IPC_RW);
             server->ipc_buf_paddr = caller->ipc_buf_paddr;
             server->ipc_buf_len = caller->ipc_buf_len;
         } else {

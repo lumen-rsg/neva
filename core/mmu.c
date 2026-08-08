@@ -409,6 +409,12 @@ int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent) {
                     uint64_t pte = pte_table[pte_i];
                     if (!(pte & PTE_VALID)) continue;
                     if (!(pte & PTE_USER)) continue;  // Skip kernel entries
+                    // External mappings are reconstructed by their owning
+                    // subsystem. Fork must not duplicate SHM, IPC, or device
+                    // frames as anonymous private memory.
+                    if ((pte & PTE_BACKING_MASK) != PTE_BACKING_PRIVATE) {
+                        continue;
+                    }
 
                     // Reconstruct virtual address
                     uintptr_t vaddr = ((uintptr_t)pgd_i << MMU_PGD_SHIFT) |
@@ -445,19 +451,17 @@ int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent) {
 
 // Free user-mapped physical pages in the lower half of the address space.
 //
-// Because PGD[0] is shared with the kernel (both kernel RAM at 0x40000000
+// Because PGD[0] can be shared with the kernel (both kernel RAM at 0x40000000
 // and user code at 0x10000 fall in the same 512 GB region), the PUD/PMD/PTE
-// tables under PGD[0] are shared. We must NOT free those shared tables.
-// Instead, we walk the shared tables and free only the physical pages mapped
-// at user VAs (below the kernel's RAM base), then clear those PTE entries.
+// tables under PGD[0] may be shared. We must NOT free shared tables. Instead,
+// walk them and identify user mappings by PTE_USER; user stacks live above the
+// kernel RAM base, so a virtual-address cutoff is not a valid ownership test.
 //
 // For PGD entries that are NOT shared (user-only), we free the entire subtree.
 void mmu_destroy_user_mapping(AddressSpace* as) {
     if (!as || !as->pgd) return;
 
     AddressSpace* kern = mmu_kernel_address_space();
-    uintptr_t ram_base = 0x40000000UL; // Kernel RAM start — user VA boundary
-
     for (int pgd_i = 0; pgd_i < MMU_PTE_PER_TABLE; pgd_i++) {
         uint64_t pgd_entry = as->pgd[pgd_i];
         if (!is_table(pgd_entry)) continue;
@@ -477,16 +481,15 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
                 for (int pte_i = 0; pte_i < MMU_PTE_PER_TABLE; pte_i++) {
                     if (!(pte_table[pte_i] & PTE_VALID)) continue;
 
-                    // Compute the VA of this PTE
-                    uintptr_t va = ((uintptr_t)pgd_i << MMU_PGD_SHIFT) |
-                                   ((uintptr_t)pud_i << MMU_PUD_SHIFT) |
-                                   ((uintptr_t)pmd_i << MMU_PMD_SHIFT) |
-                                   ((uintptr_t)pte_i << MMU_PTE_SHIFT);
-
-                    // Only free pages in user VA space (below kernel RAM)
-                    if (va < ram_base) {
+                    // Only private user mappings transfer frame ownership to
+                    // the address space. External SHM/IPC/device mappings are
+                    // unmapped here but released by their actual owner.
+                    if (pte_table[pte_i] & PTE_USER) {
                         uintptr_t paddr = pte_to_paddr(pte_table[pte_i]);
-                        pmm_free_page(paddr);
+                        if ((pte_table[pte_i] & PTE_BACKING_MASK)
+                            == PTE_BACKING_PRIVATE) {
+                            pmm_free_page(paddr);
+                        }
                         pte_table[pte_i] = 0; // Clear the entry
                     }
                 }

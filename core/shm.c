@@ -145,9 +145,11 @@ uintptr_t shm_map(NevaThread* t, ShmRegion* shm, uint32_t handle) {
     vaddr = t->shm_next_vaddr;
 
     // Map all pages
+    uint64_t mapping_flags = shm->owns_pages
+        ? PTE_USER_SHM_RW : PTE_USER_DEVICE_RW;
     for (uint32_t i = 0; i < shm->page_count; i++) {
         int rc = mmu_map_page(t->address_space, vaddr + i * PAGE_SIZE,
-                              shm->pages[i], PTE_USER_RW);
+                              shm->pages[i], mapping_flags);
         if (rc != 0) {
             // Rollback: unmap already-mapped pages
             for (uint32_t j = 0; j < i; j++) {

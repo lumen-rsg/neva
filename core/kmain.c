@@ -114,7 +114,8 @@ static void setup_user_thread(NevaThread* t, uintptr_t entry_point,
             LOG_ERROR0("setup_user_thread: failed to alloc stack page\n");
             return;
         }
-        mmu_map_page(as, USER_STACK_BASE + (i * MMU_PAGE_SIZE), stack_phys, PTE_USER_RW);
+        mmu_map_page(as, USER_STACK_BASE + (i * MMU_PAGE_SIZE), stack_phys,
+                     PTE_USER_PRIVATE_RW);
     }
 
     // 2. Map the exit trampoline page at USER_TRAMPOLINE_BASE
@@ -128,7 +129,8 @@ static void setup_user_thread(NevaThread* t, uintptr_t entry_point,
     for (size_t i = 0; i < sizeof(exit_trampoline); i++) {
         trampoline_dst[i] = exit_trampoline[i];
     }
-    mmu_map_page(as, USER_TRAMPOLINE_BASE, trampoline_phys, PTE_USER_RX);
+    mmu_map_page(as, USER_TRAMPOLINE_BASE, trampoline_phys,
+                 PTE_USER_PRIVATE_RX);
 
     // 2b. Map the signal return trampoline at USER_SIGTRAMP_BASE
     //     mov x8, #15; svc #0  (SYS_SIGRETURN)
@@ -144,7 +146,8 @@ static void setup_user_thread(NevaThread* t, uintptr_t entry_point,
     sigtramp_dst[2] = 0x80; sigtramp_dst[3] = 0xD2;
     sigtramp_dst[4] = 0x01; sigtramp_dst[5] = 0x00;
     sigtramp_dst[6] = 0x00; sigtramp_dst[7] = 0xD4;
-    mmu_map_page(as, USER_SIGTRAMP_BASE, sigtramp_phys, PTE_USER_RX);
+    mmu_map_page(as, USER_SIGTRAMP_BASE, sigtramp_phys,
+                 PTE_USER_PRIVATE_RX);
 
     // 3. Map argv page and build C-style argv array
     //    Layout: [ptr0][ptr1]...[ptrN][NULL]  followed by  "str0\0str1\0..."
@@ -188,7 +191,8 @@ static void setup_user_thread(NevaThread* t, uintptr_t entry_point,
             }
             ptrs[actual_argc] = 0;  // NULL terminator
 
-            mmu_map_page(as, USER_ARGV_BASE, argv_phys, PTE_USER_RW);
+            mmu_map_page(as, USER_ARGV_BASE, argv_phys,
+                         PTE_USER_PRIVATE_RW);
         }
     } else {
         actual_argc = 0;

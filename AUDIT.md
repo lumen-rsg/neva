@@ -139,6 +139,15 @@ Required work:
 - Respect read-only versus writable SHM grants.
 - Make exec and exit teardown order explicit and transactional.
 
+Progress:
+
+- [x] Tagged EL0 PTEs as private, SHM, IPC, or device-backed. Exit and exec
+  teardown now release only private frames, fork excludes externally owned
+  mappings, and teardown identifies EL0 pages by `PTE_USER` instead of leaking
+  the 16-page user stack above the kernel RAM base. An adversarial SHM
+  fork/exit/reuse test verifies shared contents and exact PMM accounting on
+  1- and 4-vCPU QEMU.
+
 Acceptance:
 
 - Shared pages survive one participant exiting and are freed exactly once.

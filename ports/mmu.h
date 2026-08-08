@@ -41,6 +41,17 @@
 #define PTE_PXN         (1ULL << 53)  // Privileged Execute Never
 #define PTE_UXN         (1ULL << 54)  // Unprivileged Execute Never
 
+// Software-defined bits [57:55] record who owns an EL0 mapping's physical
+// frame. ARM64 ignores these bits during translation. Teardown releases only
+// PRIVATE frames; SHM objects, IPC senders, and devices retain ownership of
+// their externally backed frames.
+#define PTE_BACKING_SHIFT    55U
+#define PTE_BACKING_MASK     (7ULL << PTE_BACKING_SHIFT)
+#define PTE_BACKING_PRIVATE  (1ULL << PTE_BACKING_SHIFT)
+#define PTE_BACKING_SHM      (2ULL << PTE_BACKING_SHIFT)
+#define PTE_BACKING_IPC      (3ULL << PTE_BACKING_SHIFT)
+#define PTE_BACKING_DEVICE   (4ULL << PTE_BACKING_SHIFT)
+
 // Shareability attributes (bits [9:8])
 #define PTE_INNER_SH    (3ULL << 8)   // Inner Shareable
 #define PTE_OUTER_SH    (2ULL << 8)   // Outer Shareable
@@ -70,6 +81,16 @@
 // PTE_USER_EXEC maps RWX — do not use for code pages. Use PTE_USER_RX instead.
 #define PTE_USER_EXEC       (PTE_VALID | PTE_AF | PTE_USER | PTE_INNER_SH | PTE_ATTR_NORMAL)
 
+// User mapping kinds. Callers allocating a private PMM frame transfer its
+// ownership to the address space with PRIVATE. External owners use the
+// corresponding non-owning backing type.
+#define PTE_USER_PRIVATE_RW (PTE_USER_RW | PTE_BACKING_PRIVATE)
+#define PTE_USER_PRIVATE_RO (PTE_USER_RO | PTE_BACKING_PRIVATE)
+#define PTE_USER_PRIVATE_RX (PTE_USER_RX | PTE_BACKING_PRIVATE)
+#define PTE_USER_SHM_RW     (PTE_USER_RW | PTE_BACKING_SHM)
+#define PTE_USER_IPC_RW     (PTE_USER_RW | PTE_BACKING_IPC)
+#define PTE_USER_DEVICE_RW  (PTE_USER_RW | PTE_BACKING_DEVICE)
+
 // ============================================================================
 // Address Space
 // ============================================================================
@@ -95,7 +116,7 @@ AddressSpace* mmu_create_address_space(void);
 // Destroy an address space and free all page tables
 void mmu_destroy_address_space(AddressSpace* as);
 
-// Free all user-mapped pages and page tables (skips kernel-shared entries)
+// Clear all EL0 mappings, release private frames, and free unshared page tables.
 void mmu_destroy_user_mapping(AddressSpace* as);
 
 // Copy all user-mapped pages from parent to child (eager fork).

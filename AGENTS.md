@@ -262,6 +262,11 @@ per-interface, defined as typed enums in port headers. Userspace mirrors these a
 
 - `kmalloc()` returns **zeroed, 16-byte aligned** memory. Do not redundant-zero.
 - `kfree()` is available for individual allocations (free-list allocator with coalescing).
+- Every EL0 PTE must carry one `PTE_BACKING_*` kind. Address spaces own and
+  release only `PTE_BACKING_PRIVATE` frames; SHM objects, IPC senders, and
+  devices retain ownership of their mappings.
+- Fork eagerly copies private EL0 mappings and omits externally backed SHM,
+  IPC, and device windows; those subsystems must reconstruct mappings explicitly.
 - Stack sizes are currently fixed at 4096 bytes per thread.
 - Kernel heap is 128 KB. Be frugal.
 

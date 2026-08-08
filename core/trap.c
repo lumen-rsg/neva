@@ -227,7 +227,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                         frame->x[0] = (uint64_t)-1;
                         return (uint64_t)frame;
                     }
-                    mmu_map_page(current->address_space, va, phys, PTE_USER_RW);
+                    mmu_map_page(current->address_space, va, phys,
+                                 PTE_USER_PRIVATE_RW);
                 }
                 current->brk_base += (uintptr_t)incr;
             }
@@ -318,7 +319,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 // Map buffer page into target's address space if present
                 if (target->ipc_buf_paddr && target->address_space) {
                     mmu_map_page(target->address_space, USER_IPCBUF_BASE,
-                                 target->ipc_buf_paddr, PTE_USER_RW);
+                                 target->ipc_buf_paddr, PTE_USER_IPC_RW);
                 }
 
                 // Deliver results to target's trap frame
@@ -394,7 +395,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 // Map buffer page into receiver's address space if sender has one
                 if (sender->ipc_buf_paddr && receiver->address_space) {
                     mmu_map_page(receiver->address_space, USER_IPCBUF_BASE,
-                                 sender->ipc_buf_paddr, PTE_USER_RW);
+                                 sender->ipc_buf_paddr, PTE_USER_IPC_RW);
                     receiver->ipc_buf_paddr = sender->ipc_buf_paddr;
                     receiver->ipc_buf_len = sender->ipc_buf_len;
                     frame->x[5] = sender->ipc_buf_len;
@@ -428,7 +429,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 // Map buffer if async sender had one
                 if (slot->buf_paddr && receiver->address_space) {
                     mmu_map_page(receiver->address_space, USER_IPCBUF_BASE,
-                                 slot->buf_paddr, PTE_USER_RW);
+                                 slot->buf_paddr, PTE_USER_IPC_RW);
                     receiver->ipc_buf_paddr = slot->buf_paddr;
                     receiver->ipc_buf_len = slot->buf_len;
                     frame->x[5] = slot->buf_len;
@@ -883,8 +884,12 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                                 for (int pte_i = 0; pte_i < MMU_PTE_PER_TABLE; pte_i++) {
                                     if (!(pte[pte_i] & PTE_VALID)) continue;
                                     if (!(pte[pte_i] & PTE_USER)) continue;
-                                    uintptr_t paddr = pte[pte_i] & ~0xFFFULL;
-                                    pmm_free_page(paddr);
+                                    uintptr_t paddr = pte[pte_i]
+                                        & 0x0000FFFFFFFFF000ULL;
+                                    if ((pte[pte_i] & PTE_BACKING_MASK)
+                                        == PTE_BACKING_PRIVATE) {
+                                        pmm_free_page(paddr);
+                                    }
                                     pte[pte_i] = 0;
                                 }
                             }
@@ -909,7 +914,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     uintptr_t stack_phys = pmm_alloc_page();
                     if (stack_phys == 0) scheduler_kill_current(1);
                     mmu_map_page(current->address_space,
-                                 USER_STACK_BASE + (i * MMU_PAGE_SIZE), stack_phys, PTE_USER_RW);
+                                 USER_STACK_BASE + (i * MMU_PAGE_SIZE), stack_phys,
+                                 PTE_USER_PRIVATE_RW);
                 }
 
                 // Map exit trampoline
@@ -923,7 +929,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 trampoline_dst[4] = 0x01; trampoline_dst[5] = 0x00;
                 trampoline_dst[6] = 0x00; trampoline_dst[7] = 0xD4;
                 mmu_map_page(current->address_space, USER_TRAMPOLINE_BASE,
-                             trampoline_phys, PTE_USER_RX);
+                             trampoline_phys, PTE_USER_PRIVATE_RX);
                 uintptr_t sigtramp_phys = pmm_alloc_page();
                 if (sigtramp_phys == 0) scheduler_kill_current(1);
                 uint8_t* sigtramp_dst = (uint8_t*)sigtramp_phys;
@@ -934,7 +940,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 sigtramp_dst[4] = 0x01; sigtramp_dst[5] = 0x00;
                 sigtramp_dst[6] = 0x00; sigtramp_dst[7] = 0xD4;
                 mmu_map_page(current->address_space, USER_SIGTRAMP_BASE,
-                             sigtramp_phys, PTE_USER_RX);
+                             sigtramp_phys, PTE_USER_PRIVATE_RX);
                 int actual_argc = 0;
                 if (argv_len > 0) {
                     uintptr_t argv_phys = pmm_alloc_page();
@@ -966,7 +972,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                         }
                         ptrs[actual_argc] = 0;
                         mmu_map_page(current->address_space, USER_ARGV_BASE,
-                                     argv_phys, PTE_USER_RW);
+                                     argv_phys, PTE_USER_PRIVATE_RW);
                     }
                 }
 
@@ -1108,7 +1114,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 // Map buffer if present
                 if (slot->buf_paddr && target->address_space) {
                     mmu_map_page(target->address_space, USER_IPCBUF_BASE,
-                                 slot->buf_paddr, PTE_USER_RW);
+                                 slot->buf_paddr, PTE_USER_IPC_RW);
                     target_frame->x[5] = slot->buf_len;
                     target->ipc_buf_paddr = slot->buf_paddr;
                     target->ipc_buf_len = slot->buf_len;
@@ -1248,7 +1254,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 // Map buffer page into receiver's address space if sender has one
                 if (sender->ipc_buf_paddr && receiver->address_space) {
                     mmu_map_page(receiver->address_space, USER_IPCBUF_BASE,
-                                 sender->ipc_buf_paddr, PTE_USER_RW);
+                                 sender->ipc_buf_paddr, PTE_USER_IPC_RW);
                     receiver->ipc_buf_paddr = sender->ipc_buf_paddr;
                     receiver->ipc_buf_len = sender->ipc_buf_len;
                     receiver->ipc_buf_caller_va = sender->ipc_buf_caller_va;
@@ -1283,7 +1289,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 // Map buffer if async sender had one
                 if (slot->buf_paddr && receiver->address_space) {
                     mmu_map_page(receiver->address_space, USER_IPCBUF_BASE,
-                                 slot->buf_paddr, PTE_USER_RW);
+                                 slot->buf_paddr, PTE_USER_IPC_RW);
                     receiver->ipc_buf_paddr = slot->buf_paddr;
                     receiver->ipc_buf_len = slot->buf_len;
                     frame->x[5] = slot->buf_len;
