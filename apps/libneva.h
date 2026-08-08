@@ -46,6 +46,7 @@
 #define SYS_SHM_UNMAP   35
 #define SYS_CREATE_IPC_CONSOLE  36
 #define SYS_SPAWN_WITH_CONSOLE  37
+#define SYS_HANDLE_CLOSE        38
 
 // ============================================================================
 // RPC Method Numbers (mirrored from kernel port headers)
@@ -152,6 +153,13 @@ static inline uint64_t sys_rpc5(uint32_t handle, uint32_t method,
     __asm__ volatile("svc #0" : "+r"(x0)
         : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8) : "memory");
     return x0;
+}
+
+static inline int sys_handle_close(uint32_t handle) {
+    register uint64_t x0 __asm__("x0") = handle;
+    register uint64_t x8 __asm__("x8") = SYS_HANDLE_CLOSE;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+    return (int)x0;
 }
 
 static inline void sys_yield(void) {

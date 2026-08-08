@@ -50,7 +50,7 @@ SRCS_ASM = boot/boot.S boot/vectors.S
 # Bootstrap apps embedded in kernel ramfs (recovery fallback)
 BOOTSTRAP_APPS = nameserv init shell
 # All user apps — built and placed in nevfs disk image
-APPS = sysinfo nameserv init ps meminfo echo cp rm test test_fault test_signal test_sigsegv test_sigkill test_sleep test_user_access test_console_rights ipc_parent ipc_child test_isolation test_fork test_exec ipc_buf_parent ipc_buf_child async_server async_client revoke_test nettest tcpipd nettest2 kmsg shell login passwd su id whoami adduser uname sleep mv touch hostname ln true false fastfetch wc head grep sort yes rev vi test_silt tcc compositord guitest terminal wm
+APPS = sysinfo nameserv init ps meminfo echo cp rm test test_fault test_signal test_sigsegv test_sigkill test_sleep test_user_access test_console_rights test_handle_close ipc_parent ipc_child test_isolation test_fork test_exec ipc_buf_parent ipc_buf_child async_server async_client revoke_test nettest tcpipd nettest2 kmsg shell login passwd su id whoami adduser uname sleep mv touch hostname ln true false fastfetch wc head grep sort yes rev vi test_silt tcc compositord guitest terminal wm
 
 # --- libsilt: Extended C library for complex userspace programs ---
 LIBSILT_SRC = $(APP_DIR)/libsilt/heap.c $(APP_DIR)/libsilt/string.c \

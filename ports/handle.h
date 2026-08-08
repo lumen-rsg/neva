@@ -26,6 +26,7 @@ typedef uint32_t neva_handle_t;
 typedef struct {
     NevaObject* obj;
     uint32_t rights;
+    uint32_t generation;
 } HandleEntry;
 
 // Forward declaration
@@ -49,6 +50,9 @@ neva_handle_t process_handle_transfer(struct NevaThread* source,
                                       struct NevaThread* destination,
                                       neva_handle_t source_handle,
                                       uint32_t requested_rights);
+int           process_handle_release(struct NevaThread* t, neva_handle_t handle);
+int           process_handle_clone_all(struct NevaThread* destination,
+                                       const struct NevaThread* source);
 void          process_handle_release_all(struct NevaThread* t);
 
 // Revoke a capability from other processes (0 = all other processes)

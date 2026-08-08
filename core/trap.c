@@ -754,13 +754,17 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 child->async_count = 0;
                 child->ipc_wait_slot = 0xFF;
 
-                // Duplicate handle table
-                handle_table_init(child);
-                for (uint32_t h = 1; h < parent->handle_count; h++) {
-                    if (parent->handles[h].obj) {
-                        process_handle_register(child, parent->handles[h].obj,
-                                                parent->handles[h].rights);
-                    }
+                // Preserve exact opaque handle values across fork, including
+                // generations and empty slots retained in the copied image.
+                if (handle_table_init(child) < 0
+                    || process_handle_clone_all(child, parent) < 0) {
+                    process_handle_release_all(child);
+                    mmu_destroy_user_mapping(child_as);
+                    mmu_destroy_address_space(child_as);
+                    kfree(child);
+                    kfree(child_kstack);
+                    frame->x[0] = (uint64_t)-1;
+                    break;
                 }
 
                 // Initialize SHM mapping tracking (fork does not inherit SHM mappings)
@@ -1466,15 +1470,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
             int rc = shm_unmap(current, handle);
             if (rc == 0) {
-                // Release the handle manually
-                if (current->handles && handle < current->handle_count) {
-                    NevaObject* obj = current->handles[handle].obj;
-                    if (obj) {
-                        obj->ref_count--;
-                        current->handles[handle].obj = NULL;
-                        current->handles[handle].rights = 0;
-                    }
-                }
+                rc = process_handle_release(current, handle);
             }
             frame->x[0] = (uint64_t)rc;
             break;
@@ -1521,6 +1517,13 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             frame->x[0] = task_spawn_ext_with_console(
                 name, argv_len > 0 ? argv_buf : NULL, argv_len, console_obj,
                 console_rights);
+            break;
+        }
+
+        case 38: { // HANDLE_CLOSE(handle)
+            NevaThread* current = scheduler_current_thread();
+            frame->x[0] = (uint64_t)process_handle_release(
+                current, (neva_handle_t)frame->x[0]);
             break;
         }
 

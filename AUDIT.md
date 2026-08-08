@@ -102,6 +102,9 @@ Progress:
   capability and added an EL0 chained-registration amplification test.
 - [x] Preserved console capability rights across ordinary and custom-console
   process spawn, with an EL0 child proving delegated handle 1 cannot regain RPC.
+- [x] Added generation-encoded process handles and an explicit close syscall;
+  fork preserves opaque values, SHM uses the common release path, and 64 EL0
+  open/close cycles prove slot reuse without stale-token aliasing or exhaustion.
 
 Acceptance:
 

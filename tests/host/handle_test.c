@@ -115,10 +115,40 @@ int main(void) {
                          HANDLE_RIGHT_ALL) == NEVA_INVALID_HANDLE,
                      "capability without transfer right cannot be transferred");
 
+    NevaObject replacement_object;
+    object_init(&replacement_object, &test_vtable);
+    neva_handle_t stale = received;
+    failed += expect(process_handle_release(&transfer_destination, received) == 0,
+                     "explicit close releases a process handle");
+    neva_handle_t replacement = process_handle_register(
+        &transfer_destination, &replacement_object, HANDLE_RIGHT_RPC);
+    failed += expect(replacement != NEVA_INVALID_HANDLE && replacement != stale,
+                     "recycled slot receives a new generation");
+    failed += expect(process_handle_resolve(&transfer_destination, stale,
+                                            HANDLE_RIGHT_RPC) == NULL,
+                     "stale generation cannot resolve recycled slot");
+    failed += expect(process_handle_resolve(&transfer_destination, replacement,
+                                            HANDLE_RIGHT_RPC)
+                     == &replacement_object,
+                     "new generation resolves replacement object");
+    failed += expect(process_handle_release(&transfer_destination, stale) == -1,
+                     "stale generation cannot close replacement object");
+
+    NevaThread clone = { .id = 22 };
+    failed += expect(handle_table_init(&clone) == 0
+                     && process_handle_clone_all(&clone,
+                                                 &transfer_destination) == 0,
+                     "fork-style handle clone succeeds");
+    failed += expect(process_handle_resolve(&clone, replacement,
+                                            HANDLE_RIGHT_RPC)
+                     == &replacement_object,
+                     "fork-style clone preserves opaque handle generation");
+
     process_handle_release_all(&child);
     process_handle_release_all(&parent);
     process_handle_release_all(&transfer_destination);
     process_handle_release_all(&transfer_source);
+    process_handle_release_all(&clone);
     handle_release(global_handle);
 
     if (failed != 0) return 1;

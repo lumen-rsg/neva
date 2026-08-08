@@ -7,6 +7,13 @@
 #include "object.h"
 
 #define MAX_HANDLES 1024
+#define PROCESS_HANDLE_SLOT_BITS 5U
+#define PROCESS_HANDLE_SLOT_MASK ((1U << PROCESS_HANDLE_SLOT_BITS) - 1U)
+#define PROCESS_HANDLE_GENERATION_MASK (UINT32_MAX >> PROCESS_HANDLE_SLOT_BITS)
+
+#if PROCESS_MAX_HANDLES != (1U << PROCESS_HANDLE_SLOT_BITS)
+#error "process handle token slot width must match PROCESS_MAX_HANDLES"
+#endif
 
 // Index 0 is reserved for NEVA_INVALID_HANDLE
 static NevaObject* handle_table[MAX_HANDLES] = { 0 };
@@ -15,6 +22,35 @@ static neva_handle_t next_free = 1;
 // Forward declarations for kernel heap
 extern void* kmalloc(size_t size);
 extern void kfree(void* ptr);
+
+static uint32_t process_handle_slot(neva_handle_t handle) {
+    return handle & PROCESS_HANDLE_SLOT_MASK;
+}
+
+static uint32_t process_handle_generation(neva_handle_t handle) {
+    return handle >> PROCESS_HANDLE_SLOT_BITS;
+}
+
+static neva_handle_t process_handle_encode(uint32_t slot, uint32_t generation) {
+    return (generation << PROCESS_HANDLE_SLOT_BITS) | slot;
+}
+
+static void process_handle_advance_generation(HandleEntry* entry) {
+    entry->generation = (entry->generation + 1U) & PROCESS_HANDLE_GENERATION_MASK;
+}
+
+static HandleEntry* process_handle_entry(NevaThread* t, neva_handle_t handle) {
+    if (!t || !t->handles || handle == NEVA_INVALID_HANDLE) return NULL;
+
+    uint32_t slot = process_handle_slot(handle);
+    if (slot == 0 || slot >= t->handle_count) return NULL;
+
+    HandleEntry* entry = &t->handles[slot];
+    if (!entry->obj || entry->generation != process_handle_generation(handle)) {
+        return NULL;
+    }
+    return entry;
+}
 
 // Insert a CapRef tracking node for a per-process handle slot.
 // The caller must not publish the handle unless this succeeds.
@@ -94,6 +130,7 @@ int handle_table_init(NevaThread* t) {
     for (int i = 0; i < PROCESS_MAX_HANDLES; i++) {
         t->handles[i].obj = NULL;
         t->handles[i].rights = 0;
+        t->handles[i].generation = 0;
     }
     t->handle_count = 1; // Slot 0 is reserved (invalid)
     return 0;
@@ -114,7 +151,7 @@ neva_handle_t process_handle_register(NevaThread* t, NevaObject* obj, uint32_t r
             t->handles[i].obj = obj;
             t->handles[i].rights = rights;
             obj->ref_count++;
-            return i;
+            return process_handle_encode(i, t->handles[i].generation);
         }
     }
 
@@ -128,41 +165,34 @@ neva_handle_t process_handle_register(NevaThread* t, NevaObject* obj, uint32_t r
     t->handles[h].obj = obj;
     t->handles[h].rights = rights;
     obj->ref_count++;
-    return h;
+    return process_handle_encode(h, t->handles[h].generation);
 }
 
 NevaObject* process_handle_resolve(NevaThread* t, neva_handle_t handle, uint32_t required_rights) {
     // Kernel thread: use global table (no rights check)
     if (!t || !t->handles) return handle_resolve(handle);
 
-    if (handle == NEVA_INVALID_HANDLE) return NULL;
-
-    // Per-process table
-    if (handle < t->handle_count && t->handles[handle].obj) {
-        if ((t->handles[handle].rights & required_rights) != required_rights) return NULL;
-        return t->handles[handle].obj;
-    }
-    return NULL;
+    HandleEntry* entry = process_handle_entry(t, handle);
+    if (!entry || (entry->rights & required_rights) != required_rights) return NULL;
+    return entry->obj;
 }
 
 int process_handle_get_rights(NevaThread* t, neva_handle_t handle,
                               uint32_t* rights_out) {
-    if (!t || !t->handles || !rights_out || handle == NEVA_INVALID_HANDLE
-        || handle >= t->handle_count || !t->handles[handle].obj) {
-        return -1;
-    }
-    *rights_out = t->handles[handle].rights;
+    if (!rights_out) return -1;
+    HandleEntry* entry = process_handle_entry(t, handle);
+    if (!entry) return -1;
+    *rights_out = entry->rights;
     return 0;
 }
 
 neva_handle_t process_handle_copy(NevaThread* t, neva_handle_t src, uint32_t attenuated_rights) {
-    if (!t || !t->handles) return NEVA_INVALID_HANDLE;
-    if (src == NEVA_INVALID_HANDLE || src >= t->handle_count) return NEVA_INVALID_HANDLE;
-    if (!t->handles[src].obj) return NEVA_INVALID_HANDLE;
+    HandleEntry* entry = process_handle_entry(t, src);
+    if (!entry) return NEVA_INVALID_HANDLE;
 
     // Attenuate: can only reduce rights, never add new ones
-    uint32_t new_rights = t->handles[src].rights & attenuated_rights;
-    return process_handle_register(t, t->handles[src].obj, new_rights);
+    uint32_t new_rights = entry->rights & attenuated_rights;
+    return process_handle_register(t, entry->obj, new_rights);
 }
 
 neva_handle_t process_handle_transfer(NevaThread* source,
@@ -172,18 +202,64 @@ neva_handle_t process_handle_transfer(NevaThread* source,
     if (!source || !source->handles || !destination || !destination->handles) {
         return NEVA_INVALID_HANDLE;
     }
-    if (source_handle == NEVA_INVALID_HANDLE
-        || source_handle >= source->handle_count) {
-        return NEVA_INVALID_HANDLE;
-    }
-
-    HandleEntry* entry = &source->handles[source_handle];
-    if (!entry->obj || (entry->rights & HANDLE_RIGHT_TRANSFER) == 0) {
+    HandleEntry* entry = process_handle_entry(source, source_handle);
+    if (!entry || (entry->rights & HANDLE_RIGHT_TRANSFER) == 0) {
         return NEVA_INVALID_HANDLE;
     }
 
     uint32_t transferred_rights = entry->rights & requested_rights;
     return process_handle_register(destination, entry->obj, transferred_rights);
+}
+
+int process_handle_release(NevaThread* t, neva_handle_t handle) {
+    HandleEntry* entry = process_handle_entry(t, handle);
+    if (!entry) return -1;
+
+    uint32_t slot = process_handle_slot(handle);
+    NevaObject* obj = entry->obj;
+    capref_remove(obj, t, slot);
+    entry->obj = NULL;
+    entry->rights = 0;
+    process_handle_advance_generation(entry);
+
+    obj->ref_count--;
+    if (obj->ref_count == 0 && obj->vtable->destroy) {
+        obj->vtable->destroy(obj);
+    }
+    return 0;
+}
+
+int process_handle_clone_all(NevaThread* destination, const NevaThread* source) {
+    if (!destination || !destination->handles || !source || !source->handles
+        || destination->handle_count != 1) {
+        return -1;
+    }
+
+    destination->handle_count = source->handle_count;
+    for (uint32_t slot = 1; slot < source->handle_count; slot++) {
+        const HandleEntry* source_entry = &source->handles[slot];
+        HandleEntry* destination_entry = &destination->handles[slot];
+        destination_entry->generation = source_entry->generation;
+        if (!source_entry->obj) continue;
+
+        if (capref_insert(source_entry->obj, destination, slot,
+                          source_entry->rights) < 0) {
+            for (uint32_t rollback = 1; rollback < slot; rollback++) {
+                HandleEntry* rollback_entry = &destination->handles[rollback];
+                if (!rollback_entry->obj) continue;
+                capref_remove(rollback_entry->obj, destination, rollback);
+                rollback_entry->obj->ref_count--;
+                rollback_entry->obj = NULL;
+                rollback_entry->rights = 0;
+            }
+            destination->handle_count = 1;
+            return -1;
+        }
+        destination_entry->obj = source_entry->obj;
+        destination_entry->rights = source_entry->rights;
+        destination_entry->obj->ref_count++;
+    }
+    return 0;
 }
 
 void process_handle_release_all(NevaThread* t) {
@@ -207,13 +283,13 @@ void process_handle_release_all(NevaThread* t) {
 // Returns 0 on success, -1 on error
 int process_handle_revoke(NevaThread* caller, neva_handle_t handle, uint32_t target_pid) {
     if (!caller || !caller->handles) return -1;
-    if (handle == NEVA_INVALID_HANDLE || handle >= caller->handle_count) return -1;
+    HandleEntry* caller_entry = process_handle_entry(caller, handle);
+    if (!caller_entry) return -1;
 
-    NevaObject* obj = caller->handles[handle].obj;
-    if (!obj) return -1;
+    NevaObject* obj = caller_entry->obj;
 
     // Caller must have TRANSFER right to revoke
-    if ((caller->handles[handle].rights & HANDLE_RIGHT_TRANSFER) == 0) return -1;
+    if ((caller_entry->rights & HANDLE_RIGHT_TRANSFER) == 0) return -1;
 
     // Walk the CapRef list and revoke matching entries
     CapRef** pp = &obj->cap_refs;
@@ -224,6 +300,7 @@ int process_handle_revoke(NevaThread* caller, neva_handle_t handle, uint32_t tar
             // Invalidate the handle slot in the target process
             cur->holder->handles[cur->slot].obj = NULL;
             cur->holder->handles[cur->slot].rights = 0;
+            process_handle_advance_generation(&cur->holder->handles[cur->slot]);
 
             // Decrement ref_count
             obj->ref_count--;

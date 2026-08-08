@@ -127,6 +127,7 @@ Every kernel object follows this pattern:
 | IPC_ASYNC_CALL | 19 | Non-blocking IPC send (returns slot_id 0-3) |
 | IPC_WAIT | 20 | Wait for async IPC reply (x0=slot or -1) |
 | REVOKE | 21 | Revoke capability (x0=handle, x1=target_pid, 0=all) |
+| HANDLE_CLOSE | 38 | Release a process-local capability (x0=handle) |
 
 ### Handle Table
 
@@ -135,7 +136,8 @@ via per-process tables (32 slots each) with associated capability rights. Kernel
 use a global table (1024 slots, no rights tracking). Slot 0 is always invalid.
 Userspace never sees pointers — only handle numbers.
 
-Each per-process handle entry is a `HandleEntry { NevaObject* obj; uint32_t rights; }`.
+Each per-process handle entry stores its `NevaObject*`, rights, and generation. Opaque
+tokens encode the slot and generation so a closed or revoked token cannot alias a reused slot.
 Rights: `HANDLE_RIGHT_READ`, `WRITE`, `RPC`, `TRANSFER`. RPC syscall checks `HANDLE_RIGHT_RPC`
 before dispatching. Handles can be attenuated via `process_handle_copy()`.
 
