@@ -1137,10 +1137,16 @@ static int nevfs_file_write_internal(NevfsVolume* vol, uint32_t ino_num,
 
 static uint64_t nevfs_file_rpc(NevaObject* obj, const NevaMessage* msg);
 
+static void nevfs_file_destroy(NevaObject* obj) {
+    NevfsFile* file = (NevfsFile*)obj;
+    nevfs_write_inode(file->volume, file->inode_num, &file->inode);
+    kfree(file);
+}
+
 static const INevaObjectVTable nevfs_file_vtable = {
     .rpc = nevfs_file_rpc,
     .get_type = NULL,
-    .destroy = NULL,
+    .destroy = nevfs_file_destroy,
 };
 
 static uint64_t nevfs_file_rpc(NevaObject* obj, const NevaMessage* msg) {
@@ -1199,10 +1205,8 @@ static uint64_t nevfs_file_rpc(NevaObject* obj, const NevaMessage* msg) {
     }
 
     if (msg->method == FILE_RPC_CLOSE) {
-        // Write back cached inode
+        // Persist state now; the process handle owns the object's lifetime.
         nevfs_write_inode(f->volume, f->inode_num, &f->inode);
-        // Release the file handle
-        kfree(f);
         return 0;
     }
 

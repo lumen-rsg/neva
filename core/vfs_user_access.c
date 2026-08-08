@@ -3,6 +3,7 @@
 //
 
 #include "vfs_user_access.h"
+#include "handle.h"
 #include "user_access.h"
 #include "vfs.h"
 #include <stddef.h>
@@ -15,6 +16,21 @@ static int copy_path_argument(const NevaMessage* msg, char* destination,
                               uintptr_t source) {
     return copy_string_from_rpc(msg, destination, VFS_RPC_PATH_MAX, source) < 0
         ? -1 : 0;
+}
+
+static uint64_t promote_open_handle(const NevaMessage* msg, uint64_t result) {
+    if (result == NEVA_INVALID_HANDLE || result == (uint64_t)-1) return result;
+    if (result > UINT32_MAX) return (uint64_t)-1;
+
+    neva_handle_t global_handle = (neva_handle_t)result;
+    NevaObject* object = handle_resolve(global_handle);
+    if (!object) return (uint64_t)-1;
+
+    neva_handle_t process_handle = process_handle_register(
+        msg->caller, object, HANDLE_RIGHT_ALL);
+    handle_release(global_handle);
+    return process_handle != NEVA_INVALID_HANDLE
+        ? (uint64_t)process_handle : (uint64_t)-1;
 }
 
 static uint64_t dispatch_list(NevaObject* self, const NevaMessage* msg,
@@ -94,5 +110,9 @@ uint64_t vfs_dispatch_with_user_copy(NevaObject* self, const NevaMessage* msg,
         safe.arg1 = (uint64_t)(uintptr_t)second_path;
     }
 
-    return trusted_rpc(self, &safe);
+    uint64_t result = trusted_rpc(self, &safe);
+    if (msg->method == VFS_RPC_OPEN || msg->method == VFS_RPC_CREATE) {
+        return promote_open_handle(msg, result);
+    }
+    return result;
 }

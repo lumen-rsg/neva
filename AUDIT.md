@@ -87,6 +87,13 @@ Required work:
 - Make handle tables, capability references, and object lifetimes SMP-safe.
 - Fail capability creation if its revocation tracking cannot be allocated.
 
+Progress:
+
+- [x] Removed userspace resolution through the global table and promoted VFS
+  OPEN/CREATE results into the caller's process table. Host collision coverage
+  and the QEMU revocation test verify an invalidated slot cannot dispatch to an
+  unrelated global object.
+
 Acceptance:
 
 - Stale, revoked, guessed, or wrong-type handles cannot resolve or dispatch.

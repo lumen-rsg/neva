@@ -135,11 +135,6 @@ NevaObject* process_handle_resolve(NevaThread* t, neva_handle_t handle, uint32_t
         if ((t->handles[handle].rights & required_rights) != required_rights) return NULL;
         return t->handles[handle].obj;
     }
-
-    // Fallback: global handle table (for handles returned by VFS OPEN)
-    NevaObject* obj = handle_resolve(handle);
-    if (obj) return obj;
-
     return NULL;
 }
 

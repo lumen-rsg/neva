@@ -82,12 +82,19 @@ all: $(TARGET)
 host-test-user-access: $(HOST_TEST_BUILD)/user_access_test
 	$(HOST_TEST_BUILD)/user_access_test
 
+host-test-handles: $(HOST_TEST_BUILD)/handle_test
+	$(HOST_TEST_BUILD)/handle_test
+
 fault-access-test:
 	$(MAKE) BUILD_DIR=build/fault-access \
 		EXTRA_CFLAGS=-DNEVA_FAULT_ACCESS_SELF_TEST all
 	python3 tools/run_fault_access_test.py build/fault-access/neva.elf
 
 $(HOST_TEST_BUILD)/user_access_test: core/user_access.c core/block_user_access.c tests/host/user_access_test.c
+	@mkdir -p $(@D)
+	$(HOST_CC) -std=c2x -Wall -Wextra -Wpedantic -Werror -Iports -Icore $^ -o $@
+
+$(HOST_TEST_BUILD)/handle_test: core/handle.c tests/host/handle_test.c
 	@mkdir -p $(@D)
 	$(HOST_CC) -std=c2x -Wall -Wextra -Wpedantic -Werror -Iports -Icore $^ -o $@
 
@@ -316,4 +323,5 @@ nevfs.img: apps tcc-runtime
 test: all disk.img ext4.img
 	python3 tools/run_tests.py
 
-.PHONY: all clean run run-smp1 run-gui debug apps test fault-access-test disk.img ext4.img nevfs.img
+.PHONY: all clean run run-smp1 run-gui debug apps test fault-access-test \
+	host-test-handles disk.img ext4.img nevfs.img
