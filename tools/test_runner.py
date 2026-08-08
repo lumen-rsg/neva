@@ -113,6 +113,10 @@ TESTS = [
 
     # P1.1: scheduler-full spawn rollback must not leak heap or PMM pages.
     ('test_spawn_rollback', [b'SPAWN_ROLLBACK_TEST: PASS'], 'spawn_rollback'),
+
+    # P1.1: failed exec preserves the old image; successful exec runs ps.
+    ('test_exec', [b'EXEC_TRANSACTION_TEST: ROLLBACK PASS', b'PID  STATE'],
+     'exec_transaction'),
 ]
 
 # Boot log checks (phase verification via kernel messages)

@@ -640,6 +640,17 @@ AddressSpace* mmu_kernel_address_space(void) {
     return &kernel_as;
 }
 
+void mmu_activate_address_space(AddressSpace* as) {
+    if (!as) as = &kernel_as;
+    uint64_t ttbr0 = ((uint64_t)as->asid << 48) | (uintptr_t)as->pgd;
+    __asm__ volatile(
+        "dsb ish\n"
+        "msr ttbr0_el1, %0\n"
+        "isb\n"
+        : : "r"(ttbr0) : "memory"
+    );
+}
+
 // ============================================================================
 // Initialization
 // ============================================================================

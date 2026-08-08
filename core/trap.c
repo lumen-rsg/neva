@@ -15,6 +15,7 @@
 #include "shm.h"
 #include "user_access.h"
 #include "vfs.h"
+#include "process_image.h"
 
 #define SYSCALL_BINARY_NAME_MAX 64
 #define SYSCALL_SERVICE_NAME_MAX 32
@@ -25,7 +26,6 @@ extern uint64_t task_spawn_ext(const char* name, const char* argv_buf, size_t ar
 extern uint64_t task_spawn_ext_with_console(const char* name, const char* argv_buf,
                                              size_t argv_len, NevaObject* console_obj,
                                              uint32_t console_rights);
-extern uint64_t vfs_open_binary(const char* name, void** out_buf, uint32_t* out_size);
 extern void timer_rearm(void);
 extern IConsole* g_console;
 extern int signal_check_pending(NevaThread* t);
@@ -61,6 +61,13 @@ static int copy_syscall_argv(NevaThread* current, uintptr_t user_argv,
     }
     kernel_argv[user_argv_len] = '\0';
     return 0;
+}
+
+static void destroy_process_address_space(AddressSpace* as) {
+    if (!as) return;
+    mmu_destroy_user_mapping(as);
+    mmu_destroy_address_space(as);
+    kfree(as);
 }
 
 uint64_t handle_sync_trap(TrapFrame* frame) {
@@ -880,121 +887,41 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     break;
                 }
 
-                // Point of no return: clear user mappings but keep page table structure.
-                // We must NOT use mmu_destroy_user_mapping here because PGD[0] is
-                // deep-copied (non-shared) and contains both kernel and user entries.
-                // Freeing the page table pages would destroy kernel identity mappings.
-                // Instead, just zero the user PTE entries and free the data pages.
-                {
-                    AddressSpace* as = current->address_space;
-                    for (int pgd_i = 0; pgd_i < MMU_PTE_PER_TABLE; pgd_i++) {
-                        uint64_t pgd_entry = as->pgd[pgd_i];
-                        if (!(pgd_entry & PTE_VALID) || !(pgd_entry & PTE_TABLE)) continue;
-                        uint64_t* pud = (uint64_t*)(pgd_entry & ~0xFFFULL);
-                        for (int pud_i = 0; pud_i < MMU_PTE_PER_TABLE; pud_i++) {
-                            if (!(pud[pud_i] & PTE_VALID) || !(pud[pud_i] & PTE_TABLE)) continue;
-                            uint64_t* pmd = (uint64_t*)(pud[pud_i] & ~0xFFFULL);
-                            for (int pmd_i = 0; pmd_i < MMU_PTE_PER_TABLE; pmd_i++) {
-                                if (!(pmd[pmd_i] & PTE_VALID) || !(pmd[pmd_i] & PTE_TABLE)) continue;
-                                uint64_t* pte = (uint64_t*)(pmd[pmd_i] & ~0xFFFULL);
-                                for (int pte_i = 0; pte_i < MMU_PTE_PER_TABLE; pte_i++) {
-                                    if (!(pte[pte_i] & PTE_VALID)) continue;
-                                    if (!(pte[pte_i] & PTE_USER)) continue;
-                                    uintptr_t paddr = pte[pte_i]
-                                        & 0x0000FFFFFFFFF000ULL;
-                                    if ((pte[pte_i] & PTE_BACKING_MASK)
-                                        == PTE_BACKING_PRIVATE) {
-                                        pmm_free_page(paddr);
-                                    }
-                                    pte[pte_i] = 0;
-                                }
-                            }
-                        }
-                    }
-                    mmu_tlb_invalidate_all();
-                }
-
-                // Load new ELF into existing address space (no ASLR for static exec)
-                uintptr_t exec_bias = 0;
+                // Prepare the complete replacement in an unpublished address
+                // space. Until this succeeds, the running image is untouched.
+                AddressSpace* new_as = mmu_create_address_space();
                 ElfLoadResult elf_result;
-                if (elf_load(current->address_space, code_mem, file_size,
-                             exec_bias, &elf_result) < 0) {
+                int actual_argc = 0;
+                if (!new_as
+                    || mmu_copy_kernel_mapping(new_as) < 0
+                    || elf_load(new_as, code_mem, file_size, 0, &elf_result) < 0
+                    || process_setup_user_address_space(
+                        new_as, argv_len > 0 ? argv_buf : NULL,
+                        argv_len, &actual_argc) < 0) {
                     kfree(code_mem);
-                    // Unrecoverable: user mappings destroyed, new ELF failed
-                    scheduler_kill_current(1);
+                    destroy_process_address_space(new_as);
+                    frame->x[0] = (uint64_t)-1;
+                    break;
                 }
                 kfree(code_mem);
 
-                // Map user stack (16 pages = 64 KB)
-                for (int i = 0; i < 16; i++) {
-                    uintptr_t stack_phys = pmm_alloc_page();
-                    if (stack_phys == 0) scheduler_kill_current(1);
-                    mmu_map_page(current->address_space,
-                                 USER_STACK_BASE + (i * MMU_PAGE_SIZE), stack_phys,
-                                 PTE_USER_PRIVATE_RW);
-                }
-
-                // Map exit trampoline
-                uintptr_t trampoline_phys = pmm_alloc_page();
-                if (trampoline_phys == 0) scheduler_kill_current(1);
-                uint8_t* trampoline_dst = (uint8_t*)trampoline_phys;
-                for (size_t i = 0; i < MMU_PAGE_SIZE; i++) trampoline_dst[i] = 0;
-                // mov x8, #4; svc #0
-                trampoline_dst[0] = 0x48; trampoline_dst[1] = 0x00;
-                trampoline_dst[2] = 0x80; trampoline_dst[3] = 0xD2;
-                trampoline_dst[4] = 0x01; trampoline_dst[5] = 0x00;
-                trampoline_dst[6] = 0x00; trampoline_dst[7] = 0xD4;
-                mmu_map_page(current->address_space, USER_TRAMPOLINE_BASE,
-                             trampoline_phys, PTE_USER_PRIVATE_RX);
-                uintptr_t sigtramp_phys = pmm_alloc_page();
-                if (sigtramp_phys == 0) scheduler_kill_current(1);
-                uint8_t* sigtramp_dst = (uint8_t*)sigtramp_phys;
-                for (size_t i = 0; i < MMU_PAGE_SIZE; i++) sigtramp_dst[i] = 0;
-                // mov x8, #15; svc #0
-                sigtramp_dst[0] = 0xE8; sigtramp_dst[1] = 0x01;
-                sigtramp_dst[2] = 0x80; sigtramp_dst[3] = 0xD2;
-                sigtramp_dst[4] = 0x01; sigtramp_dst[5] = 0x00;
-                sigtramp_dst[6] = 0x00; sigtramp_dst[7] = 0xD4;
-                mmu_map_page(current->address_space, USER_SIGTRAMP_BASE,
-                             sigtramp_phys, PTE_USER_PRIVATE_RX);
-                int actual_argc = 0;
-                if (argv_len > 0) {
-                    uintptr_t argv_phys = pmm_alloc_page();
-                    if (argv_phys) {
-                        uint8_t* page = (uint8_t*)argv_phys;
-                        for (size_t i = 0; i < MMU_PAGE_SIZE; i++) page[i] = 0;
-
-                        const char* p = argv_buf;
-                        int starts[16];
-                        int lens[16];
-                        while (*p && actual_argc < 16) {
-                            while (*p == ' ') p++;
-                            if (*p == '\0') break;
-                            starts[actual_argc] = (int)(p - argv_buf);
-                            while (*p && *p != ' ') p++;
-                            lens[actual_argc] = (int)(p - argv_buf) - starts[actual_argc];
-                            actual_argc++;
-                        }
-
-                        size_t ptr_area = (size_t)(actual_argc + 1) * sizeof(uint64_t);
-                        size_t str_offset = ptr_area;
-                        uint64_t* ptrs = (uint64_t*)page;
-                        for (int i = 0; i < actual_argc; i++) {
-                            ptrs[i] = USER_ARGV_BASE + str_offset;
-                            for (int j = 0; j < lens[i]; j++) {
-                                page[str_offset++] = (uint8_t)argv_buf[starts[i] + j];
-                            }
-                            page[str_offset++] = '\0';
-                        }
-                        ptrs[actual_argc] = 0;
-                        mmu_map_page(current->address_space, USER_ARGV_BASE,
-                                     argv_phys, PTE_USER_PRIVATE_RW);
+                // Point of no return. Release external mappings while the old
+                // address space is still active, then switch TTBR0 before
+                // reclaiming any of its page-table pages.
+                for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
+                    neva_handle_t shm_handle = current->shm_mappings[i].handle;
+                    if (shm_handle != NEVA_INVALID_HANDLE) {
+                        (void)shm_unmap(current, shm_handle);
                     }
                 }
 
-                // Update process state
+                AddressSpace* old_as = current->address_space;
+                current->address_space = new_as;
                 current->brk_base = elf_result.brk_base;
                 current->brk_limit = elf_result.brk_base + (2048 * MMU_PAGE_SIZE);
+                current->shm_next_vaddr = 0;
+                mmu_activate_address_space(new_as);
+                destroy_process_address_space(old_as);
 
                 // Reset signal state
                 uint8_t* sig = (uint8_t*)&current->signals;
@@ -1018,11 +945,18 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 current->async_count = 0;
                 current->ipc_wait_slot = 0xFF;
 
-                // Reset SHM mapping tracking
+                // Ensure stale mapping metadata cannot survive a corrupt or
+                // concurrently revoked SHM handle at the commit boundary.
                 for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
                     current->shm_mappings[i].handle = 0;
+                    current->shm_mappings[i].vaddr = 0;
+                    current->shm_mappings[i].page_count = 0;
                 }
-                current->shm_next_vaddr = 0;
+
+                // A replacement image must not inherit register contents from
+                // the old program through the lazy FP/NEON state buffer.
+                for (size_t i = 0; i < 64; i++) current->fp_regs[i] = 0;
+                current->fp_used = 0;
 
                 // Forge new TrapFrame on current kernel stack
                 uint8_t* fp = (uint8_t*)frame;
@@ -1033,8 +967,6 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 frame->lr = USER_TRAMPOLINE_BASE;
                 frame->x[0] = (uint64_t)actual_argc;
                 frame->x[1] = (actual_argc > 0) ? USER_ARGV_BASE : 0;
-                // TLB flush for the new mappings
-                mmu_tlb_invalidate_all();
                 break;
         }
 

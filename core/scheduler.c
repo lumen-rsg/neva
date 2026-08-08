@@ -40,10 +40,7 @@ int scheduler_thread_count(void) {
 }
 
 static void switch_ttbr0(AddressSpace* as) {
-    // Kernel threads (no address_space) use the kernel's PGD
-    if (!as) as = mmu_kernel_address_space();
-    uint64_t ttbr0 = ((uint64_t)as->asid << 48) | (uintptr_t)as->pgd;
-    __asm__ volatile("msr ttbr0_el1, %0" : : "r"(ttbr0) : "memory");
+    mmu_activate_address_space(as);
 }
 
 int scheduler_add_thread(NevaThread* thread) {

@@ -22,6 +22,7 @@
 #include "nevfs.h"
 #include "system.h"
 #include "fault_access.h"
+#include "process_image.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -86,33 +87,18 @@ static const uint8_t exit_trampoline[] = {
 };
 
 /*
- * KERNEL SPACE: setup_user_thread
- * Creates a user process with its own address space, running at EL0.
- * The ELF loader has already mapped code segments into the address space.
- * This function maps the stack, the exit trampoline, and forges the TrapFrame.
+ * Populate the non-ELF portion of a fresh userspace image. Both spawn and exec
+ * use this transaction before publishing or activating the address space.
  */
-static int setup_user_thread(NevaThread* t, uintptr_t entry_point,
-                             AddressSpace* as, uint8_t* k_stack,
-                             uint32_t id, uintptr_t brk_base,
-                             const char* argv_buf, size_t argv_len) {
-    if (!t || !as || !k_stack || (argv_len > 0 && !argv_buf)) return -1;
-
-    object_init(&t->base, NULL);
-    t->id = id;
-    t->address_space = as;
-    t->brk_base = brk_base;
-    t->brk_limit = brk_base + (2048 * MMU_PAGE_SIZE);  // Default: 8 MB heap
-    t->k_stack = k_stack;
-
-    // Zero signal state (all handlers = SIG_DFL, no pending/blocked)
-    uint8_t* sig = (uint8_t*)&t->signals;
-    for (size_t i = 0; i < sizeof(SignalState); i++) sig[i] = 0;
+int process_setup_user_address_space(AddressSpace* as, const char* argv_buf,
+                                     size_t argv_len, int* out_argc) {
+    if (!as || !out_argc || (argv_len > 0 && !argv_buf)) return -1;
 
     // 1. Map the stack pages at USER_STACK_BASE (16 pages = 64 KB)
     for (int i = 0; i < 16; i++) {
         uintptr_t stack_phys = pmm_alloc_page();
         if (stack_phys == 0) {
-            LOG_ERROR0("setup_user_thread: failed to alloc stack page\n");
+            LOG_ERROR0("process image: failed to allocate stack page\n");
             return -1;
         }
         if (mmu_map_page(as, USER_STACK_BASE + (i * MMU_PAGE_SIZE),
@@ -125,7 +111,7 @@ static int setup_user_thread(NevaThread* t, uintptr_t entry_point,
     // 2. Map the exit trampoline page at USER_TRAMPOLINE_BASE
     uintptr_t trampoline_phys = pmm_alloc_page();
     if (trampoline_phys == 0) {
-        LOG_ERROR0("setup_user_thread: failed to alloc trampoline page\n");
+        LOG_ERROR0("process image: failed to allocate exit trampoline\n");
         return -1;
     }
     uint8_t* trampoline_dst = (uint8_t*)trampoline_phys;
@@ -143,7 +129,7 @@ static int setup_user_thread(NevaThread* t, uintptr_t entry_point,
     //     mov x8, #15; svc #0  (SYS_SIGRETURN)
     uintptr_t sigtramp_phys = pmm_alloc_page();
     if (sigtramp_phys == 0) {
-        LOG_ERROR0("setup_user_thread: failed to alloc sigtramp page\n");
+        LOG_ERROR0("process image: failed to allocate signal trampoline\n");
         return -1;
     }
     uint8_t* sigtramp_dst = (uint8_t*)sigtramp_phys;
@@ -209,7 +195,34 @@ static int setup_user_thread(NevaThread* t, uintptr_t entry_point,
         }
     }
 
-    // 4. Forge TrapFrame for EL0t entry
+    *out_argc = actual_argc;
+    return 0;
+}
+
+static int setup_user_thread(NevaThread* t, uintptr_t entry_point,
+                             AddressSpace* as, uint8_t* k_stack,
+                             uint32_t id, uintptr_t brk_base,
+                             const char* argv_buf, size_t argv_len) {
+    if (!t || !as || !k_stack) return -1;
+
+    int actual_argc = 0;
+    if (process_setup_user_address_space(as, argv_buf, argv_len,
+                                         &actual_argc) < 0) {
+        return -1;
+    }
+
+    object_init(&t->base, NULL);
+    t->id = id;
+    t->address_space = as;
+    t->brk_base = brk_base;
+    t->brk_limit = brk_base + (2048 * MMU_PAGE_SIZE);  // Default: 8 MB heap
+    t->k_stack = k_stack;
+
+    // Zero signal state (all handlers = SIG_DFL, no pending/blocked)
+    uint8_t* sig = (uint8_t*)&t->signals;
+    for (size_t i = 0; i < sizeof(SignalState); i++) sig[i] = 0;
+
+    // Forge TrapFrame for EL0t entry
     TrapFrame* frame = (TrapFrame*)(k_stack + 16384 - sizeof(TrapFrame));
     uint8_t* p = (uint8_t*)frame;
     for (size_t i = 0; i < sizeof(TrapFrame); i++) p[i] = 0;

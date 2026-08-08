@@ -199,6 +199,11 @@ Progress:
   destination-page layout. Oversized argv and repeated scheduler-full spawn
   attempts preserve exact heap and PMM usage on 1- and 4-vCPU QEMU, and every
   rejected child is fully unpublished and reclaimed.
+- [x] Made exec prepare the ELF, stack, trampolines, and argv in an unpublished
+  address space, then activate the complete replacement before reclaiming the
+  old mappings. A readable non-ELF exec now returns to the original image with
+  the same PID and exact heap/PMM accounting, while a valid exec completes and
+  runs its replacement image on 1- and 4-vCPU QEMU.
 
 ### [ ] P1.2 Harden PMM and kernel heap metadata
 

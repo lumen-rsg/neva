@@ -172,6 +172,9 @@ void mmu_enable_secondary(void);
 // Get the kernel's master address space (identity-mapped)
 AddressSpace* mmu_kernel_address_space(void);
 
+// Activate an address space on the current CPU with the required barriers.
+void mmu_activate_address_space(AddressSpace* as);
+
 // Copy kernel mappings into a process PGD. Returns -1 after rolling back any
 // partially copied private table hierarchy when a page allocation fails.
 int mmu_copy_kernel_mapping(AddressSpace* dest);
