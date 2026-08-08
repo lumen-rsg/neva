@@ -280,7 +280,8 @@ uint64_t vfs_open_binary(const char* name, void** out_buf, uint32_t* out_size) {
 }
 
 static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
-                                     size_t argv_len, NevaObject* console_obj) {
+                                     size_t argv_len, NevaObject* console_obj,
+                                     uint32_t console_rights) {
     // 1. Open binary from VFS and read into kernel memory
     void* code_mem = NULL;
     uint32_t file_size = 0;
@@ -352,13 +353,18 @@ static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
     // from parent process's handle table (so IPC console proxies chain correctly),
     // falling back to the global console for kernel-spawned processes.
     if (console_obj) {
-        process_handle_register(t, console_obj, HANDLE_RIGHT_ALL);   // Custom console -> slot 1
+        process_handle_register(t, console_obj, console_rights); // Custom console -> slot 1
     } else {
         NevaObject* parent_console = current
             ? process_handle_resolve(current, 1, 0) : NULL;
+        uint32_t inherited_rights = HANDLE_RIGHT_ALL;
+        if (parent_console
+            && process_handle_get_rights(current, 1, &inherited_rights) < 0) {
+            return (uint64_t)-1;
+        }
         process_handle_register(t,
             parent_console ? parent_console : handle_resolve(1),
-            HANDLE_RIGHT_ALL);
+            inherited_rights);
     }
     process_handle_register(t, handle_resolve(2), HANDLE_RIGHT_ALL);  // VFS -> slot 2
     process_handle_register(t, handle_resolve(3), HANDLE_RIGHT_ALL);  // System -> slot 3
@@ -393,12 +399,14 @@ static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
 }
 
 uint64_t task_spawn_ext(const char* name, const char* argv_buf, size_t argv_len) {
-    return task_spawn_internal(name, argv_buf, argv_len, NULL);
+    return task_spawn_internal(name, argv_buf, argv_len, NULL, 0);
 }
 
 uint64_t task_spawn_ext_with_console(const char* name, const char* argv_buf,
-                                      size_t argv_len, NevaObject* console_obj) {
-    return task_spawn_internal(name, argv_buf, argv_len, console_obj);
+                                      size_t argv_len, NevaObject* console_obj,
+                                      uint32_t console_rights) {
+    return task_spawn_internal(name, argv_buf, argv_len, console_obj,
+                               console_rights);
 }
 
 // Boot all secondary CPUs by setting their online flag and waking them.

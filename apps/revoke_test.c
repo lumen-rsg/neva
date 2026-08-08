@@ -43,6 +43,22 @@ void main(void) {
         neva_println("[revoke] nameserver rights attenuation PASS");
     }
 
+    uint32_t console_h = sys_ns_lookup("console");
+    int console_register_rc = sys_ns_register(
+        "revoke-console-transfer", console_h, TEST_RIGHT_TRANSFER);
+    uint32_t transfer_only_console = sys_ns_lookup("revoke-console-transfer");
+    uint64_t console_child = sys_spawn_with_console(
+        "test_console_rights", transfer_only_console, NULL, 0);
+    int console_child_status = console_child == (uint64_t)-1
+        ? -1 : sys_wait((uint32_t)console_child);
+    if (console_register_rc != 0 || transfer_only_console == 0
+        || console_child == (uint64_t)-1 || console_child_status != 0) {
+        neva_println("[revoke] FAIL: spawn amplified console rights");
+        pass = 0;
+    } else {
+        neva_println("[revoke] spawn console attenuation PASS");
+    }
+
     // Fork a child
     int64_t fork_ret = sys_fork();
     if (fork_ret < 0) {

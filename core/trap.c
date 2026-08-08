@@ -21,7 +21,8 @@
 // Forward declarations
 extern uint64_t task_spawn_ext(const char* name, const char* argv_buf, size_t argv_len);
 extern uint64_t task_spawn_ext_with_console(const char* name, const char* argv_buf,
-                                             size_t argv_len, NevaObject* console_obj);
+                                             size_t argv_len, NevaObject* console_obj,
+                                             uint32_t console_rights);
 extern uint64_t vfs_open_binary(const char* name, void** out_buf, uint32_t* out_size);
 extern void timer_rearm(void);
 extern IConsole* g_console;
@@ -1507,14 +1508,19 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             }
 
             // Resolve the console handle to a kernel object
-            NevaObject* console_obj = process_handle_resolve(current, console_h, 0);
-            if (!console_obj) {
+            NevaObject* console_obj = process_handle_resolve(
+                current, console_h, HANDLE_RIGHT_TRANSFER);
+            uint32_t console_rights = 0;
+            if (!console_obj
+                || process_handle_get_rights(current, console_h,
+                                             &console_rights) < 0) {
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
 
             frame->x[0] = task_spawn_ext_with_console(
-                name, argv_len > 0 ? argv_buf : NULL, argv_len, console_obj);
+                name, argv_len > 0 ? argv_buf : NULL, argv_len, console_obj,
+                console_rights);
             break;
         }
 

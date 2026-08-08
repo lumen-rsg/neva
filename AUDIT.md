@@ -100,6 +100,8 @@ Progress:
   and intersects requested rights with the sender's rights.
 - [x] Intersected kernel nameserver registration rights with the registering
   capability and added an EL0 chained-registration amplification test.
+- [x] Preserved console capability rights across ordinary and custom-console
+  process spawn, with an EL0 child proving delegated handle 1 cannot regain RPC.
 
 Acceptance:
 
