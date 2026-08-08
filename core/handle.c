@@ -16,16 +16,18 @@ static neva_handle_t next_free = 1;
 extern void* kmalloc(size_t size);
 extern void kfree(void* ptr);
 
-// Insert a CapRef tracking node for a per-process handle slot
-static void capref_insert(NevaObject* obj, NevaThread* holder,
-                          uint32_t slot, uint32_t rights) {
+// Insert a CapRef tracking node for a per-process handle slot.
+// The caller must not publish the handle unless this succeeds.
+static int capref_insert(NevaObject* obj, NevaThread* holder,
+                         uint32_t slot, uint32_t rights) {
     CapRef* ref = (CapRef*)kmalloc(sizeof(CapRef));
-    if (!ref) return;
+    if (!ref) return -1;
     ref->holder = holder;
     ref->slot = slot;
     ref->rights = rights;
     ref->next = obj->cap_refs;
     obj->cap_refs = ref;
+    return 0;
 }
 
 // Remove a specific CapRef from the linked list
@@ -106,21 +108,26 @@ neva_handle_t process_handle_register(NevaThread* t, NevaObject* obj, uint32_t r
     // Try to recycle a freed slot before bumping handle_count
     for (uint32_t i = 1; i < t->handle_count; i++) {
         if (t->handles[i].obj == NULL) {
+            if (capref_insert(obj, t, i, rights) < 0) {
+                return NEVA_INVALID_HANDLE;
+            }
             t->handles[i].obj = obj;
             t->handles[i].rights = rights;
             obj->ref_count++;
-            capref_insert(obj, t, i, rights);
             return i;
         }
     }
 
     if (t->handle_count >= PROCESS_MAX_HANDLES) return NEVA_INVALID_HANDLE;
 
-    neva_handle_t h = t->handle_count++;
+    neva_handle_t h = t->handle_count;
+    if (capref_insert(obj, t, h, rights) < 0) {
+        return NEVA_INVALID_HANDLE;
+    }
+    t->handle_count++;
     t->handles[h].obj = obj;
     t->handles[h].rights = rights;
     obj->ref_count++;
-    capref_insert(obj, t, h, rights);
     return h;
 }
 

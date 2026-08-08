@@ -5,7 +5,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+static int g_fail_allocation;
+
 void* kmalloc(size_t size) {
+    if (g_fail_allocation) {
+        g_fail_allocation = 0;
+        return NULL;
+    }
     return malloc(size);
 }
 
@@ -23,12 +29,14 @@ int main(void) {
     static const INevaObjectVTable test_vtable = { 0 };
     NevaObject global_object;
     NevaObject capability_object;
+    NevaObject allocation_failure_object;
     NevaThread parent = { 0 };
     NevaThread child = { 0 };
     int failed = 0;
 
     object_init(&global_object, &test_vtable);
     object_init(&capability_object, &test_vtable);
+    object_init(&allocation_failure_object, &test_vtable);
     parent.id = 10;
     child.id = 11;
 
@@ -57,6 +65,19 @@ int main(void) {
                      "revoked slot does not fall back to global object");
     failed += expect(handle_resolve(global_handle) == &global_object,
                      "global collision fixture remains live");
+
+    uint32_t old_handle_count = parent.handle_count;
+    uint32_t old_ref_count = allocation_failure_object.ref_count;
+    g_fail_allocation = 1;
+    failed += expect(process_handle_register(&parent,
+                                             &allocation_failure_object,
+                                             HANDLE_RIGHT_ALL)
+                     == NEVA_INVALID_HANDLE,
+                     "capability creation fails when tracking allocation fails");
+    failed += expect(parent.handle_count == old_handle_count
+                     && allocation_failure_object.ref_count == old_ref_count
+                     && allocation_failure_object.cap_refs == NULL,
+                     "tracking failure leaves handle and object state unchanged");
 
     process_handle_release_all(&child);
     process_handle_release_all(&parent);

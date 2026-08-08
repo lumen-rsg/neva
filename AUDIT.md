@@ -93,6 +93,8 @@ Progress:
   OPEN/CREATE results into the caller's process table. Host collision coverage
   and the QEMU revocation test verify an invalidated slot cannot dispatch to an
   unrelated global object.
+- [x] Made per-process handle registration fail atomically when its capability
+  reference cannot be allocated, with allocation-failure state checks.
 
 Acceptance:
 
