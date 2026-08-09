@@ -45,3 +45,18 @@ elf_test = executable(
     install: false,
 )
 test('elf', elf_test, suite: 'host')
+
+pmm_test = executable(
+    'pmm_test',
+    files(
+        '../../core/pmm.c',
+        '../../core/spinlock.c',
+        'pmm_test.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST'],
+    include_directories: host_include_dirs,
+    dependencies: thread_dependency,
+    install: false,
+)
+test('pmm', pmm_test, suite: 'host')

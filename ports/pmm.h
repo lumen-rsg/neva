@@ -38,5 +38,12 @@ size_t pmm_free_count(void);
 // Query: total number of managed pages
 size_t pmm_total_count(void);
 
+// Validate page states, free-list membership, counts, and buddy coalescing.
+// Returns 0 when all invariants hold, or -1 on metadata corruption.
+int pmm_check_invariants(void);
+
+// Query: number of invalid, wrong-order, interior, or duplicate frees rejected.
+size_t pmm_rejected_free_count(void);
+
 // Enable SMP-safe locking in PMM. Call after MMU init completes.
 void pmm_enable_smp(void);

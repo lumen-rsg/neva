@@ -220,6 +220,16 @@ Progress:
 - Unlink freed allocations from owner lists and remove the 128-entry cleanup cap.
 - Add allocator invariant checks and randomized allocation stress tests.
 
+Progress:
+
+- [x] Replaced ambiguous PMM order metadata with explicit reserved, free, and
+  allocated head/tail states. Exact-order release now rejects wrong-order,
+  interior, unaligned, out-of-range, and duplicate frees without changing
+  allocator accounting, and coalescing validates free-list membership before
+  mutation. Host coverage exercises deterministic randomized allocation,
+  concurrent SMP allocation, exhaustion, coalescing, and invariant checks;
+  1- and 4-vCPU QEMU regressions pass.
+
 ### [ ] P1.3 Serialize and harden device drivers
 
 - Protect virtio request state and queues across CPUs.

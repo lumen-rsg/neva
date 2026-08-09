@@ -4,7 +4,7 @@
 // allocations. Orders 0..10 allow up to 2^10 = 1024 pages (4 MB) contiguous.
 //
 // Free list nodes are embedded in the free pages themselves (BuddyNode).
-// A buddy bitmap enables O(1) merge detection on free.
+// Per-page state distinguishes allocated blocks from free-list blocks.
 //
 
 #include "pmm.h"
@@ -16,6 +16,14 @@
 #define BUDDY_NR_ORDERS  (BUDDY_MAX_ORDER + 1)
 #define ORDER_INVALID    0xFF
 
+typedef enum {
+    PAGE_STATE_RESERVED = 0,
+    PAGE_STATE_FREE_HEAD,
+    PAGE_STATE_FREE_TAIL,
+    PAGE_STATE_ALLOCATED_HEAD,
+    PAGE_STATE_ALLOCATED_TAIL,
+} PageState;
+
 // Embedded free list node — stored at offset 0 of a free page
 typedef struct BuddyNode {
     struct BuddyNode* next;
@@ -24,24 +32,18 @@ typedef struct BuddyNode {
 // Per-order free list heads
 static BuddyNode* free_lists[BUDDY_NR_ORDERS];
 
-// Per-page order tracking: order of block starting at this page index,
-// or ORDER_INVALID for interior pages of a larger block.
+// Per-page order tracking: order of a free or allocated block head, or
+// ORDER_INVALID for reserved and interior pages.
 static uint8_t* page_order_map;
-
-// Flat buddy bitmap for O(1) merge detection.
-// For order k, bit at position (page_idx >> (k+1)) toggles on alloc/free.
-// If bit=0 after toggle, buddy is also free -> merge.
-static uint32_t* buddy_map;
-
-// Precomputed bit offsets into buddy_map for each order
-static size_t buddy_map_offsets[BUDDY_NR_ORDERS];
-static size_t buddy_map_total_words;
+static uint8_t* page_state_map;
 
 // Managed range
 static uintptr_t pmm_base = 0;
 static uintptr_t pmm_top = 0;
 static size_t total_pages = 0;
 static size_t free_pages = 0;
+static size_t first_managed_page = 0;
+static size_t rejected_frees = 0;
 
 // SMP-safe locking
 static SpinLock g_pmm_lock;
@@ -67,18 +69,31 @@ static inline size_t block_size(int order) {
     return (size_t)1 << order;
 }
 
-// ============================================================================
-// Buddy bitmap operations
-// ============================================================================
-
-static inline void buddy_bit_toggle(size_t block_idx, int order) {
-    size_t bit_pos = buddy_map_offsets[order] + (block_idx >> (order + 1));
-    buddy_map[bit_pos / 32] ^= (1U << (bit_pos % 32));
+static void mark_block(size_t idx, int order, PageState head, PageState tail) {
+    page_order_map[idx] = (uint8_t)order;
+    page_state_map[idx] = (uint8_t)head;
+    for (size_t i = 1; i < block_size(order); i++) {
+        page_order_map[idx + i] = ORDER_INVALID;
+        page_state_map[idx + i] = (uint8_t)tail;
+    }
 }
 
-static inline int buddy_bit_test(size_t block_idx, int order) {
-    size_t bit_pos = buddy_map_offsets[order] + (block_idx >> (order + 1));
-    return (buddy_map[bit_pos / 32] >> (bit_pos % 32)) & 1;
+static int block_metadata_matches(size_t idx, int order,
+                                  PageState head, PageState tail) {
+    size_t pages = block_size(order);
+    if (idx >= total_pages || pages > total_pages - idx
+        || (idx & (pages - 1)) != 0
+        || page_order_map[idx] != (uint8_t)order
+        || page_state_map[idx] != (uint8_t)head) {
+        return 0;
+    }
+    for (size_t i = 1; i < pages; i++) {
+        if (page_order_map[idx + i] != ORDER_INVALID
+            || page_state_map[idx + i] != (uint8_t)tail) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 // ============================================================================
@@ -99,16 +114,28 @@ static inline size_t free_list_pop(int order) {
 }
 
 // Remove a specific node from a free list (needed for buddy merge)
-static void free_list_remove(int order, size_t target_idx) {
+static int free_list_remove(int order, size_t target_idx) {
     BuddyNode* target = (BuddyNode*)idx_to_paddr(target_idx);
     BuddyNode** pp = &free_lists[order];
     while (*pp) {
         if (*pp == target) {
             *pp = target->next;
-            return;
+            return 0;
         }
         pp = &(*pp)->next;
     }
+    return -1;
+}
+
+static int free_list_contains(int order, size_t target_idx) {
+    BuddyNode* target = (BuddyNode*)idx_to_paddr(target_idx);
+    BuddyNode* node = free_lists[order];
+    size_t visited = 0;
+    while (node && visited++ < total_pages) {
+        if (node == target) return 1;
+        node = node->next;
+    }
+    return 0;
 }
 
 // ============================================================================
@@ -130,84 +157,89 @@ static uintptr_t buddy_alloc(int order) {
         return 0;
     }
 
-    // Pop the oversized block and toggle buddy bit to mark as allocated.
-    size_t block = free_list_pop(avail);
-    buddy_bit_toggle(block, avail);
+    size_t block = paddr_to_idx((uintptr_t)free_lists[avail]);
+    size_t requested_pages = block_size(order);
+    if (!block_metadata_matches(block, avail, PAGE_STATE_FREE_HEAD,
+                                PAGE_STATE_FREE_TAIL)
+        || free_pages < requested_pages) {
+        if (need_lock) { spinlock_release(&g_pmm_lock); spinlock_irq_restore(flags); }
+        return 0;
+    }
+    (void)free_list_pop(avail);
 
     // Split down to requested order: keep one half as the working block,
-    // push the buddy half to the lower-order free list.  Toggle the buddy
-    // bit for each push so the bitmap stays in sync across all orders.
+    // and publish the buddy half as a lower-order free block.
     while (avail > order) {
         avail--;
         size_t buddy = block ^ block_size(avail);
-        page_order_map[buddy] = (uint8_t)avail;
+        mark_block(buddy, avail, PAGE_STATE_FREE_HEAD, PAGE_STATE_FREE_TAIL);
         free_list_push(avail, buddy);
-        buddy_bit_toggle(buddy, avail);
-        page_order_map[block] = (uint8_t)avail;
     }
 
-    // Mark all pages in the block
-    page_order_map[block] = (uint8_t)order;
-    for (size_t i = 1; i < block_size(order); i++) {
-        page_order_map[block + i] = ORDER_INVALID;
-    }
-
-    free_pages -= block_size(order);
+    mark_block(block, order, PAGE_STATE_ALLOCATED_HEAD, PAGE_STATE_ALLOCATED_TAIL);
+    free_pages -= requested_pages;
 
     if (need_lock) { spinlock_release(&g_pmm_lock); spinlock_irq_restore(flags); }
     return idx_to_paddr(block);
 }
 
-static void buddy_free_block(size_t idx, int order) {
-    // Attempt to coalesce with buddy
-    while (order < BUDDY_MAX_ORDER) {
-        size_t buddy = idx ^ block_size(order);
-
-        // Check buddy is in range and same order
-        if (buddy >= total_pages) break;
-        if (page_order_map[buddy] != (uint8_t)order) break;
-
-        // Check buddy bit: if 1 after toggling, buddy is allocated
-        buddy_bit_toggle(idx, order);
-        if (buddy_bit_test(idx, order)) {
-            // Buddy is allocated — cannot merge
-            buddy_bit_toggle(idx, order);  // toggle back
-            break;
-        }
-
-        // Buddy is free — merge
-        free_list_remove(order, buddy);
-        page_order_map[buddy] = ORDER_INVALID;
-
-        // Move to parent block
-        idx = idx & ~block_size(order);  // lower of the pair
-        order++;
-    }
-
-    // Place merged block
-    page_order_map[idx] = (uint8_t)order;
-    free_list_push(order, idx);
-    buddy_bit_toggle(idx, order);
-}
-
-static void buddy_free_internal(uintptr_t paddr, int order) {
+static int buddy_free_internal(uintptr_t paddr, int order) {
     int need_lock = pmm_smp_ready;
     uint64_t flags = 0;
     if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
 
-    size_t idx = paddr_to_idx(paddr);
-
-    // Clear page_order_map for all pages in block
-    page_order_map[idx] = ORDER_INVALID;
-    for (size_t i = 1; i < block_size(order); i++) {
-        page_order_map[idx + i] = ORDER_INVALID;
+    int valid = order >= 0 && order <= BUDDY_MAX_ORDER
+        && paddr >= pmm_base && paddr < pmm_top
+        && (paddr & (PAGE_SIZE - 1)) == 0;
+    if (!valid) {
+        rejected_frees++;
+        if (need_lock) { spinlock_release(&g_pmm_lock); spinlock_irq_restore(flags); }
+        return -1;
     }
 
+    size_t idx = paddr_to_idx(paddr);
+    if (!block_metadata_matches(idx, order, PAGE_STATE_ALLOCATED_HEAD,
+                                PAGE_STATE_ALLOCATED_TAIL)) {
+        rejected_frees++;
+        if (need_lock) { spinlock_release(&g_pmm_lock); spinlock_irq_restore(flags); }
+        return -1;
+    }
+
+    // Preflight the full merge chain. A free head not present in its list is
+    // corruption; reject without changing either block's metadata.
+    size_t merged_idx = idx;
+    int merged_order = order;
+    while (merged_order < BUDDY_MAX_ORDER) {
+        size_t buddy = merged_idx ^ block_size(merged_order);
+        if (buddy >= total_pages
+            || page_state_map[buddy] != PAGE_STATE_FREE_HEAD
+            || page_order_map[buddy] != (uint8_t)merged_order) {
+            break;
+        }
+        if (!block_metadata_matches(buddy, merged_order, PAGE_STATE_FREE_HEAD,
+                                    PAGE_STATE_FREE_TAIL)
+            || !free_list_contains(merged_order, buddy)) {
+            rejected_frees++;
+            if (need_lock) { spinlock_release(&g_pmm_lock); spinlock_irq_restore(flags); }
+            return -1;
+        }
+        merged_idx &= ~block_size(merged_order);
+        merged_order++;
+    }
+
+    size_t current_idx = idx;
+    for (int current_order = order; current_order < merged_order; current_order++) {
+        size_t buddy = current_idx ^ block_size(current_order);
+        (void)free_list_remove(current_order, buddy);
+        current_idx &= ~block_size(current_order);
+    }
+
+    mark_block(merged_idx, merged_order, PAGE_STATE_FREE_HEAD, PAGE_STATE_FREE_TAIL);
+    free_list_push(merged_order, merged_idx);
     free_pages += block_size(order);
 
-    buddy_free_block(idx, order);
-
     if (need_lock) { spinlock_release(&g_pmm_lock); spinlock_irq_restore(flags); }
+    return 0;
 }
 
 // ============================================================================
@@ -228,12 +260,8 @@ static void buddy_free_range(size_t first, size_t last) {
             }
         }
 
-        page_order_map[pos] = (uint8_t)max_order;
-        for (size_t i = 1; i < block_size(max_order); i++) {
-            page_order_map[pos + i] = ORDER_INVALID;
-        }
+        mark_block(pos, max_order, PAGE_STATE_FREE_HEAD, PAGE_STATE_FREE_TAIL);
         free_list_push(max_order, pos);
-        buddy_bit_toggle(pos, max_order);
         pos += block_size(max_order);
     }
 }
@@ -246,27 +274,17 @@ void pmm_init(uintptr_t ram_base, size_t ram_size, uintptr_t kernel_end) {
     pmm_base = ram_base;
     pmm_top = ram_base + ram_size;
     total_pages = (pmm_top - pmm_base) / PAGE_SIZE;
+    pmm_smp_ready = 0;
+    spinlock_init(&g_pmm_lock);
+    rejected_frees = 0;
 
     // Place page_order_map right after kernel, page-aligned
     uintptr_t meta = (kernel_end + PAGE_SIZE - 1) & ~((uintptr_t)PAGE_SIZE - 1);
     page_order_map = (uint8_t*)meta;
     meta += total_pages;  // 1 byte per page
 
-    // Compute buddy bitmap layout: for each order, count bits needed
-    buddy_map_offsets[0] = 0;
-    size_t total_bits = 0;
-    for (int o = 0; o < BUDDY_NR_ORDERS; o++) {
-        size_t bits = total_pages >> (o + 1);
-        if (bits == 0) bits = 1;  // at least 1 bit per order
-        buddy_map_offsets[o] = total_bits;
-        total_bits += bits;
-    }
-    buddy_map_total_words = (total_bits + 31) / 32;
-
-    // Align buddy_map placement
-    meta = (meta + 3) & ~3UL;  // align to 4 bytes
-    buddy_map = (uint32_t*)meta;
-    meta += buddy_map_total_words * sizeof(uint32_t);
+    page_state_map = (uint8_t*)meta;
+    meta += total_pages;  // 1 byte per page
 
     // Round up metadata end to page boundary
     uintptr_t meta_end = (meta + PAGE_SIZE - 1) & ~((uintptr_t)PAGE_SIZE - 1);
@@ -280,21 +298,22 @@ void pmm_init(uintptr_t ram_base, size_t ram_size, uintptr_t kernel_end) {
     }
 
     // Mark all metadata + kernel pages as reserved
-    size_t reserved_pages = (meta_end - pmm_base) / PAGE_SIZE;
-    for (size_t i = 0; i < reserved_pages; i++) {
+    first_managed_page = (meta_end - pmm_base) / PAGE_SIZE;
+    for (size_t i = 0; i < first_managed_page; i++) {
         page_order_map[i] = ORDER_INVALID;
+        page_state_map[i] = PAGE_STATE_RESERVED;
     }
 
     // Build free lists for the remaining pages
-    if (reserved_pages < total_pages) {
-        buddy_free_range(reserved_pages, total_pages);
+    if (first_managed_page < total_pages) {
+        buddy_free_range(first_managed_page, total_pages);
     }
-    free_pages = total_pages - reserved_pages;
+    free_pages = total_pages - first_managed_page;
 
     LOG_INFO0("PMM: Buddy allocator online.\n");
     LOG_INFO_U("  Total pages: ", total_pages);
     LOG_INFO_U("  Free pages:  ", free_pages);
-    LOG_INFO_U("  Reserved:    ", reserved_pages);
+    LOG_INFO_U("  Reserved:    ", first_managed_page);
     LOG_INFO_U("  Free memory: ", free_pages * PAGE_SIZE);
     LOG_INFO0(" bytes\n");
 }
@@ -304,13 +323,9 @@ uintptr_t pmm_alloc_page(void) {
 }
 
 void pmm_free_page(uintptr_t paddr) {
-    if (paddr < pmm_base || paddr >= pmm_top) return;
-    if ((paddr & (PAGE_SIZE - 1)) != 0) return;
-
-    size_t idx = paddr_to_idx(paddr);
-    int order = page_order_map[idx];
-    if (order == ORDER_INVALID) return;
-    buddy_free_internal(paddr, order);
+    if (buddy_free_internal(paddr, 0) < 0) {
+        LOG_WARN0("PMM: rejected invalid page free\n");
+    }
 }
 
 uintptr_t pmm_alloc_pages(int order) {
@@ -319,15 +334,101 @@ uintptr_t pmm_alloc_pages(int order) {
 }
 
 void pmm_free_pages(uintptr_t paddr, int order) {
-    if (order < 0 || order > BUDDY_MAX_ORDER) return;
-    if (paddr < pmm_base || paddr >= pmm_top) return;
-    buddy_free_internal(paddr, order);
+    if (buddy_free_internal(paddr, order) < 0) {
+        LOG_WARN0("PMM: rejected invalid block free\n");
+    }
+}
+
+static int pmm_check_invariants_locked(void) {
+    if (!page_order_map || !page_state_map || first_managed_page > total_pages
+        || free_pages > total_pages - first_managed_page) {
+        return -1;
+    }
+
+    for (size_t idx = 0; idx < first_managed_page; idx++) {
+        if (page_order_map[idx] != ORDER_INVALID
+            || page_state_map[idx] != PAGE_STATE_RESERVED) {
+            return -1;
+        }
+    }
+
+    size_t idx = first_managed_page;
+    while (idx < total_pages) {
+        PageState state = (PageState)page_state_map[idx];
+        if (state != PAGE_STATE_FREE_HEAD && state != PAGE_STATE_ALLOCATED_HEAD) {
+            return -1;
+        }
+        int order = page_order_map[idx];
+        if (order < 0 || order > BUDDY_MAX_ORDER) return -1;
+        PageState tail = state == PAGE_STATE_FREE_HEAD
+            ? PAGE_STATE_FREE_TAIL : PAGE_STATE_ALLOCATED_TAIL;
+        if (!block_metadata_matches(idx, order, state, tail)) return -1;
+
+        if (state == PAGE_STATE_FREE_HEAD && order < BUDDY_MAX_ORDER) {
+            size_t buddy = idx ^ block_size(order);
+            if (buddy < total_pages
+                && page_state_map[buddy] == PAGE_STATE_FREE_HEAD
+                && page_order_map[buddy] == (uint8_t)order) {
+                return -1;
+            }
+        }
+        idx += block_size(order);
+    }
+
+    size_t listed_free_pages = 0;
+    for (int order = 0; order < BUDDY_NR_ORDERS; order++) {
+        BuddyNode* node = free_lists[order];
+        size_t visited = 0;
+        while (node) {
+            if (visited++ >= total_pages) return -1;
+            uintptr_t paddr = (uintptr_t)node;
+            if (paddr < pmm_base || paddr >= pmm_top
+                || (paddr & (PAGE_SIZE - 1)) != 0) {
+                return -1;
+            }
+            size_t node_idx = paddr_to_idx(paddr);
+            if (!block_metadata_matches(node_idx, order, PAGE_STATE_FREE_HEAD,
+                                        PAGE_STATE_FREE_TAIL)) {
+                return -1;
+            }
+            if (listed_free_pages > free_pages
+                || block_size(order) > free_pages - listed_free_pages) {
+                return -1;
+            }
+            listed_free_pages += block_size(order);
+            node = node->next;
+        }
+    }
+    return listed_free_pages == free_pages ? 0 : -1;
+}
+
+int pmm_check_invariants(void) {
+    int need_lock = pmm_smp_ready;
+    uint64_t flags = 0;
+    if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
+    int result = pmm_check_invariants_locked();
+    if (need_lock) { spinlock_release(&g_pmm_lock); spinlock_irq_restore(flags); }
+    return result;
 }
 
 size_t pmm_free_count(void) {
-    return free_pages;
+    int need_lock = pmm_smp_ready;
+    uint64_t flags = 0;
+    if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
+    size_t result = free_pages;
+    if (need_lock) { spinlock_release(&g_pmm_lock); spinlock_irq_restore(flags); }
+    return result;
 }
 
 size_t pmm_total_count(void) {
     return total_pages;
+}
+
+size_t pmm_rejected_free_count(void) {
+    int need_lock = pmm_smp_ready;
+    uint64_t flags = 0;
+    if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
+    size_t result = rejected_frees;
+    if (need_lock) { spinlock_release(&g_pmm_lock); spinlock_irq_restore(flags); }
+    return result;
 }
