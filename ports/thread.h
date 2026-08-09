@@ -11,8 +11,12 @@ typedef enum {
     THREAD_READY,    // Runnable, waiting for CPU time
     THREAD_RUNNING,  // Currently executing
     THREAD_BLOCKED,  // Waiting for an event (future: I/O, sleep)
-    THREAD_DEAD,     // Exited or killed — scheduler skips these
+    THREAD_DYING,    // Remote death requested; owning CPU must stop it
+    THREAD_ZOMBIE,   // Stopped; exit status retained for parent wait
+    THREAD_REAPABLE, // Parent collected status or process is orphaned
 } ThreadState;
+
+#define THREAD_CPU_NONE UINT32_MAX
 
 // Thread priority levels
 typedef enum {
@@ -84,6 +88,8 @@ typedef struct NevaThread {
     uintptr_t ipc_buf_paddr;     // Physical page holding buffer data (0 = none)
     uint32_t  ipc_buf_len;       // Actual data length in buffer
     uintptr_t ipc_buf_caller_va; // Caller's original VA for buffer copy-back (0 = none)
+    uintptr_t ipc_window_paddr;  // Receiver mapping at USER_IPCBUF_BASE (non-owning)
+    uint32_t  ipc_window_len;    // Length exposed through the receive window
 
     // Async IPC (Phase 2: non-blocking send)
     AsyncIpcSlot async_slots[IPC_ASYNC_SLOTS];
@@ -91,7 +97,7 @@ typedef struct NevaThread {
     uint8_t     ipc_wait_slot;   // Slot being waited on in IPC_WAIT (0xFF = any)
 
     // Sleep/wakeup support
-    uint64_t wakeup_time;        // Absolute tick count for timed wakeup (0 = none)
+    uint64_t wakeup_time;        // Architectural-counter deadline (0 = none)
 
     // Per-thread memory ownership tracking
     void* owned_allocs;          // Validated intrusive list head (BlockHeader*, opaque here)
@@ -116,6 +122,13 @@ typedef struct NevaThread {
     // Shared memory mapping tracking
     ShmMapping shm_mappings[SHM_MAX_MAPPINGS]; // Active SHM mappings
     uintptr_t  shm_next_vaddr;   // Next available VA for SHM mapping
+
+    // Scheduler-owned lifecycle metadata. Access only through scheduler APIs
+    // or while holding the scheduler lock.
+    uint32_t running_cpu;
+    uint16_t lifecycle_refs;
+    uint8_t  resources_released;
+    uint8_t  reap_requested;
 } NevaThread;
 
 // Scheduler Contract
@@ -131,12 +144,15 @@ int scheduler_reap_child(uint32_t parent_pid, uint32_t child_pid);
 
 // IPC helpers (used by trap handler)
 NevaThread* scheduler_find_by_pid(uint32_t pid);
+void scheduler_thread_release(NevaThread* thread);
 void scheduler_unblock(NevaThread* t);
 NevaThread* scheduler_get_thread(int idx);
+int scheduler_request_kill(uint32_t pid, int exit_code);
 
-// Timer tick — check sleeping threads, increment uptime
+// Per-CPU timer tick — check system-wide monotonic sleep deadlines.
 void scheduler_tick(void);
 uint64_t scheduler_uptime_ms(void);
+uint64_t scheduler_uptime_ticks_get(void);
 
 // Idle loop entry point for secondary CPUs
 void scheduler_idle(void);

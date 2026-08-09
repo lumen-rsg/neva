@@ -130,6 +130,15 @@ restore_context_and_eret:
     restore_context
     eret
 
+// Abandon a stopped thread's exception stack and resume on the CPU's durable
+// boot/idle stack. x0 is the saved idle stack pointer.
+.global scheduler_enter_idle_stack
+scheduler_enter_idle_stack:
+    mov sp, x0
+    // The scheduler keeps IRQs masked until this durable stack is installed.
+    msr daifclr, #2
+    b scheduler_idle
+
 // ============================================================================
 // IRQ Handler — Timer-driven preemptive context switching
 // ============================================================================

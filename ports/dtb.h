@@ -4,6 +4,12 @@
 
 #define DTB_MAX_CPUS 16
 
+typedef enum {
+    DTB_CPU_ENABLE_NONE = 0,
+    DTB_CPU_ENABLE_PSCI = 1,
+    DTB_CPU_ENABLE_UNSUPPORTED = 2,
+} DtbCpuEnableMethod;
+
 typedef struct {
     uintptr_t uart_base;
     uintptr_t gicd_base;
@@ -14,9 +20,12 @@ typedef struct {
     uintptr_t ram_base;
     size_t    ram_size;
     // SMP fields
-    uint32_t  cpu_count;                  // Number of CPU nodes found
-    uint32_t  cpu_mpidr[DTB_MAX_CPUS];   // MPIDR affinity values
-    uint32_t  psci_conduit;               // 0=none, 1=HVC, 2=SMC
+    uint32_t  dtb_size;                   // Validated FDT totalsize
+    uint32_t  boot_cpuid_phys;            // FDT-selected boot CPU affinity
+    uint32_t  cpu_count;                  // Enabled, validated CPU nodes
+    uint64_t  cpu_mpidr[DTB_MAX_CPUS];    // Complete MPIDR affinity values
+    uint32_t  cpu_enable_method[DTB_MAX_CPUS];
+    uint32_t  psci_conduit;               // PsciConduit value
 } DtbInfo;
 
 // Parse the Flattened Device Tree at dtb_base.

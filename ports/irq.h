@@ -25,11 +25,11 @@ void irq_dispatch(uint32_t intid);
 int irq_has_handler(uint32_t intid);
 
 // IRQ masking helpers (DAIF register)
-// DAIFSet/DAIFClr immediate: bit0=D, bit1=A, bit2=I(IRQ), bit3=F
+// DAIFSet/DAIFClr immediate: bit3=D, bit2=A, bit1=I(IRQ), bit0=F.
 static inline void irq_disable(void) {
-    __asm__ volatile("msr daifset, #4" ::: "memory");  // Set I bit (mask IRQ)
+    __asm__ volatile("msr daifset, #2" ::: "memory");
 }
 
 static inline void irq_enable(void) {
-    __asm__ volatile("msr daifclr, #4" ::: "memory");  // Clear I bit (unmask IRQ)
+    __asm__ volatile("msr daifclr, #2" ::: "memory");
 }

@@ -88,6 +88,7 @@
 #define PTE_USER_PRIVATE_RO (PTE_USER_RO | PTE_BACKING_PRIVATE)
 #define PTE_USER_PRIVATE_RX (PTE_USER_RX | PTE_BACKING_PRIVATE)
 #define PTE_USER_SHM_RW     (PTE_USER_RW | PTE_BACKING_SHM)
+#define PTE_USER_SHM_RO     (PTE_USER_RO | PTE_BACKING_SHM)
 #define PTE_USER_IPC_RW     (PTE_USER_RW | PTE_BACKING_IPC)
 #define PTE_USER_DEVICE_RW  (PTE_USER_RW | PTE_BACKING_DEVICE)
 
@@ -95,11 +96,24 @@
 // Address Space
 // ============================================================================
 
+#define MMU_MAX_REGIONS 32
+
+typedef struct MmuRegion {
+    uintptr_t vaddr;
+    uintptr_t paddr;
+    size_t page_count;
+    uint64_t flags;
+} MmuRegion;
+
 typedef struct AddressSpace {
     uint64_t* pgd;          // Root page table (PGD) — 512 entries
     uint64_t  asid;         // Address Space ID for TLB tagging
     uintptr_t user_base;    // Start of user-mapped region
     size_t    user_size;    // Size of user-mapped region
+    uint32_t  asid_generation;
+    uint32_t  region_count;
+    MmuRegion* regions;       // Explicit EL0 mapping ownership ledger
+    uint8_t   region_slot;    // Static ledger-pool slot, UINT8_MAX for kernel
 } AddressSpace;
 
 // ============================================================================
@@ -129,11 +143,15 @@ int mmu_map_page(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr, uint64_t fl
 // Remap a single page: overwrite existing PTE flags (keeps same physical address)
 int mmu_remap_page(AddressSpace* as, uintptr_t vaddr, uint64_t flags);
 
-// Unmap a single page (returns the physical address that was mapped, or 0)
+// Unmap a single page and release its mapping-held ownership reference. Returns
+// the physical address that was mapped, or 0 when no mapping existed.
 uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr);
 
 // Get the physical address mapped at a virtual address (0 if not mapped)
 uintptr_t mmu_get_physical(AddressSpace* as, uintptr_t vaddr);
+
+// Return the explicit region record covering vaddr, or NULL when unmapped.
+const MmuRegion* mmu_find_region(const AddressSpace* as, uintptr_t vaddr);
 
 // Translate an EL0-accessible virtual address. The returned physical address
 // includes the page offset. If write_access is non-zero, read-only mappings are

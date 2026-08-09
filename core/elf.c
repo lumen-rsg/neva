@@ -212,8 +212,7 @@ static void elf_rollback(AddressSpace* as, const uint8_t* image,
         if (elf_segment_range(&ph, image_size, load_bias, &range) < 0) return;
         uintptr_t end = (i == current_segment) ? current_end : range.page_end;
         for (uintptr_t va = range.page_start; va < end; va += MMU_PAGE_SIZE) {
-            uintptr_t paddr = mmu_unmap_page(as, va);
-            if (paddr != 0) pmm_free_page(paddr);
+            (void)mmu_unmap_page(as, va);
         }
     }
 }

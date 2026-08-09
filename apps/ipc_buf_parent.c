@@ -58,6 +58,14 @@ void main(void) {
     // Test 3: Reply to child (unblocks it)
     sys_ipc_reply(0, 0);
 
+    // A completed receive window is immediately unmapped. Attempting to use
+    // its old address as an RPC string must fail instead of observing a freed
+    // or subsequently reused IPC frame.
+    if (sys_rpc(1, CONSOLE_RPC_PRINT, USER_IPCBUF_BASE, 0) != (uint64_t)-1) {
+        neva_println("[buf_parent] FAIL: stale receive window retained");
+        pass = 0;
+    }
+
     // Wait for child to exit
     sys_wait((uint32_t)child_pid);
 

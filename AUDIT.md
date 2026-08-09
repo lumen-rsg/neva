@@ -125,7 +125,7 @@ Acceptance:
 - Repeated open/close cycles do not leak objects or exhaust global handles.
 - Revocation tests verify object identity and produce no driver activity.
 
-### [ ] P0.3 Physical-page ownership for VM, SHM, and IPC
+### [x] P0.3 Physical-page ownership for VM, SHM, and IPC
 
 Address-space teardown frees every user-mapped physical page without knowing
 whether it is private, shared, borrowed, pinned, or device-backed. IPC and SHM
@@ -141,12 +141,27 @@ Required work:
 
 Progress:
 
-- [x] Tagged EL0 PTEs as private, SHM, IPC, or device-backed. Exit and exec
-  teardown now release only private frames, fork excludes externally owned
-  mappings, and teardown identifies EL0 pages by `PTE_USER` instead of leaking
-  the 16-page user stack above the kernel RAM base. An adversarial SHM
-  fork/exit/reuse test verifies shared contents and exact PMM accounting on
-  1- and 4-vCPU QEMU.
+- [x] PMM now records a frame kind, owner/reference count, and pin count for
+  every page. Allocations begin with one owner reference, mappings acquire their
+  own references, the final release performs the free, and invalid, pinned, or
+  wrong-kind releases are rejected under the PMM lock. Host tests cover shared
+  references, pins, last-release reuse, and rejected frees.
+- [x] EL0 mappings are recorded in an explicit per-address-space region ledger
+  and tagged as private, SHM, IPC, or device-backed. Teardown releases only the
+  ownership recorded for each region, fork eagerly copies private mappings and
+  excludes external windows, and failed map/load operations roll back their
+  frame and mapping references.
+- [x] SHM mappings retain both their object and frame independently of process
+  handles, enforce read-only versus writable grants, and are released in a
+  defined unmap/exec/exit order. The QEMU ownership test proves a shared page
+  survives child exit, remains coherent, cannot be prematurely reused, and is
+  freed exactly once.
+- [x] Buffered IPC now separates the sender-owned page from the receiver's
+  temporary window. Replacement, reply, peer teardown, exec, and exit unmap the
+  window and release each reference once; a userspace regression verifies the
+  completed window is inaccessible rather than retaining stale page access.
+- [x] Transactional exec, fork/exit, SHM, IPC, and lifecycle accounting pass
+  with exact heap/PMM baselines in the final 1-, 4-, and 8-vCPU QEMU matrix.
 
 Acceptance:
 
@@ -154,7 +169,7 @@ Acceptance:
 - Receivers cannot retain access to completed/freed IPC pages.
 - Fork, exec, revoke, and process exit pass page-accounting stress tests.
 
-### [ ] P0.4 SMP-safe thread lifecycle
+### [x] P0.4 SMP-safe thread lifecycle
 
 Remote SIGKILL can mark a thread dead while it runs on another CPU, and current
 thread teardown can free the kernel stack it is still executing on. Several
@@ -167,6 +182,31 @@ Required work:
 - Reclaim stacks and thread objects only from a safe reaper context.
 - Lock PID allocation and provide stable references for cross-CPU lookup.
 - Fix TTBR barriers, ASID rollover, and secondary CPU FP/SIMD initialization.
+
+Progress:
+
+- [x] Thread state is explicit through READY, RUNNING, BLOCKED, DYING, ZOMBIE,
+  and REAPABLE. PID allocation, publication, state transitions, process counts,
+  and cross-CPU lookups are scheduler-locked; lookups take lifecycle pins and
+  remote death uses a reschedule IPI so the owning CPU performs the stop.
+- [x] Every outgoing kernel stack is protected by a per-CPU handoff reference
+  until its CPU reaches a proven-safe scheduler/reaper point. Runnable selection
+  skips handed-off stacks, deferred cleanup releases SHM/IPC/handles/address
+  spaces before freeing the thread allocation, and `wait` does not report
+  completion until the child's resources and descriptor are safely reclaimed.
+- [x] Scheduler dispatch keeps IRQs masked from publishing a selected thread
+  until assembly installs its kernel stack and `eret` restores PSTATE. Idle
+  transitions first install a stable per-CPU stack and only then unmask IRQs,
+  closing both normal-preemption and idle-dispatch stack-alias races.
+- [x] TTBR0 activation has the required barriers and generation-safe 8-bit ASID
+  rollover with global invalidation. Secondary CPUs start with zeroed FP/SIMD
+  state, and all switch/start/idle/exit paths save or restore the complete Q0-Q31
+  register file.
+- [x] The lifecycle regression performs 64 exit/wait cycles, 64 remote SIGKILL
+  cycles, 16 fault cycles, and 64 orphan-parent/grandchild cycles, creating more
+  than 256 address spaces and requiring bounded convergence to exact heap/PMM
+  baselines. Final QEMU runs pass 37/37 checks at 1 vCPU, 40/40 at 4 vCPUs, and
+  44/44 twice consecutively at 8 vCPUs; all 10 host suites also pass.
 
 Acceptance:
 
@@ -318,13 +358,44 @@ Progress:
   QEMU regressions each pass 31 checks, including live NevFS create, cross-dir
   atomic rename, visibility, unlink, and rmdir through the shell consumer path.
 
-### [ ] P1.5 Correct timekeeping and CPU discovery
+### [x] P1.5 Correct timekeeping and CPU discovery
 
 - Derive timer quantum from CNTFRQ rather than a QEMU-specific constant.
 - Use the architectural counter for monotonic deadlines and uptime.
 - Define whether accounting is per-CPU or system-wide; do not sum timer IRQs.
 - Parse/validate DTB bounds and CPU topology; do not assume four CPUs.
 - Bring up secondary CPUs through PSCI where required and verify each timer.
+
+Progress:
+
+- [x] The generic timer reads and validates `CNTFRQ_EL0`, derives its 1 ms
+  quantum with round-up conversion, and rejects frequencies or TVAL intervals
+  outside the architectural representation. Host tests cover non-round
+  frequencies, overflow, and counter wrap.
+- [x] Uptime and sleep deadlines now use one system-wide `CNTPCT_EL0` epoch;
+  timer IRQ counts remain explicitly per CPU and cannot accelerate wall time.
+  The EL0 sleep regression checks that the uptime delta for a 500 ms deadline
+  remains between 450 and 1500 ms on both 1- and 4-vCPU launches.
+- [x] The FDT parser validates header versions, total and sub-block bounds,
+  reservation termination, token/property/string bounds, nesting, CPU address
+  cells, complete 64-bit MPIDR affinities, duplicates, status, enable methods,
+  and PSCI conduit consistency. Malformed topology fails closed to the boot CPU
+  instead of assuming QEMU's former four contiguous Aff0 IDs.
+- [x] Secondary entry uses the PSCI context ID as a bounded logical CPU index;
+  HVC and SMC `CPU_ON` conduits target DTB MPIDRs, and GIC redistributors are
+  selected by their affinity rather than array position. The common DAIF helpers
+  now use the architectural IRQ immediate (`#2`) so EL1 secondaries can receive
+  PPIs.
+- [x] Direct-QEMU tools generate the exact machine DTB and load it beside the
+  raw kernel for the same validation path used by a bootloader-provided x0.
+  Each CPU must handle a local timer interrupt before it is published online.
+  Secondary process scheduling is enabled only after every discovered CPU has
+  completed its local GIC/timer verification.
+- [x] The strict cross-build and all 10 host suites pass. The 1-vCPU QEMU
+  regression passes 37 checks, the 4-vCPU regression passes 40, and two
+  consecutive 8-vCPU regressions pass 44 each, including exact DTB CPU counts,
+  online counts, every timer PPI, monotonic sleep/uptime behavior, and active
+  secondary scheduling.
 
 ### [ ] P1.6 Repair authentication and process authority
 

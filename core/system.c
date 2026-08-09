@@ -58,6 +58,7 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
             entry->gid = (uint32_t)t->egid;
             entry->_pad = 0;
             count++;
+            scheduler_thread_release(t);
         }
         if (count > 0 && system_copy_to_caller(msg, user_buf, entries,
                                                (size_t)count * sizeof(ProcInfoEntry)) < 0) {

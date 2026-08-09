@@ -14,6 +14,18 @@
 // Maximum buddy order: 2^10 pages = 4 MB contiguous allocation
 #define BUDDY_MAX_ORDER 10
 
+// Physical-frame ownership. Every allocated frame starts with one owner
+// reference. Mappings and in-flight I/O acquire additional references; pins
+// prevent the last release from returning a frame to the buddy allocator.
+typedef enum {
+    PMM_FRAME_FREE = 0,
+    PMM_FRAME_PRIVATE,
+    PMM_FRAME_SHM,
+    PMM_FRAME_IPC,
+    PMM_FRAME_PAGE_TABLE,
+    PMM_FRAME_DEVICE,
+} PmmFrameKind;
+
 // Initialize the physical memory manager.
 // ram_base:    start of physical RAM (e.g., 0x40000000 for QEMU virt)
 // ram_size:    total size of physical RAM in bytes
@@ -31,6 +43,18 @@ uintptr_t pmm_alloc_pages(int order);
 
 // Free a previously allocated contiguous block of 2^order pages.
 void pmm_free_pages(uintptr_t paddr, int order);
+
+// Acquire/release a reference to an allocated order-0 frame. The last release
+// returns an unpinned frame to the allocator. All functions reject unmanaged,
+// free, interior, and wrong-order addresses.
+int pmm_frame_acquire(uintptr_t paddr);
+int pmm_frame_release(uintptr_t paddr);
+int pmm_frame_pin(uintptr_t paddr);
+int pmm_frame_unpin(uintptr_t paddr);
+int pmm_frame_set_kind(uintptr_t paddr, PmmFrameKind kind);
+uint32_t pmm_frame_refcount(uintptr_t paddr);
+uint32_t pmm_frame_pincount(uintptr_t paddr);
+PmmFrameKind pmm_frame_kind(uintptr_t paddr);
 
 // Query: number of free pages available
 size_t pmm_free_count(void);

@@ -200,14 +200,17 @@ static inline uint32_t sys_getpid(void) {
 
 static inline int sys_wait(uint32_t pid) {
     int result;
+    uint64_t status = 0;
     do {
         register uint64_t x0 __asm__("x0") = pid;
+        register uint64_t x1 __asm__("x1");
         register uint64_t x8 __asm__("x8") = SYS_WAIT;
-        __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+        __asm__ volatile("svc #0" : "+r"(x0), "=r"(x1) : "r"(x8) : "memory");
         result = (int)x0;
-        // 0 = child exited, -1 = not our child, 1 = child alive (retry)
+        status = x1;
+        // 0 = child exited (status in x1), -1 = invalid, 1 = alive.
     } while (result == 1);
-    return result;
+    return result == 0 ? (int)status : result;
 }
 
 static inline void* sys_sbrk(intptr_t increment) {

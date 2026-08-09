@@ -1,0 +1,42 @@
+#include "psci.h"
+
+#define PSCI_0_2_FN64_CPU_ON 0xC4000003ULL
+
+static int64_t psci_hvc_call(uint64_t function_id, uint64_t arg0,
+                             uint64_t arg1, uint64_t arg2) {
+    register uint64_t x0 __asm__("x0") = function_id;
+    register uint64_t x1 __asm__("x1") = arg0;
+    register uint64_t x2 __asm__("x2") = arg1;
+    register uint64_t x3 __asm__("x3") = arg2;
+    __asm__ volatile("hvc #0"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3)
+                     : "memory");
+    return (int64_t)x0;
+}
+
+static int64_t psci_smc_call(uint64_t function_id, uint64_t arg0,
+                             uint64_t arg1, uint64_t arg2) {
+    register uint64_t x0 __asm__("x0") = function_id;
+    register uint64_t x1 __asm__("x1") = arg0;
+    register uint64_t x2 __asm__("x2") = arg1;
+    register uint64_t x3 __asm__("x3") = arg2;
+    __asm__ volatile("smc #0"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3)
+                     : "memory");
+    return (int64_t)x0;
+}
+
+int64_t psci_cpu_on(PsciConduit conduit, uint64_t target_mpidr,
+                    uintptr_t entry_point, uint64_t context_id) {
+    if (conduit == PSCI_CONDUIT_HVC) {
+        return psci_hvc_call(PSCI_0_2_FN64_CPU_ON, target_mpidr,
+                             entry_point, context_id);
+    }
+    if (conduit == PSCI_CONDUIT_SMC) {
+        return psci_smc_call(PSCI_0_2_FN64_CPU_ON, target_mpidr,
+                             entry_point, context_id);
+    }
+    return -1;
+}

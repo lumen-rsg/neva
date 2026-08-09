@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import subprocess
 
+from qemu_dtb import prepared_qemu_command
+
 
 def main() -> int:
     parser = argparse.ArgumentParser()
@@ -46,7 +48,8 @@ def main() -> int:
         "-netdev", "user,id=net0",
         "-device", "virtio-net-device,netdev=net0",
     ])
-    return subprocess.call(command)
+    with prepared_qemu_command(command, args.kernel) as prepared:
+        return subprocess.call(prepared)
 
 
 if __name__ == "__main__":

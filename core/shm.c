@@ -34,7 +34,7 @@ static void shm_destroy(NevaObject* self) {
     if (shm->owns_pages && shm->pages) {
         for (uint32_t i = 0; i < shm->page_count; i++) {
             if (shm->pages[i]) {
-                pmm_free_page(shm->pages[i]);
+                (void)pmm_frame_release(shm->pages[i]);
             }
         }
     }
@@ -90,13 +90,12 @@ ShmRegion* shm_create(size_t size) {
             return NULL;
         }
         shm->pages[i] = paddr;
+        (void)pmm_frame_set_kind(paddr, PMM_FRAME_SHM);
     }
 
     object_init_typed(&shm->base, &shm_vtable, NEVA_OBJECT_SHM);
     shm->page_count = page_count;
-    shm->refcount   = 0;
     shm->owns_pages = 1;
-    shm->owner_pid  = 0;
 
     return shm;
 }
@@ -117,14 +116,13 @@ ShmRegion* shm_create_from_pages(uintptr_t* pages, uint32_t page_count) {
 
     object_init_typed(&shm->base, &shm_vtable, NEVA_OBJECT_SHM);
     shm->page_count = page_count;
-    shm->refcount   = 0;
     shm->owns_pages = 0; // Borrowed pages — don't free on destroy
-    shm->owner_pid  = 0;
 
     return shm;
 }
 
-uintptr_t shm_map(NevaThread* t, ShmRegion* shm, uint32_t handle) {
+uintptr_t shm_map(NevaThread* t, ShmRegion* shm, uint32_t handle,
+                  uint32_t rights) {
     if (!t || !t->address_space || !shm) return 0;
 
     // Find a free mapping slot
@@ -145,8 +143,14 @@ uintptr_t shm_map(NevaThread* t, ShmRegion* shm, uint32_t handle) {
     vaddr = t->shm_next_vaddr;
 
     // Map all pages
-    uint64_t mapping_flags = shm->owns_pages
-        ? PTE_USER_SHM_RW : PTE_USER_DEVICE_RW;
+    int writable = (rights & HANDLE_RIGHT_WRITE) != 0;
+    uint64_t mapping_flags;
+    if (shm->owns_pages) {
+        mapping_flags = writable ? PTE_USER_SHM_RW : PTE_USER_SHM_RO;
+    } else {
+        if (!writable) return 0;
+        mapping_flags = PTE_USER_DEVICE_RW;
+    }
     for (uint32_t i = 0; i < shm->page_count; i++) {
         int rc = mmu_map_page(t->address_space, vaddr + i * PAGE_SIZE,
                               shm->pages[i], mapping_flags);
@@ -163,13 +167,11 @@ uintptr_t shm_map(NevaThread* t, ShmRegion* shm, uint32_t handle) {
     t->shm_mappings[slot].handle     = handle;
     t->shm_mappings[slot].vaddr      = vaddr;
     t->shm_mappings[slot].page_count = shm->page_count;
+    t->shm_mappings[slot].region     = (ShmRegion*)object_acquire(&shm->base);
+    t->shm_mappings[slot].writable   = (uint8_t)writable;
 
     // Advance next available VA
     t->shm_next_vaddr = vaddr + (uintptr_t)shm->page_count * PAGE_SIZE;
-
-    // Increment refcount
-    shm->refcount++;
-    shm->owner_pid = t->id;
 
     return vaddr;
 }
@@ -188,11 +190,6 @@ int shm_unmap(NevaThread* t, uint32_t handle) {
     }
     if (!mapping) return -1;
 
-    // Resolve the ShmRegion object
-    NevaObject* obj = process_handle_acquire_typed(
-        t, handle, HANDLE_RIGHT_READ, NEVA_OBJECT_SHM, NULL);
-    if (!obj) return -1;
-
     // Unmap pages from address space
     for (uint32_t i = 0; i < mapping->page_count; i++) {
         mmu_unmap_page(t->address_space, mapping->vaddr + i * PAGE_SIZE);
@@ -201,19 +198,33 @@ int shm_unmap(NevaThread* t, uint32_t handle) {
     // Flush TLB for this ASID
     mmu_tlb_invalidate_asid(t->address_space->asid);
 
-    // Decrement refcount if we can find the ShmRegion
-    if (obj) {
-        ShmRegion* shm = (ShmRegion*)obj;
-        if (shm->refcount > 0) {
-            shm->refcount--;
-        }
-    }
-
+    ShmRegion* shm = mapping->region;
     // Clear the mapping slot
     mapping->handle     = 0;
     mapping->vaddr      = 0;
     mapping->page_count = 0;
+    mapping->region     = NULL;
+    mapping->writable   = 0;
 
-    object_release(obj);
+    if (shm) object_release(&shm->base);
     return 0;
+}
+
+void shm_unmap_all(NevaThread* t) {
+    if (!t || !t->address_space) return;
+    for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
+        ShmMapping* mapping = &t->shm_mappings[i];
+        if (!mapping->region) continue;
+        for (uint32_t page = 0; page < mapping->page_count; page++) {
+            (void)mmu_unmap_page(t->address_space,
+                                 mapping->vaddr + page * PAGE_SIZE);
+        }
+        ShmRegion* shm = mapping->region;
+        mapping->handle = 0;
+        mapping->vaddr = 0;
+        mapping->page_count = 0;
+        mapping->region = NULL;
+        mapping->writable = 0;
+        object_release(&shm->base);
+    }
 }

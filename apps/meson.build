@@ -38,6 +38,7 @@ app_names = [
     'test_handle_close',
     'test_page_ownership',
     'test_spawn_rollback',
+    'test_lifecycle_stress',
     'ipc_parent',
     'ipc_child',
     'test_isolation',

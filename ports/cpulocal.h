@@ -6,15 +6,20 @@
 // Compile-time upper bound for static arrays.
 // Bump this up to support more CPUs — arrays, stacks, and GICR mappings
 // all scale automatically from this single constant.
-#define MAX_CPUS 4
+#define MAX_CPUS 8
 
 typedef struct CpuLocal {
     uint32_t    cpu_id;
-    uint32_t    online;            // Set to 1 after CPU finishes init
+    volatile uint32_t online;      // Set to 1 after CPU finishes init
     NevaThread* current_thread;    // Thread currently running on this CPU
     uint64_t    idle_sp;           // Saved SP for idle loop (no thread running)
     int         preempt_requested; // Per-CPU preempt flag
     volatile uintptr_t user_access_fixup; // Armed EL1 data-abort recovery PC
+    volatile uint64_t timer_irq_count; // This CPU's scheduling-timer interrupts
+    volatile uint32_t timer_initialized; // Local timer programmed successfully
+    volatile uint32_t timer_verified; // At least one local timer IRQ was handled
+    uint64_t    mpidr;             // Architectural affinity of this CPU
+    NevaThread* retired_thread;    // Stack handoff pending after stop/switch
 } CpuLocal;
 
 // Global per-CPU data array. Extern-accessible for assembly.

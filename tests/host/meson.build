@@ -116,3 +116,23 @@ fs_journal_test = executable(
     install: false,
 )
 test('fs-journal', fs_journal_test, suite: 'host')
+
+timekeeping_test = executable(
+    'timekeeping_test',
+    files('../../core/timekeeping.c', 'timekeeping_test.c'),
+    native: true,
+    c_args: host_test_args,
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('timekeeping', timekeeping_test, suite: 'host')
+
+dtb_test = executable(
+    'dtb_test',
+    files('../../core/dtb.c', 'dtb_test.c'),
+    native: true,
+    c_args: host_test_args + ['-DLOG_LEVEL=4'],
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('dtb', dtb_test, suite: 'host')

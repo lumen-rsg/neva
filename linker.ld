@@ -28,7 +28,7 @@ SECTIONS
     /* Reserve per-CPU stacks: 64KB each for up to MAX_CPUS CPUs */
     . = ALIGN(4096);
     __cpu_stacks_start = .;
-    . += 0x10000 * 4;           /* 4 CPUs * 64KB = 256KB */
+    . += 0x10000 * 8;           /* 8 CPUs * 64KB = 512KB */
     __cpu_stacks_end = .;
     _stack_top = __cpu_stacks_start + 0x10000;  /* CPU 0 stack top */
 

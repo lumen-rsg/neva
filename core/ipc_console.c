@@ -12,6 +12,7 @@
 #include "pmm.h"
 #include "mmu.h"
 #include "user_access.h"
+#include "ipc_buffer.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -81,7 +82,7 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
 
     // 1. Find the server thread
     NevaThread* server = scheduler_find_by_pid(server_pid);
-    if (!server || server->state == THREAD_DEAD) {
+    if (!server || server->state >= THREAD_DYING) {
         frame->x[0] = (uint64_t)-1;
         return (uint64_t)frame;
     }
@@ -96,14 +97,16 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
                                            sizeof(print_text),
                                            (uintptr_t)frame->x[2]);
         if (length < 0) {
+            scheduler_thread_release(server);
             frame->x[0] = (uint64_t)-1;
             return (uint64_t)frame;
         }
 
         print_length = (uint32_t)length;
         if (print_length > 0) {
-            print_page = pmm_alloc_page();
+            print_page = ipc_buffer_allocate();
             if (!print_page) {
+                scheduler_thread_release(server);
                 frame->x[0] = (uint64_t)-1;
                 return (uint64_t)frame;
             }
@@ -150,13 +153,17 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
 
         // Map buffer page into server's address space
         if (caller->ipc_buf_paddr && server->address_space) {
-            mmu_map_page(server->address_space, USER_IPCBUF_BASE,
-                         caller->ipc_buf_paddr, PTE_USER_IPC_RW);
-            server->ipc_buf_paddr = caller->ipc_buf_paddr;
-            server->ipc_buf_len = caller->ipc_buf_len;
+            if (ipc_window_map(server, caller->ipc_buf_paddr,
+                               caller->ipc_buf_len) < 0) {
+                caller->state = THREAD_RUNNING;
+                caller->ipc_state = IPC_NONE;
+                ipc_buffer_cleanup_thread(caller);
+                scheduler_thread_release(server);
+                frame->x[0] = (uint64_t)-1;
+                return (uint64_t)frame;
+            }
         } else {
-            server->ipc_buf_paddr = 0;
-            server->ipc_buf_len = 0;
+            ipc_window_unmap(server);
         }
 
         server->ipc_peer = caller->id;
@@ -169,5 +176,6 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
     // the caller in IPC_CALLING state (standard IPC rendezvous).
 
     // 6. Context switch — blocks until IPC_REPLY wakes the caller
+    scheduler_thread_release(server);
     return scheduler_switch((uint64_t)frame);
 }

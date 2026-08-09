@@ -522,7 +522,16 @@ size_t kmalloc_get_used(void) {
     uint64_t flags = spinlock_acquire_irqsave(&g_heap_lock);
     size_t total = 0;
     for (int r = 0; r < heap_region_count; r++) {
-        total += heap_regions[r].used;
+        size_t offset = 0;
+        while (offset < heap_regions[r].used) {
+            BlockHeader* hdr = (BlockHeader*)(heap_regions[r].base + offset);
+            if (!block_valid(&heap_regions[r], offset, hdr)) {
+                total = 0;
+                break;
+            }
+            if (hdr->state == BLOCK_STATE_ALLOCATED) total += hdr->size;
+            offset += hdr->size;
+        }
     }
     spinlock_release(&g_heap_lock);
     spinlock_irq_restore(flags);

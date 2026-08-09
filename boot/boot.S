@@ -2,55 +2,10 @@
 .global _start
 
 _start:
-    /* Save DTB pointer from QEMU (passed in x0) before we clobber it.
-     * Note: QEMU's -kernel boot path on aarch64 virt may not pass the DTB
-     * address in x0. The kernel falls back to hardcoded addresses if DTB
-     * parsing fails. When booting via UEFI/pflash, x0 will contain the
-     * DTB address and parsing will work automatically. */
+    /* The arm64 boot protocol enters only the boot CPU here and passes the DTB
+     * address in x0. Secondary CPUs use secondary_entry through PSCI CPU_ON. */
     mov     x19, x0
 
-    /* 1. Only run on primary CPU (Core 0) */
-    mrs     x0, mpidr_el1
-    and     x0, x0, #0xFF
-    cbz     x0, .L_primary_cpu
-
-    /* Secondary CPU entry — compute cpu_id from MPIDR Aff0 */
-    mov     x20, x0                  // x20 = cpu_id (MPIDR Aff0)
-
-    /* Compute stack pointer: __cpu_stacks_start + (cpu_id * 64KB) + 64KB */
-    ldr     x1, =__cpu_stacks_start
-    mov     x2, #0x10000             // 64KB per CPU
-    mul     x2, x20, x2             // cpu_id * 64KB
-    add     x1, x1, x2
-    add     x1, x1, #0x10000        // + 64KB (stack grows down, top = base + size)
-    mov     sp, x1
-
-    /* Load &g_cpu_locals[cpu_id] and set TPIDR_EL1 */
-    ldr     x1, =g_cpu_locals
-    mov     x2, #40                  // sizeof(CpuLocal), guarded by C static assert
-    mul     x2, x20, x2
-    add     x1, x1, x2
-    msr     tpidr_el1, x1
-
-    /* Spin-wait until the primary CPU signals readiness.
-     * g_cpu_locals[cpu_id].online is set by the primary via smp_boot_secondaries. */
-.L_secondary_wait:
-    ldr     w0, [x1, #4]            // Load g_cpu_locals[cpu_id].online (offset 4)
-    cbnz    w0, .L_secondary_go
-    wfe
-    b       .L_secondary_wait
-
-.L_secondary_go:
-    /* Jump to secondary CPU C entry point */
-    mov     x0, x20                  // Pass cpu_id as argument
-    bl      kmain_secondary
-
-    /* Should not return, but hang if it does */
-.L_secondary_hang:
-    wfe
-    b       .L_secondary_hang
-
-.L_primary_cpu:
     mrs     x0, cpacr_el1
     orr     x0, x0, #(3 << 20)
     msr     cpacr_el1, x0
@@ -76,6 +31,47 @@ _start:
 .L_hang:
     wfe
     b       .L_hang
+
+.global secondary_entry
+.type secondary_entry, %function
+secondary_entry:
+    /* PSCI preserves the CPU_ON context ID in x0. It is Neva's bounded logical
+     * CPU index, independent of MPIDR affinity numbering. */
+    cmp     x0, #8
+    b.hs    .L_secondary_hang
+    mov     x20, x0
+
+    ldr     x1, =__cpu_stacks_start
+    mov     x2, #0x10000
+    mul     x2, x20, x2
+    add     x1, x1, x2
+    add     x1, x1, #0x10000
+    mov     sp, x1
+
+    ldr     x1, =g_cpu_locals
+    mov     x2, #72                  // sizeof(CpuLocal), guarded by static_assert
+    mul     x2, x20, x2
+    add     x1, x1, x2
+    msr     tpidr_el1, x1
+
+    mrs     x1, cpacr_el1
+    orr     x1, x1, #(3 << 20)
+    msr     cpacr_el1, x1
+    isb
+
+    // Never inherit firmware FP/SIMD register contents into the first thread.
+    eor     v0.16b, v0.16b, v0.16b
+    .irp reg,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    mov     v\reg\().16b, v0.16b
+    .endr
+
+    mov     x0, x20
+    bl      kmain_secondary
+
+.L_secondary_hang:
+    wfe
+    b       .L_secondary_hang
+.size secondary_entry, . - secondary_entry
 
 .global switch_to_user_mode
 

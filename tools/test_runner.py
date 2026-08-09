@@ -15,6 +15,8 @@ import subprocess
 import sys
 import time
 
+from qemu_dtb import prepared_qemu_command
+
 # ============================================================================
 # Configuration
 # ============================================================================
@@ -47,7 +49,7 @@ def qemu_command():
     ]
 
 PROMPT = b'# '
-TIMEOUT_PER_CMD = 10  # seconds to wait for each command response
+TIMEOUT_PER_CMD = 30  # lifecycle/ASID stress is intentionally heavier at 8 vCPUs
 TOTAL_TIMEOUT = 120   # seconds for the entire test run
 
 # ============================================================================
@@ -120,6 +122,11 @@ TESTS = [
     # Phase 2/9: address space isolation
     ('test_isolation', [b'ISOLATION_TEST: PASS'], 'isolation_test'),
 
+    # P0.3: externally owned pages and IPC receive windows have exact lifetime.
+    ('test_page_ownership', [b'PAGE_OWNERSHIP_TEST: PASS'], 'page_ownership'),
+    ('ipc_buf_parent', [b'[buf_child] PASS', b'[buf_parent] PASS'],
+     'ipc_buffer_lifetime'),
+
     # P1.1: scheduler-full spawn rollback must not leak heap or PMM pages.
     ('test_spawn_rollback', [b'SPAWN_ROLLBACK_TEST: PASS'], 'spawn_rollback'),
 
@@ -127,6 +134,11 @@ TESTS = [
     ('test_exec', [b'EXEC_PERMISSION_TEST: PASS',
                    b'EXEC_TRANSACTION_TEST: ROLLBACK PASS', b'PID  STATE'],
      'exec_transaction'),
+
+    # P0.4: >256 process lifetimes force ASID rollover while exit, remote
+    # SIGKILL, fault, wait, and orphan cleanup race across active CPUs.
+    ('test_lifecycle_stress', [b'LIFECYCLE_STRESS_TEST: PASS'],
+     'lifecycle_stress'),
 ]
 
 # Boot log checks (phase verification via kernel messages)
@@ -143,6 +155,19 @@ BOOT_CHECKS = [
 ]
 
 
+def topology_checks():
+    checks = [
+        (f'DTB: cpu_count={SMP}'.encode(), f'P1.5: DTB discovered {SMP} CPUs'),
+        (f'smp: online cpus={SMP}'.encode(), f'P1.5: {SMP} CPUs online'),
+    ]
+    checks.extend(
+        (f'timer: cpu verified {cpu}'.encode(),
+         f'P1.5: CPU {cpu} timer interrupt')
+        for cpu in range(SMP)
+    )
+    return checks
+
+
 # ============================================================================
 # QEMU Interaction
 # ============================================================================
@@ -151,10 +176,15 @@ class QemuSession:
     def __init__(self):
         self.proc = None
         self.output = b''
+        self.command_context = None
 
     def start(self):
+        self.command_context = prepared_qemu_command(
+            qemu_command(), BUILD_DIR / 'neva.elf',
+        )
+        command = self.command_context.__enter__()
         self.proc = subprocess.Popen(
-            qemu_command(),
+            command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -188,6 +218,10 @@ class QemuSession:
         if self.proc:
             self.proc.kill()
             self.proc.wait()
+            self.proc = None
+        if self.command_context:
+            self.command_context.__exit__(None, None, None)
+            self.command_context = None
 
     def get_output_since(self, marker):
         """Get output after the last occurrence of marker."""
@@ -249,7 +283,7 @@ def run_tests():
 
     # Check boot log
     print("\n--- Boot Log Checks ---")
-    for marker, name in BOOT_CHECKS:
+    for marker, name in BOOT_CHECKS + topology_checks():
         if marker in session.output:
             print(f"  [PASS] {name}")
             passed += 1
@@ -274,6 +308,11 @@ def run_tests():
             start_offset=command_start,
         ):
             print(f"  [FAIL] {test_name}: timed out waiting for prompt after '{cmd}'")
+            decoded = session.output[command_start:].decode(
+                'utf-8', errors='replace',
+            ).strip()
+            if decoded:
+                print(f"         output: {decoded[-2000:]}")
             failed += 1
             results.append((test_name, False, "timeout"))
             continue
@@ -295,36 +334,11 @@ def run_tests():
             results.append((test_name, True, ""))
         else:
             print(f"  [FAIL] {test_name}: missing {missing}")
+            decoded = cmd_output.decode('utf-8', errors='replace').strip()
+            if decoded:
+                print(f"         output: {decoded[-1000:]}")
             failed += 1
             results.append((test_name, False, f"missing: {missing}"))
-
-    # IPC test (special: two-phase launch)
-    print("\n--- IPC Test (two-phase) ---")
-    ipc_parent_pid = None
-
-    # Launch parent (it will print its PID)
-    ipc_start = len(session.output)
-    session.send('ipc_parent')
-    # Read until we see "waiting for message" or prompt
-    if not session.read_until(b'waiting for message', timeout=5, start_offset=ipc_start):
-        print("  [FAIL] ipc: parent did not start listening")
-        failed += 1
-    else:
-        # The parent is now blocked on IPC_RECV.
-        # We need the parent's PID. It was printed during 'run test' earlier
-        # or we can parse it from the ps output. For simplicity, let's
-        # use sys_getpid in the parent and parse the output.
-        # Actually the parent prints before blocking. We need to figure out
-        # its PID. Let's launch a helper: the child will find the parent.
-        # For now, we just launch the child with a guess.
-        # The parent's PID can be found by looking at recent output.
-        # Since we can't easily parse the PID, let's skip the IPC test
-        # or use a simpler approach.
-        # Actually, the shell's `run` command does not return the child PID
-        # to the user. We need a different approach.
-        # Let's just run it as a manual test for now.
-        print("  [SKIP] ipc: parent/child PID exchange not automatable from shell")
-        print("         (manual test: run ipc_parent, then run ipc_child <parent_pid>)")
 
     # Clean exit
     print("\n--- Cleanup ---")

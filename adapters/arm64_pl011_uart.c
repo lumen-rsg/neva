@@ -1,5 +1,6 @@
 #include "console.h"
 #include "user_access.h"
+#include "spinlock.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -14,20 +15,29 @@
 
 typedef struct {
     IConsole console;
+    SpinLock lock;
 } Pl011Uart;
 
-
-static void pl011_putc(IConsole* self, char c) {
-    (void)self;
+static void pl011_putc_raw(char c) {
     // Wait until Transmit Holding Register is empty
     while (*UART0_FR & (1 << 5));
     *UART0_DR = c;
 }
 
+static void pl011_putc(IConsole* self, char c) {
+    Pl011Uart* uart = (Pl011Uart*)self;
+    uint64_t flags = spinlock_acquire_irqsave(&uart->lock);
+    pl011_putc_raw(c);
+    spinlock_release(&uart->lock);
+    spinlock_irq_restore(flags);
+}
+
 static void pl011_print(IConsole* self, const char* str) {
-    while (*str) {
-        pl011_putc(self, *str++);
-    }
+    Pl011Uart* uart = (Pl011Uart*)self;
+    uint64_t flags = spinlock_acquire_irqsave(&uart->lock);
+    while (*str) pl011_putc_raw(*str++);
+    spinlock_release(&uart->lock);
+    spinlock_irq_restore(flags);
 }
 
 static char pl011_getc(IConsole* self) {
@@ -96,5 +106,6 @@ IConsole* pl011_uart_init(void) {
     object_init_typed(&global_uart.console.base,
                       (const INevaObjectVTable*)&pl011_vtable,
                       NEVA_OBJECT_CONSOLE);
+    spinlock_init(&global_uart.lock);
     return &global_uart.console;
 }

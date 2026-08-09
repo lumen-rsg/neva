@@ -16,6 +16,8 @@
 #include "user_access.h"
 #include "vfs.h"
 #include "process_image.h"
+#include "timekeeping.h"
+#include "ipc_buffer.h"
 
 #define SYSCALL_BINARY_NAME_MAX 64
 #define SYSCALL_SERVICE_NAME_MAX 32
@@ -203,8 +205,18 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             found = scheduler_is_child_dead(current->id, child_pid, &child_exit_code);
             if (found == 1) {
                 extern int scheduler_reap_child(uint32_t parent_pid, uint32_t child_pid);
-                scheduler_reap_child(current->id, child_pid);
-                frame->x[0] = (uint64_t)child_exit_code; // Return exit code
+                int reap_result = scheduler_reap_child(current->id, child_pid);
+                if (reap_result == 0) {
+                    frame->x[0] = 0; // Completed; exit status is separate from poll state.
+                    frame->x[1] = (uint64_t)(int64_t)child_exit_code;
+                } else if (reap_result == 1) {
+                    // Resources are still handed off on another CPU. Yield
+                    // while the zombie remains published with its status.
+                    frame->x[0] = 1;
+                    return scheduler_switch((uint64_t)frame);
+                } else {
+                    frame->x[0] = (uint64_t)-1;
+                }
             } else if (found == -1) {
                 frame->x[0] = (uint64_t)-1; // Not our child
             } else {
@@ -252,7 +264,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             uint32_t target_pid = (uint32_t)frame->x[0];
             NevaThread* target = scheduler_find_by_pid(target_pid);
 
-            if (!target || target->state == THREAD_DEAD) {
+            if (!target || target->state >= THREAD_DYING) {
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
@@ -264,6 +276,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 if (process_handle_get_rights(caller, transfer_h,
                                               &transfer_rights) < 0
                     || (transfer_rights & HANDLE_RIGHT_TRANSFER) == 0) {
+                    scheduler_thread_release(target);
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
@@ -274,15 +287,17 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             uintptr_t buf_va = (uintptr_t)frame->x[2];
             uintptr_t buf_paddr = 0;
             if (buf_len > (MMU_PAGE_SIZE - 8)) {
+                scheduler_thread_release(target);
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
             if (buf_len > 0) {
-                buf_paddr = pmm_alloc_page();
+                buf_paddr = ipc_buffer_allocate();
                 if (buf_paddr == 0
                     || copy_from_user(caller->address_space, (void*)buf_paddr,
                                       buf_va, buf_len) < 0) {
-                    if (buf_paddr != 0) pmm_free_page(buf_paddr);
+                    ipc_buffer_release(buf_paddr);
+                    scheduler_thread_release(target);
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
@@ -310,10 +325,6 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 target->ipc_msg = caller->ipc_msg;
                 target->ipc_peer = caller->id;
 
-                // Transfer buffer page to target context
-                target->ipc_buf_paddr = caller->ipc_buf_paddr;
-                target->ipc_buf_len = caller->ipc_buf_len;
-
                 // Transfer handle into target's table
                 if (transfer_requested) {
                     target->ipc_transfer_handle =
@@ -324,9 +335,15 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 }
 
                 // Map buffer page into target's address space if present
-                if (target->ipc_buf_paddr && target->address_space) {
-                    mmu_map_page(target->address_space, USER_IPCBUF_BASE,
-                                 target->ipc_buf_paddr, PTE_USER_IPC_RW);
+                if (caller->ipc_buf_paddr
+                    && ipc_window_map(target, caller->ipc_buf_paddr,
+                                      caller->ipc_buf_len) < 0) {
+                    caller->state = THREAD_RUNNING;
+                    caller->ipc_state = IPC_NONE;
+                    ipc_buffer_cleanup_thread(caller);
+                    scheduler_thread_release(target);
+                    frame->x[0] = (uint64_t)-1;
+                    break;
                 }
 
                 // Deliver results to target's trap frame
@@ -336,7 +353,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 target_frame->x[3] = target->ipc_msg.arg1;
                 target_frame->x[4] = target->ipc_transfer_handle;
                 target_frame->x[0] = caller->id; // from_pid
-                target_frame->x[5] = target->ipc_buf_len;
+                target_frame->x[5] = caller->ipc_buf_len;
 
                 scheduler_unblock(target);
             }
@@ -344,6 +361,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             // Block caller (waiting for REPLY)
             caller->state = THREAD_BLOCKED;
             caller->ipc_state = IPC_CALLING;
+            scheduler_thread_release(target);
 
             // Switch to next runnable thread
             return scheduler_switch((uint64_t)frame);
@@ -363,6 +381,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     sender = t;
                     break;
                 }
+                scheduler_thread_release(t);
             }
 
             // If no sync sender, check async slots for pending messages
@@ -380,6 +399,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                             break;
                         }
                     }
+                    if (t != async_sender) scheduler_thread_release(t);
                 }
             }
 
@@ -401,14 +421,16 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
                 // Map buffer page into receiver's address space if sender has one
                 if (sender->ipc_buf_paddr && receiver->address_space) {
-                    mmu_map_page(receiver->address_space, USER_IPCBUF_BASE,
-                                 sender->ipc_buf_paddr, PTE_USER_IPC_RW);
-                    receiver->ipc_buf_paddr = sender->ipc_buf_paddr;
-                    receiver->ipc_buf_len = sender->ipc_buf_len;
                     frame->x[5] = sender->ipc_buf_len;
+                    if (ipc_window_map(receiver, sender->ipc_buf_paddr,
+                                       sender->ipc_buf_len) < 0) {
+                        frame->x[0] = (uint64_t)-1;
+                        frame->x[5] = 0;
+                        scheduler_thread_release(sender);
+                        break;
+                    }
                 } else {
-                    receiver->ipc_buf_paddr = 0;
-                    receiver->ipc_buf_len = 0;
+                    ipc_window_unmap(receiver);
                     frame->x[5] = 0;
                 }
 
@@ -435,14 +457,16 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
                 // Map buffer if async sender had one
                 if (slot->buf_paddr && receiver->address_space) {
-                    mmu_map_page(receiver->address_space, USER_IPCBUF_BASE,
-                                 slot->buf_paddr, PTE_USER_IPC_RW);
-                    receiver->ipc_buf_paddr = slot->buf_paddr;
-                    receiver->ipc_buf_len = slot->buf_len;
+                    if (ipc_window_map(receiver, slot->buf_paddr,
+                                       slot->buf_len) < 0) {
+                        frame->x[0] = (uint64_t)-1;
+                        frame->x[5] = 0;
+                        scheduler_thread_release(async_sender);
+                        break;
+                    }
                     frame->x[5] = slot->buf_len;
                 } else {
-                    receiver->ipc_buf_paddr = 0;
-                    receiver->ipc_buf_len = 0;
+                    ipc_window_unmap(receiver);
                     frame->x[5] = 0;
                 }
 
@@ -455,6 +479,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 receiver->ipc_state = IPC_RECEIVING;
                 return scheduler_switch((uint64_t)frame);
             }
+            scheduler_thread_release(sender ? sender : async_sender);
             break;
         }
 
@@ -481,24 +506,17 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             if (was_sync) {
                 // Synchronous reply path
                 // Copy buffer data back to caller's original VA before freeing
-                if (replier->ipc_buf_paddr && caller->ipc_buf_caller_va
+                if (replier->ipc_window_paddr && caller->ipc_buf_caller_va
                     && caller->ipc_buf_len > 0 && caller->address_space) {
                     if (copy_to_user(caller->address_space, caller->ipc_buf_caller_va,
-                                     (const void*)replier->ipc_buf_paddr,
+                                     (const void*)replier->ipc_window_paddr,
                                      caller->ipc_buf_len) < 0) {
                         retval = (uint64_t)-1;
                     }
                 }
                 // Free the buffer page: unmap from replier then release
-                if (replier->ipc_buf_paddr) {
-                    if (replier->address_space) {
-                        mmu_unmap_page(replier->address_space, USER_IPCBUF_BASE);
-                    }
-                    pmm_free_page(replier->ipc_buf_paddr);
-                    replier->ipc_buf_paddr = 0;
-                    replier->ipc_buf_len = 0;
-                }
-                // Clear caller's buffer reference (physical page already freed)
+                ipc_window_unmap(replier);
+                ipc_buffer_release(caller->ipc_buf_paddr);
                 caller->ipc_buf_paddr = 0;
                 caller->ipc_buf_len = 0;
                 caller->ipc_buf_caller_va = 0;
@@ -529,7 +547,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
                         // Free buffer if the async call had one
                         if (caller->async_slots[s].buf_paddr) {
-                            pmm_free_page(caller->async_slots[s].buf_paddr);
+                            ipc_window_unmap(replier);
+                            ipc_buffer_release(caller->async_slots[s].buf_paddr);
                             caller->async_slots[s].buf_paddr = 0;
                             caller->async_slots[s].buf_len = 0;
                         }
@@ -556,6 +575,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 }
                 if (!was_async) {
                     frame->x[0] = (uint64_t)-1;
+                    scheduler_thread_release(caller);
                     break;
                 }
             }
@@ -565,6 +585,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             replier->ipc_state = IPC_NONE;
             replier->ipc_recv_async = 0;
             frame->x[0] = 0;
+            scheduler_thread_release(caller);
             break;
         }
 
@@ -626,10 +647,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             NevaThread* current = scheduler_current_thread();
             uint64_t ms = frame->x[0];
             if (ms == 0) return scheduler_switch((uint64_t)frame);  // yield
-            // system_uptime_ticks increments by 1 per timer interrupt (1 ms),
-            // so wakeup_time is in the same unit.
-            extern uint64_t scheduler_uptime_ticks_get(void);
-            current->wakeup_time = scheduler_uptime_ticks_get() + ms;
+            current->wakeup_time = timekeeping_deadline_after_ms(ms);
             current->state = THREAD_BLOCKED;
             current->ipc_state = IPC_NONE;
             return scheduler_switch((uint64_t)frame);
@@ -693,17 +711,21 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             }
 
             NevaThread* target = scheduler_find_by_pid(target_pid);
-            if (!target || target->state == THREAD_DEAD) {
+            if (!target || target->state >= THREAD_DYING) {
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
 
-            target->signals.pending |= (1U << sig);
-
-            // SIGKILL cannot be caught — kill immediately
+            // SIGKILL cannot be caught. A running target transitions through
+            // DYING on its owning CPU after a reschedule IPI.
             if (sig == SIGKILL) {
-                target->state = THREAD_DEAD;
+                scheduler_thread_release(target);
+                frame->x[0] = (uint64_t)scheduler_request_kill(
+                    target_pid, 128 + SIGKILL);
+                break;
             }
+
+            target->signals.pending |= (1U << sig);
 
             // If target is blocked, unblock so it can receive the signal
             if (target->state == THREAD_BLOCKED) {
@@ -711,6 +733,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             }
 
             frame->x[0] = 0;
+            scheduler_thread_release(target);
             break;
         }
 
@@ -789,6 +812,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 child->ipc_buf_paddr = 0;
                 child->ipc_buf_len = 0;
                 child->ipc_buf_caller_va = 0;
+                child->ipc_window_paddr = 0;
+                child->ipc_window_len = 0;
                 child->ipc_recv_async = 0;
                 child->wakeup_time = 0;
 
@@ -908,12 +933,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 // Point of no return. Release external mappings while the old
                 // address space is still active, then switch TTBR0 before
                 // reclaiming any of its page-table pages.
-                for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
-                    neva_handle_t shm_handle = current->shm_mappings[i].handle;
-                    if (shm_handle != NEVA_INVALID_HANDLE) {
-                        (void)shm_unmap(current, shm_handle);
-                    }
-                }
+                shm_unmap_all(current);
+                ipc_buffer_cleanup_thread(current);
 
                 AddressSpace* old_as = current->address_space;
                 current->address_space = new_as;
@@ -935,6 +956,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 current->ipc_buf_paddr = 0;
                 current->ipc_buf_len = 0;
                 current->ipc_buf_caller_va = 0;
+                current->ipc_window_paddr = 0;
+                current->ipc_window_len = 0;
                 current->ipc_recv_async = 0;
                 current->wakeup_time = 0;
 
@@ -979,7 +1002,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             uint32_t target_pid = (uint32_t)frame->x[0];
             NevaThread* target = scheduler_find_by_pid(target_pid);
 
-            if (!target || target->state == THREAD_DEAD) {
+            if (!target || target->state >= THREAD_DYING) {
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
@@ -993,6 +1016,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 }
             }
             if (slot_idx < 0) {
+                scheduler_thread_release(target);
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
@@ -1004,6 +1028,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 if (process_handle_get_rights(caller, transfer_h,
                                               &transfer_rights) < 0
                     || (transfer_rights & HANDLE_RIGHT_TRANSFER) == 0) {
+                    scheduler_thread_release(target);
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
@@ -1013,15 +1038,17 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             uint32_t buf_len = (uint32_t)frame->x[5];
             uintptr_t buf_paddr = 0;
             if (buf_len > (MMU_PAGE_SIZE - 8)) {
+                scheduler_thread_release(target);
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
             if (buf_len > 0) {
-                buf_paddr = pmm_alloc_page();
+                buf_paddr = ipc_buffer_allocate();
                 if (buf_paddr == 0
                     || copy_from_user(caller->address_space, (void*)buf_paddr,
                                       (uintptr_t)frame->x[2], buf_len) < 0) {
-                    if (buf_paddr != 0) pmm_free_page(buf_paddr);
+                    ipc_buffer_release(buf_paddr);
+                    scheduler_thread_release(target);
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
@@ -1061,15 +1088,20 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
                 // Map buffer if present
                 if (slot->buf_paddr && target->address_space) {
-                    mmu_map_page(target->address_space, USER_IPCBUF_BASE,
-                                 slot->buf_paddr, PTE_USER_IPC_RW);
+                    if (ipc_window_map(target, slot->buf_paddr,
+                                       slot->buf_len) < 0) {
+                        ipc_buffer_release(slot->buf_paddr);
+                        slot->buf_paddr = 0;
+                        slot->target_pid = 0;
+                        caller->async_count--;
+                        scheduler_thread_release(target);
+                        frame->x[0] = (uint64_t)-1;
+                        break;
+                    }
                     target_frame->x[5] = slot->buf_len;
-                    target->ipc_buf_paddr = slot->buf_paddr;
-                    target->ipc_buf_len = slot->buf_len;
                 } else {
                     target_frame->x[5] = 0;
-                    target->ipc_buf_paddr = 0;
-                    target->ipc_buf_len = 0;
+                    ipc_window_unmap(target);
                 }
 
                 target->ipc_peer = caller->id;
@@ -1079,6 +1111,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
             // Return slot index — caller continues executing
             frame->x[0] = (uint64_t)slot_idx;
+            scheduler_thread_release(target);
             break;
         }
 
@@ -1094,7 +1127,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                         uint64_t ret = ((uint64_t)s << 32) | waiter->async_slots[s].retval;
                         // Free buffer if any
                         if (waiter->async_slots[s].buf_paddr) {
-                            pmm_free_page(waiter->async_slots[s].buf_paddr);
+                            ipc_buffer_release(waiter->async_slots[s].buf_paddr);
                         }
                         waiter->async_slots[s].target_pid = 0;
                         waiter->async_count--;
@@ -1116,7 +1149,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 if (waiter->async_slots[s].completed) {
                     uint64_t ret = waiter->async_slots[s].retval;
                     if (waiter->async_slots[s].buf_paddr) {
-                        pmm_free_page(waiter->async_slots[s].buf_paddr);
+                        ipc_buffer_release(waiter->async_slots[s].buf_paddr);
                     }
                     waiter->async_slots[s].target_pid = 0;
                     waiter->async_count--;
@@ -1163,6 +1196,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     sender = t;
                     break;
                 }
+                scheduler_thread_release(t);
             }
 
             // If no sync sender, check async slots for pending messages
@@ -1180,6 +1214,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                             break;
                         }
                     }
+                    if (t != async_sender) scheduler_thread_release(t);
                 }
             }
 
@@ -1201,16 +1236,16 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
                 // Map buffer page into receiver's address space if sender has one
                 if (sender->ipc_buf_paddr && receiver->address_space) {
-                    mmu_map_page(receiver->address_space, USER_IPCBUF_BASE,
-                                 sender->ipc_buf_paddr, PTE_USER_IPC_RW);
-                    receiver->ipc_buf_paddr = sender->ipc_buf_paddr;
-                    receiver->ipc_buf_len = sender->ipc_buf_len;
-                    receiver->ipc_buf_caller_va = sender->ipc_buf_caller_va;
+                    if (ipc_window_map(receiver, sender->ipc_buf_paddr,
+                                       sender->ipc_buf_len) < 0) {
+                        frame->x[0] = (uint64_t)-1;
+                        frame->x[5] = 0;
+                        scheduler_thread_release(sender);
+                        break;
+                    }
                     frame->x[5] = sender->ipc_buf_len;
                 } else {
-                    receiver->ipc_buf_paddr = 0;
-                    receiver->ipc_buf_len = 0;
-                    receiver->ipc_buf_caller_va = 0;
+                    ipc_window_unmap(receiver);
                     frame->x[5] = 0;
                 }
 
@@ -1236,14 +1271,16 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
                 // Map buffer if async sender had one
                 if (slot->buf_paddr && receiver->address_space) {
-                    mmu_map_page(receiver->address_space, USER_IPCBUF_BASE,
-                                 slot->buf_paddr, PTE_USER_IPC_RW);
-                    receiver->ipc_buf_paddr = slot->buf_paddr;
-                    receiver->ipc_buf_len = slot->buf_len;
+                    if (ipc_window_map(receiver, slot->buf_paddr,
+                                       slot->buf_len) < 0) {
+                        frame->x[0] = (uint64_t)-1;
+                        frame->x[5] = 0;
+                        scheduler_thread_release(async_sender);
+                        break;
+                    }
                     frame->x[5] = slot->buf_len;
                 } else {
-                    receiver->ipc_buf_paddr = 0;
-                    receiver->ipc_buf_len = 0;
+                    ipc_window_unmap(receiver);
                     frame->x[5] = 0;
                 }
 
@@ -1259,6 +1296,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 frame->x[4] = 0;
                 frame->x[5] = 0;
             }
+            scheduler_thread_release(sender ? sender : async_sender);
             break;
         }
 
@@ -1433,18 +1471,18 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         case 34: { // SHM_MAP(handle, vaddr_hint, flags)
             neva_handle_t handle = (neva_handle_t)frame->x[0];
             (void)frame->x[1]; // vaddr_hint (currently unused, auto-assign)
-            (void)frame->x[2]; // flags (currently unused)
             NevaThread* current = scheduler_current_thread();
 
+            uint32_t rights = 0;
             NevaObject* obj = process_handle_acquire_typed(
-                current, handle, HANDLE_RIGHT_READ, NEVA_OBJECT_SHM, NULL);
+                current, handle, HANDLE_RIGHT_READ, NEVA_OBJECT_SHM, &rights);
             if (!obj) {
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
 
             ShmRegion* shm = (ShmRegion*)obj;
-            uintptr_t vaddr = shm_map(current, shm, handle);
+            uintptr_t vaddr = shm_map(current, shm, handle, rights);
             object_release(obj);
             frame->x[0] = (uint64_t)vaddr;
             break;
@@ -1588,7 +1626,17 @@ uint64_t handle_irq(TrapFrame* frame) {
     cl->preempt_requested = 0;
 
     if (intid == 75) g_irq75_seen++;
-    if (intid != 30) g_irq_nontimer++;
+    if (intid != 30 && intid != 1) g_irq_nontimer++;
+
+    if (intid == 1) {
+        cl->preempt_requested = 1;
+        gic_end_of_interrupt(intid);
+        extern volatile int g_scheduler_active;
+        if (g_scheduler_active && cl->current_thread) {
+            return scheduler_switch((uint64_t)frame);
+        }
+        return (uint64_t)frame;
+    }
 
     // Check if handler exists before dispatch
     extern int irq_has_handler(uint32_t intid);
@@ -1606,7 +1654,7 @@ uint64_t handle_irq(TrapFrame* frame) {
         // During kernel init, virtio-blk enables IRQs, so the timer can
         // fire before scheduler_start() — prevent premature context switch.
         extern volatile int g_scheduler_active;
-        if (g_scheduler_active) {
+        if (g_scheduler_active && cl->current_thread) {
             return scheduler_switch((uint64_t)frame);
         }
     }

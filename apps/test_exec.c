@@ -20,10 +20,10 @@ void main(void) {
     uint64_t before[4];
     uint64_t after[4];
 
-    if (read_memory_info(before) < 0) fail("meminfo before");
-
     uint32_t vfs = sys_ns_lookup("vfs");
     if (vfs == 0) fail("VFS lookup");
+    if (read_memory_info(before) < 0) fail("meminfo before");
+
     uint32_t readable = (uint32_t)sys_rpc(
         vfs, VFS_RPC_OPEN, (uint64_t)(uintptr_t)"/bin/noexec-test", 0);
     if (readable == 0 || readable == (uint32_t)-1) {

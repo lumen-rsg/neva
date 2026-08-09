@@ -1,0 +1,57 @@
+#include "ipc_buffer.h"
+#include "mmu.h"
+#include "pmm.h"
+#include "thread.h"
+
+uintptr_t ipc_buffer_allocate(void) {
+    uintptr_t paddr = pmm_alloc_page();
+    if (paddr != 0) (void)pmm_frame_set_kind(paddr, PMM_FRAME_IPC);
+    return paddr;
+}
+
+void ipc_buffer_release(uintptr_t paddr) {
+    if (paddr != 0) (void)pmm_frame_release(paddr);
+}
+
+void ipc_window_unmap(NevaThread* receiver) {
+    if (!receiver || receiver->ipc_window_paddr == 0) return;
+    if (receiver->address_space) {
+        (void)mmu_unmap_page(receiver->address_space, USER_IPCBUF_BASE);
+    }
+    receiver->ipc_window_paddr = 0;
+    receiver->ipc_window_len = 0;
+}
+
+int ipc_window_map(NevaThread* receiver, uintptr_t paddr, uint32_t length) {
+    if (!receiver || !receiver->address_space || paddr == 0
+        || length > MMU_PAGE_SIZE) {
+        return -1;
+    }
+
+    ipc_window_unmap(receiver);
+    if (mmu_map_page(receiver->address_space, USER_IPCBUF_BASE, paddr,
+                     PTE_USER_IPC_RW) < 0) {
+        return -1;
+    }
+    receiver->ipc_window_paddr = paddr;
+    receiver->ipc_window_len = length;
+    return 0;
+}
+
+void ipc_buffer_cleanup_thread(NevaThread* thread) {
+    if (!thread) return;
+    ipc_window_unmap(thread);
+    if (thread->ipc_buf_paddr != 0) {
+        ipc_buffer_release(thread->ipc_buf_paddr);
+        thread->ipc_buf_paddr = 0;
+    }
+    thread->ipc_buf_len = 0;
+    thread->ipc_buf_caller_va = 0;
+    for (int slot = 0; slot < IPC_ASYNC_SLOTS; slot++) {
+        if (thread->async_slots[slot].buf_paddr != 0) {
+            ipc_buffer_release(thread->async_slots[slot].buf_paddr);
+            thread->async_slots[slot].buf_paddr = 0;
+        }
+        thread->async_slots[slot].buf_len = 0;
+    }
+}

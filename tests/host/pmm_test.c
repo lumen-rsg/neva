@@ -117,6 +117,31 @@ int main(void) {
         return fail("double-free rejection");
     }
 
+    uintptr_t referenced = pmm_alloc_page();
+    if (referenced == 0 || pmm_frame_refcount(referenced) != 1
+        || pmm_frame_kind(referenced) != PMM_FRAME_PRIVATE
+        || pmm_frame_set_kind(referenced, PMM_FRAME_SHM) < 0
+        || pmm_frame_acquire(referenced) < 0
+        || pmm_frame_pin(referenced) < 0
+        || pmm_frame_refcount(referenced) != 2
+        || pmm_frame_pincount(referenced) != 1
+        || pmm_frame_kind(referenced) != PMM_FRAME_SHM) {
+        return fail("frame ownership setup");
+    }
+    pmm_free_page(referenced);
+    pmm_free_page(referenced);
+    if (pmm_frame_refcount(referenced) != 0
+        || pmm_frame_pincount(referenced) != 1
+        || pmm_free_count() != initial_free - 1) {
+        return fail("pin defers final release");
+    }
+    if (pmm_frame_unpin(referenced) < 0
+        || pmm_free_count() != initial_free
+        || pmm_frame_kind(referenced) != PMM_FRAME_FREE
+        || pmm_check_invariants() < 0) {
+        return fail("unpin releases frame exactly once");
+    }
+
     Allocation slots[STRESS_SLOTS] = { 0 };
     uint32_t random_state = 0x4E455641U;
     for (int iteration = 0; iteration < STRESS_ITERATIONS; iteration++) {

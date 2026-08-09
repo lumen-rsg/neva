@@ -37,7 +37,7 @@ uint64_t spinlock_acquire_irqsave(SpinLock* l) {
 #if defined(__aarch64__) && !defined(NEVA_HOST_TEST)
     uint64_t daif;
     __asm__ volatile("mrs %0, daif" : "=r"(daif));
-    __asm__ volatile("msr daifset, #4" ::: "memory");  // Mask IRQ (bit 2 = I)
+    __asm__ volatile("msr daifset, #2" ::: "memory");
     spinlock_acquire(l);
     return daif;
 #else
@@ -50,7 +50,7 @@ void spinlock_irq_restore(uint64_t daif_state) {
 #if defined(__aarch64__) && !defined(NEVA_HOST_TEST)
     // Only unmask IRQs if they were unmasked before we entered the lock
     if ((daif_state & (1ULL << 7)) == 0) {
-        __asm__ volatile("msr daifclr, #4" ::: "memory");  // Unmask IRQ (bit 2 = I)
+        __asm__ volatile("msr daifclr, #2" ::: "memory");
     }
 #else
     (void)daif_state;

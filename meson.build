@@ -55,9 +55,11 @@ kernel_sources = files(
     'core/handle.c',
     'core/trap.c',
     'core/ipc_console.c',
+    'core/ipc_buffer.c',
     'adapters/arm64_pl011_uart.c',
     'adapters/arm64_fault_access.c',
     'core/scheduler.c',
+    'core/timekeeping.c',
     'core/ramfs.c',
     'core/mountvfs.c',
     'core/vfs_user_access.c',
@@ -72,6 +74,7 @@ kernel_sources = files(
     'core/nevfs.c',
     'adapters/arm64_gicv3.c',
     'adapters/arm64_generic_timer.c',
+    'adapters/arm64_psci.c',
     'core/pmm.c',
     'core/mmu.c',
     'core/user_access.c',
@@ -267,6 +270,17 @@ if qemu.found()
             build_root,
             '--skip-build',
             '--smp=4',
+        ],
+        depends: [kernel, fat32_image, ext4_image, nevfs_image],
+    )
+    run_target(
+        'qemu-test-smp8',
+        command: [
+            python,
+            files('tools/test_runner.py'),
+            build_root,
+            '--skip-build',
+            '--smp=8',
         ],
         depends: [kernel, fat32_image, ext4_image, nevfs_image],
     )

@@ -9,6 +9,7 @@
 #include "mmu.h"
 #include "pmm.h"
 #include "debug.h"
+#include "spinlock.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -57,7 +58,32 @@
 // ============================================================================
 
 static AddressSpace kernel_as = { 0 };
-static uint64_t next_asid = 1;
+static SpinLock g_asid_lock;
+static SpinLock g_region_lock;
+static uint16_t next_asid = 1;
+static uint32_t asid_generation = 1;
+#define MMU_MAX_ADDRESS_SPACES 32
+static MmuRegion g_region_pool[MMU_MAX_ADDRESS_SPACES][MMU_MAX_REGIONS];
+static uint8_t g_region_pool_used[MMU_MAX_ADDRESS_SPACES];
+
+static void ensure_current_asid(AddressSpace* as) {
+    if (!as || as == &kernel_as) return;
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_asid_lock);
+    if (as->asid_generation != asid_generation) {
+        if (next_asid == 0 || next_asid > UINT8_MAX) {
+            // TCR_EL1.AS=0 selects the architectural 8-bit ASID space. Flush
+            // globally before reusing any tag and advance the software epoch.
+            mmu_tlb_invalidate_all();
+            asid_generation++;
+            if (asid_generation == 0) asid_generation = 1;
+            next_asid = 1;
+        }
+        as->asid = next_asid++;
+        as->asid_generation = asid_generation;
+    }
+    spinlock_release(&g_asid_lock);
+    spinlock_irq_restore(irq_state);
+}
 
 static int enable_pan_if_supported(void) {
     uint64_t mmfr1;
@@ -120,6 +146,7 @@ static inline uint64_t make_page_entry(uintptr_t paddr, uint64_t flags) {
 static uint64_t* alloc_table(void) {
     uintptr_t paddr = pmm_alloc_page();
     if (paddr == 0) return NULL;
+    (void)pmm_frame_set_kind(paddr, PMM_FRAME_PAGE_TABLE);
 
     uint64_t* table = (uint64_t*)paddr;
     for (int i = 0; i < MMU_PTE_PER_TABLE; i++) {
@@ -182,6 +209,79 @@ static uint64_t* walk_table(uint64_t* pgd, uintptr_t vaddr, int alloc) {
 // Public API: Mapping
 // ============================================================================
 
+static int region_add_page(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr,
+                           uint64_t flags) {
+    if (!(flags & PTE_USER)) return 0;
+    if (!as->regions) return -1;
+    for (uint32_t i = 0; i < as->region_count; i++) {
+        MmuRegion* region = &as->regions[i];
+        uintptr_t region_size = region->page_count * MMU_PAGE_SIZE;
+        if (region->flags == flags && region->vaddr + region_size == vaddr) {
+            if (region->paddr != 0 && region->paddr + region_size != paddr) {
+                region->paddr = 0; // Scatter-backed range (for example SHM)
+            }
+            region->page_count++;
+            return 0;
+        }
+    }
+    if (as->region_count >= MMU_MAX_REGIONS) return -1;
+    as->regions[as->region_count++] = (MmuRegion){
+        .vaddr = vaddr,
+        .paddr = paddr,
+        .page_count = 1,
+        .flags = flags,
+    };
+    return 0;
+}
+
+static void region_remove_page(AddressSpace* as, uintptr_t vaddr) {
+    if (!as->regions) return;
+    for (uint32_t i = 0; i < as->region_count; i++) {
+        MmuRegion* region = &as->regions[i];
+        uintptr_t end = region->vaddr + region->page_count * MMU_PAGE_SIZE;
+        if (vaddr < region->vaddr || vaddr >= end) continue;
+
+        size_t before = (vaddr - region->vaddr) / MMU_PAGE_SIZE;
+        size_t after = region->page_count - before - 1;
+        if (before != 0 && after != 0 && as->region_count < MMU_MAX_REGIONS) {
+            MmuRegion tail = {
+                .vaddr = vaddr + MMU_PAGE_SIZE,
+                .paddr = region->paddr == 0 ? 0
+                    : region->paddr + (before + 1) * MMU_PAGE_SIZE,
+                .page_count = after,
+                .flags = region->flags,
+            };
+            region->page_count = before;
+            as->regions[as->region_count++] = tail;
+        } else if (before != 0) {
+            region->page_count = before;
+        } else if (after != 0) {
+            region->vaddr += MMU_PAGE_SIZE;
+            if (region->paddr != 0) region->paddr += MMU_PAGE_SIZE;
+            region->page_count = after;
+        } else {
+            as->regions[i] = as->regions[--as->region_count];
+        }
+        return;
+    }
+}
+
+static int mapping_frame_acquire(uintptr_t paddr, uint64_t flags) {
+    uint64_t backing = flags & PTE_BACKING_MASK;
+    if (backing == PTE_BACKING_SHM || backing == PTE_BACKING_IPC) {
+        return pmm_frame_acquire(paddr);
+    }
+    return 0;
+}
+
+static void mapping_frame_release(uintptr_t paddr, uint64_t flags) {
+    uint64_t backing = flags & PTE_BACKING_MASK;
+    if (backing == PTE_BACKING_PRIVATE || backing == PTE_BACKING_SHM
+        || backing == PTE_BACKING_IPC) {
+        (void)pmm_frame_release(paddr);
+    }
+}
+
 int mmu_map_page(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr, uint64_t flags) {
     if (!as || !as->pgd) return -1;
     if ((vaddr & (MMU_PAGE_SIZE - 1)) != 0) return -1;
@@ -192,6 +292,14 @@ int mmu_map_page(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr, uint64_t fl
 
     if (*pte & PTE_VALID) {
         LOG_WARN0("mmu_map_page: already mapped\n");
+        return -1;
+    }
+
+    if (mapping_frame_acquire(paddr, flags) < 0) return -1;
+    if (region_add_page(as, vaddr, paddr, flags) < 0) {
+        if ((flags & PTE_BACKING_MASK) != PTE_BACKING_PRIVATE) {
+            mapping_frame_release(paddr, flags);
+        }
         return -1;
     }
 
@@ -206,7 +314,20 @@ int mmu_remap_page(AddressSpace* as, uintptr_t vaddr, uint64_t flags) {
     if (!pte || !(*pte & PTE_VALID)) return -1;
 
     uintptr_t paddr = pte_to_paddr(*pte);
+    uint64_t old_flags = *pte & ~0x0000FFFFFFFFF000ULL;
+    if ((old_flags & PTE_BACKING_MASK) != (flags & PTE_BACKING_MASK)) return -1;
     *pte = make_page_entry(paddr, flags);
+    for (uint32_t i = 0; i < as->region_count; i++) {
+        MmuRegion* region = &as->regions[i];
+        uintptr_t end = region->vaddr + region->page_count * MMU_PAGE_SIZE;
+        if (vaddr >= region->vaddr && vaddr < end) {
+            // Permission changes are expected only for isolated loader pages.
+            // Split via remove/add so the ledger exactly mirrors the PTE.
+            region_remove_page(as, vaddr);
+            (void)region_add_page(as, vaddr, paddr, flags);
+            break;
+        }
+    }
 
     // Flush stale TLB entry for this page
     mmu_tlb_invalidate_page(vaddr);
@@ -220,7 +341,10 @@ uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr) {
     if (!pte || !(*pte & PTE_VALID)) return 0;
 
     uintptr_t paddr = pte_to_paddr(*pte);
+    uint64_t flags = *pte & ~0x0000FFFFFFFFF000ULL;
     *pte = 0;
+    region_remove_page(as, vaddr);
+    mapping_frame_release(paddr, flags);
     mmu_tlb_invalidate_page(vaddr);
     return paddr;
 }
@@ -232,6 +356,18 @@ uintptr_t mmu_get_physical(AddressSpace* as, uintptr_t vaddr) {
     if (!pte || !(*pte & PTE_VALID)) return 0;
 
     return pte_to_paddr(*pte);
+}
+
+const MmuRegion* mmu_find_region(const AddressSpace* as, uintptr_t vaddr) {
+    if (!as || !as->regions) return NULL;
+    for (uint32_t i = 0; i < as->region_count; i++) {
+        const MmuRegion* region = &as->regions[i];
+        if (vaddr >= region->vaddr
+            && vaddr < region->vaddr + region->page_count * MMU_PAGE_SIZE) {
+            return region;
+        }
+    }
+    return NULL;
 }
 
 int mmu_translate_user(AddressSpace* as, uintptr_t vaddr, int write_access,
@@ -261,7 +397,13 @@ int mmu_map_range(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr,
     for (size_t i = 0; i < num_pages; i++) {
         int rc = mmu_map_page(as, vaddr + i * MMU_PAGE_SIZE,
                               paddr + i * MMU_PAGE_SIZE, flags);
-        if (rc < 0) return rc;
+        if (rc < 0) {
+            while (i > 0) {
+                i--;
+                (void)mmu_unmap_page(as, vaddr + i * MMU_PAGE_SIZE);
+            }
+            return rc;
+        }
     }
     return 0;
 }
@@ -284,16 +426,40 @@ AddressSpace* mmu_create_address_space(void) {
     AddressSpace* as = (AddressSpace*)kmalloc(sizeof(AddressSpace));
     if (!as) return NULL;
 
-    as->pgd = alloc_table();
-    if (!as->pgd) {
+    as->regions = NULL;
+    as->region_slot = UINT8_MAX;
+    uint64_t region_flags = spinlock_acquire_irqsave(&g_region_lock);
+    for (uint8_t slot = 0; slot < MMU_MAX_ADDRESS_SPACES; slot++) {
+        if (g_region_pool_used[slot]) continue;
+        g_region_pool_used[slot] = 1;
+        as->regions = g_region_pool[slot];
+        as->region_slot = slot;
+        break;
+    }
+    spinlock_release(&g_region_lock);
+    spinlock_irq_restore(region_flags);
+    if (!as->regions) {
         extern void kfree(void* ptr);
         kfree(as);
         return NULL;
     }
 
-    as->asid = next_asid++;
+    as->pgd = alloc_table();
+    if (!as->pgd) {
+        extern void kfree(void* ptr);
+        region_flags = spinlock_acquire_irqsave(&g_region_lock);
+        g_region_pool_used[as->region_slot] = 0;
+        spinlock_release(&g_region_lock);
+        spinlock_irq_restore(region_flags);
+        kfree(as);
+        return NULL;
+    }
+
+    as->asid = 0;
     as->user_base = 0;
     as->user_size = 0;
+    as->asid_generation = 0;
+    as->region_count = 0;
 
     return as;
 }
@@ -391,6 +557,15 @@ void mmu_destroy_address_space(AddressSpace* as) {
     if (!as) return;
     if (as->pgd) {
         pmm_free_page((uintptr_t)as->pgd);
+        as->pgd = NULL;
+    }
+    if (as->region_slot != UINT8_MAX) {
+        uint64_t flags = spinlock_acquire_irqsave(&g_region_lock);
+        g_region_pool_used[as->region_slot] = 0;
+        spinlock_release(&g_region_lock);
+        spinlock_irq_restore(flags);
+        as->region_slot = UINT8_MAX;
+        as->regions = NULL;
     }
 }
 
@@ -494,15 +669,9 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
                 for (int pte_i = 0; pte_i < MMU_PTE_PER_TABLE; pte_i++) {
                     if (!(pte_table[pte_i] & PTE_VALID)) continue;
 
-                    // Only private user mappings transfer frame ownership to
-                    // the address space. External SHM/IPC/device mappings are
-                    // unmapped here but released by their actual owner.
                     if (pte_table[pte_i] & PTE_USER) {
                         uintptr_t paddr = pte_to_paddr(pte_table[pte_i]);
-                        if ((pte_table[pte_i] & PTE_BACKING_MASK)
-                            == PTE_BACKING_PRIVATE) {
-                            pmm_free_page(paddr);
-                        }
+                        mapping_frame_release(paddr, pte_table[pte_i]);
                         pte_table[pte_i] = 0; // Clear the entry
                     }
                 }
@@ -519,6 +688,7 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
     }
 
     // Flush stale TLB entries for user VAs
+    as->region_count = 0;
     mmu_tlb_invalidate_all();
 }
 
@@ -642,7 +812,8 @@ AddressSpace* mmu_kernel_address_space(void) {
 
 void mmu_activate_address_space(AddressSpace* as) {
     if (!as) as = &kernel_as;
-    uint64_t ttbr0 = ((uint64_t)as->asid << 48) | (uintptr_t)as->pgd;
+    ensure_current_asid(as);
+    uint64_t ttbr0 = ((as->asid & UINT8_MAX) << 48) | (uintptr_t)as->pgd;
     __asm__ volatile(
         "dsb ish\n"
         "msr ttbr0_el1, %0\n"
@@ -656,6 +827,13 @@ void mmu_activate_address_space(AddressSpace* as) {
 // ============================================================================
 
 void mmu_init(uintptr_t ram_base, size_t ram_size) {
+    spinlock_init(&g_asid_lock);
+    spinlock_init(&g_region_lock);
+    for (uint32_t slot = 0; slot < MMU_MAX_ADDRESS_SPACES; slot++) {
+        g_region_pool_used[slot] = 0;
+    }
+    next_asid = 1;
+    asid_generation = 1;
     // Allocate the kernel PGD
     kernel_as.pgd = alloc_table();
     if (!kernel_as.pgd) {
@@ -666,6 +844,10 @@ void mmu_init(uintptr_t ram_base, size_t ram_size) {
     kernel_as.asid = 0;
     kernel_as.user_base = 0;
     kernel_as.user_size = 0;
+    kernel_as.asid_generation = asid_generation;
+    kernel_as.region_count = 0;
+    kernel_as.regions = NULL;
+    kernel_as.region_slot = UINT8_MAX;
 
     // Identity-map RAM as kernel-only (RWX initially, tightened below).
     mmu_identity_map(&kernel_as, ram_base, ram_base + ram_size, PTE_KERNEL_EXEC);
@@ -692,8 +874,8 @@ void mmu_init(uintptr_t ram_base, size_t ram_size) {
     mmu_identity_map(&kernel_as, 0x09000000UL, 0x09001000UL, PTE_DEVICE);
     // GICv3 Distributor: 0x08000000
     mmu_identity_map(&kernel_as, 0x08000000UL, 0x08010000UL, PTE_DEVICE);
-    // GICv3 Redistributor: 0x080A0000 - 0x08120000 (4 CPUs * 128KB)
-    mmu_identity_map(&kernel_as, 0x080A0000UL, 0x08120000UL, PTE_DEVICE);
+    // GICv3 Redistributor: enough frames for the supported eight CPUs.
+    mmu_identity_map(&kernel_as, 0x080A0000UL, 0x081A0000UL, PTE_DEVICE);
     // Virtio-MMIO: 0x0A000000 (transports 0-31, 16KB)
     mmu_identity_map(&kernel_as, 0x0A000000UL, 0x0A004000UL, PTE_DEVICE);
 

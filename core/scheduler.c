@@ -3,21 +3,24 @@
 //
 
 #include "thread.h"
-#include "console.h"
 #include "debug.h"
 #include "handle.h"
 #include "mmu.h"
-#include "pmm.h"
 #include "cpulocal.h"
 #include "spinlock.h"
+#include "timekeeping.h"
+#include "ipc_buffer.h"
+#include "shm.h"
+#include "gic.h"
 
 #include <stdint.h>
 
-extern IConsole* g_console;
 extern void kfree(void* ptr);
 
 // Forward declaration — scheduler_idle is defined after scheduler_kill_current_with_code
 extern void scheduler_idle(void);
+[[noreturn]] extern void scheduler_enter_idle_stack(uint64_t sp);
+[[noreturn]] extern void restore_context_and_eret(uint64_t sp);
 
 #define MAX_THREADS 32
 
@@ -27,15 +30,27 @@ static SpinLock g_sched_lock;
 volatile int g_scheduler_active = 0;
 static uint32_t next_pid = 10;
 
+static void scheduler_reap_deferred(void);
+static int thread_handed_off_locked(const NevaThread* thread);
+
 uint32_t scheduler_alloc_pid(void) {
-    return next_pid++;
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    uint32_t pid = next_pid++;
+    if (next_pid < 10) next_pid = 10;
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+    return pid;
 }
 
 int scheduler_thread_count(void) {
+    if (g_scheduler_active) scheduler_reap_deferred();
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     int count = 0;
     for (int i = 0; i < thread_count; i++) {
         if (threads[i]) count++;
     }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
     return count;
 }
 
@@ -45,6 +60,7 @@ static void switch_ttbr0(AddressSpace* as) {
 
 int scheduler_add_thread(NevaThread* thread) {
     if (!thread) return -1;
+    if (g_scheduler_active) scheduler_reap_deferred();
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
 
     // Find a free slot (NULL entry) or append
@@ -62,6 +78,10 @@ int scheduler_add_thread(NevaThread* thread) {
     int result = -1;
     if (slot >= 0) {
         thread->state = THREAD_READY;
+        thread->running_cpu = THREAD_CPU_NONE;
+        thread->lifecycle_refs = 0;
+        thread->resources_released = 0;
+        thread->reap_requested = 0;
         threads[slot] = thread;
         result = 0;
     } else {
@@ -91,7 +111,8 @@ int scheduler_is_child_dead(uint32_t parent_pid, uint32_t child_pid,
         if (threads[i]->id == child_pid) {
             if (threads[i]->parent_pid != parent_pid) {
                 result = -1;
-            } else if (threads[i]->state == THREAD_DEAD) {
+            } else if (threads[i]->state == THREAD_ZOMBIE
+                       || threads[i]->state == THREAD_REAPABLE) {
                 result = 1;
                 if (out_exit_code) *out_exit_code = threads[i]->exit_code;
             } else {
@@ -106,7 +127,7 @@ int scheduler_is_child_dead(uint32_t parent_pid, uint32_t child_pid,
 }
 
 // Find the highest-priority runnable thread, starting from `start` (inclusive).
-// Only THREAD_READY threads are eligible (BLOCKED and DEAD are skipped).
+// Only THREAD_READY threads are eligible; every other lifecycle state is skipped.
 // Caller must hold g_sched_lock.
 static int find_next_alive(int start) {
     int best = -1;
@@ -116,6 +137,11 @@ static int find_next_alive(int start) {
         int idx = (start + i) % thread_count;
         if (threads[idx] == NULL) continue;
         if (threads[idx]->state != THREAD_READY) continue;
+        // A CPU may have published this thread as READY while it is still
+        // unwinding scheduler_switch() on the thread's kernel stack. Do not
+        // resume that stack elsewhere until the old CPU crosses its next
+        // deferred-reaper safe point.
+        if (thread_handed_off_locked(threads[idx])) continue;
         if (threads[idx]->priority < best_pri) {
             best_pri = threads[idx]->priority;
             best = idx;
@@ -124,14 +150,16 @@ static int find_next_alive(int start) {
     return best;
 }
 
-// Find a thread by its PID. Returns the thread pointer or NULL.
+// Find a thread by PID and pin its lifecycle until scheduler_thread_release().
 NevaThread* scheduler_find_by_pid(uint32_t pid) {
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     NevaThread* result = NULL;
     for (int i = 0; i < thread_count; i++) {
         if (threads[i] == NULL) continue;
-        if (threads[i]->id == pid && threads[i]->state != THREAD_DEAD) {
+        if (threads[i]->id == pid && threads[i]->state < THREAD_DYING
+            && threads[i]->lifecycle_refs != UINT16_MAX) {
             result = threads[i];
+            result->lifecycle_refs++;
             break;
         }
     }
@@ -140,38 +168,56 @@ NevaThread* scheduler_find_by_pid(uint32_t pid) {
     return result;
 }
 
-// Unblock a thread — set it to READY so the scheduler picks it up.
-void scheduler_unblock(NevaThread* t) {
-    if (t && t->state == THREAD_BLOCKED) {
-        t->state = THREAD_READY;
-    }
+void scheduler_thread_release(NevaThread* thread) {
+    if (!thread) return;
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    if (thread->lifecycle_refs > 0) thread->lifecycle_refs--;
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
 }
 
-// Get thread by index (for IPC scan). Returns NULL if out of range.
+// Unblock a thread — set it to READY so the scheduler picks it up.
+void scheduler_unblock(NevaThread* t) {
+    if (!t) return;
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    if (t->state == THREAD_BLOCKED) t->state = THREAD_READY;
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+}
+
+// Get a lifecycle-pinned thread by index (for IPC scans).
 NevaThread* scheduler_get_thread(int idx) {
-    if (idx < 0 || idx >= thread_count) return NULL;
-    return threads[idx];
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    NevaThread* result = NULL;
+    if (idx >= 0 && idx < thread_count && threads[idx]
+        && threads[idx]->state < THREAD_ZOMBIE
+        && threads[idx]->lifecycle_refs != UINT16_MAX) {
+        result = threads[idx];
+        result->lifecycle_refs++;
+    }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+    return result;
 }
 
 // ============================================================================
 // Timer Tick & Sleep Wakeup
 // ============================================================================
 
-static uint64_t system_uptime_ticks = 0;
-
 void scheduler_tick(void) {
+    uint64_t now = timekeeping_monotonic_ticks();
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
-    system_uptime_ticks++;
 
-    // Check sleeping threads
+    // Every CPU may check sleepers on its local scheduling tick. Deadlines are
+    // system-wide counter values, so multiple timer IRQ streams cannot advance time.
     for (int i = 0; i < thread_count; i++) {
         if (threads[i] == NULL) continue;
         if (threads[i]->state == THREAD_BLOCKED
             && threads[i]->wakeup_time != 0
             && threads[i]->ipc_state == IPC_NONE
-            && threads[i]->wakeup_time <= system_uptime_ticks) {
+            && timekeeping_deadline_reached(now, threads[i]->wakeup_time)) {
             threads[i]->wakeup_time = 0;
-            scheduler_unblock(threads[i]);
+            threads[i]->state = THREAD_READY;
         }
     }
     spinlock_release(&g_sched_lock);
@@ -179,66 +225,239 @@ void scheduler_tick(void) {
 }
 
 uint64_t scheduler_uptime_ms(void) {
-    extern uint64_t timer_get_frequency(void);
-    uint64_t freq = timer_get_frequency();
-    if (freq == 0) return 0;
-    return system_uptime_ticks / (freq / 1000);
+    return timekeeping_uptime_ms();
 }
 
 uint64_t scheduler_uptime_ticks_get(void) {
-    return system_uptime_ticks;
+    return timekeeping_uptime_ticks();
+}
+
+static int parent_alive_locked(const NevaThread* thread) {
+    if (!thread || thread->parent_pid == 0) return 0;
+    for (int i = 0; i < thread_count; i++) {
+        if (threads[i] && threads[i]->id == thread->parent_pid
+            && threads[i]->state < THREAD_ZOMBIE) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void stop_thread_locked(NevaThread* thread, int exit_code) {
+    if (!thread || thread->state >= THREAD_ZOMBIE) return;
+    thread->exit_code = exit_code;
+    thread->running_cpu = THREAD_CPU_NONE;
+    thread->state = parent_alive_locked(thread) ? THREAD_ZOMBIE : THREAD_REAPABLE;
+    thread->reap_requested = thread->state == THREAD_REAPABLE;
+
+    // A dying parent can no longer wait. Detach living children and make
+    // already-stopped children immediately reapable.
+    for (int i = 0; i < thread_count; i++) {
+        NevaThread* child = threads[i];
+        if (!child || child->parent_pid != thread->id) continue;
+        child->parent_pid = 0;
+        if (child->state == THREAD_ZOMBIE) {
+            child->state = THREAD_REAPABLE;
+            child->reap_requested = 1;
+        }
+    }
+}
+
+static int thread_handed_off_locked(const NevaThread* thread) {
+    for (uint32_t cpu = 0; cpu < g_cpu_count; cpu++) {
+        if (g_cpu_locals[cpu].current_thread == thread
+            || g_cpu_locals[cpu].retired_thread == thread) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void release_thread_resources(NevaThread* thread) {
+    if (!thread || thread->resources_released) return;
+
+    // External mappings must be released while their address space still
+    // exists. Neither path depends on a live capability handle.
+    shm_unmap_all(thread);
+    ipc_buffer_cleanup_thread(thread);
+    process_handle_release_all(thread);
+
+    AddressSpace* address_space = thread->address_space;
+    thread->address_space = NULL;
+    if (address_space) {
+        mmu_destroy_user_mapping(address_space);
+        mmu_destroy_address_space(address_space);
+        kfree(address_space);
+    }
+}
+
+static void scheduler_reap_deferred(void) {
+    CpuLocal* cpu = cpulocal_get();
+
+    for (;;) {
+        uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+        // Crossing into the reaper on this CPU proves its prior exception
+        // stack has been abandoned. Synchronize the handoff with other CPUs'
+        // thread_handed_off_locked() scans under the same lock.
+        if (cpu) cpu->retired_thread = NULL;
+        NevaThread* candidate = NULL;
+        int needs_resource_release = 0;
+        for (int i = 0; i < thread_count; i++) {
+            NevaThread* thread = threads[i];
+            if (!thread || thread->state < THREAD_ZOMBIE
+                || thread->lifecycle_refs != 0
+                || thread_handed_off_locked(thread)
+                || (thread->resources_released
+                    && thread->state != THREAD_REAPABLE)) {
+                continue;
+            }
+            thread->lifecycle_refs = 1; // Private reaper pin.
+            candidate = thread;
+            needs_resource_release = !thread->resources_released;
+            break;
+        }
+        spinlock_release(&g_sched_lock);
+        spinlock_irq_restore(flags);
+        if (!candidate) return;
+
+        if (needs_resource_release) release_thread_resources(candidate);
+
+        int free_thread = 0;
+        flags = spinlock_acquire_irqsave(&g_sched_lock);
+        candidate->resources_released = 1;
+        candidate->lifecycle_refs--;
+        if (candidate->state == THREAD_REAPABLE
+            && candidate->lifecycle_refs == 0
+            && !thread_handed_off_locked(candidate)) {
+            for (int i = 0; i < thread_count; i++) {
+                if (threads[i] == candidate) {
+                    threads[i] = NULL;
+                    free_thread = 1;
+                    break;
+                }
+            }
+        }
+        spinlock_release(&g_sched_lock);
+        spinlock_irq_restore(flags);
+
+        if (free_thread) {
+            extern void kfree_thread_owned(NevaThread* owner);
+            kfree_thread_owned(candidate);
+        }
+    }
+}
+
+int scheduler_request_kill(uint32_t pid, int exit_code) {
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    int result = -1;
+    for (int i = 0; i < thread_count; i++) {
+        NevaThread* target = threads[i];
+        if (!target || target->id != pid || target->state >= THREAD_DYING) continue;
+        if (target->state == THREAD_RUNNING) {
+            target->state = THREAD_DYING;
+            target->exit_code = exit_code;
+        } else {
+            stop_thread_locked(target, exit_code);
+        }
+        result = 0;
+        break;
+    }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+    if (result == 0) {
+        gic_send_reschedule();
+        __asm__ volatile("sev" ::: "memory");
+    }
+    return result;
+}
+
+static void fp_state_save(NevaThread* thread) {
+    uint64_t* fp = thread->fp_regs;
+    __asm__ volatile(
+        "stp q0, q1, [%0, #0]\n"
+        "stp q2, q3, [%0, #32]\n"
+        "stp q4, q5, [%0, #64]\n"
+        "stp q6, q7, [%0, #96]\n"
+        "stp q8, q9, [%0, #128]\n"
+        "stp q10, q11, [%0, #160]\n"
+        "stp q12, q13, [%0, #192]\n"
+        "stp q14, q15, [%0, #224]\n"
+        "stp q16, q17, [%0, #256]\n"
+        "stp q18, q19, [%0, #288]\n"
+        "stp q20, q21, [%0, #320]\n"
+        "stp q22, q23, [%0, #352]\n"
+        "stp q24, q25, [%0, #384]\n"
+        "stp q26, q27, [%0, #416]\n"
+        "stp q28, q29, [%0, #448]\n"
+        "stp q30, q31, [%0, #480]\n"
+        : : "r"(fp) : "memory"
+    );
+}
+
+static void fp_state_restore(const NevaThread* thread) {
+    const uint64_t* fp = thread->fp_regs;
+    __asm__ volatile(
+        "ldp q0, q1, [%0, #0]\n"
+        "ldp q2, q3, [%0, #32]\n"
+        "ldp q4, q5, [%0, #64]\n"
+        "ldp q6, q7, [%0, #96]\n"
+        "ldp q8, q9, [%0, #128]\n"
+        "ldp q10, q11, [%0, #160]\n"
+        "ldp q12, q13, [%0, #192]\n"
+        "ldp q14, q15, [%0, #224]\n"
+        "ldp q16, q17, [%0, #256]\n"
+        "ldp q18, q19, [%0, #288]\n"
+        "ldp q20, q21, [%0, #320]\n"
+        "ldp q22, q23, [%0, #352]\n"
+        "ldp q24, q25, [%0, #384]\n"
+        "ldp q26, q27, [%0, #416]\n"
+        "ldp q28, q29, [%0, #448]\n"
+        "ldp q30, q31, [%0, #480]\n"
+        : : "r"(fp) : "memory"
+    );
 }
 
 // This is called by the Trap Handler and IRQ Handler!
 uint64_t scheduler_switch(uint64_t current_sp) {
+    scheduler_reap_deferred();
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
 
     if (thread_count == 0) {
         spinlock_release(&g_sched_lock);
-    spinlock_irq_restore(flags);
+        spinlock_irq_restore(flags);
         return current_sp;
     }
 
     CpuLocal* cl = cpulocal_get();
 
-    // Save the current stack pointer into the suspended thread
-    if (cl->current_thread) {
-        cl->current_thread->kernel_sp = current_sp;
+    NevaThread* previous = cl->current_thread;
+    // Save the current stack pointer into the suspended thread.
+    if (previous) {
+        previous->kernel_sp = current_sp;
+        // Protect every outgoing kernel stack, not only dead ones. The old CPU
+        // remains on this stack until the assembly trap epilogue installs the
+        // selected thread's SP.
+        cl->retired_thread = previous;
         // Only demote to READY if still RUNNING (not killed during this quantum)
-        if (cl->current_thread->state == THREAD_RUNNING) {
-            cl->current_thread->state = THREAD_READY;
+        if (previous->state == THREAD_RUNNING) {
+            previous->state = THREAD_READY;
+            previous->running_cpu = THREAD_CPU_NONE;
+        } else if (previous->state == THREAD_DYING) {
+            stop_thread_locked(previous, previous->exit_code);
+        } else {
+            previous->running_cpu = THREAD_CPU_NONE;
         }
 
-        // Save FP/NEON registers (Q0-Q31) to current thread
-        uint64_t* fp = cl->current_thread->fp_regs;
-        __asm__ volatile(
-            "stp q0, q1, [%0, #0]\n"
-            "stp q2, q3, [%0, #32]\n"
-            "stp q4, q5, [%0, #64]\n"
-            "stp q6, q7, [%0, #96]\n"
-            "stp q8, q9, [%0, #128]\n"
-            "stp q10, q11, [%0, #160]\n"
-            "stp q12, q13, [%0, #192]\n"
-            "stp q14, q15, [%0, #224]\n"
-            "stp q16, q17, [%0, #256]\n"
-            "stp q18, q19, [%0, #288]\n"
-            "stp q20, q21, [%0, #320]\n"
-            "stp q22, q23, [%0, #352]\n"
-            "stp q24, q25, [%0, #384]\n"
-            "stp q26, q27, [%0, #416]\n"
-            "stp q28, q29, [%0, #448]\n"
-            "stp q30, q31, [%0, #480]\n"
-            : : "r"(fp) : "memory"
-        );
+        fp_state_save(previous);
     }
 
     // Find the highest-priority alive thread (round-robin)
     // Start from after current thread if possible, otherwise from 0
     int start = 0;
-    if (cl->current_thread) {
+    if (previous) {
         // Find current thread's index for round-robin
         for (int i = 0; i < thread_count; i++) {
-            if (threads[i] == cl->current_thread) {
+            if (threads[i] == previous) {
                 start = (i + 1) % thread_count;
                 break;
             }
@@ -247,321 +466,119 @@ uint64_t scheduler_switch(uint64_t current_sp) {
 
     int next = find_next_alive(start);
     if (next == -1) {
-        // No runnable threads — return the saved TrapFrame so the
-        // IRQ handler restores it and resumes the idle loop (or the
-        // just-demoted current thread on a spin-wait path).
-        // NOTE: must NOT return cl->idle_sp here — that is a raw C
-        // stack pointer, not a TrapFrame.  restore_context would read
-        // garbage and eret would crash the CPU.
-        spinlock_release(&g_sched_lock);
-    spinlock_irq_restore(flags);
+        uint64_t idle_sp = cl->idle_sp;
         cl->current_thread = NULL;
-        return current_sp;
+        switch_ttbr0(NULL);
+        spinlock_release(&g_sched_lock);
+        // Keep IRQs masked until scheduler_enter_idle_stack installs the
+        // durable per-CPU idle stack.
+        scheduler_enter_idle_stack(idle_sp);
     }
 
     cl->current_thread = threads[next];
     cl->current_thread->state = THREAD_RUNNING;
+    cl->current_thread->running_cpu = cl->cpu_id;
 
     // Switch TTBR0 if the new thread has its own address space
     switch_ttbr0(cl->current_thread->address_space);
 
-    // Restore FP/NEON registers (Q0-Q31) from new thread
-    {
-        uint64_t* fp = cl->current_thread->fp_regs;
-        __asm__ volatile(
-            "ldp q0, q1, [%0, #0]\n"
-            "ldp q2, q3, [%0, #32]\n"
-            "ldp q4, q5, [%0, #64]\n"
-            "ldp q6, q7, [%0, #96]\n"
-            "ldp q8, q9, [%0, #128]\n"
-            "ldp q10, q11, [%0, #160]\n"
-            "ldp q12, q13, [%0, #192]\n"
-            "ldp q14, q15, [%0, #224]\n"
-            "ldp q16, q17, [%0, #256]\n"
-            "ldp q18, q19, [%0, #288]\n"
-            "ldp q20, q21, [%0, #320]\n"
-            "ldp q22, q23, [%0, #352]\n"
-            "ldp q24, q25, [%0, #384]\n"
-            "ldp q26, q27, [%0, #416]\n"
-            "ldp q28, q29, [%0, #448]\n"
-            "ldp q30, q31, [%0, #480]\n"
-            : : "r"(fp) : "memory"
-        );
-    }
+    fp_state_restore(cl->current_thread);
 
     spinlock_release(&g_sched_lock);
-    spinlock_irq_restore(flags);
+    // Keep IRQs masked until the assembly epilogue installs the selected
+    // kernel stack and eret restores that thread's saved PSTATE.
 
     // Return the new stack pointer
     return cl->current_thread->kernel_sp;
 }
-
-// Reap all zombie children of a dying parent thread.
-// Called while g_sched_lock is held. Collects zombie pointers into `reap_list`
-// and nullifies their slots. Caller must free them after releasing the lock.
-// Returns the number of zombies collected.
-static int reap_orphaned_zombies(uint32_t dead_pid, NevaThread** reap_list, int max_reap) {
-    int count = 0;
-    for (int i = 0; i < thread_count && count < max_reap; i++) {
-        if (threads[i] && threads[i]->parent_pid == dead_pid
-            && threads[i]->state == THREAD_DEAD) {
-            reap_list[count++] = threads[i];
-            threads[i] = NULL;
-        }
-    }
-    return count;
-}
-
-// Free a list of zombie threads (call AFTER releasing g_sched_lock).
-static void free_zombie_list(NevaThread** list, int count) {
-    extern void kfree_thread_owned(NevaThread* owner);
-    for (int i = 0; i < count; i++) {
-        // Free address space, handles, IPC buffers if not already done
-        process_handle_release_all(list[i]);
-        if (list[i]->ipc_buf_paddr) {
-            pmm_free_page(list[i]->ipc_buf_paddr);
-        }
-        for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {
-            if (list[i]->async_slots[s].buf_paddr) {
-                pmm_free_page(list[i]->async_slots[s].buf_paddr);
-            }
-        }
-        kfree_thread_owned(list[i]);
-    }
-}
-
-// Kill the current thread and switch to the next alive one.
-// Called when a thread exits or faults. Never returns.
-// Reap a zombie child: set slot to NULL and free thread struct + stack.
-// Returns 0 on success, -1 if child not found or not dead.
-// Caller must NOT hold g_sched_lock.
 int scheduler_reap_child(uint32_t parent_pid, uint32_t child_pid) {
+    // Release stopped-thread resources before reporting wait completion. A
+    // ZOMBIE remains published until its parent has collected the status, so
+    // the deferred reaper can safely tear it down without losing that status.
+    scheduler_reap_deferred();
+
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
-
+    int result = -1;
+    NevaThread* free_thread = NULL;
     for (int i = 0; i < thread_count; i++) {
-        if (threads[i] == NULL) continue;
-        if (threads[i]->id == child_pid) {
-            if (threads[i]->parent_pid != parent_pid) break;
-            if (threads[i]->state != THREAD_DEAD) break;
-
-            // Found our dead child — reclaim the slot AND free memory
-            // while still holding g_sched_lock.  This prevents the freed
-            // slot from being reused by another CPU before the zombie's
-            // memory is actually reclaimed (which would let kfree_thread_owned
-            // walk a corrupted owned_allocs list or free pages the new
-            // thread already uses).
-            NevaThread* zombie = threads[i];
-            threads[i] = NULL;
-
-            // Free thread struct and kernel stack under the sched lock.
-            // Lock ordering: g_sched_lock → g_heap_lock (via kfree) is safe
-            // because no code path acquires g_heap_lock first then g_sched_lock.
-            extern void kfree_thread_owned(NevaThread* owner);
-            kfree_thread_owned(zombie);
-
-            spinlock_release(&g_sched_lock);
-            spinlock_irq_restore(flags);
-            return 0;
+        NevaThread* child = threads[i];
+        if (!child || child->id != child_pid || child->parent_pid != parent_pid
+            || (child->state != THREAD_ZOMBIE
+                && child->state != THREAD_REAPABLE)) {
+            continue;
         }
-    }
 
+        if (!child->resources_released || child->lifecycle_refs != 0
+            || thread_handed_off_locked(child)) {
+            // The caller must yield and retry. Keeping the child as a zombie
+            // preserves its exit status while another CPU crosses a safe
+            // reaper point.
+            result = 1;
+            break;
+        }
+
+        child->state = THREAD_REAPABLE;
+        child->reap_requested = 1;
+        threads[i] = NULL;
+        free_thread = child;
+        result = 0;
+        break;
+    }
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
-    return -1;
+
+    if (free_thread) {
+        extern void kfree_thread_owned(NevaThread* owner);
+        kfree_thread_owned(free_thread);
+    } else if (result == 1) {
+        __asm__ volatile("sev" ::: "memory");
+    }
+    return result;
 }
 
 [[noreturn]] void scheduler_kill_current(int exit_code) {
-    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
-
-    // Save resource pointers from the dying thread before we touch anything.
-    NevaThread* dead = NULL;
-    AddressSpace* dead_as = NULL;
-
+    (void)spinlock_acquire_irqsave(&g_sched_lock);
     CpuLocal* cl = cpulocal_get();
-
-    if (cl->current_thread) {
-        dead = cl->current_thread;
-        dead->state = THREAD_DEAD;
-        dead->exit_code = exit_code;
-        dead_as = dead->address_space;
-        dead->address_space = NULL;
-        dead->k_stack = NULL;
-    }
-
-    // Find the next alive thread FIRST — before destroying any page tables.
+    NevaThread* dead = cl->current_thread;
     int start = 0;
-    int dead_slot = -1;
     if (dead) {
+        dead->exit_code = exit_code;
         for (int i = 0; i < thread_count; i++) {
             if (threads[i] == dead) {
                 start = (i + 1) % thread_count;
-                dead_slot = i;
                 break;
             }
         }
+        stop_thread_locked(dead, exit_code);
+        // The reaper must not release this stack until the CPU has resumed on
+        // a different thread or its durable idle stack.
+        cl->retired_thread = dead;
     }
 
     int next = find_next_alive(start);
-
-    if (next == -1) {
-        // No runnable threads on this CPU.  On SMP this is normal when all
-        // other threads are RUNNING on other CPUs.  Transition this CPU to
-        // idle instead of panicking.
+    uint64_t target_sp = 0;
+    uint64_t idle_sp = cl->idle_sp;
+    if (next >= 0) {
+        cl->current_thread = threads[next];
+        cl->current_thread->state = THREAD_RUNNING;
+        cl->current_thread->running_cpu = cl->cpu_id;
+        switch_ttbr0(cl->current_thread->address_space);
+        fp_state_restore(cl->current_thread);
+        target_sp = cl->current_thread->kernel_sp;
+    } else {
         cl->current_thread = NULL;
-
-        // Leave the dead thread as a zombie in its slot.  The parent
-        // will reap it via sys_wait.  For orphans (no parent), we accept
-        // a small memory leak rather than trying to free the kernel stack
-        // we are currently running on.
-
-        // Reap any orphaned zombie children so their slots don't leak.
-        NevaThread* orphan_reap[MAX_THREADS];
-        int orphan_count = 0;
-        if (dead) {
-            orphan_count = reap_orphaned_zombies(dead->id, orphan_reap, MAX_THREADS);
-        }
-
         switch_ttbr0(NULL);
-        spinlock_release(&g_sched_lock);
-    spinlock_irq_restore(flags);
-
-        // Free orphaned zombies now that sched lock is released
-        if (orphan_count > 0) {
-            free_zombie_list(orphan_reap, orphan_count);
-        }
-
-        // Free expensive resources (address space, handles, IPC buffers)
-        // but NOT the thread struct / kernel stack (still in use).
-        if (dead_as) {
-            mmu_destroy_user_mapping(dead_as);
-            mmu_destroy_address_space(dead_as);
-            kfree(dead_as);
-        }
-        if (dead) process_handle_release_all(dead);
-        if (dead && dead->ipc_buf_paddr) {
-            pmm_free_page(dead->ipc_buf_paddr);
-        }
-        if (dead) {
-            for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {
-                if (dead->async_slots[s].buf_paddr) {
-                    pmm_free_page(dead->async_slots[s].buf_paddr);
-                }
-            }
-            // Clean up SHM mappings
-            for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
-                if (dead->shm_mappings[i].handle != 0) {
-                    shm_unmap(dead, dead->shm_mappings[i].handle);
-                }
-            }
-        }
-
-        // Enter the idle loop — scheduler_idle will save its own idle_sp
-        // and pick up threads when they become runnable on this CPU.
-        // NOTE: we're on the dead thread's kernel stack, which is safe
-        // because kfree only marks headers free (data survives).  Once
-        // scheduler_idle picks a thread via restore_context_and_eret,
-        // this stack is no longer in use.
-        scheduler_idle();
-
-        // Should never reach here
-        while (1) __asm__ volatile("wfe");
     }
-
-    cl->current_thread = threads[next];
-    cl->current_thread->state = THREAD_RUNNING;
-
-    // Switch TTBR0 to the new thread's page tables BEFORE destroying the
-    // old ones.  Without this, mmu_destroy_user_mapping() invalidates the
-    // TLB while TTBR0 still points at the dead thread's PGD — whose page-
-    // table pages are about to be freed.  The next instruction fetch would
-    // fault and the exception handler can't translate either → hang.
-    switch_ttbr0(cl->current_thread->address_space);
-
-    // Check if the parent is still alive to reap us via sys_wait.
-    // If no parent (kernel-spawned) or parent already dead, clean up immediately.
-    int has_living_parent = 0;
-    if (dead && dead->parent_pid != 0) {
-        for (int i = 0; i < thread_count; i++) {
-            if (threads[i] && threads[i]->id == dead->parent_pid
-                && threads[i]->state != THREAD_DEAD) {
-                has_living_parent = 1;
-                break;
-            }
-        }
-    }
-
-    int free_immediately = !has_living_parent;
-    if (free_immediately && dead_slot >= 0) {
-        // Orphan — no one will reap us, reclaim the slot now
-        threads[dead_slot] = NULL;
-    }
-    // else: leave as zombie (THREAD_DEAD) in slot for sys_wait
-
-    // Reap any orphaned zombie children so their slots don't leak
-    NevaThread* orphan_reap[MAX_THREADS];
-    int orphan_count = 0;
-    if (dead) {
-        orphan_count = reap_orphaned_zombies(dead->id, orphan_reap, MAX_THREADS);
-    }
-
     spinlock_release(&g_sched_lock);
-    spinlock_irq_restore(flags);
+    // Keep IRQs masked across both stack handoff paths. eret restores the
+    // selected thread's PSTATE; the idle trampoline unmasks after switching
+    // to the durable per-CPU stack.
 
-    // Free orphaned zombies now that sched lock is released
-    if (orphan_count > 0) {
-        free_zombie_list(orphan_reap, orphan_count);
+    if (target_sp != 0) {
+        restore_context_and_eret(target_sp);
     }
-
-    // Now safe to tear down the dead thread's user mapping and address space.
-    if (dead_as) {
-        mmu_destroy_user_mapping(dead_as);
-        mmu_destroy_address_space(dead_as);
-        kfree(dead_as);  // Free the AddressSpace struct itself
-    }
-    if (dead) process_handle_release_all(dead);
-
-    // Free any held IPC buffer page to prevent leaks
-    if (dead && dead->ipc_buf_paddr) {
-        pmm_free_page(dead->ipc_buf_paddr);
-    }
-
-    // Free any pending async slot buffers
-    if (dead) {
-        for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {
-            if (dead->async_slots[s].buf_paddr) {
-                pmm_free_page(dead->async_slots[s].buf_paddr);
-            }
-        }
-        // Clean up SHM mappings
-        for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
-            if (dead->shm_mappings[i].handle != 0) {
-                shm_unmap(dead, dead->shm_mappings[i].handle);
-            }
-        }
-    }
-
-    // Free thread struct + kernel stack only if we're not leaving a zombie.
-    // kfree() only marks the block header as free — it does NOT overwrite
-    // the block data, so our stack frame survives long enough for the few
-    // instructions between here and restore_context_and_eret.
-    if (dead && free_immediately) {
-        extern void kfree_thread_owned(NevaThread* owner);
-        kfree_thread_owned(dead);
-    }
-
-    // Capture the target stack pointer while our stack is still valid.
-    uint64_t target_sp = cl->current_thread->kernel_sp;
-
-    // Jump to the next thread (never returns)
-    extern void restore_context_and_eret(uint64_t sp);
-    restore_context_and_eret(target_sp);
-
-    // Should never reach here
-    while (1);
+    scheduler_enter_idle_stack(idle_sp);
 }
-
-// We will write this in Assembly
-extern void restore_context_and_eret(uint64_t sp);
 
 void scheduler_start(void) {
     spinlock_init(&g_sched_lock);
@@ -575,7 +592,7 @@ void scheduler_start(void) {
         int idx = find_next_alive(0);
         if (idx == -1) {
             spinlock_release(&g_sched_lock);
-    spinlock_irq_restore(flags);
+            spinlock_irq_restore(flags);
             LOG_ERROR0("PANIC: No alive threads to start.\n");
             while (1) __asm__ volatile("wfe");
         }
@@ -590,9 +607,11 @@ void scheduler_start(void) {
 
         cl->current_thread = threads[idx];
         cl->current_thread->state = THREAD_RUNNING;
+        cl->current_thread->running_cpu = cl->cpu_id;
 
         // Switch TTBR0 if the first thread has its own address space
         switch_ttbr0(cl->current_thread->address_space);
+        fp_state_restore(cl->current_thread);
 
         spinlock_release(&g_sched_lock);
         // NOTE: do NOT restore IRQs here. Keep DAIF.I set so the timer
@@ -617,13 +636,17 @@ void scheduler_idle(void) {
         __asm__ volatile("wfe" ::: "memory");
     }
 
-    // Save our idle stack pointer so scheduler_switch can return here
-    // when there are no runnable threads.
-    uint64_t idle_sp;
-    __asm__ volatile("mov %0, sp" : "=r"(idle_sp));
-    cl->idle_sp = idle_sp;
+    // Keep one stable resume point per CPU. scheduler_enter_idle_stack()
+    // re-enters this function, so replacing idle_sp on every entry would walk
+    // the boot stack downward until timer IRQ frames corrupt adjacent memory.
+    if (cl->idle_sp == 0) {
+        uint64_t idle_sp;
+        __asm__ volatile("mov %0, sp" : "=r"(idle_sp));
+        cl->idle_sp = idle_sp;
+    }
 
     while (1) {
+        scheduler_reap_deferred();
         // Check if there's a runnable thread
         uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
         if (thread_count > 0) {
@@ -631,26 +654,21 @@ void scheduler_idle(void) {
             if (next != -1) {
                 cl->current_thread = threads[next];
                 cl->current_thread->state = THREAD_RUNNING;
+                cl->current_thread->running_cpu = cl->cpu_id;
 
                 switch_ttbr0(cl->current_thread->address_space);
+                fp_state_restore(cl->current_thread);
                 uint64_t target_sp = cl->current_thread->kernel_sp;
                 spinlock_release(&g_sched_lock);
-    spinlock_irq_restore(flags);
 
                 // Jump into the thread (doesn't return while thread runs;
-                // scheduler_switch may return us to idle later)
+                // scheduler_switch re-enters us on the stable idle stack).
+                // Keep IRQs masked until eret restores the thread's PSTATE.
                 restore_context_and_eret(target_sp);
-
-                // We get back here when scheduler_switch returns idle_sp
-                // (all threads are blocked/dead or running on other CPUs).
-                // Re-save SP since it may have changed after eret.
-                __asm__ volatile("mov %0, sp" : "=r"(idle_sp));
-                cl->idle_sp = idle_sp;
-                continue;
             }
         }
         spinlock_release(&g_sched_lock);
-    spinlock_irq_restore(flags);
+        spinlock_irq_restore(flags);
 
         // No runnable threads — wait for wake
         __asm__ volatile("wfe" ::: "memory");

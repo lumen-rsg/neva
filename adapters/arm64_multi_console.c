@@ -32,8 +32,16 @@ static void multi_putc(IConsole* self, char c) {
 }
 
 static void multi_print(IConsole* self, const char* str) {
+    MultiConsole* mc = (MultiConsole*)self;
     if (!str) return;
-    while (*str) multi_putc(self, *str++);
+    if (mc->uart) {
+        const IConsoleVTable* vt = (const IConsoleVTable*)mc->uart->base.vtable;
+        vt->print(mc->uart, str);
+    }
+    if (mc->fb) {
+        const IConsoleVTable* vt = (const IConsoleVTable*)mc->fb->base.vtable;
+        vt->print(mc->fb, str);
+    }
 }
 
 static char multi_getc(IConsole* self) {

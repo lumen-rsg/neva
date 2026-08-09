@@ -11,6 +11,10 @@
 #include "gic.h"
 #include "thread.h"
 #include "cpulocal.h"
+#include "timekeeping.h"
+#include "timer.h"
+#include "debug.h"
+#include <limits.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -19,32 +23,47 @@
 #define TIMER_CTRL_IMASK    (1U << 1)  // Interrupt mask (0 = not masked)
 #define TIMER_CTRL_ISTATUS  (1U << 2)  // Timer condition met (read-only)
 
-// At 62.5 MHz: 1ms = 62500 ticks.
-#define TIMER_QUANTUM_TICKS 62500U
-#define TIMER_PPI_ID        30
-
 typedef struct {
     IDriver driver;
     uint64_t frequency;
-    uint32_t quantum_ticks;
+    uint64_t quantum_ticks;
 } TimerDriver;
 
 static TimerDriver timer_drv;
+
+static uint64_t timer_counter_read(void) {
+    uint64_t counter;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(counter));
+    return counter;
+}
+
+static void timer_arm(uint64_t ticks) {
+    __asm__ volatile("msr CNTP_TVAL_EL0, %0" : : "r"(ticks));
+    __asm__ volatile("isb" ::: "memory");
+}
 
 // Timer IRQ handler — rearms, requests preemption
 static void timer_irq_handler_cb(uint32_t intid, void* ctx) {
     (void)intid;
     (void)ctx;
-    // Rearm the timer
-    __asm__ volatile("msr CNTP_TVAL_EL0, %0" : : "r"((uint64_t)timer_drv.quantum_ticks));
-    __asm__ volatile("isb" ::: "memory");
-    // Update uptime and wake sleeping threads
+    timer_arm(timer_drv.quantum_ticks);
+
+    CpuLocal* cpu = cpulocal_get();
+    if (cpu) {
+        cpu->timer_irq_count++;
+        if (!cpu->timer_verified) {
+            cpu->timer_verified = 1;
+        }
+    }
+
+    // Timer IRQs are per-CPU scheduling events. Wall time and deadlines come
+    // from the one system-wide architectural counter, so SMP cannot speed them up.
     scheduler_tick();
-    // Blink the framebuffer cursor
-    extern void fb_console_blink_tick(void);
-    fb_console_blink_tick();
-    // Set per-CPU preempt flag
-    cpulocal_get()->preempt_requested = 1;
+    if (cpu && cpu->cpu_id == 0) {
+        extern void fb_console_blink_tick(void);
+        fb_console_blink_tick();
+    }
+    if (cpu) cpu->preempt_requested = 1;
 }
 
 static int timer_probe(IDriver* self) {
@@ -55,17 +74,24 @@ static int timer_probe(IDriver* self) {
 static int timer_start(IDriver* self) {
     TimerDriver* td = (TimerDriver*)self;
 
-    // Read the counter frequency
+    // CNTFRQ is common to all CPUs and defines both the scheduler quantum and
+    // conversions from the free-running architectural counter.
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(td->frequency));
-    td->quantum_ticks = TIMER_QUANTUM_TICKS;
+    if (timekeeping_init(td->frequency, timer_counter_read(), timer_counter_read) < 0) {
+        LOG_ERROR_U("timer: invalid CNTFRQ ", td->frequency);
+        return -1;
+    }
+    td->quantum_ticks = timekeeping_ticks_from_ms(1);
+    if (td->quantum_ticks == 0 || td->quantum_ticks > INT32_MAX) {
+        LOG_ERROR_U("timer: invalid quantum ", td->quantum_ticks);
+        return -1;
+    }
 
     // Disable the timer before configuration
     __asm__ volatile("msr CNTP_CTL_EL0, %0" : : "r"((uint64_t)0));
     __asm__ volatile("isb" ::: "memory");
 
-    // Set the compare value
-    __asm__ volatile("msr CNTP_TVAL_EL0, %0" : : "r"((uint64_t)td->quantum_ticks));
-    __asm__ volatile("isb" ::: "memory");
+    timer_arm(td->quantum_ticks);
 
     // Enable the timer with interrupt unmasked
     uint64_t ctrl = TIMER_CTRL_ENABLE;
@@ -74,7 +100,10 @@ static int timer_start(IDriver* self) {
 
     // Register IRQ handler
     self->intid = TIMER_PPI_ID;
-    irq_register(TIMER_PPI_ID, timer_irq_handler_cb, self);
+    if (irq_register(TIMER_PPI_ID, timer_irq_handler_cb, self) < 0) return -1;
+
+    CpuLocal* cpu = cpulocal_get();
+    if (cpu) cpu->timer_initialized = 1;
 
     return 0;
 }
@@ -99,32 +128,43 @@ void timer_init(void) {
     timer_start((IDriver*)&timer_drv);
 }
 
-// Initialize the timer on a secondary CPU. Arms the per-CPU EL1 physical timer
-// and registers the PPI handler. Called from kmain_secondary().
-void timer_init_cpu(void) {
+// Initialize a secondary CPU's EL1 physical timer. The system-wide IRQ dispatch
+// registration already exists; the GIC enables the PPI in each redistributor.
+int timer_init_cpu(void) {
+    uint64_t frequency;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    if (frequency != timer_drv.frequency || timer_drv.quantum_ticks == 0) {
+        LOG_ERROR_U("timer: secondary CNTFRQ mismatch ", frequency);
+        return -1;
+    }
+
     // Disable timer
     __asm__ volatile("msr CNTP_CTL_EL0, %0" : : "r"((uint64_t)0));
     __asm__ volatile("isb" ::: "memory");
 
-    // Set the compare value
-    __asm__ volatile("msr CNTP_TVAL_EL0, %0" : : "r"((uint64_t)TIMER_QUANTUM_TICKS));
-    __asm__ volatile("isb" ::: "memory");
+    timer_arm(timer_drv.quantum_ticks);
 
     // Enable timer with interrupt unmasked
     __asm__ volatile("msr CNTP_CTL_EL0, %0" : : "r"((uint64_t)TIMER_CTRL_ENABLE));
     __asm__ volatile("isb" ::: "memory");
 
-    // Register PPI handler (idempotent — same handler for all CPUs)
-    irq_register(TIMER_PPI_ID, timer_irq_handler_cb, NULL);
+    // The IRQ dispatch table is system-wide; the GIC enables this PPI separately
+    // on each CPU and dispatches through the primary registration.
+    CpuLocal* cpu = cpulocal_get();
+    if (cpu) cpu->timer_initialized = 1;
+    return 0;
 }
 
 void timer_rearm(void) {
-    __asm__ volatile("msr CNTP_TVAL_EL0, %0" : : "r"((uint64_t)timer_drv.quantum_ticks));
-    __asm__ volatile("isb" ::: "memory");
+    timer_arm(timer_drv.quantum_ticks);
 }
 
 uint64_t timer_get_frequency(void) {
     return timer_drv.frequency;
+}
+
+uint64_t timer_get_quantum_ticks(void) {
+    return timer_drv.quantum_ticks;
 }
 
 // Expose the driver instance for registration

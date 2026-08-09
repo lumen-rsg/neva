@@ -1,20 +1,25 @@
 //
-// Minimal FDT (Flattened Device Tree) parser for Neva OS.
-// Parses the QEMU virt DTB to discover hardware addresses.
+// Minimal, bounded FDT parser for Neva hardware discovery.
 //
 
 #include "dtb.h"
 #include "debug.h"
+#include "psci.h"
 
-// FDT tokens
-#define FDT_BEGIN_NODE  1
-#define FDT_END_NODE    2
-#define FDT_PROP        3
-#define FDT_NOP         4
-#define FDT_END         9
+#include <stddef.h>
+#include <stdint.h>
 
-// FDT header offsets
-#define FDT_MAGIC       0xEDFE0DD0  // big-endian 0xD00DFEED
+#define FDT_BEGIN_NODE 1U
+#define FDT_END_NODE   2U
+#define FDT_PROP       3U
+#define FDT_NOP        4U
+#define FDT_END        9U
+
+#define FDT_HEADER_SIZE 40U
+#define FDT_MAX_SIZE    (2U * 1024U * 1024U)
+#define FDT_MAX_DEPTH   32U
+#define FDT_VERSION     17U
+#define MPIDR_AFFINITY_MASK 0x000000FF00FFFFFFULL
 
 typedef struct {
     uint32_t magic;
@@ -29,146 +34,311 @@ typedef struct {
     uint32_t size_dt_struct;
 } FdtHeader;
 
-static uint32_t be32(const void* p) {
-    const uint8_t* b = (const uint8_t*)p;
-    return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
-           ((uint32_t)b[2] << 8)  | (uint32_t)b[3];
+typedef struct {
+    const char* name;
+    size_t name_length;
+    int is_psci;
+    int is_cpus;
+    int is_cpu;
+    int cpu_enabled;
+    int cpu_has_device_type;
+    int cpu_has_reg;
+    uint64_t cpu_mpidr;
+    DtbCpuEnableMethod cpu_enable_method;
+} NodeState;
+
+static uint32_t be32(const void* pointer) {
+    const uint8_t* bytes = pointer;
+    return ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16)
+        | ((uint32_t)bytes[2] << 8) | bytes[3];
 }
 
-static uint64_t be64(const void* p) {
-    return ((uint64_t)be32(p) << 32) | be32((const uint8_t*)p + 4);
+static uint64_t be64(const void* pointer) {
+    return ((uint64_t)be32(pointer) << 32)
+        | be32((const uint8_t*)pointer + 4);
 }
 
-// Align to 4 bytes
-static uint32_t align4(uint32_t v) {
-    return (v + 3) & ~3U;
+static int range_valid(uint32_t offset, uint32_t length, uint32_t total) {
+    return offset <= total && length <= total - offset;
 }
 
-// Match node name prefix (e.g., "pl011" matches "pl011@9000000")
-static int name_match(const char* node_name, const char* prefix) {
-    while (*prefix) {
-        if (*node_name != *prefix) return 0;
-        node_name++;
-        prefix++;
+static int ranges_overlap(uint32_t first_offset, uint32_t first_length,
+                          uint32_t second_offset, uint32_t second_length) {
+    return first_offset < second_offset + second_length
+        && second_offset < first_offset + first_length;
+}
+
+static int bounded_string_length(const uint8_t* string, size_t available,
+                                 size_t* length) {
+    for (size_t i = 0; i < available; i++) {
+        if (string[i] == '\0') {
+            *length = i;
+            return 0;
+        }
     }
-    // Match if node_name is at '@' or '\0'
-    return (*node_name == '@' || *node_name == '\0');
+    return -1;
 }
 
-// Get property name from strings block
-static const char* prop_name(const uint8_t* strings, uint32_t nameoff) {
-    return (const char*)(strings + nameoff);
+static int string_equals(const char* string, size_t length, const char* expected) {
+    size_t index = 0;
+    while (expected[index] != '\0') {
+        if (index >= length || string[index] != expected[index]) return 0;
+        index++;
+    }
+    return index == length;
+}
+
+static int node_name_matches(const NodeState* node, const char* prefix) {
+    size_t index = 0;
+    while (prefix[index] != '\0') {
+        if (index >= node->name_length || node->name[index] != prefix[index]) return 0;
+        index++;
+    }
+    return index == node->name_length || node->name[index] == '@';
+}
+
+static int property_string_equals(const uint8_t* data, uint32_t length,
+                                  const char* expected) {
+    size_t string_length;
+    if (bounded_string_length(data, length, &string_length) < 0
+        || string_length + 1 != length) {
+        return 0;
+    }
+    return string_equals((const char*)data, string_length, expected);
+}
+
+static int add_cpu(DtbInfo* info, const NodeState* node) {
+    if (!node->cpu_enabled) return 0;
+    if (!node->cpu_has_device_type || !node->cpu_has_reg
+        || (node->cpu_mpidr & ~MPIDR_AFFINITY_MASK) != 0
+        || info->cpu_count >= DTB_MAX_CPUS) {
+        return -1;
+    }
+
+    for (uint32_t i = 0; i < info->cpu_count; i++) {
+        if (info->cpu_mpidr[i] == node->cpu_mpidr) return -1;
+    }
+
+    uint32_t slot = info->cpu_count++;
+    info->cpu_mpidr[slot] = node->cpu_mpidr;
+    info->cpu_enable_method[slot] = node->cpu_enable_method;
+    return 0;
+}
+
+static int validate_reservation_map(const uint8_t* blob, uint32_t offset,
+                                    uint32_t total, uint32_t* map_size) {
+    if ((offset & 7U) != 0 || !range_valid(offset, 16, total)) return -1;
+
+    uint32_t position = offset;
+    while (range_valid(position, 16, total)) {
+        uint64_t address = be64(blob + position);
+        uint64_t size = be64(blob + position + 8);
+        position += 16;
+        if (address == 0 && size == 0) {
+            *map_size = position - offset;
+            return 0;
+        }
+    }
+    return -1;
 }
 
 int dtb_parse(uintptr_t dtb_base, DtbInfo* info) {
-    const FdtHeader* hdr = (const FdtHeader*)dtb_base;
+    if (dtb_base == 0 || !info || dtb_base > UINTPTR_MAX - FDT_HEADER_SIZE) return -1;
 
-    if (be32(&hdr->magic) != 0xD00DFEED) return -1;
+    const uint8_t* blob = (const uint8_t*)dtb_base;
+    const FdtHeader* header = (const FdtHeader*)blob;
+    if (be32(&header->magic) != 0xD00DFEEDU) return -1;
 
-    uint32_t struct_off = be32(&hdr->off_dt_struct);
-    uint32_t strings_off = be32(&hdr->off_dt_strings);
-    uint32_t struct_size = be32(&hdr->size_dt_struct);
+    uint32_t total = be32(&header->totalsize);
+    uint32_t struct_offset = be32(&header->off_dt_struct);
+    uint32_t strings_offset = be32(&header->off_dt_strings);
+    uint32_t reserve_offset = be32(&header->off_mem_rsvmap);
+    uint32_t version = be32(&header->version);
+    uint32_t last_compatible = be32(&header->last_comp_version);
+    uint32_t struct_size = be32(&header->size_dt_struct);
+    uint32_t strings_size = be32(&header->size_dt_strings);
 
-    const uint8_t* structs = (const uint8_t*)(dtb_base + struct_off);
-    const uint8_t* strings = (const uint8_t*)(dtb_base + strings_off);
+    if (total < FDT_HEADER_SIZE || total > FDT_MAX_SIZE
+        || dtb_base > UINTPTR_MAX - total
+        || version < FDT_VERSION || last_compatible > FDT_VERSION
+        || last_compatible > version
+        || struct_offset < FDT_HEADER_SIZE
+        || strings_offset < FDT_HEADER_SIZE
+        || reserve_offset < FDT_HEADER_SIZE
+        || (struct_offset & 3U) != 0
+        || !range_valid(struct_offset, struct_size, total)
+        || !range_valid(strings_offset, strings_size, total)
+        || ranges_overlap(struct_offset, struct_size, strings_offset, strings_size)) {
+        return -1;
+    }
 
-    // Zero output
-    for (size_t i = 0; i < sizeof(DtbInfo); i++) ((uint8_t*)info)[i] = 0;
+    uint32_t reserve_size;
+    if (validate_reservation_map(blob, reserve_offset, total, &reserve_size) < 0
+        || ranges_overlap(reserve_offset, reserve_size, struct_offset, struct_size)
+        || ranges_overlap(reserve_offset, reserve_size, strings_offset, strings_size)) {
+        return -1;
+    }
 
-    // Track current node name for property association
-    char current_node[64] = {0};
-    uint32_t pos = 0;
+    for (size_t i = 0; i < sizeof(*info); i++) ((uint8_t*)info)[i] = 0;
+    info->dtb_size = total;
+    info->boot_cpuid_phys = be32(&header->boot_cpuid_phys);
 
-    while (pos < struct_size) {
-        uint32_t token = be32(structs + pos);
-        pos += 4;
+    const uint8_t* structure = blob + struct_offset;
+    const uint8_t* strings = blob + strings_offset;
+    NodeState stack[FDT_MAX_DEPTH] = {0};
+    uint32_t depth = 0;
+    uint32_t position = 0;
+    uint32_t cpu_address_cells = 0;
+    int saw_root = 0;
+    int saw_end = 0;
+
+    while (position < struct_size) {
+        if (!range_valid(position, 4, struct_size)) return -1;
+        uint32_t token = be32(structure + position);
+        position += 4;
 
         if (token == FDT_BEGIN_NODE) {
-            // Read node name
-            const char* name = (const char*)(structs + pos);
-            int len = 0;
-            while (name[len] && len < 63) len++;
-            for (int i = 0; i <= len; i++) current_node[i] = name[i];
-            pos += align4(len + 1);
+            if (depth >= FDT_MAX_DEPTH) return -1;
+            size_t name_length;
+            if (bounded_string_length(structure + position,
+                                      struct_size - position, &name_length) < 0) {
+                return -1;
+            }
+            uint64_t occupied = (uint64_t)name_length + 1;
+            uint64_t aligned = (occupied + 3) & ~3ULL;
+            if (aligned > struct_size - position) return -1;
+
+            NodeState* node = &stack[depth];
+            for (size_t i = 0; i < sizeof(*node); i++) ((uint8_t*)node)[i] = 0;
+            node->name = (const char*)structure + position;
+            node->name_length = name_length;
+            node->cpu_enabled = 1;
+            node->is_psci = depth == 1 && node_name_matches(node, "psci");
+            node->is_cpus = depth == 1 && string_equals(node->name, name_length, "cpus");
+            node->is_cpu = depth == 2 && stack[depth - 1].is_cpus
+                && node_name_matches(node, "cpu");
+            if (depth == 0) {
+                if (name_length != 0 || saw_root) return -1;
+                saw_root = 1;
+            }
+            depth++;
+            position += (uint32_t)aligned;
+            continue;
         }
-        else if (token == FDT_END_NODE) {
-            current_node[0] = '\0';
+
+        if (token == FDT_END_NODE) {
+            if (depth == 0) return -1;
+            NodeState* node = &stack[depth - 1];
+            if (node->is_cpu && add_cpu(info, node) < 0) return -1;
+            depth--;
+            continue;
         }
-        else if (token == FDT_PROP) {
-            uint32_t prop_len = be32(structs + pos);
-            uint32_t nameoff = be32(structs + pos + 4);
-            pos += 8;
 
-            const uint8_t* prop_data = structs + pos;
-            pos += align4(prop_len);
+        if (token == FDT_PROP) {
+            if (depth == 0 || !range_valid(position, 8, struct_size)) return -1;
+            uint32_t property_length = be32(structure + position);
+            uint32_t name_offset = be32(structure + position + 4);
+            position += 8;
+            uint64_t aligned = ((uint64_t)property_length + 3) & ~3ULL;
+            if (aligned > struct_size - position || name_offset >= strings_size) return -1;
 
-            const char* pname = prop_name(strings, nameoff);
+            size_t property_name_length;
+            if (bounded_string_length(strings + name_offset,
+                                      strings_size - name_offset,
+                                      &property_name_length) < 0) {
+                return -1;
+            }
 
-            // Match properties based on current node name
-            if (name_match(current_node, "psci")) {
-                // Detect PSCI conduit: "hvc" → 1, "smc" → 2
-                if (pname[0] == 'm' && pname[1] == 'e' &&
-                    pname[2] == 't' && pname[3] == 'h' && pname[4] == 'o' && pname[5] == 'd') {
-                    if (prop_len >= 3 && prop_data[0] == 'h' && prop_data[1] == 'v' && prop_data[2] == 'c') {
-                        info->psci_conduit = 1;  // HVC
-                    } else if (prop_len >= 3 && prop_data[0] == 's' && prop_data[1] == 'm' && prop_data[2] == 'c') {
-                        info->psci_conduit = 2;  // SMC
-                    }
+            const char* property_name = (const char*)strings + name_offset;
+            const uint8_t* data = structure + position;
+            NodeState* node = &stack[depth - 1];
+
+            if (node->is_psci && string_equals(property_name, property_name_length, "method")) {
+                if (property_string_equals(data, property_length, "hvc")) {
+                    info->psci_conduit = PSCI_CONDUIT_HVC;
+                } else if (property_string_equals(data, property_length, "smc")) {
+                    info->psci_conduit = PSCI_CONDUIT_SMC;
+                } else {
+                    return -1;
                 }
-            }
-            else if (name_match(current_node, "cpu")) {
-                // Count CPU subnodes and read their MPIDR affinity from "reg"
-                if (pname[0] == 'r' && pname[1] == 'e' && pname[2] == 'g' && pname[3] == '\0') {
-                    if (prop_len >= 4 && info->cpu_count < DTB_MAX_CPUS) {
-                        uint32_t mpidr = be32(prop_data);
-                        info->cpu_mpidr[info->cpu_count] = mpidr;
-                        info->cpu_count++;
+            } else if (node->is_cpus
+                       && string_equals(property_name, property_name_length,
+                                        "#address-cells")) {
+                if (property_length != 4) return -1;
+                cpu_address_cells = be32(data);
+                if (cpu_address_cells != 1 && cpu_address_cells != 2) return -1;
+            } else if (node->is_cpu) {
+                if (string_equals(property_name, property_name_length, "device_type")) {
+                    if (!property_string_equals(data, property_length, "cpu")) return -1;
+                    node->cpu_has_device_type = 1;
+                } else if (string_equals(property_name, property_name_length, "status")) {
+                    if (property_string_equals(data, property_length, "disabled")) {
+                        node->cpu_enabled = 0;
+                    } else if (!property_string_equals(data, property_length, "okay")
+                               && !property_string_equals(data, property_length, "ok")) {
+                        return -1;
                     }
-                }
-            }
-            else if (name_match(current_node, "pl011") ||
-                name_match(current_node, "uart")) {
-                if (pname[0] == 'r' && pname[1] == 'e' && pname[2] == 'g' && pname[3] == '\0') {
-                    if (prop_len >= 16) {
-                        info->uart_base = (uintptr_t)be64(prop_data);
+                } else if (string_equals(property_name, property_name_length, "reg")) {
+                    if (cpu_address_cells == 0
+                        || property_length != cpu_address_cells * sizeof(uint32_t)) {
+                        return -1;
                     }
+                    node->cpu_mpidr = cpu_address_cells == 1 ? be32(data) : be64(data);
+                    node->cpu_has_reg = 1;
+                } else if (string_equals(property_name, property_name_length,
+                                         "enable-method")) {
+                    node->cpu_enable_method = property_string_equals(
+                        data, property_length, "psci")
+                        ? DTB_CPU_ENABLE_PSCI : DTB_CPU_ENABLE_UNSUPPORTED;
                 }
-            }
-            else if (name_match(current_node, "intc")) {
-                if (pname[0] == 'r' && pname[1] == 'e' && pname[2] == 'g' && pname[3] == '\0') {
-                    if (prop_len >= 32) {
-                        info->gicd_base = (uintptr_t)be64(prop_data);
-                        info->gicr_base = (uintptr_t)be64(prop_data + 16);
-                    }
+            } else if ((node_name_matches(node, "pl011")
+                        || node_name_matches(node, "uart"))
+                       && string_equals(property_name, property_name_length, "reg")) {
+                if (property_length >= 16) info->uart_base = (uintptr_t)be64(data);
+            } else if (node_name_matches(node, "intc")
+                       && string_equals(property_name, property_name_length, "reg")) {
+                if (property_length >= 32) {
+                    info->gicd_base = (uintptr_t)be64(data);
+                    info->gicr_base = (uintptr_t)be64(data + 16);
                 }
-            }
-            else if (name_match(current_node, "virtio_mmio")) {
-                if (pname[0] == 'r' && pname[1] == 'e' && pname[2] == 'g' && pname[3] == '\0') {
-                    if (prop_len >= 16 && info->virtio_mmio_base == 0) {
-                        info->virtio_mmio_base = (uintptr_t)be64(prop_data);
+            } else if (node_name_matches(node, "virtio_mmio")) {
+                if (string_equals(property_name, property_name_length, "reg")) {
+                    if (property_length >= 16 && info->virtio_mmio_base == 0) {
+                        info->virtio_mmio_base = (uintptr_t)be64(data);
                     }
                     info->virtio_mmio_count++;
-                }
-                if (pname[0] == 'i' && pname[1] == 'n' && pname[2] == 't') {
-                    if (prop_len >= 4 && info->virtio_spi_base == 0) {
-                        info->virtio_spi_base = be32(prop_data) + 32;
+                } else if (string_equals(property_name, property_name_length,
+                                         "interrupts")) {
+                    if (property_length >= 4 && info->virtio_spi_base == 0) {
+                        info->virtio_spi_base = be32(data) + 32;
                     }
                 }
-            }
-            else if (name_match(current_node, "memory")) {
-                if (pname[0] == 'r' && pname[1] == 'e' && pname[2] == 'g' && pname[3] == '\0') {
-                    if (prop_len >= 16) {
-                        info->ram_base = (uintptr_t)be64(prop_data);
-                        info->ram_size = (size_t)be64(prop_data + 8);
-                    }
+            } else if (node_name_matches(node, "memory")
+                       && string_equals(property_name, property_name_length, "reg")) {
+                if (property_length >= 16) {
+                    info->ram_base = (uintptr_t)be64(data);
+                    info->ram_size = (size_t)be64(data + 8);
                 }
             }
+
+            position += (uint32_t)aligned;
+            continue;
         }
-        else if (token == FDT_NOP) {
-            // Skip
-        }
-        else if (token == FDT_END) {
+
+        if (token == FDT_NOP) continue;
+        if (token == FDT_END) {
+            if (depth != 0 || !saw_root) return -1;
+            saw_end = 1;
             break;
+        }
+        return -1;
+    }
+
+    if (!saw_end || info->cpu_count == 0) return -1;
+    for (uint32_t i = 0; i < info->cpu_count; i++) {
+        if (info->cpu_enable_method[i] == DTB_CPU_ENABLE_PSCI
+            && info->psci_conduit == PSCI_CONDUIT_NONE) {
+            return -1;
         }
     }
 
@@ -179,6 +349,5 @@ int dtb_parse(uintptr_t dtb_base, DtbInfo* info) {
     LOG_INFO_U("DTB: virtio count=", info->virtio_mmio_count);
     LOG_INFO_U("DTB: cpu_count=", info->cpu_count);
     LOG_INFO_U("DTB: psci_conduit=", info->psci_conduit);
-
     return 0;
 }

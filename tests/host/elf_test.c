@@ -102,6 +102,10 @@ uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr) {
         if (g_mappings[i].active && g_mappings[i].vaddr == vaddr) {
             g_mappings[i].active = 0;
             g_unmaps++;
+            if ((g_mappings[i].flags & PTE_BACKING_MASK)
+                == PTE_BACKING_PRIVATE) {
+                pmm_free_page(g_mappings[i].paddr);
+            }
             return g_mappings[i].paddr;
         }
     }

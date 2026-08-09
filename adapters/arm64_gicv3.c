@@ -7,6 +7,7 @@
 
 #include "gic.h"
 #include "cpulocal.h"
+#include "dtb.h"
 #include <stdint.h>
 
 // QEMU virt GICv3 memory map
@@ -25,14 +26,23 @@
 
 // Non-secure physical timer PPI
 #define TIMER_PPI_ID    30
+#define RESCHEDULE_SGI_ID 1
 
-// Compute per-CPU redistributor base addresses
-static uintptr_t gicr_rd_base(uint32_t cpu_id) {
-    return GICR_BASE + (uintptr_t)cpu_id * GICR_STRIDE;
-}
+// GIC redistributor frames are described by affinity, not Neva's logical CPU
+// index. Scan the bounded frame sequence and honor GICR_TYPER.Last.
+static uintptr_t gicr_find_current(void) {
+    uint64_t mpidr;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    uint32_t affinity = (uint32_t)(mpidr & 0xFFFFFFU)
+        | (uint32_t)((mpidr >> 8) & 0xFF000000U);
 
-static uintptr_t gicr_sgi_base(uint32_t cpu_id) {
-    return gicr_rd_base(cpu_id) + 0x10000UL;
+    for (uint32_t frame = 0; frame < DTB_MAX_CPUS; frame++) {
+        uintptr_t base = GICR_BASE + (uintptr_t)frame * GICR_STRIDE;
+        uint64_t typer = *(volatile uint64_t*)(base + 0x0008);
+        if ((uint32_t)(typer >> 32) == affinity) return base;
+        if ((typer & (1ULL << 4)) != 0) break;
+    }
+    return 0;
 }
 
 void gic_init(void) {
@@ -41,12 +51,13 @@ void gic_init(void) {
     while (*GICD_CTLR & (1U << 31)) {}  // Wait for RWP to clear
 
     // 2. Initialize CPU 0's redistributor and CPU interface
-    gic_init_cpu(0);
+    (void)gic_init_cpu();
 }
 
-void gic_init_cpu(uint32_t cpu_id) {
-    uintptr_t rd_base = gicr_rd_base(cpu_id);
-    uintptr_t sgi_base = gicr_sgi_base(cpu_id);
+int gic_init_cpu(void) {
+    uintptr_t rd_base = gicr_find_current();
+    if (rd_base == 0) return -1;
+    uintptr_t sgi_base = rd_base + 0x10000UL;
 
     // Wake up this CPU's redistributor (clear ProcessorSleep, wait for ChildrenAsleep to clear)
     volatile uint32_t* waker = (volatile uint32_t*)(rd_base + 0x0014);
@@ -57,19 +68,20 @@ void gic_init_cpu(uint32_t cpu_id) {
 
     // Assign timer PPI to Group 1 (non-secure)
     volatile uint32_t* group0 = (volatile uint32_t*)(sgi_base + 0x0080);
-    *group0 |= (1U << TIMER_PPI_ID);
+    *group0 |= (1U << TIMER_PPI_ID) | (1U << RESCHEDULE_SGI_ID);
 
     // Set timer PPI priority (byte-accessible, indexed by INTID)
     volatile uint8_t* prio_base = (volatile uint8_t*)(sgi_base + 0x0400);
     prio_base[TIMER_PPI_ID] = 0xA0;
+    prio_base[RESCHEDULE_SGI_ID] = 0x80;
 
     // Clear any pending timer interrupt
     volatile uint32_t* icpendr0 = (volatile uint32_t*)(sgi_base + 0x0280);
-    *icpendr0 = (1U << TIMER_PPI_ID);
+    *icpendr0 = (1U << TIMER_PPI_ID) | (1U << RESCHEDULE_SGI_ID);
 
     // Enable the timer PPI in this CPU's redistributor
     volatile uint32_t* isenabler0 = (volatile uint32_t*)(sgi_base + 0x0100);
-    *isenabler0 |= (1U << TIMER_PPI_ID);
+    *isenabler0 |= (1U << TIMER_PPI_ID) | (1U << RESCHEDULE_SGI_ID);
 
     // Enable CPU interface via system registers
     __asm__ volatile("msr ICC_SRE_EL1, %0" : : "r"((uint64_t)0x7));
@@ -78,6 +90,15 @@ void gic_init_cpu(uint32_t cpu_id) {
     __asm__ volatile("msr ICC_PMR_EL1, %0" : : "r"((uint64_t)0xF0));
     __asm__ volatile("msr ICC_IGRPEN1_EL1, %0" : : "r"((uint64_t)0x1));
     __asm__ volatile("isb" ::: "memory");
+    return 0;
+}
+
+void gic_send_reschedule(void) {
+    // IRM=1 broadcasts SGI 1 to every PE except the caller. The target CPU
+    // observes THREAD_DYING at its IRQ scheduling boundary.
+    uint64_t sgi = (1ULL << 40) | ((uint64_t)RESCHEDULE_SGI_ID << 24);
+    __asm__ volatile("dsb ishst\nmsr ICC_SGI1R_EL1, %0\nisb"
+                     : : "r"(sgi) : "memory");
 }
 
 uint32_t gic_acknowledge(void) {

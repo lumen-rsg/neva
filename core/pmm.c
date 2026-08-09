@@ -36,6 +36,9 @@ static BuddyNode* free_lists[BUDDY_NR_ORDERS];
 // ORDER_INVALID for reserved and interior pages.
 static uint8_t* page_order_map;
 static uint8_t* page_state_map;
+static uint16_t* page_ref_map;
+static uint16_t* page_pin_map;
+static uint8_t* page_kind_map;
 
 // Managed range
 static uintptr_t pmm_base = 0;
@@ -177,6 +180,11 @@ static uintptr_t buddy_alloc(int order) {
     }
 
     mark_block(block, order, PAGE_STATE_ALLOCATED_HEAD, PAGE_STATE_ALLOCATED_TAIL);
+    for (size_t i = 0; i < requested_pages; i++) {
+        page_ref_map[block + i] = 1;
+        page_pin_map[block + i] = 0;
+        page_kind_map[block + i] = PMM_FRAME_PRIVATE;
+    }
     free_pages -= requested_pages;
 
     if (need_lock) { spinlock_release(&g_pmm_lock); spinlock_irq_restore(flags); }
@@ -203,6 +211,13 @@ static int buddy_free_internal(uintptr_t paddr, int order) {
         rejected_frees++;
         if (need_lock) { spinlock_release(&g_pmm_lock); spinlock_irq_restore(flags); }
         return -1;
+    }
+    for (size_t i = 0; i < block_size(order); i++) {
+        if (page_ref_map[idx + i] != 0 || page_pin_map[idx + i] != 0) {
+            rejected_frees++;
+            if (need_lock) { spinlock_release(&g_pmm_lock); spinlock_irq_restore(flags); }
+            return -1;
+        }
     }
 
     // Preflight the full merge chain. A free head not present in its list is
@@ -235,6 +250,11 @@ static int buddy_free_internal(uintptr_t paddr, int order) {
     }
 
     mark_block(merged_idx, merged_order, PAGE_STATE_FREE_HEAD, PAGE_STATE_FREE_TAIL);
+    for (size_t i = 0; i < block_size(merged_order); i++) {
+        page_ref_map[merged_idx + i] = 0;
+        page_pin_map[merged_idx + i] = 0;
+        page_kind_map[merged_idx + i] = PMM_FRAME_FREE;
+    }
     free_list_push(merged_order, merged_idx);
     free_pages += block_size(order);
 
@@ -286,6 +306,16 @@ void pmm_init(uintptr_t ram_base, size_t ram_size, uintptr_t kernel_end) {
     page_state_map = (uint8_t*)meta;
     meta += total_pages;  // 1 byte per page
 
+    meta = (meta + _Alignof(uint16_t) - 1) & ~((uintptr_t)_Alignof(uint16_t) - 1);
+    page_ref_map = (uint16_t*)meta;
+    meta += total_pages * sizeof(uint16_t);
+
+    page_pin_map = (uint16_t*)meta;
+    meta += total_pages * sizeof(uint16_t);
+
+    page_kind_map = (uint8_t*)meta;
+    meta += total_pages;
+
     // Round up metadata end to page boundary
     uintptr_t meta_end = (meta + PAGE_SIZE - 1) & ~((uintptr_t)PAGE_SIZE - 1);
 
@@ -323,7 +353,7 @@ uintptr_t pmm_alloc_page(void) {
 }
 
 void pmm_free_page(uintptr_t paddr) {
-    if (buddy_free_internal(paddr, 0) < 0) {
+    if (pmm_frame_release(paddr) < 0) {
         LOG_WARN0("PMM: rejected invalid page free\n");
     }
 }
@@ -334,9 +364,159 @@ uintptr_t pmm_alloc_pages(int order) {
 }
 
 void pmm_free_pages(uintptr_t paddr, int order) {
+    if (order == 0) {
+        pmm_free_page(paddr);
+        return;
+    }
+
+    int need_lock = pmm_smp_ready;
+    uint64_t flags = 0;
+    if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
+    int valid = order > 0 && order <= BUDDY_MAX_ORDER
+        && paddr >= pmm_base && paddr < pmm_top
+        && (paddr & (PAGE_SIZE - 1)) == 0;
+    size_t idx = valid ? paddr_to_idx(paddr) : 0;
+    if (valid) {
+        valid = block_metadata_matches(idx, order, PAGE_STATE_ALLOCATED_HEAD,
+                                       PAGE_STATE_ALLOCATED_TAIL);
+    }
+    if (valid) {
+        for (size_t i = 0; i < block_size(order); i++) {
+            if (page_ref_map[idx + i] != 1 || page_pin_map[idx + i] != 0) {
+                valid = 0;
+                break;
+            }
+        }
+    }
+    if (valid) {
+        for (size_t i = 0; i < block_size(order); i++) page_ref_map[idx + i] = 0;
+    } else {
+        rejected_frees++;
+    }
+    if (need_lock) { spinlock_release(&g_pmm_lock); spinlock_irq_restore(flags); }
+
+    if (!valid) {
+        LOG_WARN0("PMM: rejected invalid block free\n");
+        return;
+    }
     if (buddy_free_internal(paddr, order) < 0) {
         LOG_WARN0("PMM: rejected invalid block free\n");
     }
+}
+
+static int frame_index_locked(uintptr_t paddr, size_t* out_idx) {
+    if (paddr < pmm_base || paddr >= pmm_top
+        || (paddr & (PAGE_SIZE - 1)) != 0) {
+        return -1;
+    }
+    size_t idx = paddr_to_idx(paddr);
+    if (page_state_map[idx] != PAGE_STATE_ALLOCATED_HEAD
+        || page_order_map[idx] != 0) {
+        return -1;
+    }
+    *out_idx = idx;
+    return 0;
+}
+
+int pmm_frame_acquire(uintptr_t paddr) {
+    uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
+    size_t idx;
+    int result = frame_index_locked(paddr, &idx);
+    if (result == 0) {
+        if (page_ref_map[idx] == 0 || page_ref_map[idx] == UINT16_MAX) result = -1;
+        else page_ref_map[idx]++;
+    }
+    spinlock_release(&g_pmm_lock);
+    spinlock_irq_restore(flags);
+    return result;
+}
+
+int pmm_frame_release(uintptr_t paddr) {
+    uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
+    size_t idx;
+    int result = frame_index_locked(paddr, &idx);
+    int free_now = 0;
+    if (result == 0) {
+        if (page_ref_map[idx] == 0) result = -1;
+        else {
+            page_ref_map[idx]--;
+            free_now = page_ref_map[idx] == 0 && page_pin_map[idx] == 0;
+        }
+    }
+    if (result < 0) rejected_frees++;
+    spinlock_release(&g_pmm_lock);
+    spinlock_irq_restore(flags);
+    if (result == 0 && free_now) result = buddy_free_internal(paddr, 0);
+    return result;
+}
+
+int pmm_frame_pin(uintptr_t paddr) {
+    uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
+    size_t idx;
+    int result = frame_index_locked(paddr, &idx);
+    if (result == 0) {
+        if (page_ref_map[idx] == 0 || page_pin_map[idx] == UINT16_MAX) result = -1;
+        else page_pin_map[idx]++;
+    }
+    spinlock_release(&g_pmm_lock);
+    spinlock_irq_restore(flags);
+    return result;
+}
+
+int pmm_frame_unpin(uintptr_t paddr) {
+    uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
+    size_t idx;
+    int result = frame_index_locked(paddr, &idx);
+    int free_now = 0;
+    if (result == 0) {
+        if (page_pin_map[idx] == 0) result = -1;
+        else {
+            page_pin_map[idx]--;
+            free_now = page_pin_map[idx] == 0 && page_ref_map[idx] == 0;
+        }
+    }
+    spinlock_release(&g_pmm_lock);
+    spinlock_irq_restore(flags);
+    if (result == 0 && free_now) result = buddy_free_internal(paddr, 0);
+    return result;
+}
+
+int pmm_frame_set_kind(uintptr_t paddr, PmmFrameKind kind) {
+    uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
+    size_t idx;
+    int result = frame_index_locked(paddr, &idx);
+    if (result == 0) page_kind_map[idx] = (uint8_t)kind;
+    spinlock_release(&g_pmm_lock);
+    spinlock_irq_restore(flags);
+    return result;
+}
+
+static uint32_t frame_counter(uintptr_t paddr, int pin) {
+    uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
+    size_t idx;
+    uint32_t result = frame_index_locked(paddr, &idx) == 0
+        ? (pin ? page_pin_map[idx] : page_ref_map[idx]) : 0;
+    spinlock_release(&g_pmm_lock);
+    spinlock_irq_restore(flags);
+    return result;
+}
+
+uint32_t pmm_frame_refcount(uintptr_t paddr) {
+    return frame_counter(paddr, 0);
+}
+
+uint32_t pmm_frame_pincount(uintptr_t paddr) {
+    return frame_counter(paddr, 1);
+}
+
+PmmFrameKind pmm_frame_kind(uintptr_t paddr) {
+    uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
+    size_t idx;
+    PmmFrameKind result = frame_index_locked(paddr, &idx) == 0
+        ? (PmmFrameKind)page_kind_map[idx] : PMM_FRAME_FREE;
+    spinlock_release(&g_pmm_lock);
+    spinlock_irq_restore(flags);
+    return result;
 }
 
 static int pmm_check_invariants_locked(void) {
@@ -363,6 +543,19 @@ static int pmm_check_invariants_locked(void) {
         PageState tail = state == PAGE_STATE_FREE_HEAD
             ? PAGE_STATE_FREE_TAIL : PAGE_STATE_ALLOCATED_TAIL;
         if (!block_metadata_matches(idx, order, state, tail)) return -1;
+
+        for (size_t i = 0; i < block_size(order); i++) {
+            if (state == PAGE_STATE_FREE_HEAD) {
+                if (page_ref_map[idx + i] != 0 || page_pin_map[idx + i] != 0
+                    || page_kind_map[idx + i] != PMM_FRAME_FREE) {
+                    return -1;
+                }
+            } else if (page_ref_map[idx + i] == 0 && page_pin_map[idx + i] == 0) {
+                // A zero-reference allocated frame may exist only while the
+                // final-release path is transitioning it back to the buddy.
+                return -1;
+            }
+        }
 
         if (state == PAGE_STATE_FREE_HEAD && order < BUDDY_MAX_ORDER) {
             size_t buddy = idx ^ block_size(order);

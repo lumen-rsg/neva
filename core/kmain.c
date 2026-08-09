@@ -23,6 +23,10 @@
 #include "system.h"
 #include "fault_access.h"
 #include "process_image.h"
+#include "psci.h"
+#include "timekeeping.h"
+#include "timer.h"
+#include "ipc_buffer.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -36,9 +40,7 @@ extern size_t strlen(const char* s);
 extern void kmalloc_early_init(void);
 extern void kmalloc_init_dynamic(void);
 extern void scheduler_start(void);
-extern void gic_init(void);
-extern void timer_init(void);
-extern void timer_init_cpu(void);
+extern void secondary_entry(void);
 
 // Linker symbol: first address after kernel image + stack
 extern char __end[];
@@ -393,6 +395,8 @@ static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
     t->ipc_buf_paddr = 0;
     t->ipc_buf_len = 0;
     t->ipc_buf_caller_va = 0;
+    t->ipc_window_paddr = 0;
+    t->ipc_window_len = 0;
     t->ipc_recv_async = 0;
     t->wakeup_time = 0;
     for (int a = 0; a < IPC_ASYNC_SLOTS; a++) {
@@ -509,29 +513,111 @@ uint64_t task_spawn_ext_with_console(const char* name, const char* argv_buf,
                                console_rights);
 }
 
-// Boot all secondary CPUs by setting their online flag and waking them.
-// With QEMU -smp N, all CPUs start at _start simultaneously — secondaries
-// spin-wait on g_cpu_locals[cpu_id].online. We just set the flag and SEV.
-static void smp_boot_secondaries(const DtbInfo* hw) {
-    if (g_cpu_count <= 1) {
-        LOG_INFO0("smp: single cpu.\n");
+static uint64_t mpidr_affinity(void) {
+    uint64_t mpidr;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    return mpidr & 0x000000FF00FFFFFFULL;
+}
+
+static void configure_cpu_topology(DtbInfo* hw, int has_dtb) {
+    g_cpu_count = 1;
+    if (has_dtb != 0 || hw->cpu_count == 0) {
+        LOG_WARN0("smp: no valid DTB topology; keeping boot CPU only.\n");
         return;
     }
 
-    (void)hw;  // MPIDR values from hw not needed — QEMU uses Aff0 = cpu_id
-
-    for (uint32_t i = 1; i < g_cpu_count; i++) {
-        LOG_INFO_U("smp: waking cpu ", i);
-        g_cpu_locals[i].online = 1;
-        __asm__ volatile("sev" ::: "memory");
-
-        // Brief delay to let the secondary initialize before waking the next one
-        for (volatile int j = 0; j < 100000; j++) {}
+    uint64_t boot_mpidr = mpidr_affinity();
+    uint32_t boot_slot = hw->cpu_count;
+    for (uint32_t i = 0; i < hw->cpu_count; i++) {
+        if (hw->cpu_mpidr[i] == boot_mpidr) {
+            boot_slot = i;
+            break;
+        }
     }
+    if (boot_slot == hw->cpu_count) {
+        LOG_ERROR_X("smp: boot MPIDR absent from DTB ", boot_mpidr);
+        return;
+    }
+
+    if (boot_slot != 0) {
+        uint64_t saved_mpidr = hw->cpu_mpidr[0];
+        uint32_t saved_method = hw->cpu_enable_method[0];
+        hw->cpu_mpidr[0] = hw->cpu_mpidr[boot_slot];
+        hw->cpu_enable_method[0] = hw->cpu_enable_method[boot_slot];
+        hw->cpu_mpidr[boot_slot] = saved_mpidr;
+        hw->cpu_enable_method[boot_slot] = saved_method;
+    }
+
+    if (hw->cpu_count > MAX_CPUS) {
+        LOG_WARN_U("smp: topology exceeds kernel CPU capacity ", hw->cpu_count);
+        g_cpu_count = MAX_CPUS;
+    } else {
+        g_cpu_count = hw->cpu_count;
+    }
+}
+
+// Start each DTB-selected CPU with PSCI and wait until its local architectural
+// timer has delivered an interrupt. CPUs that fail either gate remain offline.
+static void smp_boot_secondaries(const DtbInfo* hw) {
+    irq_enable();
+    uint64_t primary_deadline = timekeeping_deadline_after_ms(1000);
+    while (!g_cpu_locals[0].timer_verified
+           && !timekeeping_deadline_reached(
+               timekeeping_monotonic_ticks(), primary_deadline)) {
+        __asm__ volatile("wfe" ::: "memory");
+    }
+    if (!g_cpu_locals[0].timer_verified) {
+        LOG_ERROR0("timer: verification timed out on boot cpu.\n");
+    } else {
+        LOG_INFO_U("timer: cpu verified ", 0);
+    }
+
+    if (g_cpu_count <= 1) {
+        LOG_INFO0("smp: single cpu.\n");
+        LOG_INFO_U("smp: online cpus=", 1);
+        return;
+    }
+
+    uint32_t online_count = 1;
+    for (uint32_t i = 1; i < g_cpu_count; i++) {
+        if (hw->cpu_enable_method[i] != DTB_CPU_ENABLE_PSCI) {
+            LOG_ERROR_U("smp: unsupported enable method for cpu ", i);
+            continue;
+        }
+
+        LOG_INFO_U("smp: starting cpu ", i);
+        __asm__ volatile("dsb ishst" ::: "memory");
+        int64_t result = psci_cpu_on((PsciConduit)hw->psci_conduit,
+                                     hw->cpu_mpidr[i],
+                                     (uintptr_t)secondary_entry, i);
+        if (result != PSCI_SUCCESS && result != PSCI_ON_PENDING
+            && result != PSCI_ALREADY_ON) {
+            LOG_ERROR_U("smp: PSCI CPU_ON failed for cpu ", i);
+            continue;
+        }
+
+        uint64_t deadline = timekeeping_deadline_after_ms(1000);
+        while (!g_cpu_locals[i].online
+               && !timekeeping_deadline_reached(
+                   timekeeping_monotonic_ticks(), deadline)) {
+            __asm__ volatile("wfe" ::: "memory");
+        }
+        if (!g_cpu_locals[i].online) {
+            LOG_ERROR_U("smp: secondary timed out ", i);
+            continue;
+        }
+        LOG_INFO_U("timer: cpu verified ", i);
+        online_count++;
+    }
+    LOG_INFO_U("smp: online cpus=", online_count);
 }
 
 // Secondary CPU entry point. Called from boot.S after per-CPU stack + TPIDR setup.
 void kmain_secondary(uint32_t cpu_id) {
+    if (cpu_id == 0 || cpu_id >= g_cpu_count) {
+        while (1) __asm__ volatile("wfe");
+    }
+
     // 1. Per-CPU data (TPIDR_EL1 already set by boot.S, but fill the struct)
     cpulocal_init(cpu_id);
 
@@ -542,23 +628,36 @@ void kmain_secondary(uint32_t cpu_id) {
     load_vectors();
 
     // 4. Initialize this CPU's GIC redistributor and CPU interface
-    gic_init_cpu(cpu_id);
+    if (gic_init_cpu() < 0) {
+        LOG_ERROR_U("smp: GIC redistributor missing for cpu ", cpu_id);
+        while (1) __asm__ volatile("wfe");
+    }
 
     // 5. Initialize this CPU's timer
-    timer_init_cpu();
+    if (timer_init_cpu() < 0) {
+        while (1) __asm__ volatile("wfe");
+    }
 
-    // 6. Mark this CPU online
-    g_cpu_locals[cpu_id].online = 1;
-
-    LOG_INFO_U("smp: cpu ", cpu_id);
-    LOG_INFO0(" online\n");
-
-    // 7. Enable IRQs and enter the scheduler idle loop
+    // 6. Prove that this CPU's PPI is routed before publishing it as online.
     irq_enable();
+    uint64_t timer_deadline = timekeeping_deadline_after_ms(1000);
+    while (!g_cpu_locals[cpu_id].timer_verified
+           && !timekeeping_deadline_reached(
+               timekeeping_monotonic_ticks(), timer_deadline)) {
+        __asm__ volatile("wfe" ::: "memory");
+    }
+    if (!g_cpu_locals[cpu_id].timer_verified) {
+        LOG_ERROR_U("timer: verification timed out on cpu ", cpu_id);
+        while (1) __asm__ volatile("wfe");
+    }
+
+    g_cpu_locals[cpu_id].online = 1;
+    __asm__ volatile("dsb ishst\nsev" ::: "memory");
+
     scheduler_idle();
 
     // Should never return
-    while (1) __asm__ volatile("wfe");
+    __builtin_unreachable();
 }
 
 
@@ -615,29 +714,15 @@ void kmain(uintptr_t dtb_base) {
     uintptr_t ram_base = (has_dtb == 0 && hw.ram_base != 0) ? hw.ram_base : QEMU_VIRT_RAM_BASE;
     size_t    ram_size = (has_dtb == 0 && hw.ram_size != 0) ? hw.ram_size : QEMU_VIRT_RAM_SIZE;
 
-    // 2a-1. Set runtime CPU count from DTB (cap at MAX_CPUS)
-    if (has_dtb == 0 && hw.cpu_count > 0) {
-        g_cpu_count = (hw.cpu_count > MAX_CPUS) ? MAX_CPUS : hw.cpu_count;
-    } else if (has_dtb != 0) {
-        // No DTB available — use hardcoded QEMU virt SMP defaults.
-        // QEMU virt always uses PSCI HVC and contiguous MPIDR Aff0 values.
-        g_cpu_count = MAX_CPUS;
-        for (uint32_t i = 0; i < MAX_CPUS; i++) {
-            hw.cpu_mpidr[i] = i;
-        }
-        hw.psci_conduit = 1;  // HVC
-    }
+    // 2a-1. Map validated MPIDR affinities to bounded logical CPU slots.
+    // Missing or malformed topology fails closed to the already-running CPU.
+    configure_cpu_topology(&hw, has_dtb);
     LOG_INFO_U("smp: cpu count=", g_cpu_count);
 
-    // 2b. Initialize Physical Memory Manager (manages all RAM above kernel)
-    // If DTB was provided, advance PMM start past the DTB blob.
+    // 2b. Initialize Physical Memory Manager (manages all RAM above kernel).
+    // DTB discovery is complete and DtbInfo owns every value we retain, so the
+    // firmware blob itself may be reclaimed regardless of where it was placed.
     uintptr_t pmm_start = (uintptr_t)__end;
-    if (dtb_base != 0) {
-        uint32_t dtb_size_be = *(volatile uint32_t*)(dtb_base + 4);
-        uint32_t dtb_size = (__builtin_bswap32(dtb_size_be) + 0xFFF) & ~0xFFFUL;
-        uintptr_t after_dtb = (dtb_base + dtb_size + 0xFFF) & ~0xFFFUL;
-        if (after_dtb > pmm_start) pmm_start = after_dtb;
-    }
     pmm_init(ram_base, ram_size, pmm_start);
 
     // 2c. Initialize MMU (identity-map RAM + devices, enable caches)
