@@ -467,11 +467,13 @@ Progress:
 
 ## Architectural roadmap
 
-### [ ] A. Decide and document the kernel model
+### [x] A. Decide and document the kernel model
 
-If drivers and filesystems remain at EL1, describe Neva as a modular,
-capability-oriented kernel. For a true microkernel, keep EL1 limited to address
-spaces, scheduling, IPC, IRQ routing, and capability enforcement.
+Neva targets a capability-oriented microkernel, while the implementation is
+described honestly as a modular, capability-oriented kernel until services leave
+EL1. The accepted boundary, transitional-service ledger, performance-exception
+policy, and grounded-performance-model TODO are recorded in
+`docs/architecture/kernel-model.md`.
 
 ### [ ] B. Move services to isolated EL0 processes
 

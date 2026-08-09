@@ -18,9 +18,14 @@
 
 ## Project Overview
 
-**Neva** is a hexagonal-architecture ARM64 microkernel. It targets the QEMU virt machine
-(`0x40000000`, Cortex-A72) and is written in freestanding C23 with ARM64 assembly for
-boot and trap handling.
+**Neva** is a hexagonal-architecture ARM64 kernel targeting a capability-oriented
+microkernel model. The current implementation is a modular, capability-oriented
+kernel while drivers, filesystems, and other services are migrated from EL1 to
+isolated EL0 processes. The accepted boundary is documented in
+`docs/architecture/kernel-model.md`.
+
+Neva targets the QEMU virt machine (`0x40000000`, Cortex-A72) and is written in
+freestanding C23 with ARM64 assembly for boot and trap handling.
 
 The core design principle: **everything is a `NevaObject` with a vtable**. Userspace
 interacts with kernel objects exclusively through opaque capability handles and RPC

@@ -1,0 +1,110 @@
+# Neva Kernel Model
+
+Status: accepted 2026-08-09
+
+## Decision
+
+Neva targets a capability-oriented microkernel. The target EL1 trust boundary is
+limited to mechanisms that establish isolation and safely multiplex hardware:
+
+- boot, exception entry, and architecture-specific context management;
+- address spaces, physical memory ownership, and mapping enforcement;
+- scheduling, thread lifecycle, and minimal time primitives;
+- IPC, notifications, shared-memory grants, and capability transfer;
+- capability validation, revocation, and authority enforcement;
+- IRQ routing and narrowly scoped DMA/MMIO delegation;
+- fault containment, panic capture, and the minimal early-boot console.
+
+Drivers, filesystems, service discovery, networking, graphics, authentication
+policy, and process-management policy belong in isolated EL0 services. A service
+does not become an EL1 mechanism merely because it is performance-sensitive.
+
+## Current classification
+
+Until those services have moved out of EL1, Neva must be described as a
+**modular, capability-oriented kernel transitioning toward a microkernel**. Its
+`NevaObject` interfaces and capability checks provide useful internal modularity,
+but code sharing the EL1 address space is in the same fault domain.
+
+This distinction is intentional:
+
+- **Current implementation:** modular capability-oriented kernel.
+- **Architectural target:** capability-oriented microkernel.
+- **Migration strategy:** preserve service contracts while moving one bounded
+  service at a time across the EL1/EL0 boundary.
+
+“Microkernel” describes the enforced protection boundary, not the directory
+layout or the use of vtables. Moving code between folders without moving it to an
+isolated address space does not satisfy the target model.
+
+## Boundary rule
+
+New EL1 functionality must pass both tests:
+
+1. It is required to create or enforce a protection boundary that EL0 cannot
+   safely implement using delegated capabilities.
+2. Its semantics are mechanism rather than system policy.
+
+Failure of either test places the functionality in EL0. Temporary EL1 residency
+during migration must be recorded below and must not silently become the public
+architecture.
+
+The minimal early-boot UART and platform discovery path may remain in EL1 so the
+kernel can boot and report fatal failures. Normal runtime device service should
+use delegated IRQ, MMIO, and DMA capabilities once those primitives exist.
+
+## Transitional boundary ledger
+
+| Functionality | Present location | Target owner | Required kernel mechanism |
+| --- | --- | --- | --- |
+| Nameserver registry | EL1 | supervised EL0 nameserver | endpoint bootstrap and capability transfer |
+| VirtIO block | EL1 | EL0 block service | IRQ, MMIO, and bounded DMA capabilities |
+| FAT32, ext4, NevFS | EL1 | EL0 filesystem services | block endpoint and shared-memory/page grants |
+| Mount VFS, devfs, procfs | EL1 | EL0 VFS/policy services | service and process-information capabilities |
+| VirtIO input and GPU | EL1 | EL0 device services | IRQ, MMIO, DMA, and framebuffer-memory capabilities |
+| VirtIO network device | EL1 | EL0 network driver feeding `tcpipd` | IRQ, MMIO, DMA, and packet rings |
+| Authentication policy | EL0 `authd`; EL1 enforcement | EL0 `authd` | PID-bound, one-shot credentials |
+| Network stack | `tcpipd` at EL0 | EL0 `tcpipd` | endpoint IPC and shared packet buffers |
+| Compositor | EL0 | EL0 | input, framebuffer, and shared-surface capabilities |
+
+The migration order remains: nameserver, block driver, filesystems, input/GPU,
+network device, then remaining process policy. Each move requires restart and
+peer-death handling, bounded bootstrap authority, and behavior-level regression
+coverage before the former EL1 implementation is removed.
+
+## Performance policy
+
+Neva will optimize communication before expanding the EL1 trust boundary.
+Expected techniques include:
+
+- a register-only fast path for short call/reply messages;
+- direct handoff to an already waiting receiver;
+- endpoint-local wait queues instead of global thread-table scans;
+- removal of allocation and global locking from the uncontended fast path;
+- persistent shared-memory rings, notifications, batching, and page grants for
+  bulk block, filesystem, network, and graphics traffic;
+- affinity-aware placement to avoid unnecessary cross-core handoffs.
+
+A proposed permanent EL1 exception requires measured end-to-end evidence that a
+named workload misses an agreed performance budget after the applicable IPC,
+batching, and shared-memory optimizations. The exception must be narrowly scoped,
+must document the added trusted code and failure blast radius, and changes the
+kernel classification if it introduces service policy into EL1.
+
+## TODO: grounded performance model
+
+Create a reproducible IPC and service-boundary performance model before moving
+the block and filesystem stacks:
+
+- measure short call/reply and one-way notification cost in counter ticks;
+- measure same-core, cross-core, uncontended, and contended paths;
+- measure buffered and shared-memory transfers at representative sizes;
+- report median and tail latency plus throughput under multiple clients;
+- compare complete storage, network, and compositor workloads before and after
+  each service migration;
+- separate QEMU-relative results from claims about physical ARM64 hardware;
+- record explicit performance budgets and the evidence required for an EL1
+  exception.
+
+This TODO does not defer the kernel-model decision. It grounds implementation and
+exception decisions within the accepted microkernel architecture.
