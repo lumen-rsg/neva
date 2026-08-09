@@ -142,8 +142,9 @@ static int validate_reservation_map(const uint8_t* blob, uint32_t offset,
     return -1;
 }
 
-int dtb_parse(uintptr_t dtb_base, DtbInfo* info) {
-    if (dtb_base == 0 || !info || dtb_base > UINTPTR_MAX - FDT_HEADER_SIZE) return -1;
+int dtb_parse_sized(uintptr_t dtb_base, size_t available, DtbInfo* info) {
+    if (dtb_base == 0 || !info || available < FDT_HEADER_SIZE
+        || dtb_base > UINTPTR_MAX - FDT_HEADER_SIZE) return -1;
 
     const uint8_t* blob = (const uint8_t*)dtb_base;
     const FdtHeader* header = (const FdtHeader*)blob;
@@ -158,7 +159,7 @@ int dtb_parse(uintptr_t dtb_base, DtbInfo* info) {
     uint32_t struct_size = be32(&header->size_dt_struct);
     uint32_t strings_size = be32(&header->size_dt_strings);
 
-    if (total < FDT_HEADER_SIZE || total > FDT_MAX_SIZE
+    if (total < FDT_HEADER_SIZE || total > FDT_MAX_SIZE || total > available
         || dtb_base > UINTPTR_MAX - total
         || version < FDT_VERSION || last_compatible > FDT_VERSION
         || last_compatible > version
@@ -347,4 +348,11 @@ int dtb_parse(uintptr_t dtb_base, DtbInfo* info) {
     LOG_INFO_U("DTB: cpu_count=", info->cpu_count);
     LOG_INFO_U("DTB: psci_conduit=", info->psci_conduit);
     return 0;
+}
+
+int dtb_parse(uintptr_t dtb_base, DtbInfo* info) {
+    if (dtb_base == 0 || dtb_base > UINTPTR_MAX - FDT_HEADER_SIZE) return -1;
+    const FdtHeader* header = (const FdtHeader*)dtb_base;
+    uint32_t total = be32(&header->totalsize);
+    return dtb_parse_sized(dtb_base, total, info);
 }

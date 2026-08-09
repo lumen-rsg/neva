@@ -7,6 +7,9 @@ app_c_args = [
     '-Wall',
     '-std=c2x',
     '-fstack-protector-strong',
+    '-ffile-prefix-map=' + source_root + '=.',
+    '-fdebug-prefix-map=' + source_root + '=.',
+    '-fdebug-prefix-map=' + build_root + '=build',
     '-I' + source_root / 'apps',
     '-I' + source_root / 'apps/libsilt',
 ]
@@ -135,6 +138,19 @@ libsilt_setjmp_object = custom_target(
 )
 libsilt_objects += [libsilt_setjmp_object]
 
+net_packet_object = custom_target(
+    'net-packet-object',
+    input: 'net_packet.c',
+    output: 'net_packet.o',
+    depfile: 'net_packet.o.d',
+    command: [
+        cross_cc,
+    ] + app_c_args + [
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+        '-c', '@INPUT@', '-o', '@OUTPUT@',
+    ],
+)
+
 app_targets = []
 app_target_by_name = {}
 foreach app_name : app_names
@@ -154,9 +170,13 @@ foreach app_name : app_names
         ],
     )
     target_id = app_name == 'test' ? 'neva-test-app' : app_name + '-app'
+    app_inputs = [crt0_object, libneva_object, app_object]
+    if app_name == 'tcpipd'
+        app_inputs += [net_packet_object]
+    endif
     app_target = custom_target(
         target_id,
-        input: [crt0_object, libneva_object, app_object],
+        input: app_inputs,
         output: app_name + '.elf',
         command: [cross_ld] + app_link_args + ['@INPUT@', '-o', '@OUTPUT@'],
     )
@@ -192,6 +212,9 @@ tcc_c_args = [
     '-O2',
     '-std=c2x',
     '-fstack-protector-strong',
+    '-ffile-prefix-map=' + source_root + '=.',
+    '-fdebug-prefix-map=' + source_root + '=.',
+    '-fdebug-prefix-map=' + build_root + '=build',
     '-DTCC_TARGET_ARM64',
     '-DCONFIG_TCC_STATIC',
     '-DCONFIG_TCC_BACKTRACE=0',
@@ -280,25 +303,25 @@ libtcc1_runtime = custom_target(
     'tcc1-runtime',
     input: silt_libtcc1_object,
     output: 'libtcc1.a',
-    command: [cross_ar, 'rcs', '@OUTPUT@', '@INPUT@'],
+    command: [cross_ar, 'rcsD', '@OUTPUT@', '@INPUT@'],
 )
 libsilt_runtime = custom_target(
     'silt-runtime',
     input: libsilt_objects,
     output: 'libsilt.a',
-    command: [cross_ar, 'rcs', '@OUTPUT@', '@INPUT@'],
+    command: [cross_ar, 'rcsD', '@OUTPUT@', '@INPUT@'],
 )
 libneva_runtime = custom_target(
     'neva-runtime',
     input: libneva_object,
     output: 'libneva.a',
-    command: [cross_ar, 'rcs', '@OUTPUT@', '@INPUT@'],
+    command: [cross_ar, 'rcsD', '@OUTPUT@', '@INPUT@'],
 )
 libc_runtime = custom_target(
     'libc-runtime',
     input: libsilt_objects + [libneva_object],
     output: 'libc.a',
-    command: [cross_ar, 'rcs', '@OUTPUT@', '@INPUT@'],
+    command: [cross_ar, 'rcsD', '@OUTPUT@', '@INPUT@'],
 )
 
 tcc_runtime_targets = [

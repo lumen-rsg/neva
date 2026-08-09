@@ -5,14 +5,16 @@ Neva OS Automated Test Runner
 Builds the kernel, launches QEMU, and validates UART output
 against expected test results for all 9 roadmap phases.
 
-Usage: python3 tools/test_runner.py [build-directory] [--skip-build]
+Usage: python3 tools/test_runner.py [build-directory] [--skip-build] [--smp=N]
 """
 
 import os
 from pathlib import Path
 import select
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 from qemu_dtb import prepared_qemu_command
@@ -30,9 +32,14 @@ SMP = next(
      if arg.startswith('--smp=')),
     1,
 )
+ONLY = next(
+    (set(arg.removeprefix('--only=').split(',')) for arg in sys.argv[1:]
+     if arg.startswith('--only=')),
+    None,
+)
 
 
-def qemu_command():
+def qemu_command(media_dir):
     return [
         'qemu-system-aarch64',
         '-M', 'virt,gic-version=3',
@@ -40,11 +47,11 @@ def qemu_command():
         '-smp', str(SMP),
         '-nographic',
         '-kernel', str(BUILD_DIR / 'neva.elf'),
-        '-drive', f'file={BUILD_DIR / "disk.img"},format=raw,if=none,id=hd0',
+        '-drive', f'file={media_dir / "disk.img"},format=raw,if=none,id=hd0',
         '-device', 'virtio-blk-device,drive=hd0',
-        '-drive', f'file={BUILD_DIR / "ext4.img"},format=raw,if=none,id=hd1',
+        '-drive', f'file={media_dir / "ext4.img"},format=raw,if=none,id=hd1',
         '-device', 'virtio-blk-device,drive=hd1',
-        '-drive', f'file={BUILD_DIR / "nevfs.img"},format=raw,if=none,id=hd2',
+        '-drive', f'file={media_dir / "nevfs.img"},format=raw,if=none,id=hd2',
         '-device', 'virtio-blk-device,drive=hd2',
     ]
 
@@ -124,11 +131,16 @@ TESTS = [
 
     # P0.3: externally owned pages and IPC receive windows have exact lifetime.
     ('test_page_ownership', [b'PAGE_OWNERSHIP_TEST: PASS'], 'page_ownership'),
+    ('ipc_parent', [b'IPC_CHILD: PASS', b'IPC_PARENT: PASS'],
+     'ipc_endpoint_pairing'),
     ('ipc_buf_parent', [b'[buf_child] PASS', b'[buf_parent] PASS'],
      'ipc_buffer_lifetime'),
+    ('async_server', [b'[async_cli] PASS', b'[async_srv] PASS'],
+     'async_ipc_pairing'),
 
     # P1.1: scheduler-full spawn rollback must not leak heap or PMM pages.
     ('test_spawn_rollback', [b'SPAWN_ROLLBACK_TEST: PASS'], 'spawn_rollback'),
+    ('test_handle_close', [b'HANDLE_CLOSE_TEST: PASS'], 'handle_exhaustion'),
 
     # P1.1: execute permissions, rollback, and successful image replacement.
     ('test_exec', [b'EXEC_PERMISSION_TEST: PASS',
@@ -142,6 +154,17 @@ TESTS = [
 
     # P1.6: locked shadow/KDF, typed IPC endpoints, and peer-death completion.
     ('test_authority', [b'AUTHORITY_TEST: PASS'], 'process_authority'),
+
+    # P0.1/P1.8: hostile pointers and capability identity are validated through
+    # the real EL0 -> SVC -> kernel path, not inferred from a host mock.
+    ('test_user_access', [b'USER_ACCESS_TEST: PASS'], 'hostile_user_pointers'),
+    ('revoke_test', [b'[revoke_child] handle correctly revoked',
+                     b'[revoke_child] PASS', b'[revoke] PASS'],
+     'revocation_identity'),
+
+    # The in-guest compiler must produce an ELF that the real loader executes.
+    ('tcc -o /tmp/p18-hello /hello.c', [], 'tcc_compile'),
+    ('/tmp/p18-hello', [b'Hello from TCC on Silt!'], 'tcc_execute'),
 ]
 
 # Boot log checks (phase verification via kernel messages)
@@ -181,10 +204,15 @@ class QemuSession:
         self.proc = None
         self.output = b''
         self.command_context = None
+        self.media_context = None
 
     def start(self):
+        self.media_context = tempfile.TemporaryDirectory(prefix='neva-qemu-media-')
+        media_dir = Path(self.media_context.name)
+        for image in ('disk.img', 'ext4.img', 'nevfs.img'):
+            shutil.copyfile(BUILD_DIR / image, media_dir / image)
         self.command_context = prepared_qemu_command(
-            qemu_command(), BUILD_DIR / 'neva.elf',
+            qemu_command(media_dir), BUILD_DIR / 'neva.elf',
         )
         command = self.command_context.__enter__()
         self.proc = subprocess.Popen(
@@ -226,6 +254,9 @@ class QemuSession:
         if self.command_context:
             self.command_context.__exit__(None, None, None)
             self.command_context = None
+        if self.media_context:
+            self.media_context.cleanup()
+            self.media_context = None
 
     def get_output_since(self, marker):
         """Get output after the last occurrence of marker."""
@@ -297,11 +328,17 @@ def run_tests():
 
     # Run shell tests
     print("\n--- Shell Tests ---")
-    for cmd, expectations, test_name in TESTS:
-        # Trim output buffer to avoid unbounded growth, but keep last 4KB
-        if len(session.output) > 16384:
-            session.output = session.output[-4096:]
+    selected_tests = [
+        test for test in TESTS if ONLY is None or test[2] in ONLY
+    ]
+    if ONLY is not None and len(selected_tests) != len(ONLY):
+        known = {test[2] for test in TESTS}
+        unknown = sorted(ONLY - known)
+        print(f"Unknown test names: {', '.join(unknown)}")
+        session.kill()
+        return 2
 
+    for cmd, expectations, test_name in selected_tests:
         command_start = len(session.output)
         session.send(cmd)
 

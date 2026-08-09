@@ -16,8 +16,6 @@ Optional: --populate <dir> copies files from the given host directory.
 import struct
 import sys
 import os
-import uuid
-import time
 
 BLOCK_SIZE = 512
 NEVFS_BLOCK_SIZE = 4096
@@ -29,6 +27,8 @@ NEVFS_INODES_PER_GROUP = 2048
 NEVFS_ROOT_INO = 2
 NEVFS_JOURNAL_BLOCKS = 16
 SECTORS_PER_BLOCK = NEVFS_BLOCK_SIZE // BLOCK_SIZE
+NEVFS_UUID = bytes.fromhex('4e657661465300000000000000000001')
+NEVFS_BUILD_TIME = int(os.environ.get('SOURCE_DATE_EPOCH', '0'))
 
 # Mode bits
 S_IFREG = 0x8000
@@ -73,13 +73,12 @@ def pack_superblock(blocks_count, inodes_count, first_data_block, num_groups):
     struct.pack_into('<I', sb, off, NEVFS_INODE_SIZE); off += 4  # s_inode_size
     struct.pack_into('<I', sb, off, 0); off += 4                 # s_mount_count
     # s_uuid (16 bytes)
-    u = uuid.uuid4().bytes
-    sb[off:off+16] = u; off += 16
+    sb[off:off+16] = NEVFS_UUID; off += 16
     # s_volume_name (64 bytes)
     name = b'nevfs'
     sb[off:off+len(name)] = name; off += 64
     # s_create_time
-    now = int(time.time())
+    now = NEVFS_BUILD_TIME
     struct.pack_into('<Q', sb, off, now); off += 8
     # s_last_mount_time
     struct.pack_into('<Q', sb, off, now); off += 8
@@ -102,7 +101,7 @@ def pack_group_desc(block_bitmap, inode_bitmap, inode_table, free_blocks, free_i
 
 def pack_inode(mode, uid, size, gid=0, links_count=1, flags=0):
     ino = bytearray(NEVFS_INODE_SIZE)
-    now = int(time.time())
+    now = NEVFS_BUILD_TIME
     struct.pack_into('<H', ino, 0, mode)
     struct.pack_into('<H', ino, 2, uid)
     struct.pack_into('<I', ino, 4, size)
@@ -179,7 +178,9 @@ def main():
     first_data_block = 2 + gdt_blocks + NEVFS_JOURNAL_BLOCKS
 
     # Per-group metadata sizes
-    inode_table_blocks_per_group = (NEVFS_INODES_PER_GROUP * NEVFS_INODE_SIZE + NEVFS_BLOCK_SIZE - 1) // NEVFS_BLOCK_SIZE
+    inode_table_blocks_per_group = (
+        NEVFS_INODES_PER_GROUP * NEVFS_INODE_SIZE + NEVFS_BLOCK_SIZE - 1
+    ) // NEVFS_BLOCK_SIZE
     # 1 block for block bitmap, 1 for inode bitmap, inode_table_blocks for inodes
     metadata_blocks_per_group = 2 + inode_table_blocks_per_group
 
@@ -515,7 +516,8 @@ def main():
         # Count total blocks (data + metadata)
         total_blocks = file_blocks
         if file_blocks > 12: total_blocks += 1  # single indirect
-        if file_blocks > 12 + INDIRECT_ENTRIES: total_blocks += 1 + (remaining + INDIRECT_ENTRIES - 1) // INDIRECT_ENTRIES
+        if file_blocks > 12 + INDIRECT_ENTRIES:
+            total_blocks += 1 + (remaining + INDIRECT_ENTRIES - 1) // INDIRECT_ENTRIES
         struct.pack_into('<I', inode, 36, total_blocks * (NEVFS_BLOCK_SIZE // 512))
 
         # Write inode
@@ -722,7 +724,7 @@ def main():
 
         # Copy silt-includes (Silt OS specific headers)
         if os.path.isdir(silt_includes):
-            for fname in os.listdir(silt_includes):
+            for fname in sorted(os.listdir(silt_includes)):
                 fpath = os.path.join(silt_includes, fname)
                 if os.path.isfile(fpath):
                     with open(fpath, 'rb') as f:
@@ -732,7 +734,7 @@ def main():
             # Copy sys/ subdirectory
             sys_dir = os.path.join(silt_includes, 'sys')
             if os.path.isdir(sys_dir):
-                for fname in os.listdir(sys_dir):
+                for fname in sorted(os.listdir(sys_dir)):
                     fpath = os.path.join(sys_dir, fname)
                     if os.path.isfile(fpath):
                         with open(fpath, 'rb') as f:
@@ -744,7 +746,7 @@ def main():
         # These use TCC-specific builtins (__SIZE_TYPE__, __builtin_va_list, etc.)
         # and are required for TCC-compiled programs to work correctly.
         if os.path.isdir(tcc_includes):
-            for fname in os.listdir(tcc_includes):
+            for fname in sorted(os.listdir(tcc_includes)):
                 fpath = os.path.join(tcc_includes, fname)
                 if os.path.isfile(fpath):
                     if fname == 'tccdefs.h':
@@ -760,6 +762,8 @@ def main():
     # --- Populate from host directory if specified ---
     if populate_dir and os.path.isdir(populate_dir):
         for root, dirs, files in os.walk(populate_dir):
+            dirs.sort()
+            files.sort()
             rel_root = os.path.relpath(root, populate_dir)
             if rel_root == '.':
                 rel_root = ''

@@ -11,6 +11,7 @@
 #include "user_access.h"
 #include "vfs_user_access.h"
 #include "fs_journal.h"
+#include "fs_format.h"
 #include "spinlock.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -42,8 +43,6 @@ static inline const IBlockDeviceVTable* blk_vt(IBlockDevice* dev) {
 #define CLUSTER_FREE        0x00000000
 #define DIR_ENTRY_FREE      0xE5
 #define DIR_ENTRY_LAST      0x00
-#define FAT32_JOURNAL_START 8U
-#define FAT32_JOURNAL_SECTORS 24U
 
 // ============================================================================
 // FAT32 On-Disk Structures
@@ -1044,7 +1043,7 @@ IVfs* fat32_mount(IBlockDevice* block_dev) {
 
     const IBlockDeviceVTable* block_vtable = blk_vt(block_dev);
     uint64_t device_sectors = block_vtable->get_size(block_dev);
-    if (device_sectors < FAT32_JOURNAL_START + FAT32_JOURNAL_SECTORS
+    if (device_sectors < FAT32_NEVA_JOURNAL_START + FAT32_NEVA_JOURNAL_SECTORS
         || !block_vtable->flush) {
         return NULL;
     }
@@ -1052,43 +1051,9 @@ IVfs* fat32_mount(IBlockDevice* block_dev) {
     // Read boot sector into a full 512-byte buffer (Fat32BootSector is only 90 bytes)
     uint8_t bs_buf[BLOCK_SIZE];
     if (block_vtable->read(block_dev, 0, bs_buf, 1) != 1) return NULL;
-    const Fat32BootSector* bs = (const Fat32BootSector*)bs_buf;
-
-    uint32_t reserved = rd16(&bs->reserved_sectors);
-    uint32_t fat_size = rd32(&bs->fat_size_32);
-    uint32_t total_sectors = rd32(&bs->total_sectors_32);
-    uint32_t sectors_per_cluster = bs->sectors_per_cluster;
-    uint64_t fat_sectors = (uint64_t)bs->num_fats * fat_size;
-    uint64_t data_start = (uint64_t)reserved + fat_sectors;
-
-    // This driver supports 512-byte FAT32 volumes with a Neva recovery journal
-    // in reserved sectors 8-31. Reject every geometry that could escape the
-    // advertised device or make cluster arithmetic wrap.
-    if (memcmp(bs->fs_type, "FAT32", 5) != 0
-        || rd16(bs_buf + 510) != 0xAA55
-        || rd16(&bs->bytes_per_sector) != BLOCK_SIZE
-        || sectors_per_cluster == 0
-        || sectors_per_cluster > BLOCK_RPC_MAX_SECTORS
-        || (sectors_per_cluster & (sectors_per_cluster - 1)) != 0
-        || reserved < FAT32_JOURNAL_START + FAT32_JOURNAL_SECTORS
-        || bs->num_fats == 0 || bs->num_fats > 2
-        || fat_size == 0 || total_sectors == 0
-        || total_sectors > device_sectors
-        || data_start >= total_sectors
-        || rd16(&bs->root_entries) != 0
-        || rd16(&bs->fat_size_16) != 0
-        || rd16(&bs->fs_version) != 0) {
-        return NULL;
-    }
-
-    uint64_t total_clusters = (total_sectors - data_start) / sectors_per_cluster;
-    uint64_t fat_entries = ((uint64_t)fat_size * BLOCK_SIZE) / sizeof(uint32_t);
-    uint32_t root_cluster = rd32(&bs->root_cluster);
-    if (total_clusters == 0 || total_clusters > UINT32_MAX - 2
-        || fat_entries < total_clusters + 2
-        || root_cluster < 2 || root_cluster >= total_clusters + 2) {
-        return NULL;
-    }
+    Fat32Geometry geometry;
+    if (fat32_parse_boot_sector(bs_buf, sizeof(bs_buf), device_sectors,
+                                &geometry) < 0) return NULL;
 
     // Allocate volume
     Fat32Volume* vol = (Fat32Volume*)kmalloc(sizeof(Fat32Volume));
@@ -1099,15 +1064,15 @@ IVfs* fat32_mount(IBlockDevice* block_dev) {
                       (const INevaObjectVTable*)&fat32_volume_vtable,
                       NEVA_OBJECT_VFS);
     vol->dev = block_dev;
-    vol->sectors_per_cluster = sectors_per_cluster;
-    vol->cluster_size = sectors_per_cluster * BLOCK_SIZE;
-    vol->fat_start_sector = reserved;
-    vol->data_start_sector = (uint32_t)data_start;
-    vol->root_cluster = root_cluster;
-    vol->total_clusters = (uint32_t)total_clusters;
+    vol->sectors_per_cluster = geometry.sectors_per_cluster;
+    vol->cluster_size = geometry.sectors_per_cluster * BLOCK_SIZE;
+    vol->fat_start_sector = geometry.fat_start_sector;
+    vol->data_start_sector = geometry.data_start_sector;
+    vol->root_cluster = geometry.root_cluster;
+    vol->total_clusters = geometry.total_clusters;
     spinlock_init(&vol->mutation_lock);
-    if (fs_journal_init(&vol->journal, block_dev, FAT32_JOURNAL_START,
-                        FAT32_JOURNAL_SECTORS) < 0
+    if (fs_journal_init(&vol->journal, block_dev, FAT32_NEVA_JOURNAL_START,
+                        FAT32_NEVA_JOURNAL_SECTORS) < 0
         || fs_journal_recover(&vol->journal) < 0) {
         kfree(vol);
         return NULL;

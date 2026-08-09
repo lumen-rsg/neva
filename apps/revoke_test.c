@@ -92,6 +92,15 @@ void main(void) {
         neva_println("[revoke] spawn console attenuation PASS");
     }
 
+    // A private endpoint provides an exact happens-before edge: the child
+    // blocks after its pre-revoke RPC until the parent has revoked the VFS
+    // capability. Scheduler timing and CPU count cannot change the assertion.
+    uint32_t sync_endpoint = sys_ipc_endpoint_create();
+    if (sync_endpoint == 0) {
+        neva_println("[revoke] FAIL: sync endpoint creation");
+        sys_exit(1);
+    }
+
     // Fork a child
     int64_t fork_ret = sys_fork();
     if (fork_ret < 0) {
@@ -116,12 +125,10 @@ void main(void) {
         neva_print_int((int)r1);
         neva_print("\n");
 
-        // Wait for parent to revoke (yield a few times)
-        sys_yield();
-        sys_yield();
-        sys_yield();
-        sys_yield();
-        sys_yield();
+        if (sys_ipc_call(sync_endpoint, 1, 0, 0, 0) != 0) {
+            neva_println("[revoke_child] FAIL: synchronization");
+            sys_exit(1);
+        }
 
         // Try using the handle after revocation (should fail)
         uint64_t r2 = sys_rpc(vfs_h, VFS_RPC_LIST, (uint64_t)buf, 64);
@@ -141,7 +148,7 @@ void main(void) {
         } else {
             neva_println("[revoke_child] FAIL");
         }
-        sys_exit(0);
+        sys_exit(pass ? 0 : 1);
     }
 
     // === PARENT ===
@@ -150,9 +157,12 @@ void main(void) {
     neva_print_int(child_pid);
     neva_print("\n");
 
-    // Let child use the handle first
-    sys_yield();
-    sys_yield();
+    IpcMessage sync_message;
+    uint32_t sync_from = sys_ipc_recv(&sync_message);
+    if (sync_from != child_pid || sync_message.method != 1) {
+        neva_println("[revoke] FAIL: child synchronization");
+        pass = 0;
+    }
 
     // Revoke the vfs handle from child
     neva_println("[revoke] revoking child's vfs handle...");
@@ -166,8 +176,10 @@ void main(void) {
         pass = 0;
     }
 
+    sys_ipc_reply(0, 0);
+
     // Wait for child to finish
-    sys_wait(child_pid);
+    if (sys_wait(child_pid) != 0) pass = 0;
 
     // Test 2: Revoke without TRANSFER right should fail
     // We can't easily test this since all inherited handles have ALL rights.
@@ -178,4 +190,5 @@ void main(void) {
     } else {
         neva_println("[revoke] FAIL");
     }
+    sys_exit(pass ? 0 : 1);
 }

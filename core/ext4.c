@@ -16,6 +16,7 @@
 #include "thread.h"
 #include "user_access.h"
 #include "vfs_user_access.h"
+#include "fs_format.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -1397,56 +1398,9 @@ IVfs* ext4_mount(IBlockDevice* block_dev) {
     uint8_t sb_buf[1024];
     if (block_vtable->read(block_dev, 2, sb_buf, 2) != 2) return NULL;
 
-    const Ext4Superblock* sb = (const Ext4Superblock*)sb_buf;
-
-    // Validate magic
-    if (rd16(&sb->s_magic) != 0xEF53) return NULL;
-
-    // Fail closed on every feature that changes metadata interpretation. This
-    // read-only driver intentionally supports only extents and dir_entry_2.
-    uint32_t compat = rd32(&sb->s_feature_compat);
-    uint32_t incompat = rd32(&sb->s_feature_incompat);
-    uint32_t ro_compat = rd32(&sb->s_feature_ro_compat);
-    if (!(incompat & EXT4_FEATURE_INCOMPAT_EXTENTS)
-        || (incompat & ~(EXT4_FEATURE_INCOMPAT_EXTENTS
-                         | EXT4_FEATURE_INCOMPAT_FILETYPE)) != 0
-        || (compat & ~EXT4_FEATURE_COMPAT_DIR_INDEX) != 0
-        || (ro_compat & ~(EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER
-                          | EXT4_FEATURE_RO_COMPAT_LARGE_FILE)) != 0) {
-        LOG_INFO0("ext4: extents not enabled, skipping\n");
-        return NULL;
-    }
-
-    // Compute geometry
-    uint32_t log_block_size = rd32(&sb->s_log_block_size);
-    if (log_block_size > 2) return NULL;
-    uint32_t block_size = 1024U << log_block_size;
-
-    uint32_t blocks_per_group = rd32(&sb->s_blocks_per_group);
-    uint32_t inodes_per_group = rd32(&sb->s_inodes_per_group);
-    uint32_t blocks_count = rd32(&sb->s_blocks_count_lo);
-    uint32_t inodes_count = rd32(&sb->s_inodes_count);
-    uint16_t inode_size = rd16(&sb->s_inode_size);
-    uint32_t first_data_block = rd32(&sb->s_first_data_block);
-    uint32_t sectors_per_block = block_size / BLOCK_SIZE;
-    if (blocks_count == 0 || inodes_count < 2
-        || blocks_per_group == 0 || inodes_per_group == 0
-        || blocks_per_group > block_size * 8U
-        || inodes_per_group > block_size * 8U
-        || inode_size < sizeof(Ext4Inode) || inode_size > block_size
-        || (inode_size & (inode_size - 1U)) != 0
-        || first_data_block != (block_size == 1024 ? 1U : 0U)
-        || rd16(&sb->s_state) != 1
-        || (uint64_t)blocks_count * sectors_per_block > device_sectors) {
-        return NULL;
-    }
-
-    uint32_t num_groups = (blocks_count + blocks_per_group - 1) / blocks_per_group;
-    if (num_groups == 0
-        || (uint64_t)num_groups * inodes_per_group < inodes_count
-        || (uint64_t)(num_groups - 1) * inodes_per_group >= inodes_count) {
-        return NULL;
-    }
+    Ext4Geometry geometry;
+    if (ext4_parse_superblock(sb_buf, sizeof(sb_buf), device_sectors,
+                              &geometry) < 0) return NULL;
 
     // Allocate volume
     Ext4Volume* vol = (Ext4Volume*)kmalloc(sizeof(Ext4Volume));
@@ -1457,15 +1411,23 @@ IVfs* ext4_mount(IBlockDevice* block_dev) {
                       (const INevaObjectVTable*)&ext4_volume_vtable,
                       NEVA_OBJECT_VFS);
     vol->dev = block_dev;
-    vol->block_size = block_size;
-    vol->sectors_per_block = sectors_per_block;
-    vol->inodes_per_group = inodes_per_group;
-    vol->blocks_per_group = blocks_per_group;
-    vol->inode_size = inode_size;
-    vol->first_data_block = first_data_block;
-    vol->num_block_groups = num_groups;
-    vol->total_blocks = blocks_count;
-    vol->total_inodes = inodes_count;
+    vol->block_size = geometry.block_size;
+    vol->sectors_per_block = geometry.sectors_per_block;
+    vol->inodes_per_group = geometry.inodes_per_group;
+    vol->blocks_per_group = geometry.blocks_per_group;
+    vol->inode_size = geometry.inode_size;
+    vol->first_data_block = geometry.first_data_block;
+    vol->num_block_groups = geometry.num_groups;
+    vol->total_blocks = geometry.blocks_count;
+    vol->total_inodes = geometry.inodes_count;
+
+    uint32_t block_size = geometry.block_size;
+    uint32_t blocks_per_group = geometry.blocks_per_group;
+    uint32_t inodes_per_group = geometry.inodes_per_group;
+    uint32_t blocks_count = geometry.blocks_count;
+    uint16_t inode_size = geometry.inode_size;
+    uint32_t first_data_block = geometry.first_data_block;
+    uint32_t num_groups = geometry.num_groups;
 
     // Cache block group descriptor table
     size_t bgdt_bytes = (size_t)num_groups * sizeof(Ext4BlockGroupDescriptor);

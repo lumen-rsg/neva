@@ -348,8 +348,13 @@ meson compile -C build-meson run-smp1    # Build + run with one CPU
 meson compile -C build-meson run-gui     # Build + run with virtio GPU/input
 meson compile -C build-meson debug       # Verbose kernel/QEMU debug run
 meson compile -C build-meson fault-access-test  # Fault-recovery integration test
+meson compile -C build-meson panic-test  # Structured panic-record integration test
+meson compile -C build-meson fs-corruption-test  # Corrupt-media fail-closed tests
 meson compile -C build-meson qemu-test   # Automated UART/QEMU regression suite
 meson compile -C build-meson qemu-test-smp4  # Same regression suite on four CPUs
+meson compile -C build-meson qemu-test-smp8  # Same regression suite on eight CPUs
+meson compile -C build-meson host-fuzz-test  # Sanitizer-backed parser fuzz smoke test
+meson compile -C build-meson reproducible-build-test  # Compare two isolated builds
 ```
 
 Set `ARM_GNU_ROOT` or `CROSS_COMPILE` before running the setup helper to select a

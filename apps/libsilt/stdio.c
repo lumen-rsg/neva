@@ -366,6 +366,7 @@ int fclose(FILE* f) {
 
 size_t fread(void* buf, size_t size, size_t nmemb, FILE* f) {
     if (!f || !buf || size == 0 || nmemb == 0) return 0;
+    if (nmemb > SIZE_MAX / size) { f->error = 1; return 0; }
     if (f == stdin) {
         // Read from console character by character
         char* p = (char*)buf;
@@ -383,16 +384,26 @@ size_t fread(void* buf, size_t size, size_t nmemb, FILE* f) {
     }
 
     size_t total = size * nmemb;
-    uint64_t rd = sys_rpc(f->file_handle, FILE_RPC_READ,
-                          (uint64_t)(uintptr_t)buf, (uint64_t)total);
-    if ((int64_t)rd < 0) { f->error = 1; return 0; }
-    f->pos += (int)rd;
-    if ((size_t)rd < total) f->eof = 1;
-    return (size_t)rd / size;
+    size_t completed = 0;
+    while (completed < total) {
+        size_t chunk = total - completed;
+        if (chunk > FILE_RPC_IO_MAX) chunk = FILE_RPC_IO_MAX;
+        uint64_t rd = sys_rpc(f->file_handle, FILE_RPC_READ,
+                              (uint64_t)(uintptr_t)((uint8_t*)buf + completed),
+                              chunk);
+        if ((int64_t)rd < 0) { f->error = 1; break; }
+        if (rd > chunk) { f->error = 1; break; }
+        if (rd == 0) { f->eof = 1; break; }
+        completed += (size_t)rd;
+        f->pos += (int)rd;
+        if (rd < chunk) { f->eof = 1; break; }
+    }
+    return completed / size;
 }
 
 size_t fwrite(const void* buf, size_t size, size_t nmemb, FILE* f) {
     if (!f || !buf || size == 0 || nmemb == 0) return 0;
+    if (nmemb > SIZE_MAX / size) { f->error = 1; return 0; }
     if (f == stdout || f == stderr) {
         const char* p = (const char*)buf;
         size_t total = size * nmemb;
@@ -401,11 +412,21 @@ size_t fwrite(const void* buf, size_t size, size_t nmemb, FILE* f) {
     }
 
     size_t total = size * nmemb;
-    uint64_t wr = sys_rpc(f->file_handle, FILE_RPC_WRITE,
-                          (uint64_t)(uintptr_t)buf, (uint64_t)total);
-    if ((int64_t)wr < 0) { f->error = 1; return 0; }
-    f->pos += (int)wr;
-    return (size_t)wr / size;
+    size_t completed = 0;
+    while (completed < total) {
+        size_t chunk = total - completed;
+        if (chunk > FILE_RPC_IO_MAX) chunk = FILE_RPC_IO_MAX;
+        uint64_t wr = sys_rpc(f->file_handle, FILE_RPC_WRITE,
+                              (uint64_t)(uintptr_t)((const uint8_t*)buf + completed),
+                              chunk);
+        if ((int64_t)wr < 0 || wr == 0 || wr > chunk) {
+            f->error = 1;
+            break;
+        }
+        completed += (size_t)wr;
+        f->pos += (int)wr;
+    }
+    return completed / size;
 }
 
 int fseek(FILE* f, long offset, int whence) {

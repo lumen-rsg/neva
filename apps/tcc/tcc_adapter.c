@@ -143,11 +143,21 @@ long read(int fd, void *buf, unsigned long count) {
     // For console output fds, reading doesn't make sense
     if (fd_table[fd].handle == 0xFFFFFFFE) return -1;
 
-    uint64_t rd = sys_rpc(fd_table[fd].handle, FILE_RPC_READ,
-                          (uint64_t)(uintptr_t)buf, (uint64_t)count);
-    if ((int64_t)rd < 0) return -1;
-    fd_table[fd].pos += (int)rd;
-    return (long)rd;
+    unsigned long completed = 0;
+    while (completed < count) {
+        unsigned long chunk = count - completed;
+        if (chunk > FILE_RPC_IO_MAX) chunk = FILE_RPC_IO_MAX;
+        uint64_t rd = sys_rpc(fd_table[fd].handle, FILE_RPC_READ,
+                              (uint64_t)(uintptr_t)((uint8_t*)buf + completed),
+                              chunk);
+        if ((int64_t)rd < 0) return completed ? (long)completed : -1;
+        if (rd > chunk) return completed ? (long)completed : -1;
+        if (rd == 0) break;
+        completed += (unsigned long)rd;
+        fd_table[fd].pos += (int)rd;
+        if (rd < chunk) break;
+    }
+    return (long)completed;
 }
 
 long write(int fd, const void *buf, unsigned long count) {
@@ -161,11 +171,20 @@ long write(int fd, const void *buf, unsigned long count) {
     }
     if (fd_table[fd].handle == 0) return -1;
 
-    uint64_t wr = sys_rpc(fd_table[fd].handle, FILE_RPC_WRITE,
-                          (uint64_t)(uintptr_t)buf, (uint64_t)count);
-    if ((int64_t)wr < 0) return -1;
-    fd_table[fd].pos += (int)wr;
-    return (long)wr;
+    unsigned long completed = 0;
+    while (completed < count) {
+        unsigned long chunk = count - completed;
+        if (chunk > FILE_RPC_IO_MAX) chunk = FILE_RPC_IO_MAX;
+        uint64_t wr = sys_rpc(fd_table[fd].handle, FILE_RPC_WRITE,
+                              (uint64_t)(uintptr_t)((const uint8_t*)buf + completed),
+                              chunk);
+        if ((int64_t)wr < 0 || wr == 0 || wr > chunk) {
+            return completed ? (long)completed : -1;
+        }
+        completed += (unsigned long)wr;
+        fd_table[fd].pos += (int)wr;
+    }
+    return (long)completed;
 }
 
 long lseek(int fd, long offset, int whence) {

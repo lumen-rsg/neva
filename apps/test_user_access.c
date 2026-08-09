@@ -330,8 +330,10 @@ void main(void) {
         const uint16_t test_groups[2] = { 7, 8 };
         uint16_t copied_groups[16] = { 0 };
         int group_failed = 0;
+        int invalid_getgroups = neva_getgroups((uint16_t*)unmapped, 2);
         if (neva_setgroups(test_groups, 2) != -1
-            || neva_getgroups((uint16_t*)unmapped, 2) != -1
+            || (original_group_count > 0
+                ? invalid_getgroups != -1 : invalid_getgroups != 0)
             || neva_setgroups((const uint16_t*)unmapped, 2) != -1
             || neva_getgroups(copied_groups, 16) != original_group_count) {
             group_failed = 1;

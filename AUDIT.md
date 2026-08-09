@@ -465,22 +465,6 @@ Progress:
   the final logging changes, including hostile System output pointers, process
   lifecycle accounting, and SMP stress.
 
-### [ ] P1.8 Reproducible build and trustworthy tests
-
-- Pin or containerize the cross toolchain and remove the Homebrew libgcc path.
-- Avoid mutating input ELFs and fixed global `/tmp` directories in Make rules.
-- Add header dependency generation and RX/R/RW kernel program headers.
-- Replace stale prompt-based scripts and reset output per test command.
-- Test current NevFS boot media, IPC pairing, real exec completion, revocation
-  identity, hostile pointers, resource exhaustion, SMP races, and corrupt disks.
-- Fuzz ELF, DTB, filesystem, and protocol parsers using host-side harnesses.
-
-Progress:
-
-- [x] Pinned Arm GNU Toolchain 15.3.Rel1 discovery from the durable user-local
-  toolchain directory and derive `libgcc.a` from the selected compiler instead
-  of a Homebrew installation path.
-
 ## Architectural roadmap
 
 ### [ ] A. Decide and document the kernel model
@@ -503,13 +487,18 @@ and close-on-exec semantics.
 
 ## Observed verification baseline
 
-- Existing image boots in QEMU with one and four vCPUs and mounts NevFS, ext4,
-  and FAT32.
-- The main userspace self-test reported 12 passed and 0 failed.
-- Signal, fault isolation, sleep, fork, exec, and buffered IPC smoke tests ran.
-- Revocation printed PASS but dispatched to an unrelated global object and caused
-  a virtio block timeout; the test is not a valid capability-safety check.
-- One-vCPU boot incorrectly reported four CPUs when DTB discovery failed.
-- Corrupted log prefixes were reproduced on one CPU.
-- A clean rebuild was not verified because the configured cross compiler is not
-  installed in the audit environment.
+- The pinned Arm GNU 15.3.Rel1 toolchain completes the warning-clean cross-build;
+  an immediate incremental build is a no-op, and generated dependency records
+  track kernel and userspace headers.
+- Two isolated builds produce identical SHA-256 digests for all 77 shipped
+  kernel, application, runtime, and filesystem artifacts. Kernel ELF load
+  segments are independently checked as RX, R, and RW.
+- All 15 host suites pass. Sanitizer-backed libFuzzer harnesses each process
+  5,000 ELF, DTB, filesystem, and network-protocol inputs without a finding.
+- Full QEMU runs pass 46 checks at 1 vCPU, 49 at 4 vCPUs, and 53 at 8 vCPUs,
+  including exact IPC pairing, real TCC output execution, revocation identity,
+  hostile pointers, handle exhaustion, and SMP stress. Test media remain
+  byte-identical because each QEMU session uses private temporary copies.
+- Fault-access and structured-panic injection pass. FAT32 oversized geometry,
+  ext4 unsupported incompatibility bits, and inconsistent NevFS free counts all
+  fail closed in dedicated corrupt-media boots.

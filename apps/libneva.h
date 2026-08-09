@@ -133,6 +133,7 @@ typedef struct {
 #define FILE_RPC_STAT   6   // -> {mode, uid, gid, size, flags} packed
 #define FILE_RPC_CHMOD  7   // arg0 = new_mode -> 0 or -1
 #define FILE_RPC_CHOWN  8   // arg0 = uid, arg1 = gid -> 0 or -1
+#define FILE_RPC_IO_MAX 4096U
 
 // Net RPC methods (ports/net.h)
 #define NET_RPC_SEND       1   // arg0 = buf_ptr, arg1 = buf_len

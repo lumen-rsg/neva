@@ -11,6 +11,7 @@
 #include "user_access.h"
 #include "vfs_user_access.h"
 #include "fs_journal.h"
+#include "fs_format.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -29,8 +30,6 @@ extern void spinlock_irq_restore(uint64_t daif_state);
 static inline const IBlockDeviceVTable* blk_vt(IBlockDevice* dev) {
     return (const IBlockDeviceVTable*)dev->base.vtable;
 }
-
-#define NEVFS_JOURNAL_BLOCKS 16U
 
 // ============================================================================
 // Helper: current time as monotonic ms (good enough for timestamps)
@@ -2064,42 +2063,10 @@ IVfs* nevfs_mount(IBlockDevice* dev) {
 
     if (nevfs_read_block(&temp_vol, 1, sb_buf) < 0) return NULL;
 
+    NevfsGeometry geometry;
+    if (nevfs_parse_superblock(sb_buf, sizeof(sb_buf), device_sectors,
+                               &geometry) < 0) return NULL;
     NevfsSuperblock* sb = (NevfsSuperblock*)sb_buf;
-    if (sb->s_magic != NEVFS_MAGIC) return NULL;
-    if (sb->s_version != NEVFS_VERSION) return NULL;
-
-    uint32_t block_size = sb->s_block_size;
-    uint32_t blocks_count = sb->s_blocks_count;
-    uint32_t blocks_per_group = sb->s_blocks_per_group;
-    uint32_t inodes_per_group = sb->s_inodes_per_group;
-    uint32_t inode_size = sb->s_inode_size;
-    uint32_t first_data_block = sb->s_first_data_block;
-    if (block_size != NEVFS_BLOCK_SIZE
-        || blocks_count == 0
-        || (uint64_t)blocks_count * (NEVFS_BLOCK_SIZE / BLOCK_SIZE) > device_sectors
-        || blocks_per_group == 0 || blocks_per_group > NEVFS_BLOCK_SIZE * 8U
-        || inodes_per_group == 0 || inodes_per_group > NEVFS_BLOCK_SIZE * 8U
-        || inode_size != sizeof(NevfsInode)
-        || sb->s_inodes_count == 0
-        || sb->s_free_blocks > blocks_count
-        || sb->s_free_inodes > sb->s_inodes_count) {
-        return NULL;
-    }
-    uint32_t usable_blocks = blocks_count > first_data_block
-        ? blocks_count - first_data_block : 0;
-    if (usable_blocks == 0) return NULL;
-    uint32_t num_groups = (usable_blocks + blocks_per_group - 1)
-                        / blocks_per_group;
-    if (num_groups == 0
-        || sb->s_inodes_count != num_groups * inodes_per_group) {
-        return NULL;
-    }
-    uint32_t gdt_blocks = (num_groups * sizeof(NevfsGroupDesc)
-                           + NEVFS_BLOCK_SIZE - 1) / NEVFS_BLOCK_SIZE;
-    uint32_t journal_start_block = 2 + gdt_blocks;
-    if (first_data_block != journal_start_block + NEVFS_JOURNAL_BLOCKS) {
-        return NULL;
-    }
 
     // Allocate volume struct
     NevfsVolume* vol = (NevfsVolume*)kmalloc(sizeof(NevfsVolume));
@@ -2110,15 +2077,15 @@ IVfs* nevfs_mount(IBlockDevice* dev) {
                       (const INevaObjectVTable*)&nevfs_volume_vtable,
                       NEVA_OBJECT_VFS);
     vol->dev = dev;
-    vol->block_size = block_size;
+    vol->block_size = geometry.block_size;
     vol->sectors_per_block = vol->block_size / BLOCK_SIZE;
-    vol->inodes_per_group = inodes_per_group;
-    vol->blocks_per_group = blocks_per_group;
-    vol->inode_size = (uint16_t)inode_size;
-    vol->first_data_block = first_data_block;
-    vol->blocks_count = blocks_count;
-    vol->inodes_count = sb->s_inodes_count;
-    vol->num_groups = num_groups;
+    vol->inodes_per_group = geometry.inodes_per_group;
+    vol->blocks_per_group = geometry.blocks_per_group;
+    vol->inode_size = geometry.inode_size;
+    vol->first_data_block = geometry.first_data_block;
+    vol->blocks_count = geometry.blocks_count;
+    vol->inodes_count = geometry.inodes_count;
+    vol->num_groups = geometry.num_groups;
 
     memcpy(&vol->sb, sb, sizeof(NevfsSuperblock));
     spinlock_init(&vol->lock);
@@ -2127,7 +2094,7 @@ IVfs* nevfs_mount(IBlockDevice* dev) {
     vol->journal = (FsJournal*)kmalloc(sizeof(FsJournal));
     if (!vol->journal
         || fs_journal_init(vol->journal, dev,
-                           (uint64_t)journal_start_block * sectors_per_block,
+                           (uint64_t)geometry.journal_start_block * sectors_per_block,
                            NEVFS_JOURNAL_BLOCKS * sectors_per_block) < 0
         || fs_journal_recover(vol->journal) < 0) {
         if (vol->journal) kfree(vol->journal);
@@ -2136,14 +2103,14 @@ IVfs* nevfs_mount(IBlockDevice* dev) {
     }
 
     // Cache the GDT (group descriptor table)
-    vol->gdt = (NevfsGroupDesc*)kmalloc(gdt_blocks * NEVFS_BLOCK_SIZE);
+    vol->gdt = (NevfsGroupDesc*)kmalloc(geometry.gdt_blocks * NEVFS_BLOCK_SIZE);
     if (!vol->gdt) {
         kfree(vol->journal);
         kfree(vol);
         return NULL;
     }
 
-    for (uint32_t i = 0; i < gdt_blocks; i++) {
+    for (uint32_t i = 0; i < geometry.gdt_blocks; i++) {
         if (nevfs_read_block(vol, 2 + i, (uint8_t*)vol->gdt + i * NEVFS_BLOCK_SIZE) < 0) {
             kfree(vol->gdt);
             kfree(vol->journal);

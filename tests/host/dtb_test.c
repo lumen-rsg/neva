@@ -134,7 +134,7 @@ int main(void) {
     int failures = 0;
 
     size_t total = build_dtb(blob, 0, 1);
-    failures += expect(dtb_parse((uintptr_t)blob, &info) == 0,
+    failures += expect(dtb_parse_sized((uintptr_t)blob, total, &info) == 0,
                        "rejected a valid topology");
     failures += expect(info.dtb_size == total && info.cpu_count == 4,
                        "reported incorrect validated bounds or CPU count");
@@ -159,8 +159,12 @@ int main(void) {
 
     build_dtb(blob, 0, 1);
     put_be32(blob + 4, 3U * 1024U * 1024U);
-    failures += expect(dtb_parse((uintptr_t)blob, &info) < 0,
+    failures += expect(dtb_parse_sized((uintptr_t)blob, sizeof(blob), &info) < 0,
                        "accepted an oversized DTB");
+
+    total = build_dtb(blob, 0, 1);
+    failures += expect(dtb_parse_sized((uintptr_t)blob, total - 1, &info) < 0,
+                       "accepted a DTB larger than its mapped input");
 
     if (failures != 0) return 1;
     puts("dtb_test: PASS");

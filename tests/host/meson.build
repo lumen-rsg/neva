@@ -171,3 +171,17 @@ logging_test = executable(
     install: false,
 )
 test('logging', logging_test, suite: 'host')
+
+parser_boundary_test = executable(
+    'parser_boundary_test',
+    files(
+        '../../core/fs_format.c',
+        '../../apps/net_packet.c',
+        'parser_boundary_test.c',
+    ),
+    native: true,
+    c_args: host_test_args,
+    include_directories: [host_include_dirs, include_directories('../../apps')],
+    install: false,
+)
+test('parser-boundaries', parser_boundary_test, suite: 'host')

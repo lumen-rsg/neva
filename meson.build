@@ -37,6 +37,9 @@ kernel_base_c_args = [
     '-g',
     '-fstack-protector-strong',
     '-fno-omit-frame-pointer',
+    '-ffile-prefix-map=' + source_root + '=.',
+    '-fdebug-prefix-map=' + source_root + '=.',
+    '-fdebug-prefix-map=' + build_root + '=build',
 ]
 kernel_c_args = kernel_base_c_args + [
     '-DLOG_LEVEL=' + get_option('kernel_log_level').to_string(),
@@ -70,6 +73,7 @@ kernel_sources = files(
     'core/system.c',
     'core/block.c',
     'core/block_user_access.c',
+    'core/fs_format.c',
     'core/fs_journal.c',
     'core/fat32.c',
     'core/ext4.c',
@@ -196,6 +200,23 @@ nevfs_image = custom_target(
 )
 
 subdir('tests/host')
+
+test(
+    'kernel-layout',
+    python,
+    args: [files('tools/check_kernel_layout.py'), kernel],
+    depends: kernel,
+    suite: 'host',
+)
+
+run_target(
+    'reproducible-build-test',
+    command: [python, files('tools/check_reproducible_build.py')],
+)
+run_target(
+    'host-fuzz-test',
+    command: [python, files('tools/run_host_fuzz.py')],
+)
 
 if qemu.found()
     qemu_runner = files('tools/run_qemu.py')

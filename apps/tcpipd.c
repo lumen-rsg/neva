@@ -7,6 +7,7 @@
 //
 
 #include "libneva.h"
+#include "net_packet.h"
 
 // ============================================================================
 // Protocol Constants
@@ -943,19 +944,8 @@ static void dhcp_process(const uint8_t* data, uint32_t len) {
     uint32_t offered_ip = ((uint32_t)data[16] << 24) | ((uint32_t)data[17] << 16)
                         | ((uint32_t)data[18] << 8) | (uint32_t)data[19];
 
-    // Parse DHCP options to find message type
-    uint8_t msg_type = 0;
-    uint32_t i = 240;
-    while (i < len - 2) {
-        uint8_t opt = data[i];
-        if (opt == 255) break;
-        if (opt == 0) { i++; continue; }  // padding
-        uint8_t opt_len = data[i + 1];
-        if (opt == 53 && opt_len == 1) {
-            msg_type = data[i + 2];
-        }
-        i += 2 + opt_len;
-    }
+    uint8_t msg_type;
+    if (net_dhcp_message_type(data, len, &msg_type) < 0) return;
 
     if (msg_type == DHCPOFFER && g_dhcp_state == 1) {
         g_ip = offered_ip;
@@ -984,41 +974,22 @@ static void dhcp_process(const uint8_t* data, uint32_t len) {
 // ============================================================================
 
 static void process_frame(const uint8_t* frame, uint32_t len) {
-    if (len < sizeof(EthHeader)) return;
-    const EthHeader* eth = (const EthHeader*)frame;
-    uint16_t ethertype = ntohs(eth->type);
+    NetPacketView packet;
+    if (net_packet_parse(frame, len, &packet) < 0) return;
 
-    const uint8_t* payload = frame + sizeof(EthHeader);
-    uint32_t payload_len = len - sizeof(EthHeader);
-
-    switch (ethertype) {
+    switch (packet.ethertype) {
     case ETH_TYPE_ARP:
-        arp_process(payload, payload_len);
+        arp_process(packet.ethernet_payload,
+                    (uint32_t)packet.ethernet_payload_size);
         break;
     case ETH_TYPE_IPV4: {
-        // Check for DHCP before passing to IPv4 demux
-        // DHCP comes as UDP src port 67, but we process it in UDP handler
-        // However, we need to intercept DHCP before socket demux
-        const Ipv4Header* ip = (const Ipv4Header*)payload;
-        if ((ip->version_ihl & 0x0F) * 4 >= sizeof(Ipv4Header)) {
-            uint8_t hdr_len = (ip->version_ihl & 0x0F) * 4;
-            if (ip->protocol == IP_PROTO_UDP && payload_len > hdr_len + sizeof(UdpHeader)) {
-                const UdpHeader* udp = (const UdpHeader*)(payload + hdr_len);
-                uint16_t src_port = ntohs(udp->src_port);
-                uint16_t dst_port = ntohs(udp->dst_port);
-                if (src_port == 67 && dst_port == 68) {
-                    // DHCP response
-                    uint32_t udp_len = ntohs(udp->length);
-                    uint32_t dhcp_off = hdr_len + sizeof(UdpHeader);
-                    uint32_t dhcp_len = udp_len > sizeof(UdpHeader)
-                                        ? udp_len - sizeof(UdpHeader) : 0;
-                    if (dhcp_off + dhcp_len <= payload_len)
-                        dhcp_process(payload + dhcp_off, dhcp_len);
-                    return;  // Don't pass to normal UDP processing
-                }
-            }
+        if (packet.ip_protocol == IP_PROTO_UDP
+            && packet.source_port == 67 && packet.destination_port == 68) {
+            dhcp_process(packet.payload, (uint32_t)packet.payload_size);
+            return;
         }
-        ipv4_process(payload, payload_len);
+        ipv4_process(packet.ethernet_payload,
+                     (uint32_t)packet.ethernet_payload_size);
         break;
     }
     default:

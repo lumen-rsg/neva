@@ -31,3 +31,7 @@ typedef struct {
 // Parse the Flattened Device Tree at dtb_base.
 // Returns 0 on success, -1 on invalid DTB.
 int dtb_parse(uintptr_t dtb_base, DtbInfo* info);
+
+// Length-aware entry point for bootloaders and host fuzz harnesses that know
+// the mapped input extent.
+int dtb_parse_sized(uintptr_t dtb_base, size_t available, DtbInfo* info);

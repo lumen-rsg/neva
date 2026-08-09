@@ -16,12 +16,8 @@ static uint32_t parse_uint(const char* s) {
 }
 
 void main(int argc, char* argv[]) {
-    if (argc < 2) {
-        neva_println("IPC_CHILD: need parent PID as argv[1]");
-        sys_exit(0);
-    }
-
-    uint32_t parent_endpoint = parse_uint(argv[1]);
+    uint32_t parent_endpoint = argc >= 2
+        ? parse_uint(argv[1]) : NEVA_PARENT_ENDPOINT;
 
     neva_print("IPC_CHILD: calling parent pid=");
     neva_print_int(parent_endpoint);
@@ -37,6 +33,7 @@ void main(int argc, char* argv[]) {
         neva_println("IPC_CHILD: PASS");
     } else {
         neva_println("IPC_CHILD: FAIL (expected 0x42)");
+        sys_exit(1);
     }
 
     sys_exit(0);
