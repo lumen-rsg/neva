@@ -485,6 +485,15 @@ Add guard pages, `mmap`/`munmap`/`mprotect`, copy-on-write fork, demand paging,
 memory quotas, page cache, blocking wait/events, process groups, sessions, TTYs,
 and close-on-exec semantics.
 
+Progress:
+
+- C0-C5 foundation contracts are frozen as v1 in
+  `docs/architecture/item-c-foundation-contracts.md`: address layout, VM/status
+  ABI, VMA transactions and quotas, PTE/TLB rules, counter events, blocking
+  child wait, and close-on-exec flags. This is a design gate, not implementation
+  or runtime evidence. Pager/VMO, process-manager/group, and TTY/PTY protocols
+  remain deliberately unfrozen until their milestone dependencies are ready.
+
 ## Observed verification baseline
 
 - The pinned Arm GNU 15.3.Rel1 toolchain completes the warning-clean cross-build;
