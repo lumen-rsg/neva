@@ -229,6 +229,13 @@ Progress:
   mutation. Host coverage exercises deterministic randomized allocation,
   concurrent SMP allocation, exhaustion, coalescing, and invariant checks;
   1- and 4-vCPU QEMU regressions pass.
+- [x] Added explicit allocated/free cookies and exact boundary walks to the
+  kernel heap. Allocation and growth arithmetic now fail closed on overflow or
+  undersized PMM fallback regions; free rejects interior, foreign, malformed,
+  and duplicate pointers before mutation and coalesces in both directions.
+  Host coverage detects corrupt sizes and exercises 20,000 deterministic and
+  20,000 concurrent randomized operations with invariant checks; 1- and
+  4-vCPU QEMU regressions pass.
 
 ### [ ] P1.3 Serialize and harden device drivers
 

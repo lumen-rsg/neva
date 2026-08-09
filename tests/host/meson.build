@@ -60,3 +60,18 @@ pmm_test = executable(
     install: false,
 )
 test('pmm', pmm_test, suite: 'host')
+
+memory_test = executable(
+    'memory_test',
+    files(
+        '../../core/memory.c',
+        '../../core/spinlock.c',
+        'memory_test.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST'],
+    include_directories: host_include_dirs,
+    dependencies: thread_dependency,
+    install: false,
+)
+test('memory', memory_test, suite: 'host')
