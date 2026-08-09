@@ -109,6 +109,9 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
     case NEVA_OBJECT_UNKNOWN:
     case NEVA_OBJECT_SHM:
     case NEVA_OBJECT_DRIVER:
+    case NEVA_OBJECT_IPC_ENDPOINT:
+    case NEVA_OBJECT_CREDENTIAL:
+    case NEVA_OBJECT_CREDENTIAL_AUTHORITY:
     default:
         return 0;
     }

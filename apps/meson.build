@@ -39,6 +39,8 @@ app_names = [
     'test_page_ownership',
     'test_spawn_rollback',
     'test_lifecycle_stress',
+    'test_authority',
+    'authority_peer',
     'ipc_parent',
     'ipc_child',
     'test_isolation',
@@ -55,6 +57,7 @@ app_names = [
     'kmsg',
     'shell',
     'login',
+    'authd',
     'passwd',
     'su',
     'id',
@@ -308,7 +311,7 @@ tcc_runtime_targets = [
     libc_runtime,
 ]
 
-bootstrap_apps = ['nameserv', 'init', 'shell']
+bootstrap_apps = ['authd', 'init', 'shell']
 bootstrap_elf_headers = []
 foreach app_name : bootstrap_apps
     embedded_header = custom_target(

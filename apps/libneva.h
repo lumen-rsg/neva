@@ -47,6 +47,16 @@
 #define SYS_CREATE_IPC_CONSOLE  36
 #define SYS_SPAWN_WITH_CONSOLE  37
 #define SYS_HANDLE_CLOSE        38
+#define SYS_IPC_ENDPOINT_CREATE 39
+#define SYS_CREDENTIAL_MINT     40
+#define SYS_CREDENTIAL_APPLY    41
+
+#define HANDLE_RIGHT_READ       (1U << 0)
+#define HANDLE_RIGHT_WRITE      (1U << 1)
+#define HANDLE_RIGHT_RPC        (1U << 2)
+#define HANDLE_RIGHT_TRANSFER   (1U << 3)
+#define HANDLE_RIGHT_ALL        (HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | \
+                                 HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER)
 
 // ============================================================================
 // RPC Method Numbers (mirrored from kernel port headers)
@@ -163,6 +173,35 @@ static inline int sys_handle_close(uint32_t handle) {
     return (int)x0;
 }
 
+static inline uint32_t sys_ipc_endpoint_create(void) {
+    register uint64_t x0 __asm__("x0");
+    register uint64_t x8 __asm__("x8") = SYS_IPC_ENDPOINT_CREATE;
+    __asm__ volatile("svc #0" : "=r"(x0) : "r"(x8) : "memory");
+    return (uint32_t)x0;
+}
+
+static inline uint32_t sys_credential_mint(uint32_t authority,
+                                           uint32_t target_pid,
+                                           uint16_t uid, uint16_t gid) {
+    register uint64_t x0 __asm__("x0") = authority;
+    register uint64_t x1 __asm__("x1") = target_pid;
+    register uint64_t x2 __asm__("x2") = ((uint64_t)uid << 16) | gid;
+    register uint64_t x8 __asm__("x8") = SYS_CREDENTIAL_MINT;
+    __asm__ volatile("svc #0" : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    return (uint32_t)x0;
+}
+
+static inline int sys_credential_apply(uint32_t token) {
+    register uint64_t x0 __asm__("x0") = token;
+    register uint64_t x8 __asm__("x8") = SYS_CREDENTIAL_APPLY;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+    return (int)x0;
+}
+
+// Spawn delegates a send endpoint for the parent in this fixed bootstrap slot.
+#define NEVA_PARENT_ENDPOINT 4U
+
 static inline void sys_yield(void) {
     register uint64_t x8 __asm__("x8") = SYS_YIELD;
     __asm__ volatile("svc #0" : : "r"(x8) : "memory");
@@ -271,13 +310,13 @@ static inline uint64_t sys_spawn_with_console(const char* name,
     return x0;
 }
 
-// IPC: Send a message to target_pid, optionally transferring a handle.
+// IPC: Send a message to an endpoint capability, optionally transferring a handle.
 // Blocks until the target receives (RECV) and replies (REPLY).
 // Returns the reply value.
-static inline uint64_t sys_ipc_call(uint32_t target_pid, uint32_t method,
+static inline uint64_t sys_ipc_call(uint32_t endpoint, uint32_t method,
                                      uint64_t arg0, uint64_t arg1,
                                      uint32_t transfer_handle) {
-    register uint64_t x0 __asm__("x0") = target_pid;
+    register uint64_t x0 __asm__("x0") = endpoint;
     register uint64_t x1 __asm__("x1") = method;
     register uint64_t x2 __asm__("x2") = arg0;
     register uint64_t x3 __asm__("x3") = arg1;
@@ -289,15 +328,32 @@ static inline uint64_t sys_ipc_call(uint32_t target_pid, uint32_t method,
     return x0;
 }
 
-// IPC: Send a message with a data buffer to target_pid.
+static inline uint64_t sys_ipc_call_handle(uint32_t endpoint, uint32_t method,
+                                            uint64_t arg0, uint64_t arg1,
+                                            uint32_t transfer_handle,
+                                            uint32_t* reply_handle) {
+    register uint64_t x0 __asm__("x0") = endpoint;
+    register uint64_t x1 __asm__("x1") = method;
+    register uint64_t x2 __asm__("x2") = arg0;
+    register uint64_t x3 __asm__("x3") = arg1;
+    register uint64_t x4 __asm__("x4") = transfer_handle;
+    register uint64_t x5 __asm__("x5") = 0;
+    register uint64_t x8 __asm__("x8") = SYS_IPC_CALL;
+    __asm__ volatile("svc #0" : "+r"(x0), "+r"(x1)
+        : "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");
+    if (reply_handle) *reply_handle = (uint32_t)x1;
+    return x0;
+}
+
+// IPC: Send a message with a data buffer to an endpoint capability.
 // buf points to user data of buf_len bytes (max 4088). Writable buffers are
 // copied back on reply; read-only buffers are treated as input-only.
 // x2 carries the buffer pointer, x5 carries the buffer length.
-static inline uint64_t sys_ipc_call_buf(uint32_t target_pid, uint32_t method,
+static inline uint64_t sys_ipc_call_buf(uint32_t endpoint, uint32_t method,
                                          const void* buf, uint32_t buf_len,
                                          uint64_t arg1,
                                          uint32_t transfer_handle) {
-    register uint64_t x0 __asm__("x0") = target_pid;
+    register uint64_t x0 __asm__("x0") = endpoint;
     register uint64_t x1 __asm__("x1") = method;
     register uint64_t x2 __asm__("x2") = (uint64_t)buf;
     register uint64_t x3 __asm__("x3") = arg1;
@@ -306,6 +362,22 @@ static inline uint64_t sys_ipc_call_buf(uint32_t target_pid, uint32_t method,
     register uint64_t x8 __asm__("x8") = SYS_IPC_CALL;
     __asm__ volatile("svc #0" : "+r"(x0)
         : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");
+    return x0;
+}
+
+static inline uint64_t sys_ipc_call_buf_handle(
+    uint32_t endpoint, uint32_t method, const void* buf, uint32_t buf_len,
+    uint64_t arg1, uint32_t transfer_handle, uint32_t* reply_handle) {
+    register uint64_t x0 __asm__("x0") = endpoint;
+    register uint64_t x1 __asm__("x1") = method;
+    register uint64_t x2 __asm__("x2") = (uint64_t)buf;
+    register uint64_t x3 __asm__("x3") = arg1;
+    register uint64_t x4 __asm__("x4") = transfer_handle;
+    register uint64_t x5 __asm__("x5") = buf_len;
+    register uint64_t x8 __asm__("x8") = SYS_IPC_CALL;
+    __asm__ volatile("svc #0" : "+r"(x0), "+r"(x1)
+        : "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");
+    if (reply_handle) *reply_handle = (uint32_t)x1;
     return x0;
 }
 
@@ -383,10 +455,10 @@ static inline uint64_t sys_ipc_poll(IpcMessage* out) {
 }
 
 // Async IPC: Send a message without blocking. Returns slot_id (0-3) or -1.
-static inline int64_t sys_ipc_async_call(uint32_t target_pid, uint32_t method,
+static inline int64_t sys_ipc_async_call(uint32_t endpoint, uint32_t method,
                                           uint64_t arg0, uint64_t arg1,
                                           uint32_t transfer_handle) {
-    register uint64_t x0 __asm__("x0") = target_pid;
+    register uint64_t x0 __asm__("x0") = endpoint;
     register uint64_t x1 __asm__("x1") = method;
     register uint64_t x2 __asm__("x2") = arg0;
     register uint64_t x3 __asm__("x3") = arg1;
@@ -399,11 +471,11 @@ static inline int64_t sys_ipc_async_call(uint32_t target_pid, uint32_t method,
 }
 
 // Async IPC with a copied input buffer. Returns slot_id (0-3) or -1.
-static inline int64_t sys_ipc_async_call_buf(uint32_t target_pid, uint32_t method,
+static inline int64_t sys_ipc_async_call_buf(uint32_t endpoint, uint32_t method,
                                              const void* buf, uint32_t buf_len,
                                              uint64_t arg1,
                                              uint32_t transfer_handle) {
-    register uint64_t x0 __asm__("x0") = target_pid;
+    register uint64_t x0 __asm__("x0") = endpoint;
     register uint64_t x1 __asm__("x1") = method;
     register uint64_t x2 __asm__("x2") = (uint64_t)buf;
     register uint64_t x3 __asm__("x3") = arg1;
@@ -652,6 +724,13 @@ void sha256_update(Sha256Ctx* ctx, const uint8_t* data, size_t len);
 void sha256_final(Sha256Ctx* ctx, uint8_t hash[32]);
 void sha256(const uint8_t* data, size_t len, uint8_t hash[32]);
 
+int neva_pbkdf2_sha256(const uint8_t* password, size_t password_len,
+                       const uint8_t* salt, size_t salt_len,
+                       uint32_t iterations, uint8_t output[32]);
+int neva_constant_time_equal(const uint8_t* lhs, const uint8_t* rhs,
+                             size_t size);
+void neva_secure_clear(void* data, size_t size);
+
 void bytes_to_hex(const uint8_t* data, size_t len, char* out);
 int hex_to_bytes(const char* hex, uint8_t* out, size_t out_max);
 
@@ -689,59 +768,55 @@ static inline uint64_t neva_random(void) {
 #define TCPIP_GETADDR    11
 #define TCPIP_GETMAC     12
 
-// Userspace nameserver PID methods
-#define NS_REGISTER_PID  3
-#define NS_LOOKUP_PID    4
-
 // Socket convenience wrappers (communicate with tcpipd via IPC)
-// tcpipd_pid must be discovered via nameserv NS_LOOKUP_PID.
+// The endpoint capability must be discovered with sys_ns_lookup("tcpip").
 
-static inline int tcpip_socket(uint32_t tcpipd_pid, int type) {
-    return (int)sys_ipc_call(tcpipd_pid, TCPIP_SOCKET, (uint64_t)type, 0, 0);
+static inline int tcpip_socket(uint32_t tcpip_endpoint, int type) {
+    return (int)sys_ipc_call(tcpip_endpoint, TCPIP_SOCKET, (uint64_t)type, 0, 0);
 }
 
-static inline int tcpip_bind(uint32_t tcpipd_pid, int sockfd, uint16_t port) {
-    return (int)sys_ipc_call(tcpipd_pid, TCPIP_BIND, (uint64_t)sockfd, (uint64_t)port, 0);
+static inline int tcpip_bind(uint32_t tcpip_endpoint, int sockfd, uint16_t port) {
+    return (int)sys_ipc_call(tcpip_endpoint, TCPIP_BIND, (uint64_t)sockfd, (uint64_t)port, 0);
 }
 
-static inline int tcpip_listen(uint32_t tcpipd_pid, int sockfd) {
-    return (int)sys_ipc_call(tcpipd_pid, TCPIP_LISTEN, (uint64_t)sockfd, 0, 0);
+static inline int tcpip_listen(uint32_t tcpip_endpoint, int sockfd) {
+    return (int)sys_ipc_call(tcpip_endpoint, TCPIP_LISTEN, (uint64_t)sockfd, 0, 0);
 }
 
-static inline int tcpip_accept(uint32_t tcpipd_pid, int sockfd) {
-    return (int)sys_ipc_call(tcpipd_pid, TCPIP_ACCEPT, (uint64_t)sockfd, 0, 0);
+static inline int tcpip_accept(uint32_t tcpip_endpoint, int sockfd) {
+    return (int)sys_ipc_call(tcpip_endpoint, TCPIP_ACCEPT, (uint64_t)sockfd, 0, 0);
 }
 
-static inline int tcpip_connect(uint32_t tcpipd_pid, int sockfd,
+static inline int tcpip_connect(uint32_t tcpip_endpoint, int sockfd,
                                  uint32_t ip, uint16_t port) {
     uint64_t packed = ((uint64_t)ip << 32) | (uint64_t)port;
-    return (int)sys_ipc_call(tcpipd_pid, TCPIP_CONNECT, (uint64_t)sockfd, packed, 0);
+    return (int)sys_ipc_call(tcpip_endpoint, TCPIP_CONNECT, (uint64_t)sockfd, packed, 0);
 }
 
-static inline int tcpip_send(uint32_t tcpipd_pid, int sockfd,
+static inline int tcpip_send(uint32_t tcpip_endpoint, int sockfd,
                               const void* data, uint32_t len) {
-    return (int)sys_ipc_call_buf(tcpipd_pid, TCPIP_SEND, data, len,
+    return (int)sys_ipc_call_buf(tcpip_endpoint, TCPIP_SEND, data, len,
                                   (uint64_t)sockfd, 0);
 }
 
-static inline int tcpip_recv(uint32_t tcpipd_pid, int sockfd,
+static inline int tcpip_recv(uint32_t tcpip_endpoint, int sockfd,
                               void* buf, uint32_t max_len) {
-    return (int)sys_ipc_call_buf(tcpipd_pid, TCPIP_RECV, buf, max_len,
+    return (int)sys_ipc_call_buf(tcpip_endpoint, TCPIP_RECV, buf, max_len,
                                   (uint64_t)sockfd, 0);
 }
 
-static inline int tcpip_close(uint32_t tcpipd_pid, int sockfd) {
-    return (int)sys_ipc_call(tcpipd_pid, TCPIP_CLOSE, (uint64_t)sockfd, 0, 0);
+static inline int tcpip_close(uint32_t tcpip_endpoint, int sockfd) {
+    return (int)sys_ipc_call(tcpip_endpoint, TCPIP_CLOSE, (uint64_t)sockfd, 0, 0);
 }
 
-static inline int tcpip_sendto(uint32_t tcpipd_pid, int sockfd,
+static inline int tcpip_sendto(uint32_t tcpip_endpoint, int sockfd,
                                 uint32_t ip, uint16_t port,
                                 const void* data, uint32_t len) {
     // Pack sockfd, ip, port into arg1: upper 32 = ip, lower 16 = port, bits 16-31 = sockfd
     uint64_t packed = ((uint64_t)ip << 32) | ((uint64_t)(sockfd & 0xFFFF) << 16) | (uint64_t)port;
-    return (int)sys_ipc_call_buf(tcpipd_pid, TCPIP_SENDTO, data, len, packed, 0);
+    return (int)sys_ipc_call_buf(tcpip_endpoint, TCPIP_SENDTO, data, len, packed, 0);
 }
 
-static inline uint32_t tcpip_getaddr(uint32_t tcpipd_pid) {
-    return (uint32_t)sys_ipc_call(tcpipd_pid, TCPIP_GETADDR, 0, 0, 0);
+static inline uint32_t tcpip_getaddr(uint32_t tcpip_endpoint) {
+    return (uint32_t)sys_ipc_call(tcpip_endpoint, TCPIP_GETADDR, 0, 0, 0);
 }

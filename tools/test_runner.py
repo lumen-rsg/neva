@@ -139,6 +139,9 @@ TESTS = [
     # SIGKILL, fault, wait, and orphan cleanup race across active CPUs.
     ('test_lifecycle_stress', [b'LIFECYCLE_STRESS_TEST: PASS'],
      'lifecycle_stress'),
+
+    # P1.6: locked shadow/KDF, typed IPC endpoints, and peer-death completion.
+    ('test_authority', [b'AUTHORITY_TEST: PASS'], 'process_authority'),
 ]
 
 # Boot log checks (phase verification via kernel messages)
@@ -151,6 +154,7 @@ BOOT_CHECKS = [
     (b'fat32: mounted', 'Phase 4: FAT32'),
     (b'ext4: mounted', 'Phase 9: ext4'),
     (b'nameserver: initialized', 'Phase 5: nameserver'),
+    (b'authd: ready', 'P1.6: authentication service ready'),
     (b'init: service manager starting', 'Phase 7: init spawn'),
 ]
 

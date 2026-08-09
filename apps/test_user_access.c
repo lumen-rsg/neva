@@ -324,16 +324,10 @@ void main(void) {
         const uint16_t test_groups[2] = { 7, 8 };
         uint16_t copied_groups[16] = { 0 };
         int group_failed = 0;
-        if (neva_setgroups(test_groups, 2) != 0
-            || neva_getgroups(copied_groups, 16) != 2
-            || copied_groups[0] != 7 || copied_groups[1] != 8
+        if (neva_setgroups(test_groups, 2) != -1
             || neva_getgroups((uint16_t*)unmapped, 2) != -1
             || neva_setgroups((const uint16_t*)unmapped, 2) != -1
-            || neva_getgroups(copied_groups, 16) != 2
-            || copied_groups[0] != 7 || copied_groups[1] != 8) {
-            group_failed = 1;
-        }
-        if (neva_setgroups(original_groups, original_group_count) != 0) {
+            || neva_getgroups(copied_groups, 16) != original_group_count) {
             group_failed = 1;
         }
         if (group_failed) {

@@ -27,6 +27,8 @@
 #include "timekeeping.h"
 #include "timer.h"
 #include "ipc_buffer.h"
+#include "ipc_endpoint.h"
+#include "credential.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -37,6 +39,7 @@ extern IVfs* ramfs_init(void);
 extern void* kmalloc(size_t size);
 extern void kfree(void* ptr);
 extern size_t strlen(const char* s);
+extern int strcmp(const char* lhs, const char* rhs);
 extern void kmalloc_early_init(void);
 extern void kmalloc_init_dynamic(void);
 extern void scheduler_start(void);
@@ -458,6 +461,36 @@ static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
     if (system_handle == NEVA_INVALID_HANDLE) {
         destroy_unpublished_process(t, k_stack, as);
         return (uint64_t)-1;
+    }
+
+    // The credential-mint authority is bootstrapped only into the embedded
+    // authd image started directly by the kernel. It is never registered in a
+    // nameserver and ordinary spawn cannot inherit it.
+    if (!current && strcmp(name, "authd") == 0) {
+        if (process_handle_register(t, credential_authority(),
+                                    HANDLE_RIGHT_WRITE)
+            == NEVA_INVALID_HANDLE) {
+            destroy_unpublished_process(t, k_stack, as);
+            return (uint64_t)-1;
+        }
+    }
+
+    // Delegate one explicit send endpoint for the parent. Kernel-spawned
+    // bootstrap processes have no parent endpoint and create/register their
+    // own service endpoint instead.
+    if (current) {
+        NevaObject* parent_endpoint = ipc_endpoint_create(current->id);
+        if (!parent_endpoint) {
+            destroy_unpublished_process(t, k_stack, as);
+            return (uint64_t)-1;
+        }
+        neva_handle_t endpoint_handle = process_handle_register(
+            t, parent_endpoint, HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
+        if (endpoint_handle == NEVA_INVALID_HANDLE) {
+            parent_endpoint->vtable->destroy(parent_endpoint);
+            destroy_unpublished_process(t, k_stack, as);
+            return (uint64_t)-1;
+        }
     }
 
     // Initialize SHM mapping tracking
@@ -921,12 +954,12 @@ void kmain(uintptr_t dtb_base) {
         handle_replace(1, &g_console->base);
     }
 
-    // 3. Spawn nameserver (userspace IPC-based service registry) before init
-    // The kernel-internal nameserver is already populated with bootstrap services.
-    // The userspace nameserver can extend this with dynamic registrations.
-    task_spawn_ext("nameserv", NULL, 0);
+    // 3. Start the privileged authenticator before init. The kernel nameserver
+    // is the sole default registry; the legacy unauthenticated userspace broker
+    // remains an optional application and is not granted a bootstrap endpoint.
+    task_spawn_ext("authd", NULL, 0);
 
-    // 3b. Spawn init process from root filesystem
+    // 3a. Spawn init process from root filesystem
     task_spawn_ext("init", NULL, 0);
 
     // 3b. Boot secondary CPUs (after all kernel init is complete)

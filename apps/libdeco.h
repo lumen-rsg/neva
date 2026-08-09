@@ -8,11 +8,11 @@
 #include "libneva.h"
 
 // Extended IPC call that returns both retval and transferred handle.
-static inline uint64_t sys_ipc_call_with_handle(uint32_t target_pid, uint32_t method,
+static inline uint64_t sys_ipc_call_with_handle(uint32_t endpoint, uint32_t method,
                                                   uint64_t arg0, uint64_t arg1,
                                                   uint32_t transfer_handle,
                                                   uint32_t* out_handle) {
-    register uint64_t x0 __asm__("x0") = target_pid;
+    register uint64_t x0 __asm__("x0") = endpoint;
     register uint64_t x1 __asm__("x1") = method;
     register uint64_t x2 __asm__("x2") = arg0;
     register uint64_t x3 __asm__("x3") = arg1;
@@ -35,25 +35,17 @@ static inline uint64_t sys_ipc_call_with_handle(uint32_t target_pid, uint32_t me
 #define COMP_GET_KEYBOARD    4
 #define COMP_GET_MOUSE       5
 
-// Find the compositor's PID via the userspace nameserver.
+// Find the compositor's endpoint capability via the kernel nameserver.
 static inline uint32_t deco_connect(void) {
-    uint32_t my_pid = sys_getpid();
-    for (uint32_t nspid = 10; nspid <= 20; nspid++) {
-        if (nspid == my_pid) continue;
-        uint64_t result = sys_ipc_call_buf(nspid, 4, "compositor", 10, 0, 0);
-        if (result != (uint64_t)-1 && result != 0) {
-            return (uint32_t)result;
-        }
-    }
-    return 0;
+    return sys_ns_lookup("compositor");
 }
 
 // Create a rendering surface.
-static inline uint32_t deco_create_surface(uint32_t compositor_pid,
+static inline uint32_t deco_create_surface(uint32_t compositor_endpoint,
                                             uint32_t width, uint32_t height,
                                             uint32_t** pixels) {
     uint32_t shm_handle = 0;
-    uint64_t result = sys_ipc_call_with_handle(compositor_pid, COMP_CREATE_SURFACE,
+    uint64_t result = sys_ipc_call_with_handle(compositor_endpoint, COMP_CREATE_SURFACE,
                                                 (uint64_t)width, (uint64_t)height, 0,
                                                 &shm_handle);
     if (result == (uint64_t)-1 || shm_handle == 0) return 0;
@@ -64,27 +56,27 @@ static inline uint32_t deco_create_surface(uint32_t compositor_pid,
 }
 
 // Signal that a region has been updated.
-static inline int deco_commit(uint32_t compositor_pid,
+static inline int deco_commit(uint32_t compositor_endpoint,
                                uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     uint64_t packed = ((uint64_t)x << 48) | ((uint64_t)y << 32) |
                       ((uint64_t)w << 16) | (uint64_t)h;
-    uint64_t result = sys_ipc_call(compositor_pid, COMP_COMMIT, 0, packed, 0);
+    uint64_t result = sys_ipc_call(compositor_endpoint, COMP_COMMIT, 0, packed, 0);
     return (result == (uint64_t)-1) ? -1 : 0;
 }
 
 // Poll for a keyboard event. Returns packed (type << 48)|(code << 32)|value or 0.
-static inline uint64_t deco_get_keyboard(uint32_t compositor_pid) {
-    return sys_ipc_call(compositor_pid, COMP_GET_KEYBOARD, 0, 0, 0);
+static inline uint64_t deco_get_keyboard(uint32_t compositor_endpoint) {
+    return sys_ipc_call(compositor_endpoint, COMP_GET_KEYBOARD, 0, 0, 0);
 }
 
 // Get mouse position. Returns packed (x << 32) | y.
-static inline uint64_t deco_get_mouse(uint32_t compositor_pid) {
-    return sys_ipc_call(compositor_pid, COMP_GET_MOUSE, 0, 0, 0);
+static inline uint64_t deco_get_mouse(uint32_t compositor_endpoint) {
+    return sys_ipc_call(compositor_endpoint, COMP_GET_MOUSE, 0, 0, 0);
 }
 
 // Destroy the surface.
-static inline int deco_destroy_surface(uint32_t compositor_pid) {
-    uint64_t result = sys_ipc_call(compositor_pid, COMP_DESTROY_SURFACE, 0, 0, 0);
+static inline int deco_destroy_surface(uint32_t compositor_endpoint) {
+    uint64_t result = sys_ipc_call(compositor_endpoint, COMP_DESTROY_SURFACE, 0, 0, 0);
     return (result == (uint64_t)-1) ? -1 : 0;
 }
 
@@ -107,40 +99,40 @@ static inline int deco_destroy_surface(uint32_t compositor_pid) {
 #define WM_EV_MOUSE_BUTTON      5
 
 // Register as the window manager. Returns packed (screen_w << 32) | screen_h.
-static inline uint64_t deco_register_wm(uint32_t compositor_pid) {
-    return sys_ipc_call(compositor_pid, COMP_REGISTER_WM, 0, 0, 0);
+static inline uint64_t deco_register_wm(uint32_t compositor_endpoint) {
+    return sys_ipc_call(compositor_endpoint, COMP_REGISTER_WM, 0, 0, 0);
 }
 
 // Poll for next WM event. Returns packed event or 0.
-static inline uint64_t deco_wm_poll_events(uint32_t compositor_pid) {
-    return sys_ipc_call(compositor_pid, COMP_WM_POLL_EVENTS, 0, 0, 0);
+static inline uint64_t deco_wm_poll_events(uint32_t compositor_endpoint) {
+    return sys_ipc_call(compositor_endpoint, COMP_WM_POLL_EVENTS, 0, 0, 0);
 }
 
 // Set a surface's tile position. packed_rect = (x<<48)|(y<<32)|(w<<16)|h.
-static inline int deco_wm_set_rect(uint32_t compositor_pid, int slot,
+static inline int deco_wm_set_rect(uint32_t compositor_endpoint, int slot,
                                     uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     uint64_t packed = ((uint64_t)(x & 0xFFFF) << 48) | ((uint64_t)(y & 0xFFFF) << 32) |
                       ((uint64_t)(w & 0xFFFF) << 16) | (uint64_t)(h & 0xFFFF);
-    uint64_t result = sys_ipc_call(compositor_pid, COMP_WM_SET_RECT, (uint64_t)slot, packed, 0);
+    uint64_t result = sys_ipc_call(compositor_endpoint, COMP_WM_SET_RECT, (uint64_t)slot, packed, 0);
     return (result == (uint64_t)-1) ? -1 : 0;
 }
 
 // Forward a keyboard event to a surface's input queue.
-static inline int deco_wm_forward_key(uint32_t compositor_pid, int slot,
+static inline int deco_wm_forward_key(uint32_t compositor_endpoint, int slot,
                                        uint16_t type, uint16_t code, uint32_t value) {
     uint64_t packed = ((uint64_t)type << 48) | ((uint64_t)code << 32) | (uint64_t)value;
-    uint64_t result = sys_ipc_call(compositor_pid, COMP_WM_FORWARD_KEY, packed, (uint64_t)slot, 0);
+    uint64_t result = sys_ipc_call(compositor_endpoint, COMP_WM_FORWARD_KEY, packed, (uint64_t)slot, 0);
     return (result == (uint64_t)-1) ? -1 : 0;
 }
 
 // Set the focused surface (for border color).
-static inline int deco_wm_set_focus(uint32_t compositor_pid, int slot) {
-    uint64_t result = sys_ipc_call(compositor_pid, COMP_WM_SET_FOCUS, (uint64_t)slot, 0, 0);
+static inline int deco_wm_set_focus(uint32_t compositor_endpoint, int slot) {
+    uint64_t result = sys_ipc_call(compositor_endpoint, COMP_WM_SET_FOCUS, (uint64_t)slot, 0, 0);
     return (result == (uint64_t)-1) ? -1 : 0;
 }
 
 // Close (destroy) a surface by slot.
-static inline int deco_wm_close_surface(uint32_t compositor_pid, int slot) {
-    uint64_t result = sys_ipc_call(compositor_pid, COMP_WM_CLOSE_SURFACE, (uint64_t)slot, 0, 0);
+static inline int deco_wm_close_surface(uint32_t compositor_endpoint, int slot) {
+    uint64_t result = sys_ipc_call(compositor_endpoint, COMP_WM_CLOSE_SURFACE, (uint64_t)slot, 0, 0);
     return (result == (uint64_t)-1) ? -1 : 0;
 }

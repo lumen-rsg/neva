@@ -118,6 +118,15 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
         }
     }
 
+    uint64_t ipc_irq_state = ipc_rendezvous_lock();
+    if (server->state >= THREAD_DYING) {
+        ipc_rendezvous_unlock(ipc_irq_state);
+        ipc_buffer_release(print_page);
+        scheduler_thread_release(server);
+        frame->x[0] = (uint64_t)-1;
+        return (uint64_t)frame;
+    }
+
     // 3. Populate caller's IPC state from the trap frame
     //    frame layout for RPC: x[1]=method, x[2]=arg0, x[3]=arg1, x[4]=arg2
     caller->ipc_msg.method = (uint32_t)frame->x[1];
@@ -160,6 +169,7 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
                 ipc_buffer_cleanup_thread(caller);
                 scheduler_thread_release(server);
                 frame->x[0] = (uint64_t)-1;
+                ipc_rendezvous_unlock(ipc_irq_state);
                 return (uint64_t)frame;
             }
         } else {
@@ -176,6 +186,7 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
     // the caller in IPC_CALLING state (standard IPC rendezvous).
 
     // 6. Context switch — blocks until IPC_REPLY wakes the caller
+    ipc_rendezvous_unlock(ipc_irq_state);
     scheduler_thread_release(server);
     return scheduler_switch((uint64_t)frame);
 }

@@ -10,6 +10,7 @@
 #include "spinlock.h"
 #include "timekeeping.h"
 #include "ipc_buffer.h"
+#include "nameserver.h"
 #include "shm.h"
 #include "gic.h"
 
@@ -243,8 +244,68 @@ static int parent_alive_locked(const NevaThread* thread) {
     return 0;
 }
 
+// Complete outstanding calls when a server exits. Endpoint objects may remain
+// reachable until registry/handle cleanup, but no caller may remain blocked on
+// a scheduler identity that can no longer reply.
+static void ipc_notify_peer_death_locked(uint32_t dead_pid) {
+    for (int i = 0; i < thread_count; i++) {
+        NevaThread* peer = threads[i];
+        if (!peer || peer->id == dead_pid || peer->state >= THREAD_ZOMBIE) continue;
+
+        if (peer->state == THREAD_BLOCKED && peer->ipc_state == IPC_CALLING
+            && peer->ipc_peer == dead_pid) {
+            if (peer->ipc_buf_paddr != 0) {
+                ipc_buffer_release(peer->ipc_buf_paddr);
+            }
+            peer->ipc_buf_paddr = 0;
+            peer->ipc_buf_len = 0;
+            peer->ipc_buf_caller_va = 0;
+            peer->ipc_transfer_handle = 0;
+            peer->ipc_peer = 0;
+            peer->ipc_state = IPC_NONE;
+            ((TrapFrame*)peer->kernel_sp)->x[0] = (uint64_t)-1;
+            peer->state = THREAD_READY;
+        }
+
+        // A receiver may still have the dead caller's IPC page mapped while
+        // it is processing the request. Tear that non-owning mapping down
+        // before deferred process cleanup can release and reuse the frame.
+        if (peer->ipc_peer == dead_pid) {
+            ipc_window_unmap(peer);
+            peer->ipc_peer = 0;
+            peer->ipc_recv_async = 0;
+            if (peer->ipc_state == IPC_RECEIVING) peer->ipc_state = IPC_NONE;
+        }
+
+        for (int slot_index = 0; slot_index < IPC_ASYNC_SLOTS; slot_index++) {
+            AsyncIpcSlot* slot = &peer->async_slots[slot_index];
+            if (slot->target_pid != dead_pid || slot->completed) continue;
+
+            if (slot->buf_paddr != 0) ipc_buffer_release(slot->buf_paddr);
+            slot->buf_paddr = 0;
+            slot->buf_len = 0;
+            slot->retval = (uint64_t)-1;
+            slot->completed = 1;
+
+            if (peer->state == THREAD_BLOCKED
+                && peer->ipc_state == IPC_ASYNC_WAITING
+                && (peer->ipc_wait_slot == 0xFF
+                    || peer->ipc_wait_slot == (uint8_t)slot_index)) {
+                ((TrapFrame*)peer->kernel_sp)->x[0] = (uint64_t)-1;
+                slot->target_pid = 0;
+                slot->completed = 0;
+                if (peer->async_count > 0) peer->async_count--;
+                peer->ipc_wait_slot = 0xFF;
+                peer->ipc_state = IPC_NONE;
+                peer->state = THREAD_READY;
+            }
+        }
+    }
+}
+
 static void stop_thread_locked(NevaThread* thread, int exit_code) {
     if (!thread || thread->state >= THREAD_ZOMBIE) return;
+    ipc_notify_peer_death_locked(thread->id);
     thread->exit_code = exit_code;
     thread->running_cpu = THREAD_CPU_NONE;
     thread->state = parent_alive_locked(thread) ? THREAD_ZOMBIE : THREAD_REAPABLE;
@@ -278,6 +339,7 @@ static void release_thread_resources(NevaThread* thread) {
 
     // External mappings must be released while their address space still
     // exists. Neither path depends on a live capability handle.
+    ns_unregister_owner(thread->id);
     shm_unmap_all(thread);
     ipc_buffer_cleanup_thread(thread);
     process_handle_release_all(thread);
@@ -348,7 +410,11 @@ static void scheduler_reap_deferred(void) {
 }
 
 int scheduler_request_kill(uint32_t pid, int exit_code) {
-    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    // IPC state always nests outside scheduler state. This prevents teardown
+    // from racing a call/reply transition without introducing a lock-order
+    // inversion with IPC paths that lifecycle-pin or unblock threads.
+    uint64_t ipc_flags = ipc_rendezvous_lock();
+    (void)spinlock_acquire_irqsave(&g_sched_lock);
     int result = -1;
     for (int i = 0; i < thread_count; i++) {
         NevaThread* target = threads[i];
@@ -363,7 +429,7 @@ int scheduler_request_kill(uint32_t pid, int exit_code) {
         break;
     }
     spinlock_release(&g_sched_lock);
-    spinlock_irq_restore(flags);
+    ipc_rendezvous_unlock(ipc_flags);
     if (result == 0) {
         gic_send_reschedule();
         __asm__ volatile("sev" ::: "memory");
@@ -420,11 +486,12 @@ static void fp_state_restore(const NevaThread* thread) {
 // This is called by the Trap Handler and IRQ Handler!
 uint64_t scheduler_switch(uint64_t current_sp) {
     scheduler_reap_deferred();
-    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    uint64_t ipc_flags = ipc_rendezvous_lock();
+    (void)spinlock_acquire_irqsave(&g_sched_lock);
 
     if (thread_count == 0) {
         spinlock_release(&g_sched_lock);
-        spinlock_irq_restore(flags);
+        ipc_rendezvous_unlock(ipc_flags);
         return current_sp;
     }
 
@@ -470,6 +537,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         cl->current_thread = NULL;
         switch_ttbr0(NULL);
         spinlock_release(&g_sched_lock);
+        ipc_rendezvous_release();
         // Keep IRQs masked until scheduler_enter_idle_stack installs the
         // durable per-CPU idle stack.
         scheduler_enter_idle_stack(idle_sp);
@@ -485,6 +553,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     fp_state_restore(cl->current_thread);
 
     spinlock_release(&g_sched_lock);
+    ipc_rendezvous_release();
     // Keep IRQs masked until the assembly epilogue installs the selected
     // kernel stack and eret restores that thread's saved PSTATE.
 
@@ -537,6 +606,7 @@ int scheduler_reap_child(uint32_t parent_pid, uint32_t child_pid) {
 }
 
 [[noreturn]] void scheduler_kill_current(int exit_code) {
+    (void)ipc_rendezvous_lock();
     (void)spinlock_acquire_irqsave(&g_sched_lock);
     CpuLocal* cl = cpulocal_get();
     NevaThread* dead = cl->current_thread;
@@ -570,6 +640,7 @@ int scheduler_reap_child(uint32_t parent_pid, uint32_t child_pid) {
         switch_ttbr0(NULL);
     }
     spinlock_release(&g_sched_lock);
+    ipc_rendezvous_release();
     // Keep IRQs masked across both stack handoff paths. eret restores the
     // selected thread's PSTATE; the idle trampoline unmasks after switching
     // to the durable per-CPU stack.

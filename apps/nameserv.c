@@ -1,8 +1,8 @@
 //
 // Nameserver — User-space service registry for Neva OS
 //
-// IPC-based nameserver that replaces the kernel-internal nameserver.
-// Listens for REGISTER and LOOKUP requests via IPC.
+// Legacy IPC registry for capability handles. PIDs are identities, not
+// routing authority, so this service never accepts or returns them as targets.
 //
 // Method 1: REGISTER(name via IPC buffer, handle via transfer)
 // Method 2: LOOKUP(name via IPC buffer) → reply with handle transfer
@@ -17,8 +17,6 @@ typedef struct {
     char     name[MAX_NAME_LEN];
     uint32_t handle;
     uint32_t rights;
-    uint32_t owner_pid;    // PID of registering process (for IPC services)
-    int      is_pid;       // 1 = handle field is a PID for IPC lookup
     int      active;
 } ServiceEntry;
 
@@ -28,8 +26,6 @@ static int service_count = 0;
 // IPC method numbers
 #define NS_REGISTER      1
 #define NS_LOOKUP        2
-#define NS_REGISTER_PID  3
-#define NS_LOOKUP_PID    4
 
 // Find a service by name. Returns index or -1.
 static int find_service(const char* name) {
@@ -73,40 +69,6 @@ static int store_service(const char* name, uint32_t handle, uint32_t rights) {
 
     services[slot].handle = handle;
     services[slot].rights = rights;
-    services[slot].owner_pid = 0;
-    services[slot].is_pid = 0;
-    services[slot].active = 1;
-    service_count++;
-
-    return 0;
-}
-
-// Store a PID-based service registration. Returns 0 on success.
-static int store_service_pid(const char* name, uint32_t pid) {
-    // Check for duplicate
-    if (find_service(name) >= 0) return -1;
-
-    if (service_count >= MAX_SERVICES) return -1;
-
-    // Find a free slot
-    int slot = -1;
-    for (int i = 0; i < MAX_SERVICES; i++) {
-        if (!services[i].active) { slot = i; break; }
-    }
-    if (slot < 0) return -1;
-
-    // Copy name
-    int len = 0;
-    while (name[len] && len < MAX_NAME_LEN - 1) {
-        services[slot].name[len] = name[len];
-        len++;
-    }
-    services[slot].name[len] = '\0';
-
-    services[slot].handle = pid;
-    services[slot].rights = 0;
-    services[slot].owner_pid = pid;
-    services[slot].is_pid = 1;
     services[slot].active = 1;
     service_count++;
 
@@ -115,6 +77,13 @@ static int store_service_pid(const char* name, uint32_t pid) {
 
 void main(void) {
     neva_println("nameserv: started");
+
+    uint32_t endpoint = sys_ipc_endpoint_create();
+    if (endpoint == 0
+        || sys_ns_register("nameserv", endpoint, HANDLE_RIGHT_WRITE) < 0) {
+        neva_println("nameserv: endpoint registration failed");
+        sys_exit(1);
+    }
 
     while (1) {
         IpcMessage msg;
@@ -140,27 +109,6 @@ void main(void) {
             if (idx >= 0) {
                 // Reply with handle transfer
                 sys_ipc_reply(0, services[idx].handle);
-            } else {
-                sys_ipc_reply((uint64_t)-1, 0);
-            }
-
-        } else if (msg.method == NS_REGISTER_PID) {
-            // Register the sender's PID under the name in IPC buffer
-            int rc = store_service_pid(buf, msg.from_pid);
-            if (rc == 0) {
-                neva_print("nameserv: registered pid ");
-                neva_print_int(msg.from_pid);
-                neva_print(" as '");
-                neva_print(buf);
-                neva_println("'");
-            }
-            sys_ipc_reply(rc == 0 ? 0 : (uint64_t)-1, 0);
-
-        } else if (msg.method == NS_LOOKUP_PID) {
-            // Look up a name and return the PID as retval (not handle transfer)
-            int idx = find_service(buf);
-            if (idx >= 0 && services[idx].is_pid) {
-                sys_ipc_reply(services[idx].owner_pid, 0);
             } else {
                 sys_ipc_reply((uint64_t)-1, 0);
             }

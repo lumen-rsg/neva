@@ -72,10 +72,6 @@
 #define TCPIP_GETADDR    11
 #define TCPIP_GETMAC     12
 
-// Nameserver IPC methods
-#define NS_REGISTER_PID  3
-#define NS_LOOKUP_PID    4
-
 // Limits
 #define MAX_SOCKETS      16
 #define ARP_CACHE_SIZE   8
@@ -226,7 +222,6 @@ static int      g_dhcp_retries;
 // Network device handle and our PID
 static uint32_t g_net_h;
 static uint32_t g_my_pid;
-static uint32_t g_nameserv_pid;
 
 // Tick counter (incremented each main loop iteration, ~1ms per tick)
 static uint64_t g_ticks;
@@ -1435,43 +1430,14 @@ void main(void) {
     g_subnet_mask = pack_ip(255, 255, 255, 0);
     g_gateway_resolved = 0;
 
-    // Find the nameserver PID
-    // The kernel nameserver has "system" registered. We need the userspace
-    // nameserv PID. Use NS_LOOKUP_PID via kernel ns_lookup for "nameserv"
-    // doesn't work because kernel ns doesn't know PIDs. Instead, we scan
-    // PIDs and send a test IPC. Simpler: register in kernel ns with our
-    // console handle so clients can find us, then they get our PID from
-    // the IPC from_pid field.
-    //
-    // For now: register as "tcpip" in the kernel nameserver using the
-    // console handle. Clients look us up and get a handle. To communicate
-    // via IPC, they need our PID. The daemon will print its PID and clients
-    // can discover it by scanning or by convention.
-    //
-    // Simpler approach: try to register with userspace nameserv by guessing
-    // its PID (it's typically one of the first user processes).
-    g_nameserv_pid = 0;
-    // Try PIDs 2-4 (nameserv is usually the first user process spawned)
-    for (uint32_t pid = 2; pid <= 6; pid++) {
-        if (pid == g_my_pid) continue;
-        // Try a non-blocking lookup to see if this PID is alive
-        // We'll just try to register and see if we get a reply
-        g_nameserv_pid = pid;
-        break;
+    // Publish a transferable send endpoint. Clients can invoke the service
+    // only after receiving this capability from the kernel nameserver.
+    uint32_t endpoint = sys_ipc_endpoint_create();
+    if (endpoint == 0
+        || sys_ns_register("tcpip", endpoint, HANDLE_RIGHT_WRITE) < 0) {
+        neva_println("tcpipd: endpoint registration failed");
+        sys_exit(1);
     }
-
-    // Attempt to register with the userspace nameserver
-    if (g_nameserv_pid != 0) {
-        // Register our PID under "tcpip"
-        // We send via IPC_CALL_BUF: buffer = "tcpip", method = NS_REGISTER_PID
-        sys_ipc_call_buf(g_nameserv_pid, NS_REGISTER_PID,
-                         "tcpip", 5, 0, 0);
-    }
-
-    // Also register in kernel nameserver for convenience
-    uint32_t console_h = sys_ns_lookup("console");
-    if (console_h != 0)
-        sys_ns_register("tcpip", console_h, 0);
 
     // Start DHCP
     dhcp_start();

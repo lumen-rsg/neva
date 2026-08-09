@@ -397,13 +397,45 @@ Progress:
   online counts, every timer PPI, monotonic sleep/uptime behavior, and active
   secondary scheduling.
 
-### [ ] P1.6 Repair authentication and process authority
+### [x] P1.6 Repair authentication and process authority
 
 - Create `/etc/shadow` as mode 0600 and lock the initial root account.
 - Replace single SHA-256 with a password KDF and constant-time comparison.
 - Provide a privileged authentication service or narrowly scoped credential cap.
 - Authorize signals, process inspection, nameserver registration, and IPC.
 - Replace ambient PID IPC with endpoint capabilities and add peer-death handling.
+
+Progress:
+
+- [x] The image builder and first-boot fallback create `/etc/shadow` as mode
+  0600 with `root:!:` locked by default. `passwd` emits bounded
+  `$pbkdf2-sha256$10000$...` records from 128 bits of kernel randomness and
+  rejects empty passwords while clearing plaintext and binary-digest working
+  storage. `authd` clears request, file, salt, and digest verification buffers.
+- [x] `login` and `su` no longer parse shadow or perform an in-process single
+  SHA-256 comparison. Kernel-spawned `authd` owns the only non-transferable
+  credential-mint authority, verifies PBKDF2-HMAC-SHA256 with a constant-time
+  digest comparison, and returns one-shot UID/GID tokens bound to the requesting
+  PID. Ordinary set-ID/group syscalls cannot manufacture new authority.
+- [x] Signal delivery now permits root, self, or matching process credentials;
+  process-list RPCs expose only root or same-EUID processes. Non-root nameserver
+  registration is confined to `user.<uid>.*`, and registrations are removed when
+  their owner dies while lookups hold a pinned object reference.
+- [x] Synchronous and asynchronous IPC calls now require typed write-capability
+  endpoints instead of accepting ambient target PIDs. Spawn delegates a parent
+  endpoint, and `authd`, the compositor, and TCP/IP daemon publish attenuated
+  endpoints through the kernel nameserver; the legacy userspace PID registry was
+  removed.
+- [x] One IRQ-safe rendezvous lock serializes sender commit, receiver blocking,
+  reply/wait completion, context-switch teardown, and peer death across CPUs.
+  Server death fails outstanding sync/async calls; caller death removes borrowed
+  receive mappings before their backing pages are released.
+- [x] The strict cross-build and all 12 host suites pass, including process-policy
+  and PID-bound, one-shot credential-token tests. QEMU passes 39 checks at 1 vCPU,
+  42 at 4 vCPUs, and two consecutive 46-check runs at 8 vCPUs, including authd
+  readiness, locked shadow/KDF vectors, endpoint type rejection, peer death,
+  exact IPC-buffer lifetime, process lifecycle accounting, and SMP rendezvous
+  stress.
 
 ### [ ] P1.7 Make logging and diagnostics memory-safe
 

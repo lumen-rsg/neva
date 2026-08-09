@@ -8,39 +8,39 @@
 
 void main(void) {
     uint32_t my_pid = sys_getpid();
-    uint32_t parent_pid = my_pid - 1;
+    uint32_t parent_endpoint = NEVA_PARENT_ENDPOINT;
 
     neva_print("[async_cli] my pid=");
     neva_print_int(my_pid);
     neva_print(" parent=");
-    neva_print_int(parent_pid);
+    neva_print_int(parent_endpoint);
     neva_print("\n");
 
     int pass = 1;
 
     int64_t invalid_slot = sys_ipc_async_call_buf(
-        parent_pid, 1, (const void*)0x30000000ULL, 16, 0, 0);
+        parent_endpoint, 1, (const void*)0x30000000ULL, 16, 0, 0);
     if (invalid_slot != -1) {
         neva_println("[async_cli] FAIL: invalid buffer accepted");
         pass = 0;
     }
 
     // Send async call #1 (method=10, expect reply 1000)
-    int64_t slot1 = sys_ipc_async_call(parent_pid, 10, 0, 0, 0);
+    int64_t slot1 = sys_ipc_async_call(parent_endpoint, 10, 0, 0, 0);
     neva_print("[async_cli] async slot1=");
     neva_print_int((int)slot1);
     neva_print("\n");
     if (slot1 < 0) { pass = 0; }
 
     // Send async call #2 (method=20, expect reply 2000)
-    int64_t slot2 = sys_ipc_async_call(parent_pid, 20, 0, 0, 0);
+    int64_t slot2 = sys_ipc_async_call(parent_endpoint, 20, 0, 0, 0);
     neva_print("[async_cli] async slot2=");
     neva_print_int((int)slot2);
     neva_print("\n");
     if (slot2 < 0) { pass = 0; }
 
     // Send sync call (method=5, expect reply 500)
-    uint64_t sync_ret = sys_ipc_call(parent_pid, 5, 0, 0, 0);
+    uint64_t sync_ret = sys_ipc_call(parent_endpoint, 5, 0, 0, 0);
     neva_print("[async_cli] sync reply=");
     neva_print_int((int)sync_ret);
     neva_print("\n");

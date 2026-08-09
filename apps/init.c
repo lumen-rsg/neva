@@ -114,10 +114,11 @@ void main(void) {
 
             // Write /etc/shadow
             {
-                const char* shadow = "root::0:0:99999:7:::\n";
+                const char* shadow = "root:!:0:0:99999:7:::\n";
                 uint32_t sh = (uint32_t)sys_rpc(vfs_h, VFS_RPC_CREATE, (uint64_t)"/etc/shadow", 0);
                 if (sh) {
                     int wlen = (int)sys_rpc(sh, FILE_RPC_WRITE, (uint64_t)shadow, (uint64_t)strlen(shadow));
+                    sys_rpc(sh, FILE_RPC_CHMOD, 0600, 0);
                     sys_rpc(sh, FILE_RPC_CLOSE, 0, 0);
                     if (wlen <= 0) neva_println("init: WARNING: shadow write failed");
                 }

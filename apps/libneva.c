@@ -381,3 +381,86 @@ void sha256(const uint8_t* data, size_t len, uint8_t hash[32]) {
     sha256_update(&ctx, data, len);
     sha256_final(&ctx, hash);
 }
+
+void neva_secure_clear(void* data, size_t size) {
+    volatile uint8_t* bytes = (volatile uint8_t*)data;
+    while (size-- > 0) *bytes++ = 0;
+}
+
+int neva_constant_time_equal(const uint8_t* lhs, const uint8_t* rhs,
+                             size_t size) {
+    if (!lhs || !rhs) return 0;
+    uint8_t difference = 0;
+    for (size_t i = 0; i < size; i++) difference |= lhs[i] ^ rhs[i];
+    return difference == 0;
+}
+
+static void hmac_sha256(const uint8_t* key, size_t key_len,
+                        const uint8_t* data, size_t data_len,
+                        uint8_t output[32]) {
+    uint8_t key_block[64] = { 0 };
+    if (key_len > sizeof(key_block)) {
+        sha256(key, key_len, key_block);
+    } else {
+        for (size_t i = 0; i < key_len; i++) key_block[i] = key[i];
+    }
+
+    uint8_t inner_pad[64];
+    uint8_t outer_pad[64];
+    for (size_t i = 0; i < sizeof(key_block); i++) {
+        inner_pad[i] = key_block[i] ^ 0x36U;
+        outer_pad[i] = key_block[i] ^ 0x5CU;
+    }
+
+    uint8_t inner_hash[32];
+    Sha256Ctx context;
+    sha256_init(&context);
+    sha256_update(&context, inner_pad, sizeof(inner_pad));
+    sha256_update(&context, data, data_len);
+    sha256_final(&context, inner_hash);
+
+    sha256_init(&context);
+    sha256_update(&context, outer_pad, sizeof(outer_pad));
+    sha256_update(&context, inner_hash, sizeof(inner_hash));
+    sha256_final(&context, output);
+
+    neva_secure_clear(&context, sizeof(context));
+    neva_secure_clear(key_block, sizeof(key_block));
+    neva_secure_clear(inner_pad, sizeof(inner_pad));
+    neva_secure_clear(outer_pad, sizeof(outer_pad));
+    neva_secure_clear(inner_hash, sizeof(inner_hash));
+}
+
+int neva_pbkdf2_sha256(const uint8_t* password, size_t password_len,
+                       const uint8_t* salt, size_t salt_len,
+                       uint32_t iterations, uint8_t output[32]) {
+    if (!password || !salt || !output || salt_len > 32 || iterations == 0) {
+        return -1;
+    }
+
+    uint8_t block[36];
+    for (size_t i = 0; i < salt_len; i++) block[i] = salt[i];
+    block[salt_len] = 0;
+    block[salt_len + 1] = 0;
+    block[salt_len + 2] = 0;
+    block[salt_len + 3] = 1;
+
+    uint8_t accumulator[32];
+    uint8_t round[32];
+    hmac_sha256(password, password_len, block, salt_len + 4, round);
+    for (size_t i = 0; i < sizeof(accumulator); i++) {
+        accumulator[i] = round[i];
+    }
+    for (uint32_t iteration = 1; iteration < iterations; iteration++) {
+        hmac_sha256(password, password_len, round, sizeof(round), round);
+        for (size_t i = 0; i < sizeof(accumulator); i++) {
+            accumulator[i] ^= round[i];
+        }
+    }
+    for (size_t i = 0; i < sizeof(accumulator); i++) output[i] = accumulator[i];
+
+    neva_secure_clear(block, sizeof(block));
+    neva_secure_clear(accumulator, sizeof(accumulator));
+    neva_secure_clear(round, sizeof(round));
+    return 0;
+}

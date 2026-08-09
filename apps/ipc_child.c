@@ -21,13 +21,13 @@ void main(int argc, char* argv[]) {
         sys_exit(0);
     }
 
-    uint32_t parent_pid = parse_uint(argv[1]);
+    uint32_t parent_endpoint = parse_uint(argv[1]);
 
     neva_print("IPC_CHILD: calling parent pid=");
-    neva_print_int(parent_pid);
+    neva_print_int(parent_endpoint);
     neva_println("");
 
-    uint64_t reply = sys_ipc_call(parent_pid, 99, 1234, 0, 0);
+    uint64_t reply = sys_ipc_call(parent_endpoint, 99, 1234, 0, 0);
 
     neva_print("IPC_CHILD: reply=");
     neva_print_int(reply);

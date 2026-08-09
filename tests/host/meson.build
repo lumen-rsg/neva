@@ -136,3 +136,23 @@ dtb_test = executable(
     install: false,
 )
 test('dtb', dtb_test, suite: 'host')
+
+process_authority_test = executable(
+    'process_authority_test',
+    files('../../core/process_authority.c', 'process_authority_test.c'),
+    native: true,
+    c_args: host_test_args,
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('process-authority', process_authority_test, suite: 'host')
+
+credential_test = executable(
+    'credential_test',
+    files('../../core/credential.c', 'credential_test.c'),
+    native: true,
+    c_args: host_test_args,
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('credential', credential_test, suite: 'host')

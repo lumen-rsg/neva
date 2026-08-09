@@ -116,7 +116,7 @@ Every kernel object follows this pattern:
 | GETPID | 5 | Return current process ID |
 | WAIT | 6 | Wait for child process to exit (polling) |
 | SBRK | 7 | Expand process heap |
-| IPC_CALL | 8 | Send IPC message to target PID (x0=pid, x1=method, x2=arg0, x3=arg1, x4=handle) |
+| IPC_CALL | 8 | Send through an endpoint capability (x0=endpoint, x1=method, x2=arg0, x3=arg1, x4=handle) |
 | IPC_RECV | 9 | Receive IPC message (returns: x0=from_pid, x1-x3=msg, x4=handle) |
 | IPC_REPLY | 10 | Reply to last received message (x0=retval) |
 | NS_REGISTER | 11 | Register service name (x0=name, x1=handle, x2=rights) |
@@ -127,10 +127,13 @@ Every kernel object follows this pattern:
 | KILL | 16 | Send signal to process (x0=pid, x1=sig) |
 | FORK | 17 | Fork process (eager copy) |
 | EXEC | 18 | Replace process image |
-| IPC_ASYNC_CALL | 19 | Non-blocking IPC send (returns slot_id 0-3) |
+| IPC_ASYNC_CALL | 19 | Non-blocking send through an endpoint capability (returns slot_id 0-3) |
 | IPC_WAIT | 20 | Wait for async IPC reply (x0=slot or -1) |
 | REVOKE | 21 | Revoke capability (x0=handle, x1=target_pid, 0=all) |
 | HANDLE_CLOSE | 38 | Release a process-local capability (x0=handle) |
+| IPC_ENDPOINT_CREATE | 39 | Create a transferable send endpoint for the calling process |
+| CREDENTIAL_MINT | 40 | Mint a PID-bound credential token (requires the private auth authority) |
+| CREDENTIAL_APPLY | 41 | Consume a credential token in its bound process |
 
 ### Handle Table
 
@@ -152,13 +155,30 @@ the full operation and release it afterward; last-reference destructors always r
 outside the lock.
 
 User processes inherit handles 1–3 (console, VFS, system) with `HANDLE_RIGHT_ALL` at spawn time.
+Each ordinary spawn also delegates a write/transfer endpoint for its parent in
+slot 4. Kernel bootstrap processes create and register their own service endpoints;
+`authd` instead receives the private credential-mint authority in slot 4.
 Kernel handles: 1=console, 2=ramfs, 3=system. Additional handles registered dynamically
 for block devices (virtio-blk), FAT32 VFS, and ext4 VFS. Handle numbers vary based on
 probe order. `g_vfs_handles[]` tracks VFS handles for `task_spawn_ext`.
-Services registered in nameserver: `console`, `ramfs`, `system`, `fat32`, `ext4`.
+Services registered in nameserver include `console`, `ramfs`, `system`, `fat32`,
+`ext4`, and endpoint capabilities such as `auth`, `compositor`, and `tcpip`.
 
 User apps discover VFS handles via `sys_ns_lookup("ramfs")` / `sys_ns_lookup("fat32")` instead
 of hardcoding handle numbers.
+
+IPC call syscalls accept only typed endpoint capabilities with write rights; raw
+PIDs are return metadata, not ambient send authority. IPC rendezvous, reply, wait,
+and peer teardown share one IRQ-safe state lock. Server death completes outstanding
+sync and async calls with an error, and caller death removes any borrowed receive
+window before its backing frame can be reclaimed.
+
+Authentication is centralized in the kernel-spawned `authd`. The service reads a
+mode-0600 shadow file, verifies PBKDF2-HMAC-SHA256 records with constant-time digest
+comparison, and uses its non-transferable authority to mint one-shot credential
+tokens bound to the requesting PID. The authority is never nameserver-published or
+inherited by ordinary children. Non-root nameserver registrations are confined to
+`user.<uid>.*`; signal and process-inspection policy follows process credentials.
 
 ---
 

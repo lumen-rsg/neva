@@ -8,6 +8,7 @@
 #include "libneva.h"
 
 #define MAX_LINE 256
+#define PASSWORD_KDF_ITERATIONS 10000U
 
 // Find a line in file data matching the username at the start (before first ':')
 // Returns offset of the line start, or -1 if not found.
@@ -61,6 +62,7 @@ void main(int argc, char* argv[]) {
         neva_readline_mask(cur_pw, sizeof(cur_pw), '*');
         // TODO: verify current password against shadow
         // For simplicity, non-root password changes are not fully supported yet
+        neva_secure_clear(cur_pw, sizeof(cur_pw));
         neva_println("\npasswd: only root can change passwords currently");
         return;
     }
@@ -74,30 +76,39 @@ void main(int argc, char* argv[]) {
     char new_pw2[128];
     int pw2 = neva_readline_mask(new_pw2, sizeof(new_pw2), '*');
 
-    if (pw1 != pw2 || strcmp(new_pw, new_pw2) != 0) {
-        neva_println("\npasswd: passwords don't match");
+    if (pw1 <= 0 || pw1 != pw2 || strcmp(new_pw, new_pw2) != 0) {
+        neva_secure_clear(new_pw, sizeof(new_pw));
+        neva_secure_clear(new_pw2, sizeof(new_pw2));
+        neva_println(pw1 <= 0 ? "\npasswd: empty passwords are not allowed"
+                              : "\npasswd: passwords don't match");
         return;
     }
 
     // Generate salt
-    uint64_t rand_val = neva_random();
-    uint8_t salt_bytes[4];
-    salt_bytes[0] = (uint8_t)(rand_val);
-    salt_bytes[1] = (uint8_t)(rand_val >> 8);
-    salt_bytes[2] = (uint8_t)(rand_val >> 16);
-    salt_bytes[3] = (uint8_t)(rand_val >> 24);
-    char salt_hex[9];
-    bytes_to_hex(salt_bytes, 4, salt_hex);
+    uint64_t random_low = neva_random();
+    uint64_t random_high = neva_random();
+    uint8_t salt_bytes[16];
+    for (int i = 0; i < 8; i++) {
+        salt_bytes[i] = (uint8_t)(random_low >> (i * 8));
+        salt_bytes[i + 8] = (uint8_t)(random_high >> (i * 8));
+    }
+    char salt_hex[33];
+    bytes_to_hex(salt_bytes, sizeof(salt_bytes), salt_hex);
 
-    // Compute hash: SHA-256(salt + password)
-    Sha256Ctx ctx;
-    sha256_init(&ctx);
-    sha256_update(&ctx, salt_bytes, 4);
-    sha256_update(&ctx, (const uint8_t*)new_pw, (size_t)pw1);
     uint8_t hash[32];
-    sha256_final(&ctx, hash);
+    if (neva_pbkdf2_sha256((const uint8_t*)new_pw, (size_t)pw1,
+                            salt_bytes, sizeof(salt_bytes),
+                            PASSWORD_KDF_ITERATIONS, hash) < 0) {
+        neva_println("\npasswd: password KDF failed");
+        neva_secure_clear(new_pw, sizeof(new_pw));
+        neva_secure_clear(new_pw2, sizeof(new_pw2));
+        return;
+    }
+    neva_secure_clear(new_pw, sizeof(new_pw));
+    neva_secure_clear(new_pw2, sizeof(new_pw2));
     char hash_hex[65];
     bytes_to_hex(hash, 32, hash_hex);
+    neva_secure_clear(hash, sizeof(hash));
 
     // Read shadow file
     static char shadow_buf[2048];
@@ -134,8 +145,9 @@ void main(int argc, char* argv[]) {
     for (int i = 0; i < ulen; i++) new_line[npos++] = target_user[i];
     new_line[npos++] = ':';
 
-    // Write $salt$hash
-    new_line[npos++] = '$';
+    // Write $pbkdf2-sha256$iterations$salt$hash
+    const char* scheme = "$pbkdf2-sha256$10000$";
+    for (int i = 0; scheme[i]; i++) new_line[npos++] = scheme[i];
     for (int i = 0; salt_hex[i]; i++) new_line[npos++] = salt_hex[i];
     new_line[npos++] = '$';
     for (int i = 0; hash_hex[i]; i++) new_line[npos++] = hash_hex[i];
@@ -186,7 +198,13 @@ void main(int argc, char* argv[]) {
         neva_println("passwd: cannot create shadow file");
         return;
     }
-    sys_rpc(wh, FILE_RPC_WRITE, (uint64_t)new_shadow, (uint64_t)wp);
+    if (sys_rpc(wh, FILE_RPC_WRITE, (uint64_t)new_shadow, (uint64_t)wp)
+            != (uint64_t)wp
+        || sys_rpc(wh, FILE_RPC_CHMOD, 0600, 0) == (uint64_t)-1) {
+        sys_rpc(wh, FILE_RPC_CLOSE, 0, 0);
+        neva_println("\npasswd: failed to update shadow");
+        return;
+    }
     sys_rpc(wh, FILE_RPC_CLOSE, 0, 0); // close
 
     neva_println("\npasswd: password updated");

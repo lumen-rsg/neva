@@ -123,9 +123,6 @@ static CompInputEvent g_input_queues[MAX_SURFACES][MAX_INPUT_QUEUE];
 static uint32_t g_input_head[MAX_SURFACES];
 static uint32_t g_input_tail[MAX_SURFACES];
 
-// Nameserv PID
-static uint32_t g_nameserv_pid;
-
 // ============================================================================
 // WM Event Types
 // ============================================================================
@@ -957,8 +954,6 @@ static void handle_request(IpcMessage* msg) {
 // ============================================================================
 
 void main(void) {
-    uint32_t my_pid = sys_getpid();
-
     // 1. Discover fb0 and input0
     g_fb_handle = sys_ns_lookup("fb0");
     g_input_handle = sys_ns_lookup("input0");
@@ -990,22 +985,12 @@ void main(void) {
         sys_exit(1);
     }
 
-    // 4. Discover nameserv
-    g_nameserv_pid = 0;
-    for (uint32_t pid = 10; pid <= 20; pid++) {
-        if (pid == my_pid) continue;
-        uint64_t rc = sys_ipc_call_buf(pid, 3, "compositor", 10, 0, 0);
-        if (rc != (uint64_t)-1) {
-            g_nameserv_pid = pid;
-            break;
-        }
-    }
-
-    // Register in kernel nameserver
-    {
-        uint32_t console_h = sys_ns_lookup("console");
-        if (console_h != 0)
-            sys_ns_register("compositor", console_h, 0);
+    // 4. Publish only an endpoint capability, never a routable PID.
+    uint32_t endpoint = sys_ipc_endpoint_create();
+    if (endpoint == 0
+        || sys_ns_register("compositor", endpoint, HANDLE_RIGHT_WRITE) < 0) {
+        neva_print("compositord: endpoint registration failed\n");
+        sys_exit(1);
     }
 
     neva_print("compositord: ready\n");

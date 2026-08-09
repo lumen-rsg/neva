@@ -2,6 +2,22 @@
 #include "mmu.h"
 #include "pmm.h"
 #include "thread.h"
+#include "spinlock.h"
+
+static SpinLock g_ipc_rendezvous_lock = { 0 };
+
+uint64_t ipc_rendezvous_lock(void) {
+    return spinlock_acquire_irqsave(&g_ipc_rendezvous_lock);
+}
+
+void ipc_rendezvous_release(void) {
+    spinlock_release(&g_ipc_rendezvous_lock);
+}
+
+void ipc_rendezvous_unlock(uint64_t irq_state) {
+    ipc_rendezvous_release();
+    spinlock_irq_restore(irq_state);
+}
 
 uintptr_t ipc_buffer_allocate(void) {
     uintptr_t paddr = pmm_alloc_page();

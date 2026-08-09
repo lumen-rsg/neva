@@ -647,7 +647,7 @@ def main():
 
     # --- Pre-seed default config files ---
     passwd_content = b'root:x:0:0:root:/root:/bin/shell\n'
-    shadow_content = b'root::0:0:99999:7:::\n'
+    shadow_content = b'root:!:0:0:99999:7:::\n'
     group_content = b'root:x:0:\n'
 
     write_path('etc/passwd', passwd_content, mode=0o644, uid=0, gid=0)

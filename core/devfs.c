@@ -55,6 +55,7 @@ static uint64_t devfs_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
                 // Register a new handle for this object (each open gets
                 // its own handle, just like ramfs does)
                 uint32_t h = handle_register(obj);
+                object_release(obj);
                 return (uint64_t)h;
             }
         }

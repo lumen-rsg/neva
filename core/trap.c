@@ -18,6 +18,9 @@
 #include "process_image.h"
 #include "timekeeping.h"
 #include "ipc_buffer.h"
+#include "ipc_endpoint.h"
+#include "credential.h"
+#include "process_authority.h"
 
 #define SYSCALL_BINARY_NAME_MAX 64
 #define SYSCALL_SERVICE_NAME_MAX 32
@@ -259,10 +262,10 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         // IPC: Cross-process message passing (CALL / RECV / REPLY)
         // ====================================================================
 
-        case 8: { // IPC_CALL(target_pid, method, arg0, arg1, transfer_handle[, buf_len])
+        case 8: { // IPC_CALL(endpoint, method, arg0, arg1, transfer_handle[, buf_len])
             NevaThread* caller = scheduler_current_thread();
-            uint32_t target_pid = (uint32_t)frame->x[0];
-            NevaThread* target = scheduler_find_by_pid(target_pid);
+            NevaThread* target = ipc_endpoint_resolve(
+                caller, (neva_handle_t)frame->x[0]);
 
             if (!target || target->state >= THREAD_DYING) {
                 frame->x[0] = (uint64_t)-1;
@@ -303,13 +306,24 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 }
             }
 
+            // Serialize caller commit with receiver scan-and-block so two CPUs
+            // cannot both miss the rendezvous.
+            uint64_t ipc_irq_state = ipc_rendezvous_lock();
+            if (target->state >= THREAD_DYING) {
+                ipc_rendezvous_unlock(ipc_irq_state);
+                ipc_buffer_release(buf_paddr);
+                scheduler_thread_release(target);
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+
             // Commit IPC state only after all fallible validation and copying.
             caller->ipc_msg.method = (uint32_t)frame->x[1];
             caller->ipc_msg.arg0 = frame->x[2];
             caller->ipc_msg.arg1 = frame->x[3];
             caller->ipc_msg.arg2 = buf_len;
             caller->ipc_msg.caller = NULL;
-            caller->ipc_peer = target_pid;
+            caller->ipc_peer = target->id;
             caller->ipc_buf_paddr = buf_paddr;
             caller->ipc_buf_len = buf_len;
             // Read-only buffers are input-only. Writable buffers are copied
@@ -319,6 +333,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 && user_range_accessible(caller->address_space, buf_va, buf_len, 1)
                     ? buf_va : 0;
             caller->ipc_transfer_handle = transfer_h;
+            caller->state = THREAD_BLOCKED;
+            caller->ipc_state = IPC_CALLING;
 
             if (target->state == THREAD_BLOCKED && target->ipc_state == IPC_RECEIVING) {
                 // Target is already waiting — deliver immediately
@@ -343,6 +359,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     ipc_buffer_cleanup_thread(caller);
                     scheduler_thread_release(target);
                     frame->x[0] = (uint64_t)-1;
+                    ipc_rendezvous_unlock(ipc_irq_state);
                     break;
                 }
 
@@ -358,9 +375,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 scheduler_unblock(target);
             }
 
-            // Block caller (waiting for REPLY)
-            caller->state = THREAD_BLOCKED;
-            caller->ipc_state = IPC_CALLING;
+            ipc_rendezvous_unlock(ipc_irq_state);
             scheduler_thread_release(target);
 
             // Switch to next runnable thread
@@ -369,6 +384,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
         case 9: { // IPC_RECV() — block until a message arrives
             NevaThread* receiver = scheduler_current_thread();
+            uint64_t ipc_irq_state = ipc_rendezvous_lock();
 
             // Check if any thread is blocked CALLING to us (synchronous)
             NevaThread* sender = NULL;
@@ -427,6 +443,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                         frame->x[0] = (uint64_t)-1;
                         frame->x[5] = 0;
                         scheduler_thread_release(sender);
+                        ipc_rendezvous_unlock(ipc_irq_state);
                         break;
                     }
                 } else {
@@ -462,6 +479,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                         frame->x[0] = (uint64_t)-1;
                         frame->x[5] = 0;
                         scheduler_thread_release(async_sender);
+                        ipc_rendezvous_unlock(ipc_irq_state);
                         break;
                     }
                     frame->x[5] = slot->buf_len;
@@ -477,9 +495,11 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 // No sender waiting — block until one arrives
                 receiver->state = THREAD_BLOCKED;
                 receiver->ipc_state = IPC_RECEIVING;
+                ipc_rendezvous_unlock(ipc_irq_state);
                 return scheduler_switch((uint64_t)frame);
             }
             scheduler_thread_release(sender ? sender : async_sender);
+            ipc_rendezvous_unlock(ipc_irq_state);
             break;
         }
 
@@ -487,16 +507,23 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             NevaThread* replier = scheduler_current_thread();
             uint64_t retval = frame->x[0];
             neva_handle_t reply_handle = (neva_handle_t)frame->x[1];
+            uint64_t ipc_irq_state = ipc_rendezvous_lock();
 
             if (replier->ipc_peer == 0) {
                 frame->x[0] = (uint64_t)-1;
+                ipc_rendezvous_unlock(ipc_irq_state);
                 break;
             }
 
             // Find the caller we're replying to
             NevaThread* caller = scheduler_find_by_pid(replier->ipc_peer);
             if (!caller) {
+                ipc_window_unmap(replier);
+                replier->ipc_peer = 0;
+                replier->ipc_state = IPC_NONE;
+                replier->ipc_recv_async = 0;
                 frame->x[0] = (uint64_t)-1;
+                ipc_rendezvous_unlock(ipc_irq_state);
                 break;
             }
 
@@ -576,6 +603,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 if (!was_async) {
                     frame->x[0] = (uint64_t)-1;
                     scheduler_thread_release(caller);
+                    ipc_rendezvous_unlock(ipc_irq_state);
                     break;
                 }
             }
@@ -586,6 +614,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             replier->ipc_recv_async = 0;
             frame->x[0] = 0;
             scheduler_thread_release(caller);
+            ipc_rendezvous_unlock(ipc_irq_state);
             break;
         }
 
@@ -600,7 +629,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             uint32_t rights = (uint32_t)frame->x[2];
 
             if (copy_syscall_string(current, (uintptr_t)frame->x[0], name,
-                                    sizeof(name)) < 0) {
+                                    sizeof(name)) < 0
+                || !process_may_register_name(current, name)) {
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
@@ -639,6 +669,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
             // Register the found object in caller's handle table
             neva_handle_t h = process_handle_register(current, obj, rights);
+            object_release(obj);
             frame->x[0] = h;
             break;
         }
@@ -702,6 +733,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         }
 
         case 16: { // KILL(pid, sig)
+            NevaThread* current = scheduler_current_thread();
             uint32_t target_pid = (uint32_t)frame->x[0];
             int sig = (int)frame->x[1];
 
@@ -712,6 +744,15 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
             NevaThread* target = scheduler_find_by_pid(target_pid);
             if (!target || target->state >= THREAD_DYING) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+
+            // Match the POSIX ownership boundary: root may signal any process;
+            // otherwise the effective sender UID must match a real, effective,
+            // or saved target UID. Self-signals are always authorized.
+            if (!process_may_signal(current, target)) {
+                scheduler_thread_release(target);
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
@@ -997,10 +1038,10 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         // Async IPC: non-blocking send + wait for reply
         // ====================================================================
 
-        case 19: { // IPC_ASYNC_CALL(target_pid, method, arg0, arg1, transfer_handle[, buf_len])
+        case 19: { // IPC_ASYNC_CALL(endpoint, method, arg0, arg1, transfer_handle[, buf_len])
             NevaThread* caller = scheduler_current_thread();
-            uint32_t target_pid = (uint32_t)frame->x[0];
-            NevaThread* target = scheduler_find_by_pid(target_pid);
+            NevaThread* target = ipc_endpoint_resolve(
+                caller, (neva_handle_t)frame->x[0]);
 
             if (!target || target->state >= THREAD_DYING) {
                 frame->x[0] = (uint64_t)-1;
@@ -1054,9 +1095,18 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 }
             }
 
+            uint64_t ipc_irq_state = ipc_rendezvous_lock();
+            if (target->state >= THREAD_DYING) {
+                ipc_rendezvous_unlock(ipc_irq_state);
+                ipc_buffer_release(buf_paddr);
+                scheduler_thread_release(target);
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+
             // Commit the slot only after validation succeeds.
             AsyncIpcSlot* slot = &caller->async_slots[slot_idx];
-            slot->target_pid = target_pid;
+            slot->target_pid = target->id;
             slot->msg.method = (uint32_t)frame->x[1];
             slot->msg.arg0 = frame->x[2];
             slot->msg.arg1 = frame->x[3];
@@ -1096,6 +1146,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                         caller->async_count--;
                         scheduler_thread_release(target);
                         frame->x[0] = (uint64_t)-1;
+                        ipc_rendezvous_unlock(ipc_irq_state);
                         break;
                     }
                     target_frame->x[5] = slot->buf_len;
@@ -1112,12 +1163,14 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             // Return slot index — caller continues executing
             frame->x[0] = (uint64_t)slot_idx;
             scheduler_thread_release(target);
+            ipc_rendezvous_unlock(ipc_irq_state);
             break;
         }
 
         case 20: { // IPC_WAIT(slot_id_or_neg1)
             NevaThread* waiter = scheduler_current_thread();
             uint64_t slot_param = frame->x[0];
+            uint64_t ipc_irq_state = ipc_rendezvous_lock();
 
             if (slot_param == (uint64_t)-1) {
                 // Wait for any completed async slot
@@ -1139,12 +1192,13 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 waiter->state = THREAD_BLOCKED;
                 waiter->ipc_state = IPC_ASYNC_WAITING;
                 waiter->ipc_wait_slot = 0xFF;
+                ipc_rendezvous_unlock(ipc_irq_state);
                 return scheduler_switch((uint64_t)frame);
             } else {
                 int s = (int)slot_param;
                 if (s < 0 || s >= IPC_ASYNC_SLOTS || waiter->async_slots[s].target_pid == 0) {
                     frame->x[0] = (uint64_t)-1;
-                    break;
+                    goto ipc_wait_done;
                 }
                 if (waiter->async_slots[s].completed) {
                     uint64_t ret = waiter->async_slots[s].retval;
@@ -1159,10 +1213,12 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     waiter->state = THREAD_BLOCKED;
                     waiter->ipc_state = IPC_ASYNC_WAITING;
                     waiter->ipc_wait_slot = (uint8_t)s;
+                    ipc_rendezvous_unlock(ipc_irq_state);
                     return scheduler_switch((uint64_t)frame);
                 }
             }
             ipc_wait_done:
+            ipc_rendezvous_unlock(ipc_irq_state);
             break;
         }
 
@@ -1184,6 +1240,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
         case 22: { // IPC_POLL() — non-blocking IPC receive
             NevaThread* receiver = scheduler_current_thread();
+            uint64_t ipc_irq_state = ipc_rendezvous_lock();
 
             // Check if any thread is blocked CALLING to us (synchronous)
             NevaThread* sender = NULL;
@@ -1241,6 +1298,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                         frame->x[0] = (uint64_t)-1;
                         frame->x[5] = 0;
                         scheduler_thread_release(sender);
+                        ipc_rendezvous_unlock(ipc_irq_state);
                         break;
                     }
                     frame->x[5] = sender->ipc_buf_len;
@@ -1276,6 +1334,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                         frame->x[0] = (uint64_t)-1;
                         frame->x[5] = 0;
                         scheduler_thread_release(async_sender);
+                        ipc_rendezvous_unlock(ipc_irq_state);
                         break;
                     }
                     frame->x[5] = slot->buf_len;
@@ -1297,6 +1356,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 frame->x[5] = 0;
             }
             scheduler_thread_release(sender ? sender : async_sender);
+            ipc_rendezvous_unlock(ipc_irq_state);
             break;
         }
 
@@ -1316,18 +1376,11 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 25: { // SETUID(uid) — POSIX rules
+        case 25: { // SETUID(uid) — no ambient credential elevation
             NevaThread* current = scheduler_current_thread();
             uint16_t new_uid = (uint16_t)frame->x[0];
-            if (current->euid == 0) {
-                // Root: set all three
-                current->uid = new_uid;
-                current->euid = new_uid;
-                current->suid = new_uid;
-                frame->x[0] = 0;
-            } else if (new_uid == current->uid || new_uid == current->euid
+            if (new_uid == current->uid || new_uid == current->euid
                        || new_uid == current->suid) {
-                // Non-root: can only set euid to one of the saved values
                 current->euid = new_uid;
                 frame->x[0] = 0;
             } else {
@@ -1336,15 +1389,10 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 26: { // SETGID(gid) — POSIX rules
+        case 26: { // SETGID(gid) — no ambient credential elevation
             NevaThread* current = scheduler_current_thread();
             uint16_t new_gid = (uint16_t)frame->x[0];
-            if (current->egid == 0) {
-                current->gid = new_gid;
-                current->egid = new_gid;
-                current->sgid = new_gid;
-                frame->x[0] = 0;
-            } else if (new_gid == current->gid || new_gid == current->egid
+            if (new_gid == current->gid || new_gid == current->egid
                        || new_gid == current->sgid) {
                 current->egid = new_gid;
                 frame->x[0] = 0;
@@ -1369,7 +1417,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         case 29: { // SETEUID(euid)
             NevaThread* current = scheduler_current_thread();
             uint16_t new_euid = (uint16_t)frame->x[0];
-            if (current->euid == 0 || new_euid == current->uid
+            if (new_euid == current->uid || new_euid == current->euid
                 || new_euid == current->suid) {
                 current->euid = new_euid;
                 frame->x[0] = 0;
@@ -1382,7 +1430,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         case 30: { // SETEGID(egid)
             NevaThread* current = scheduler_current_thread();
             uint16_t new_egid = (uint16_t)frame->x[0];
-            if (current->egid == 0 || new_egid == current->gid
+            if (new_egid == current->gid || new_egid == current->egid
                 || new_egid == current->sgid) {
                 current->egid = new_egid;
                 frame->x[0] = 0;
@@ -1412,31 +1460,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 32: { // SETGROUPS(buf, count) — root only
-            NevaThread* current = scheduler_current_thread();
-            if (current->euid != 0) {
-                frame->x[0] = (uint64_t)-1;
-                break;
-            }
-            uint64_t count = frame->x[1];
-            if (count > 16) {
-                frame->x[0] = (uint64_t)-1;
-                break;
-            }
-
-            uint16_t groups[16];
-            if (count > 0
-                && copy_from_user(current->address_space, groups,
-                                  (uintptr_t)frame->x[0],
-                                  (size_t)count * sizeof(uint16_t)) < 0) {
-                frame->x[0] = (uint64_t)-1;
-                break;
-            }
-            for (uint64_t i = 0; i < count; i++) {
-                current->groups[i] = groups[i];
-            }
-            current->ngroups = (uint8_t)count;
-            frame->x[0] = 0;
+        case 32: { // SETGROUPS — credential tokens own group transitions
+            frame->x[0] = (uint64_t)-1;
             break;
         }
 
@@ -1553,6 +1578,72 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             NevaThread* current = scheduler_current_thread();
             frame->x[0] = (uint64_t)process_handle_release(
                 current, (neva_handle_t)frame->x[0]);
+            break;
+        }
+
+        case 39: { // IPC_ENDPOINT_CREATE — endpoint for the calling process
+            NevaThread* current = scheduler_current_thread();
+            NevaObject* endpoint = ipc_endpoint_create(current->id);
+            if (!endpoint) {
+                frame->x[0] = NEVA_INVALID_HANDLE;
+                break;
+            }
+            neva_handle_t handle = process_handle_register(
+                current, endpoint, HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
+            if (handle == NEVA_INVALID_HANDLE) {
+                endpoint->vtable->destroy(endpoint);
+            }
+            frame->x[0] = handle;
+            break;
+        }
+
+        case 40: { // CREDENTIAL_MINT(authority, target_pid, uid_gid)
+            NevaThread* current = scheduler_current_thread();
+            NevaObject* authority = process_handle_acquire_typed(
+                current, (neva_handle_t)frame->x[0], HANDLE_RIGHT_WRITE,
+                NEVA_OBJECT_CREDENTIAL_AUTHORITY, NULL);
+            if (!authority) {
+                frame->x[0] = NEVA_INVALID_HANDLE;
+                break;
+            }
+            object_release(authority);
+
+            uint32_t target_pid = (uint32_t)frame->x[1];
+            NevaThread* target = scheduler_find_by_pid(target_pid);
+            if (!target) {
+                frame->x[0] = NEVA_INVALID_HANDLE;
+                break;
+            }
+            scheduler_thread_release(target);
+
+            uint64_t packed = frame->x[2];
+            NevaObject* token = credential_mint(
+                target_pid, (uint16_t)(packed >> 16), (uint16_t)packed);
+            if (!token) {
+                frame->x[0] = NEVA_INVALID_HANDLE;
+                break;
+            }
+            neva_handle_t handle = process_handle_register(
+                current, token, HANDLE_RIGHT_READ | HANDLE_RIGHT_TRANSFER);
+            if (handle == NEVA_INVALID_HANDLE) token->vtable->destroy(token);
+            frame->x[0] = handle;
+            break;
+        }
+
+        case 41: { // CREDENTIAL_APPLY(token)
+            NevaThread* current = scheduler_current_thread();
+            neva_handle_t token_handle = (neva_handle_t)frame->x[0];
+            NevaObject* token = process_handle_acquire_typed(
+                current, token_handle, HANDLE_RIGHT_READ,
+                NEVA_OBJECT_CREDENTIAL, NULL);
+            if (!token) {
+                frame->x[0] = (uint64_t)-1;
+                break;
+            }
+            int result = credential_apply(current, token);
+            object_release(token);
+            if (result == 0) process_handle_release(current, token_handle);
+            frame->x[0] = (uint64_t)result;
             break;
         }
 

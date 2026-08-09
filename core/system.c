@@ -10,6 +10,7 @@
 #include "debug.h"
 #include "system.h"
 #include "user_access.h"
+#include "process_authority.h"
 #include <stdint.h>
 
 // Process info entry: 24 bytes
@@ -37,6 +38,8 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
         return scheduler_uptime_ms();
     }
     if (msg->method == SYSTEM_RPC_PROC_LIST) {
+        NevaThread* caller = msg->caller;
+        if (!caller) return (uint64_t)-1;
         uintptr_t user_buf = (uintptr_t)msg->arg0;
         size_t buf_size = (size_t)msg->arg1;
         if (buf_size < sizeof(ProcInfoEntry)) return 0;
@@ -49,6 +52,10 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
         for (int i = 0; i < 32 && (size_t)count < max_entries; i++) {
             NevaThread* t = scheduler_get_thread(i);
             if (!t) continue;
+            if (!process_may_inspect(caller, t)) {
+                scheduler_thread_release(t);
+                continue;
+            }
 
             ProcInfoEntry* entry = &entries[count];
             entry->pid = t->id;

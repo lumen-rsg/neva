@@ -104,7 +104,7 @@ NevaObject* ns_lookup(const char* name, uint32_t* rights_out) {
         }
         if (match) {
             if (rights_out) *rights_out = services[i].rights;
-            NevaObject* obj = services[i].obj;
+            NevaObject* obj = object_acquire(services[i].obj);
             spinlock_release(&service_lock);
             spinlock_irq_restore(irq_state);
             return obj;
@@ -113,4 +113,25 @@ NevaObject* ns_lookup(const char* name, uint32_t* rights_out) {
     spinlock_release(&service_lock);
     spinlock_irq_restore(irq_state);
     return NULL;
+}
+
+void ns_unregister_owner(uint32_t owner_pid) {
+    if (owner_pid == 0) return;
+
+    NevaObject* released[MAX_SERVICES] = { 0 };
+    int release_count = 0;
+    uint64_t irq_state = spinlock_acquire_irqsave(&service_lock);
+    for (int i = 0; i < MAX_SERVICES; i++) {
+        if (!services[i].active || services[i].owner_pid != owner_pid) continue;
+        released[release_count++] = services[i].obj;
+        services[i].obj = NULL;
+        services[i].rights = 0;
+        services[i].owner_pid = 0;
+        services[i].active = 0;
+        service_count--;
+    }
+    spinlock_release(&service_lock);
+    spinlock_irq_restore(irq_state);
+
+    for (int i = 0; i < release_count; i++) object_release(released[i]);
 }

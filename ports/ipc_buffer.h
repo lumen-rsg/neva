@@ -17,3 +17,8 @@ void ipc_window_unmap(struct NevaThread* receiver);
 // Release all IPC pages and receive mappings owned by a process. Safe to call
 // repeatedly during failed exec, exit, and deferred reaping.
 void ipc_buffer_cleanup_thread(struct NevaThread* thread);
+
+// Serialize the rendezvous check-and-block transition across CPUs.
+uint64_t ipc_rendezvous_lock(void);
+void ipc_rendezvous_release(void);
+void ipc_rendezvous_unlock(uint64_t irq_state);

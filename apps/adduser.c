@@ -128,14 +128,21 @@ void main(int argc, char* argv[]) {
         return;
     }
 
-    // Append to shadow (no password)
+    // New accounts are locked until an administrator sets a password.
     int slp = 0;
     char sline[128];
     for (int i = 0; username[i]; i++) sline[slp++] = username[i];
-    const char* shadow_rest = "::0:0:99999:7:::\n";
+    const char* shadow_rest = ":!:0:0:99999:7:::\n";
     for (int i = 0; shadow_rest[i]; i++) sline[slp++] = shadow_rest[i];
     sline[slp] = '\0';
-    file_append(vfs_h, "/etc/shadow", sline, slp);
+    if (file_append(vfs_h, "/etc/shadow", sline, slp) == 0) {
+        uint32_t shadow = (uint32_t)sys_rpc(
+            vfs_h, VFS_RPC_OPEN, (uint64_t)"/etc/shadow", 0);
+        if (shadow != 0) {
+            sys_rpc(shadow, FILE_RPC_CHMOD, 0600, 0);
+            sys_rpc(shadow, FILE_RPC_CLOSE, 0, 0);
+        }
+    }
 
     // Append to group
     int glp = 0;
