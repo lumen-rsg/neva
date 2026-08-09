@@ -156,3 +156,18 @@ credential_test = executable(
     install: false,
 )
 test('credential', credential_test, suite: 'host')
+
+logging_test = executable(
+    'logging_test',
+    files(
+        '../../core/kmsg.c',
+        '../../core/spinlock.c',
+        'logging_test.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST'],
+    include_directories: host_include_dirs,
+    dependencies: thread_dependency,
+    install: false,
+)
+test('logging', logging_test, suite: 'host')

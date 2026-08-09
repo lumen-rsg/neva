@@ -5,6 +5,7 @@ SECTIONS
     . = 0x40000000;
 
     .text : {
+        __text_start = .;
         KEEP(*(.text.boot))
         *(.text .text.*)
     }

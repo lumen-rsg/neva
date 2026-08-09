@@ -14,7 +14,7 @@ typedef enum {
     SYSTEM_RPC_UPTIME     = 2,  // returns milliseconds since boot
     SYSTEM_RPC_PROC_LIST  = 3,  // arg0=buf, arg1=size -> count of ProcInfoEntry
     SYSTEM_RPC_MEM_INFO   = 4,  // arg0=uint64_t[4] out -> {heap_used, heap_size, pmm_free, pmm_total}
-    SYSTEM_RPC_KBD_DEBUG  = 5,  // arg0=uint64_t[20] out -> debug diagnostics
+    SYSTEM_RPC_INPUT_STATS = 5, // arg0=uint64_t[8] out -> pointer-free input counters
     SYSTEM_RPC_RANDOM     = 6,  // returns prng_next()
 } SystemRpc;
 

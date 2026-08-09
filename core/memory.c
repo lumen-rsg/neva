@@ -159,10 +159,7 @@ void kmalloc_init_dynamic(void) {
     heap_regions[slot].pmm_order = order;
     heap_region_count++;
 
-    LOG_INFO_U("kmalloc: dynamic heap ", (uint32_t)heap_regions[slot].size);
-    LOG_INFO0(" bytes at ");
-    LOG_INFO_X("", (uint32_t)(uintptr_t)heap_regions[slot].base);
-    LOG_INFO0("\n");
+    LOG_INFO_U("kmalloc: dynamic heap bytes=", heap_regions[slot].size);
 
     // Self-test: verify the PMM pages are writable
     {
@@ -300,9 +297,7 @@ void* kmalloc(size_t size) {
 
     spinlock_release(&g_heap_lock);
     spinlock_irq_restore(flags);
-    LOG_WARN0("kmalloc(");
-    LOG_WARN_U("", size);
-    LOG_WARN0(") failed — heap exhausted.\n");
+    LOG_WARN_U("kmalloc failed, heap exhausted, bytes=", size);
     return NULL;
 
 corrupt:

@@ -36,6 +36,7 @@ kernel_base_c_args = [
     '-Werror',
     '-g',
     '-fstack-protector-strong',
+    '-fno-omit-frame-pointer',
 ]
 kernel_c_args = kernel_base_c_args + [
     '-DLOG_LEVEL=' + get_option('kernel_log_level').to_string(),
@@ -100,6 +101,7 @@ kernel_sources = files(
     'core/process_authority.c',
     'core/prng.c',
     'core/kmsg.c',
+    'core/panic.c',
     'core/kmsg_file.c',
     'core/devfs.c',
     'core/procfs.c',
@@ -144,6 +146,19 @@ fault_access_kernel = executable(
     name_suffix: 'elf',
     include_directories: kernel_include_dirs,
     c_args: kernel_c_args + ['-DNEVA_FAULT_ACCESS_SELF_TEST'],
+    link_args: kernel_link_args,
+    link_depends: files('linker.ld'),
+    build_by_default: false,
+    install: false,
+)
+
+panic_kernel = executable(
+    'neva-panic',
+    kernel_sources,
+    name_prefix: '',
+    name_suffix: 'elf',
+    include_directories: kernel_include_dirs,
+    c_args: kernel_c_args + ['-DNEVA_PANIC_SELF_TEST'],
     link_args: kernel_link_args,
     link_depends: files('linker.ld'),
     build_by_default: false,
@@ -242,6 +257,15 @@ if qemu.found()
             fault_access_kernel,
         ],
         depends: fault_access_kernel,
+    )
+    run_target(
+        'panic-test',
+        command: [
+            python,
+            files('tools/run_panic_test.py'),
+            panic_kernel,
+        ],
+        depends: panic_kernel,
     )
     run_target(
         'fs-corruption-test',

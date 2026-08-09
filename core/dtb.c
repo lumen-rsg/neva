@@ -342,9 +342,6 @@ int dtb_parse(uintptr_t dtb_base, DtbInfo* info) {
         }
     }
 
-    LOG_INFO_U("DTB: UART=", info->uart_base);
-    LOG_INFO_U("DTB: GICD=", info->gicd_base);
-    LOG_INFO_U("DTB: RAM base=", info->ram_base);
     LOG_INFO_U("DTB: RAM size=", info->ram_size);
     LOG_INFO_U("DTB: virtio count=", info->virtio_mmio_count);
     LOG_INFO_U("DTB: cpu_count=", info->cpu_count);

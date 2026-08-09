@@ -85,7 +85,8 @@
 #define SYSTEM_RPC_UPTIME      2  // returns milliseconds since boot
 #define SYSTEM_RPC_PROC_LIST   3  // arg0 = buf, arg1 = size -> count
 #define SYSTEM_RPC_MEM_INFO    4  // arg0 = uint64_t[4] out
-#define SYSTEM_RPC_KBD_DEBUG   5  // arg0 = uint64_t[20] out -> debug diagnostics
+#define SYSTEM_RPC_INPUT_STATS 5  // arg0 = uint64_t[8] out -> pointer-free input counters
+#define SYSTEM_INPUT_STATS_WORDS 8
 #define SYSTEM_RPC_RANDOM      6  // returns prng_next()
 
 // Framebuffer device RPC methods (ports/fb.h)

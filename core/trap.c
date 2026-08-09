@@ -21,6 +21,7 @@
 #include "ipc_endpoint.h"
 #include "credential.h"
 #include "process_authority.h"
+#include "panic.h"
 
 #define SYSCALL_BINARY_NAME_MAX 64
 #define SYSCALL_SERVICE_NAME_MAX 32
@@ -75,6 +76,14 @@ static void destroy_process_address_space(AddressSpace* as) {
     kfree(as);
 }
 
+[[noreturn]] void handle_unhandled_trap(TrapFrame* frame) {
+    uint64_t esr;
+    uint64_t far;
+    __asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
+    __asm__ volatile("mrs %0, far_el1" : "=r"(far));
+    panic_from_trap("unhandled-exception", frame, esr, far);
+}
+
 uint64_t handle_sync_trap(TrapFrame* frame) {
     uint64_t esr;
     __asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
@@ -100,19 +109,9 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         uint64_t spsr = frame->spsr_el1;
         uint64_t el = spsr & 0xF;  // M[3:0]: 0=EL0t, 4=EL1t, 5=EL1h
         if (el == 4 || el == 5) {
-            // EL1 synchronous fault — kernel panic
-            LOG_ERROR0("PANIC: EL1 fault!\n");
-            LOG_ERROR_X("  ESR=", esr);
-            LOG_ERROR_X("  ELR=", frame->elr_el1);
-            LOG_ERROR_X("  SPSR=", spsr);
-            LOG_ERROR_U("  EC=", exception_class);
-            {
-                uint64_t _far;
-                __asm__ volatile("mrs %0, far_el1" : "=r"(_far));
-                LOG_ERROR_X("  FAR=", _far);
-            }
-            LOG_ERROR0("\n  Halting.\n");
-            while (1) __asm__ volatile("wfe");
+            uint64_t far;
+            __asm__ volatile("mrs %0, far_el1" : "=r"(far));
+            panic_from_trap("el1-sync-fault", frame, esr, far);
         }
     }
 
@@ -1669,11 +1668,9 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         }
 
         // No handler — kill the faulting thread
-        LOG_ERROR0("Thread fault");
+        LOG_ERROR0("Thread fault\n");
         LOG_ERROR_X("  ESR=", esr);
-        LOG_ERROR_X("  ELR=", frame->elr_el1);
         LOG_ERROR_X("  EC=", (esr >> 26) & 0x3F);
-        LOG_ERROR_X("  spsr=", frame->spsr_el1);
 
         scheduler_kill_current(1);
     }

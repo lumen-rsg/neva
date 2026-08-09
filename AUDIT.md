@@ -437,11 +437,33 @@ Progress:
   exact IPC-buffer lifetime, process lifecycle accounting, and SMP rendezvous
   stress.
 
-### [ ] P1.7 Make logging and diagnostics memory-safe
+### [x] P1.7 Make logging and diagnostics memory-safe
 
 - NUL-terminate formatted log prefixes and serialize complete console records.
 - Remove raw kernel/device pointer disclosure from production interfaces.
 - Add structured panic records, register/backtrace capture, and per-CPU logs.
+
+Progress:
+
+- [x] Logging now builds one bounded NUL-terminated timestamp/CPU/message record
+  and serializes that exact byte sequence across the console, global kmsg ring,
+  and a 4 KiB ring for the originating CPU. A four-thread host regression
+  verifies that records are not torn or merged and that every CPU-local stream
+  contains only its own complete records.
+- [x] Replaced the public keyboard-debug RPC and its byte-offset driver-struct
+  reads with a stable eight-counter input-statistics contract. Production kmsg,
+  boot, allocator, DTB, input, and user-fault output no longer publishes kernel,
+  physical, or MMIO addresses; panic output reports kernel text offsets only.
+- [x] EL1 synchronous faults, unhandled exception vectors, assertions, and stack
+  protector failures now retain versioned per-CPU panic records with reason,
+  syndrome, complete TrapFrame register state, and bounded frame-pointer
+  backtraces. The kernel is built with frame pointers, and the panic-injection
+  QEMU target verifies 31-register capture, a three-frame backtrace, record
+  completion, and absence of absolute crash addresses.
+- [x] The strict cross-build and all 13 host suites pass. QEMU passes 39 checks
+  at 1 vCPU, 42 at 4 vCPUs, and two consecutive 46-check runs at 8 vCPUs after
+  the final logging changes, including hostile System output pointers, process
+  lifecycle accounting, and SMP stress.
 
 ### [ ] P1.8 Reproducible build and trustworthy tests
 

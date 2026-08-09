@@ -344,8 +344,7 @@ void pmm_init(uintptr_t ram_base, size_t ram_size, uintptr_t kernel_end) {
     LOG_INFO_U("  Total pages: ", total_pages);
     LOG_INFO_U("  Free pages:  ", free_pages);
     LOG_INFO_U("  Reserved:    ", first_managed_page);
-    LOG_INFO_U("  Free memory: ", free_pages * PAGE_SIZE);
-    LOG_INFO0(" bytes\n");
+    LOG_INFO_U("  Free memory bytes: ", free_pages * PAGE_SIZE);
 }
 
 uintptr_t pmm_alloc_page(void) {

@@ -113,7 +113,7 @@ void main(void) {
     }
 
     uint64_t process_entries[96] = { 0 };
-    uint64_t debug_info[20] = { 0 };
+    uint64_t input_stats[SYSTEM_INPUT_STATS_WORDS] = { 0 };
     if (sys_rpc(3, SYSTEM_RPC_PROC_LIST,
                 (uint64_t)(uintptr_t)process_entries,
                 sizeof(process_entries)) == (uint64_t)-1
@@ -121,13 +121,19 @@ void main(void) {
                    (uint64_t)(uintptr_t)unmapped, 24) != (uint64_t)-1
         || sys_rpc(3, SYSTEM_RPC_PROC_LIST,
                    (uint64_t)(uintptr_t)g_read_only_output, 24) != (uint64_t)-1
-        || sys_rpc(3, SYSTEM_RPC_KBD_DEBUG,
-                   (uint64_t)(uintptr_t)debug_info, 0) != 20
-        || sys_rpc(3, SYSTEM_RPC_KBD_DEBUG,
+        || sys_rpc(3, SYSTEM_RPC_INPUT_STATS,
+                   (uint64_t)(uintptr_t)input_stats, 0) != SYSTEM_INPUT_STATS_WORDS
+        || sys_rpc(3, SYSTEM_RPC_INPUT_STATS,
                    (uint64_t)(uintptr_t)unmapped, 0) != (uint64_t)-1
-        || sys_rpc(3, SYSTEM_RPC_KBD_DEBUG,
+        || sys_rpc(3, SYSTEM_RPC_INPUT_STATS,
                    (uint64_t)(uintptr_t)g_read_only_output, 0) != (uint64_t)-1) {
         neva_println("USER_ACCESS_TEST: FAIL System RPC output boundary");
+        failed++;
+    }
+    if (input_stats[2] > 32 || input_stats[3] > 255
+        || (input_stats[2] != 0 && input_stats[4] >= 32)
+        || input_stats[7] > 1) {
+        neva_println("USER_ACCESS_TEST: FAIL input statistics disclosed invalid state");
         failed++;
     }
 

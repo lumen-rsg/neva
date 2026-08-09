@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include "console.h"
+#include "panic.h"
 
 // ============================================================================
 // Kernel Debug & Logging Infrastructure
@@ -136,21 +137,7 @@ static inline void _log_output_s(int level, const char* prefix_tag,
 #define KASSERT(expr, msg)                                                  \
     do {                                                                    \
         if (!(expr)) {                                                      \
-            if (g_console) {                                                \
-                console_print(g_console,                                    \
-                    "[Kernel] ASSERTION FAILED: " msg "\n");                \
-                console_print(g_console, "  at ");                          \
-                console_print(g_console, __FILE__);                         \
-                console_print(g_console, ":");                              \
-                char _la_buf[12];                                           \
-                int _la_len = fmt_uint_to_buf(_la_buf,                      \
-                    (uint64_t)__LINE__);                                    \
-                _la_buf[_la_len] = '\0';                                    \
-                console_print(g_console, _la_buf);                          \
-                console_print(g_console,                                    \
-                    "\n  Expression: " #expr "\n");                          \
-            }                                                               \
-            while (1) __asm__ volatile("wfe");                              \
+            panic_assert(#expr, __FILE__, (uint32_t)__LINE__, msg);         \
         }                                                                   \
     } while (0)
 

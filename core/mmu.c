@@ -880,8 +880,7 @@ void mmu_init(uintptr_t ram_base, size_t ram_size) {
     mmu_identity_map(&kernel_as, 0x0A000000UL, 0x0A004000UL, PTE_DEVICE);
 
     LOG_INFO0("MMU: Kernel page tables created.\n");
-    LOG_INFO_U("  RAM identity-mapped: ", ram_size);
-    LOG_INFO0(" bytes\n");
+    LOG_INFO_U("  RAM identity-mapped bytes: ", ram_size);
 
     // Enable the MMU
     mmu_enable(&kernel_as);

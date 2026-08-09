@@ -132,163 +132,29 @@ void main(void) {
             }
         }
         else if (strcmp(tokens[0], "kbdstat") == 0) {
-            uint64_t info[20];
-            sys_rpc(3, SYSTEM_RPC_KBD_DEBUG, (uint64_t)info, 0);
+            uint64_t info[SYSTEM_INPUT_STATS_WORDS] = { 0 };
+            uint64_t count = sys_rpc(3, SYSTEM_RPC_INPUT_STATS,
+                                     (uint64_t)info, 0);
+            if (count != SYSTEM_INPUT_STATS_WORDS) {
+                neva_println("input statistics unavailable");
+                continue;
+            }
             neva_print("irq=");
             neva_print_int(info[0]);
             neva_print(" keys=");
-            neva_print_int(info[1] & 0xFFFFFFFF);
-            neva_print(" dev=0x");
-            // hex helper
-            char hex[17];
-            for (int i = 15; i >= 0; i--) {
-                int d = (int)(info[2] >> (i * 4)) & 0xF;
-                hex[15 - i] = d < 10 ? '0' + d : 'a' + d - 10;
-            }
-            hex[16] = '\0';
-            neva_print(hex);
-            neva_print("\n used_drv=");
-            neva_print_int(info[3]);
-            neva_print(" used_dev=");
-            neva_print_int(info[4]);
+            neva_print_int(info[1]);
+            neva_print(" devices=");
+            neva_print_int(info[2]);
             neva_print(" spi=");
-            neva_print_int(info[5]);
-            neva_print("\n gicd_ctlr=0x");
-            {
-                uint32_t ctlr = (uint32_t)(info[2] >> 32);
-                for (int i = 7; i >= 0; i--) {
-                    int d = (int)(ctlr >> (i * 4)) & 0xF;
-                    hex[7 - i] = d < 10 ? '0' + d : 'a' + d - 10;
-                }
-                hex[8] = '\0';
-                neva_print(hex);
-            }
-            neva_print(" irouter=0x");
-            {
-                uint32_t irouter = (uint32_t)(info[1] >> 32);
-                for (int i = 15; i >= 0; i--) {
-                    int d = (int)(irouter >> (i * 4)) & 0xF;
-                    hex[15 - i] = d < 10 ? '0' + d : 'a' + d - 10;
-                }
-                hex[16] = '\0';
-                neva_print(hex);
-            }
-            neva_print("\n isenabler=0x");
-            for (int i = 7; i >= 0; i--) {
-                int d = (int)(info[6] >> (i * 4)) & 0xF;
-                hex[7 - i] = d < 10 ? '0' + d : 'a' + d - 10;
-            }
-            hex[8] = '\0';
-            neva_print(hex);
-            neva_print(" ispendr=0x");
-            for (int i = 7; i >= 0; i--) {
-                int d = (int)(info[8] >> (i * 4)) & 0xF;
-                hex[7 - i] = d < 10 ? '0' + d : 'a' + d - 10;
-            }
-            hex[8] = '\0';
-            neva_print(hex);
-            neva_print(" isactiver=0x");
-            for (int i = 7; i >= 0; i--) {
-                int d = (int)(info[9] >> (i * 4)) & 0xF;
-                hex[7 - i] = d < 10 ? '0' + d : 'a' + d - 10;
-            }
-            hex[8] = '\0';
-            neva_print(hex);
-            neva_print(" igroupr=0x");
-            {
-                uint32_t grp = (uint32_t)(info[9] >> 32);
-                for (int i = 7; i >= 0; i--) {
-                    int d = (int)(grp >> (i * 4)) & 0xF;
-                    hex[7 - i] = d < 10 ? '0' + d : 'a' + d - 10;
-                }
-                hex[8] = '\0';
-                neva_print(hex);
-            }
-            neva_print(" icfgr=0x");
-            {
-                uint32_t cfg = (uint32_t)(info[9] & 0xFFFFFFFF);
-                for (int i = 7; i >= 0; i--) {
-                    int d = (int)(cfg >> (i * 4)) & 0xF;
-                    hex[7 - i] = d < 10 ? '0' + d : 'a' + d - 10;
-                }
-                hex[8] = '\0';
-                neva_print(hex);
-            }
-            neva_print("\n dev_status=0x");
-            {
-                for (int i = 7; i >= 0; i--) {
-                    int d = (int)(info[10] >> (i * 4)) & 0xF;
-                    hex[7 - i] = d < 10 ? '0' + d : 'a' + d - 10;
-                }
-                hex[8] = '\0';
-                neva_print(hex);
-            }
-            neva_print(" int_status=0x");
-            {
-                for (int i = 7; i >= 0; i--) {
-                    int d = (int)(info[11] >> (i * 4)) & 0xF;
-                    hex[7 - i] = d < 10 ? '0' + d : 'a' + d - 10;
-                }
-                hex[8] = '\0';
-                neva_print(hex);
-            }
-            neva_print("\n version=");
-            neva_print_int(info[12]);
+            neva_print_int(info[3]);
             neva_print(" transport=");
-            neva_print_int(info[13]);
-            neva_print(" hw_version=");
-            neva_print_int(info[14]);
-            neva_print("\n ispendr[32-63]=0x");
-            {
-                for (int i = 7; i >= 0; i--) {
-                    int d = (int)(info[15] >> (i * 4)) & 0xF;
-                    hex[7 - i] = d < 10 ? '0' + d : 'a' + d - 10;
-                }
-                hex[8] = '\0';
-                neva_print(hex);
-            }
-            neva_print(" [64-95]=0x");
-            {
-                for (int i = 7; i >= 0; i--) {
-                    int d = (int)(info[16] >> (i * 4)) & 0xF;
-                    hex[7 - i] = d < 10 ? '0' + d : 'a' + d - 10;
-                }
-                hex[8] = '\0';
-                neva_print(hex);
-            }
-            neva_print(" [96-127]=0x");
-            {
-                for (int i = 7; i >= 0; i--) {
-                    int d = (int)(info[17] >> (i * 4)) & 0xF;
-                    hex[7 - i] = d < 10 ? '0' + d : 'a' + d - 10;
-                }
-                hex[8] = '\0';
-                neva_print(hex);
-            }
-            neva_print("\n");
-            // Transport scan: info[18] = count[0:15] | t0[16:31] | t1[32:47] | t2[48:63]
-            {
-                uint32_t cnt = (uint32_t)(info[18] & 0xFFFF);
-                uint32_t t0 = (uint32_t)((info[18] >> 16) & 0xFFFF);
-                uint32_t t1 = (uint32_t)((info[18] >> 32) & 0xFFFF);
-                neva_print(" input_devs=");
-                neva_print_int(cnt);
-                neva_print(" t0=");
-                neva_print_int(t0);
-                neva_print(" t1=");
-                neva_print_int(t1);
-                neva_print(" spi0=");
-                neva_print_int(t0 + 48);
-                neva_print(" spi1=");
-                neva_print_int(t1 + 48);
-            }
-            // IRQ diagnostic counters: info[19] = nontimer[32:47] | unhandled[16:31] | last_unknown[0:15]
-            neva_print("\n nontimer_irq=");
-            neva_print_int((uint32_t)(info[19] >> 32) & 0xFFFF);
-            neva_print(" unhandled=");
-            neva_print_int((uint32_t)(info[19] >> 16) & 0xFFFF);
-            neva_print(" last_unk=");
-            neva_print_int((uint32_t)(info[19] & 0xFFFF));
+            neva_print_int(info[4]);
+            neva_print("\nused_drv=");
+            neva_print_int(info[5]);
+            neva_print(" used_dev=");
+            neva_print_int(info[6]);
+            neva_print(" failed=");
+            neva_print_int(info[7]);
             neva_print("\n");
         }
         else {

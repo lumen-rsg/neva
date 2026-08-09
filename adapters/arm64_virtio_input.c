@@ -54,14 +54,14 @@ static volatile uint32_t g_raw_head;
 static volatile uint32_t g_raw_tail;
 static SpinLock g_input_state_lock;
 
-// Debug counters
+// Operational counters
 volatile uint32_t g_irq_count;
 volatile uint32_t g_key_count;
 
-// Debug state — store first device's info for diagnostics
-// Non-static: accessed by core/system.c via extern for diagnostics
-VirtioInputDev* g_debug_dev;
-uint32_t g_debug_spi;
+// First device and aggregate count used for pointer-free diagnostics.
+static VirtioInputDev* g_diagnostic_dev;
+static uint32_t g_diagnostic_spi;
+static uint32_t g_device_count;
 
 // SPI base for virtio interrupts (QEMU virt assigns SPI 48+)
 #define VIRTIO_INPUT_SPI_BASE 48
@@ -385,7 +385,6 @@ static VirtioInputDev* init_one_input(VirtioTransport* base_vt) {
                                   virtio_input_irq_handler, dev);
     LOG_INFO_U("virtio-input: spi=", spi_id);
     LOG_INFO_U(" irq_reg=", (uint32_t)rc);
-    LOG_INFO_X(" mmio=", (uint32_t)dev->vt.mmio_base);
     if (rc < 0) {
         LOG_ERROR0("virtio-input: IRQ registration failed\n");
         virtio_device_reset(&dev->vt, 1000000);
@@ -394,10 +393,10 @@ static VirtioInputDev* init_one_input(VirtioTransport* base_vt) {
         return NULL;
     }
 
-    // Store for diagnostics
-    if (!g_debug_dev) {
-        g_debug_dev = dev;
-        g_debug_spi = spi_id;
+    // Store the first device for stable operational counters.
+    if (!g_diagnostic_dev) {
+        g_diagnostic_dev = dev;
+        g_diagnostic_spi = spi_id;
     }
 
     // DRIVER_OK
@@ -427,6 +426,7 @@ void virtio_input_init(void) {
         }
         LOG_INFO_U("virtio-input: found dev_id=18 at transport ", vt.transport_idx);
         found++;
+        g_device_count = (uint32_t)found;
         skip++;
     }
 
@@ -434,7 +434,27 @@ void virtio_input_init(void) {
         LOG_INFO0("virtio-input: no device found\n");
     } else {
         LOG_INFO_U("virtio-input: total devices=", (uint32_t)found);
-        LOG_INFO_U(" g_input_dev=", (uint32_t)(uintptr_t)g_input_dev);
-        LOG_INFO_U(" irq_count_addr=", (uint32_t)(uintptr_t)&g_irq_count);
     }
+}
+
+void input_get_diagnostics(InputDiagnostics* diagnostics) {
+    if (!diagnostics) return;
+
+    for (size_t i = 0; i < sizeof(*diagnostics); i++) {
+        ((uint8_t*)diagnostics)[i] = 0;
+    }
+    diagnostics->irq_count = g_irq_count;
+    diagnostics->key_count = g_key_count;
+    diagnostics->device_count = g_device_count;
+    diagnostics->spi = g_diagnostic_spi;
+
+    VirtioInputDev* dev = g_diagnostic_dev;
+    if (!dev) return;
+    uint64_t flags = spinlock_acquire_irqsave(&dev->vt.queue_lock);
+    diagnostics->transport_index = dev->vt.transport_idx;
+    diagnostics->queue_driver_index = dev->vt.used_idx;
+    diagnostics->queue_device_index = dev->vt.used ? dev->vt.used->idx : 0;
+    diagnostics->device_failed = dev->vt.failed ? 1U : 0U;
+    spinlock_release(&dev->vt.queue_lock);
+    spinlock_irq_restore(flags);
 }

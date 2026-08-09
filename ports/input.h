@@ -115,6 +115,24 @@ typedef struct {
     uint8_t  buttons;  // Bit 0=left, 1=right, 2=middle
 } MouseState;
 
+// Pointer-free operational counters exported through the System object. Keep
+// this contract stable: it is safe for production callers and deliberately
+// excludes MMIO addresses, ring pointers, and kernel object addresses.
+typedef struct {
+    uint64_t irq_count;
+    uint64_t key_count;
+    uint64_t device_count;
+    uint64_t spi;
+    uint64_t transport_index;
+    uint64_t queue_driver_index;
+    uint64_t queue_device_index;
+    uint64_t device_failed;
+} InputDiagnostics;
+
+#define INPUT_DIAGNOSTICS_WORDS (sizeof(InputDiagnostics) / sizeof(uint64_t))
+
+void input_get_diagnostics(InputDiagnostics* diagnostics);
+
 // ============================================================================
 // IInputDevice Interface
 // ============================================================================

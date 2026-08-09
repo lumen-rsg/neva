@@ -740,7 +740,6 @@ void kmain(uintptr_t dtb_base) {
             }
         }
     }
-    LOG_INFO_U("devicetree base=", dtb_base);
     static DtbInfo hw;
     int has_dtb = (dtb_base != 0) ? dtb_parse(dtb_base, &hw) : -1;
 
@@ -760,6 +759,12 @@ void kmain(uintptr_t dtb_base) {
 
     // 2c. Initialize MMU (identity-map RAM + devices, enable caches)
     mmu_init(ram_base, ram_size);
+
+#ifdef NEVA_PANIC_SELF_TEST
+    // Exercise the real EL1 exception entry so the regression covers complete
+    // TrapFrame capture, retained records, and frame-pointer backtracing.
+    *(volatile uint64_t*)0x30000000UL = 1;
+#endif
 
 #ifdef NEVA_FAULT_ACCESS_SELF_TEST
     run_fault_access_self_test();

@@ -1,6 +1,7 @@
 #include "kmsg.h"
 #include "spinlock.h"
 #include "console.h"
+#include "cpulocal.h"
 #include <stddef.h>
 
 // Log levels (must match debug.h LogLevel values)
@@ -9,12 +10,19 @@
 #define KMSG_LEVEL_WARN  2
 #define KMSG_LEVEL_ERROR 3
 
-#define KMSG_RING_SIZE 16384  // 16 KB
+#define KMSG_RING_SIZE 16384U  // 16 KB
+
+typedef struct {
+    char ring[KMSG_CPU_RING_SIZE];
+    uint32_t head;
+    size_t total_written;
+} CpuLogRing;
 
 static struct {
     char     ring[KMSG_RING_SIZE];
     uint32_t head;            // Next write position (wraps)
-    uint32_t total_written;   // Monotonically increasing byte count
+    size_t   total_written;   // Monotonically increasing byte count
+    CpuLogRing cpu[MAX_CPUS];
     SpinLock lock;
     int      initialized;
 } g_kmsg;
@@ -25,9 +33,13 @@ extern IConsole* g_console;
 // Read the ARM generic timer counter directly. This is a free-running
 // 64-bit counter that starts at power-on, independent of timer IRQs.
 static inline uint64_t read_cntpct(void) {
+#ifdef NEVA_HOST_TEST
+    return 0;
+#else
     uint64_t val;
     __asm__ volatile("mrs %0, cntpct_el0" : "=r"(val));
     return val;
+#endif
 }
 
 // Timer frequency — 62.5 MHz on QEMU virt. We read it once from the
@@ -55,12 +67,39 @@ static void ring_putc(char c) {
     g_kmsg.total_written++;
 }
 
+static void cpu_ring_putc(CpuLogRing* ring, char c) {
+    ring->ring[ring->head] = c;
+    ring->head = (ring->head + 1U) % KMSG_CPU_RING_SIZE;
+    ring->total_written++;
+}
+
 // Write a string into the ring buffer. Returns the number of bytes written.
 static size_t ring_write(const char* s, size_t len) {
     for (size_t i = 0; i < len; i++) {
         ring_putc(s[i]);
     }
     return len;
+}
+
+static void cpu_ring_write(CpuLogRing* ring, const char* data, size_t length) {
+    for (size_t i = 0; i < length; i++) cpu_ring_putc(ring, data[i]);
+}
+
+#ifdef NEVA_HOST_TEST
+static _Thread_local uint32_t g_test_cpu_id;
+
+void kmsg_test_set_cpu_id(uint32_t cpu_id) {
+    g_test_cpu_id = cpu_id;
+}
+#endif
+
+static uint32_t current_cpu_id(void) {
+#ifdef NEVA_HOST_TEST
+    return g_test_cpu_id < MAX_CPUS ? g_test_cpu_id : 0;
+#else
+    CpuLocal* cpu = cpulocal_get();
+    return cpu && cpu->cpu_id < MAX_CPUS ? cpu->cpu_id : 0;
+#endif
 }
 
 // Format an unsigned 32-bit value as decimal into buf.
@@ -94,14 +133,25 @@ void kmsg_init(void) {
 
     // Read timer frequency from the system register (written by firmware/QEMU)
     {
+#ifdef NEVA_HOST_TEST
+        g_timer_freq_khz = 1;
+#else
         uint64_t freq;
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
         g_timer_freq_khz = (uint32_t)(freq / 1000);
+#endif
     }
 
     // Zero the ring for clean reads
-    for (int i = 0; i < KMSG_RING_SIZE; i++) {
+    for (uint32_t i = 0; i < KMSG_RING_SIZE; i++) {
         g_kmsg.ring[i] = 0;
+    }
+    for (uint32_t cpu = 0; cpu < MAX_CPUS; cpu++) {
+        g_kmsg.cpu[cpu].head = 0;
+        g_kmsg.cpu[cpu].total_written = 0;
+        for (uint32_t i = 0; i < KMSG_CPU_RING_SIZE; i++) {
+            g_kmsg.cpu[cpu].ring[i] = 0;
+        }
     }
 }
 
@@ -113,10 +163,11 @@ void kmsg_write(int level, const char* msg) {
         return;
     }
 
-    // Format the timestamp prefix: [SSSSS.mmm]
+    // Format the timestamp prefix: [SSSSS.mmm cpu=N]
     // Uses the hardware cycle counter (CNTPCT_EL0), which runs from power-on.
-    char prefix[16];
+    char prefix[32];
     int ppos = 0;
+    uint32_t cpu_id = current_cpu_id();
     {
         uint32_t ms = ticks_to_ms(read_cntpct());
         uint32_t secs = ms / 1000;
@@ -129,26 +180,38 @@ void kmsg_write(int level, const char* msg) {
         if (frac < 100) prefix[ppos++] = '0';
         if (frac < 10)  prefix[ppos++] = '0';
         ppos += fmt_u32(&prefix[ppos], frac);
+        prefix[ppos++] = ' ';
+        prefix[ppos++] = 'c';
+        prefix[ppos++] = 'p';
+        prefix[ppos++] = 'u';
+        prefix[ppos++] = '=';
+        ppos += fmt_u32(&prefix[ppos], cpu_id);
         prefix[ppos++] = ']';
         prefix[ppos++] = ' ';
+        prefix[ppos] = '\0';
     }
 
-    // Measure message length
+    // Build one bounded, terminated record. This makes the exact byte sequence
+    // stored in both rings identical to the single sequence sent to a console.
+    char record[KMSG_RECORD_MAX];
+    size_t record_len = 0;
+    for (int i = 0; i < ppos && record_len + 1 < sizeof(record); i++) {
+        record[record_len++] = prefix[i];
+    }
     size_t msg_len = 0;
-    while (msg[msg_len]) msg_len++;
+    while (msg[msg_len] && record_len + msg_len + 1 < sizeof(record)) msg_len++;
+    for (size_t i = 0; i < msg_len; i++) record[record_len++] = msg[i];
+    record[record_len] = '\0';
 
-    // Write to ring buffer under lock
+    // Serialize the complete record across the global ring, this CPU's ring,
+    // and the console. Keeping console output inside the record lock prevents
+    // one CPU's prefix/body from being spliced into another CPU's record.
     uint64_t flags = spinlock_acquire_irqsave(&g_kmsg.lock);
-    ring_write(prefix, (size_t)ppos);
-    ring_write(msg, msg_len);
+    ring_write(record, record_len);
+    cpu_ring_write(&g_kmsg.cpu[cpu_id], record, record_len);
+    if (g_console) console_print(g_console, record);
     spinlock_release(&g_kmsg.lock);
     spinlock_irq_restore(flags);
-
-    // Console output (outside lock to avoid lock ordering issues)
-    if (g_console) {
-        console_print(g_console, prefix);
-        console_print(g_console, msg);
-    }
 }
 
 size_t kmsg_read(char* buf, size_t bufsize, size_t offset) {
@@ -191,6 +254,41 @@ size_t kmsg_total_written(void) {
     // Read under lock for consistency
     uint64_t flags = spinlock_acquire_irqsave(&g_kmsg.lock);
     size_t total = g_kmsg.total_written;
+    spinlock_release(&g_kmsg.lock);
+    spinlock_irq_restore(flags);
+    return total;
+}
+
+size_t kmsg_read_cpu(uint32_t cpu_id, char* buf, size_t bufsize, size_t offset) {
+    if (!g_kmsg.initialized || !buf || bufsize == 0 || cpu_id >= MAX_CPUS) return 0;
+
+    uint64_t flags = spinlock_acquire_irqsave(&g_kmsg.lock);
+    CpuLogRing* ring = &g_kmsg.cpu[cpu_id];
+    if (ring->total_written > KMSG_CPU_RING_SIZE) {
+        size_t oldest = ring->total_written - KMSG_CPU_RING_SIZE;
+        if (offset < oldest) offset = oldest;
+    }
+    if (offset >= ring->total_written) {
+        spinlock_release(&g_kmsg.lock);
+        spinlock_irq_restore(flags);
+        return 0;
+    }
+
+    size_t available = ring->total_written - offset;
+    size_t to_read = bufsize < available ? bufsize : available;
+    uint32_t start = (uint32_t)(offset % KMSG_CPU_RING_SIZE);
+    for (size_t i = 0; i < to_read; i++) {
+        buf[i] = ring->ring[(start + (uint32_t)i) % KMSG_CPU_RING_SIZE];
+    }
+    spinlock_release(&g_kmsg.lock);
+    spinlock_irq_restore(flags);
+    return to_read;
+}
+
+size_t kmsg_total_written_cpu(uint32_t cpu_id) {
+    if (!g_kmsg.initialized || cpu_id >= MAX_CPUS) return 0;
+    uint64_t flags = spinlock_acquire_irqsave(&g_kmsg.lock);
+    size_t total = g_kmsg.cpu[cpu_id].total_written;
     spinlock_release(&g_kmsg.lock);
     spinlock_irq_restore(flags);
     return total;

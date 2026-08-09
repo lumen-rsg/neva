@@ -40,22 +40,9 @@ load_vectors:
     msr vbar_el1, x0
     ret
 
-unhandled_trap:
-    // Write "IRQ\n" directly to UART memory to signal an Interrupt crash
-    mov x0, #0x09000000
-    mov w1, #'I'
-    str w1, [x0]
-    mov w1, #'R'
-    str w1, [x0]
-    mov w1, #'Q'
-    str w1, [x0]
-    mov w1, #'\n'
-    str w1, [x0]
-1:  wfe
-    b 1b
-
 .global sync_trap_handler
 .extern handle_sync_trap
+.extern handle_unhandled_trap
 
 .macro save_context
     sub sp, sp, #272
@@ -109,6 +96,13 @@ unhandled_trap:
     ldp x0, x1,  [sp, #0]
     add sp, sp, #272
 .endm
+
+unhandled_trap:
+    save_context
+    mov x0, sp
+    bl handle_unhandled_trap
+1:  wfe
+    b 1b
 
 sync_trap_handler:
     save_context
