@@ -213,7 +213,7 @@ Progress:
   PIE/ASLR remains gated on future relocation support: the current static-only
   loader explicitly rejects `ET_DYN` and nonzero load bias with host coverage.
 
-### [ ] P1.2 Harden PMM and kernel heap metadata
+### [x] P1.2 Harden PMM and kernel heap metadata
 
 - Distinguish allocated and free buddy heads and detect wrong-order/double frees.
 - Validate heap block boundaries, state, size arithmetic, and interior pointers.
@@ -236,6 +236,13 @@ Progress:
   Host coverage detects corrupt sizes and exercises 20,000 deterministic and
   20,000 concurrent randomized operations with invariant checks; 1- and
   4-vCPU QEMU regressions pass.
+- [x] Added validated owner back-references so individual frees atomically
+  unlink tracked blocks before reuse; duplicate and cross-owner tracking cannot
+  create cycles or transfer ownership. Thread teardown now drains the intrusive
+  list directly under the heap lock without a fixed stack array or allocation
+  cap. Host coverage reuses an individually freed owned block and verifies
+  complete cleanup of 257 tracked allocations; 1- and 4-vCPU QEMU regressions
+  pass.
 
 ### [ ] P1.3 Serialize and harden device drivers
 

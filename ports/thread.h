@@ -94,7 +94,7 @@ typedef struct NevaThread {
     uint64_t wakeup_time;        // Absolute tick count for timed wakeup (0 = none)
 
     // Per-thread memory ownership tracking
-    void* owned_allocs;          // Head of intrusive linked list (BlockHeader*, opaque here)
+    void* owned_allocs;          // Validated intrusive list head (BlockHeader*, opaque here)
 
     // User identity (POSIX-like credentials)
     uint16_t uid;               // Real UID (0 = root)

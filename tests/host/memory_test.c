@@ -6,7 +6,9 @@
 #include "debug.h"
 #include "memory.h"
 #include "pmm.h"
+#include "thread.h"
 
+#define TEST_HEADER_SIZE 32
 #define STRESS_SLOTS 64
 #define STRESS_ITERATIONS 20000
 #define STRESS_THREADS 4
@@ -125,7 +127,7 @@ int main(void) {
     first = (uint8_t*)kmalloc(64);
     second = (uint8_t*)kmalloc(64);
     if (!first || !second) return fail("metadata test allocation");
-    uint32_t* first_header_size = (uint32_t*)(first - 16);
+    uint32_t* first_header_size = (uint32_t*)(first - TEST_HEADER_SIZE);
     uint32_t saved_size = *first_header_size;
     *first_header_size = 0;
     rejected = kmalloc_rejected_free_count();
@@ -160,6 +162,71 @@ int main(void) {
     if (kmalloc(200 * 1024) != NULL || g_pmm_calls != 2
         || g_lowest_pmm_order != 6 || kmalloc_check_invariants() < 0) {
         return fail("bounded heap growth fallback");
+    }
+
+    kmalloc_early_init();
+    NevaThread* owner = (NevaThread*)kmalloc(sizeof(NevaThread));
+    NevaThread* other_owner = (NevaThread*)kmalloc(sizeof(NevaThread));
+    void* owned_a = kmalloc(64);
+    void* owned_b = kmalloc(64);
+    if (!owner || !other_owner || !owned_a || !owned_b) {
+        return fail("ownership allocation");
+    }
+    kmalloc_track(owner, owner);
+    kmalloc_track(other_owner, other_owner);
+    kmalloc_track(owned_a, owner);
+    kmalloc_track(owned_b, owner);
+    kmalloc_track(owned_a, owner);
+    kmalloc_track(owned_a, other_owner);
+    if (kmalloc_check_invariants() < 0) return fail("ownership tracking");
+
+    rejected = kmalloc_rejected_free_count();
+    kfree(owner);
+    if (kmalloc_rejected_free_count() != rejected + 1
+        || kmalloc_check_invariants() < 0) {
+        return fail("live owner free rejection");
+    }
+
+    kfree(owned_b);
+    void* replacement = kmalloc(64);
+    if (replacement != owned_b || kmalloc_check_invariants() < 0) {
+        return fail("owned allocation unlink");
+    }
+
+    kfree_thread_owned(other_owner);
+    rejected = kmalloc_rejected_free_count();
+    kfree(owned_a);
+    if (kmalloc_rejected_free_count() != rejected
+        || kmalloc_check_invariants() < 0) {
+        return fail("cross-owner tracking rejection");
+    }
+    kfree_thread_owned(owner);
+    rejected = kmalloc_rejected_free_count();
+    kfree(replacement);
+    if (kmalloc_rejected_free_count() != rejected
+        || kmalloc_check_invariants() < 0) {
+        return fail("unlinked allocation reuse");
+    }
+
+    kmalloc_early_init();
+    owner = (NevaThread*)kmalloc(sizeof(NevaThread));
+    if (!owner) return fail("large ownership list owner");
+    kmalloc_track(owner, owner);
+    void* owned[256];
+    for (int i = 0; i < 256; i++) {
+        owned[i] = kmalloc(32);
+        if (!owned[i]) return fail("large ownership list allocation");
+        kmalloc_track(owned[i], owner);
+    }
+    if (kmalloc_check_invariants() < 0) return fail("large ownership list invariant");
+
+    kfree_thread_owned(owner);
+    if (kmalloc_check_invariants() < 0) return fail("large ownership list cleanup");
+    rejected = kmalloc_rejected_free_count();
+    for (int i = 0; i < 256; i++) kfree(owned[i]);
+    kfree(owner);
+    if (kmalloc_rejected_free_count() != rejected + 257) {
+        return fail("large ownership list completeness");
     }
 
     kmalloc_early_init();

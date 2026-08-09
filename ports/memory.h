@@ -15,7 +15,7 @@ size_t kmalloc_get_used(void);
 size_t kmalloc_get_size(void);
 
 // Validate region descriptors, exact block boundaries, block state, size
-// arithmetic, coalescing, and region separation.
+// arithmetic, coalescing, ownership lists, and region separation.
 int kmalloc_check_invariants(void);
 
 // Number of interior, duplicate, malformed, or out-of-region frees rejected.
