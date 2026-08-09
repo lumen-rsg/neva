@@ -10,6 +10,7 @@
 #include "thread.h"
 #include "user_access.h"
 #include "vfs_user_access.h"
+#include "fs_journal.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -29,6 +30,8 @@ static inline const IBlockDeviceVTable* blk_vt(IBlockDevice* dev) {
     return (const IBlockDeviceVTable*)dev->base.vtable;
 }
 
+#define NEVFS_JOURNAL_BLOCKS 16U
+
 // ============================================================================
 // Helper: current time as monotonic ms (good enough for timestamps)
 // ============================================================================
@@ -42,13 +45,27 @@ static uint64_t nevfs_now(void) {
 // ============================================================================
 
 static int nevfs_read_block(NevfsVolume* vol, uint32_t block, void* buf) {
-    uint32_t sector = block * vol->sectors_per_block;
-    return blk_vt(vol->dev)->read(vol->dev, sector, buf, vol->sectors_per_block);
+    if (vol->blocks_count != 0 && block >= vol->blocks_count) return -1;
+    uint64_t sector = (uint64_t)block * vol->sectors_per_block;
+    if (sector > UINT32_MAX) return -1;
+    if (vol->journal && vol->journal->active) {
+        return fs_journal_read(vol->journal, sector, buf,
+                               vol->sectors_per_block) < 0 ? -1 : 0;
+    }
+    return blk_vt(vol->dev)->read(vol->dev, (uint32_t)sector, buf,
+                                  vol->sectors_per_block) < 0 ? -1 : 0;
 }
 
 static int nevfs_write_block(NevfsVolume* vol, uint32_t block, const void* buf) {
-    uint32_t sector = block * vol->sectors_per_block;
-    return blk_vt(vol->dev)->write(vol->dev, sector, buf, vol->sectors_per_block);
+    if (block >= vol->blocks_count) return -1;
+    uint64_t sector = (uint64_t)block * vol->sectors_per_block;
+    if (!vol->journal || !vol->journal->active || sector > UINT32_MAX) return -1;
+    if (fs_journal_write(vol->journal, sector, buf,
+                         vol->sectors_per_block) < 0) {
+        vol->failed = 1;
+        return -1;
+    }
+    return 0;
 }
 
 // ============================================================================
@@ -60,6 +77,23 @@ static int nevfs_write_sb(NevfsVolume* vol) {
     memset(buf, 0, NEVFS_BLOCK_SIZE);
     memcpy(buf, &vol->sb, sizeof(NevfsSuperblock));
     return nevfs_write_block(vol, 1, buf);
+}
+
+static int nevfs_write_group_desc(NevfsVolume* vol, uint32_t group) {
+    if (group >= vol->num_groups) return -1;
+    uint32_t byte_offset = group * sizeof(NevfsGroupDesc);
+    uint32_t block = 2 + byte_offset / NEVFS_BLOCK_SIZE;
+    uint32_t offset = byte_offset % NEVFS_BLOCK_SIZE;
+    uint8_t* buffer = (uint8_t*)kmalloc(NEVFS_BLOCK_SIZE);
+    if (!buffer) return -1;
+    if (nevfs_read_block(vol, block, buffer) < 0) {
+        kfree(buffer);
+        return -1;
+    }
+    memcpy(buffer + offset, &vol->gdt[group], sizeof(NevfsGroupDesc));
+    int result = nevfs_write_block(vol, block, buffer);
+    kfree(buffer);
+    return result;
 }
 
 // ============================================================================
@@ -187,11 +221,11 @@ static uint32_t nevfs_alloc_block(NevfsVolume* vol) {
 
         uint32_t bmb_block = vol->gdt[g].bg_block_bitmap;
         uint32_t max_bits = vol->blocks_per_group;
-        if (g == vol->num_groups - 1) {
-            uint32_t total_from_start = g * vol->blocks_per_group;
-            if (total_from_start + max_bits > vol->blocks_count) {
-                max_bits = vol->blocks_count - total_from_start;
-            }
+        uint64_t group_start = (uint64_t)vol->first_data_block
+                             + (uint64_t)g * vol->blocks_per_group;
+        if (group_start >= vol->blocks_count) continue;
+        if (group_start + max_bits > vol->blocks_count) {
+            max_bits = (uint32_t)(vol->blocks_count - group_start);
         }
 
         for (uint32_t bit = 0; bit < max_bits; bit++) {
@@ -201,19 +235,14 @@ static uint32_t nevfs_alloc_block(NevfsVolume* vol) {
                 bitmap_set(vol, bmb_block, bit);
                 vol->gdt[g].bg_free_blocks--;
                 vol->sb.s_free_blocks--;
-                // Write updated GDT and SB
-                // GDT is at block 2
-                uint8_t* gdt_buf = (uint8_t*)kmalloc(NEVFS_BLOCK_SIZE);
-                if (gdt_buf) {
-                    memcpy(gdt_buf + g * sizeof(NevfsGroupDesc),
-                           &vol->gdt[g], sizeof(NevfsGroupDesc));
-                    nevfs_write_block(vol, 2, gdt_buf);
-                    kfree(gdt_buf);
+                if (nevfs_write_group_desc(vol, g) < 0
+                    || nevfs_write_sb(vol) < 0) {
+                    spinlock_release(&vol->lock);
+                    spinlock_irq_restore(irq);
+                    return 0;
                 }
-                nevfs_write_sb(vol);
 
-                uint32_t block_num = vol->first_data_block
-                                     + g * vol->blocks_per_group + bit;
+                uint32_t block_num = (uint32_t)group_start + bit;
                 // Zero the newly allocated block
                 uint8_t* zero = (uint8_t*)kmalloc(NEVFS_BLOCK_SIZE);
                 if (zero) {
@@ -248,13 +277,7 @@ static void nevfs_free_block(NevfsVolume* vol, uint32_t block_num) {
     vol->gdt[g].bg_free_blocks++;
     vol->sb.s_free_blocks++;
 
-    // Write updated GDT and SB
-    uint8_t* gdt_buf = (uint8_t*)kmalloc(NEVFS_BLOCK_SIZE);
-    if (gdt_buf) {
-        memcpy(gdt_buf + g * sizeof(NevfsGroupDesc), &vol->gdt[g], sizeof(NevfsGroupDesc));
-        nevfs_write_block(vol, 2, gdt_buf);
-        kfree(gdt_buf);
-    }
+    nevfs_write_group_desc(vol, g);
     nevfs_write_sb(vol);
 
     spinlock_release(&vol->lock);
@@ -286,14 +309,12 @@ static uint32_t nevfs_alloc_inode(NevfsVolume* vol) {
                 vol->gdt[g].bg_free_inodes--;
                 vol->sb.s_free_inodes--;
 
-                uint8_t* gdt_buf = (uint8_t*)kmalloc(NEVFS_BLOCK_SIZE);
-                if (gdt_buf) {
-                    memcpy(gdt_buf + g * sizeof(NevfsGroupDesc),
-                           &vol->gdt[g], sizeof(NevfsGroupDesc));
-                    nevfs_write_block(vol, 2, gdt_buf);
-                    kfree(gdt_buf);
+                if (nevfs_write_group_desc(vol, g) < 0
+                    || nevfs_write_sb(vol) < 0) {
+                    spinlock_release(&vol->lock);
+                    spinlock_irq_restore(irq);
+                    return 0;
                 }
-                nevfs_write_sb(vol);
 
                 uint32_t ino = total_inos_from_start + bit + 1; // 1-based
                 spinlock_release(&vol->lock);
@@ -322,12 +343,7 @@ static void nevfs_free_inode_num(NevfsVolume* vol, uint32_t ino) {
     vol->gdt[g].bg_free_inodes++;
     vol->sb.s_free_inodes++;
 
-    uint8_t* gdt_buf = (uint8_t*)kmalloc(NEVFS_BLOCK_SIZE);
-    if (gdt_buf) {
-        memcpy(gdt_buf + g * sizeof(NevfsGroupDesc), &vol->gdt[g], sizeof(NevfsGroupDesc));
-        nevfs_write_block(vol, 2, gdt_buf);
-        kfree(gdt_buf);
-    }
+    nevfs_write_group_desc(vol, g);
     nevfs_write_sb(vol);
 
     spinlock_release(&vol->lock);
@@ -610,6 +626,17 @@ static void nevfs_free_inode_blocks(NevfsVolume* vol, NevfsInode* ino) {
 // Directory operations
 // ============================================================================
 
+static int nevfs_dir_entry_valid(const NevfsVolume* vol,
+                                 const NevfsDirEntry* entry,
+                                 uint32_t remaining) {
+    return remaining >= sizeof(NevfsDirEntry)
+        && entry->d_rec_len >= sizeof(NevfsDirEntry)
+        && (entry->d_rec_len & 3U) == 0
+        && entry->d_rec_len <= remaining
+        && entry->d_name_len <= entry->d_rec_len - sizeof(NevfsDirEntry)
+        && (entry->d_inode == 0 || entry->d_inode <= vol->inodes_count);
+}
+
 // Callback for directory scanning: returns 0 to continue, 1 to stop (found)
 typedef int (*dir_callback)(const NevfsDirEntry* entry, const char* name, void* ctx);
 
@@ -635,7 +662,11 @@ static int nevfs_scan_dir(NevfsVolume* vol, const NevfsInode* dir_ino, dir_callb
         while (block_off < NEVFS_BLOCK_SIZE && offset < dir_size) {
             NevfsDirEntry* entry = (NevfsDirEntry*)(buf + block_off);
 
-            if (entry->d_rec_len < 8) break; // Corrupt entry
+            if (!nevfs_dir_entry_valid(vol, entry,
+                                       NEVFS_BLOCK_SIZE - block_off)) {
+                kfree(buf);
+                return -1;
+            }
 
             if (entry->d_inode != 0) {
                 // Extract name
@@ -727,7 +758,11 @@ static int nevfs_dir_add_entry(NevfsVolume* vol, uint32_t dir_ino_num,
         uint32_t scan_off = offset % NEVFS_BLOCK_SIZE;
         while (scan_off < NEVFS_BLOCK_SIZE && (offset + (scan_off - (offset % NEVFS_BLOCK_SIZE))) < dir_size) {
             NevfsDirEntry* entry = (NevfsDirEntry*)(buf + scan_off);
-            if (entry->d_rec_len < 8) break;
+            if (!nevfs_dir_entry_valid(vol, entry,
+                                       NEVFS_BLOCK_SIZE - scan_off)) {
+                kfree(buf);
+                return -1;
+            }
 
             // Check if this deleted entry has enough space
             if (entry->d_inode == 0 && entry->d_rec_len >= rec_len) {
@@ -817,7 +852,11 @@ static int nevfs_dir_remove_entry(NevfsVolume* vol, uint32_t dir_ino_num,
 
         while (scan_off < NEVFS_BLOCK_SIZE) {
             NevfsDirEntry* entry = (NevfsDirEntry*)(buf + scan_off);
-            if (entry->d_rec_len < 8) break;
+            if (!nevfs_dir_entry_valid(vol, entry,
+                                       NEVFS_BLOCK_SIZE - scan_off)) {
+                kfree(buf);
+                return -1;
+            }
 
             if (entry->d_inode != 0) {
                 char entry_name[256];
@@ -835,7 +874,9 @@ static int nevfs_dir_remove_entry(NevfsVolume* vol, uint32_t dir_ino_num,
                     uint32_t next_off = scan_off + entry->d_rec_len;
                     if (next_off < NEVFS_BLOCK_SIZE) {
                         NevfsDirEntry* next = (NevfsDirEntry*)(buf + next_off);
-                        if (next->d_rec_len >= 8 && next->d_inode == 0) {
+                        if (nevfs_dir_entry_valid(vol, next,
+                                                  NEVFS_BLOCK_SIZE - next_off)
+                            && next->d_inode == 0) {
                             entry->d_rec_len += next->d_rec_len;
                         }
                     }
@@ -1148,7 +1189,6 @@ static uint64_t nevfs_file_rpc(NevaObject* obj, const NevaMessage* msg);
 
 static void nevfs_file_destroy(NevaObject* obj) {
     NevfsFile* file = (NevfsFile*)obj;
-    nevfs_write_inode(file->volume, file->inode_num, &file->inode);
     kfree(file);
 }
 
@@ -1158,7 +1198,7 @@ static const INevaObjectVTable nevfs_file_vtable = {
     .destroy = nevfs_file_destroy,
 };
 
-static uint64_t nevfs_file_rpc(NevaObject* obj, const NevaMessage* msg) {
+static uint64_t nevfs_file_rpc_unlocked(NevaObject* obj, const NevaMessage* msg) {
     NevfsFile* f = (NevfsFile*)obj;
 
     if (msg->method == FILE_RPC_READ) {
@@ -1214,8 +1254,6 @@ static uint64_t nevfs_file_rpc(NevaObject* obj, const NevaMessage* msg) {
     }
 
     if (msg->method == FILE_RPC_CLOSE) {
-        // Persist state now; the process handle owns the object's lifetime.
-        nevfs_write_inode(f->volume, f->inode_num, &f->inode);
         return 0;
     }
 
@@ -1268,6 +1306,50 @@ static uint64_t nevfs_file_rpc(NevaObject* obj, const NevaMessage* msg) {
     }
 
     return (uint64_t)-1;
+}
+
+static uint64_t nevfs_file_rpc(NevaObject* obj, const NevaMessage* msg) {
+    NevfsFile* file = (NevfsFile*)obj;
+    int mutating = msg->method == FILE_RPC_WRITE
+        || msg->method == FILE_RPC_CHMOD
+        || msg->method == FILE_RPC_CHOWN;
+    if (!mutating) return nevfs_file_rpc_unlocked(obj, msg);
+
+    NevfsVolume* vol = file->volume;
+    uint64_t irq = spinlock_acquire_irqsave(&vol->mutation_lock);
+    NevfsInode old_inode = file->inode;
+    uint64_t old_position = file->position;
+    NevfsSuperblock old_superblock = vol->sb;
+    size_t gdt_bytes = (size_t)vol->num_groups * sizeof(NevfsGroupDesc);
+    NevfsGroupDesc* old_gdt = (NevfsGroupDesc*)kmalloc(gdt_bytes);
+    uint64_t result = (uint64_t)-1;
+    if (old_gdt) memcpy(old_gdt, vol->gdt, gdt_bytes);
+    if (old_gdt && !vol->failed && fs_journal_begin(vol->journal) == 0) {
+        // Refresh cached metadata after serialization so two handles cannot
+        // overwrite each other's size, link, or timestamp changes.
+        if (nevfs_read_inode(vol, file->inode_num, &file->inode) == 0) {
+            result = nevfs_file_rpc_unlocked(obj, msg);
+        }
+        if (result == (uint64_t)-1) {
+            fs_journal_abort(vol->journal);
+            file->inode = old_inode;
+            file->position = old_position;
+            vol->sb = old_superblock;
+            memcpy(vol->gdt, old_gdt, gdt_bytes);
+        } else if (vol->failed || fs_journal_commit(vol->journal) < 0) {
+            if (vol->journal->active) fs_journal_abort(vol->journal);
+            file->inode = old_inode;
+            file->position = old_position;
+            vol->sb = old_superblock;
+            memcpy(vol->gdt, old_gdt, gdt_bytes);
+            vol->failed = 1;
+            result = (uint64_t)-1;
+        }
+    }
+    if (old_gdt) kfree(old_gdt);
+    spinlock_release(&vol->mutation_lock);
+    spinlock_irq_restore(irq);
+    return result;
 }
 
 // ============================================================================
@@ -1323,7 +1405,7 @@ static int list_cb(const NevfsDirEntry* entry, const char* name, void* ctx) {
     return 0;
 }
 
-static uint64_t nevfs_volume_rpc_trusted(NevaObject* obj, const NevaMessage* msg) {
+static uint64_t nevfs_volume_rpc_unlocked(NevaObject* obj, const NevaMessage* msg) {
     NevfsVolume* vol = (NevfsVolume*)obj;
 
     // OPEN(path)
@@ -1661,7 +1743,11 @@ static uint64_t nevfs_volume_rpc_trusted(NevaObject* obj, const NevaMessage* msg
             uint32_t scan_off = 0;
             while (scan_off < NEVFS_BLOCK_SIZE && offset + scan_off < dir_size) {
                 NevfsDirEntry* entry = (NevfsDirEntry*)(buf + scan_off);
-                if (entry->d_rec_len < 8) break;
+                if (!nevfs_dir_entry_valid(vol, entry,
+                                           NEVFS_BLOCK_SIZE - scan_off)) {
+                    kfree(buf);
+                    return (uint64_t)-1;
+                }
 
                 if (entry->d_inode != 0 && entry->d_inode != target_ino
                     && entry->d_inode != dir_ino) {
@@ -1695,6 +1781,67 @@ static uint64_t nevfs_volume_rpc_trusted(NevaObject* obj, const NevaMessage* msg
         nevfs_write_inode(vol, dir_ino, &dir_inode);
 
         return 0;
+    }
+
+    // RENAME(old_path, new_path). The redo journal commits both directory
+    // changes as one unit, so recovery exposes either name but never neither.
+    // Directory moves remain unsupported until parent-link updates are covered.
+    if (msg->method == VFS_RPC_RENAME) {
+        const char* old_path = (const char*)msg->arg0;
+        const char* new_path = (const char*)msg->arg1;
+        uint32_t old_dir_ino;
+        uint32_t new_dir_ino;
+        NevfsInode old_dir;
+        NevfsInode new_dir;
+        char old_name[256];
+        char new_name[256];
+        if (nevfs_resolve_parent(vol, old_path, &old_dir_ino, &old_dir,
+                                 old_name, sizeof(old_name)) < 0
+            || nevfs_resolve_parent(vol, new_path, &new_dir_ino, &new_dir,
+                                    new_name, sizeof(new_name)) < 0) {
+            return (uint64_t)-1;
+        }
+
+        uint16_t uid, gid;
+        const uint16_t* groups;
+        uint8_t group_count;
+        nevfs_getCallerIds(&uid, &gid, &groups, &group_count);
+        if (nevfs_check_access(&old_dir, uid, gid, groups, group_count,
+                               NEVFS_ACCESS_WRITE) < 0
+            || nevfs_check_access(&new_dir, uid, gid, groups, group_count,
+                                  NEVFS_ACCESS_WRITE) < 0) {
+            return (uint64_t)-1;
+        }
+
+        uint32_t target_ino;
+        NevfsInode target;
+        if (nevfs_dir_lookup(vol, &old_dir, old_name,
+                             &target_ino, &target, NULL) < 0
+            || (target.i_mode & NEVFS_S_IFMT) == NEVFS_S_IFDIR
+            || (target.i_flags & NEVFS_FL_IMMUTABLE)) {
+            return (uint64_t)-1;
+        }
+        uint32_t existing_ino;
+        NevfsInode existing;
+        if (nevfs_dir_lookup(vol, &new_dir, new_name,
+                             &existing_ino, &existing, NULL) == 0) {
+            return (uint64_t)-1;
+        }
+
+        if (nevfs_dir_remove_entry(vol, old_dir_ino, &old_dir, old_name) < 0) {
+            return (uint64_t)-1;
+        }
+        NevfsInode* destination_dir = &new_dir;
+        if (old_dir_ino == new_dir_ino) destination_dir = &old_dir;
+        uint8_t file_type = (target.i_mode & NEVFS_S_IFMT) == NEVFS_S_IFLNK
+            ? NEVFS_FT_LNK : NEVFS_FT_REG;
+        if (nevfs_dir_add_entry(vol, new_dir_ino, destination_dir, new_name,
+                                target_ino, file_type) < 0) {
+            return (uint64_t)-1;
+        }
+        target.i_ctime = nevfs_now();
+        return nevfs_write_inode(vol, target_ino, &target) < 0
+            ? (uint64_t)-1 : 0;
     }
 
     // LINK(existing_path, new_path)
@@ -1745,6 +1892,47 @@ static uint64_t nevfs_volume_rpc_trusted(NevaObject* obj, const NevaMessage* msg
     return (uint64_t)-1;
 }
 
+static uint64_t nevfs_volume_rpc_trusted(NevaObject* obj, const NevaMessage* msg) {
+    NevfsVolume* vol = (NevfsVolume*)obj;
+    int mutating = msg->method == VFS_RPC_CREATE
+        || msg->method == VFS_RPC_UNLINK
+        || msg->method == VFS_RPC_MKDIR
+        || msg->method == VFS_RPC_RMDIR
+        || msg->method == VFS_RPC_RENAME
+        || msg->method == VFS_RPC_LINK;
+    if (!mutating) return nevfs_volume_rpc_unlocked(obj, msg);
+
+    uint64_t irq = spinlock_acquire_irqsave(&vol->mutation_lock);
+    NevfsSuperblock old_superblock = vol->sb;
+    size_t gdt_bytes = (size_t)vol->num_groups * sizeof(NevfsGroupDesc);
+    NevfsGroupDesc* old_gdt = (NevfsGroupDesc*)kmalloc(gdt_bytes);
+    uint64_t result = (uint64_t)-1;
+    if (old_gdt) memcpy(old_gdt, vol->gdt, gdt_bytes);
+    if (old_gdt && !vol->failed && fs_journal_begin(vol->journal) == 0) {
+        result = nevfs_volume_rpc_unlocked(obj, msg);
+        if (result == (uint64_t)-1
+            || (msg->method == VFS_RPC_CREATE && result == 0)) {
+            fs_journal_abort(vol->journal);
+            vol->sb = old_superblock;
+            memcpy(vol->gdt, old_gdt, gdt_bytes);
+            result = (uint64_t)-1;
+        } else if (vol->failed || fs_journal_commit(vol->journal) < 0) {
+            if (vol->journal->active) fs_journal_abort(vol->journal);
+            if (msg->method == VFS_RPC_CREATE && result != 0) {
+                handle_release((neva_handle_t)result);
+            }
+            vol->sb = old_superblock;
+            memcpy(vol->gdt, old_gdt, gdt_bytes);
+            vol->failed = 1;
+            result = (uint64_t)-1;
+        }
+    }
+    if (old_gdt) kfree(old_gdt);
+    spinlock_release(&vol->mutation_lock);
+    spinlock_irq_restore(irq);
+    return result;
+}
+
 static uint64_t nevfs_volume_rpc(NevaObject* obj, const NevaMessage* msg) {
     return vfs_dispatch_with_user_copy(obj, msg, nevfs_volume_rpc_trusted);
 }
@@ -1753,8 +1941,115 @@ static uint64_t nevfs_volume_rpc(NevaObject* obj, const NevaMessage* msg) {
 // Mount
 // ============================================================================
 
+static int nevfs_validate_volume(NevfsVolume* vol) {
+    uint64_t free_blocks = 0;
+    uint64_t free_inodes = 0;
+    uint32_t inode_table_blocks =
+        (vol->inodes_per_group * vol->inode_size + NEVFS_BLOCK_SIZE - 1)
+        / NEVFS_BLOCK_SIZE;
+    uint8_t* block_bitmap = (uint8_t*)kmalloc(NEVFS_BLOCK_SIZE);
+    uint8_t* inode_bitmap = (uint8_t*)kmalloc(NEVFS_BLOCK_SIZE);
+    if (!block_bitmap || !inode_bitmap) {
+        if (block_bitmap) kfree(block_bitmap);
+        if (inode_bitmap) kfree(inode_bitmap);
+        return -1;
+    }
+
+    for (uint32_t group = 0; group < vol->num_groups; group++) {
+        uint64_t group_start = (uint64_t)vol->first_data_block
+                             + (uint64_t)group * vol->blocks_per_group;
+        uint64_t group_end = group_start + vol->blocks_per_group;
+        if (group_start >= vol->blocks_count) goto invalid;
+        if (group_end > vol->blocks_count) group_end = vol->blocks_count;
+        const NevfsGroupDesc* desc = &vol->gdt[group];
+        if (desc->bg_block_bitmap < group_start
+            || desc->bg_block_bitmap >= group_end
+            || desc->bg_inode_bitmap < group_start
+            || desc->bg_inode_bitmap >= group_end
+            || desc->bg_inode_table < group_start
+            || (uint64_t)desc->bg_inode_table + inode_table_blocks > group_end
+            || desc->bg_block_bitmap == desc->bg_inode_bitmap) {
+            goto invalid;
+        }
+        if (nevfs_read_block(vol, desc->bg_block_bitmap, block_bitmap) < 0
+            || nevfs_read_block(vol, desc->bg_inode_bitmap, inode_bitmap) < 0) {
+            goto invalid;
+        }
+
+        uint32_t group_blocks = (uint32_t)(group_end - group_start);
+        uint32_t group_free_blocks = 0;
+        for (uint32_t bit = 0; bit < group_blocks; bit++) {
+            if (!(block_bitmap[bit / 8] & (1U << (bit % 8)))) {
+                group_free_blocks++;
+            }
+        }
+        if (group_free_blocks != desc->bg_free_blocks) goto invalid;
+        free_blocks += group_free_blocks;
+
+        uint32_t first_inode = group * vol->inodes_per_group + 1;
+        uint32_t group_inodes = vol->inodes_per_group;
+        if ((uint64_t)first_inode + group_inodes - 1 > vol->inodes_count) {
+            group_inodes = vol->inodes_count - first_inode + 1;
+        }
+        uint32_t group_free_inodes = 0;
+        for (uint32_t bit = 0; bit < group_inodes; bit++) {
+            if (!(inode_bitmap[bit / 8] & (1U << (bit % 8)))) {
+                group_free_inodes++;
+                continue;
+            }
+            uint32_t inode_number = first_inode + bit;
+            if (inode_number == 1) continue;
+            NevfsInode inode;
+            if (nevfs_read_inode(vol, inode_number, &inode) < 0
+                || inode.i_links_count == 0) {
+                goto invalid;
+            }
+            uint16_t type = inode.i_mode & NEVFS_S_IFMT;
+            if (type != NEVFS_S_IFREG && type != NEVFS_S_IFDIR
+                && type != NEVFS_S_IFLNK) {
+                goto invalid;
+            }
+            for (uint32_t pointer = 0; pointer < NEVFS_N_BLOCKS; pointer++) {
+                uint32_t block = inode.i_block[pointer];
+                if (block != 0
+                    && (block < vol->first_data_block
+                        || block >= vol->blocks_count)) {
+                    goto invalid;
+                }
+            }
+        }
+        if (group_free_inodes != desc->bg_free_inodes) goto invalid;
+        free_inodes += group_free_inodes;
+    }
+
+    if (free_blocks != vol->sb.s_free_blocks
+        || free_inodes != vol->sb.s_free_inodes) {
+        goto invalid;
+    }
+    NevfsInode root;
+    if (nevfs_read_inode(vol, NEVFS_ROOT_INO, &root) < 0
+        || (root.i_mode & NEVFS_S_IFMT) != NEVFS_S_IFDIR
+        || root.i_links_count < 2) {
+        goto invalid;
+    }
+    kfree(inode_bitmap);
+    kfree(block_bitmap);
+    return 0;
+
+invalid:
+    kfree(inode_bitmap);
+    kfree(block_bitmap);
+    return -1;
+}
+
 IVfs* nevfs_mount(IBlockDevice* dev) {
     if (!dev) return NULL;
+
+    const IBlockDeviceVTable* block_vtable = blk_vt(dev);
+    uint64_t device_sectors = block_vtable->get_size(dev);
+    if (device_sectors < NEVFS_BLOCK_SIZE / BLOCK_SIZE || !block_vtable->flush) {
+        return NULL;
+    }
 
     // Read superblock from block 1
     uint8_t sb_buf[NEVFS_BLOCK_SIZE];
@@ -1773,6 +2068,39 @@ IVfs* nevfs_mount(IBlockDevice* dev) {
     if (sb->s_magic != NEVFS_MAGIC) return NULL;
     if (sb->s_version != NEVFS_VERSION) return NULL;
 
+    uint32_t block_size = sb->s_block_size;
+    uint32_t blocks_count = sb->s_blocks_count;
+    uint32_t blocks_per_group = sb->s_blocks_per_group;
+    uint32_t inodes_per_group = sb->s_inodes_per_group;
+    uint32_t inode_size = sb->s_inode_size;
+    uint32_t first_data_block = sb->s_first_data_block;
+    if (block_size != NEVFS_BLOCK_SIZE
+        || blocks_count == 0
+        || (uint64_t)blocks_count * (NEVFS_BLOCK_SIZE / BLOCK_SIZE) > device_sectors
+        || blocks_per_group == 0 || blocks_per_group > NEVFS_BLOCK_SIZE * 8U
+        || inodes_per_group == 0 || inodes_per_group > NEVFS_BLOCK_SIZE * 8U
+        || inode_size != sizeof(NevfsInode)
+        || sb->s_inodes_count == 0
+        || sb->s_free_blocks > blocks_count
+        || sb->s_free_inodes > sb->s_inodes_count) {
+        return NULL;
+    }
+    uint32_t usable_blocks = blocks_count > first_data_block
+        ? blocks_count - first_data_block : 0;
+    if (usable_blocks == 0) return NULL;
+    uint32_t num_groups = (usable_blocks + blocks_per_group - 1)
+                        / blocks_per_group;
+    if (num_groups == 0
+        || sb->s_inodes_count != num_groups * inodes_per_group) {
+        return NULL;
+    }
+    uint32_t gdt_blocks = (num_groups * sizeof(NevfsGroupDesc)
+                           + NEVFS_BLOCK_SIZE - 1) / NEVFS_BLOCK_SIZE;
+    uint32_t journal_start_block = 2 + gdt_blocks;
+    if (first_data_block != journal_start_block + NEVFS_JOURNAL_BLOCKS) {
+        return NULL;
+    }
+
     // Allocate volume struct
     NevfsVolume* vol = (NevfsVolume*)kmalloc(sizeof(NevfsVolume));
     if (!vol) return NULL;
@@ -1782,23 +2110,35 @@ IVfs* nevfs_mount(IBlockDevice* dev) {
                       (const INevaObjectVTable*)&nevfs_volume_vtable,
                       NEVA_OBJECT_VFS);
     vol->dev = dev;
-    vol->block_size = sb->s_block_size;
+    vol->block_size = block_size;
     vol->sectors_per_block = vol->block_size / BLOCK_SIZE;
-    vol->inodes_per_group = sb->s_inodes_per_group;
-    vol->blocks_per_group = sb->s_blocks_per_group;
-    vol->inode_size = (uint16_t)sb->s_inode_size;
-    vol->first_data_block = sb->s_first_data_block;
-    vol->blocks_count = sb->s_blocks_count;
+    vol->inodes_per_group = inodes_per_group;
+    vol->blocks_per_group = blocks_per_group;
+    vol->inode_size = (uint16_t)inode_size;
+    vol->first_data_block = first_data_block;
+    vol->blocks_count = blocks_count;
     vol->inodes_count = sb->s_inodes_count;
-    vol->num_groups = (vol->blocks_count + vol->blocks_per_group - 1) / vol->blocks_per_group;
+    vol->num_groups = num_groups;
 
     memcpy(&vol->sb, sb, sizeof(NevfsSuperblock));
     spinlock_init(&vol->lock);
+    spinlock_init(&vol->mutation_lock);
+
+    vol->journal = (FsJournal*)kmalloc(sizeof(FsJournal));
+    if (!vol->journal
+        || fs_journal_init(vol->journal, dev,
+                           (uint64_t)journal_start_block * sectors_per_block,
+                           NEVFS_JOURNAL_BLOCKS * sectors_per_block) < 0
+        || fs_journal_recover(vol->journal) < 0) {
+        if (vol->journal) kfree(vol->journal);
+        kfree(vol);
+        return NULL;
+    }
 
     // Cache the GDT (group descriptor table)
-    uint32_t gdt_blocks = (vol->num_groups * sizeof(NevfsGroupDesc) + NEVFS_BLOCK_SIZE - 1) / NEVFS_BLOCK_SIZE;
     vol->gdt = (NevfsGroupDesc*)kmalloc(gdt_blocks * NEVFS_BLOCK_SIZE);
     if (!vol->gdt) {
+        kfree(vol->journal);
         kfree(vol);
         return NULL;
     }
@@ -1806,9 +2146,17 @@ IVfs* nevfs_mount(IBlockDevice* dev) {
     for (uint32_t i = 0; i < gdt_blocks; i++) {
         if (nevfs_read_block(vol, 2 + i, (uint8_t*)vol->gdt + i * NEVFS_BLOCK_SIZE) < 0) {
             kfree(vol->gdt);
+            kfree(vol->journal);
             kfree(vol);
             return NULL;
         }
+    }
+
+    if (nevfs_validate_volume(vol) < 0) {
+        kfree(vol->gdt);
+        kfree(vol->journal);
+        kfree(vol);
+        return NULL;
     }
 
     LOG_INFO0("nevfs: mounted successfully\n");

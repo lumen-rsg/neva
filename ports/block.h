@@ -33,6 +33,10 @@ typedef struct {
 
     // Get total number of sectors (BLOCK_RPC_GET_SIZE)
     uint64_t (*get_size)(IBlockDevice* self);
+
+    // Persist all completed writes before any later write is made durable.
+    // Filesystems use this as the ordering barrier for journal commits.
+    int (*flush)(IBlockDevice* self);
 } IBlockDeviceVTable;
 
 struct IBlockDevice {

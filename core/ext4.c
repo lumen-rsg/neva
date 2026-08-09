@@ -168,7 +168,10 @@ _Static_assert(sizeof(Ext4DxEntry) == 8, "Ext4DxEntry must be 8 bytes");
 
 // Feature flags
 #define EXT4_FEATURE_INCOMPAT_EXTENTS  0x0040
+#define EXT4_FEATURE_INCOMPAT_FILETYPE 0x0002
 #define EXT4_FEATURE_COMPAT_DIR_INDEX  0x0020
+#define EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER 0x0001
+#define EXT4_FEATURE_RO_COMPAT_LARGE_FILE   0x0002
 
 // Inode flag: directory uses htree indexing
 #define EXT4_INDEX_FL                  0x1000
@@ -227,6 +230,8 @@ struct Ext4Volume {
     uint16_t      inode_size;          // from superblock (typically 256)
     uint32_t      first_data_block;    // 0 or 1 depending on block_size
     uint32_t      num_block_groups;
+    uint32_t      total_blocks;
+    uint32_t      total_inodes;
     Ext4BlockGroupDescriptor* bgdt;   // cached block group descriptor table
 };
 
@@ -309,7 +314,10 @@ extern void  kfree(void* ptr);
 
 static int ext4_read_block(IBlockDevice* dev, const Ext4Volume* vol,
                            uint32_t block_num, void* buf) {
-    uint32_t sector = block_num * vol->sectors_per_block;
+    if (block_num >= vol->total_blocks) return -1;
+    uint64_t sector64 = (uint64_t)block_num * vol->sectors_per_block;
+    if (sector64 > UINT32_MAX) return -1;
+    uint32_t sector = (uint32_t)sector64;
     int r = blk_vt(dev)->read(dev, sector, buf, vol->sectors_per_block);
     return (r < 0) ? -1 : 0;
 }
@@ -320,7 +328,7 @@ static int ext4_read_block(IBlockDevice* dev, const Ext4Volume* vol,
 
 static int ext4_read_inode(IBlockDevice* dev, const Ext4Volume* vol,
                            uint32_t inode_num, void* inode_buf) {
-    if (inode_num == 0) return -1;
+    if (inode_num == 0 || inode_num > vol->total_inodes) return -1;
 
     uint32_t group = (inode_num - 1) / vol->inodes_per_group;
     uint32_t index = (inode_num - 1) % vol->inodes_per_group;
@@ -332,6 +340,7 @@ static int ext4_read_inode(IBlockDevice* dev, const Ext4Volume* vol,
     uint32_t block_offset = byte_offset / vol->block_size;
     uint32_t offset_in_block = byte_offset % vol->block_size;
 
+    if ((uint64_t)inode_table_block + block_offset >= vol->total_blocks) return -1;
     uint8_t* block_buf = (uint8_t*)kmalloc(vol->block_size);
     if (!block_buf) return -1;
     if (ext4_read_block(dev, vol, inode_table_block + block_offset, block_buf) < 0) {
@@ -375,6 +384,63 @@ static int ext4_read_inode(IBlockDevice* dev, const Ext4Volume* vol,
 // Extent Tree Traversal
 // ============================================================================
 
+static int ext4_validate_extent_node(IBlockDevice* dev, const Ext4Volume* vol,
+                                     const void* node, uint32_t node_size,
+                                     uint16_t expected_depth) {
+    if (!node || node_size < sizeof(Ext4ExtentHeader)) return -1;
+    const Ext4ExtentHeader* header = (const Ext4ExtentHeader*)node;
+    uint16_t entries = rd16(&header->eh_entries);
+    uint16_t maximum = rd16(&header->eh_max);
+    uint16_t depth = rd16(&header->eh_depth);
+    uint16_t capacity = (uint16_t)((node_size - sizeof(*header))
+                                   / sizeof(Ext4Extent));
+    if (rd16(&header->eh_magic) != 0xA30A || depth != expected_depth
+        || depth > 5 || entries > maximum || maximum > capacity) {
+        return -1;
+    }
+
+    uint64_t previous_end = 0;
+    if (depth == 0) {
+        const Ext4Extent* extents = (const Ext4Extent*)((const uint8_t*)node
+                                                        + sizeof(*header));
+        for (uint16_t i = 0; i < entries; i++) {
+            uint32_t logical = rd32(&extents[i].ee_block);
+            uint16_t length = rd16(&extents[i].ee_len);
+            uint32_t physical = rd32(&extents[i].ee_start_lo);
+            if (length == 0 || rd16(&extents[i].ee_start_hi) != 0
+                || logical < previous_end
+                || (uint64_t)logical + length > UINT32_MAX
+                || physical == 0
+                || (uint64_t)physical + length > vol->total_blocks) {
+                return -1;
+            }
+            previous_end = (uint64_t)logical + length;
+        }
+        return 0;
+    }
+
+    const Ext4ExtentIdx* indexes = (const Ext4ExtentIdx*)((const uint8_t*)node
+                                                           + sizeof(*header));
+    uint32_t previous_key = 0;
+    for (uint16_t i = 0; i < entries; i++) {
+        uint32_t key = rd32(&indexes[i].ei_block);
+        uint32_t child = rd32(&indexes[i].ei_leaf_lo);
+        if ((i > 0 && key <= previous_key) || rd16(&indexes[i].ei_leaf_hi) != 0
+            || child == 0 || child >= vol->total_blocks) {
+            return -1;
+        }
+        uint8_t* child_node = (uint8_t*)kmalloc(vol->block_size);
+        if (!child_node) return -1;
+        int result = ext4_read_block(dev, vol, child, child_node) < 0
+            ? -1 : ext4_validate_extent_node(dev, vol, child_node,
+                                             vol->block_size, depth - 1);
+        kfree(child_node);
+        if (result < 0) return -1;
+        previous_key = key;
+    }
+    return 0;
+}
+
 static uint32_t ext4_extent_lookup(IBlockDevice* dev, const Ext4Volume* vol,
                                    const uint32_t* extent_root,
                                    uint32_t logical_block) {
@@ -388,6 +454,15 @@ static uint32_t ext4_extent_lookup(IBlockDevice* dev, const Ext4Volume* vol,
         hdr = (const Ext4ExtentHeader*)current_node;
         uint16_t depth = rd16(&hdr->eh_depth);
         uint16_t entries = rd16(&hdr->eh_entries);
+        uint16_t maximum = rd16(&hdr->eh_max);
+        uint16_t capacity = (uint16_t)(((from_disk ? vol->block_size : 60U)
+                                        - sizeof(Ext4ExtentHeader))
+                                       / sizeof(Ext4Extent));
+        if (rd16(&hdr->eh_magic) != 0xA30A || depth > 5
+            || entries > maximum || maximum > capacity) {
+            if (from_disk) kfree((void*)current_node);
+            return 0;
+        }
 
         if (depth == 0) {
             // Leaf node — walk extents
@@ -397,9 +472,20 @@ static uint32_t ext4_extent_lookup(IBlockDevice* dev, const Ext4Volume* vol,
                 uint16_t ee_len = rd16(&ext[i].ee_len);
                 uint32_t ee_start_lo = rd32(&ext[i].ee_start_lo);
                 uint16_t ee_start_hi = rd16(&ext[i].ee_start_hi);
-                uint32_t phys_start = ((uint32_t)ee_start_hi << 16) | ee_start_lo;
+                if (ee_start_hi != 0) {
+                    if (from_disk) kfree((void*)current_node);
+                    return 0;
+                }
+                uint32_t phys_start = ee_start_lo;
 
-                if (logical_block >= ee_block && logical_block < ee_block + ee_len) {
+                uint64_t extent_end = (uint64_t)ee_block + ee_len;
+                uint64_t physical_end = (uint64_t)phys_start + ee_len;
+                if (ee_len == 0 || extent_end > UINT32_MAX
+                    || physical_end > vol->total_blocks) {
+                    if (from_disk) kfree((void*)current_node);
+                    return 0;
+                }
+                if (logical_block >= ee_block && logical_block < extent_end) {
                     uint32_t result = phys_start + (logical_block - ee_block);
                     if (from_disk) kfree((void*)current_node);
                     return result;
@@ -417,13 +503,17 @@ static uint32_t ext4_extent_lookup(IBlockDevice* dev, const Ext4Volume* vol,
                 if (logical_block >= ei_block_val) {
                     uint32_t leaf_lo = rd32(&idx[i].ei_leaf_lo);
                     uint16_t leaf_hi = rd16(&idx[i].ei_leaf_hi);
-                    child_block = ((uint32_t)leaf_hi << 16) | leaf_lo;
+                    if (leaf_hi != 0) {
+                        if (from_disk) kfree((void*)current_node);
+                        return 0;
+                    }
+                    child_block = leaf_lo;
                 } else {
                     break;
                 }
             }
             if (from_disk) kfree((void*)current_node);
-            if (child_block == 0) return 0;
+            if (child_block == 0 || child_block >= vol->total_blocks) return 0;
 
             // Read child block
             uint8_t* child_buf = (uint8_t*)kmalloc(vol->block_size);
@@ -713,6 +803,12 @@ static int ext4_walk_directory(IBlockDevice* dev, const Ext4Volume* vol,
     }
 
     const Ext4Inode* inode = (const Ext4Inode*)inode_buf;
+    if (ext4_validate_extent_node(dev, vol, inode->i_block,
+                                 sizeof(inode->i_block),
+                                 rd16((const uint8_t*)inode->i_block + 6)) < 0) {
+        kfree(inode_buf);
+        return -1;
+    }
     uint32_t dir_size = rd32(&inode->i_size_lo);
     if (dir_size == 0) { kfree(inode_buf); return -1; }
 
@@ -736,12 +832,28 @@ static int ext4_walk_directory(IBlockDevice* dev, const Ext4Volume* vol,
 
         uint32_t offset = 0;
         while (offset < vol->block_size && pos + offset < dir_size) {
+            if (vol->block_size - offset < sizeof(Ext4DirEntry)) {
+                kfree(block_buf);
+                kfree(inode_buf);
+                return -1;
+            }
             const Ext4DirEntry* raw = (const Ext4DirEntry*)(block_buf + offset);
             uint16_t rec_len = rd16(&raw->rec_len);
-            if (rec_len == 0) break;
+            if (rec_len < sizeof(Ext4DirEntry) || (rec_len & 3U) != 0
+                || rec_len > vol->block_size - offset
+                || raw->name_len > rec_len - sizeof(Ext4DirEntry)) {
+                kfree(block_buf);
+                kfree(inode_buf);
+                return -1;
+            }
 
             uint32_t ino = rd32(&raw->inode);
             uint8_t name_len = raw->name_len;
+            if (ino > vol->total_inodes) {
+                kfree(block_buf);
+                kfree(inode_buf);
+                return -1;
+            }
 
             if (ino != 0 && name_len > 0) {
                 // Skip . and ..
@@ -1208,6 +1320,11 @@ static uint64_t ext4_volume_rpc_trusted(NevaObject* self, const NevaMessage* msg
         uint8_t inode_buf[256];
         if (ext4_read_inode(vol->dev, vol, entry.inode_number, inode_buf) < 0) return 0;
         const Ext4Inode* inode = (const Ext4Inode*)inode_buf;
+        uint16_t extent_depth = rd16((const uint8_t*)inode->i_block + 6);
+        if (ext4_validate_extent_node(vol->dev, vol, inode->i_block,
+                                     sizeof(inode->i_block), extent_depth) < 0) {
+            return 0;
+        }
 
         // Allocate file object
         Ext4File* f = (Ext4File*)kmalloc(sizeof(Ext4File));
@@ -1272,33 +1389,64 @@ static const IVfsVTable ext4_volume_vtable = {
 IVfs* ext4_mount(IBlockDevice* block_dev) {
     if (!block_dev) return NULL;
 
+    const IBlockDeviceVTable* block_vtable = blk_vt(block_dev);
+    uint64_t device_sectors = block_vtable->get_size(block_dev);
+    if (device_sectors < 4) return NULL;
+
     // Superblock is always at byte offset 1024 = sectors 2-3
     uint8_t sb_buf[1024];
-    if (blk_vt(block_dev)->read(block_dev, 2, sb_buf, 2) < 0) return NULL;
+    if (block_vtable->read(block_dev, 2, sb_buf, 2) != 2) return NULL;
 
     const Ext4Superblock* sb = (const Ext4Superblock*)sb_buf;
 
     // Validate magic
     if (rd16(&sb->s_magic) != 0xEF53) return NULL;
 
-    // Must have extents feature
+    // Fail closed on every feature that changes metadata interpretation. This
+    // read-only driver intentionally supports only extents and dir_entry_2.
+    uint32_t compat = rd32(&sb->s_feature_compat);
     uint32_t incompat = rd32(&sb->s_feature_incompat);
-    if (!(incompat & EXT4_FEATURE_INCOMPAT_EXTENTS)) {
+    uint32_t ro_compat = rd32(&sb->s_feature_ro_compat);
+    if (!(incompat & EXT4_FEATURE_INCOMPAT_EXTENTS)
+        || (incompat & ~(EXT4_FEATURE_INCOMPAT_EXTENTS
+                         | EXT4_FEATURE_INCOMPAT_FILETYPE)) != 0
+        || (compat & ~EXT4_FEATURE_COMPAT_DIR_INDEX) != 0
+        || (ro_compat & ~(EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER
+                          | EXT4_FEATURE_RO_COMPAT_LARGE_FILE)) != 0) {
         LOG_INFO0("ext4: extents not enabled, skipping\n");
         return NULL;
     }
 
     // Compute geometry
-    uint32_t block_size = 1024 << rd32(&sb->s_log_block_size);
-    if (block_size > 4096) return NULL;
+    uint32_t log_block_size = rd32(&sb->s_log_block_size);
+    if (log_block_size > 2) return NULL;
+    uint32_t block_size = 1024U << log_block_size;
 
     uint32_t blocks_per_group = rd32(&sb->s_blocks_per_group);
     uint32_t inodes_per_group = rd32(&sb->s_inodes_per_group);
     uint32_t blocks_count = rd32(&sb->s_blocks_count_lo);
+    uint32_t inodes_count = rd32(&sb->s_inodes_count);
     uint16_t inode_size = rd16(&sb->s_inode_size);
     uint32_t first_data_block = rd32(&sb->s_first_data_block);
+    uint32_t sectors_per_block = block_size / BLOCK_SIZE;
+    if (blocks_count == 0 || inodes_count < 2
+        || blocks_per_group == 0 || inodes_per_group == 0
+        || blocks_per_group > block_size * 8U
+        || inodes_per_group > block_size * 8U
+        || inode_size < sizeof(Ext4Inode) || inode_size > block_size
+        || (inode_size & (inode_size - 1U)) != 0
+        || first_data_block != (block_size == 1024 ? 1U : 0U)
+        || rd16(&sb->s_state) != 1
+        || (uint64_t)blocks_count * sectors_per_block > device_sectors) {
+        return NULL;
+    }
 
     uint32_t num_groups = (blocks_count + blocks_per_group - 1) / blocks_per_group;
+    if (num_groups == 0
+        || (uint64_t)num_groups * inodes_per_group < inodes_count
+        || (uint64_t)(num_groups - 1) * inodes_per_group >= inodes_count) {
+        return NULL;
+    }
 
     // Allocate volume
     Ext4Volume* vol = (Ext4Volume*)kmalloc(sizeof(Ext4Volume));
@@ -1310,12 +1458,14 @@ IVfs* ext4_mount(IBlockDevice* block_dev) {
                       NEVA_OBJECT_VFS);
     vol->dev = block_dev;
     vol->block_size = block_size;
-    vol->sectors_per_block = block_size / 512;
+    vol->sectors_per_block = sectors_per_block;
     vol->inodes_per_group = inodes_per_group;
     vol->blocks_per_group = blocks_per_group;
     vol->inode_size = inode_size;
     vol->first_data_block = first_data_block;
     vol->num_block_groups = num_groups;
+    vol->total_blocks = blocks_count;
+    vol->total_inodes = inodes_count;
 
     // Cache block group descriptor table
     size_t bgdt_bytes = (size_t)num_groups * sizeof(Ext4BlockGroupDescriptor);
@@ -1352,6 +1502,37 @@ IVfs* ext4_mount(IBlockDevice* block_dev) {
         copied += chunk;
     }
     kfree(bgdt_buf);
+
+    uint32_t inode_table_blocks =
+        (inodes_per_group * inode_size + block_size - 1) / block_size;
+    for (uint32_t group = 0; group < num_groups; group++) {
+        uint32_t table = rd32(&vol->bgdt[group].bg_inode_table_lo);
+        uint64_t group_start = (uint64_t)group * blocks_per_group;
+        uint64_t group_end = group_start + blocks_per_group;
+        if (group_end > blocks_count) group_end = blocks_count;
+        if (table < group_start || (uint64_t)table + inode_table_blocks > group_end) {
+            kfree(vol->bgdt);
+            kfree(vol);
+            return NULL;
+        }
+    }
+
+    uint8_t root_buffer[256];
+    if (ext4_read_inode(block_dev, vol, 2, root_buffer) < 0) {
+        kfree(vol->bgdt);
+        kfree(vol);
+        return NULL;
+    }
+    const Ext4Inode* root = (const Ext4Inode*)root_buffer;
+    if ((rd16(&root->i_mode) & S_IFMT) != S_IFDIR
+        || rd16(&root->i_links_count) == 0
+        || ext4_validate_extent_node(block_dev, vol, root->i_block,
+                                    sizeof(root->i_block),
+                                    rd16((const uint8_t*)root->i_block + 6)) < 0) {
+        kfree(vol->bgdt);
+        kfree(vol);
+        return NULL;
+    }
 
     LOG_INFO_U("ext4: block_size=", block_size);
     LOG_INFO_U("ext4: groups=", num_groups);

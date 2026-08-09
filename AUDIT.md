@@ -244,7 +244,7 @@ Progress:
   complete cleanup of 257 tracked allocations; 1- and 4-vCPU QEMU regressions
   pass.
 
-### [ ] P1.3 Serialize and harden device drivers
+### [x] P1.3 Serialize and harden device drivers
 
 - Protect virtio request state and queues across CPUs.
 - Restore prior interrupt state rather than unconditionally enabling IRQs.
@@ -252,7 +252,33 @@ Progress:
 - Add reset/timeout recovery and validate DMA buffer lifetime and contiguity.
 - Lock IRQ registration/dispatch and define duplicate-PPI semantics.
 
-### [ ] P1.4 Validate filesystems and add crash consistency
+Progress:
+
+- [x] Serialized every virtio descriptor/request path and the network, console,
+  and input producer/consumer state with IRQ-save locks. Callers now restore the
+  prior DAIF state instead of unconditionally enabling interrupts, and malformed
+  used-ring descriptor IDs fail the affected device closed.
+- [x] Negotiated both 32-bit modern feature pages, required
+  `VIRTIO_F_VERSION_1`, intersected requested features with device features, and
+  verified `FEATURES_OK`. Fake-MMIO host tests cover missing mandatory features,
+  feature rejection, high-address queue registers, and a stuck reset.
+- [x] Allocated vrings and all descriptor payload buffers through an explicit
+  page-aligned contiguous PMM contract; GPU framebuffer pages remain an explicit
+  scatter-gather list. Payloads remain owned until completion, or until a
+  synchronous reset proves DMA stopped; an unconfirmed reset retains the buffer.
+- [x] Reset and re-negotiate the single-queue block device after timeout while
+  reusing its owned vring. Multi-queue devices reset to a safe offline state when
+  replaying complete device state is not possible during the failing request.
+- [x] Serialized IRQ registration, visibility, and callback snapshots. Repeated
+  PPI registration is idempotent only for the same handler and preserves the
+  first context; conflicting PPIs and all duplicate SPIs fail closed. Concurrent
+  host registration/dispatch tests pass.
+- [x] Strict cross-build and all seven host suites pass. The 1- and 4-vCPU QEMU
+  regressions each pass 25 checks; a 4-vCPU all-device boot initializes block,
+  GPU, two input devices, console, and net, and `nettest` completes a real virtio
+  transmit with link up.
+
+### [x] P1.4 Validate filesystems and add crash consistency
 
 - Validate every FAT32, ext4, and NevFS geometry value against the device size.
 - Fail closed on unsupported ext4 feature flags and corrupt metadata.
@@ -260,6 +286,37 @@ Progress:
 - Serialize filesystem mutations and define atomic rename/write behavior.
 - Add journaling or another recovery protocol, write barriers, fsck, and
   power-loss/fault-injection tests.
+
+Progress:
+
+- [x] FAT32 now validates its complete BPB geometry, FAT capacity, root cluster,
+  recovery-journal reservation, and advertised sector count against the block
+  device. Ext4 validates block/group/inode geometry, descriptor-table bounds,
+  inode tables, directory records, and complete extent trees, and rejects every
+  unsupported compat, incompat, or read-only-compatible feature. NevFS validates
+  its device bounds, journal/GDT/group layout, bitmap free counts, allocated
+  inode types and pointers, directory records, and root inode before mounting.
+- [x] File objects are released only by the common last-reference destructor;
+  CLOSE no longer frees or performs an unjournaled NevFS metadata write. FAT32,
+  ext4, and NevFS file destructors reclaim their allocations without a second
+  close path.
+- [x] Serialized every FAT32 and NevFS namespace/data mutation per volume. A
+  checksummed redo journal stages complete RPC writes and namespace changes,
+  persists payload before its commit record, replays home sectors after a real
+  block flush, and clears the record only after a second flush. Virtio-blk now
+  requires and issues `VIRTIO_BLK_T_FLUSH`; unsupported devices fail closed.
+- [x] Regular-file rename is atomic within a FAT32 directory and across NevFS
+  directories; cross-directory FAT moves and NevFS directory moves explicitly
+  fail without mutation. Each userspace write (bounded to 4 KiB) is one journal
+  transaction. Unified VFS forwarding preserves both rename/link paths.
+- [x] Mount-time NevFS fsck rejects free-count, bitmap, inode, pointer, and root
+  inconsistencies. Host fault injection cuts every journal persistence phase
+  and proves recovery yields the complete old or new state, never a mixture.
+  QEMU corrupt-image boots reject oversized FAT32 geometry, an unsupported ext4
+  incompat feature, and a NevFS accounting mismatch while reaching recovery.
+- [x] The strict cross-build and all eight host suites pass. The 1- and 4-vCPU
+  QEMU regressions each pass 31 checks, including live NevFS create, cross-dir
+  atomic rename, visibility, unlink, and rmdir through the shell consumer path.
 
 ### [ ] P1.5 Correct timekeeping and CPU discovery
 

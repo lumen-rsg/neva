@@ -56,6 +56,11 @@ static uint64_t ram_block_get_size(IBlockDevice* self) {
     return dev->num_sectors;
 }
 
+static int ram_block_flush(IBlockDevice* self) {
+    (void)self;
+    return 0;
+}
+
 static uint64_t ram_block_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
     IBlockDevice* dev = (IBlockDevice*)self;
     
@@ -85,7 +90,8 @@ static const IBlockDeviceVTable ram_block_vtable = {
     .base_vtable = { .rpc = ram_block_rpc, .get_type = NULL, .destroy = NULL },
     .read = ram_block_read,
     .write = ram_block_write,
-    .get_size = ram_block_get_size
+    .get_size = ram_block_get_size,
+    .flush = ram_block_flush,
 };
 
 // --- Initialization ---

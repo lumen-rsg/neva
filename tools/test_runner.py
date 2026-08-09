@@ -65,6 +65,15 @@ TESTS = [
     # Phase 4/9: disk file read
     ('cat test.txt', [b'Hello from'], 'cat_test_txt'),
 
+    # P1.4: NevFS namespace mutations are committed through one journal
+    # transaction, including both sides of rename.
+    ('touch p14-old', [], 'nevfs_create'),
+    ('mkdir p14-dir', [], 'nevfs_mkdir'),
+    ('mv p14-old p14-dir/p14-new', [], 'nevfs_atomic_rename'),
+    ('ls p14-dir', [b'p14-new'], 'nevfs_rename_visible'),
+    ('rm p14-dir/p14-new', [], 'nevfs_unlink'),
+    ('rmdir p14-dir', [], 'nevfs_rmdir'),
+
     # Phase 3: ELF loader
     ('sysinfo', [b'Hello from sysinfo (ELF)!'], 'run_sysinfo'),
 

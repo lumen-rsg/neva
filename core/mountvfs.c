@@ -304,7 +304,7 @@ static uint64_t mountvfs_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
                 NevaObject* vfs_obj = &mv->mounts[i].vfs->base;
                 NevaMessage fwd = { .method = msg->method,
                                     .arg0 = (uint64_t)path,
-                                    .arg1 = 0, .arg2 = 0 };
+                                    .arg1 = msg->arg1, .arg2 = 0 };
                 uint64_t result = vfs_obj->vtable->rpc(vfs_obj, &fwd);
                 if (result != (uint64_t)-1) return result;
             }

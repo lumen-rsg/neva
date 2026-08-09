@@ -10,6 +10,8 @@
 #include "debug.h"
 #include "user_access.h"
 #include "vfs_user_access.h"
+#include "fs_journal.h"
+#include "spinlock.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -40,6 +42,8 @@ static inline const IBlockDeviceVTable* blk_vt(IBlockDevice* dev) {
 #define CLUSTER_FREE        0x00000000
 #define DIR_ENTRY_FREE      0xE5
 #define DIR_ENTRY_LAST      0x00
+#define FAT32_JOURNAL_START 8U
+#define FAT32_JOURNAL_SECTORS 24U
 
 // ============================================================================
 // FAT32 On-Disk Structures
@@ -112,6 +116,9 @@ struct Fat32Volume {
     uint32_t      data_start_sector;
     uint32_t      total_clusters;
     uint32_t      root_cluster;
+    FsJournal     journal;
+    SpinLock      mutation_lock;
+    int           failed;
 };
 
 struct Fat32File {
@@ -141,6 +148,23 @@ static inline uint32_t rd32(const void* p) {
     return (uint32_t)(b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24));
 }
 
+static int fat32_read(IBlockDevice* dev, Fat32Volume* vol,
+                      uint32_t sector, void* buffer, uint32_t count) {
+    if (vol && vol->journal.active) {
+        return fs_journal_read(&vol->journal, sector, buffer, count);
+    }
+    return blk_vt(dev)->read(dev, sector, buffer, count);
+}
+
+static int fat32_write(IBlockDevice* dev, Fat32Volume* vol,
+                       uint32_t sector, const void* buffer, uint32_t count) {
+    (void)dev;
+    if (!vol || !vol->journal.active) return -1;
+    int result = fs_journal_write(&vol->journal, sector, buffer, count);
+    if (result < 0) vol->failed = 1;
+    return result;
+}
+
 // ============================================================================
 // Low-Level FAT32 Operations
 // ============================================================================
@@ -152,11 +176,12 @@ static uint32_t cluster_to_sector(const Fat32Volume* vol, uint32_t cluster) {
 // Read a FAT entry. Returns 0 on success, -1 on error.
 static int fat_read_entry(IBlockDevice* dev, const Fat32Volume* vol,
                           uint32_t cluster, uint32_t* next) {
+    if (cluster < 2 || cluster >= vol->total_clusters + 2) return -1;
     uint32_t fat_sector = vol->fat_start_sector + (cluster * 4) / BLOCK_SIZE;
     uint32_t offset     = (cluster * 4) % BLOCK_SIZE;
 
     uint8_t buf[BLOCK_SIZE];
-    if (blk_vt(dev)->read(dev, fat_sector, buf, 1) < 0) return -1;
+    if (fat32_read(dev, (Fat32Volume*)vol, fat_sector, buf, 1) < 0) return -1;
 
     *next = rd32(buf + offset) & 0x0FFFFFFF;
     return 0;
@@ -165,11 +190,12 @@ static int fat_read_entry(IBlockDevice* dev, const Fat32Volume* vol,
 // Write a FAT entry.
 static int fat_write_entry(IBlockDevice* dev, const Fat32Volume* vol,
                            uint32_t cluster, uint32_t value) {
+    if (cluster < 2 || cluster >= vol->total_clusters + 2) return -1;
     uint32_t fat_sector = vol->fat_start_sector + (cluster * 4) / BLOCK_SIZE;
     uint32_t offset     = (cluster * 4) % BLOCK_SIZE;
 
     uint8_t buf[BLOCK_SIZE];
-    if (blk_vt(dev)->read(dev, fat_sector, buf, 1) < 0) return -1;
+    if (fat32_read(dev, (Fat32Volume*)vol, fat_sector, buf, 1) < 0) return -1;
 
     uint32_t old = rd32(buf + offset);
     // Preserve top 4 reserved bits
@@ -178,7 +204,7 @@ static int fat_write_entry(IBlockDevice* dev, const Fat32Volume* vol,
     buf[offset + 2] = (value >> 16) & 0xFF;
     buf[offset + 3] = (old & 0xF0) | ((value >> 24) & 0x0F);
 
-    if (blk_vt(dev)->write(dev, fat_sector, buf, 1) < 0) return -1;
+    if (fat32_write(dev, (Fat32Volume*)vol, fat_sector, buf, 1) < 0) return -1;
     return 0;
 }
 
@@ -189,7 +215,7 @@ static uint32_t fat_alloc_cluster(IBlockDevice* dev, const Fat32Volume* vol) {
         uint32_t offset     = (c * 4) % BLOCK_SIZE;
 
         uint8_t buf[BLOCK_SIZE];
-        if (blk_vt(dev)->read(dev, fat_sector, buf, 1) < 0) continue;
+        if (fat32_read(dev, (Fat32Volume*)vol, fat_sector, buf, 1) < 0) continue;
 
         if (rd32(buf + offset) == CLUSTER_FREE) {
             // Mark as end-of-chain
@@ -197,7 +223,7 @@ static uint32_t fat_alloc_cluster(IBlockDevice* dev, const Fat32Volume* vol) {
             buf[offset + 1] = 0xFF;
             buf[offset + 2] = 0xFF;
             buf[offset + 3] = 0x0F;
-            if (blk_vt(dev)->write(dev, fat_sector, buf, 1) < 0) return 0;
+            if (fat32_write(dev, (Fat32Volume*)vol, fat_sector, buf, 1) < 0) return 0;
             return c;
         }
     }
@@ -209,6 +235,7 @@ static uint32_t fat_follow_chain(IBlockDevice* dev, const Fat32Volume* vol,
                                   uint32_t start, uint32_t n) {
     uint32_t cluster = start;
     for (uint32_t i = 0; i < n; i++) {
+        if (cluster < 2 || cluster >= vol->total_clusters + 2) return 0;
         uint32_t next;
         if (fat_read_entry(dev, vol, cluster, &next) < 0) return 0;
         if (next >= CLUSTER_EOC) return 0;
@@ -265,13 +292,16 @@ typedef int (*dir_walk_fn)(const DirEntry* entry, void* ctx);
 static int walk_directory(IBlockDevice* dev, const Fat32Volume* vol,
                           uint32_t start_cluster, dir_walk_fn cb, void* ctx) {
     uint32_t cluster = start_cluster;
+    uint32_t visited = 0;
 
-    while (cluster >= 2 && cluster < CLUSTER_EOC) {
+    while (cluster >= 2 && cluster < CLUSTER_EOC
+           && cluster < vol->total_clusters + 2
+           && visited++ < vol->total_clusters) {
         uint32_t sector = cluster_to_sector(vol, cluster);
 
         for (uint32_t s = 0; s < vol->sectors_per_cluster; s++) {
             uint8_t buf[BLOCK_SIZE];
-            if (blk_vt(dev)->read(dev, sector + s, buf, 1) < 0) return -1;
+            if (fat32_read(dev, (Fat32Volume*)vol, sector + s, buf, 1) < 0) return -1;
 
             for (uint32_t e = 0; e < BLOCK_SIZE / 32; e++) {
                 const Fat32DirEntry* raw = (const Fat32DirEntry*)(buf + e * 32);
@@ -467,7 +497,10 @@ static void make_83_name(const char* input, uint8_t name83[8], uint8_t ext83[3])
 static void fat_free_chain(IBlockDevice* dev, const Fat32Volume* vol,
                             uint32_t start_cluster) {
     uint32_t cluster = start_cluster;
-    while (cluster >= 2 && cluster < CLUSTER_EOC) {
+    uint32_t visited = 0;
+    while (cluster >= 2 && cluster < CLUSTER_EOC
+           && cluster < vol->total_clusters + 2
+           && visited++ < vol->total_clusters) {
         uint32_t next;
         if (fat_read_entry(dev, vol, cluster, &next) < 0) break;
         fat_write_entry(dev, vol, cluster, CLUSTER_FREE);
@@ -520,7 +553,7 @@ static int fat32_update_dir_entry_size(Fat32File* f) {
     if (f->dir_entry_sector == 0) return -1;
 
     uint8_t buf[BLOCK_SIZE];
-    if (blk_vt(f->dev)->read(f->dev, f->dir_entry_sector, buf, 1) < 0) return -1;
+    if (fat32_read(f->dev, f->volume, f->dir_entry_sector, buf, 1) < 0) return -1;
 
     Fat32DirEntry* entry = (Fat32DirEntry*)(buf + f->dir_entry_offset);
     uint32_t sz = (uint32_t)f->file_size;
@@ -531,7 +564,7 @@ static int fat32_update_dir_entry_size(Fat32File* f) {
     buf[f->dir_entry_offset + 30] = (sz >> 16) & 0xFF;
     buf[f->dir_entry_offset + 31] = (sz >> 24) & 0xFF;
 
-    return blk_vt(f->dev)->write(f->dev, f->dir_entry_sector, buf, 1) < 0 ? -1 : 0;
+    return fat32_write(f->dev, f->volume, f->dir_entry_sector, buf, 1) < 0 ? -1 : 0;
 }
 
 // ============================================================================
@@ -567,7 +600,7 @@ static int fat32_file_read_internal(Fat32File* f, char* buffer, uint32_t size) {
             uint32_t sector_num = cluster_to_sector(f->volume, cluster) + s;
 
             uint8_t buf[BLOCK_SIZE];
-            if (blk_vt(f->dev)->read(f->dev, sector_num, buf, 1) < 0) break;
+            if (fat32_read(f->dev, f->volume, sector_num, buf, 1) < 0) break;
 
             uint32_t available = BLOCK_SIZE - offset_in_sector;
             uint32_t copy_size = (bytes_left < available) ? bytes_left : available;
@@ -623,7 +656,7 @@ static int fat32_file_write_internal(Fat32File* f, const char* buffer, uint32_t 
             uint8_t buf[BLOCK_SIZE];
             // Read-modify-write if partial sector
             if (offset_in_sector != 0 || bytes_left < BLOCK_SIZE) {
-                if (blk_vt(f->dev)->read(f->dev, sector_num, buf, 1) < 0) return -1;
+                if (fat32_read(f->dev, f->volume, sector_num, buf, 1) < 0) return -1;
             } else {
                 for (int i = 0; i < BLOCK_SIZE; i++) buf[i] = 0;
             }
@@ -633,7 +666,7 @@ static int fat32_file_write_internal(Fat32File* f, const char* buffer, uint32_t 
 
             memcpy(buf + offset_in_sector, src, copy_size);
 
-            if (blk_vt(f->dev)->write(f->dev, sector_num, buf, 1) < 0) return -1;
+            if (fat32_write(f->dev, f->volume, sector_num, buf, 1) < 0) return -1;
 
             src += copy_size;
             bytes_left -= copy_size;
@@ -688,11 +721,47 @@ static uint64_t fat32_file_rpc(NevaObject* self, const NevaMessage* msg) {
                 kfree(data);
                 return (uint64_t)-1;
             }
-            uint64_t result = (uint64_t)fat32_file_write_internal(f, data, size);
+            uint64_t irq = spinlock_acquire_irqsave(&f->volume->mutation_lock);
+            uint64_t old_position = f->position;
+            uint64_t old_size = f->file_size;
+            uint64_t result = (uint64_t)-1;
+            if (!f->volume->failed && fs_journal_begin(&f->volume->journal) == 0) {
+                int written = fat32_file_write_internal(f, data, size);
+                if (written >= 0 && !f->volume->failed
+                    && fs_journal_commit(&f->volume->journal) == 0) {
+                    result = (uint64_t)written;
+                } else {
+                    fs_journal_abort(&f->volume->journal);
+                    f->position = old_position;
+                    f->file_size = old_size;
+                    if (written >= 0) f->volume->failed = 1;
+                }
+            }
+            spinlock_release(&f->volume->mutation_lock);
+            spinlock_irq_restore(irq);
             kfree(data);
             return result;
         }
-        return (uint64_t)fat32_file_write_internal(f, (const char*)msg->arg0, (uint32_t)msg->arg1);
+        uint64_t irq = spinlock_acquire_irqsave(&f->volume->mutation_lock);
+        uint64_t old_position = f->position;
+        uint64_t old_size = f->file_size;
+        uint64_t result = (uint64_t)-1;
+        if (!f->volume->failed && fs_journal_begin(&f->volume->journal) == 0) {
+            int written = fat32_file_write_internal(
+                f, (const char*)msg->arg0, (uint32_t)msg->arg1);
+            if (written >= 0 && !f->volume->failed
+                && fs_journal_commit(&f->volume->journal) == 0) {
+                result = (uint64_t)written;
+            } else {
+                fs_journal_abort(&f->volume->journal);
+                f->position = old_position;
+                f->file_size = old_size;
+                if (written >= 0) f->volume->failed = 1;
+            }
+        }
+        spinlock_release(&f->volume->mutation_lock);
+        spinlock_irq_restore(irq);
+        return result;
     }
     case FILE_RPC_CLOSE:
         return 0;
@@ -718,7 +787,7 @@ static const IFileVTable fat32_file_vtable = {
 // FAT32 Volume Operations (IVfs)
 // ============================================================================
 
-static uint64_t fat32_volume_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
+static uint64_t fat32_volume_rpc_unlocked(NevaObject* self, const NevaMessage* msg) {
     Fat32Volume* vol = (Fat32Volume*)self;
 
     if (msg->method == VFS_RPC_OPEN) {
@@ -788,8 +857,11 @@ static uint64_t fat32_volume_rpc_trusted(NevaObject* self, const NevaMessage* ms
         uint8_t zero_buf[BLOCK_SIZE];
         for (int i = 0; i < BLOCK_SIZE; i++) zero_buf[i] = 0;
         for (uint32_t s = 0; s < vol->sectors_per_cluster; s++) {
-            blk_vt(vol->dev)->write(vol->dev,
-                cluster_to_sector(vol, new_cluster) + s, zero_buf, 1);
+            if (fat32_write(vol->dev, vol,
+                            cluster_to_sector(vol, new_cluster) + s,
+                            zero_buf, 1) < 0) {
+                return (uint64_t)-1;
+            }
         }
 
         // Find a free directory entry slot in parent
@@ -798,7 +870,7 @@ static uint64_t fat32_volume_rpc_trusted(NevaObject* self, const NevaMessage* ms
             uint32_t sector = cluster_to_sector(vol, cluster);
             for (uint32_t s = 0; s < vol->sectors_per_cluster; s++) {
                 uint8_t buf[BLOCK_SIZE];
-                if (blk_vt(vol->dev)->read(vol->dev, sector + s, buf, 1) < 0) break;
+                if (fat32_read(vol->dev, vol, sector + s, buf, 1) < 0) break;
 
                 for (uint32_t e = 0; e < BLOCK_SIZE / 32; e++) {
                     uint8_t first = buf[e * 32];
@@ -825,7 +897,9 @@ static uint64_t fat32_volume_rpc_trusted(NevaObject* self, const NevaMessage* ms
                             buf[(e + 1) * 32] = DIR_ENTRY_LAST;
                         }
 
-                        blk_vt(vol->dev)->write(vol->dev, sector + s, buf, 1);
+                        if (fat32_write(vol->dev, vol, sector + s, buf, 1) < 0) {
+                            return (uint64_t)-1;
+                        }
 
                         // Now open the new file and return its handle
                         Fat32File* f = (Fat32File*)kmalloc(sizeof(Fat32File));
@@ -875,18 +949,81 @@ static uint64_t fat32_volume_rpc_trusted(NevaObject* self, const NevaMessage* ms
 
         // Mark directory entry as deleted
         uint8_t buf[BLOCK_SIZE];
-        if (blk_vt(vol->dev)->read(vol->dev, entry.entry_sector, buf, 1) < 0) {
+        if (fat32_read(vol->dev, vol, entry.entry_sector, buf, 1) < 0) {
             return (uint64_t)-1;
         }
         buf[entry.entry_offset] = DIR_ENTRY_FREE;
-        if (blk_vt(vol->dev)->write(vol->dev, entry.entry_sector, buf, 1) < 0) {
+        if (fat32_write(vol->dev, vol, entry.entry_sector, buf, 1) < 0) {
             return (uint64_t)-1;
         }
 
         return 0;
     }
 
-    return 0;
+    if (msg->method == VFS_RPC_RENAME) {
+        const char* old_path = (const char*)msg->arg0;
+        const char* new_path = (const char*)msg->arg1;
+        const char* old_name;
+        const char* new_name;
+        uint32_t old_parent = resolve_parent(vol->dev, vol, old_path, &old_name);
+        uint32_t new_parent = resolve_parent(vol->dev, vol, new_path, &new_name);
+        if (old_parent == 0 || old_parent != new_parent) return (uint64_t)-1;
+
+        FindByNameCtx old_ctx = { .target = old_name };
+        if (walk_directory(vol->dev, vol, old_parent,
+                           find_by_name_cb, &old_ctx) < 0) {
+            return (uint64_t)-1;
+        }
+        FindByNameCtx new_ctx = { .target = new_name };
+        if (walk_directory(vol->dev, vol, new_parent,
+                           find_by_name_cb, &new_ctx) == 0) {
+            return (uint64_t)-1;
+        }
+
+        uint8_t buf[BLOCK_SIZE];
+        if (fat32_read(vol->dev, vol, old_ctx.result.entry_sector, buf, 1) < 0) {
+            return (uint64_t)-1;
+        }
+        uint8_t name83[8];
+        uint8_t ext83[3];
+        make_83_name(new_name, name83, ext83);
+        Fat32DirEntry* entry = (Fat32DirEntry*)(buf + old_ctx.result.entry_offset);
+        memcpy(entry->name, name83, sizeof(name83));
+        memcpy(entry->ext, ext83, sizeof(ext83));
+        return fat32_write(vol->dev, vol, old_ctx.result.entry_sector, buf, 1) < 0
+            ? (uint64_t)-1 : 0;
+    }
+
+    return (uint64_t)-1;
+}
+
+static uint64_t fat32_volume_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
+    Fat32Volume* vol = (Fat32Volume*)self;
+    int mutating = msg->method == VFS_RPC_CREATE
+        || msg->method == VFS_RPC_UNLINK
+        || msg->method == VFS_RPC_RENAME;
+    if (!mutating) return fat32_volume_rpc_unlocked(self, msg);
+
+    uint64_t irq = spinlock_acquire_irqsave(&vol->mutation_lock);
+    uint64_t result = (uint64_t)-1;
+    if (!vol->failed && fs_journal_begin(&vol->journal) == 0) {
+        result = fat32_volume_rpc_unlocked(self, msg);
+        if (result == (uint64_t)-1
+            || (msg->method == VFS_RPC_CREATE && result == 0)) {
+            fs_journal_abort(&vol->journal);
+            result = (uint64_t)-1;
+        } else if (vol->failed || fs_journal_commit(&vol->journal) < 0) {
+            if (vol->journal.active) fs_journal_abort(&vol->journal);
+            if (msg->method == VFS_RPC_CREATE && result != 0) {
+                handle_release((neva_handle_t)result);
+            }
+            vol->failed = 1;
+            result = (uint64_t)-1;
+        }
+    }
+    spinlock_release(&vol->mutation_lock);
+    spinlock_irq_restore(irq);
+    return result;
 }
 
 static uint64_t fat32_volume_rpc(NevaObject* self, const NevaMessage* msg) {
@@ -905,13 +1042,53 @@ static const IVfsVTable fat32_volume_vtable = {
 IVfs* fat32_mount(IBlockDevice* block_dev) {
     if (!block_dev) return NULL;
 
+    const IBlockDeviceVTable* block_vtable = blk_vt(block_dev);
+    uint64_t device_sectors = block_vtable->get_size(block_dev);
+    if (device_sectors < FAT32_JOURNAL_START + FAT32_JOURNAL_SECTORS
+        || !block_vtable->flush) {
+        return NULL;
+    }
+
     // Read boot sector into a full 512-byte buffer (Fat32BootSector is only 90 bytes)
     uint8_t bs_buf[BLOCK_SIZE];
-    if (blk_vt(block_dev)->read(block_dev, 0, bs_buf, 1) < 0) return NULL;
+    if (block_vtable->read(block_dev, 0, bs_buf, 1) != 1) return NULL;
     const Fat32BootSector* bs = (const Fat32BootSector*)bs_buf;
 
-    // Verify FAT32 signature
-    if (memcmp(bs->fs_type, "FAT32", 5) != 0) return NULL;
+    uint32_t reserved = rd16(&bs->reserved_sectors);
+    uint32_t fat_size = rd32(&bs->fat_size_32);
+    uint32_t total_sectors = rd32(&bs->total_sectors_32);
+    uint32_t sectors_per_cluster = bs->sectors_per_cluster;
+    uint64_t fat_sectors = (uint64_t)bs->num_fats * fat_size;
+    uint64_t data_start = (uint64_t)reserved + fat_sectors;
+
+    // This driver supports 512-byte FAT32 volumes with a Neva recovery journal
+    // in reserved sectors 8-31. Reject every geometry that could escape the
+    // advertised device or make cluster arithmetic wrap.
+    if (memcmp(bs->fs_type, "FAT32", 5) != 0
+        || rd16(bs_buf + 510) != 0xAA55
+        || rd16(&bs->bytes_per_sector) != BLOCK_SIZE
+        || sectors_per_cluster == 0
+        || sectors_per_cluster > BLOCK_RPC_MAX_SECTORS
+        || (sectors_per_cluster & (sectors_per_cluster - 1)) != 0
+        || reserved < FAT32_JOURNAL_START + FAT32_JOURNAL_SECTORS
+        || bs->num_fats == 0 || bs->num_fats > 2
+        || fat_size == 0 || total_sectors == 0
+        || total_sectors > device_sectors
+        || data_start >= total_sectors
+        || rd16(&bs->root_entries) != 0
+        || rd16(&bs->fat_size_16) != 0
+        || rd16(&bs->fs_version) != 0) {
+        return NULL;
+    }
+
+    uint64_t total_clusters = (total_sectors - data_start) / sectors_per_cluster;
+    uint64_t fat_entries = ((uint64_t)fat_size * BLOCK_SIZE) / sizeof(uint32_t);
+    uint32_t root_cluster = rd32(&bs->root_cluster);
+    if (total_clusters == 0 || total_clusters > UINT32_MAX - 2
+        || fat_entries < total_clusters + 2
+        || root_cluster < 2 || root_cluster >= total_clusters + 2) {
+        return NULL;
+    }
 
     // Allocate volume
     Fat32Volume* vol = (Fat32Volume*)kmalloc(sizeof(Fat32Volume));
@@ -922,16 +1099,19 @@ IVfs* fat32_mount(IBlockDevice* block_dev) {
                       (const INevaObjectVTable*)&fat32_volume_vtable,
                       NEVA_OBJECT_VFS);
     vol->dev = block_dev;
-    vol->sectors_per_cluster = bs->sectors_per_cluster;
-    vol->cluster_size = (uint32_t)bs->sectors_per_cluster * BLOCK_SIZE;
-    vol->fat_start_sector = rd16(&bs->reserved_sectors);
-    vol->data_start_sector = vol->fat_start_sector +
-                              bs->num_fats * rd32(&bs->fat_size_32);
-    vol->root_cluster = rd32(&bs->root_cluster);
-
-    uint32_t total_sectors = rd32(&bs->total_sectors_32);
-    uint32_t data_sectors = total_sectors - vol->data_start_sector;
-    vol->total_clusters = data_sectors / vol->sectors_per_cluster;
+    vol->sectors_per_cluster = sectors_per_cluster;
+    vol->cluster_size = sectors_per_cluster * BLOCK_SIZE;
+    vol->fat_start_sector = reserved;
+    vol->data_start_sector = (uint32_t)data_start;
+    vol->root_cluster = root_cluster;
+    vol->total_clusters = (uint32_t)total_clusters;
+    spinlock_init(&vol->mutation_lock);
+    if (fs_journal_init(&vol->journal, block_dev, FAT32_JOURNAL_START,
+                        FAT32_JOURNAL_SECTORS) < 0
+        || fs_journal_recover(&vol->journal) < 0) {
+        kfree(vol);
+        return NULL;
+    }
 
     LOG_INFO_U("FAT32: clusters=", vol->total_clusters);
     LOG_INFO_U("FAT32: root_cluster=", vol->root_cluster);

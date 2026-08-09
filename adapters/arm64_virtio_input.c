@@ -18,6 +18,7 @@
 #include "keymap.h"
 
 extern void* kmalloc(size_t size);
+extern void  kfree(void* ptr);
 
 // ============================================================================
 // Driver State
@@ -31,6 +32,7 @@ typedef struct {
 
     // Per-descriptor event buffers
     InputEvent*    event_bufs;
+    int            event_buf_order;
 
     // Shared input state (pointers to globals)
     volatile uint32_t* kbd_head_ptr;
@@ -50,6 +52,7 @@ IInputDevice* g_input_dev;
 static InputEvent g_raw_events[RAW_EVENT_BUF_SIZE];
 static volatile uint32_t g_raw_head;
 static volatile uint32_t g_raw_tail;
+static SpinLock g_input_state_lock;
 
 // Debug counters
 volatile uint32_t g_irq_count;
@@ -156,8 +159,17 @@ static void virtio_input_irq_handler(uint32_t intid, void* ctx) {
 
     // Check and acknowledge virtio interrupt
     uint32_t istatus = virtio_interrupt_status(&dev->vt);
-    if (!(istatus & 1)) return;  // Not a used-ring notification
+    if (istatus == 0) return;
     virtio_ack_interrupt(&dev->vt);
+    if (!(istatus & 1)) return;  // Not a used-ring notification
+
+    uint64_t queue_irq_state = spinlock_acquire_irqsave(&dev->vt.queue_lock);
+    if (dev->vt.failed) {
+        spinlock_release(&dev->vt.queue_lock);
+        spinlock_irq_restore(queue_irq_state);
+        return;
+    }
+    uint64_t state_irq_state = spinlock_acquire_irqsave(&g_input_state_lock);
 
     // Drain all events from the used ring
     VirtioTransport* vt = &dev->vt;
@@ -165,6 +177,10 @@ static void virtio_input_irq_handler(uint32_t intid, void* ctx) {
     while (vt->used_idx != vt->used->idx) {
         uint16_t slot = vt->used_idx % vt->queue_size;
         uint16_t desc_idx = (uint16_t)vt->used->ring[slot].id;
+        if (desc_idx >= vt->queue_size) {
+            virtio_device_reset(vt, 1000000);
+            break;
+        }
         InputEvent* ev = &dev->event_bufs[desc_idx];
 
         // Capture raw event for compositor (before decoding)
@@ -200,12 +216,17 @@ static void virtio_input_irq_handler(uint32_t intid, void* ctx) {
     }
 
     // Notify device that buffers are available again
-    if (recycled > 0) {
-        __asm__ volatile("dmb ish" ::: "memory");
+    if (recycled > 0 && !vt->failed) {
+        virtio_dma_barrier();
         vt->avail->idx = vt->avail_idx;
-        __asm__ volatile("dmb ish" ::: "memory");
+        virtio_dma_barrier();
         virtio_write(vt->mmio_base, VIRTIO_MMIO_QUEUE_NOTIFY, vt->queue_sel);
     }
+
+    spinlock_release(&g_input_state_lock);
+    spinlock_irq_restore(state_irq_state);
+    spinlock_release(&dev->vt.queue_lock);
+    spinlock_irq_restore(queue_irq_state);
 }
 
 // ============================================================================
@@ -242,11 +263,14 @@ static uint64_t virtio_input_rpc(NevaObject* self, const NevaMessage* msg) {
 
         InputEvent events[RAW_EVENT_BUF_SIZE];
         uint32_t count = 0;
+        uint64_t irq_state = spinlock_acquire_irqsave(&g_input_state_lock);
         while (g_raw_head != g_raw_tail && count < max_events) {
             events[count] = g_raw_events[g_raw_head];
             g_raw_head = (g_raw_head + 1) % RAW_EVENT_BUF_SIZE;
             count++;
         }
+        spinlock_release(&g_input_state_lock);
+        spinlock_irq_restore(irq_state);
         if (count > 0
             && copy_to_rpc(msg, (uintptr_t)msg->arg0, events,
                            (size_t)count * sizeof(InputEvent)) < 0) {
@@ -265,15 +289,23 @@ static const char* virtio_input_get_type(NevaObject* self) {
 
 static char virtio_input_getc(IInputDevice* self) {
     (void)self;
-    if (g_kbd_head == g_kbd_tail) return 0;
-    char ch = g_kbd_buf[g_kbd_head];
-    g_kbd_head = (g_kbd_head + 1) % KBD_BUF_SIZE;
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_input_state_lock);
+    char ch = 0;
+    if (g_kbd_head != g_kbd_tail) {
+        ch = g_kbd_buf[g_kbd_head];
+        g_kbd_head = (g_kbd_head + 1) % KBD_BUF_SIZE;
+    }
+    spinlock_release(&g_input_state_lock);
+    spinlock_irq_restore(irq_state);
     return ch;
 }
 
 static void virtio_input_get_mouse(IInputDevice* self, MouseState* out) {
     (void)self;
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_input_state_lock);
     *out = g_mouse;
+    spinlock_release(&g_input_state_lock);
+    spinlock_irq_restore(irq_state);
 }
 
 static const IInputDeviceVTable virtio_input_vtable = {
@@ -305,6 +337,7 @@ static VirtioInputDev* init_one_input(VirtioTransport* base_vt) {
     if (!dev) return NULL;
     uint8_t* dp = (uint8_t*)dev;
     for (size_t i = 0; i < sizeof(VirtioInputDev); i++) dp[i] = 0;
+    dev->event_buf_order = -1;
 
     dev->vt = *base_vt;
 
@@ -324,8 +357,12 @@ static VirtioInputDev* init_one_input(VirtioTransport* base_vt) {
     }
 
     // Allocate event buffers
-    dev->event_bufs = (InputEvent*)kmalloc(dev->vt.queue_size * sizeof(InputEvent));
-    if (!dev->event_bufs) return NULL;
+    dev->event_bufs = (InputEvent*)virtio_dma_alloc(
+        dev->vt.queue_size * sizeof(InputEvent), &dev->event_buf_order);
+    if (!dev->event_bufs) {
+        kfree(dev);
+        return NULL;
+    }
     uint8_t* ebp = (uint8_t*)dev->event_bufs;
     for (size_t i = 0; i < (size_t)dev->vt.queue_size * sizeof(InputEvent); i++) ebp[i] = 0;
 
@@ -338,9 +375,9 @@ static VirtioInputDev* init_one_input(VirtioTransport* base_vt) {
         dev->vt.avail->ring[i] = (uint16_t)i;
     }
     dev->vt.avail_idx = (uint16_t)dev->vt.queue_size;
-    __asm__ volatile("dmb ish" ::: "memory");
+    virtio_dma_barrier();
     dev->vt.avail->idx = (uint16_t)dev->vt.queue_size;
-    __asm__ volatile("dmb ish" ::: "memory");
+    virtio_dma_barrier();
 
     // Enable GIC interrupt + register handler
     uint32_t spi_id = VIRTIO_INPUT_SPI_BASE + dev->vt.transport_idx;
@@ -349,6 +386,13 @@ static VirtioInputDev* init_one_input(VirtioTransport* base_vt) {
     LOG_INFO_U("virtio-input: spi=", spi_id);
     LOG_INFO_U(" irq_reg=", (uint32_t)rc);
     LOG_INFO_X(" mmio=", (uint32_t)dev->vt.mmio_base);
+    if (rc < 0) {
+        LOG_ERROR0("virtio-input: IRQ registration failed\n");
+        virtio_device_reset(&dev->vt, 1000000);
+        virtio_dma_free(dev->event_bufs, dev->event_buf_order);
+        kfree(dev);
+        return NULL;
+    }
 
     // Store for diagnostics
     if (!g_debug_dev) {
@@ -368,6 +412,7 @@ static VirtioInputDev* init_one_input(VirtioTransport* base_vt) {
 }
 
 void virtio_input_init(void) {
+    spinlock_init(&g_input_state_lock);
     int found = 0;
     int skip = 0;
 

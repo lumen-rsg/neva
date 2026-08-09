@@ -27,6 +27,7 @@ NEVFS_INODE_SIZE = 128
 NEVFS_BLOCKS_PER_GROUP = 8192
 NEVFS_INODES_PER_GROUP = 2048
 NEVFS_ROOT_INO = 2
+NEVFS_JOURNAL_BLOCKS = 16
 SECTORS_PER_BLOCK = NEVFS_BLOCK_SIZE // BLOCK_SIZE
 
 # Mode bits
@@ -161,7 +162,12 @@ def main():
 
     total_bytes = size_mb * 1024 * 1024
     total_blocks = total_bytes // NEVFS_BLOCK_SIZE
-    num_groups = (total_blocks + NEVFS_BLOCKS_PER_GROUP - 1) // NEVFS_BLOCKS_PER_GROUP
+    gdt_blocks = 1
+    first_data_block = 2 + gdt_blocks + NEVFS_JOURNAL_BLOCKS
+    usable_blocks = total_blocks - first_data_block
+    if usable_blocks <= 0:
+        raise ValueError("image is too small for nevfs metadata and journal")
+    num_groups = (usable_blocks + NEVFS_BLOCKS_PER_GROUP - 1) // NEVFS_BLOCKS_PER_GROUP
     total_inodes = num_groups * NEVFS_INODES_PER_GROUP
 
     # Layout:
@@ -170,38 +176,13 @@ def main():
     # Block 2..2+gdt_blocks-1: GDT
     # Per group: block_bitmap, inode_bitmap, inode_table, data blocks
     gdt_blocks = (num_groups * 32 + NEVFS_BLOCK_SIZE - 1) // NEVFS_BLOCK_SIZE
-
-    # Compute first_data_block: after SB + GDT
-    first_data_block = 2 + gdt_blocks
+    first_data_block = 2 + gdt_blocks + NEVFS_JOURNAL_BLOCKS
 
     # Per-group metadata sizes
     inode_table_blocks_per_group = (NEVFS_INODES_PER_GROUP * NEVFS_INODE_SIZE + NEVFS_BLOCK_SIZE - 1) // NEVFS_BLOCK_SIZE
     # 1 block for block bitmap, 1 for inode bitmap, inode_table_blocks for inodes
     metadata_blocks_per_group = 2 + inode_table_blocks_per_group
 
-    # Assign group metadata locations
-    current_block = first_data_block
-    groups = []
-    for g in range(num_groups):
-        block_bitmap = current_block
-        inode_bitmap = current_block + 1
-        inode_table = current_block + 2
-        data_start = current_block + metadata_blocks_per_group
-
-        # Calculate actual blocks in this group
-        blocks_in_group = min(NEVFS_BLOCKS_PER_GROUP, total_blocks - g * NEVFS_BLOCKS_PER_GROUP)
-
-        groups.append({
-            'block_bitmap': block_bitmap,
-            'inode_bitmap': inode_bitmap,
-            'inode_table': inode_table,
-            'data_start': data_start,
-            'blocks_in_group': blocks_in_group,
-        })
-        current_block += metadata_blocks_per_group + (blocks_in_group - metadata_blocks_per_group)
-
-    # Actually, the group layout is simpler: each group's metadata is within the group
-    # Let me redo this properly.
     # Group g starts at block: first_data_block + g * NEVFS_BLOCKS_PER_GROUP
     # Within each group: [block_bitmap(1)] [inode_bitmap(1)] [inode_table(N)] [data...]
 
@@ -212,8 +193,11 @@ def main():
         inode_bitmap = group_start + 1
         inode_table = group_start + 2
         data_start = group_start + metadata_blocks_per_group
-        blocks_in_group = min(NEVFS_BLOCKS_PER_GROUP, total_blocks - g * NEVFS_BLOCKS_PER_GROUP)
+        blocks_in_group = min(NEVFS_BLOCKS_PER_GROUP,
+                              total_blocks - group_start)
         data_blocks = blocks_in_group - metadata_blocks_per_group
+        if data_blocks <= 0:
+            raise ValueError("nevfs block group is too small for its metadata")
 
         groups.append({
             'block_bitmap': block_bitmap,
@@ -345,7 +329,7 @@ def main():
                 if not (img[bmb_off + byte_idx] & (1 << bit_idx)):
                     img[bmb_off + byte_idx] |= (1 << bit_idx)
                     # Update superblock free blocks
-                    sb_off = 1 * NEVFS_BLOCK_SIZE + 16  # s_free_blocks offset
+                    sb_off = 1 * NEVFS_BLOCK_SIZE + 20  # s_free_blocks offset
                     fb = struct.unpack_from('<I', img, sb_off)[0]
                     struct.pack_into('<I', img, sb_off, fb - 1)
                     # Update GDT free blocks
@@ -366,7 +350,7 @@ def main():
         imb_off = groups[g]['inode_bitmap'] * NEVFS_BLOCK_SIZE
         img[imb_off + bit // 8] |= (1 << (bit % 8))
         # Update superblock free inodes
-        sb_off = 1 * NEVFS_BLOCK_SIZE + 20  # s_free_inodes offset
+        sb_off = 1 * NEVFS_BLOCK_SIZE + 24  # s_free_inodes offset
         fi = struct.unpack_from('<I', img, sb_off)[0]
         struct.pack_into('<I', img, sb_off, fi - 1)
         # Update GDT free inodes
@@ -801,8 +785,8 @@ def main():
 
     # Read final free counts from superblock (updated by pre-seed helpers)
     sb_off = 1 * NEVFS_BLOCK_SIZE
-    final_free_blocks = struct.unpack_from('<I', img, sb_off + 16)[0]
-    final_free_inodes = struct.unpack_from('<I', img, sb_off + 20)[0]
+    final_free_blocks = struct.unpack_from('<I', img, sb_off + 20)[0]
+    final_free_inodes = struct.unpack_from('<I', img, sb_off + 24)[0]
 
     print(f"Created nevfs image: {output_path} ({size_mb}MB, {total_blocks} blocks, {num_groups} groups)")
     print(f"  Inodes: {total_inodes}")

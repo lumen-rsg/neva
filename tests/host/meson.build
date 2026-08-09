@@ -75,3 +75,44 @@ memory_test = executable(
     install: false,
 )
 test('memory', memory_test, suite: 'host')
+
+irq_test = executable(
+    'irq_test',
+    files(
+        '../../core/irq.c',
+        '../../core/spinlock.c',
+        'irq_test.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST'],
+    include_directories: host_include_dirs,
+    dependencies: thread_dependency,
+    install: false,
+)
+test('irq', irq_test, suite: 'host')
+
+virtio_mmio_test = executable(
+    'virtio_mmio_test',
+    files(
+        '../../adapters/virtio_mmio.c',
+        'virtio_mmio_test.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST'],
+    include_directories: [host_include_dirs, include_directories('../../adapters')],
+    install: false,
+)
+test('virtio-mmio', virtio_mmio_test, suite: 'host')
+
+fs_journal_test = executable(
+    'fs_journal_test',
+    files(
+        '../../core/fs_journal.c',
+        'fs_journal_test.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST'],
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('fs-journal', fs_journal_test, suite: 'host')

@@ -14,6 +14,7 @@
 #include <stddef.h>
 
 extern void* kmalloc(size_t size);
+extern void  kfree(void* ptr);
 
 // ============================================================================
 // Virtio-blk Protocol
@@ -22,6 +23,8 @@ extern void* kmalloc(size_t size);
 // Request types
 #define VIRTIO_BLK_T_IN    0
 #define VIRTIO_BLK_T_OUT   1
+#define VIRTIO_BLK_T_FLUSH 4
+#define VIRTIO_BLK_F_FLUSH (1ULL << 9)
 #define VIRTIO_BLK_S_OK    0
 #define VIRTIO_BLK_S_IOERR 1
 #define VIRTIO_BLK_S_UNSUPP 2
@@ -40,15 +43,19 @@ _Static_assert(sizeof(VirtioBlkReqHeader) == 16, "VirtioBlkReqHeader must be 16 
 // ============================================================================
 
 #define VIRTIO_BLK_QUEUE_SIZE 8
+#define VIRTIO_BLK_DMA_SECTORS 8
+#define VIRTIO_BLK_DMA_DATA_SIZE (VIRTIO_BLK_DMA_SECTORS * BLOCK_SIZE)
+#define VIRTIO_BLK_DMA_SIZE \
+    (sizeof(VirtioBlkReqHeader) + VIRTIO_BLK_DMA_DATA_SIZE + 1)
 
 typedef struct {
     IBlockDevice   interface;
     VirtioTransport vt;
     uint64_t       num_sectors;
 
-    // Per-request state (one outstanding request at a time)
-    VirtioBlkReqHeader req_hdr;
-    uint8_t            req_status;
+    // One contiguous, persistent request/header/data/status DMA allocation.
+    uint8_t*           dma_buffer;
+    int                dma_order;
 } VirtioBlkDev;
 
 // ============================================================================
@@ -58,52 +65,82 @@ typedef struct {
 static int virtio_blk_submit_request(VirtioBlkDev* dev, uint32_t type,
                                       uint32_t sector, void* buffer,
                                       uint32_t count) {
-    if ((uint64_t)sector + count > dev->num_sectors) return -1;
-    if (count == 0) return 0;
+    int is_flush = type == VIRTIO_BLK_T_FLUSH;
+    if (!is_flush && (uint64_t)sector + count > dev->num_sectors) return -1;
+    if (!is_flush && count == 0) return 0;
+    if (!is_flush && (!buffer || count > VIRTIO_BLK_DMA_SECTORS)) return -1;
 
     VirtioTransport* vt = &dev->vt;
+    uint64_t irq_state = spinlock_acquire_irqsave(&vt->queue_lock);
+    if (vt->failed) {
+        spinlock_release(&vt->queue_lock);
+        spinlock_irq_restore(irq_state);
+        return -1;
+    }
 
-    dev->req_hdr.type = type;
-    dev->req_hdr.reserved = 0;
-    dev->req_hdr.sector = sector;
-    dev->req_status = 0xFF;
+    size_t byte_count = (size_t)count * BLOCK_SIZE;
+    VirtioBlkReqHeader* req_hdr = (VirtioBlkReqHeader*)dev->dma_buffer;
+    uint8_t* dma_data = dev->dma_buffer + sizeof(VirtioBlkReqHeader);
+    uint8_t* req_status = dma_data + VIRTIO_BLK_DMA_DATA_SIZE;
+    if (type == VIRTIO_BLK_T_OUT) {
+        const uint8_t* source = (const uint8_t*)buffer;
+        for (size_t i = 0; i < byte_count; i++) dma_data[i] = source[i];
+    }
+
+    req_hdr->type = type;
+    req_hdr->reserved = 0;
+    req_hdr->sector = sector;
+    *req_status = 0xFF;
 
     // Descriptor 0: request header (device-readable)
-    vt->desc[0].addr = (uint64_t)(uintptr_t)&dev->req_hdr;
+    vt->desc[0].addr = (uint64_t)(uintptr_t)req_hdr;
     vt->desc[0].len = sizeof(VirtioBlkReqHeader);
     vt->desc[0].flags = VRING_DESC_F_NEXT;
-    vt->desc[0].next = 1;
+    vt->desc[0].next = is_flush ? 2 : 1;
 
     // Descriptor 1: data buffer
-    vt->desc[1].addr = (uint64_t)(uintptr_t)buffer;
-    vt->desc[1].len = count * BLOCK_SIZE;
+    vt->desc[1].addr = (uint64_t)(uintptr_t)dma_data;
+    vt->desc[1].len = (uint32_t)byte_count;
     vt->desc[1].flags = VRING_DESC_F_NEXT;
     if (type == VIRTIO_BLK_T_IN) vt->desc[1].flags |= VRING_DESC_F_WRITE;
     vt->desc[1].next = 2;
 
     // Descriptor 2: status byte (device-writable)
-    vt->desc[2].addr = (uint64_t)(uintptr_t)&dev->req_status;
+    vt->desc[2].addr = (uint64_t)(uintptr_t)req_status;
     vt->desc[2].len = 1;
     vt->desc[2].flags = VRING_DESC_F_WRITE;
     vt->desc[2].next = 0;
 
-    // Disable IRQs for submit+poll to prevent preemption
-    irq_disable();
     virtio_submit(vt, 0);
 
     int result = virtio_poll_completion(vt, 10000000);
-    irq_enable();
 
     if (result < 0) {
         LOG_ERROR_X("virtio-blk: timeout, used->idx=", vt->used->idx);
+        // Reset stops DMA before the caller's buffer can leave scope. This
+        // single-queue device can then reuse its contiguous vring safely.
+        if (virtio_recover_queue(vt) < 0) {
+            LOG_ERROR0("virtio-blk: recovery failed; device offline\n");
+        }
+        spinlock_release(&vt->queue_lock);
+        spinlock_irq_restore(irq_state);
         return -1;
     }
 
-    if (dev->req_status != VIRTIO_BLK_S_OK) {
-        LOG_ERROR_X("virtio-blk: error, status=", dev->req_status);
+    if (*req_status != VIRTIO_BLK_S_OK) {
+        LOG_ERROR_X("virtio-blk: error, status=", *req_status);
+        spinlock_release(&vt->queue_lock);
+        spinlock_irq_restore(irq_state);
         return -1;
     }
 
+    if (type == VIRTIO_BLK_T_IN) {
+        uint8_t* destination = (uint8_t*)buffer;
+        for (size_t i = 0; i < byte_count; i++) destination[i] = dma_data[i];
+    }
+
+    spinlock_release(&vt->queue_lock);
+    spinlock_irq_restore(irq_state);
     return (int)count;
 }
 
@@ -123,6 +160,13 @@ static int virtio_blk_write_block(IBlockDevice* self, uint32_t sector,
 static uint64_t virtio_blk_get_size_block(IBlockDevice* self) {
     VirtioBlkDev* dev = (VirtioBlkDev*)self;
     return dev->num_sectors;
+}
+
+static int virtio_blk_flush_block(IBlockDevice* self) {
+    VirtioBlkDev* dev = (VirtioBlkDev*)self;
+    if (!(dev->vt.negotiated_features & VIRTIO_BLK_F_FLUSH)) return -1;
+    return virtio_blk_submit_request(dev, VIRTIO_BLK_T_FLUSH, 0, NULL, 0) < 0
+        ? -1 : 0;
 }
 
 // RPC dispatch
@@ -150,6 +194,7 @@ static const IBlockDeviceVTable virtio_blk_vtable = {
     .read = virtio_blk_read_block,
     .write = virtio_blk_write_block,
     .get_size = virtio_blk_get_size_block,
+    .flush = virtio_blk_flush_block,
 };
 
 // ============================================================================
@@ -173,7 +218,9 @@ IBlockDevice* virtio_blk_init_nth(int skip_count) {
 
     LOG_INFO0("virtio-blk: device found\n");
 
-    if (virtio_device_init(&vt, VIRTIO_DEVICE_ID_BLK, 0) < 0) {
+    if (virtio_device_init(&vt, VIRTIO_DEVICE_ID_BLK,
+                           VIRTIO_BLK_F_FLUSH) < 0
+        || !(vt.negotiated_features & VIRTIO_BLK_F_FLUSH)) {
         LOG_ERROR0("virtio-blk: device init failed\n");
         return NULL;
     }
@@ -186,10 +233,18 @@ IBlockDevice* virtio_blk_init_nth(int skip_count) {
     for (size_t i = 0; i < sizeof(VirtioBlkDev); i++) p[i] = 0;
 
     dev->vt = vt;
+    dev->dma_order = -1;
+    dev->dma_buffer = (uint8_t*)virtio_dma_alloc(VIRTIO_BLK_DMA_SIZE, &dev->dma_order);
+    if (!dev->dma_buffer) {
+        kfree(dev);
+        return NULL;
+    }
 
     // Set up virtqueue
     if (virtio_setup_queue(&dev->vt, 0, VIRTIO_BLK_QUEUE_SIZE) < 0) {
         LOG_ERROR0("virtio-blk: queue setup failed\n");
+        virtio_dma_free(dev->dma_buffer, dev->dma_order);
+        kfree(dev);
         return NULL;
     }
 

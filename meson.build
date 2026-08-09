@@ -66,6 +66,7 @@ kernel_sources = files(
     'core/system.c',
     'core/block.c',
     'core/block_user_access.c',
+    'core/fs_journal.c',
     'core/fat32.c',
     'core/ext4.c',
     'core/nevfs.c',
@@ -235,6 +236,18 @@ if qemu.found()
             fault_access_kernel,
         ],
         depends: fault_access_kernel,
+    )
+    run_target(
+        'fs-corruption-test',
+        command: [
+            python,
+            files('tools/run_fs_corruption_test.py'),
+            '--kernel', kernel,
+            '--disk', fat32_image,
+            '--ext4', ext4_image,
+            '--nevfs', nevfs_image,
+        ],
+        depends: [kernel, fat32_image, ext4_image, nevfs_image],
     )
     run_target(
         'qemu-test',

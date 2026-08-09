@@ -51,15 +51,18 @@ typedef struct {
     INetDevice      interface;
     VirtioTransport rx_vt;      // receiveq (queue 0)
     VirtioTransport tx_vt;      // transmitq (queue 1)
+    SpinLock        device_lock; // Serializes both queues and packet state
 
     uint8_t         mac[6];     // MAC address from config space
     uint8_t         link_status;
 
     // Per-descriptor RX packet buffers (queue_size * VIRTIO_NET_MAX_PKT_SIZE)
     uint8_t*        rx_desc_bufs;
+    int             rx_desc_order;
 
-    // Virtio-net header for TX (reused, 12 bytes zeroed)
-    VirtioNetHdr    tx_hdr;
+    // Persistent contiguous TX header + packet buffer.
+    uint8_t*        tx_dma_buffer;
+    int             tx_dma_order;
 
     // Kernel-side ring of received packets
     NetPktSlot*     rx_ring;
@@ -77,8 +80,16 @@ static void virtio_net_irq_handler(uint32_t intid, void* ctx) {
     VirtioNetDev* dev = (VirtioNetDev*)ctx;
 
     uint32_t istatus = virtio_interrupt_status(&dev->rx_vt);
-    if (!(istatus & 1)) return;
+    if (istatus == 0) return;
     virtio_ack_interrupt(&dev->rx_vt);
+    if (!(istatus & 1)) return;
+
+    uint64_t irq_state = spinlock_acquire_irqsave(&dev->device_lock);
+    if (dev->rx_vt.failed) {
+        spinlock_release(&dev->device_lock);
+        spinlock_irq_restore(irq_state);
+        return;
+    }
 
     // Drain all completed RX descriptors from the used ring
     VirtioTransport* vt = &dev->rx_vt;
@@ -86,6 +97,11 @@ static void virtio_net_irq_handler(uint32_t intid, void* ctx) {
         uint16_t slot = vt->used_idx % vt->queue_size;
         uint16_t desc_idx = (uint16_t)vt->used->ring[slot].id;
         uint32_t total_len = vt->used->ring[slot].len;
+        if (desc_idx >= vt->queue_size) {
+            virtio_device_reset(vt, 1000000);
+            dev->tx_vt.failed = 1;
+            break;
+        }
 
         // Packet = virtio_net_hdr (12 bytes) + Ethernet frame
         // Skip the header, copy only the Ethernet frame
@@ -118,10 +134,15 @@ static void virtio_net_irq_handler(uint32_t intid, void* ctx) {
     }
 
     // Notify device that buffers are available again
-    __asm__ volatile("dmb ish" ::: "memory");
-    vt->avail->idx = vt->avail_idx;
-    __asm__ volatile("dmb ish" ::: "memory");
-    virtio_write(vt->mmio_base, VIRTIO_MMIO_QUEUE_NOTIFY, vt->queue_sel);
+    if (!vt->failed) {
+        virtio_dma_barrier();
+        vt->avail->idx = vt->avail_idx;
+        virtio_dma_barrier();
+        virtio_write(vt->mmio_base, VIRTIO_MMIO_QUEUE_NOTIFY, vt->queue_sel);
+    }
+
+    spinlock_release(&dev->device_lock);
+    spinlock_irq_restore(irq_state);
 }
 
 // ============================================================================
@@ -133,39 +154,60 @@ static int virtio_net_send(INetDevice* self, const uint8_t* buf, uint32_t len) {
     VirtioTransport* vt = &dev->tx_vt;
 
     if (len == 0 || len > VIRTIO_NET_ETH_MAX_MTU) return -1;
+    uint64_t irq_state = spinlock_acquire_irqsave(&dev->device_lock);
+    if (vt->failed || dev->rx_vt.failed) {
+        spinlock_release(&dev->device_lock);
+        spinlock_irq_restore(irq_state);
+        return -1;
+    }
+
+    VirtioNetHdr* tx_hdr = (VirtioNetHdr*)dev->tx_dma_buffer;
+    uint8_t* tx_packet = dev->tx_dma_buffer + sizeof(VirtioNetHdr);
+    for (uint32_t i = 0; i < len; i++) tx_packet[i] = buf[i];
 
     // Two-descriptor chain: [virtio_net_hdr] + [Ethernet frame]
     // Descriptor 0: virtio header (device-readable)
-    dev->tx_hdr.flags = 0;
-    dev->tx_hdr.gso_type = 0;
-    dev->tx_hdr.hdr_len = 0;
-    dev->tx_hdr.gso_size = 0;
-    dev->tx_hdr.csum_start = 0;
-    dev->tx_hdr.csum_offset = 0;
+    tx_hdr->flags = 0;
+    tx_hdr->gso_type = 0;
+    tx_hdr->hdr_len = 0;
+    tx_hdr->gso_size = 0;
+    tx_hdr->csum_start = 0;
+    tx_hdr->csum_offset = 0;
 
-    vt->desc[0].addr = (uint64_t)(uintptr_t)&dev->tx_hdr;
+    vt->desc[0].addr = (uint64_t)(uintptr_t)tx_hdr;
     vt->desc[0].len = VIRTIO_NET_HDR_SIZE;
     vt->desc[0].flags = VRING_DESC_F_NEXT;
     vt->desc[0].next = 1;
 
     // Descriptor 1: Ethernet frame (device-readable)
-    vt->desc[1].addr = (uint64_t)(uintptr_t)buf;
+    vt->desc[1].addr = (uint64_t)(uintptr_t)tx_packet;
     vt->desc[1].len = len;
     vt->desc[1].flags = 0;  // end of chain
     vt->desc[1].next = 0;
 
-    irq_disable();
     virtio_submit(vt, 0);
     int result = virtio_poll_completion(vt, 10000000);
-    irq_enable();
+    if (result < 0) {
+        // Stop DMA before the caller-owned packet buffer leaves scope. The
+        // multi-queue device remains offline until a full device replay exists.
+        virtio_device_reset(vt, 1000000);
+        dev->rx_vt.failed = 1;
+    }
 
+    spinlock_release(&dev->device_lock);
+    spinlock_irq_restore(irq_state);
     return (result >= 0) ? 0 : -1;
 }
 
 static int virtio_net_recv(INetDevice* self, uint8_t* buf, uint32_t buf_size) {
     VirtioNetDev* dev = (VirtioNetDev*)self;
+    uint64_t irq_state = spinlock_acquire_irqsave(&dev->device_lock);
 
-    if (dev->rx_ring_count == 0) return 0;
+    if (dev->rx_ring_count == 0) {
+        spinlock_release(&dev->device_lock);
+        spinlock_irq_restore(irq_state);
+        return 0;
+    }
 
     NetPktSlot* s = &dev->rx_ring[dev->rx_ring_head];
     uint16_t pkt_len = s->len;
@@ -177,6 +219,8 @@ static int virtio_net_recv(INetDevice* self, uint8_t* buf, uint32_t buf_size) {
     dev->rx_ring_head = (dev->rx_ring_head + 1) % VIRTIO_NET_RX_RING_CAP;
     dev->rx_ring_count--;
 
+    spinlock_release(&dev->device_lock);
+    spinlock_irq_restore(irq_state);
     return (int)pkt_len;
 }
 
@@ -265,7 +309,7 @@ INetDevice* virtio_net_init(void) {
     LOG_INFO0("virtio-net: device found\n");
 
     // Negotiate MAC feature so we can read MAC from config space
-    uint32_t features = VIRTIO_NET_F_MAC;
+    uint64_t features = VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS;
     if (virtio_device_init(&base_vt, VIRTIO_DEVICE_ID_NET, features) < 0) {
         LOG_ERROR0("virtio-net: device init failed\n");
         return NULL;
@@ -276,6 +320,9 @@ INetDevice* virtio_net_init(void) {
     if (!dev) return NULL;
     uint8_t* dp = (uint8_t*)dev;
     for (size_t i = 0; i < sizeof(VirtioNetDev); i++) dp[i] = 0;
+    spinlock_init(&dev->device_lock);
+    dev->rx_desc_order = -1;
+    dev->tx_dma_order = -1;
 
     // Read MAC address from config space (6 bytes at offset 0)
     // Config space is at VIRTIO_MMIO_CONFIG, read as two 32-bit words
@@ -311,10 +358,18 @@ INetDevice* virtio_net_init(void) {
         return NULL;
     }
 
-    // Allocate per-descriptor RX packet buffers
+    // Allocate explicit contiguous DMA storage for TX and every RX descriptor.
+    dev->tx_dma_buffer = (uint8_t*)virtio_dma_alloc(
+        sizeof(VirtioNetHdr) + VIRTIO_NET_ETH_MAX_MTU, &dev->tx_dma_order);
+    if (!dev->tx_dma_buffer) {
+        kfree(dev);
+        return NULL;
+    }
+
     size_t rx_buf_total = (size_t)dev->rx_vt.queue_size * VIRTIO_NET_MAX_PKT_SIZE;
-    dev->rx_desc_bufs = (uint8_t*)kmalloc(rx_buf_total);
+    dev->rx_desc_bufs = (uint8_t*)virtio_dma_alloc(rx_buf_total, &dev->rx_desc_order);
     if (!dev->rx_desc_bufs) {
+        virtio_dma_free(dev->tx_dma_buffer, dev->tx_dma_order);
         kfree(dev);
         return NULL;
     }
@@ -330,14 +385,15 @@ INetDevice* virtio_net_init(void) {
         dev->rx_vt.avail->ring[i] = (uint16_t)i;
     }
     dev->rx_vt.avail_idx = (uint16_t)dev->rx_vt.queue_size;
-    __asm__ volatile("dmb ish" ::: "memory");
+    virtio_dma_barrier();
     dev->rx_vt.avail->idx = (uint16_t)dev->rx_vt.queue_size;
-    __asm__ volatile("dmb ish" ::: "memory");
+    virtio_dma_barrier();
 
     // Allocate kernel-side received packet ring
     dev->rx_ring = (NetPktSlot*)kmalloc(sizeof(NetPktSlot) * VIRTIO_NET_RX_RING_CAP);
     if (!dev->rx_ring) {
-        kfree(dev->rx_desc_bufs);
+        virtio_dma_free(dev->rx_desc_bufs, dev->rx_desc_order);
+        virtio_dma_free(dev->tx_dma_buffer, dev->tx_dma_order);
         kfree(dev);
         return NULL;
     }
@@ -349,8 +405,17 @@ INetDevice* virtio_net_init(void) {
     dev->rx_ring_count = 0;
 
     // Register IRQ handler
-    virtio_register_irq(&dev->rx_vt, VIRTIO_NET_SPI_BASE,
-                         virtio_net_irq_handler, dev);
+    if (virtio_register_irq(&dev->rx_vt, VIRTIO_NET_SPI_BASE,
+                            virtio_net_irq_handler, dev) < 0) {
+        LOG_ERROR0("virtio-net: IRQ registration failed\n");
+        virtio_device_reset(&dev->rx_vt, 1000000);
+        dev->tx_vt.failed = 1;
+        kfree(dev->rx_ring);
+        virtio_dma_free(dev->rx_desc_bufs, dev->rx_desc_order);
+        virtio_dma_free(dev->tx_dma_buffer, dev->tx_dma_order);
+        kfree(dev);
+        return NULL;
+    }
 
     // DRIVER_OK
     virtio_driver_ok(&dev->rx_vt);

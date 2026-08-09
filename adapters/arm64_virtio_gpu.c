@@ -152,41 +152,62 @@ static int virtio_gpu_send_ctrl(VirtioGpuDev* dev,
                                  void* cmd, size_t cmd_len,
                                  void* resp, size_t resp_len) {
     VirtioTransport* vt = &dev->ctrl_vt;
+    if (!cmd || !resp || cmd_len == 0 || resp_len == 0
+        || cmd_len > UINT32_MAX || resp_len > UINT32_MAX
+        || cmd_len > SIZE_MAX - resp_len) {
+        return -1;
+    }
+
+    int dma_order = -1;
+    uint8_t* dma_buffer = (uint8_t*)virtio_dma_alloc(cmd_len + resp_len, &dma_order);
+    if (!dma_buffer) return -1;
+    uint8_t* dma_cmd = dma_buffer;
+    uint8_t* dma_resp = dma_buffer + cmd_len;
+    for (size_t i = 0; i < cmd_len; i++) dma_cmd[i] = ((const uint8_t*)cmd)[i];
+    for (size_t i = 0; i < resp_len; i++) dma_resp[i] = 0;
+
+    uint64_t irq_state = spinlock_acquire_irqsave(&vt->queue_lock);
+    if (vt->failed) {
+        spinlock_release(&vt->queue_lock);
+        spinlock_irq_restore(irq_state);
+        virtio_dma_free(dma_buffer, dma_order);
+        return -1;
+    }
 
     // Descriptor 0: command (device-readable, has NEXT)
-    vt->desc[0].addr = (uint64_t)(uintptr_t)cmd;
+    vt->desc[0].addr = (uint64_t)(uintptr_t)dma_cmd;
     vt->desc[0].len = (uint32_t)cmd_len;
     vt->desc[0].flags = VRING_DESC_F_NEXT;
     vt->desc[0].next = 1;
 
     // Descriptor 1: response (device-writable)
-    vt->desc[1].addr = (uint64_t)(uintptr_t)resp;
+    vt->desc[1].addr = (uint64_t)(uintptr_t)dma_resp;
     vt->desc[1].len = (uint32_t)resp_len;
     vt->desc[1].flags = VRING_DESC_F_WRITE;
     vt->desc[1].next = 0;
-
-    // Zero the response before sending
-    uint8_t* rp = (uint8_t*)resp;
-    for (size_t i = 0; i < resp_len; i++) rp[i] = 0;
-
-    // Save/restore IRQ state to avoid corruption
-    uint64_t daif_save;
-    __asm__ volatile("mrs %0, daif" : "=r"(daif_save));
-    __asm__ volatile("msr daifset, #4" ::: "memory");
 
     virtio_submit(vt, 0);
 
     // Poll for completion
     int result = virtio_poll_completion(vt, 50000000);
 
-    if ((daif_save & (1ULL << 7)) == 0)
-        __asm__ volatile("msr daifclr, #4" ::: "memory");
-
     if (result < 0) {
         LOG_ERROR0("virtio-gpu: command timeout\n");
+        // GPU resources need a full replay after reset. Fail closed for this
+        // boot, but synchronously stop DMA before stack command buffers expire.
+        int reset_result = virtio_device_reset(vt, 1000000);
+        dev->cursor_vt.failed = 1;
+        spinlock_release(&vt->queue_lock);
+        spinlock_irq_restore(irq_state);
+        // A stuck reset cannot prove DMA stopped, so retain the allocation.
+        if (reset_result == 0) virtio_dma_free(dma_buffer, dma_order);
         return -1;
     }
 
+    for (size_t i = 0; i < resp_len; i++) ((uint8_t*)resp)[i] = dma_resp[i];
+    spinlock_release(&vt->queue_lock);
+    spinlock_irq_restore(irq_state);
+    virtio_dma_free(dma_buffer, dma_order);
     return 0;
 }
 

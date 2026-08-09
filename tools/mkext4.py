@@ -100,6 +100,8 @@ def make_inode(mode, size_lo, size_hi, extent_root_bytes):
     struct.pack_into('<H', inode, 0, mode)      # i_mode
     struct.pack_into('<H', inode, 2, 0)         # i_uid
     struct.pack_into('<I', inode, 4, size_lo)    # i_size_lo
+    struct.pack_into('<H', inode, 26,
+                     2 if (mode & 0xF000) == 0x4000 else 1)  # i_links_count
     struct.pack_into('<I', inode, 108, size_hi)  # i_size_high
     # i_block[15] at offset 40 — extent root (60 bytes)
     inode[40:100] = extent_root_bytes

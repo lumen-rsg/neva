@@ -12,6 +12,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "spinlock.h"
 
 // ============================================================================
 // Virtio-MMIO Register Offsets
@@ -22,7 +23,9 @@
 #define VIRTIO_MMIO_DEVICE_ID         0x008
 #define VIRTIO_MMIO_VENDOR_ID         0x00c
 #define VIRTIO_MMIO_DEVICE_FEATURES   0x010
+#define VIRTIO_MMIO_DEVICE_FEATURES_SEL 0x014
 #define VIRTIO_MMIO_DRIVER_FEATURES   0x020
+#define VIRTIO_MMIO_DRIVER_FEATURES_SEL 0x024
 #define VIRTIO_MMIO_GUEST_PAGE_SIZE   0x028
 #define VIRTIO_MMIO_QUEUE_SEL         0x030
 #define VIRTIO_MMIO_QUEUE_NUM_MAX     0x034
@@ -49,6 +52,9 @@
 #define VIRTIO_STATUS_DRIVER_OK       4
 #define VIRTIO_STATUS_FAILED          128
 
+// Common feature bits
+#define VIRTIO_F_VERSION_1            (1ULL << 32)
+
 // Descriptor flags
 #define VRING_DESC_F_NEXT             1
 #define VRING_DESC_F_WRITE            2
@@ -64,10 +70,10 @@
 #define VIRTIO_DEVICE_ID_INPUT        18
 
 // Virtio-net feature bits
-#define VIRTIO_NET_F_CSUM             (1 << 0)
-#define VIRTIO_NET_F_GUEST_CSUM       (1 << 1)
-#define VIRTIO_NET_F_MAC              (1 << 5)
-#define VIRTIO_NET_F_STATUS           (1 << 16)
+#define VIRTIO_NET_F_CSUM             (1ULL << 0)
+#define VIRTIO_NET_F_GUEST_CSUM       (1ULL << 1)
+#define VIRTIO_NET_F_MAC              (1ULL << 5)
+#define VIRTIO_NET_F_STATUS           (1ULL << 16)
 
 // ============================================================================
 // Virtqueue Structures (Split Format)
@@ -109,10 +115,13 @@ typedef struct {
     uint32_t          transport_idx;  // Index in the transport scan array
     uint32_t          device_id;      // Device type (blk=2, gpu=16, etc.)
     uint32_t          queue_sel;      // Which queue this transport represents
+    uint64_t          requested_features;
+    uint64_t          negotiated_features;
 
     // Virtqueue memory (single contiguous allocation)
     void*             vring_mem;
     size_t            vring_mem_size;
+    int                vring_order;   // PMM order; allocation is physically contiguous
 
     // Pointers into vring_mem
     VirtioVringDesc*  desc;
@@ -122,18 +131,33 @@ typedef struct {
     uint16_t          avail_idx;      // Next slot to fill (driver increments)
     uint16_t          used_idx;       // Last processed used entry
     uint32_t          queue_size;     // Actual queue size negotiated with device
+    SpinLock          queue_lock;     // Serializes descriptors and queue indices
+    int               failed;         // Reset/offline after an unrecoverable timeout
 } VirtioTransport;
 
 // ============================================================================
 // MMIO Register Access (inline)
 // ============================================================================
 
+#if defined(NEVA_HOST_TEST)
+uint32_t virtio_read(uintptr_t base, uint32_t offset);
+void virtio_write(uintptr_t base, uint32_t offset, uint32_t val);
+#else
 static inline uint32_t virtio_read(uintptr_t base, uint32_t offset) {
     return *(volatile uint32_t*)(base + offset);
 }
 
 static inline void virtio_write(uintptr_t base, uint32_t offset, uint32_t val) {
     *(volatile uint32_t*)(base + offset) = val;
+}
+#endif
+
+static inline void virtio_dma_barrier(void) {
+#if defined(__aarch64__) && !defined(NEVA_HOST_TEST)
+    __asm__ volatile("dmb ish" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
 }
 
 // ============================================================================
@@ -149,9 +173,10 @@ void virtio_vring_setup(void* vring_mem, uint32_t num,
                          VirtioVringAvail** out_avail,
                          VirtioVringUsed** out_used);
 
-// Allocate page-aligned vring memory via PMM or kmalloc.
-// Returns NULL on failure.
-void* virtio_alloc_vring(size_t mem_size);
+// Allocate/free an owned, page-aligned, physically contiguous DMA buffer.
+// The returned PMM order must be retained for virtio_dma_free().
+void* virtio_dma_alloc(size_t size, int* out_order);
+void virtio_dma_free(void* buffer, int order);
 
 // Scan virtio-mmio transports for the (skip_count+1)th device of the given type.
 // Fills in vt->mmio_base, vt->version, vt->transport_idx, vt->device_id.
@@ -163,7 +188,11 @@ int virtio_scan(uint32_t target_device_id, int skip_count, VirtioTransport* vt);
 // Does NOT set up queues or set DRIVER_OK.
 // Returns 0 on success, -1 on failure.
 int virtio_device_init(VirtioTransport* vt, uint32_t target_device_id,
-                        uint32_t driver_features);
+                       uint64_t driver_features);
+
+// Stop DMA and wait for the device to report reset. Returns -1 if reset does
+// not complete within timeout_cycles. A successful reset marks vt offline.
+int virtio_device_reset(VirtioTransport* vt, int timeout_cycles);
 
 // Set up a single virtqueue at the given queue selector.
 // Allocates vring memory, writes addresses to MMIO.
@@ -177,6 +206,11 @@ void virtio_submit(VirtioTransport* vt, uint16_t desc_idx);
 // Poll the used ring for completion. Returns the descriptor index from
 // the used ring, or -1 on timeout.
 int virtio_poll_completion(VirtioTransport* vt, int timeout_cycles);
+
+// Recover a single-queue device after timeout using its existing contiguous
+// vring allocation. The caller must hold queue_lock. Returns the device to
+// DRIVER_OK or leaves it failed/offline.
+int virtio_recover_queue(VirtioTransport* vt);
 
 // Set DRIVER_OK on the device, completing initialization.
 void virtio_driver_ok(VirtioTransport* vt);

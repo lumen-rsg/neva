@@ -17,6 +17,7 @@
 #include <stddef.h>
 
 extern void* kmalloc(size_t size);
+extern void  kfree(void* ptr);
 
 // ============================================================================
 // Driver State
@@ -37,6 +38,7 @@ typedef struct {
     IConsole       interface;
     VirtioTransport rx_vt;      // receiveq (queue 0)
     VirtioTransport tx_vt;      // transmitq (queue 1)
+    SpinLock        device_lock; // Serializes both queues and RX state
 
     // RX ring buffer for received characters
     char           rx_buf[VIRTIO_CONSOLE_RX_BUF_SIZE];
@@ -45,6 +47,8 @@ typedef struct {
 
     // Per-descriptor RX buffers
     char*          rx_desc_bufs;
+    char*          tx_dma_char;
+    int            dma_order;
 } VirtioConsoleDev;
 
 static VirtioConsoleDev* g_virtio_console;
@@ -61,8 +65,16 @@ static void virtio_console_irq_handler(uint32_t intid, void* ctx) {
     VirtioConsoleDev* dev = (VirtioConsoleDev*)ctx;
 
     uint32_t istatus = virtio_interrupt_status(&dev->rx_vt);
-    if (!(istatus & 1)) return;
+    if (istatus == 0) return;
     virtio_ack_interrupt(&dev->rx_vt);
+    if (!(istatus & 1)) return;
+
+    uint64_t irq_state = spinlock_acquire_irqsave(&dev->device_lock);
+    if (dev->rx_vt.failed) {
+        spinlock_release(&dev->device_lock);
+        spinlock_irq_restore(irq_state);
+        return;
+    }
 
     // Drain all completed RX descriptors from the used ring
     VirtioTransport* vt = &dev->rx_vt;
@@ -70,6 +82,12 @@ static void virtio_console_irq_handler(uint32_t intid, void* ctx) {
         uint16_t slot = vt->used_idx % vt->queue_size;
         uint16_t desc_idx = (uint16_t)vt->used->ring[slot].id;
         uint32_t len = vt->used->ring[slot].len;
+        if (desc_idx >= vt->queue_size) {
+            virtio_device_reset(vt, 1000000);
+            dev->tx_vt.failed = 1;
+            break;
+        }
+        if (len > VIRTIO_CONSOLE_BUF_LEN) len = VIRTIO_CONSOLE_BUF_LEN;
 
         // Copy received bytes into the ring buffer
         char* buf = &dev->rx_desc_bufs[desc_idx * VIRTIO_CONSOLE_BUF_LEN];
@@ -91,10 +109,15 @@ static void virtio_console_irq_handler(uint32_t intid, void* ctx) {
     }
 
     // Notify device that buffers are available again
-    __asm__ volatile("dmb ish" ::: "memory");
-    vt->avail->idx = vt->avail_idx;
-    __asm__ volatile("dmb ish" ::: "memory");
-    virtio_write(vt->mmio_base, VIRTIO_MMIO_QUEUE_NOTIFY, vt->queue_sel);
+    if (!vt->failed) {
+        virtio_dma_barrier();
+        vt->avail->idx = vt->avail_idx;
+        virtio_dma_barrier();
+        virtio_write(vt->mmio_base, VIRTIO_MMIO_QUEUE_NOTIFY, vt->queue_sel);
+    }
+
+    spinlock_release(&dev->device_lock);
+    spinlock_irq_restore(irq_state);
 }
 
 // ============================================================================
@@ -104,15 +127,29 @@ static void virtio_console_irq_handler(uint32_t intid, void* ctx) {
 static void virtio_console_putc(IConsole* self, char c) {
     VirtioConsoleDev* dev = (VirtioConsoleDev*)self;
     VirtioTransport* vt = &dev->tx_vt;
+    uint64_t irq_state = spinlock_acquire_irqsave(&dev->device_lock);
+    if (vt->failed || dev->rx_vt.failed) {
+        spinlock_release(&dev->device_lock);
+        spinlock_irq_restore(irq_state);
+        return;
+    }
 
-    // Use descriptor 0 for the character
-    vt->desc[0].addr = (uint64_t)(uintptr_t)&c;
+    // Use descriptor 0 for the persistent DMA character.
+    *dev->tx_dma_char = c;
+    vt->desc[0].addr = (uint64_t)(uintptr_t)dev->tx_dma_char;
     vt->desc[0].len = 1;
     vt->desc[0].flags = 0;  // device-readable
     vt->desc[0].next = 0;
 
     virtio_submit(vt, 0);
-    virtio_poll_completion(vt, 1000000);
+    if (virtio_poll_completion(vt, 1000000) < 0) {
+        // Reset both queues before the stack character buffer leaves scope.
+        virtio_device_reset(vt, 1000000);
+        dev->rx_vt.failed = 1;
+    }
+
+    spinlock_release(&dev->device_lock);
+    spinlock_irq_restore(irq_state);
 }
 
 static void virtio_console_print(IConsole* self, const char* str) {
@@ -126,9 +163,14 @@ static char virtio_console_getc(IConsole* self) {
     (void)self;
     VirtioConsoleDev* dev = g_virtio_console;
     if (!dev) return 0;
-    if (dev->rx_head == dev->rx_tail) return 0;
-    char ch = dev->rx_buf[dev->rx_head];
-    dev->rx_head = (dev->rx_head + 1) % VIRTIO_CONSOLE_RX_BUF_SIZE;
+    uint64_t irq_state = spinlock_acquire_irqsave(&dev->device_lock);
+    char ch = 0;
+    if (dev->rx_head != dev->rx_tail) {
+        ch = dev->rx_buf[dev->rx_head];
+        dev->rx_head = (dev->rx_head + 1) % VIRTIO_CONSOLE_RX_BUF_SIZE;
+    }
+    spinlock_release(&dev->device_lock);
+    spinlock_irq_restore(irq_state);
     return ch;
 }
 
@@ -191,6 +233,8 @@ IConsole* virtio_console_init(void) {
 
     dev->rx_head = 0;
     dev->rx_tail = 0;
+    dev->dma_order = -1;
+    spinlock_init(&dev->device_lock);
 
     // Setup receiveq (queue 0)
     dev->rx_vt = base_vt;
@@ -206,12 +250,13 @@ IConsole* virtio_console_init(void) {
         return NULL;
     }
 
-    // Allocate per-descriptor RX buffers
-    dev->rx_desc_bufs = (char*)kmalloc(dev->rx_vt.queue_size * VIRTIO_CONSOLE_BUF_LEN);
+    // One contiguous DMA allocation owns every RX buffer and the TX byte.
+    size_t rx_dma_size = (size_t)dev->rx_vt.queue_size * VIRTIO_CONSOLE_BUF_LEN;
+    dev->rx_desc_bufs = (char*)virtio_dma_alloc(rx_dma_size + 1, &dev->dma_order);
     if (!dev->rx_desc_bufs) return NULL;
+    dev->tx_dma_char = dev->rx_desc_bufs + rx_dma_size;
     uint8_t* bp = (uint8_t*)dev->rx_desc_bufs;
-    for (size_t i = 0; i < (size_t)dev->rx_vt.queue_size * VIRTIO_CONSOLE_BUF_LEN; i++)
-        bp[i] = 0;
+    for (size_t i = 0; i <= rx_dma_size; i++) bp[i] = 0;
 
     // Pre-populate ALL RX descriptors with writable buffers
     for (uint32_t i = 0; i < dev->rx_vt.queue_size; i++) {
@@ -222,13 +267,20 @@ IConsole* virtio_console_init(void) {
         dev->rx_vt.avail->ring[i] = (uint16_t)i;
     }
     dev->rx_vt.avail_idx = (uint16_t)dev->rx_vt.queue_size;
-    __asm__ volatile("dmb ish" ::: "memory");
+    virtio_dma_barrier();
     dev->rx_vt.avail->idx = (uint16_t)dev->rx_vt.queue_size;
-    __asm__ volatile("dmb ish" ::: "memory");
+    virtio_dma_barrier();
 
     // Register IRQ handler
-    virtio_register_irq(&dev->rx_vt, VIRTIO_CONSOLE_SPI_BASE,
-                         virtio_console_irq_handler, dev);
+    if (virtio_register_irq(&dev->rx_vt, VIRTIO_CONSOLE_SPI_BASE,
+                            virtio_console_irq_handler, dev) < 0) {
+        LOG_ERROR0("virtio-console: IRQ registration failed\n");
+        virtio_device_reset(&dev->rx_vt, 1000000);
+        dev->tx_vt.failed = 1;
+        virtio_dma_free(dev->rx_desc_bufs, dev->dma_order);
+        kfree(dev);
+        return NULL;
+    }
 
     // DRIVER_OK
     virtio_driver_ok(&dev->rx_vt);

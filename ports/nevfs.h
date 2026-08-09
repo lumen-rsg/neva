@@ -145,6 +145,9 @@ typedef struct NevfsVolume {
     uint32_t      inodes_count;
     NevfsGroupDesc* gdt;              // Cached group descriptor table
     SpinLock      lock;               // Protects bitmap/inode allocation
+    SpinLock      mutation_lock;      // Serializes journaled namespace/data changes
+    struct FsJournal* journal;
+    int           failed;
     NevfsSuperblock sb;               // Cached superblock
 } NevfsVolume;
 
