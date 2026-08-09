@@ -105,12 +105,13 @@ typedef struct {
 // VFS RPC methods (ports/vfs.h)
 #define VFS_RPC_OPEN    1   // arg0 = path -> returns file handle
 #define VFS_RPC_LIST    2   // arg0 = buf, arg1 = size, arg2 = subpath -> bytes written
-#define VFS_RPC_CREATE  3   // arg0 = path -> handle or -1
+#define VFS_RPC_CREATE  3   // arg0 = path, arg1 = mode (0 means 0644) -> handle or -1
 #define VFS_RPC_UNLINK  4   // arg0 = path -> 0 or -1
 #define VFS_RPC_MKDIR   5   // arg0 = path -> 0 or -1
 #define VFS_RPC_RMDIR   6   // arg0 = path -> 0 or -1
 #define VFS_RPC_RENAME  7   // arg0 = old_path, arg1 = new_path -> 0 or -1
 #define VFS_RPC_LINK    8   // arg0 = existing_path, arg1 = new_path -> 0 or -1
+#define VFS_RPC_OPEN_EXEC 9 // arg0 = path -> executable file handle or error
 
 // File RPC methods (ports/vfs.h)
 #define FILE_RPC_READ   1   // arg0 = buf, arg1 = max_size -> bytes read

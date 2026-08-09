@@ -340,10 +340,19 @@ static void nevfs_free_inode_num(NevfsVolume* vol, uint32_t ino) {
 
 static int nevfs_check_access(const NevfsInode* ino, uint16_t euid, uint16_t egid,
                                const uint16_t* groups, uint8_t ngroups, int want) {
-    // Root always passes
-    if (euid == 0) return 0;
-
     uint16_t mode = ino->i_mode;
+
+    // Root bypasses DAC, but a regular file still needs at least one execute
+    // bit before it can be treated as a program.
+    if (euid == 0) {
+        uint16_t any_exec = NEVFS_S_IXUSR | NEVFS_S_IXGRP | NEVFS_S_IXOTH;
+        if ((want & NEVFS_ACCESS_EXEC)
+            && (mode & NEVFS_S_IFMT) == NEVFS_S_IFREG
+            && (mode & any_exec) == 0) {
+            return -1;
+        }
+        return 0;
+    }
 
     if (euid == ino->i_uid) {
         // Owner checks
@@ -1318,7 +1327,7 @@ static uint64_t nevfs_volume_rpc_trusted(NevaObject* obj, const NevaMessage* msg
     NevfsVolume* vol = (NevfsVolume*)obj;
 
     // OPEN(path)
-    if (msg->method == VFS_RPC_OPEN) {
+    if (msg->method == VFS_RPC_OPEN || msg->method == VFS_RPC_OPEN_EXEC) {
         const char* path = (const char*)msg->arg0;
         uint32_t ino;
         NevfsInode inode;
@@ -1326,12 +1335,20 @@ static uint64_t nevfs_volume_rpc_trusted(NevaObject* obj, const NevaMessage* msg
         if (nevfs_resolve_path(vol, path, &ino, &inode, 0) < 0)
             return (uint64_t)-1;
 
-        // Check read permission
+        int executable_open = msg->method == VFS_RPC_OPEN_EXEC;
+        if (executable_open
+            && (inode.i_mode & NEVFS_S_IFMT) != NEVFS_S_IFREG) {
+            return (uint64_t)-1;
+        }
+
+        // Executable images must be both readable and executable by the caller.
         uint16_t uid, gid;
         const uint16_t* grps;
         uint8_t ngrps;
         nevfs_getCallerIds(&uid, &gid, &grps, &ngrps);
-        if (nevfs_check_access(&inode, uid, gid, grps, ngrps, NEVFS_ACCESS_READ) < 0)
+        int access = NEVFS_ACCESS_READ;
+        if (executable_open) access |= NEVFS_ACCESS_EXEC;
+        if (nevfs_check_access(&inode, uid, gid, grps, ngrps, access) < 0)
             return (uint64_t)-1;
 
         // Directories can be opened (for list via file handle)
@@ -1418,8 +1435,12 @@ static uint64_t nevfs_volume_rpc_trusted(NevaObject* obj, const NevaMessage* msg
 
         NevfsInode new_inode;
         memset(&new_inode, 0, sizeof(NevfsInode));
-        new_inode.i_mode = NEVFS_S_IFREG | NEVFS_S_IRUSR | NEVFS_S_IWUSR
-                          | NEVFS_S_IRGRP | NEVFS_S_IROTH;
+        uint16_t requested_mode = (uint16_t)msg->arg1 & 0777U;
+        if (requested_mode == 0) {
+            requested_mode = NEVFS_S_IRUSR | NEVFS_S_IWUSR
+                           | NEVFS_S_IRGRP | NEVFS_S_IROTH;
+        }
+        new_inode.i_mode = NEVFS_S_IFREG | requested_mode;
         new_inode.i_uid = uid;
         new_inode.i_gid = gid;
         new_inode.i_size = 0;

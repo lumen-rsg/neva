@@ -82,8 +82,15 @@ typedef struct {
 static uint64_t ramfs_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
     (void)self;
 
-    if (msg->method == VFS_RPC_OPEN) {
+    if (msg->method == VFS_RPC_OPEN || msg->method == VFS_RPC_OPEN_EXEC) {
         const char* path = (const char*)msg->arg0;
+
+        // Bootstrap ramfs has no inode metadata. Treat only its generated
+        // application directory as executable and fail closed for data files.
+        if (msg->method == VFS_RPC_OPEN_EXEC
+            && (strncmp(path, "bin/", 4) != 0 || path[4] == '\0')) {
+            return (uint64_t)-1;
+        }
 
         for (int i = 0; root_dir[i].name != NULL; i++) {
             if (strcmp(path, root_dir[i].name) == 0) {

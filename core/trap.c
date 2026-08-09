@@ -882,7 +882,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 // Open binary and read into kernel memory
                 void* code_mem = NULL;
                 uint32_t file_size = 0;
-                if (vfs_open_binary(name_buf, &code_mem, &file_size) != 0) {
+                if (vfs_open_executable(name_buf, &code_mem, &file_size) != 0) {
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }

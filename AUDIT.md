@@ -175,7 +175,7 @@ Acceptance:
 
 ## P1 — major correctness and security debt
 
-### [ ] P1.1 Harden ELF loading and process construction
+### [x] P1.1 Harden ELF loading and process construction
 
 - Validate ELF type/version/header sizes, `filesz <= memsz`, all arithmetic,
   user address limits, alignment, overlaps, and executable entry placement.
@@ -204,6 +204,14 @@ Progress:
   old mappings. A readable non-ELF exec now returns to the original image with
   the same PID and exact heap/PMM accounting, while a valid exec completes and
   runs its replacement image on 1- and 4-vCPU QEMU.
+- [x] Routed spawn and exec through an executable-open contract. NevFS and ext4
+  enforce effective owner/group/other execute bits, root still requires at
+  least one execute bit on regular files, bootstrap ramfs exposes only `/bin`,
+  and filesystems without executable metadata fail closed. A readable 0644 ELF
+  is denied by executable-open, spawn, and exec on 1- and 4-vCPU QEMU, while
+  TCC preserves its requested output mode and its generated binary still runs.
+  PIE/ASLR remains gated on future relocation support: the current static-only
+  loader explicitly rejects `ET_DYN` and nonzero load bias with host coverage.
 
 ### [ ] P1.2 Harden PMM and kernel heap metadata
 

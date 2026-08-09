@@ -11,4 +11,4 @@ int process_setup_user_address_space(AddressSpace* as, const char* argv_buf,
                                      size_t argv_len, int* out_argc);
 
 // Read a complete executable image from the registered kernel VFS objects.
-uint64_t vfs_open_binary(const char* name, void** out_buf, uint32_t* out_size);
+uint64_t vfs_open_executable(const char* name, void** out_buf, uint32_t* out_size);

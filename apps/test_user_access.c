@@ -56,6 +56,10 @@ static int check_vfs_boundary(uint32_t vfs, const char* valid_path) {
         || sys_rpc(vfs, VFS_RPC_OPEN, kernel, 0) != (uint64_t)-1
         || sys_rpc(vfs, VFS_RPC_OPEN,
                    (uint64_t)(uintptr_t)unterminated_path, 0) != (uint64_t)-1
+        || sys_rpc(vfs, VFS_RPC_OPEN_EXEC, unmapped, 0) != (uint64_t)-1
+        || sys_rpc(vfs, VFS_RPC_OPEN_EXEC, kernel, 0) != (uint64_t)-1
+        || sys_rpc(vfs, VFS_RPC_OPEN_EXEC,
+                   (uint64_t)(uintptr_t)unterminated_path, 0) != (uint64_t)-1
         || sys_rpc5(vfs, VFS_RPC_LIST, unmapped, 64, 0) != (uint64_t)-1
         || sys_rpc5(vfs, VFS_RPC_LIST,
                     (uint64_t)(uintptr_t)g_read_only_output, 64, 0) != (uint64_t)-1

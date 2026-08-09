@@ -262,9 +262,9 @@ static inline void sys_yield(void) {
  * Reads an ELF binary from the VFS, loads it, and creates a user process.
  * argv_buf is a flat space-separated string of arguments (may be NULL).
  */
-// Shared helper: open a binary from any registered VFS and read into kernel memory.
+// Open an executable from any registered VFS and read it into kernel memory.
 // On success, returns 0 and sets *out_buf / *out_size. Caller must kfree the buffer.
-uint64_t vfs_open_binary(const char* name, void** out_buf, uint32_t* out_size) {
+uint64_t vfs_open_executable(const char* name, void** out_buf, uint32_t* out_size) {
     neva_handle_t file_h = 0;
     size_t nlen = strlen(name);
 
@@ -276,7 +276,8 @@ uint64_t vfs_open_binary(const char* name, void** out_buf, uint32_t* out_size) {
         for (int i = 0; i < 5; i++) prefixed[i] = prefix[i];
         for (size_t i = 0; i < nlen; i++) prefixed[5 + i] = name[i];
         prefixed[5 + nlen] = '\0';
-        NevaMessage pmsg = { .method = VFS_RPC_OPEN, .arg0 = (uint64_t)prefixed };
+        NevaMessage pmsg = { .method = VFS_RPC_OPEN_EXEC,
+                             .arg0 = (uint64_t)prefixed };
         for (int i = 0; i < g_vfs_count; i++) {
             NevaObject* vfs_obj = handle_acquire(g_vfs_handles[i]);
             if (!vfs_obj) continue;
@@ -288,7 +289,8 @@ uint64_t vfs_open_binary(const char* name, void** out_buf, uint32_t* out_size) {
 
     // Fallback: try the name as-is (works for full paths, bare names on other mounts)
     if (file_h == 0) {
-        NevaMessage open_msg = { .method = VFS_RPC_OPEN, .arg0 = (uint64_t)name };
+        NevaMessage open_msg = { .method = VFS_RPC_OPEN_EXEC,
+                                 .arg0 = (uint64_t)name };
         for (int i = 0; i < g_vfs_count; i++) {
             NevaObject* vfs_obj = handle_acquire(g_vfs_handles[i]);
             if (!vfs_obj) continue;
@@ -302,7 +304,7 @@ uint64_t vfs_open_binary(const char* name, void** out_buf, uint32_t* out_size) {
 
     NevaObject* file_obj = handle_acquire(file_h);
     if (!file_obj) {
-        LOG_ERROR_U("vfs_open_binary: handle_acquire failed, handle=", file_h);
+        LOG_ERROR_U("vfs_open_executable: handle_acquire failed, handle=", file_h);
         handle_release(file_h);
         return (uint64_t)-1;
     }
@@ -343,7 +345,7 @@ static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
     // 1. Open binary from VFS and read into kernel memory
     void* code_mem = NULL;
     uint32_t file_size = 0;
-    if (vfs_open_binary(name, &code_mem, &file_size) != 0) return (uint64_t)-1;
+    if (vfs_open_executable(name, &code_mem, &file_size) != 0) return (uint64_t)-1;
 
     // 5. Create per-process address space and copy kernel mapping
     AddressSpace* as = mmu_create_address_space();

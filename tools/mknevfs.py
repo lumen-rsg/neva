@@ -689,6 +689,13 @@ def main():
             write_path('bin/' + app, data, mode=0o755, uid=0, gid=0)
         print(f"Imported {len(apps_list)} app binaries into /bin/")
 
+        # Regression fixture: a valid ELF that is intentionally readable but
+        # not executable. Process construction must reject it before loading.
+        noexec_source = os.path.join(bin_dir, 'true.elf')
+        if os.path.isfile(noexec_source):
+            with open(noexec_source, 'rb') as f:
+                write_path('bin/noexec-test', f.read(), mode=0o644, uid=0, gid=0)
+
     # Write init.cfg
     write_path('etc/init.cfg', b'service compositord\nservice shell\n', mode=0o644, uid=0, gid=0)
 

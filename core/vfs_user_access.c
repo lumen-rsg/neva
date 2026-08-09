@@ -86,6 +86,7 @@ uint64_t vfs_dispatch_with_user_copy(NevaObject* self, const NevaMessage* msg,
     }
 
     int has_path = msg->method == VFS_RPC_OPEN
+        || msg->method == VFS_RPC_OPEN_EXEC
         || msg->method == VFS_RPC_CREATE
         || msg->method == VFS_RPC_UNLINK
         || msg->method == VFS_RPC_MKDIR
@@ -112,7 +113,8 @@ uint64_t vfs_dispatch_with_user_copy(NevaObject* self, const NevaMessage* msg,
     }
 
     uint64_t result = trusted_rpc(self, &safe);
-    if (msg->method == VFS_RPC_OPEN || msg->method == VFS_RPC_CREATE) {
+    if (msg->method == VFS_RPC_OPEN || msg->method == VFS_RPC_OPEN_EXEC
+        || msg->method == VFS_RPC_CREATE) {
         return promote_open_handle(msg, result);
     }
     return result;

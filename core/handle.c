@@ -89,7 +89,8 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
             return 0;
         }
     case NEVA_OBJECT_VFS:
-        return (method == VFS_RPC_OPEN || method == VFS_RPC_LIST)
+        return (method == VFS_RPC_OPEN || method == VFS_RPC_OPEN_EXEC
+                || method == VFS_RPC_LIST)
             ? HANDLE_RIGHT_READ : HANDLE_RIGHT_WRITE;
     case NEVA_OBJECT_FILE:
         return (method == FILE_RPC_WRITE || method == FILE_RPC_CHMOD

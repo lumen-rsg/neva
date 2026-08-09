@@ -9,6 +9,7 @@
 #include "libsilt.h"
 #include "libneva.h"
 
+#include <stdarg.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -79,8 +80,14 @@ int open(const char *path, int flags, ...) {
 
     uint64_t file_h;
     if (flags & 0x100) {
+        va_list args;
+        va_start(args, flags);
+        int mode = va_arg(args, int);
+        va_end(args);
+
         // Create/write
-        file_h = sys_rpc(vfs_h, VFS_RPC_CREATE, (uint64_t)(uintptr_t)path, 0);
+        file_h = sys_rpc(vfs_h, VFS_RPC_CREATE,
+                         (uint64_t)(uintptr_t)path, (unsigned)mode & 0777U);
         if (file_h == 0 || file_h == (uint64_t)-1) {
             file_h = sys_rpc(vfs_h, VFS_RPC_OPEN, (uint64_t)(uintptr_t)path, 0);
         }

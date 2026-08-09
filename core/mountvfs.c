@@ -95,7 +95,8 @@ static uint64_t mountvfs_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
     MountVfs* mv = (MountVfs*)self;
 
     switch (msg->method) {
-    case VFS_RPC_OPEN: {
+    case VFS_RPC_OPEN:
+    case VFS_RPC_OPEN_EXEC: {
         const char* path = (const char*)msg->arg0;
         const char* subpath = NULL;
         int mi = mountvfs_resolve(path, mv, &subpath);
@@ -103,7 +104,7 @@ static uint64_t mountvfs_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
         if (mi >= 0) {
             // Mounted path: forward to specific VFS
             NevaObject* vfs_obj = &mv->mounts[mi].vfs->base;
-            NevaMessage fwd = { .method = VFS_RPC_OPEN, .arg0 = (uint64_t)subpath,
+            NevaMessage fwd = { .method = msg->method, .arg0 = (uint64_t)subpath,
                                 .arg1 = 0, .arg2 = 0 };
             return vfs_obj->vtable->rpc(vfs_obj, &fwd);
         }
@@ -112,7 +113,7 @@ static uint64_t mountvfs_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
             // Bare name: try all mounts in order
             for (int i = 0; i < mv->mount_count; i++) {
                 NevaObject* vfs_obj = &mv->mounts[i].vfs->base;
-                NevaMessage fwd = { .method = VFS_RPC_OPEN, .arg0 = (uint64_t)path,
+                NevaMessage fwd = { .method = msg->method, .arg0 = (uint64_t)path,
                                     .arg1 = 0, .arg2 = 0 };
                 uint64_t result = vfs_obj->vtable->rpc(vfs_obj, &fwd);
                 if (result != 0 && result != (uint64_t)-1) return result;

@@ -13,6 +13,7 @@
 #include "debug.h"
 #include "pmm.h"
 #include "mmu.h"
+#include "thread.h"
 #include "user_access.h"
 #include "vfs_user_access.h"
 #include <stdint.h>
@@ -198,6 +199,13 @@ _Static_assert(sizeof(Ext4DxEntry) == 8, "Ext4DxEntry must be 8 bytes");
 #define S_IRUSR            0x0100
 #define S_IWUSR            0x0080
 #define S_IXUSR            0x0040
+#define S_IRGRP            0x0020
+#define S_IXGRP            0x0008
+#define S_IROTH            0x0004
+#define S_IXOTH            0x0001
+
+#define EXT4_ACCESS_READ   1
+#define EXT4_ACCESS_EXEC   2
 
 // Max symlink resolution depth (prevents infinite loops)
 #define SYMLINK_MAX_DEPTH  8
@@ -241,6 +249,38 @@ typedef struct {
     uint16_t gid;               // inode i_gid
     char     name[256];
 } Ext4DirEntryParsed;
+
+static int ext4_entry_accessible_by_caller(const Ext4DirEntryParsed* entry,
+                                            int want) {
+    if (!entry || entry->file_type != EXT4_FT_REG_FILE) return 0;
+
+    NevaThread* current = scheduler_current_thread();
+    uint16_t euid = current ? current->euid : 0;
+    if (euid == 0) {
+        return (want & EXT4_ACCESS_EXEC) == 0
+            || (entry->mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0;
+    }
+
+    uint16_t read_bit = S_IROTH;
+    uint16_t exec_bit = S_IXOTH;
+    if (euid == entry->uid) {
+        read_bit = S_IRUSR;
+        exec_bit = S_IXUSR;
+    } else {
+        int in_group = current->egid == entry->gid;
+        for (int i = 0; i < current->ngroups && !in_group; i++) {
+            if (current->groups[i] == entry->gid) in_group = 1;
+        }
+        if (in_group) {
+            read_bit = S_IRGRP;
+            exec_bit = S_IXGRP;
+        }
+    }
+
+    if ((want & EXT4_ACCESS_READ) && !(entry->mode & read_bit)) return 0;
+    if ((want & EXT4_ACCESS_EXEC) && !(entry->mode & exec_bit)) return 0;
+    return 1;
+}
 
 // ============================================================================
 // Helpers
@@ -1149,7 +1189,7 @@ static const IFileVTable ext4_file_vtable = {
 static uint64_t ext4_volume_rpc_trusted(NevaObject* self, const NevaMessage* msg) {
     Ext4Volume* vol = (Ext4Volume*)self;
 
-    if (msg->method == VFS_RPC_OPEN) {
+    if (msg->method == VFS_RPC_OPEN || msg->method == VFS_RPC_OPEN_EXEC) {
         const char* path = (const char*)msg->arg0;
 
         Ext4DirEntryParsed entry;
@@ -1158,8 +1198,11 @@ static uint64_t ext4_volume_rpc_trusted(NevaObject* self, const NevaMessage* msg
         // Symlinks are resolved by ext4_resolve_path — we only open regular files
         if (entry.file_type != EXT4_FT_REG_FILE) return 0;
 
-        // Basic permission check: owner read (processes run as UID 0)
-        if (entry.mode != 0 && !(entry.mode & S_IRUSR)) return 0;
+        int access = EXT4_ACCESS_READ;
+        if (msg->method == VFS_RPC_OPEN_EXEC) access |= EXT4_ACCESS_EXEC;
+        if (!ext4_entry_accessible_by_caller(&entry, access)) {
+            return (uint64_t)-1;
+        }
 
         // Read the target inode to get extent root
         uint8_t inode_buf[256];

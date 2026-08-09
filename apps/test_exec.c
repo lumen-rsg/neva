@@ -22,6 +22,28 @@ void main(void) {
 
     if (read_memory_info(before) < 0) fail("meminfo before");
 
+    uint32_t vfs = sys_ns_lookup("vfs");
+    if (vfs == 0) fail("VFS lookup");
+    uint32_t readable = (uint32_t)sys_rpc(
+        vfs, VFS_RPC_OPEN, (uint64_t)(uintptr_t)"/bin/noexec-test", 0);
+    if (readable == 0 || readable == (uint32_t)-1) {
+        fail("non-executable fixture is not readable");
+    }
+    if (sys_handle_close(readable) < 0) fail("fixture close");
+    if (sys_rpc(vfs, VFS_RPC_OPEN_EXEC,
+                (uint64_t)(uintptr_t)"/bin/noexec-test", 0) != (uint64_t)-1) {
+        fail("executable-open bypassed mode");
+    }
+
+    if (sys_spawn("/bin/noexec-test") != (uint64_t)-1) {
+        fail("non-executable spawn unexpectedly succeeded");
+    }
+    if (sys_exec("/bin/noexec-test", NULL, 0) != -1) {
+        fail("non-executable exec unexpectedly succeeded");
+    }
+    if (sys_getpid() != pid_before) fail("PID changed after denied exec");
+    neva_println("EXEC_PERMISSION_TEST: PASS");
+
     // /hello.c is readable from NevFS but is not an ELF image. Preparation
     // must fail without publishing its address space or disturbing this one.
     if (sys_exec("/hello.c", NULL, 0) != -1) {
