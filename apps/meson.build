@@ -42,6 +42,7 @@ app_names = [
     'test_console_rights',
     'test_handle_close',
     'test_page_ownership',
+    'test_shm_allocator',
     'test_spawn_rollback',
     'test_lifecycle_stress',
     'test_authority',

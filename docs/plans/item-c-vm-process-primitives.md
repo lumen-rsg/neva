@@ -284,11 +284,14 @@ Verification gate:
 
 ### Milestone C1: Anonymous mapping, unmapping, protection, and `brk`
 
-Status: active as of 2026-08-10. Production items 1-5 are implemented. The
-transactional `sbrk` slice passed 17/17 native host tests, all four sanitizer
-fuzz domains, and the complete QEMU suites at 1, 4, and 8 vCPUs (52/52, 55/55,
-and 59/59 checks respectively). Legacy SHM placement and the remaining explicit
-allocation-failure matrix keep C1 open.
+Status: active as of 2026-08-10. All six production items are implemented. The
+common allocator provides deterministic top-down ordinary placement and
+bottom-up legacy SHM placement with hole reuse; SHM retains explicit
+`VM_MAP_DONTFORK` behavior and transactional page-table cleanup. The complete
+gate passed 17/17 native host tests, all four sanitizer fuzz domains, and QEMU
+at 1, 4, and 8 vCPUs (53/53, 56/56, and 60/60 checks respectively). The explicit
+metadata, PMM, and page-table allocation-failure matrix remains before C1 can
+close.
 
 Production work:
 
@@ -577,8 +580,9 @@ Verification gate:
 
 ### Milestone C9: Integration, performance, and audit closure
 
-1. Remove superseded eager-fork, polling-wait, SHM bump allocation, console polling,
-   and whole-executable-buffer paths only after their replacements pass.
+1. Remove superseded eager-fork, polling-wait, console polling, and
+   whole-executable-buffer paths only after their replacements pass. The C1 SHM
+   bump allocator has already been removed after its common-allocator gates passed.
 2. Update `AGENTS.md`, syscall tables, public headers, and architecture ledgers to
    describe the implemented contracts, not planned behavior.
 3. Add counters for minor/COW/pager faults, resident/committed pages, quota rejects,

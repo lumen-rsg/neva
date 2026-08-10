@@ -122,7 +122,6 @@ typedef struct NevaThread {
 
     // Shared memory mapping tracking
     ShmMapping shm_mappings[SHM_MAX_MAPPINGS]; // Active SHM mappings
-    uintptr_t  shm_next_vaddr;   // Next available VA for SHM mapping
 
     // Scheduler-owned lifecycle metadata. Access only through scheduler APIs
     // or while holding the scheduler lock.

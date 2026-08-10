@@ -74,7 +74,7 @@ void main(void) {
         sys_exit(2);
     }
     *probe = PROBE_VALUE;
-    if (*shared != CHILD_VALUE || sys_shm_unmap(probe_handle) != 0) {
+    if (*shared != CHILD_VALUE) {
         neva_println("PAGE_OWNERSHIP_TEST: FAIL premature free");
         sys_exit(2);
     }
@@ -85,8 +85,9 @@ void main(void) {
     int before_result = read_memory_info(before_release);
     int unmap_result = sys_shm_unmap(shm_handle);
     int after_result = read_memory_info(after_release);
+    int probe_unmap_result = sys_shm_unmap(probe_handle);
     int accounting_failed = before_result < 0 || unmap_result != 0
-        || after_result < 0
+        || after_result < 0 || probe_unmap_result != 0
         || after_release[2] != before_release[2] + 1;
     if (accounting_failed) {
         neva_print("PAGE_OWNERSHIP_TEST: counts ");

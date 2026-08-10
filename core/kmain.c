@@ -562,7 +562,6 @@ static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
     for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
         t->shm_mappings[i].handle = 0;
     }
-    t->shm_next_vaddr = 0;
 
     // 10. Set parent, priority, and hand to scheduler
     t->parent_pid = current ? current->id : 0;

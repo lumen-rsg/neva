@@ -135,15 +135,8 @@ uintptr_t shm_map(NevaThread* t, ShmRegion* shm, uint32_t handle,
     }
     if (slot < 0) return 0;
 
-    // Pick a virtual address
-    uintptr_t vaddr;
-    if (t->shm_next_vaddr == 0) {
-        t->shm_next_vaddr = USER_SHM_BASE;
-    }
-    vaddr = t->shm_next_vaddr;
-    if (vaddr < USER_SHM_BASE || vaddr >= USER_SHM_TOP
-        || shm->page_count == 0
-        || shm->page_count > (USER_SHM_TOP - vaddr) / PAGE_SIZE) {
+    if (shm->page_count == 0
+        || shm->page_count > (USER_SHM_TOP - USER_SHM_BASE) / PAGE_SIZE) {
         return 0;
     }
 
@@ -167,7 +160,18 @@ uintptr_t shm_map(NevaThread* t, ShmRegion* shm, uint32_t handle,
         return 0;
     }
     uint64_t irq_state = vm_address_lock(&as->vm);
-    uintptr_t end = vaddr + (uintptr_t)shm->page_count * PAGE_SIZE;
+    uintptr_t length = (uintptr_t)shm->page_count * PAGE_SIZE;
+    uintptr_t vaddr = 0;
+    if (vm_area_select_free_range(&as->vm.areas, USER_SHM_BASE,
+                                  USER_SHM_TOP, length,
+                                  VM_SEARCH_BOTTOM_UP, &vaddr)
+        != NEVA_STATUS_OK) {
+        vm_address_unlock(&as->vm, irq_state);
+        vm_address_unpin(&as->vm);
+        object_release(&mapped_region->base);
+        return 0;
+    }
+    uintptr_t end = vaddr + length;
     VmAreaSpec spec = {
         .start = vaddr,
         .end = end,
@@ -186,6 +190,17 @@ uintptr_t shm_map(NevaThread* t, ShmRegion* shm, uint32_t handle,
         return 0;
     }
 
+    VmAreaRemoval rollback = { 0 };
+    if (vm_area_remove_owned_prepare(&as->vm.areas, vaddr, end,
+                                     kind, handle, &rollback)
+        != NEVA_STATUS_OK) {
+        (void)vm_area_remove_owned(&as->vm.areas, vaddr, end, kind, handle);
+        vm_address_unlock(&as->vm, irq_state);
+        vm_address_unpin(&as->vm);
+        object_release(&mapped_region->base);
+        return 0;
+    }
+
     // Map all pages only after the complete typed range is reserved.
     for (uint32_t i = 0; i < shm->page_count; i++) {
         int rc = mmu_map_page(as, vaddr + i * PAGE_SIZE,
@@ -194,13 +209,15 @@ uintptr_t shm_map(NevaThread* t, ShmRegion* shm, uint32_t handle,
             for (uint32_t j = 0; j < i; j++) {
                 (void)mmu_unmap_page(as, vaddr + j * PAGE_SIZE);
             }
-            (void)vm_area_remove_owned(&as->vm.areas, vaddr, end, kind, handle);
+            mmu_prune_empty_user_tables(as, vaddr, end);
+            vm_area_remove_commit(&rollback);
             vm_address_unlock(&as->vm, irq_state);
             vm_address_unpin(&as->vm);
             object_release(&mapped_region->base);
             return 0;
         }
     }
+    vm_area_remove_cancel(&rollback);
     vm_address_unlock(&as->vm, irq_state);
     vm_address_unpin(&as->vm);
 
@@ -210,9 +227,6 @@ uintptr_t shm_map(NevaThread* t, ShmRegion* shm, uint32_t handle,
     t->shm_mappings[slot].page_count = shm->page_count;
     t->shm_mappings[slot].region     = mapped_region;
     t->shm_mappings[slot].writable   = (uint8_t)writable;
-
-    // Advance next available VA
-    t->shm_next_vaddr = vaddr + (uintptr_t)shm->page_count * PAGE_SIZE;
 
     return vaddr;
 }
@@ -245,14 +259,22 @@ int shm_unmap(NevaThread* t, uint32_t handle) {
         return -1;
     }
 
+    VmAreaRemoval removal = { 0 };
+    NevaStatus remove_status = vm_area_remove_owned_prepare(
+        &as->vm.areas, mapping->vaddr, end, kind, mapping->handle,
+        &removal);
+    if (remove_status != NEVA_STATUS_OK) {
+        vm_address_unlock(&as->vm, irq_state);
+        vm_address_unpin(&as->vm);
+        return -1;
+    }
     for (uint32_t i = 0; i < mapping->page_count; i++) {
         (void)mmu_unmap_page(as, mapping->vaddr + i * PAGE_SIZE);
     }
-    NevaStatus remove_status = vm_area_remove_owned(
-        &as->vm.areas, mapping->vaddr, end, kind, mapping->handle);
+    mmu_prune_empty_user_tables(as, mapping->vaddr, end);
+    vm_area_remove_commit(&removal);
     vm_address_unlock(&as->vm, irq_state);
     vm_address_unpin(&as->vm);
-    if (remove_status != NEVA_STATUS_OK) return -1;
 
     // Clear the mapping slot
     mapping->handle     = 0;

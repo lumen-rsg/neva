@@ -130,6 +130,11 @@ typedef enum {
     VM_LAYOUT_EXCLUDED,
 } VmLayoutClass;
 
+typedef enum {
+    VM_SEARCH_BOTTOM_UP = 1,
+    VM_SEARCH_TOP_DOWN,
+} VmSearchDirection;
+
 // Initializes the dedicated global node pool. This is a boot-only operation;
 // callers must not reset the pool while any VmAreaMap is live.
 void vm_area_pool_init(void);
@@ -163,6 +168,15 @@ VmLayoutClass vm_layout_classify(uintptr_t start, uintptr_t end);
 NevaStatus vm_mmap_validate(size_t length, VmProt prot, uint32_t map_flags,
                             uint32_t object_handle, uint64_t offset,
                             uintptr_t* rounded_length);
+
+// Selects a free page-aligned interval from a bounded arena using only the
+// authoritative VMA map. Selection does not reserve or mutate the interval.
+NevaStatus vm_area_select_free_range(const VmAreaMap* map,
+                                     uintptr_t arena_start,
+                                     uintptr_t arena_end,
+                                     uintptr_t rounded_length,
+                                     VmSearchDirection direction,
+                                     uintptr_t* selected_start);
 
 // Selects a free range in the ordinary mmap arena. Non-fixed hints are used
 // only when their complete rounded range is free; fallback allocation is

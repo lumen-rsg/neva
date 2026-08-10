@@ -24,6 +24,21 @@ static VmAreaSpec anonymous_area(uintptr_t start, uintptr_t end, uint64_t owner_
     };
 }
 
+static VmAreaSpec shared_area(uintptr_t start, uintptr_t end,
+                              uint64_t owner_id) {
+    return (VmAreaSpec) {
+        .start = start,
+        .end = end,
+        .prot = VM_PROT_READ | VM_PROT_WRITE,
+        .max_prot = VM_PROT_READ | VM_PROT_WRITE,
+        .map_flags = VM_MAP_SHARED | VM_MAP_DONTFORK,
+        .attributes = VM_AREA_RESERVED,
+        .kind = VM_AREA_SHM,
+        .object = (void*)(uintptr_t)owner_id,
+        .owner_id = owner_id,
+    };
+}
+
 static int test_range_and_layout(void) {
     int failed = 0;
     uintptr_t end = 0;
@@ -278,6 +293,90 @@ static int test_mmap_validation_and_selection(void) {
     vm_area_map_destroy(&map);
     failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
                      "mmap selection test returns every node");
+    return failed;
+}
+
+static int test_common_range_selection(void) {
+    vm_area_pool_init();
+    VmAreaMap map;
+    vm_area_map_init(&map);
+    uintptr_t selected = 0;
+    int failed = 0;
+
+    failed += expect(vm_area_select_free_range(
+                         &map, USER_SHM_BASE, USER_SHM_TOP,
+                         2 * USER_PAGE_SIZE, VM_SEARCH_BOTTOM_UP, &selected)
+                         == NEVA_STATUS_OK
+                     && selected == USER_SHM_BASE,
+                     "bottom-up selection starts at arena base");
+    failed += expect(vm_area_select_free_range(
+                         &map, USER_SHM_BASE, USER_SHM_TOP,
+                         2 * USER_PAGE_SIZE, VM_SEARCH_TOP_DOWN, &selected)
+                         == NEVA_STATUS_OK
+                     && selected == USER_SHM_TOP - 2 * USER_PAGE_SIZE,
+                     "top-down selection starts at arena top");
+
+    VmAreaSpec first = shared_area(USER_SHM_BASE,
+                                   USER_SHM_BASE + USER_PAGE_SIZE, 1);
+    VmAreaSpec middle = shared_area(USER_SHM_BASE + 3 * USER_PAGE_SIZE,
+                                    USER_SHM_BASE + 5 * USER_PAGE_SIZE, 2);
+    VmAreaSpec last = shared_area(USER_SHM_TOP - USER_PAGE_SIZE,
+                                  USER_SHM_TOP, 3);
+    failed += expect(vm_area_insert(&map, &first) == NEVA_STATUS_OK
+                     && vm_area_insert(&map, &middle) == NEVA_STATUS_OK
+                     && vm_area_insert(&map, &last) == NEVA_STATUS_OK,
+                     "insert fragmented allocator obstacles");
+    failed += expect(vm_area_select_free_range(
+                         &map, USER_SHM_BASE, USER_SHM_TOP,
+                         2 * USER_PAGE_SIZE, VM_SEARCH_BOTTOM_UP, &selected)
+                         == NEVA_STATUS_OK
+                     && selected == USER_SHM_BASE + USER_PAGE_SIZE,
+                     "bottom-up selection reuses the first fitting hole");
+    failed += expect(vm_area_select_free_range(
+                         &map, USER_SHM_BASE, USER_SHM_TOP,
+                         3 * USER_PAGE_SIZE, VM_SEARCH_BOTTOM_UP, &selected)
+                         == NEVA_STATUS_OK
+                     && selected == USER_SHM_BASE + 5 * USER_PAGE_SIZE,
+                     "bottom-up selection skips an undersized hole");
+    failed += expect(vm_area_select_free_range(
+                         &map, USER_SHM_BASE, USER_SHM_TOP,
+                         2 * USER_PAGE_SIZE, VM_SEARCH_TOP_DOWN, &selected)
+                         == NEVA_STATUS_OK
+                     && selected == USER_SHM_TOP - 3 * USER_PAGE_SIZE,
+                     "top-down selection uses the highest fitting hole");
+    failed += expect(vm_area_select_free_range(
+                         &map, USER_SHM_BASE + 1, USER_SHM_TOP,
+                         USER_PAGE_SIZE, VM_SEARCH_BOTTOM_UP, &selected)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "range selection rejects an unaligned arena");
+    failed += expect(vm_area_select_free_range(
+                         &map, USER_SHM_BASE, USER_SHM_TOP,
+                         USER_SHM_TOP - USER_SHM_BASE + USER_PAGE_SIZE,
+                         VM_SEARCH_BOTTOM_UP, &selected)
+                         == NEVA_STATUS_NO_MEMORY,
+                     "range selection rejects oversized requests");
+    failed += expect(vm_area_select_free_range(
+                         &map, USER_SHM_BASE, USER_SHM_TOP,
+                         USER_PAGE_SIZE, (VmSearchDirection)99, &selected)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "range selection rejects an unknown direction");
+    failed += expect(map.area_count == 3
+                     && vm_area_check_invariants(&map) == 0,
+                     "range selection never mutates VMA metadata");
+    vm_area_map_destroy(&map);
+
+    vm_area_map_init(&map);
+    VmAreaSpec full = shared_area(USER_SHM_BASE, USER_SHM_TOP, 4);
+    failed += expect(vm_area_insert(&map, &full) == NEVA_STATUS_OK,
+                     "fill shared-memory compatibility arena");
+    failed += expect(vm_area_select_free_range(
+                         &map, USER_SHM_BASE, USER_SHM_TOP,
+                         USER_PAGE_SIZE, VM_SEARCH_BOTTOM_UP, &selected)
+                         == NEVA_STATUS_NO_MEMORY,
+                     "common selector reports arena exhaustion");
+    vm_area_map_destroy(&map);
+    failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
+                     "common selector test returns every node");
     return failed;
 }
 
@@ -777,6 +876,7 @@ int main(void) {
     failed += test_range_and_layout();
     failed += test_brk_adjustment();
     failed += test_mmap_validation_and_selection();
+    failed += test_common_range_selection();
     failed += test_insert_merge_and_overlap();
     failed += test_remove_splits_and_reservations();
     failed += test_pool_exhaustion_rollback();

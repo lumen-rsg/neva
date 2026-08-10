@@ -370,6 +370,59 @@ static int vm_range_is_free(const VmAreaMap* map, uintptr_t start,
     return 1;
 }
 
+NevaStatus vm_area_select_free_range(const VmAreaMap* map,
+                                     uintptr_t arena_start,
+                                     uintptr_t arena_end,
+                                     uintptr_t rounded_length,
+                                     VmSearchDirection direction,
+                                     uintptr_t* selected_start) {
+    if (!map || !selected_start || arena_start >= arena_end
+        || (arena_start & (USER_PAGE_SIZE - 1)) != 0
+        || (arena_end & (USER_PAGE_SIZE - 1)) != 0
+        || rounded_length == 0
+        || (rounded_length & (USER_PAGE_SIZE - 1)) != 0
+        || (direction != VM_SEARCH_BOTTOM_UP
+            && direction != VM_SEARCH_TOP_DOWN)) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (rounded_length > arena_end - arena_start) {
+        return NEVA_STATUS_NO_MEMORY;
+    }
+
+    uintptr_t cursor = arena_start;
+    uintptr_t highest = 0;
+    int found = 0;
+    for (const VmArea* area = map->head; area && cursor < arena_end;
+         area = area->next) {
+        if (area->end <= cursor) continue;
+        if (area->start >= arena_end) break;
+
+        uintptr_t gap_end = area->start < arena_end
+            ? area->start : arena_end;
+        if (gap_end > cursor && rounded_length <= gap_end - cursor) {
+            if (direction == VM_SEARCH_BOTTOM_UP) {
+                *selected_start = cursor;
+                return NEVA_STATUS_OK;
+            }
+            highest = gap_end - rounded_length;
+            found = 1;
+        }
+        if (area->end > cursor) cursor = area->end;
+    }
+
+    if (cursor < arena_end && rounded_length <= arena_end - cursor) {
+        if (direction == VM_SEARCH_BOTTOM_UP) {
+            *selected_start = cursor;
+            return NEVA_STATUS_OK;
+        }
+        highest = arena_end - rounded_length;
+        found = 1;
+    }
+    if (!found) return NEVA_STATUS_NO_MEMORY;
+    *selected_start = highest;
+    return NEVA_STATUS_OK;
+}
+
 NevaStatus vm_mmap_select_range(const VmAreaMap* map, uintptr_t hint,
                                 uintptr_t rounded_length, uint32_t map_flags,
                                 uintptr_t* selected_start) {
@@ -411,21 +464,9 @@ NevaStatus vm_mmap_select_range(const VmAreaMap* map, uintptr_t hint,
         }
     }
 
-    uintptr_t candidate_end = USER_MMAP_TOP;
-    while (candidate_end >= USER_MMAP_BASE + rounded_length) {
-        uintptr_t candidate = candidate_end - rounded_length;
-        const VmArea* highest_overlap = NULL;
-        for (const VmArea* area = map->head; area && area->start < candidate_end;
-             area = area->next) {
-            if (area->end > candidate) highest_overlap = area;
-        }
-        if (!highest_overlap) {
-            *selected_start = candidate;
-            return NEVA_STATUS_OK;
-        }
-        candidate_end = highest_overlap->start;
-    }
-    return NEVA_STATUS_NO_MEMORY;
+    return vm_area_select_free_range(map, USER_MMAP_BASE, USER_MMAP_TOP,
+                                     rounded_length, VM_SEARCH_TOP_DOWN,
+                                     selected_start);
 }
 
 NevaStatus vm_mmap_arena_range(uintptr_t address, size_t length,

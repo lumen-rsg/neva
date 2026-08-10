@@ -166,6 +166,10 @@ TESTS = [
 
     # P0.3: externally owned pages and IPC receive windows have exact lifetime.
     ('test_page_ownership', [b'PAGE_OWNERSHIP_TEST: PASS'], 'page_ownership'),
+
+    # C1: legacy DONTFORK SHM uses common bottom-up VMA placement, reuses
+    # interior holes, preserves slot limits, and restores exact accounting.
+    ('test_shm_allocator', [b'SHM_ALLOCATOR_TEST: PASS'], 'shm_allocator'),
     ('ipc_parent', [b'IPC_CHILD: PASS', b'IPC_PARENT: PASS'],
      'ipc_endpoint_pairing'),
     ('ipc_buf_parent', [b'[buf_child] PASS', b'[buf_parent] PASS'],

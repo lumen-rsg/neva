@@ -884,7 +884,6 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
                     child->shm_mappings[i].handle = 0;
                 }
-                child->shm_next_vaddr = 0;
 
                 // Copy signal handlers only (not pending/blocked/in_signal/saved_frame)
                 for (int sig = 0; sig < NSIG; sig++) {
@@ -982,7 +981,6 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 current->brk_floor = elf_result.brk_base;
                 current->brk_base = elf_result.brk_base;
                 current->brk_limit = elf_result.brk_base + (2048 * MMU_PAGE_SIZE);
-                current->shm_next_vaddr = 0;
                 mmu_activate_address_space(new_as);
                 destroy_process_address_space(old_as);
 
