@@ -209,23 +209,6 @@ static int elf_validate_image(const void* image, size_t image_size,
     return 0;
 }
 
-static void elf_rollback(AddressSpace* as, const uint8_t* image,
-                         size_t image_size, const Elf64_Ehdr* hdr,
-                         uintptr_t load_bias, uint16_t current_segment,
-                         uintptr_t current_end) {
-    for (uint16_t i = 0; i <= current_segment; i++) {
-        Elf64_Phdr ph;
-        if (elf_read_program_header(image, image_size, hdr, i, &ph) < 0) return;
-        if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
-        ElfSegmentRange range;
-        if (elf_segment_range(&ph, image_size, load_bias, &range) < 0) return;
-        uintptr_t end = (i == current_segment) ? current_end : range.page_end;
-        for (uintptr_t va = range.page_start; va < end; va += MMU_PAGE_SIZE) {
-            (void)mmu_unmap_page(as, va);
-        }
-    }
-}
-
 // Map ELF segment flags to ARM64 PTE flags
 static uint64_t elf_flags_to_pte(uint32_t p_flags) {
     if (p_flags & PF_X) {
@@ -235,6 +218,100 @@ static uint64_t elf_flags_to_pte(uint32_t p_flags) {
         return PTE_USER_PRIVATE_RW;
     }
     return PTE_USER_PRIVATE_RO;
+}
+
+static VmProt elf_flags_to_vm_prot(uint32_t p_flags) {
+    if ((p_flags & PF_X) != 0) return VM_PROT_READ | VM_PROT_EXEC;
+    if ((p_flags & PF_W) != 0) return VM_PROT_READ | VM_PROT_WRITE;
+    return VM_PROT_READ;
+}
+
+static uint64_t elf_segment_owner(uint16_t segment_index) {
+    return ((uint64_t)VM_OWNER_IMAGE << 32) | ((uint64_t)segment_index + 1U);
+}
+
+static void elf_unpublish_areas_locked(AddressSpace* as, const uint8_t* image,
+                                       size_t image_size, const Elf64_Ehdr* hdr,
+                                       uintptr_t load_bias, uintptr_t brk_base) {
+    for (uint16_t i = 0; i < hdr->e_phnum; i++) {
+        Elf64_Phdr ph;
+        if (elf_read_program_header(image, image_size, hdr, i, &ph) < 0) continue;
+        if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
+        ElfSegmentRange range;
+        if (elf_segment_range(&ph, image_size, load_bias, &range) < 0) continue;
+        (void)vm_area_remove_owned(&as->vm.areas, range.page_start,
+                                   range.page_end, VM_AREA_IMAGE,
+                                   elf_segment_owner(i));
+    }
+    uintptr_t guard_start = brk_base + USER_DEFAULT_BRK_RESERVE;
+    (void)vm_area_remove_owned(&as->vm.areas, guard_start,
+                               guard_start + USER_PAGE_SIZE, VM_AREA_GUARD,
+                               VM_OWNER_HEAP_GUARD);
+}
+
+static int elf_publish_areas(AddressSpace* as, const uint8_t* image,
+                             size_t image_size, const Elf64_Ehdr* hdr,
+                             uintptr_t load_bias, uintptr_t brk_base) {
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    for (uint16_t i = 0; i < hdr->e_phnum; i++) {
+        Elf64_Phdr ph;
+        if (elf_read_program_header(image, image_size, hdr, i, &ph) < 0) goto fail;
+        if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
+        ElfSegmentRange range;
+        if (elf_segment_range(&ph, image_size, load_bias, &range) < 0) goto fail;
+        VmProt prot = elf_flags_to_vm_prot(ph.p_flags);
+        VmAreaSpec spec = {
+            .start = range.page_start,
+            .end = range.page_end,
+            .prot = prot,
+            .max_prot = prot,
+            .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
+            .attributes = VM_AREA_RESERVED,
+            .kind = VM_AREA_IMAGE,
+            .owner_id = elf_segment_owner(i),
+        };
+        if (vm_area_insert(&as->vm.areas, &spec) != NEVA_STATUS_OK) goto fail;
+    }
+
+    uintptr_t guard_start = brk_base + USER_DEFAULT_BRK_RESERVE;
+    VmAreaSpec guard = {
+        .start = guard_start,
+        .end = guard_start + USER_PAGE_SIZE,
+        .prot = VM_PROT_NONE,
+        .max_prot = VM_PROT_NONE,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
+        .attributes = VM_AREA_RESERVED,
+        .kind = VM_AREA_GUARD,
+        .owner_id = VM_OWNER_HEAP_GUARD,
+    };
+    if (vm_area_insert(&as->vm.areas, &guard) != NEVA_STATUS_OK) goto fail;
+    vm_address_unlock(&as->vm, irq_state);
+    return 0;
+
+fail:
+    elf_unpublish_areas_locked(as, image, image_size, hdr, load_bias, brk_base);
+    vm_address_unlock(&as->vm, irq_state);
+    return -1;
+}
+
+static void elf_rollback(AddressSpace* as, const uint8_t* image,
+                         size_t image_size, const Elf64_Ehdr* hdr,
+                         uintptr_t load_bias, uint16_t current_segment,
+                         uintptr_t current_end, uintptr_t brk_base) {
+    for (uint16_t i = 0; i <= current_segment; i++) {
+        Elf64_Phdr ph;
+        if (elf_read_program_header(image, image_size, hdr, i, &ph) < 0) break;
+        if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
+        ElfSegmentRange range;
+        if (elf_segment_range(&ph, image_size, load_bias, &range) < 0) break;
+        uintptr_t end = (i == current_segment) ? current_end : range.page_end;
+        for (uintptr_t va = range.page_start; va < end; va += MMU_PAGE_SIZE) {
+            (void)mmu_unmap_page(as, va);
+        }
+    }
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    elf_unpublish_areas_locked(as, image, image_size, hdr, load_bias, brk_base);
+    vm_address_unlock(&as->vm, irq_state);
 }
 
 int elf_load(AddressSpace* as, const void* image, size_t image_size,
@@ -247,8 +324,13 @@ int elf_load(AddressSpace* as, const void* image, size_t image_size,
         return -1;
     }
 
-    // Iterate program headers
     const uint8_t* img = (const uint8_t*)image;
+    if (elf_publish_areas(as, img, image_size, &hdr, load_bias,
+                          validated_result.brk_base) < 0) {
+        return -1;
+    }
+
+    // Iterate program headers
     for (uint16_t i = 0; i < hdr.e_phnum; i++) {
         Elf64_Phdr ph;
         if (elf_read_program_header(img, image_size, &hdr, i, &ph) < 0) return -1;
@@ -265,7 +347,8 @@ int elf_load(AddressSpace* as, const void* image, size_t image_size,
             uintptr_t phys = pmm_alloc_page();
             if (phys == 0) {
                 LOG_ERROR0("ELF: out of physical pages\n");
-                elf_rollback(as, img, image_size, &hdr, load_bias, i, va);
+                elf_rollback(as, img, image_size, &hdr, load_bias, i, va,
+                             validated_result.brk_base);
                 return -1;
             }
 
@@ -297,7 +380,8 @@ int elf_load(AddressSpace* as, const void* image, size_t image_size,
             if (mmu_map_page(as, va, phys, pte_flags) < 0) {
                 LOG_ERROR0("ELF: failed to map page\n");
                 pmm_free_page(phys);
-                elf_rollback(as, img, image_size, &hdr, load_bias, i, va);
+                elf_rollback(as, img, image_size, &hdr, load_bias, i, va,
+                             validated_result.brk_base);
                 return -1;
             }
         }

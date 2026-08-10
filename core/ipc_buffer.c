@@ -32,7 +32,23 @@ void ipc_buffer_release(uintptr_t paddr) {
 void ipc_window_unmap(NevaThread* receiver) {
     if (!receiver || receiver->ipc_window_paddr == 0) return;
     if (receiver->address_space) {
-        (void)mmu_unmap_page(receiver->address_space, USER_IPCBUF_BASE);
+        AddressSpace* as = receiver->address_space;
+        if (vm_address_pin(&as->vm) != NEVA_STATUS_OK) return;
+        uint64_t irq_state = vm_address_lock(&as->vm);
+        const VmArea* area = vm_area_find(&as->vm.areas, USER_IPCBUF_BASE);
+        if (!area || area->kind != VM_AREA_IPC_WINDOW
+            || area->owner_id != VM_OWNER_IPC_WINDOW) {
+            vm_address_unlock(&as->vm, irq_state);
+            vm_address_unpin(&as->vm);
+            return;
+        }
+        (void)mmu_unmap_page(as, USER_IPCBUF_BASE);
+        (void)vm_area_remove_owned(
+            &as->vm.areas, USER_IPCBUF_BASE,
+            USER_IPCBUF_BASE + USER_PAGE_SIZE, VM_AREA_IPC_WINDOW,
+            VM_OWNER_IPC_WINDOW);
+        vm_address_unlock(&as->vm, irq_state);
+        vm_address_unpin(&as->vm);
     }
     receiver->ipc_window_paddr = 0;
     receiver->ipc_window_len = 0;
@@ -45,10 +61,34 @@ int ipc_window_map(NevaThread* receiver, uintptr_t paddr, uint32_t length) {
     }
 
     ipc_window_unmap(receiver);
-    if (mmu_map_page(receiver->address_space, USER_IPCBUF_BASE, paddr,
-                     PTE_USER_IPC_RW) < 0) {
+    AddressSpace* as = receiver->address_space;
+    if (vm_address_pin(&as->vm) != NEVA_STATUS_OK) return -1;
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    VmAreaSpec spec = {
+        .start = USER_IPCBUF_BASE,
+        .end = USER_IPCBUF_BASE + USER_PAGE_SIZE,
+        .prot = VM_PROT_READ | VM_PROT_WRITE,
+        .max_prot = VM_PROT_READ | VM_PROT_WRITE,
+        .map_flags = VM_MAP_SHARED | VM_MAP_DONTFORK,
+        .attributes = VM_AREA_LOCKED | VM_AREA_RESERVED,
+        .kind = VM_AREA_IPC_WINDOW,
+        .owner_id = VM_OWNER_IPC_WINDOW,
+    };
+    NevaStatus insert_status = vm_area_insert(&as->vm.areas, &spec);
+    if (insert_status != NEVA_STATUS_OK
+        || mmu_map_page(as, USER_IPCBUF_BASE, paddr, PTE_USER_IPC_RW) < 0) {
+        if (insert_status == NEVA_STATUS_OK) {
+            (void)vm_area_remove_owned(
+                &as->vm.areas, USER_IPCBUF_BASE,
+                USER_IPCBUF_BASE + USER_PAGE_SIZE, VM_AREA_IPC_WINDOW,
+                VM_OWNER_IPC_WINDOW);
+        }
+        vm_address_unlock(&as->vm, irq_state);
+        vm_address_unpin(&as->vm);
         return -1;
     }
+    vm_address_unlock(&as->vm, irq_state);
+    vm_address_unpin(&as->vm);
     receiver->ipc_window_paddr = paddr;
     receiver->ipc_window_len = length;
     return 0;

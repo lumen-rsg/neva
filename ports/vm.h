@@ -20,6 +20,18 @@ typedef enum {
 } VmAreaKind;
 
 typedef enum {
+    VM_OWNER_IMAGE = 1,
+    VM_OWNER_HEAP,
+    VM_OWNER_HEAP_GUARD,
+    VM_OWNER_STACK,
+    VM_OWNER_STACK_GUARD,
+    VM_OWNER_EXIT_TRAMPOLINE,
+    VM_OWNER_SIGNAL_TRAMPOLINE,
+    VM_OWNER_ARGV,
+    VM_OWNER_IPC_WINDOW,
+} VmAreaOwner;
+
+typedef enum {
     VM_AREA_GROW_DOWN = 1U << 0,
     VM_AREA_LOCKED = 1U << 1,
     VM_AREA_RESERVED = 1U << 2,
@@ -114,6 +126,10 @@ VmLayoutClass vm_layout_classify(uintptr_t start, uintptr_t end);
 
 NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec);
 NevaStatus vm_area_remove(VmAreaMap* map, uintptr_t start, uintptr_t end);
+NevaStatus vm_area_remove_owned(VmAreaMap* map, uintptr_t start, uintptr_t end,
+                                VmAreaKind kind, uint64_t owner_id);
+NevaStatus vm_area_clone_inheritable(VmAreaMap* destination,
+                                     const VmAreaMap* source);
 const VmArea* vm_area_find(const VmAreaMap* map, uintptr_t address);
 
 // Returns zero only when ordering, interval, count, and semantic invariants hold.

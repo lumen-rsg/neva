@@ -109,6 +109,20 @@ static int test_insert_merge_and_overlap(void) {
                          == NEVA_STATUS_INVALID_ARGUMENT,
                      "executable anonymous area rejected");
 
+    VmAreaSpec misplaced_stack = anonymous_area(TEST_PAGE(10), TEST_PAGE(11), 7);
+    misplaced_stack.kind = VM_AREA_STACK;
+    misplaced_stack.attributes = VM_AREA_GROW_DOWN | VM_AREA_RESERVED;
+    failed += expect(vm_area_insert(&map, &misplaced_stack)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "stack outside the stack arena rejected");
+
+    VmAreaSpec misplaced_shm = anonymous_area(TEST_PAGE(10), TEST_PAGE(11), 7);
+    misplaced_shm.kind = VM_AREA_SHM;
+    misplaced_shm.map_flags = VM_MAP_SHARED | VM_MAP_DONTFORK;
+    failed += expect(vm_area_insert(&map, &misplaced_shm)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "SHM outside the compatibility arena rejected");
+
     VmAreaSpec different_owner = anonymous_area(TEST_PAGE(6), TEST_PAGE(7), 8);
     failed += expect(vm_area_insert(&map, &different_owner) == NEVA_STATUS_OK
                      && map.area_count == 2,
@@ -149,7 +163,7 @@ static int test_remove_splits_and_reservations(void) {
     VmAreaSpec guard = anonymous_area(TEST_PAGE(8), TEST_PAGE(9), 2);
     guard.prot = VM_PROT_NONE;
     guard.max_prot = VM_PROT_NONE;
-    guard.kind = VM_AREA_GUARD;
+    guard.kind = VM_AREA_ANONYMOUS;
     guard.attributes = VM_AREA_RESERVED;
     failed += expect(vm_area_insert(&map, &guard) == NEVA_STATUS_OK,
                      "insert reserved guard");
@@ -288,6 +302,103 @@ static int test_address_state_lifetime(void) {
     return failed;
 }
 
+static int test_owned_remove_and_fork_clone(void) {
+    vm_area_pool_init();
+    VmAreaMap parent;
+    VmAreaMap child;
+    vm_area_map_init(&parent);
+    vm_area_map_init(&child);
+    int failed = 0;
+
+    VmAreaSpec stack = anonymous_area(USER_STACK_BASE, USER_STACK_TOP,
+                                      VM_OWNER_STACK);
+    stack.kind = VM_AREA_STACK;
+    stack.attributes = VM_AREA_GROW_DOWN | VM_AREA_RESERVED;
+    failed += expect(vm_area_insert(&parent, &stack) == NEVA_STATUS_OK,
+                     "insert inheritable reserved stack");
+
+    VmAreaSpec ipc = anonymous_area(USER_IPCBUF_BASE,
+                                    USER_IPCBUF_BASE + USER_PAGE_SIZE,
+                                    VM_OWNER_IPC_WINDOW);
+    ipc.map_flags = VM_MAP_SHARED | VM_MAP_DONTFORK;
+    ipc.kind = VM_AREA_IPC_WINDOW;
+    ipc.attributes = VM_AREA_LOCKED | VM_AREA_RESERVED;
+    ipc.object = &parent;
+    failed += expect(vm_area_insert(&parent, &ipc) == NEVA_STATUS_OK,
+                     "insert non-inheritable IPC window");
+
+    failed += expect(vm_area_clone_inheritable(&child, &parent) == NEVA_STATUS_OK,
+                     "clone inheritable VMAs");
+    failed += expect(vm_area_find(&child, USER_STACK_BASE) != NULL,
+                     "fork clone retains stack VMA");
+    failed += expect(vm_area_find(&child, USER_IPCBUF_BASE) == NULL,
+                     "fork clone omits DONTFORK VMA");
+    failed += expect(vm_area_remove(&child, USER_STACK_BASE, USER_STACK_TOP)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "ordinary removal rejects cloned reservation");
+    failed += expect(vm_area_remove_owned(&child, USER_STACK_BASE, USER_STACK_TOP,
+                                          VM_AREA_STACK, VM_OWNER_ARGV)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "typed removal rejects the wrong owner");
+    failed += expect(vm_area_remove_owned(&child, USER_STACK_BASE, USER_STACK_TOP,
+                                          VM_AREA_STACK, VM_OWNER_STACK)
+                         == NEVA_STATUS_OK,
+                     "typed removal releases owned reservation");
+    failed += expect(vm_area_find(&child, USER_STACK_BASE) == NULL,
+                     "owned reservation is gone");
+
+    vm_area_map_destroy(&child);
+    vm_area_map_destroy(&parent);
+    failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
+                     "clone test returns every node");
+    return failed;
+}
+
+static int test_fork_clone_pool_rollback(void) {
+    vm_area_pool_init();
+    VmAreaMap source;
+    VmAreaMap destination;
+    VmAreaMap fillers[15];
+    vm_area_map_init(&source);
+    vm_area_map_init(&destination);
+    for (size_t i = 0; i < 15; i++) vm_area_map_init(&fillers[i]);
+    int failed = 0;
+
+    for (size_t area = 0; area < VM_MAX_AREAS_PER_PROCESS; area++) {
+        VmAreaSpec spec = anonymous_area(TEST_PAGE(area * 2),
+                                         TEST_PAGE(area * 2 + 1), area + 1);
+        failed += expect(vm_area_insert(&source, &spec) == NEVA_STATUS_OK,
+                         "fill fork source map");
+    }
+    for (size_t map = 0; map < 15; map++) {
+        size_t count = map == 14 ? 54 : VM_MAX_AREAS_PER_PROCESS;
+        for (size_t area = 0; area < count; area++) {
+            VmAreaSpec spec = anonymous_area(TEST_PAGE(area * 2),
+                                             TEST_PAGE(area * 2 + 1),
+                                             area + map + 100);
+            failed += expect(vm_area_insert(&fillers[map], &spec)
+                                 == NEVA_STATUS_OK,
+                             "reserve clone rollback nodes");
+        }
+    }
+    failed += expect(vm_area_pool_available() == 10,
+                     "leave a partial clone allocation window");
+    failed += expect(vm_area_clone_inheritable(&destination, &source)
+                         == NEVA_STATUS_NO_MEMORY,
+                     "fork clone reports metadata exhaustion");
+    failed += expect(destination.head == NULL && destination.area_count == 0,
+                     "failed fork clone rolls back every partial node");
+    failed += expect(vm_area_pool_available() == 10,
+                     "failed clone returns reserved temporary nodes");
+
+    vm_area_map_destroy(&destination);
+    vm_area_map_destroy(&source);
+    for (size_t i = 0; i < 15; i++) vm_area_map_destroy(&fillers[i]);
+    failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
+                     "clone rollback test returns every node");
+    return failed;
+}
+
 static uint32_t random_next(uint32_t* state) {
     *state = *state * 1664525U + 1013904223U;
     return *state;
@@ -341,6 +452,8 @@ int main(void) {
     failed += test_remove_splits_and_reservations();
     failed += test_pool_exhaustion_rollback();
     failed += test_address_state_lifetime();
+    failed += test_owned_remove_and_fork_clone();
+    failed += test_fork_clone_pool_rollback();
     failed += test_randomized_reference_model();
     if (failed == 0) puts("vm_test: PASS");
     return failed == 0 ? 0 : 1;

@@ -29,6 +29,7 @@ static int g_unmaps;
 static int g_allocation_limit;
 static int g_map_fail_after;
 static AddressSpace g_address_space;
+static int g_vm_initialized;
 
 IConsole* g_console = NULL;
 
@@ -38,6 +39,7 @@ void kmsg_write(int level, const char* msg) {
 }
 
 static void reset_environment(void) {
+    if (g_vm_initialized) vm_area_map_destroy(&g_address_space.vm.areas);
     memset(g_page_used, 0, sizeof(g_page_used));
     memset(g_mappings, 0, sizeof(g_mappings));
     g_allocations = 0;
@@ -46,6 +48,9 @@ static void reset_environment(void) {
     g_allocation_limit = TEST_PAGES;
     g_map_fail_after = TEST_MAPPINGS;
     memset(&g_address_space, 0, sizeof(g_address_space));
+    vm_area_pool_init();
+    vm_address_state_init(&g_address_space.vm);
+    g_vm_initialized = 1;
 }
 
 uintptr_t pmm_alloc_page(void) {
@@ -202,15 +207,25 @@ int main(void) {
     if (elf_load(&g_address_space, g_image, sizeof(g_image), 0, &result) != 0
         || result.entry_point != USER_CODE_BASE
         || result.brk_base != USER_CODE_BASE + 2 * MMU_PAGE_SIZE
-        || active_mapping_count() != 2) {
+        || active_mapping_count() != 2
+        || g_address_space.vm.areas.area_count != 3) {
         puts("elf_test: valid image failed");
         return 1;
     }
     TestMapping* text = find_mapping(USER_CODE_BASE);
     TestMapping* data = find_mapping(USER_CODE_BASE + MMU_PAGE_SIZE);
-    if (!text || !data
+    const VmArea* text_area = vm_area_find(&g_address_space.vm.areas,
+                                           USER_CODE_BASE);
+    const VmArea* guard_area = vm_area_find(
+        &g_address_space.vm.areas,
+        result.brk_base + USER_DEFAULT_BRK_RESERVE);
+    if (!text || !data || !text_area || !guard_area
         || text->flags != PTE_USER_PRIVATE_RX
         || data->flags != PTE_USER_PRIVATE_RW
+        || text_area->kind != VM_AREA_IMAGE
+        || text_area->prot != (VM_PROT_READ | VM_PROT_EXEC)
+        || guard_area->kind != VM_AREA_GUARD
+        || guard_area->owner_id != VM_OWNER_HEAP_GUARD
         || memcmp((void*)text->paddr, &g_image[0x1000], 4) != 0
         || memcmp((void*)data->paddr, &g_image[0x2000], 4) != 0
         || ((uint8_t*)text->paddr)[4] != 0
@@ -280,6 +295,7 @@ int main(void) {
     if (elf_load(&g_address_space, g_image, sizeof(g_image), 0, &result) != -1
         || g_allocations != 1 || g_frees != 1 || g_unmaps != 1
         || active_mapping_count() != 0
+        || g_address_space.vm.areas.area_count != 0
         || result.entry_point != 0xDEAD || result.brk_base != 0xBEEF) {
         puts("elf_test: allocation rollback failed");
         return 1;
@@ -292,6 +308,7 @@ int main(void) {
     if (elf_load(&g_address_space, g_image, sizeof(g_image), 0, &result) != -1
         || g_allocations != 2 || g_frees != 2 || g_unmaps != 1
         || active_mapping_count() != 0
+        || g_address_space.vm.areas.area_count != 0
         || result.entry_point != 0xDEAD || result.brk_base != 0xBEEF) {
         puts("elf_test: map rollback failed");
         return 1;
@@ -309,6 +326,7 @@ int main(void) {
     if (elf_load(&g_address_space, g_image, sizeof(g_image), 0, &result) != -1
         || g_allocations != 1 || g_frees != 1 || g_unmaps != 0
         || active_mapping_count() != 1 || !g_mappings[0].active
+        || g_address_space.vm.areas.area_count != 0
         || result.entry_point != 0xDEAD || result.brk_base != 0xBEEF) {
         puts("elf_test: existing mapping preservation failed");
         return 1;

@@ -63,7 +63,12 @@ test('handles', handle_test, suite: 'host')
 
 elf_test = executable(
     'elf_test',
-    files('../../core/elf.c', 'elf_test.c'),
+    files(
+        '../../core/elf.c',
+        '../../core/vm.c',
+        '../../core/spinlock.c',
+        'elf_test.c',
+    ),
     native: true,
     c_args: host_test_args + ['-DNEVA_HOST_TEST'],
     include_directories: host_include_dirs,

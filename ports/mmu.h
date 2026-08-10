@@ -121,24 +121,12 @@ _Static_assert((PTE_USER_PRIVATE_RW & PTE_NG) != 0
 // Address Space
 // ============================================================================
 
-#define MMU_MAX_REGIONS 32
-
-typedef struct MmuRegion {
-    uintptr_t vaddr;
-    uintptr_t paddr;
-    size_t page_count;
-    uint64_t flags;
-} MmuRegion;
-
 typedef struct AddressSpace {
     uint64_t* pgd;          // Root page table (PGD) — 512 entries
     uint64_t  asid;         // Address Space ID for TLB tagging
     uintptr_t user_base;    // Start of user-mapped region
     size_t    user_size;    // Size of user-mapped region
     uint32_t  asid_generation;
-    uint32_t  region_count;
-    MmuRegion* regions;       // Explicit EL0 mapping ownership ledger
-    uint8_t   region_slot;    // Static ledger-pool slot, UINT8_MAX for kernel
     VmAddressState vm;        // Bounded VMA map, lock, and lifetime pin
 } AddressSpace;
 
@@ -165,21 +153,21 @@ void mmu_destroy_user_mapping(AddressSpace* as);
 // Child must already have kernel mappings. Returns 0 on success, -1 on OOM.
 int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent);
 
-// Map a single page: virtual → physical with given flags
+// Map a single page: virtual → physical with given flags. EL0 callers must
+// publish a covering typed VMA and hold either its VM lock or exclusive
+// ownership of an unpublished address space.
 int mmu_map_page(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr, uint64_t flags);
 
-// Remap a single page: overwrite existing PTE flags (keeps same physical address)
+// Remap a single page under the same VM-lock/VMA precondition.
 int mmu_remap_page(AddressSpace* as, uintptr_t vaddr, uint64_t flags);
 
-// Unmap a single page and release its mapping-held ownership reference. Returns
-// the physical address that was mapped, or 0 when no mapping existed.
+// Unmap a single page and release its mapping-held ownership reference. Typed
+// callers update the covering VMA in the same VM-lock transaction. Returns the
+// physical address that was mapped, or 0 when no mapping existed.
 uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr);
 
 // Get the physical address mapped at a virtual address (0 if not mapped)
 uintptr_t mmu_get_physical(AddressSpace* as, uintptr_t vaddr);
-
-// Return the explicit region record covering vaddr, or NULL when unmapped.
-const MmuRegion* mmu_find_region(const AddressSpace* as, uintptr_t vaddr);
 
 // Translate an EL0-accessible virtual address. The returned physical address
 // includes the page offset. If write_access is non-zero, read-only mappings are

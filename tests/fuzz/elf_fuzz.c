@@ -103,7 +103,10 @@ static void exercise(const uint8_t* data, size_t size) {
     ElfLoadResult result = {0};
     g_allocated = 0;
     g_mapping_count = 0;
+    vm_area_pool_init();
+    vm_address_state_init(&address_space.vm);
     (void)elf_load(&address_space, data, size, 0, &result);
+    vm_area_map_destroy(&address_space.vm.areas);
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {

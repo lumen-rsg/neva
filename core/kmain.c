@@ -91,6 +91,13 @@ static const uint8_t exit_trampoline[] = {
     0x01, 0x00, 0x00, 0xd4   // svc #0
 };
 
+static int process_publish_area(AddressSpace* as, const VmAreaSpec* spec) {
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    NevaStatus status = vm_area_insert(&as->vm.areas, spec);
+    vm_address_unlock(&as->vm, irq_state);
+    return status == NEVA_STATUS_OK ? 0 : -1;
+}
+
 /*
  * Populate the non-ELF portion of a fresh userspace image. Both spawn and exec
  * use this transaction before publishing or activating the address space.
@@ -98,6 +105,31 @@ static const uint8_t exit_trampoline[] = {
 int process_setup_user_address_space(AddressSpace* as, const char* argv_buf,
                                      size_t argv_len, int* out_argc) {
     if (!as || !out_argc || (argv_len > 0 && !argv_buf)) return -1;
+
+    VmAreaSpec stack_guard = {
+        .start = USER_STACK_GUARD_BASE,
+        .end = USER_STACK_BASE,
+        .prot = VM_PROT_NONE,
+        .max_prot = VM_PROT_NONE,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
+        .attributes = VM_AREA_RESERVED,
+        .kind = VM_AREA_GUARD,
+        .owner_id = VM_OWNER_STACK_GUARD,
+    };
+    VmAreaSpec stack = {
+        .start = USER_STACK_BASE,
+        .end = USER_STACK_TOP,
+        .prot = VM_PROT_READ | VM_PROT_WRITE,
+        .max_prot = VM_PROT_READ | VM_PROT_WRITE,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
+        .attributes = VM_AREA_GROW_DOWN | VM_AREA_RESERVED,
+        .kind = VM_AREA_STACK,
+        .owner_id = VM_OWNER_STACK,
+    };
+    if (process_publish_area(as, &stack_guard) < 0
+        || process_publish_area(as, &stack) < 0) {
+        return -1;
+    }
 
     // 1. Map the stack pages at USER_STACK_BASE (16 pages = 64 KB)
     for (int i = 0; i < 16; i++) {
@@ -114,6 +146,17 @@ int process_setup_user_address_space(AddressSpace* as, const char* argv_buf,
     }
 
     // 2. Map the exit trampoline page at USER_TRAMPOLINE_BASE
+    VmAreaSpec trampoline = {
+        .start = USER_TRAMPOLINE_BASE,
+        .end = USER_TRAMPOLINE_BASE + USER_PAGE_SIZE,
+        .prot = VM_PROT_READ | VM_PROT_EXEC,
+        .max_prot = VM_PROT_READ | VM_PROT_EXEC,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
+        .attributes = VM_AREA_RESERVED,
+        .kind = VM_AREA_TRAMPOLINE,
+        .owner_id = VM_OWNER_EXIT_TRAMPOLINE,
+    };
+    if (process_publish_area(as, &trampoline) < 0) return -1;
     uintptr_t trampoline_phys = pmm_alloc_page();
     if (trampoline_phys == 0) {
         LOG_ERROR0("process image: failed to allocate exit trampoline\n");
@@ -132,6 +175,17 @@ int process_setup_user_address_space(AddressSpace* as, const char* argv_buf,
 
     // 2b. Map the signal return trampoline at USER_SIGTRAMP_BASE
     //     mov x8, #15; svc #0  (SYS_SIGRETURN)
+    VmAreaSpec signal_trampoline = {
+        .start = USER_SIGTRAMP_BASE,
+        .end = USER_SIGTRAMP_BASE + USER_PAGE_SIZE,
+        .prot = VM_PROT_READ | VM_PROT_EXEC,
+        .max_prot = VM_PROT_READ | VM_PROT_EXEC,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
+        .attributes = VM_AREA_RESERVED,
+        .kind = VM_AREA_TRAMPOLINE,
+        .owner_id = VM_OWNER_SIGNAL_TRAMPOLINE,
+    };
+    if (process_publish_area(as, &signal_trampoline) < 0) return -1;
     uintptr_t sigtramp_phys = pmm_alloc_page();
     if (sigtramp_phys == 0) {
         LOG_ERROR0("process image: failed to allocate signal trampoline\n");
@@ -176,6 +230,17 @@ int process_setup_user_address_space(AddressSpace* as, const char* argv_buf,
             return -1;
         }
 
+        VmAreaSpec argv = {
+            .start = USER_ARGV_BASE,
+            .end = USER_ARGV_BASE + USER_PAGE_SIZE,
+            .prot = VM_PROT_READ | VM_PROT_WRITE,
+            .max_prot = VM_PROT_READ | VM_PROT_WRITE,
+            .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
+            .attributes = VM_AREA_RESERVED,
+            .kind = VM_AREA_ANONYMOUS,
+            .owner_id = VM_OWNER_ARGV,
+        };
+        if (process_publish_area(as, &argv) < 0) return -1;
         uintptr_t argv_phys = pmm_alloc_page();
         if (!argv_phys) return -1;
 

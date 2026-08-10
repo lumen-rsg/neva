@@ -24,7 +24,13 @@ COMMON = [
     "-Werror",
 ]
 TARGETS = {
-    "elf": ["core/elf.c", "tests/fuzz/elf_fuzz.c", "-DNEVA_HOST_TEST"],
+    "elf": [
+        "core/elf.c",
+        "core/vm.c",
+        "core/spinlock.c",
+        "tests/fuzz/elf_fuzz.c",
+        "-DNEVA_HOST_TEST",
+    ],
     "dtb": ["core/dtb.c", "tests/fuzz/dtb_fuzz.c", "-DLOG_LEVEL=4"],
     "filesystem": ["core/fs_format.c", "tests/fuzz/fs_format_fuzz.c"],
     "protocol": ["apps/net_packet.c", "tests/fuzz/net_packet_fuzz.c"],
