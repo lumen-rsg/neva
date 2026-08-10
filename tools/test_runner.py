@@ -140,6 +140,10 @@ TESTS = [
     # C0: same-VA private mappings survive migration and an ASID epoch rollover.
     ('test_asid_isolation', ASID_ISOLATION_EXPECTED, 'asid_isolation'),
 
+    # C1: anonymous-private mmap ABI, placement, zero-fill, fork isolation,
+    # and process-exit accounting.
+    ('test_mmap', [b'MMAP_TEST: PASS'], 'anonymous_mmap'),
+
     # P0.3: externally owned pages and IPC receive windows have exact lifetime.
     ('test_page_ownership', [b'PAGE_OWNERSHIP_TEST: PASS'], 'page_ownership'),
     ('ipc_parent', [b'IPC_CHILD: PASS', b'IPC_PARENT: PASS'],

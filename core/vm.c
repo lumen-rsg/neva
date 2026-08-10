@@ -243,6 +243,132 @@ VmLayoutClass vm_layout_classify(uintptr_t start, uintptr_t end) {
     return VM_LAYOUT_INVALID;
 }
 
+NevaStatus vm_mmap_validate(size_t length, VmProt prot, uint32_t map_flags,
+                            uint32_t object_handle, uint64_t offset,
+                            uintptr_t* rounded_length) {
+    if (!rounded_length) return NEVA_STATUS_INVALID_ARGUMENT;
+
+    uintptr_t rounded_end = 0;
+    NevaStatus status = vm_range_from_length(0, length, &rounded_end);
+    if (status != NEVA_STATUS_OK) return status;
+
+    uint32_t prot_value = (uint32_t)prot;
+    if ((prot_value & ~VM_PROT_MASK) != 0
+        || ((prot_value & VM_PROT_WRITE) != 0
+            && (prot_value & VM_PROT_READ) == 0)
+        || ((prot_value & VM_PROT_EXEC) != 0
+            && (prot_value & VM_PROT_READ) == 0)) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if ((prot_value & (VM_PROT_WRITE | VM_PROT_EXEC))
+        == (VM_PROT_WRITE | VM_PROT_EXEC)) {
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+
+    if ((map_flags & ~VM_MAP_FLAGS_MASK) != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint32_t sharing = map_flags & (VM_MAP_PRIVATE | VM_MAP_SHARED);
+    uint32_t inheritance = map_flags & (VM_MAP_INHERIT | VM_MAP_DONTFORK);
+    if ((sharing != VM_MAP_PRIVATE && sharing != VM_MAP_SHARED)
+        || (inheritance != VM_MAP_INHERIT
+            && inheritance != VM_MAP_DONTFORK)) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+
+    if ((map_flags & VM_MAP_ANONYMOUS) != 0) {
+        if (object_handle != NEVA_INVALID_HANDLE || offset != 0) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        if ((prot_value & VM_PROT_EXEC) != 0) {
+            return NEVA_STATUS_ACCESS_DENIED;
+        }
+        if (sharing == VM_MAP_SHARED) return NEVA_STATUS_NOT_SUPPORTED;
+        // A resident PROT_NONE mapping needs side metadata to retain its frame
+        // while keeping the invalid hardware PTE zero. That lands with the C1
+        // protection transaction rather than creating an EL1-only alias.
+        if (prot == VM_PROT_NONE) return NEVA_STATUS_NOT_SUPPORTED;
+    } else {
+        if (object_handle == NEVA_INVALID_HANDLE
+            || (offset & (USER_PAGE_SIZE - 1)) != 0) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        if (rounded_end > UINT64_MAX - offset) return NEVA_STATUS_OVERFLOW;
+        return NEVA_STATUS_NOT_SUPPORTED;
+    }
+
+    *rounded_length = rounded_end;
+    return NEVA_STATUS_OK;
+}
+
+static int vm_range_is_free(const VmAreaMap* map, uintptr_t start,
+                            uintptr_t end) {
+    if (!map || start >= end) return 0;
+    for (const VmArea* area = map->head; area && area->start < end;
+         area = area->next) {
+        if (area->end > start) return 0;
+    }
+    return 1;
+}
+
+NevaStatus vm_mmap_select_range(const VmAreaMap* map, uintptr_t hint,
+                                uintptr_t rounded_length, uint32_t map_flags,
+                                uintptr_t* selected_start) {
+    if (!map || !selected_start || rounded_length == 0
+        || (rounded_length & (USER_PAGE_SIZE - 1)) != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (rounded_length > USER_MMAP_TOP - USER_MMAP_BASE) {
+        return NEVA_STATUS_NO_MEMORY;
+    }
+
+    int fixed = (map_flags & VM_MAP_FIXED_NOREPLACE) != 0;
+    if (fixed) {
+        if (hint == 0 || (hint & (USER_PAGE_SIZE - 1)) != 0) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        uintptr_t end = 0;
+        if (hint > UINTPTR_MAX - rounded_length) return NEVA_STATUS_OVERFLOW;
+        end = hint + rounded_length;
+        if (vm_layout_classify(hint, end) != VM_LAYOUT_MMAP_ARENA) {
+            return NEVA_STATUS_ACCESS_DENIED;
+        }
+        if (!vm_range_is_free(map, hint, end)) {
+            return NEVA_STATUS_ALREADY_EXISTS;
+        }
+        *selected_start = hint;
+        return NEVA_STATUS_OK;
+    }
+
+    if (hint != 0) {
+        uintptr_t aligned_hint = hint & ~((uintptr_t)USER_PAGE_SIZE - 1);
+        if (aligned_hint <= UINTPTR_MAX - rounded_length) {
+            uintptr_t end = aligned_hint + rounded_length;
+            if (vm_layout_classify(aligned_hint, end) == VM_LAYOUT_MMAP_ARENA
+                && vm_range_is_free(map, aligned_hint, end)) {
+                *selected_start = aligned_hint;
+                return NEVA_STATUS_OK;
+            }
+        }
+    }
+
+    uintptr_t candidate_end = USER_MMAP_TOP;
+    while (candidate_end >= USER_MMAP_BASE + rounded_length) {
+        uintptr_t candidate = candidate_end - rounded_length;
+        const VmArea* highest_overlap = NULL;
+        for (const VmArea* area = map->head; area && area->start < candidate_end;
+             area = area->next) {
+            if (area->end > candidate) highest_overlap = area;
+        }
+        if (!highest_overlap) {
+            *selected_start = candidate;
+            return NEVA_STATUS_OK;
+        }
+        candidate_end = highest_overlap->start;
+    }
+    return NEVA_STATUS_NO_MEMORY;
+}
+
 static int vm_area_spec_valid(const VmAreaSpec* spec) {
     if (!spec || spec->start >= spec->end) return 0;
     if ((spec->start & (USER_PAGE_SIZE - 1)) != 0

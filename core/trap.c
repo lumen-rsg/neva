@@ -23,6 +23,7 @@
 #include "process_authority.h"
 #include "panic.h"
 #include "neva_abi.h"
+#include "sys_vm.h"
 
 #define SYSCALL_BINARY_NAME_MAX 64
 #define SYSCALL_SERVICE_NAME_MAX 32
@@ -232,77 +233,32 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case SYS_SBRK: { // SBRK(increment)
-            NevaThread* current = scheduler_current_thread();
-            int64_t incr = (int64_t)frame->x[0];
-            uintptr_t old_brk = current->brk_base;
-            if (incr > 0 && current->address_space) {
-                AddressSpace* as = current->address_space;
-                uintptr_t increment = (uintptr_t)incr;
-                if (old_brk > current->brk_limit
-                    || increment > current->brk_limit - old_brk
-                    || vm_address_pin(&as->vm) != NEVA_STATUS_OK) {
-                    frame->x[0] = (uint64_t)-1;
-                    return (uint64_t)frame;
-                }
+        case SYS_SBRK: {
+            frame->x[0] = sys_vm_sbrk(scheduler_current_thread(),
+                                      (int64_t)frame->x[0]);
+            break;
+        }
 
-                uint64_t irq_state = vm_address_lock(&as->vm);
-                uintptr_t new_brk = old_brk + increment;
-                uintptr_t start = (old_brk + USER_PAGE_SIZE - 1)
-                    & ~((uintptr_t)USER_PAGE_SIZE - 1);
-                uintptr_t end = (new_brk + USER_PAGE_SIZE - 1)
-                    & ~((uintptr_t)USER_PAGE_SIZE - 1);
-                if (start < end) {
-                    VmAreaSpec heap = {
-                        .start = start,
-                        .end = end,
-                        .prot = VM_PROT_READ | VM_PROT_WRITE,
-                        .max_prot = VM_PROT_READ | VM_PROT_WRITE,
-                        .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
-                        .attributes = VM_AREA_RESERVED,
-                        .kind = VM_AREA_HEAP,
-                        .owner_id = VM_OWNER_HEAP,
-                    };
-                    if (vm_area_insert(&as->vm.areas, &heap) != NEVA_STATUS_OK) {
-                        vm_address_unlock(&as->vm, irq_state);
-                        vm_address_unpin(&as->vm);
-                        frame->x[0] = (uint64_t)-1;
-                        return (uint64_t)frame;
-                    }
-                }
+        case SYS_MMAP: {
+            int64_t result = sys_vm_mmap(
+                scheduler_current_thread(), (uintptr_t)frame->x[0],
+                (size_t)frame->x[1], (VmProt)frame->x[2],
+                (uint32_t)frame->x[3], (uint32_t)frame->x[4], frame->x[5]);
+            frame->x[0] = (uint64_t)result;
+            break;
+        }
 
-                uintptr_t mapped_end = start;
-                for (uintptr_t va = start; va < end; va += MMU_PAGE_SIZE) {
-                    uintptr_t phys = pmm_alloc_page();
-                    if (phys == 0) {
-                        goto sbrk_rollback;
-                    }
-                    if (mmu_map_page(as, va, phys, PTE_USER_PRIVATE_RW) < 0) {
-                        pmm_free_page(phys);
-                        goto sbrk_rollback;
-                    }
-                    mapped_end = va + MMU_PAGE_SIZE;
-                }
-                current->brk_base = new_brk;
-                vm_address_unlock(&as->vm, irq_state);
-                vm_address_unpin(&as->vm);
-                frame->x[0] = old_brk;
-                break;
+        case SYS_MUNMAP: {
+            frame->x[0] = (uint64_t)(int64_t)sys_vm_munmap(
+                scheduler_current_thread(), (uintptr_t)frame->x[0],
+                (size_t)frame->x[1]);
+            break;
+        }
 
-sbrk_rollback:
-                for (uintptr_t va = start; va < mapped_end; va += MMU_PAGE_SIZE) {
-                    (void)mmu_unmap_page(as, va);
-                }
-                if (start < end) {
-                    (void)vm_area_remove_owned(&as->vm.areas, start, end,
-                                               VM_AREA_HEAP, VM_OWNER_HEAP);
-                }
-                vm_address_unlock(&as->vm, irq_state);
-                vm_address_unpin(&as->vm);
-                frame->x[0] = (uint64_t)-1;
-                return (uint64_t)frame;
-            }
-            frame->x[0] = old_brk;
+        case SYS_MPROTECT: {
+            frame->x[0] = (uint64_t)(int64_t)sys_vm_mprotect(
+                scheduler_current_thread(), (uintptr_t)frame->x[0],
+                (size_t)frame->x[1], (VmProt)frame->x[2]);
             break;
         }
 

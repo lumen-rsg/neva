@@ -124,6 +124,20 @@ NevaStatus vm_range_from_length(uintptr_t start, size_t length,
                                 uintptr_t* rounded_end);
 VmLayoutClass vm_layout_classify(uintptr_t start, uintptr_t end);
 
+// Validates the frozen mmap ABI and returns its page-rounded length. C1
+// currently accepts anonymous private mappings; syntactically valid shared or
+// object-backed mappings remain explicitly unsupported.
+NevaStatus vm_mmap_validate(size_t length, VmProt prot, uint32_t map_flags,
+                            uint32_t object_handle, uint64_t offset,
+                            uintptr_t* rounded_length);
+
+// Selects a free range in the ordinary mmap arena. Non-fixed hints are used
+// only when their complete rounded range is free; fallback allocation is
+// deterministic and top-down.
+NevaStatus vm_mmap_select_range(const VmAreaMap* map, uintptr_t hint,
+                                uintptr_t rounded_length, uint32_t map_flags,
+                                uintptr_t* selected_start);
+
 NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec);
 NevaStatus vm_area_remove(VmAreaMap* map, uintptr_t start, uintptr_t end);
 NevaStatus vm_area_remove_owned(VmAreaMap* map, uintptr_t start, uintptr_t end,

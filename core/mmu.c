@@ -306,6 +306,52 @@ uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr) {
     return paddr;
 }
 
+static int table_is_empty(const uint64_t* table) {
+    for (int i = 0; i < MMU_PTE_PER_TABLE; i++) {
+        if (table[i] != 0) return 0;
+    }
+    return 1;
+}
+
+void mmu_prune_empty_user_tables(AddressSpace* as, uintptr_t start,
+                                 uintptr_t end) {
+    if (!as || as == &kernel_as || !as->pgd || start >= end
+        || end > USER_STACK_TOP) {
+        return;
+    }
+
+    uintptr_t va = start & ~((uintptr_t)MMU_PAGE_SIZE - 1);
+    while (va < end) {
+        unsigned int pgd_i = pgd_index(va);
+        uint64_t* pud = is_table(as->pgd[pgd_i])
+            ? (uint64_t*)pte_to_paddr(as->pgd[pgd_i]) : NULL;
+        unsigned int pud_i = pud_index(va);
+        uint64_t* pmd = pud && is_table(pud[pud_i])
+            ? (uint64_t*)pte_to_paddr(pud[pud_i]) : NULL;
+        unsigned int pmd_i = pmd_index(va);
+        uint64_t* pte_table = pmd && is_table(pmd[pmd_i])
+            ? (uint64_t*)pte_to_paddr(pmd[pmd_i]) : NULL;
+
+        if (pte_table && table_is_empty(pte_table)) {
+            pmd[pmd_i] = 0;
+            pmm_free_page((uintptr_t)pte_table);
+        }
+        if (pmd && table_is_empty(pmd)) {
+            pud[pud_i] = 0;
+            pmm_free_page((uintptr_t)pmd);
+        }
+        if (pud && table_is_empty(pud)
+            && as->pgd[pgd_i] != kernel_as.pgd[pgd_i]) {
+            as->pgd[pgd_i] = 0;
+            pmm_free_page((uintptr_t)pud);
+        }
+
+        uintptr_t next = ((va >> MMU_PMD_SHIFT) + 1) << MMU_PMD_SHIFT;
+        if (next <= va) break;
+        va = next;
+    }
+}
+
 uintptr_t mmu_get_physical(AddressSpace* as, uintptr_t vaddr) {
     if (!as || !as->pgd) return 0;
 

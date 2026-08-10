@@ -166,6 +166,11 @@ int mmu_remap_page(AddressSpace* as, uintptr_t vaddr, uint64_t flags);
 // physical address that was mapped, or 0 when no mapping existed.
 uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr);
 
+// Releases empty private page-table levels left by a rolled-back or removed
+// user range. The caller holds the address-space VM lock.
+void mmu_prune_empty_user_tables(AddressSpace* as, uintptr_t start,
+                                 uintptr_t end);
+
 // Get the physical address mapped at a virtual address (0 if not mapped)
 uintptr_t mmu_get_physical(AddressSpace* as, uintptr_t vaddr);
 

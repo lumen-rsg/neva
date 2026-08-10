@@ -77,6 +77,147 @@ static int test_range_and_layout(void) {
     return failed;
 }
 
+static int test_mmap_validation_and_selection(void) {
+    const uint32_t private_flags = VM_MAP_PRIVATE | VM_MAP_ANONYMOUS
+        | VM_MAP_INHERIT;
+    uintptr_t rounded = 0;
+    int failed = 0;
+
+    failed += expect(vm_mmap_validate(USER_PAGE_SIZE + 1,
+                                      VM_PROT_READ | VM_PROT_WRITE,
+                                      private_flags, NEVA_INVALID_HANDLE, 0,
+                                      &rounded) == NEVA_STATUS_OK
+                     && rounded == 2 * USER_PAGE_SIZE,
+                     "anonymous mmap request rounds length");
+    failed += expect(vm_mmap_validate(0, VM_PROT_READ, private_flags,
+                                      NEVA_INVALID_HANDLE, 0, &rounded)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "mmap rejects zero length");
+    failed += expect(vm_mmap_validate(USER_PAGE_SIZE, VM_PROT_WRITE,
+                                      private_flags, NEVA_INVALID_HANDLE, 0,
+                                      &rounded) == NEVA_STATUS_INVALID_ARGUMENT,
+                     "mmap write requires read");
+    failed += expect(vm_mmap_validate(USER_PAGE_SIZE,
+                                      VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC,
+                                      private_flags, NEVA_INVALID_HANDLE, 0,
+                                      &rounded) == NEVA_STATUS_ACCESS_DENIED,
+                     "mmap enforces W xor X");
+    failed += expect(vm_mmap_validate(USER_PAGE_SIZE,
+                                      VM_PROT_READ | VM_PROT_EXEC,
+                                      private_flags, NEVA_INVALID_HANDLE, 0,
+                                      &rounded) == NEVA_STATUS_ACCESS_DENIED,
+                     "mmap rejects executable anonymous memory");
+    failed += expect(vm_mmap_validate(USER_PAGE_SIZE, VM_PROT_READ,
+                                      VM_MAP_ANONYMOUS | VM_MAP_INHERIT,
+                                      NEVA_INVALID_HANDLE, 0, &rounded)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "mmap requires one sharing mode");
+    failed += expect(vm_mmap_validate(USER_PAGE_SIZE, VM_PROT_READ,
+                                      VM_MAP_PRIVATE | VM_MAP_ANONYMOUS,
+                                      NEVA_INVALID_HANDLE, 0, &rounded)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "mmap requires one inheritance mode");
+    failed += expect(vm_mmap_validate(USER_PAGE_SIZE, (VmProt)(1U << 7),
+                                      private_flags, NEVA_INVALID_HANDLE, 0,
+                                      &rounded) == NEVA_STATUS_INVALID_ARGUMENT,
+                     "mmap rejects unknown protection bits");
+    failed += expect(vm_mmap_validate(USER_PAGE_SIZE, VM_PROT_READ,
+                                      private_flags | (1U << 7),
+                                      NEVA_INVALID_HANDLE, 0, &rounded)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "mmap rejects unknown mapping bits");
+    failed += expect(vm_mmap_validate(
+                         USER_PAGE_SIZE, VM_PROT_READ,
+                         VM_MAP_SHARED | VM_MAP_ANONYMOUS | VM_MAP_INHERIT,
+                         NEVA_INVALID_HANDLE, 0, &rounded)
+                         == NEVA_STATUS_NOT_SUPPORTED,
+                     "shared anonymous mmap is explicitly unsupported");
+    failed += expect(vm_mmap_validate(USER_PAGE_SIZE, VM_PROT_NONE,
+                                      private_flags, NEVA_INVALID_HANDLE, 0,
+                                      &rounded) == NEVA_STATUS_NOT_SUPPORTED,
+                     "PROT_NONE waits for retained-frame page state");
+    failed += expect(vm_mmap_validate(USER_PAGE_SIZE, VM_PROT_READ,
+                                      private_flags, 9, 0, &rounded)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "anonymous mmap rejects an object handle");
+    failed += expect(vm_mmap_validate(USER_PAGE_SIZE, VM_PROT_READ,
+                                      VM_MAP_PRIVATE | VM_MAP_INHERIT,
+                                      9, USER_PAGE_SIZE, &rounded)
+                         == NEVA_STATUS_NOT_SUPPORTED,
+                     "object-backed mmap is explicitly unsupported");
+    failed += expect(vm_mmap_validate(USER_PAGE_SIZE, VM_PROT_READ,
+                                      VM_MAP_PRIVATE | VM_MAP_INHERIT,
+                                      9, 1, &rounded)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "object-backed mmap requires aligned offset");
+    failed += expect(vm_mmap_validate(2 * USER_PAGE_SIZE, VM_PROT_READ,
+                                      VM_MAP_PRIVATE | VM_MAP_INHERIT,
+                                      9, UINT64_MAX - USER_PAGE_SIZE + 1,
+                                      &rounded) == NEVA_STATUS_OVERFLOW,
+                     "object-backed mmap rejects offset overflow");
+
+    vm_area_pool_init();
+    VmAreaMap map;
+    vm_area_map_init(&map);
+    uintptr_t selected = 0;
+    failed += expect(vm_mmap_select_range(&map, 0, 2 * USER_PAGE_SIZE,
+                                          private_flags, &selected)
+                         == NEVA_STATUS_OK
+                     && selected == USER_MMAP_TOP - 2 * USER_PAGE_SIZE,
+                     "zero hint selects the top of the mmap arena");
+    uintptr_t hint = USER_MMAP_BASE + USER_PAGE_SIZE + 31;
+    failed += expect(vm_mmap_select_range(&map, hint, USER_PAGE_SIZE,
+                                          private_flags, &selected)
+                         == NEVA_STATUS_OK
+                     && selected == USER_MMAP_BASE + USER_PAGE_SIZE,
+                     "non-fixed hint rounds down and is preferred");
+    failed += expect(vm_mmap_select_range(
+                         &map, hint, USER_PAGE_SIZE,
+                         private_flags | VM_MAP_FIXED_NOREPLACE, &selected)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "fixed mmap requires an aligned hint");
+    uintptr_t overflow_hint = UINTPTR_MAX & ~((uintptr_t)USER_PAGE_SIZE - 1);
+    failed += expect(vm_mmap_select_range(
+                         &map, overflow_hint, 2 * USER_PAGE_SIZE,
+                         private_flags | VM_MAP_FIXED_NOREPLACE, &selected)
+                         == NEVA_STATUS_OVERFLOW,
+                     "fixed mmap rejects address overflow");
+    failed += expect(vm_mmap_select_range(
+                         &map, USER_STACK_BASE, USER_PAGE_SIZE,
+                         private_flags | VM_MAP_FIXED_NOREPLACE, &selected)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "fixed mmap rejects a protected arena");
+
+    VmAreaSpec top = anonymous_area(USER_MMAP_TOP - 2 * USER_PAGE_SIZE,
+                                    USER_MMAP_TOP, 41);
+    failed += expect(vm_area_insert(&map, &top) == NEVA_STATUS_OK,
+                     "insert top-down selection obstacle");
+    failed += expect(vm_mmap_select_range(
+                         &map, top.start, USER_PAGE_SIZE,
+                         private_flags | VM_MAP_FIXED_NOREPLACE, &selected)
+                         == NEVA_STATUS_ALREADY_EXISTS,
+                     "fixed mmap rejects overlap without replacement");
+    failed += expect(vm_mmap_select_range(&map, top.start, USER_PAGE_SIZE,
+                                          private_flags, &selected)
+                         == NEVA_STATUS_OK
+                     && selected == top.start - USER_PAGE_SIZE,
+                     "colliding hint restarts deterministic top-down search");
+    vm_area_map_destroy(&map);
+
+    vm_area_map_init(&map);
+    VmAreaSpec full = anonymous_area(USER_MMAP_BASE, USER_MMAP_TOP, 42);
+    failed += expect(vm_area_insert(&map, &full) == NEVA_STATUS_OK,
+                     "fill ordinary mmap arena");
+    failed += expect(vm_mmap_select_range(&map, 0, USER_PAGE_SIZE,
+                                          private_flags, &selected)
+                         == NEVA_STATUS_NO_MEMORY,
+                     "top-down selection reports arena exhaustion");
+    vm_area_map_destroy(&map);
+    failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
+                     "mmap selection test returns every node");
+    return failed;
+}
+
 static int test_insert_merge_and_overlap(void) {
     vm_area_pool_init();
     VmAreaMap map;
@@ -448,6 +589,7 @@ static int test_randomized_reference_model(void) {
 int main(void) {
     int failed = 0;
     failed += test_range_and_layout();
+    failed += test_mmap_validation_and_selection();
     failed += test_insert_merge_and_overlap();
     failed += test_remove_splits_and_reservations();
     failed += test_pool_exhaustion_rollback();

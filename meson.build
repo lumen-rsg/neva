@@ -84,6 +84,7 @@ kernel_sources = files(
     'core/pmm.c',
     'core/mmu.c',
     'core/vm.c',
+    'core/sys_vm.c',
     'core/user_access.c',
     'core/elf.c',
     'adapters/virtio_mmio.c',

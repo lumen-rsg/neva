@@ -50,6 +50,7 @@ app_names = [
     'ipc_child',
     'test_isolation',
     'test_asid_isolation',
+    'test_mmap',
     'test_fork',
     'test_exec',
     'ipc_buf_parent',
