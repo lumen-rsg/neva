@@ -1,6 +1,7 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation plan; C0-C5 foundation contracts frozen v1 on 2026-08-09
+Status: implementation active; C0 closed and C1 active as of 2026-08-10;
+C0-C5 foundation contracts frozen v1 on 2026-08-09
 
 Audit source: `AUDIT.md`, architectural roadmap Item C
 
@@ -243,6 +244,12 @@ must consume those definitions rather than introducing milestone-local variants.
 
 ### Milestone C0: VM foundations and executable specifications
 
+Status: closed on 2026-08-10. Implementation and verification are recorded in
+`53791bd`, `724319f`, `8486d43`, and `aca4f92`. The closure gate passed 17/17
+native host tests, all four sanitizer-backed fuzz domains, and the complete QEMU
+suite at 1, 4, and 8 vCPUs (48/48, 51/51, and 55/55 checks respectively). Item C
+remains open; this closure advances implementation to C1 only.
+
 Production work:
 
 1. Add `ports/vm.h`, `core/vm.c`, and host-testable range/interval helpers.
@@ -275,6 +282,8 @@ Verification gate:
   at 1, 4, and 8 vCPUs.
 
 ### Milestone C1: Anonymous mapping, unmapping, protection, and `brk`
+
+Status: active as of 2026-08-10.
 
 Production work:
 
