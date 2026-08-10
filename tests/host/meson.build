@@ -6,6 +6,30 @@ host_test_args = [
 ]
 host_include_dirs = include_directories('../../ports', '../../core')
 
+item_c_abi_test = executable(
+    'item_c_abi_test',
+    files('item_c_abi_test.c'),
+    native: true,
+    c_args: host_test_args,
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('item-c-abi', item_c_abi_test, suite: 'host')
+
+vm_test = executable(
+    'vm_test',
+    files(
+        '../../core/vm.c',
+        '../../core/spinlock.c',
+        'vm_test.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST'],
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('vm', vm_test, suite: 'host')
+
 user_access_test = executable(
     'user_access_test',
     files(

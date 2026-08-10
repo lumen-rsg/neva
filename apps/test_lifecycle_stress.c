@@ -10,6 +10,7 @@
 #define ORPHAN_ITERATIONS 64
 #define QUIESCE_ROUNDS    128
 #define YIELDS_PER_ROUND  64
+#define BASELINE_STABLE_ROUNDS 4
 
 static int read_memory_info(uint64_t info[4]) {
     return sys_rpc(3, SYSTEM_RPC_MEM_INFO, (uint64_t)(uintptr_t)info,
@@ -61,15 +62,37 @@ static int warmup(void) {
         || exercise_fault() < 0 || exercise_orphan() < 0) {
         return -1;
     }
-    for (int i = 0; i < 64; i++) sys_yield();
     return 0;
+}
+
+static int read_stable_memory_info(uint64_t stable[4]) {
+    uint64_t previous[4] = { 0, 0, 0, 0 };
+    uint64_t current[4] = { 0, 0, 0, 0 };
+    if (read_memory_info(previous) < 0) return -1;
+
+    int stable_rounds = 0;
+    for (int round = 0; round < QUIESCE_ROUNDS; round++) {
+        for (int i = 0; i < YIELDS_PER_ROUND; i++) sys_yield();
+        if (read_memory_info(current) < 0) return -1;
+        if (current[0] == previous[0] && current[2] == previous[2]) {
+            stable_rounds++;
+        } else {
+            stable_rounds = 0;
+        }
+        for (int i = 0; i < 4; i++) previous[i] = current[i];
+        if (stable_rounds == BASELINE_STABLE_ROUNDS) {
+            for (int i = 0; i < 4; i++) stable[i] = current[i];
+            return 0;
+        }
+    }
+    return -1;
 }
 
 void main(void) {
     uint64_t before[4] = { 0, 0, 0, 0 };
     uint64_t after[4] = { 0, 0, 0, 0 };
 
-    if (warmup() < 0 || read_memory_info(before) < 0) {
+    if (warmup() < 0 || read_stable_memory_info(before) < 0) {
         neva_println("LIFECYCLE_STRESS_TEST: FAIL warmup");
         sys_exit(1);
     }

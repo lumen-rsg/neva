@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "neva_abi.h"
 
 struct NevaThread;
 
@@ -21,7 +22,12 @@ typedef enum {
     NEVA_OBJECT_IPC_ENDPOINT,
     NEVA_OBJECT_CREDENTIAL,
     NEVA_OBJECT_CREDENTIAL_AUTHORITY,
+    NEVA_OBJECT_EVENT = NEVA_OBJECT_TYPE_EVENT,
 } NevaObjectType;
+
+_Static_assert(NEVA_OBJECT_CREDENTIAL_AUTHORITY == 14,
+               "existing object type allocation changed");
+_Static_assert(NEVA_OBJECT_EVENT == 15, "event object type allocation changed");
 
 // 1. The universal Neva RPC Message
 typedef struct {

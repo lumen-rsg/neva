@@ -1,0 +1,93 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "neva_abi.h"
+
+typedef enum {
+    VM_AREA_ANONYMOUS = 1,
+    VM_AREA_IMAGE,
+    VM_AREA_HEAP,
+    VM_AREA_STACK,
+    VM_AREA_GUARD,
+    VM_AREA_TRAMPOLINE,
+    VM_AREA_SHM,
+    VM_AREA_IPC_WINDOW,
+    VM_AREA_DEVICE,
+    VM_AREA_PAGER,
+} VmAreaKind;
+
+typedef enum {
+    VM_AREA_GROW_DOWN = 1U << 0,
+    VM_AREA_LOCKED = 1U << 1,
+    VM_AREA_RESERVED = 1U << 2,
+} VmAreaAttributes;
+
+typedef struct VmArea VmArea;
+
+struct VmArea {
+    uintptr_t start;
+    uintptr_t end;
+    uint64_t backing_offset;
+    VmProt prot;
+    VmProt max_prot;
+    uint32_t map_flags;
+    uint32_t attributes;
+    VmAreaKind kind;
+    void* object;
+    void* accounting;
+    uint64_t owner_id;
+    VmArea* next;
+};
+
+typedef struct {
+    uintptr_t start;
+    uintptr_t end;
+    uint64_t backing_offset;
+    VmProt prot;
+    VmProt max_prot;
+    uint32_t map_flags;
+    uint32_t attributes;
+    VmAreaKind kind;
+    void* object;
+    void* accounting;
+    uint64_t owner_id;
+} VmAreaSpec;
+
+typedef struct {
+    VmArea* head;
+    uint32_t area_count;
+} VmAreaMap;
+
+typedef enum {
+    VM_LAYOUT_INVALID = 0,
+    VM_LAYOUT_LOW_GUARD,
+    VM_LAYOUT_IMAGE_HEAP,
+    VM_LAYOUT_SHM_ARENA,
+    VM_LAYOUT_TRANSPORT,
+    VM_LAYOUT_MMAP_ARENA,
+    VM_LAYOUT_STACK_GAP,
+    VM_LAYOUT_STACK_GUARD,
+    VM_LAYOUT_STACK,
+    VM_LAYOUT_EXCLUDED,
+} VmLayoutClass;
+
+// Initializes the dedicated global node pool. This is a boot-only operation;
+// callers must not reset the pool while any VmAreaMap is live.
+void vm_area_pool_init(void);
+size_t vm_area_pool_available(void);
+
+void vm_area_map_init(VmAreaMap* map);
+void vm_area_map_destroy(VmAreaMap* map);
+
+NevaStatus vm_range_from_length(uintptr_t start, size_t length,
+                                uintptr_t* rounded_end);
+VmLayoutClass vm_layout_classify(uintptr_t start, uintptr_t end);
+
+NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec);
+NevaStatus vm_area_remove(VmAreaMap* map, uintptr_t start, uintptr_t end);
+const VmArea* vm_area_find(const VmAreaMap* map, uintptr_t address);
+
+// Returns zero only when ordering, interval, count, and semantic invariants hold.
+int vm_area_check_invariants(const VmAreaMap* map);

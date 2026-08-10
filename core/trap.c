@@ -22,6 +22,7 @@
 #include "credential.h"
 #include "process_authority.h"
 #include "panic.h"
+#include "neva_abi.h"
 
 #define SYSCALL_BINARY_NAME_MAX 64
 #define SYSCALL_SERVICE_NAME_MAX 32
@@ -119,7 +120,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         uint64_t syscall_nr = frame->x[8];
 
         switch (syscall_nr) {
-        case 1: { // RPC
+        case SYS_RPC: { // RPC
                 NevaThread* current = scheduler_current_thread();
                 uint32_t capability_rights = 0;
                 NevaObject* obj = process_handle_acquire_rpc(
@@ -166,10 +167,10 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 }
                 break;
         }
-        case 2: // YIELD
+        case SYS_YIELD: // YIELD
             return scheduler_switch((uint64_t)frame);
 
-        case 3: { // SPAWN(name_ptr, argv_buf, argv_len)
+        case SYS_SPAWN: { // SPAWN(name_ptr, argv_buf, argv_len)
             NevaThread* current = scheduler_current_thread();
             char name[SYSCALL_BINARY_NAME_MAX];
             char argv[SYSCALL_ARGV_MAX];
@@ -187,17 +188,17 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 4: // EXIT(code) — thread is done, kill it with exit code
+        case SYS_EXIT: // EXIT(code) — thread is done, kill it with exit code
             scheduler_kill_current((int)frame->x[0]);
             break;
 
-        case 5: { // GETPID
+        case SYS_GETPID: { // GETPID
             NevaThread* current = scheduler_current_thread();
             frame->x[0] = current->id;
             break;
         }
 
-        case 6: { // WAIT(pid) — polling: yield until child is dead, then reap
+        case SYS_WAIT: { // WAIT(pid) — polling: yield until child is dead, then reap
             NevaThread* current = scheduler_current_thread();
             uint32_t child_pid = (uint32_t)frame->x[0];
             // Check if child exists and is dead
@@ -229,7 +230,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 7: { // SBRK(increment)
+        case SYS_SBRK: { // SBRK(increment)
             NevaThread* current = scheduler_current_thread();
             int64_t incr = (int64_t)frame->x[0];
             uintptr_t old_brk = current->brk_base;
@@ -261,7 +262,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         // IPC: Cross-process message passing (CALL / RECV / REPLY)
         // ====================================================================
 
-        case 8: { // IPC_CALL(endpoint, method, arg0, arg1, transfer_handle[, buf_len])
+        case SYS_IPC_CALL: { // IPC_CALL(endpoint, method, arg0, arg1, transfer_handle[, buf_len])
             NevaThread* caller = scheduler_current_thread();
             NevaThread* target = ipc_endpoint_resolve(
                 caller, (neva_handle_t)frame->x[0]);
@@ -381,7 +382,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             return scheduler_switch((uint64_t)frame);
         }
 
-        case 9: { // IPC_RECV() — block until a message arrives
+        case SYS_IPC_RECV: { // IPC_RECV() — block until a message arrives
             NevaThread* receiver = scheduler_current_thread();
             uint64_t ipc_irq_state = ipc_rendezvous_lock();
 
@@ -502,7 +503,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 10: { // IPC_REPLY(retval, reply_handle)
+        case SYS_IPC_REPLY: { // IPC_REPLY(retval, reply_handle)
             NevaThread* replier = scheduler_current_thread();
             uint64_t retval = frame->x[0];
             neva_handle_t reply_handle = (neva_handle_t)frame->x[1];
@@ -621,7 +622,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         // Nameserver: Service registry (REGISTER / LOOKUP)
         // ====================================================================
 
-        case 11: { // NS_REGISTER(name_ptr, handle, rights)
+        case SYS_NS_REGISTER: { // NS_REGISTER(name_ptr, handle, rights)
             NevaThread* current = scheduler_current_thread();
             char name[SYSCALL_SERVICE_NAME_MAX];
             neva_handle_t h = (neva_handle_t)frame->x[1];
@@ -649,7 +650,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 12: { // NS_LOOKUP(name_ptr)
+        case SYS_NS_LOOKUP: { // NS_LOOKUP(name_ptr)
             NevaThread* current = scheduler_current_thread();
             char name[SYSCALL_SERVICE_NAME_MAX];
             uint32_t rights = 0;
@@ -673,7 +674,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 13: { // SLEEP(ms)
+        case SYS_SLEEP: { // SLEEP(ms)
             NevaThread* current = scheduler_current_thread();
             uint64_t ms = frame->x[0];
             if (ms == 0) return scheduler_switch((uint64_t)frame);  // yield
@@ -687,7 +688,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         // Signals: SIGACTION / SIGRETURN / KILL
         // ====================================================================
 
-        case 14: { // SIGACTION(sig, handler)
+        case SYS_SIGACTION: { // SIGACTION(sig, handler)
             NevaThread* current = scheduler_current_thread();
             int sig = (int)frame->x[0];
             sighandler_t new_handler = (sighandler_t)frame->x[1];
@@ -715,7 +716,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 15: { // SIGRETURN — restore saved frame
+        case SYS_SIGRETURN: { // SIGRETURN — restore saved frame
             NevaThread* current = scheduler_current_thread();
             if (!current->signals.in_signal) {
                 frame->x[0] = (uint64_t)-1;
@@ -731,7 +732,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 16: { // KILL(pid, sig)
+        case SYS_KILL: { // KILL(pid, sig)
             NevaThread* current = scheduler_current_thread();
             uint32_t target_pid = (uint32_t)frame->x[0];
             int sig = (int)frame->x[1];
@@ -777,7 +778,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 17: { // FORK
+        case SYS_FORK: { // FORK
                 NevaThread* parent = scheduler_current_thread();
                 if (!parent || !parent->address_space) {
                     frame->x[0] = (uint64_t)-1;
@@ -925,7 +926,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 break;
         }
 
-        case 18: { // EXEC(name_ptr, argv_buf, argv_len)
+        case SYS_EXEC: { // EXEC(name_ptr, argv_buf, argv_len)
                 NevaThread* current = scheduler_current_thread();
                 if (!current || !current->address_space) {
                     frame->x[0] = (uint64_t)-1;
@@ -1025,7 +1026,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 uint8_t* fp = (uint8_t*)frame;
                 for (size_t i = 0; i < sizeof(TrapFrame); i++) fp[i] = 0;
                 frame->elr_el1 = elf_result.entry_point;
-                frame->sp_el0 = USER_STACK_BASE + (16 * MMU_PAGE_SIZE);
+                frame->sp_el0 = USER_STACK_TOP;
                 frame->spsr_el1 = 0x340;  // EL0t, IRQ unmasked
                 frame->lr = USER_TRAMPOLINE_BASE;
                 frame->x[0] = (uint64_t)actual_argc;
@@ -1037,7 +1038,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         // Async IPC: non-blocking send + wait for reply
         // ====================================================================
 
-        case 19: { // IPC_ASYNC_CALL(endpoint, method, arg0, arg1, transfer_handle[, buf_len])
+        case SYS_IPC_ASYNC_CALL: { // IPC_ASYNC_CALL(endpoint, method, arg0, arg1, transfer_handle[, buf_len])
             NevaThread* caller = scheduler_current_thread();
             NevaThread* target = ipc_endpoint_resolve(
                 caller, (neva_handle_t)frame->x[0]);
@@ -1166,7 +1167,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 20: { // IPC_WAIT(slot_id_or_neg1)
+        case SYS_IPC_WAIT: { // IPC_WAIT(slot_id_or_neg1)
             NevaThread* waiter = scheduler_current_thread();
             uint64_t slot_param = frame->x[0];
             uint64_t ipc_irq_state = ipc_rendezvous_lock();
@@ -1225,7 +1226,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         // Capability Revocation
         // ====================================================================
 
-        case 21: { // REVOKE(handle, target_pid)
+        case SYS_REVOKE: { // REVOKE(handle, target_pid)
             NevaThread* current = scheduler_current_thread();
             neva_handle_t handle = (neva_handle_t)frame->x[0];
             uint32_t target_pid = (uint32_t)frame->x[1];
@@ -1237,7 +1238,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         // IPC: Non-blocking receive (returns -1 if nothing pending)
         // ====================================================================
 
-        case 22: { // IPC_POLL() — non-blocking IPC receive
+        case SYS_IPC_POLL: { // IPC_POLL() — non-blocking IPC receive
             NevaThread* receiver = scheduler_current_thread();
             uint64_t ipc_irq_state = ipc_rendezvous_lock();
 
@@ -1363,19 +1364,19 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         // User Identity
         // ====================================================================
 
-        case 23: { // GETUID
+        case SYS_GETUID: { // GETUID
             NevaThread* current = scheduler_current_thread();
             frame->x[0] = (uint64_t)current->uid;
             break;
         }
 
-        case 24: { // GETGID
+        case SYS_GETGID: { // GETGID
             NevaThread* current = scheduler_current_thread();
             frame->x[0] = (uint64_t)current->gid;
             break;
         }
 
-        case 25: { // SETUID(uid) — no ambient credential elevation
+        case SYS_SETUID: { // SETUID(uid) — no ambient credential elevation
             NevaThread* current = scheduler_current_thread();
             uint16_t new_uid = (uint16_t)frame->x[0];
             if (new_uid == current->uid || new_uid == current->euid
@@ -1388,7 +1389,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 26: { // SETGID(gid) — no ambient credential elevation
+        case SYS_SETGID: { // SETGID(gid) — no ambient credential elevation
             NevaThread* current = scheduler_current_thread();
             uint16_t new_gid = (uint16_t)frame->x[0];
             if (new_gid == current->gid || new_gid == current->egid
@@ -1401,19 +1402,19 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 27: { // GETEUID
+        case SYS_GETEUID: { // GETEUID
             NevaThread* current = scheduler_current_thread();
             frame->x[0] = (uint64_t)current->euid;
             break;
         }
 
-        case 28: { // GETEGID
+        case SYS_GETEGID: { // GETEGID
             NevaThread* current = scheduler_current_thread();
             frame->x[0] = (uint64_t)current->egid;
             break;
         }
 
-        case 29: { // SETEUID(euid)
+        case SYS_SETEUID: { // SETEUID(euid)
             NevaThread* current = scheduler_current_thread();
             uint16_t new_euid = (uint16_t)frame->x[0];
             if (new_euid == current->uid || new_euid == current->euid
@@ -1426,7 +1427,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 30: { // SETEGID(egid)
+        case SYS_SETEGID: { // SETEGID(egid)
             NevaThread* current = scheduler_current_thread();
             uint16_t new_egid = (uint16_t)frame->x[0];
             if (new_egid == current->gid || new_egid == current->egid
@@ -1439,7 +1440,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 31: { // GETGROUPS(buf, max_count)
+        case SYS_GETGROUPS: { // GETGROUPS(buf, max_count)
             NevaThread* current = scheduler_current_thread();
             uint64_t max_count = frame->x[1];
             if (max_count > 16) {
@@ -1459,7 +1460,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 32: { // SETGROUPS — credential tokens own group transitions
+        case SYS_SETGROUPS: { // SETGROUPS — credential tokens own group transitions
             frame->x[0] = (uint64_t)-1;
             break;
         }
@@ -1468,7 +1469,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         // Shared Memory
         // ====================================================================
 
-        case 33: { // SHM_CREATE(size, flags)
+        case SYS_SHM_CREATE: { // SHM_CREATE(size, flags)
             size_t size = (size_t)frame->x[0];
             (void)frame->x[1]; // flags (currently unused)
             NevaThread* current = scheduler_current_thread();
@@ -1492,7 +1493,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 34: { // SHM_MAP(handle, vaddr_hint, flags)
+        case SYS_SHM_MAP: { // SHM_MAP(handle, vaddr_hint, flags)
             neva_handle_t handle = (neva_handle_t)frame->x[0];
             (void)frame->x[1]; // vaddr_hint (currently unused, auto-assign)
             NevaThread* current = scheduler_current_thread();
@@ -1512,7 +1513,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 35: { // SHM_UNMAP(handle)
+        case SYS_SHM_UNMAP: { // SHM_UNMAP(handle)
             neva_handle_t handle = (neva_handle_t)frame->x[0];
             NevaThread* current = scheduler_current_thread();
 
@@ -1524,7 +1525,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 36: { // CREATE_IPC_CONSOLE — creates an IpcConsole proxy object
+        case SYS_CREATE_IPC_CONSOLE: { // CREATE_IPC_CONSOLE — creates an IpcConsole proxy object
             NevaThread* current = scheduler_current_thread();
             NevaObject* ipc_obj = ipc_console_create(current->id);
             if (!ipc_obj) {
@@ -1539,7 +1540,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 37: { // SPAWN_WITH_CONSOLE(name, console_handle, argv_buf, argv_len)
+        case SYS_SPAWN_WITH_CONSOLE: { // SPAWN_WITH_CONSOLE(name, console_handle, argv_buf, argv_len)
             NevaThread* current = scheduler_current_thread();
             char name[SYSCALL_BINARY_NAME_MAX];
             neva_handle_t console_h = (neva_handle_t)frame->x[1];
@@ -1573,14 +1574,14 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 38: { // HANDLE_CLOSE(handle)
+        case SYS_HANDLE_CLOSE: { // HANDLE_CLOSE(handle)
             NevaThread* current = scheduler_current_thread();
             frame->x[0] = (uint64_t)process_handle_release(
                 current, (neva_handle_t)frame->x[0]);
             break;
         }
 
-        case 39: { // IPC_ENDPOINT_CREATE — endpoint for the calling process
+        case SYS_IPC_ENDPOINT_CREATE: { // IPC_ENDPOINT_CREATE — endpoint for the calling process
             NevaThread* current = scheduler_current_thread();
             NevaObject* endpoint = ipc_endpoint_create(current->id);
             if (!endpoint) {
@@ -1596,7 +1597,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 40: { // CREDENTIAL_MINT(authority, target_pid, uid_gid)
+        case SYS_CREDENTIAL_MINT: { // CREDENTIAL_MINT(authority, target_pid, uid_gid)
             NevaThread* current = scheduler_current_thread();
             NevaObject* authority = process_handle_acquire_typed(
                 current, (neva_handle_t)frame->x[0], HANDLE_RIGHT_WRITE,
@@ -1629,7 +1630,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case 41: { // CREDENTIAL_APPLY(token)
+        case SYS_CREDENTIAL_APPLY: { // CREDENTIAL_APPLY(token)
             NevaThread* current = scheduler_current_thread();
             neva_handle_t token_handle = (neva_handle_t)frame->x[0];
             NevaObject* token = process_handle_acquire_typed(

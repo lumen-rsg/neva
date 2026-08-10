@@ -195,9 +195,6 @@ int shm_unmap(NevaThread* t, uint32_t handle) {
         mmu_unmap_page(t->address_space, mapping->vaddr + i * PAGE_SIZE);
     }
 
-    // Flush TLB for this ASID
-    mmu_tlb_invalidate_asid(t->address_space->asid);
-
     ShmRegion* shm = mapping->region;
     // Clear the mapping slot
     mapping->handle     = 0;

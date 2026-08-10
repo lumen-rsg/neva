@@ -1,0 +1,353 @@
+#include "vm.h"
+
+#include "spinlock.h"
+
+static VmArea g_vm_area_nodes[VM_GLOBAL_AREA_NODES];
+static VmArea* g_vm_area_free;
+static size_t g_vm_area_free_count;
+static SpinLock g_vm_area_pool_lock;
+
+static int vm_prot_valid(VmProt prot) {
+    uint32_t value = (uint32_t)prot;
+    if ((value & ~VM_PROT_MASK) != 0) return 0;
+    if ((value & VM_PROT_WRITE) != 0 && (value & VM_PROT_READ) == 0) return 0;
+    if ((value & VM_PROT_EXEC) != 0 && (value & VM_PROT_READ) == 0) return 0;
+    return (value & (VM_PROT_WRITE | VM_PROT_EXEC))
+        != (VM_PROT_WRITE | VM_PROT_EXEC);
+}
+
+static int vm_map_flags_valid(uint32_t flags) {
+    if ((flags & ~VM_MAP_FLAGS_MASK) != 0) return 0;
+    uint32_t sharing = flags & (VM_MAP_PRIVATE | VM_MAP_SHARED);
+    uint32_t inheritance = flags & (VM_MAP_INHERIT | VM_MAP_DONTFORK);
+    return (sharing == VM_MAP_PRIVATE || sharing == VM_MAP_SHARED)
+        && (inheritance == VM_MAP_INHERIT || inheritance == VM_MAP_DONTFORK);
+}
+
+static int vm_kind_valid(VmAreaKind kind) {
+    return kind >= VM_AREA_ANONYMOUS && kind <= VM_AREA_PAGER;
+}
+
+static void vm_area_copy_spec(VmArea* area, const VmAreaSpec* spec) {
+    area->start = spec->start;
+    area->end = spec->end;
+    area->backing_offset = spec->backing_offset;
+    area->prot = spec->prot;
+    area->max_prot = spec->max_prot;
+    area->map_flags = spec->map_flags;
+    area->attributes = spec->attributes;
+    area->kind = spec->kind;
+    area->object = spec->object;
+    area->accounting = spec->accounting;
+    area->owner_id = spec->owner_id;
+}
+
+static void vm_area_copy(VmArea* destination, const VmArea* source) {
+    destination->start = source->start;
+    destination->end = source->end;
+    destination->backing_offset = source->backing_offset;
+    destination->prot = source->prot;
+    destination->max_prot = source->max_prot;
+    destination->map_flags = source->map_flags;
+    destination->attributes = source->attributes;
+    destination->kind = source->kind;
+    destination->object = source->object;
+    destination->accounting = source->accounting;
+    destination->owner_id = source->owner_id;
+}
+
+static VmArea* vm_area_node_acquire(void) {
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_area_pool_lock);
+    VmArea* node = g_vm_area_free;
+    if (node) {
+        g_vm_area_free = node->next;
+        g_vm_area_free_count--;
+        node->next = NULL;
+    }
+    spinlock_release(&g_vm_area_pool_lock);
+    spinlock_irq_restore(irq_state);
+    return node;
+}
+
+static void vm_area_node_release(VmArea* node) {
+    if (!node) return;
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_area_pool_lock);
+    node->next = g_vm_area_free;
+    g_vm_area_free = node;
+    g_vm_area_free_count++;
+    spinlock_release(&g_vm_area_pool_lock);
+    spinlock_irq_restore(irq_state);
+}
+
+void vm_area_pool_init(void) {
+    spinlock_init(&g_vm_area_pool_lock);
+    g_vm_area_free = NULL;
+    g_vm_area_free_count = 0;
+    for (size_t i = 0; i < VM_GLOBAL_AREA_NODES; i++) {
+        g_vm_area_nodes[i].next = g_vm_area_free;
+        g_vm_area_free = &g_vm_area_nodes[i];
+        g_vm_area_free_count++;
+    }
+}
+
+size_t vm_area_pool_available(void) {
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_area_pool_lock);
+    size_t count = g_vm_area_free_count;
+    spinlock_release(&g_vm_area_pool_lock);
+    spinlock_irq_restore(irq_state);
+    return count;
+}
+
+void vm_area_map_init(VmAreaMap* map) {
+    if (!map) return;
+    map->head = NULL;
+    map->area_count = 0;
+}
+
+void vm_area_map_destroy(VmAreaMap* map) {
+    if (!map) return;
+    VmArea* area = map->head;
+    while (area) {
+        VmArea* next = area->next;
+        vm_area_node_release(area);
+        area = next;
+    }
+    map->head = NULL;
+    map->area_count = 0;
+}
+
+NevaStatus vm_range_from_length(uintptr_t start, size_t length,
+                                uintptr_t* rounded_end) {
+    if (!rounded_end || length == 0) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (length > UINTPTR_MAX - (USER_PAGE_SIZE - 1)) return NEVA_STATUS_OVERFLOW;
+    uintptr_t rounded_length = ((uintptr_t)length + USER_PAGE_SIZE - 1)
+        & ~((uintptr_t)USER_PAGE_SIZE - 1);
+    if (start > UINTPTR_MAX - rounded_length) return NEVA_STATUS_OVERFLOW;
+    *rounded_end = start + rounded_length;
+    return NEVA_STATUS_OK;
+}
+
+VmLayoutClass vm_layout_classify(uintptr_t start, uintptr_t end) {
+    if (start >= end) return VM_LAYOUT_INVALID;
+    if (end <= USER_CODE_BASE) return VM_LAYOUT_LOW_GUARD;
+    if (start >= USER_CODE_BASE && end <= USER_SHM_BASE) return VM_LAYOUT_IMAGE_HEAP;
+    if (start >= USER_SHM_BASE && end <= USER_SHM_TOP) return VM_LAYOUT_SHM_ARENA;
+    if (start >= USER_IPCBUF_BASE && end <= USER_MMAP_BASE) return VM_LAYOUT_TRANSPORT;
+    if (start >= USER_MMAP_BASE && end <= USER_MMAP_TOP) return VM_LAYOUT_MMAP_ARENA;
+    if (start >= USER_MMAP_TOP && end <= USER_STACK_GUARD_BASE) {
+        return VM_LAYOUT_STACK_GAP;
+    }
+    if (start >= USER_STACK_GUARD_BASE && end <= USER_STACK_BASE) {
+        return VM_LAYOUT_STACK_GUARD;
+    }
+    if (start >= USER_STACK_BASE && end <= USER_STACK_TOP) return VM_LAYOUT_STACK;
+    if (start >= USER_STACK_TOP) return VM_LAYOUT_EXCLUDED;
+    return VM_LAYOUT_INVALID;
+}
+
+static int vm_area_spec_valid(const VmAreaSpec* spec) {
+    if (!spec || spec->start >= spec->end) return 0;
+    if ((spec->start & (USER_PAGE_SIZE - 1)) != 0
+        || (spec->end & (USER_PAGE_SIZE - 1)) != 0) {
+        return 0;
+    }
+    if (spec->end > USER_STACK_TOP) return 0;
+    if (!vm_prot_valid(spec->prot) || !vm_prot_valid(spec->max_prot)) return 0;
+    if (((uint32_t)spec->prot & ~(uint32_t)spec->max_prot) != 0) return 0;
+    if (!vm_map_flags_valid(spec->map_flags) || !vm_kind_valid(spec->kind)) return 0;
+    if (spec->object
+        && (((spec->backing_offset & (USER_PAGE_SIZE - 1)) != 0)
+            || spec->end - spec->start > UINT64_MAX - spec->backing_offset)) {
+        return 0;
+    }
+    if ((spec->prot & VM_PROT_EXEC) != 0
+        && (spec->kind == VM_AREA_ANONYMOUS || spec->kind == VM_AREA_SHM
+            || spec->kind == VM_AREA_IPC_WINDOW || spec->kind == VM_AREA_DEVICE)) {
+        return 0;
+    }
+    if ((spec->attributes & ~(VM_AREA_GROW_DOWN | VM_AREA_LOCKED | VM_AREA_RESERVED)) != 0) {
+        return 0;
+    }
+    return 1;
+}
+
+static int vm_area_semantics_match(const VmArea* area, const VmAreaSpec* spec) {
+    return area->prot == spec->prot
+        && area->max_prot == spec->max_prot
+        && area->map_flags == spec->map_flags
+        && area->attributes == spec->attributes
+        && area->kind == spec->kind
+        && area->object == spec->object
+        && area->accounting == spec->accounting
+        && area->owner_id == spec->owner_id;
+}
+
+static int vm_area_offset_contiguous(uint64_t offset, uintptr_t length,
+                                     uint64_t next_offset, const void* object) {
+    if (!object) return 1;
+    return length <= UINT64_MAX - offset && offset + length == next_offset;
+}
+
+static int vm_area_merges_before(const VmArea* area, const VmAreaSpec* spec) {
+    return area && area->end == spec->start
+        && vm_area_semantics_match(area, spec)
+        && vm_area_offset_contiguous(area->backing_offset,
+                                     area->end - area->start,
+                                     spec->backing_offset, area->object);
+}
+
+static int vm_area_merges_after(const VmAreaSpec* spec, const VmArea* area) {
+    return area && spec->end == area->start
+        && vm_area_semantics_match(area, spec)
+        && vm_area_offset_contiguous(spec->backing_offset,
+                                     spec->end - spec->start,
+                                     area->backing_offset, area->object);
+}
+
+NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec) {
+    if (!map || !vm_area_spec_valid(spec)) return NEVA_STATUS_INVALID_ARGUMENT;
+
+    VmArea* previous = NULL;
+    VmArea* next = map->head;
+    while (next && next->start < spec->start) {
+        previous = next;
+        next = next->next;
+    }
+    if ((previous && previous->end > spec->start)
+        || (next && next->start < spec->end)) {
+        return NEVA_STATUS_ALREADY_EXISTS;
+    }
+
+    int merge_previous = vm_area_merges_before(previous, spec);
+    int merge_next = vm_area_merges_after(spec, next);
+    if (merge_previous) {
+        previous->end = spec->end;
+        if (merge_next) {
+            previous->end = next->end;
+            previous->next = next->next;
+            map->area_count--;
+            vm_area_node_release(next);
+        }
+        return NEVA_STATUS_OK;
+    }
+    if (merge_next) {
+        next->start = spec->start;
+        next->backing_offset = spec->backing_offset;
+        return NEVA_STATUS_OK;
+    }
+
+    if (map->area_count >= VM_MAX_AREAS_PER_PROCESS) return NEVA_STATUS_NO_MEMORY;
+    VmArea* inserted = vm_area_node_acquire();
+    if (!inserted) return NEVA_STATUS_NO_MEMORY;
+    vm_area_copy_spec(inserted, spec);
+    inserted->next = next;
+    if (previous) previous->next = inserted;
+    else map->head = inserted;
+    map->area_count++;
+    return NEVA_STATUS_OK;
+}
+
+NevaStatus vm_area_remove(VmAreaMap* map, uintptr_t start, uintptr_t end) {
+    if (!map || start >= end
+        || (start & (USER_PAGE_SIZE - 1)) != 0
+        || (end & (USER_PAGE_SIZE - 1)) != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+
+    int split_required = 0;
+    for (VmArea* area = map->head; area && area->start < end; area = area->next) {
+        if (area->end <= start) continue;
+        if ((area->attributes & VM_AREA_RESERVED) != 0) {
+            return NEVA_STATUS_ACCESS_DENIED;
+        }
+        if (start > area->start && end < area->end) split_required = 1;
+    }
+
+    VmArea* split_node = NULL;
+    if (split_required) {
+        if (map->area_count >= VM_MAX_AREAS_PER_PROCESS) return NEVA_STATUS_NO_MEMORY;
+        split_node = vm_area_node_acquire();
+        if (!split_node) return NEVA_STATUS_NO_MEMORY;
+    }
+
+    VmArea* previous = NULL;
+    VmArea* area = map->head;
+    while (area && area->start < end) {
+        if (area->end <= start) {
+            previous = area;
+            area = area->next;
+            continue;
+        }
+
+        if (start <= area->start && end >= area->end) {
+            VmArea* removed = area;
+            area = area->next;
+            if (previous) previous->next = area;
+            else map->head = area;
+            map->area_count--;
+            vm_area_node_release(removed);
+            continue;
+        }
+        if (start <= area->start) {
+            uintptr_t removed = end - area->start;
+            area->start = end;
+            area->backing_offset += removed;
+            break;
+        }
+        if (end >= area->end) {
+            area->end = start;
+            previous = area;
+            area = area->next;
+            continue;
+        }
+
+        vm_area_copy(split_node, area);
+        split_node->start = end;
+        split_node->backing_offset += end - area->start;
+        split_node->next = area->next;
+        area->end = start;
+        area->next = split_node;
+        map->area_count++;
+        split_node = NULL;
+        break;
+    }
+
+    vm_area_node_release(split_node);
+    return NEVA_STATUS_OK;
+}
+
+const VmArea* vm_area_find(const VmAreaMap* map, uintptr_t address) {
+    if (!map) return NULL;
+    for (const VmArea* area = map->head; area; area = area->next) {
+        if (address < area->start) return NULL;
+        if (address < area->end) return area;
+    }
+    return NULL;
+}
+
+int vm_area_check_invariants(const VmAreaMap* map) {
+    if (!map || map->area_count > VM_MAX_AREAS_PER_PROCESS) return -1;
+    uint32_t count = 0;
+    uintptr_t previous_end = 0;
+    for (const VmArea* area = map->head; area; area = area->next) {
+        VmAreaSpec spec = {
+            .start = area->start,
+            .end = area->end,
+            .backing_offset = area->backing_offset,
+            .prot = area->prot,
+            .max_prot = area->max_prot,
+            .map_flags = area->map_flags,
+            .attributes = area->attributes,
+            .kind = area->kind,
+            .object = area->object,
+            .accounting = area->accounting,
+            .owner_id = area->owner_id,
+        };
+        if (!vm_area_spec_valid(&spec) || (count != 0 && area->start < previous_end)) {
+            return -1;
+        }
+        previous_end = area->end;
+        count++;
+    }
+    return count == map->area_count ? 0 : -1;
+}

@@ -12,6 +12,7 @@ app_c_args = [
     '-fdebug-prefix-map=' + build_root + '=build',
     '-I' + source_root / 'apps',
     '-I' + source_root / 'apps/libsilt',
+    '-I' + source_root / 'ports',
 ]
 app_asm_args = ['-march=armv8-a', '-ffreestanding']
 app_link_args = [
@@ -225,6 +226,7 @@ tcc_c_args = [
     '-I' + source_root / 'apps',
     '-I' + source_root / 'apps/libsilt',
     '-I' + source_root / 'apps/tcc',
+    '-I' + source_root / 'ports',
     '-I' + source_root / 'ports/tcc',
     '-isystem', source_root / 'ports/tcc/silt-includes',
     '-include', source_root / 'apps/tcc/tcc_config.h',

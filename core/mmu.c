@@ -7,6 +7,7 @@
 //
 
 #include "mmu.h"
+#include "vm.h"
 #include "pmm.h"
 #include "debug.h"
 #include "spinlock.h"
@@ -316,7 +317,20 @@ int mmu_remap_page(AddressSpace* as, uintptr_t vaddr, uint64_t flags) {
     uintptr_t paddr = pte_to_paddr(*pte);
     uint64_t old_flags = *pte & ~0x0000FFFFFFFFF000ULL;
     if ((old_flags & PTE_BACKING_MASK) != (flags & PTE_BACKING_MASK)) return -1;
-    *pte = make_page_entry(paddr, flags);
+    uint64_t new_pte = make_page_entry(paddr, flags);
+    uint64_t memory_type_mask = 7ULL << 2;
+    if ((*pte & memory_type_mask) != (new_pte & memory_type_mask)) {
+        // Output address is unchanged, but changing the memory type still
+        // requires break-before-make.
+        *pte = 0;
+        mmu_tlb_invalidate_page(as, vaddr);
+        *pte = new_pte;
+        __asm__ volatile("dsb ishst\nisb" ::: "memory");
+    } else {
+        *pte = new_pte;
+        // Complete permission maintenance before returning to the caller.
+        mmu_tlb_invalidate_page(as, vaddr);
+    }
     for (uint32_t i = 0; i < as->region_count; i++) {
         MmuRegion* region = &as->regions[i];
         uintptr_t end = region->vaddr + region->page_count * MMU_PAGE_SIZE;
@@ -329,8 +343,6 @@ int mmu_remap_page(AddressSpace* as, uintptr_t vaddr, uint64_t flags) {
         }
     }
 
-    // Flush stale TLB entry for this page
-    mmu_tlb_invalidate_page(vaddr);
     return 0;
 }
 
@@ -344,8 +356,10 @@ uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr) {
     uint64_t flags = *pte & ~0x0000FFFFFFFFF000ULL;
     *pte = 0;
     region_remove_page(as, vaddr);
+    // A frame may become reusable only after every participating CPU has
+    // discarded this address-space-qualified translation.
+    mmu_tlb_invalidate_page(as, vaddr);
     mapping_frame_release(paddr, flags);
-    mmu_tlb_invalidate_page(vaddr);
     return paddr;
 }
 
@@ -523,6 +537,11 @@ int mmu_copy_kernel_mapping(AddressSpace* dest) {
                         }
                         // Keep kernel entries (no PTE_USER); skip user entries
                         if (!(kern_pte[l] & PTE_USER)) {
+                            if (!(kern_pte[l] & PTE_UXN)) {
+                                LOG_ERROR0("MMU: kernel mapping is executable at EL0\n");
+                                mmu_destroy_user_mapping(dest);
+                                return -1;
+                            }
                             new_pte[l] = kern_pte[l];
                             pte_has_entries = 1;
                         } else {
@@ -649,6 +668,11 @@ int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent) {
 void mmu_destroy_user_mapping(AddressSpace* as) {
     if (!as || !as->pgd) return;
 
+    // Every caller has already detached this single-threaded address space
+    // from all CPUs. Invalidate its ASID once before clearing entries; with no
+    // active TTBR0 reference, no CPU can refill a translation afterward.
+    mmu_tlb_invalidate_address_space(as);
+
     AddressSpace* kern = mmu_kernel_address_space();
     for (int pgd_i = 0; pgd_i < MMU_PTE_PER_TABLE; pgd_i++) {
         uint64_t pgd_entry = as->pgd[pgd_i];
@@ -671,8 +695,9 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
 
                     if (pte_table[pte_i] & PTE_USER) {
                         uintptr_t paddr = pte_to_paddr(pte_table[pte_i]);
-                        mapping_frame_release(paddr, pte_table[pte_i]);
+                        uint64_t pte = pte_table[pte_i];
                         pte_table[pte_i] = 0; // Clear the entry
+                        mapping_frame_release(paddr, pte);
                     }
                 }
 
@@ -687,9 +712,7 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
         }
     }
 
-    // Flush stale TLB entries for user VAs
     as->region_count = 0;
-    mmu_tlb_invalidate_all();
 }
 
 // ============================================================================
@@ -698,28 +721,55 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
 
 void mmu_tlb_invalidate_all(void) {
     __asm__ volatile(
+        "dsb ishst\n"
         "tlbi vmalle1is\n"   // Invalidate all non-global TLB entries (EL1, inner shareable)
         "dsb ish\n"          // Data Synchronization Barrier (inner shareable)
         "isb\n"              // Instruction Synchronization Barrier
     ::: "memory");
 }
 
-void mmu_tlb_invalidate_page(uintptr_t vaddr) {
-    uint64_t val = (vaddr >> 12) & 0xFFFFFFFFFFFFULL;
-    __asm__ volatile(
-        "tlbi vaae1is, %0\n"
-        "dsb ish\n"
-        "isb\n"
-    : : "r"(val) : "memory");
+void mmu_tlb_invalidate_page(AddressSpace* as, uintptr_t vaddr) {
+    if (!as) return;
+    if (as == &kernel_as) {
+        uint64_t val = (vaddr >> MMU_PAGE_SHIFT) & 0xFFFFFFFFFFFFULL;
+        __asm__ volatile(
+            "dsb ishst\n"
+            "tlbi vaae1is, %0\n"
+            "dsb ish\n"
+            "isb\n"
+            : : "r"(val) : "memory");
+        return;
+    }
+
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_asid_lock);
+    if (as->asid != 0 && as->asid_generation == asid_generation) {
+        uint64_t val = ((as->asid & UINT8_MAX) << 48)
+            | ((vaddr >> MMU_PAGE_SHIFT) & 0xFFFFFFFFFFFFULL);
+        __asm__ volatile(
+            "dsb ishst\n"
+            "tlbi vae1is, %0\n"
+            "dsb ish\n"
+            "isb\n"
+            : : "r"(val) : "memory");
+    }
+    spinlock_release(&g_asid_lock);
+    spinlock_irq_restore(irq_state);
 }
 
-void mmu_tlb_invalidate_asid(uint64_t asid) {
-    uint64_t val = asid << 48;
-    __asm__ volatile(
-        "tlbi aside1is, %0\n"
-        "dsb ish\n"
-        "isb\n"
-    : : "r"(val) : "memory");
+void mmu_tlb_invalidate_address_space(AddressSpace* as) {
+    if (!as || as == &kernel_as) return;
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_asid_lock);
+    if (as->asid != 0 && as->asid_generation == asid_generation) {
+        uint64_t val = (as->asid & UINT8_MAX) << 48;
+        __asm__ volatile(
+            "dsb ishst\n"
+            "tlbi aside1is, %0\n"
+            "dsb ish\n"
+            "isb\n"
+            : : "r"(val) : "memory");
+    }
+    spinlock_release(&g_asid_lock);
+    spinlock_irq_restore(irq_state);
 }
 
 // ============================================================================
@@ -829,6 +879,7 @@ void mmu_activate_address_space(AddressSpace* as) {
 void mmu_init(uintptr_t ram_base, size_t ram_size) {
     spinlock_init(&g_asid_lock);
     spinlock_init(&g_region_lock);
+    vm_area_pool_init();
     for (uint32_t slot = 0; slot < MMU_MAX_ADDRESS_SPACES; slot++) {
         g_region_pool_used[slot] = 0;
     }
@@ -849,8 +900,9 @@ void mmu_init(uintptr_t ram_base, size_t ram_size) {
     kernel_as.regions = NULL;
     kernel_as.region_slot = UINT8_MAX;
 
-    // Identity-map RAM as kernel-only (RWX initially, tightened below).
-    mmu_identity_map(&kernel_as, ram_base, ram_base + ram_size, PTE_KERNEL_EXEC);
+    // Map RAM writable and execute-never first, then grant execute only to text.
+    // All permissions are final before the first EL0 address space is created.
+    mmu_identity_map(&kernel_as, ram_base, ram_base + ram_size, PTE_KERNEL_RW);
 
     // Harden: remap kernel .text as read-only + executable, .rodata as read-only.
     extern char __text_end[];

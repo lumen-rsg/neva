@@ -1,0 +1,257 @@
+#include "vm.h"
+
+#include <stdio.h>
+
+#define TEST_BASE USER_MMAP_BASE
+#define TEST_PAGE(index) (TEST_BASE + (uintptr_t)(index) * USER_PAGE_SIZE)
+
+static int expect(int condition, const char* description) {
+    if (condition) return 0;
+    fprintf(stderr, "FAIL: %s\n", description);
+    return 1;
+}
+
+static VmAreaSpec anonymous_area(uintptr_t start, uintptr_t end, uint64_t owner_id) {
+    return (VmAreaSpec) {
+        .start = start,
+        .end = end,
+        .prot = VM_PROT_READ | VM_PROT_WRITE,
+        .max_prot = VM_PROT_READ | VM_PROT_WRITE,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT,
+        .kind = VM_AREA_ANONYMOUS,
+        .owner_id = owner_id,
+    };
+}
+
+static int test_range_and_layout(void) {
+    int failed = 0;
+    uintptr_t end = 0;
+    failed += expect(vm_range_from_length(TEST_BASE, 1, &end) == NEVA_STATUS_OK
+                     && end == TEST_BASE + USER_PAGE_SIZE,
+                     "length rounds to one page");
+    failed += expect(vm_range_from_length(TEST_BASE, USER_PAGE_SIZE + 1, &end)
+                         == NEVA_STATUS_OK
+                     && end == TEST_BASE + 2 * USER_PAGE_SIZE,
+                     "length rounds across a page");
+    failed += expect(vm_range_from_length(TEST_BASE, 0, &end)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "zero length rejected");
+    failed += expect(vm_range_from_length(UINTPTR_MAX - USER_PAGE_SIZE + 1,
+                                          USER_PAGE_SIZE, &end)
+                         == NEVA_STATUS_OVERFLOW,
+                     "range addition overflow rejected");
+    failed += expect(vm_range_from_length(0, SIZE_MAX, &end) == NEVA_STATUS_OVERFLOW,
+                     "range rounding overflow rejected");
+
+    failed += expect(vm_layout_classify(0, USER_CODE_BASE) == VM_LAYOUT_LOW_GUARD,
+                     "low guard classified");
+    failed += expect(vm_layout_classify(USER_CODE_BASE, USER_SHM_BASE)
+                         == VM_LAYOUT_IMAGE_HEAP,
+                     "image and heap arena classified");
+    failed += expect(vm_layout_classify(USER_SHM_BASE, USER_SHM_TOP)
+                         == VM_LAYOUT_SHM_ARENA,
+                     "SHM arena classified");
+    failed += expect(vm_layout_classify(USER_IPCBUF_BASE, USER_MMAP_BASE)
+                         == VM_LAYOUT_TRANSPORT,
+                     "transport reservation classified");
+    failed += expect(vm_layout_classify(USER_MMAP_BASE, USER_MMAP_TOP)
+                         == VM_LAYOUT_MMAP_ARENA,
+                     "mmap arena classified");
+    failed += expect(vm_layout_classify(USER_MMAP_TOP, USER_STACK_GUARD_BASE)
+                         == VM_LAYOUT_STACK_GAP,
+                     "stack gap classified");
+    failed += expect(vm_layout_classify(USER_STACK_GUARD_BASE, USER_STACK_BASE)
+                         == VM_LAYOUT_STACK_GUARD,
+                     "stack guard classified");
+    failed += expect(vm_layout_classify(USER_STACK_BASE, USER_STACK_TOP)
+                         == VM_LAYOUT_STACK,
+                     "stack classified");
+    failed += expect(vm_layout_classify(USER_STACK_TOP, USER_STACK_TOP + USER_PAGE_SIZE)
+                         == VM_LAYOUT_EXCLUDED,
+                     "RAM aperture classified as excluded");
+    failed += expect(vm_layout_classify(USER_MMAP_TOP - USER_PAGE_SIZE,
+                                        USER_STACK_GUARD_BASE)
+                         == VM_LAYOUT_INVALID,
+                     "cross-class interval rejected");
+    return failed;
+}
+
+static int test_insert_merge_and_overlap(void) {
+    vm_area_pool_init();
+    VmAreaMap map;
+    vm_area_map_init(&map);
+    int failed = 0;
+
+    VmAreaSpec middle = anonymous_area(TEST_PAGE(2), TEST_PAGE(4), 7);
+    VmAreaSpec before = anonymous_area(TEST_PAGE(0), TEST_PAGE(2), 7);
+    VmAreaSpec after = anonymous_area(TEST_PAGE(4), TEST_PAGE(6), 7);
+    failed += expect(vm_area_insert(&map, &middle) == NEVA_STATUS_OK,
+                     "insert middle area");
+    failed += expect(vm_area_insert(&map, &before) == NEVA_STATUS_OK,
+                     "prepend and merge area");
+    failed += expect(vm_area_insert(&map, &after) == NEVA_STATUS_OK,
+                     "append and merge area");
+    failed += expect(map.area_count == 1 && map.head->start == TEST_PAGE(0)
+                     && map.head->end == TEST_PAGE(6),
+                     "three adjacent equal areas coalesce");
+
+    VmAreaSpec overlap = anonymous_area(TEST_PAGE(1), TEST_PAGE(3), 7);
+    failed += expect(vm_area_insert(&map, &overlap) == NEVA_STATUS_ALREADY_EXISTS,
+                     "overlap rejected");
+    failed += expect(map.area_count == 1 && map.head->end == TEST_PAGE(6),
+                     "overlap rejection leaves map unchanged");
+
+    VmAreaSpec executable_anonymous = anonymous_area(TEST_PAGE(10), TEST_PAGE(11), 7);
+    executable_anonymous.prot = VM_PROT_READ | VM_PROT_EXEC;
+    executable_anonymous.max_prot = VM_PROT_READ | VM_PROT_EXEC;
+    failed += expect(vm_area_insert(&map, &executable_anonymous)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "executable anonymous area rejected");
+
+    VmAreaSpec different_owner = anonymous_area(TEST_PAGE(6), TEST_PAGE(7), 8);
+    failed += expect(vm_area_insert(&map, &different_owner) == NEVA_STATUS_OK
+                     && map.area_count == 2,
+                     "different owners do not merge");
+    failed += expect(vm_area_check_invariants(&map) == 0, "insert invariants");
+    vm_area_map_destroy(&map);
+    failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
+                     "insert test returns every node");
+    return failed;
+}
+
+static int test_remove_splits_and_reservations(void) {
+    vm_area_pool_init();
+    VmAreaMap map;
+    vm_area_map_init(&map);
+    int failed = 0;
+
+    VmAreaSpec area = anonymous_area(TEST_PAGE(0), TEST_PAGE(8), 1);
+    failed += expect(vm_area_insert(&map, &area) == NEVA_STATUS_OK,
+                     "insert split source");
+    failed += expect(vm_area_remove(&map, TEST_PAGE(0), TEST_PAGE(1)) == NEVA_STATUS_OK
+                     && map.head->start == TEST_PAGE(1),
+                     "remove head");
+    failed += expect(vm_area_remove(&map, TEST_PAGE(7), TEST_PAGE(8)) == NEVA_STATUS_OK
+                     && map.head->end == TEST_PAGE(7),
+                     "remove tail");
+    failed += expect(vm_area_remove(&map, TEST_PAGE(3), TEST_PAGE(5)) == NEVA_STATUS_OK
+                     && map.area_count == 2
+                     && map.head->start == TEST_PAGE(1)
+                     && map.head->end == TEST_PAGE(3)
+                     && map.head->next->start == TEST_PAGE(5)
+                     && map.head->next->end == TEST_PAGE(7),
+                     "remove middle transactionally splits");
+    failed += expect(vm_area_remove(&map, TEST_PAGE(20), TEST_PAGE(21)) == NEVA_STATUS_OK
+                     && map.area_count == 2,
+                     "unmapping a hole succeeds");
+
+    VmAreaSpec guard = anonymous_area(TEST_PAGE(8), TEST_PAGE(9), 2);
+    guard.prot = VM_PROT_NONE;
+    guard.max_prot = VM_PROT_NONE;
+    guard.kind = VM_AREA_GUARD;
+    guard.attributes = VM_AREA_RESERVED;
+    failed += expect(vm_area_insert(&map, &guard) == NEVA_STATUS_OK,
+                     "insert reserved guard");
+    const VmArea* before = map.head;
+    uint32_t before_count = map.area_count;
+    failed += expect(vm_area_remove(&map, TEST_PAGE(6), TEST_PAGE(9))
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "ordinary removal rejects reserved overlap");
+    failed += expect(map.head == before && map.area_count == before_count
+                     && vm_area_find(&map, TEST_PAGE(8)) != NULL,
+                     "reserved rejection is atomic");
+    failed += expect(vm_area_check_invariants(&map) == 0, "remove invariants");
+    vm_area_map_destroy(&map);
+    return failed;
+}
+
+static int test_pool_exhaustion_rollback(void) {
+    vm_area_pool_init();
+    VmAreaMap maps[17];
+    for (size_t i = 0; i < 17; i++) vm_area_map_init(&maps[i]);
+    int failed = 0;
+
+    VmAreaSpec target = anonymous_area(TEST_PAGE(0), TEST_PAGE(4), 1);
+    failed += expect(vm_area_insert(&maps[0], &target) == NEVA_STATUS_OK,
+                     "insert pool rollback target");
+    for (size_t map_index = 1; map_index < 17; map_index++) {
+        size_t count = map_index == 16 ? 63 : VM_MAX_AREAS_PER_PROCESS;
+        for (size_t area_index = 0; area_index < count; area_index++) {
+            VmAreaSpec spec = anonymous_area(TEST_PAGE(area_index * 2),
+                                             TEST_PAGE(area_index * 2 + 1),
+                                             area_index + 10);
+            failed += expect(vm_area_insert(&maps[map_index], &spec) == NEVA_STATUS_OK,
+                             "fill global VMA pool");
+        }
+    }
+    failed += expect(vm_area_pool_available() == 0, "global VMA pool exhausted exactly");
+    failed += expect(vm_area_remove(&maps[0], TEST_PAGE(1), TEST_PAGE(2))
+                         == NEVA_STATUS_NO_MEMORY,
+                     "middle split fails when pool is full");
+    failed += expect(maps[0].area_count == 1
+                     && maps[0].head->start == TEST_PAGE(0)
+                     && maps[0].head->end == TEST_PAGE(4),
+                     "failed split is byte-for-byte unchanged");
+
+    for (size_t i = 0; i < 17; i++) vm_area_map_destroy(&maps[i]);
+    failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
+                     "pool exhaustion test returns every node");
+    return failed;
+}
+
+static uint32_t random_next(uint32_t* state) {
+    *state = *state * 1664525U + 1013904223U;
+    return *state;
+}
+
+static int test_randomized_reference_model(void) {
+    enum { MODEL_PAGES = 128, OPERATIONS = 10000 };
+    uint8_t present[MODEL_PAGES] = { 0 };
+    uint32_t random_state = 0x4e657661U;
+    vm_area_pool_init();
+    VmAreaMap map;
+    vm_area_map_init(&map);
+    int failed = 0;
+
+    for (size_t operation = 0; operation < OPERATIONS; operation++) {
+        size_t page = random_next(&random_state) % MODEL_PAGES;
+        if ((random_next(&random_state) & 1U) == 0) {
+            VmAreaSpec spec = anonymous_area(TEST_PAGE(page), TEST_PAGE(page + 1), 55);
+            NevaStatus status = vm_area_insert(&map, &spec);
+            NevaStatus expected = present[page]
+                ? NEVA_STATUS_ALREADY_EXISTS : NEVA_STATUS_OK;
+            failed += expect(status == expected, "random insert matches reference");
+            if (status == NEVA_STATUS_OK) present[page] = 1;
+        } else {
+            NevaStatus status = vm_area_remove(&map, TEST_PAGE(page), TEST_PAGE(page + 1));
+            failed += expect(status == NEVA_STATUS_OK, "random remove succeeds");
+            present[page] = 0;
+        }
+        failed += expect(vm_area_check_invariants(&map) == 0,
+                         "random operation preserves invariants");
+        for (size_t check = 0; check < MODEL_PAGES; check++) {
+            int mapped = vm_area_find(&map, TEST_PAGE(check)) != NULL;
+            if (mapped != present[check]) {
+                failed += expect(0, "random map matches reference occupancy");
+                break;
+            }
+        }
+        if (failed != 0) break;
+    }
+
+    vm_area_map_destroy(&map);
+    failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
+                     "random test returns every node");
+    return failed;
+}
+
+int main(void) {
+    int failed = 0;
+    failed += test_range_and_layout();
+    failed += test_insert_merge_and_overlap();
+    failed += test_remove_splits_and_reservations();
+    failed += test_pool_exhaustion_rollback();
+    failed += test_randomized_reference_model();
+    if (failed == 0) puts("vm_test: PASS");
+    return failed == 0 ? 0 : 1;
+}

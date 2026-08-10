@@ -126,7 +126,7 @@ static int elf_segment_range(const Elf64_Phdr* ph, size_t image_size,
         return -1;
     }
     uintptr_t segment_end = segment_start + (uintptr_t)ph->p_memsz;
-    if (segment_start < USER_CODE_BASE || segment_end > USER_SHM_BASE) {
+    if (segment_start < USER_CODE_BASE) {
         LOG_ERROR0("ELF: segment outside process image range\n");
         return -1;
     }
@@ -140,6 +140,10 @@ static int elf_segment_range(const Elf64_Phdr* ph, size_t image_size,
     range->page_start = segment_start & ~((uintptr_t)MMU_PAGE_SIZE - 1);
     range->page_end = (segment_end + MMU_PAGE_SIZE - 1)
         & ~((uintptr_t)MMU_PAGE_SIZE - 1);
+    if (range->page_end > USER_IMAGE_LIMIT) {
+        LOG_ERROR0("ELF: segment outside process image range\n");
+        return -1;
+    }
     return 0;
 }
 
@@ -193,6 +197,11 @@ static int elf_validate_image(const void* image, size_t image_size,
 
     if (load_segments == 0 || !executable_entry) {
         LOG_ERROR0("ELF: no loadable executable entry\n");
+        return -1;
+    }
+    if (brk_base > UINTPTR_MAX - USER_DEFAULT_BRK_RESERVE
+        || brk_base + USER_DEFAULT_BRK_RESERVE > USER_SHM_BASE - USER_PAGE_SIZE) {
+        LOG_ERROR0("ELF: default heap reservation exceeds image arena\n");
         return -1;
     }
     result->entry_point = entry;

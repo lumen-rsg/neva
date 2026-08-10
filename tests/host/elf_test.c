@@ -261,6 +261,9 @@ int main(void) {
     REJECT_CASE("reserved SHM range",
                 ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[1].p_vaddr
                     = USER_SHM_BASE);
+    REJECT_CASE("above image limit",
+                ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[1].p_vaddr
+                    = USER_IMAGE_LIMIT);
     REJECT_CASE("overlapping pages",
                 ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[1].p_vaddr
                     = USER_CODE_BASE);

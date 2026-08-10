@@ -233,7 +233,7 @@ static int setup_user_thread(NevaThread* t, uintptr_t entry_point,
     for (size_t i = 0; i < sizeof(TrapFrame); i++) p[i] = 0;
 
     frame->elr_el1 = entry_point;                       // Entry from ELF
-    frame->sp_el0 = USER_STACK_BASE + (16 * MMU_PAGE_SIZE);  // Stack top (64 KB, grows down)
+    frame->sp_el0 = USER_STACK_TOP;  // Stack top (64 KB, grows down)
     frame->spsr_el1 = 0x340;                            // EL0t, IRQ unmasked
     frame->lr = USER_TRAMPOLINE_BASE;                   // On ret → EXIT syscall
     frame->x[0] = (uint64_t)actual_argc;                // argc

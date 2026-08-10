@@ -7,6 +7,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "neva_abi.h"
 
 // ============================================================================
 // Page Table Constants
@@ -51,6 +52,9 @@
 #define PTE_BACKING_SHM      (2ULL << PTE_BACKING_SHIFT)
 #define PTE_BACKING_IPC      (3ULL << PTE_BACKING_SHIFT)
 #define PTE_BACKING_DEVICE   (4ULL << PTE_BACKING_SHIFT)
+#define PTE_BACKING_VM_OBJECT (5ULL << PTE_BACKING_SHIFT)
+#define PTE_SW_COW            (1ULL << 58)
+#define PTE_SOFTWARE_MASK     (PTE_BACKING_MASK | PTE_SW_COW)
 
 // Shareability attributes (bits [9:8])
 #define PTE_INNER_SH    (3ULL << 8)   // Inner Shareable
@@ -75,11 +79,17 @@
 #define PTE_KERNEL_RX       (PTE_VALID | PTE_AF | PTE_RO | PTE_INNER_SH | PTE_ATTR_NORMAL | PTE_UXN)
 #define PTE_KERNEL_RO       (PTE_VALID | PTE_AF | PTE_RO | PTE_INNER_SH | PTE_ATTR_NORMAL | PTE_PXN | PTE_UXN)
 #define PTE_DEVICE          (PTE_VALID | PTE_AF | PTE_INNER_SH | PTE_ATTR_DEVICE | PTE_PXN | PTE_UXN)
-#define PTE_USER_RW         (PTE_VALID | PTE_AF | PTE_USER | PTE_INNER_SH | PTE_ATTR_NORMAL | PTE_PXN | PTE_UXN)
-#define PTE_USER_RO         (PTE_VALID | PTE_AF | PTE_USER | PTE_RO | PTE_INNER_SH | PTE_ATTR_NORMAL | PTE_PXN | PTE_UXN)
-#define PTE_USER_RX         (PTE_VALID | PTE_AF | PTE_USER | PTE_RO | PTE_INNER_SH | PTE_ATTR_NORMAL | PTE_PXN)
+#define PTE_USER_RW \
+    (PTE_VALID | PTE_AF | PTE_NG | PTE_USER | PTE_INNER_SH | PTE_ATTR_NORMAL \
+     | PTE_PXN | PTE_UXN)
+#define PTE_USER_RO \
+    (PTE_VALID | PTE_AF | PTE_NG | PTE_USER | PTE_RO | PTE_INNER_SH \
+     | PTE_ATTR_NORMAL | PTE_PXN | PTE_UXN)
+#define PTE_USER_RX \
+    (PTE_VALID | PTE_AF | PTE_NG | PTE_USER | PTE_RO | PTE_INNER_SH \
+     | PTE_ATTR_NORMAL | PTE_PXN)
 // PTE_USER_EXEC maps RWX — do not use for code pages. Use PTE_USER_RX instead.
-#define PTE_USER_EXEC       (PTE_VALID | PTE_AF | PTE_USER | PTE_INNER_SH | PTE_ATTR_NORMAL)
+#define PTE_USER_EXEC       (PTE_VALID | PTE_AF | PTE_NG | PTE_USER | PTE_INNER_SH | PTE_ATTR_NORMAL)
 
 // User mapping kinds. Callers allocating a private PMM frame transfer its
 // ownership to the address space with PRIVATE. External owners use the
@@ -91,6 +101,20 @@
 #define PTE_USER_SHM_RO     (PTE_USER_RO | PTE_BACKING_SHM)
 #define PTE_USER_IPC_RW     (PTE_USER_RW | PTE_BACKING_IPC)
 #define PTE_USER_DEVICE_RW  (PTE_USER_RW | PTE_BACKING_DEVICE)
+
+#define PTE_OUTPUT_ADDRESS_MASK 0x0000FFFFFFFFF000ULL
+#define PTE_HARDWARE_LEAF_MASK (PTE_VALID | PTE_AF | PTE_NG | PTE_PXN | PTE_UXN | \
+                                PTE_INNER_SH | PTE_OUTER_SH | PTE_RO | PTE_USER | \
+                                (7ULL << 2))
+
+_Static_assert((PTE_SOFTWARE_MASK & PTE_OUTPUT_ADDRESS_MASK) == 0,
+               "PTE software bits overlap the output address");
+_Static_assert((PTE_SOFTWARE_MASK & PTE_HARDWARE_LEAF_MASK) == 0,
+               "PTE software bits overlap hardware leaf attributes");
+_Static_assert((PTE_USER_PRIVATE_RW & PTE_NG) != 0
+               && (PTE_USER_PRIVATE_RO & PTE_NG) != 0
+               && (PTE_USER_PRIVATE_RX & PTE_NG) != 0,
+               "all EL0 PTE templates must be non-global");
 
 // ============================================================================
 // Address Space
@@ -174,8 +198,8 @@ int mmu_identity_map(AddressSpace* as, uintptr_t start, uintptr_t end, uint64_t 
 // ============================================================================
 
 void mmu_tlb_invalidate_all(void);
-void mmu_tlb_invalidate_page(uintptr_t vaddr);
-void mmu_tlb_invalidate_asid(uint64_t asid);
+void mmu_tlb_invalidate_page(AddressSpace* as, uintptr_t vaddr);
+void mmu_tlb_invalidate_address_space(AddressSpace* as);
 
 // ============================================================================
 // Hardware Control
@@ -201,10 +225,38 @@ int mmu_copy_kernel_mapping(AddressSpace* dest);
 // User Process Memory Layout
 // ============================================================================
 
-#define USER_CODE_BASE       0x0000000000010000ULL   // User code entry point (1 page)
-#define USER_STACK_BASE      0x000000007F000000ULL   // User stack (1 page, grows down)
-#define USER_TRAMPOLINE_BASE 0x0000000007E00000ULL   // Exit trampoline page
-#define USER_ARGV_BASE       0x0000000007D80000ULL   // Argv data page
-#define USER_IPCBUF_BASE     0x0000000007C80000ULL   // IPC buffer receive window (1 page)
-#define USER_SHM_BASE        0x0000000004000000ULL   // Shared memory mapping region (up to ~60 MB)
-#define USER_SIGTRAMP_BASE   0x0000000007D00000ULL   // Signal return trampoline page
+_Static_assert(USER_PAGE_SIZE == MMU_PAGE_SIZE, "public and MMU page sizes differ");
+_Static_assert((USER_CODE_BASE % USER_PAGE_SIZE) == 0
+               && (USER_IMAGE_LIMIT % USER_PAGE_SIZE) == 0
+               && (USER_SHM_BASE % USER_PAGE_SIZE) == 0
+               && (USER_SHM_TOP % USER_PAGE_SIZE) == 0
+               && (USER_IPCBUF_BASE % USER_PAGE_SIZE) == 0
+               && (USER_SIGTRAMP_BASE % USER_PAGE_SIZE) == 0
+               && (USER_ARGV_BASE % USER_PAGE_SIZE) == 0
+               && (USER_TRAMPOLINE_BASE % USER_PAGE_SIZE) == 0
+               && (USER_MMAP_BASE % USER_PAGE_SIZE) == 0
+               && (USER_MMAP_TOP % USER_PAGE_SIZE) == 0
+               && (USER_STACK_GUARD_BASE % USER_PAGE_SIZE) == 0
+               && (USER_STACK_BASE % USER_PAGE_SIZE) == 0
+               && (USER_STACK_TOP % USER_PAGE_SIZE) == 0,
+               "Item C user layout must be page aligned");
+_Static_assert(USER_CODE_BASE < USER_IMAGE_LIMIT
+               && USER_IMAGE_LIMIT < USER_SHM_BASE
+               && USER_SHM_BASE < USER_SHM_TOP
+               && USER_SHM_TOP == USER_IPCBUF_BASE
+               && USER_IPCBUF_BASE < USER_SIGTRAMP_BASE
+               && USER_SIGTRAMP_BASE < USER_ARGV_BASE
+               && USER_ARGV_BASE < USER_TRAMPOLINE_BASE
+               && USER_TRAMPOLINE_BASE < USER_MMAP_BASE
+               && USER_MMAP_BASE < USER_MMAP_TOP
+               && USER_MMAP_TOP < USER_STACK_GUARD_BASE
+               && USER_STACK_GUARD_BASE < USER_STACK_BASE
+               && USER_STACK_BASE < USER_STACK_TOP
+               && USER_STACK_TOP <= MMU_USER_VA_TOP,
+               "Item C user layout ordering changed");
+_Static_assert(USER_STACK_BASE - USER_STACK_GUARD_BASE == USER_PAGE_SIZE,
+               "stack guard must be one page");
+_Static_assert(USER_STACK_TOP - USER_STACK_BASE == 16 * USER_PAGE_SIZE,
+               "user stack must be 64 KiB");
+_Static_assert(USER_STACK_TOP == 0x40000000ULL,
+               "user stack must end below the QEMU RAM aperture");

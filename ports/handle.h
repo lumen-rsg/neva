@@ -4,23 +4,14 @@
 
 #pragma once
 #include <stdint.h>
+#include "neva_abi.h"
 #include "object.h"
 
 // A handle is an opaque integer representing an object in the kernel.
 typedef uint32_t neva_handle_t;
 
-#define NEVA_INVALID_HANDLE 0
-
 // Per-process handle table size
 #define PROCESS_MAX_HANDLES 32
-
-// Capability rights for handle entries
-#define HANDLE_RIGHT_READ     (1U << 0)
-#define HANDLE_RIGHT_WRITE    (1U << 1)
-#define HANDLE_RIGHT_RPC      (1U << 2)
-#define HANDLE_RIGHT_TRANSFER (1U << 3)
-#define HANDLE_RIGHT_ALL      (HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | \
-                               HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER)
 
 // Per-process handle table entry
 typedef struct {

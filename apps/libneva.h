@@ -7,56 +7,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
-
-// Syscall numbers
-#define SYS_RPC    1
-#define SYS_YIELD  2
-#define SYS_SPAWN  3
-#define SYS_EXIT   4
-#define SYS_GETPID 5
-#define SYS_WAIT   6
-#define SYS_SBRK   7
-#define SYS_IPC_CALL  8
-#define SYS_IPC_RECV  9
-#define SYS_IPC_REPLY 10
-#define SYS_NS_REGISTER 11
-#define SYS_NS_LOOKUP   12
-#define SYS_SLEEP       13
-#define SYS_SIGACTION   14
-#define SYS_SIGRETURN   15
-#define SYS_KILL        16
-#define SYS_FORK        17
-#define SYS_EXEC        18
-#define SYS_IPC_ASYNC_CALL 19
-#define SYS_IPC_WAIT    20
-#define SYS_REVOKE      21
-#define SYS_IPC_POLL    22
-#define SYS_GETUID      23
-#define SYS_GETGID      24
-#define SYS_SETUID      25
-#define SYS_SETGID      26
-#define SYS_GETEUID     27
-#define SYS_GETEGID     28
-#define SYS_SETEUID     29
-#define SYS_SETEGID     30
-#define SYS_GETGROUPS   31
-#define SYS_SETGROUPS   32
-#define SYS_SHM_CREATE  33
-#define SYS_SHM_MAP     34
-#define SYS_SHM_UNMAP   35
-#define SYS_CREATE_IPC_CONSOLE  36
-#define SYS_SPAWN_WITH_CONSOLE  37
-#define SYS_HANDLE_CLOSE        38
-#define SYS_IPC_ENDPOINT_CREATE 39
-#define SYS_CREDENTIAL_MINT     40
-#define SYS_CREDENTIAL_APPLY    41
-
-#define HANDLE_RIGHT_READ       (1U << 0)
-#define HANDLE_RIGHT_WRITE      (1U << 1)
-#define HANDLE_RIGHT_RPC        (1U << 2)
-#define HANDLE_RIGHT_TRANSFER   (1U << 3)
-#define HANDLE_RIGHT_ALL        (HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | \
-                                 HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER)
+#include "neva_abi.h"
 
 // ============================================================================
 // RPC Method Numbers (mirrored from kernel port headers)
@@ -392,9 +343,6 @@ typedef struct {
     uint32_t handle;  // Transferred handle (0 = none)
     uint32_t buf_len; // Data buffer length (0 = none)
 } IpcMessage;
-
-// Fixed virtual address where received IPC buffer data is mapped
-#define USER_IPCBUF_BASE 0x0000000007C80000ULL
 
 // IPC: Receive a message. Blocks until a sender calls IPC_CALL to us.
 // Fills in the IpcMessage and returns 0 on success.

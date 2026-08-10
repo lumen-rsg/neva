@@ -6,6 +6,9 @@
 
 #define MAX_CHILDREN 40
 #define FAILURE_ATTEMPTS 8
+#define STABLE_ROUNDS 4
+#define STABLE_LIMIT 128
+#define YIELDS_PER_ROUND 64
 
 static int read_memory_info(uint64_t info[4]) {
     return sys_rpc(3, SYSTEM_RPC_MEM_INFO, (uint64_t)(uintptr_t)info,
@@ -17,6 +20,29 @@ static void fail(const char* reason) {
     neva_print(reason);
     neva_println(")");
     sys_exit(1);
+}
+
+static int read_stable_memory_info(uint64_t stable[4]) {
+    uint64_t previous[4];
+    uint64_t current[4];
+    if (read_memory_info(previous) < 0) return -1;
+
+    int stable_rounds = 0;
+    for (int round = 0; round < STABLE_LIMIT; round++) {
+        for (int i = 0; i < YIELDS_PER_ROUND; i++) sys_yield();
+        if (read_memory_info(current) < 0) return -1;
+        if (current[0] == previous[0] && current[2] == previous[2]) {
+            stable_rounds++;
+        } else {
+            stable_rounds = 0;
+        }
+        for (int i = 0; i < 4; i++) previous[i] = current[i];
+        if (stable_rounds == STABLE_ROUNDS) {
+            for (int i = 0; i < 4; i++) stable[i] = current[i];
+            return 0;
+        }
+    }
+    return -1;
 }
 
 void main(void) {
@@ -50,7 +76,7 @@ void main(void) {
 
     uint64_t before[4];
     uint64_t after[4];
-    if (read_memory_info(before) < 0) fail("meminfo before");
+    if (read_stable_memory_info(before) < 0) fail("meminfo before");
 
     for (int i = 0; i < FAILURE_ATTEMPTS; i++) {
         if (sys_spawn_argv("true", "true", 4) != (uint64_t)-1) {
