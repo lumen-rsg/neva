@@ -160,8 +160,8 @@ static int test_mmap_validation_and_selection(void) {
                      "shared anonymous mmap is explicitly unsupported");
     failed += expect(vm_mmap_validate(USER_PAGE_SIZE, VM_PROT_NONE,
                                       private_flags, NEVA_INVALID_HANDLE, 0,
-                                      &rounded) == NEVA_STATUS_NOT_SUPPORTED,
-                     "PROT_NONE waits for retained-frame page state");
+                                      &rounded) == NEVA_STATUS_OK,
+                     "PROT_NONE uses retained-frame page state");
     failed += expect(vm_mmap_validate(USER_PAGE_SIZE, VM_PROT_READ,
                                       private_flags, 9, 0, &rounded)
                          == NEVA_STATUS_INVALID_ARGUMENT,
@@ -392,6 +392,17 @@ static int test_pool_exhaustion_rollback(void) {
                      && maps[0].head->start == TEST_PAGE(0)
                      && maps[0].head->end == TEST_PAGE(4),
                      "failed split is byte-for-byte unchanged");
+    VmAreaProtection protection = { 0 };
+    failed += expect(vm_area_protect_prepare(
+                         &maps[0], TEST_PAGE(1), TEST_PAGE(3), VM_PROT_READ,
+                         &protection) == NEVA_STATUS_NO_MEMORY,
+                     "protection split fails when pool is full");
+    failed += expect(maps[0].area_count == 1
+                     && maps[0].head->start == TEST_PAGE(0)
+                     && maps[0].head->end == TEST_PAGE(4)
+                     && maps[0].head->prot
+                         == (VM_PROT_READ | VM_PROT_WRITE),
+                     "failed protection split leaves map unchanged");
 
     for (size_t i = 0; i < 17; i++) vm_area_map_destroy(&maps[i]);
     failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
@@ -539,6 +550,100 @@ static int test_owned_remove_and_fork_clone(void) {
     return failed;
 }
 
+static int test_protect_and_retained_transactions(void) {
+    vm_area_pool_init();
+    VmAreaMap map;
+    vm_area_map_init(&map);
+    VmAreaSpec area = anonymous_area(TEST_PAGE(0), TEST_PAGE(4), 77);
+    int failed = 0;
+    failed += expect(vm_area_insert(&map, &area) == NEVA_STATUS_OK,
+                     "insert protection source");
+
+    size_t before_prepare = vm_area_pool_available();
+    VmAreaProtection protection = { 0 };
+    failed += expect(vm_area_protect_prepare(
+                         &map, TEST_PAGE(1), TEST_PAGE(3), VM_PROT_READ,
+                         &protection) == NEVA_STATUS_OK,
+                     "prepare two-sided protection split");
+    failed += expect(map.area_count == 1
+                     && vm_area_pool_available() + 2 == before_prepare,
+                     "protection prepare reserves both split nodes");
+    vm_area_protect_cancel(&protection);
+    failed += expect(map.area_count == 1
+                     && vm_area_pool_available() == before_prepare,
+                     "protection cancel restores metadata pool");
+
+    failed += expect(vm_area_protect_prepare(
+                         &map, TEST_PAGE(1), TEST_PAGE(3), VM_PROT_READ,
+                         &protection) == NEVA_STATUS_OK,
+                     "prepare protection commit");
+    vm_area_protect_commit(&protection);
+    failed += expect(map.area_count == 3
+                     && map.head->prot == (VM_PROT_READ | VM_PROT_WRITE)
+                     && map.head->next->prot == VM_PROT_READ
+                     && map.head->next->next->prot
+                         == (VM_PROT_READ | VM_PROT_WRITE),
+                     "protection commit splits and changes only target");
+    failed += expect(vm_area_protect_prepare(
+                         &map, TEST_PAGE(0), TEST_PAGE(4),
+                         VM_PROT_READ | VM_PROT_WRITE, &protection)
+                         == NEVA_STATUS_OK,
+                     "prepare whole-range protection restore");
+    vm_area_protect_commit(&protection);
+    failed += expect(map.area_count == 1
+                     && map.head->prot == (VM_PROT_READ | VM_PROT_WRITE),
+                     "protection restore coalesces matching splits");
+    failed += expect(vm_area_protect_prepare(
+                         &map, TEST_PAGE(4), TEST_PAGE(5), VM_PROT_READ,
+                         &protection) == NEVA_STATUS_NOT_FOUND,
+                     "protection rejects holes");
+
+    VmRetainedReservation retained = { 0 };
+    size_t retained_before = vm_retained_pool_available();
+    failed += expect(vm_retained_reserve(3, &retained) == NEVA_STATUS_OK
+                     && retained.count == 3
+                     && vm_retained_pool_available() + 3 == retained_before,
+                     "reserve retained-page metadata transactionally");
+    VmAddressState state;
+    vm_address_state_init(&state);
+    failed += expect(vm_retained_publish(&state, &retained,
+                                         TEST_PAGE(2), 0x42000000)
+                         == NEVA_STATUS_OK
+                     && vm_retained_publish(&state, &retained,
+                                            TEST_PAGE(0), 0x41000000)
+                         == NEVA_STATUS_OK,
+                     "publish retained pages in sorted order");
+    failed += expect(vm_retained_find(&state, TEST_PAGE(0)) == 0x41000000
+                     && vm_retained_find(&state, TEST_PAGE(2)) == 0x42000000,
+                     "find retained physical ownership");
+    failed += expect(vm_retained_take(&state, TEST_PAGE(0)) == 0x41000000
+                     && vm_retained_find(&state, TEST_PAGE(0)) == 0,
+                     "take retained page transfers ownership");
+    failed += expect(vm_retained_take(&state, TEST_PAGE(2)) == 0x42000000,
+                     "take second retained page");
+    vm_retained_cancel(&retained);
+    failed += expect(vm_retained_pool_available() == retained_before,
+                     "retained transaction returns every metadata node");
+
+    size_t retained_capacity = vm_retained_pool_available();
+    VmRetainedReservation exhausted = { 0 };
+    VmRetainedReservation rejected = { 0 };
+    failed += expect(vm_retained_reserve(retained_capacity, &exhausted)
+                         == NEVA_STATUS_OK
+                     && vm_retained_pool_available() == 0,
+                     "exhaust retained metadata pool exactly");
+    failed += expect(vm_retained_reserve(1, &rejected)
+                         == NEVA_STATUS_NO_MEMORY
+                     && rejected.nodes == NULL && rejected.count == 0,
+                     "retained metadata exhaustion rolls back reservation");
+    vm_retained_cancel(&exhausted);
+    failed += expect(vm_retained_pool_available() == retained_capacity,
+                     "retained exhaustion returns every node");
+
+    vm_area_map_destroy(&map);
+    return failed;
+}
+
 static int test_fork_clone_pool_rollback(void) {
     vm_area_pool_init();
     VmAreaMap source;
@@ -639,6 +744,7 @@ int main(void) {
     failed += test_pool_exhaustion_rollback();
     failed += test_address_state_lifetime();
     failed += test_owned_remove_and_fork_clone();
+    failed += test_protect_and_retained_transactions();
     failed += test_fork_clone_pool_rollback();
     failed += test_randomized_reference_model();
     if (failed == 0) puts("vm_test: PASS");

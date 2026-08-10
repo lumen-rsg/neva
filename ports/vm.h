@@ -38,6 +38,7 @@ typedef enum {
 } VmAreaAttributes;
 
 typedef struct VmArea VmArea;
+typedef struct VmRetainedPage VmRetainedPage;
 
 struct VmArea {
     uintptr_t start;
@@ -52,6 +53,12 @@ struct VmArea {
     void* accounting;
     uint64_t owner_id;
     VmArea* next;
+};
+
+struct VmRetainedPage {
+    uintptr_t virtual_address;
+    uintptr_t physical_address;
+    VmRetainedPage* next;
 };
 
 typedef struct {
@@ -82,6 +89,19 @@ typedef struct {
     VmArea* split_node;
 } VmAreaRemoval;
 
+typedef struct {
+    VmAreaMap* map;
+    uintptr_t start;
+    uintptr_t end;
+    VmProt prot;
+    VmArea* split_nodes;
+} VmAreaProtection;
+
+typedef struct {
+    VmRetainedPage* nodes;
+    size_t count;
+} VmRetainedReservation;
+
 // The high bit closes the address space to new pins. The remaining bits hold
 // the owner reference plus temporary operation pins. A dedicated lifetime lock
 // makes pin acquisition and destruction exclusion one state transition without
@@ -91,6 +111,7 @@ typedef struct {
 
 typedef struct {
     VmAreaMap areas;
+    VmRetainedPage* retained_pages;
     SpinLock lock;
     SpinLock lifetime_lock;
     volatile uint32_t lifetime_state;
@@ -113,6 +134,7 @@ typedef enum {
 // callers must not reset the pool while any VmAreaMap is live.
 void vm_area_pool_init(void);
 size_t vm_area_pool_available(void);
+size_t vm_retained_pool_available(void);
 
 void vm_area_map_init(VmAreaMap* map);
 void vm_area_map_destroy(VmAreaMap* map);
@@ -162,6 +184,23 @@ NevaStatus vm_area_remove_owned(VmAreaMap* map, uintptr_t start, uintptr_t end,
 NevaStatus vm_area_clone_inheritable(VmAreaMap* destination,
                                      const VmAreaMap* source);
 const VmArea* vm_area_find(const VmAreaMap* map, uintptr_t address);
+
+NevaStatus vm_area_protect_prepare(VmAreaMap* map, uintptr_t start,
+                                   uintptr_t end, VmProt prot,
+                                   VmAreaProtection* protection);
+void vm_area_protect_commit(VmAreaProtection* protection);
+void vm_area_protect_cancel(VmAreaProtection* protection);
+
+NevaStatus vm_retained_reserve(size_t count,
+                               VmRetainedReservation* reservation);
+void vm_retained_cancel(VmRetainedReservation* reservation);
+NevaStatus vm_retained_publish(VmAddressState* state,
+                               VmRetainedReservation* reservation,
+                               uintptr_t virtual_address,
+                               uintptr_t physical_address);
+uintptr_t vm_retained_find(const VmAddressState* state,
+                           uintptr_t virtual_address);
+uintptr_t vm_retained_take(VmAddressState* state, uintptr_t virtual_address);
 
 // Returns zero only when ordering, interval, count, and semantic invariants hold.
 int vm_area_check_invariants(const VmAreaMap* map);

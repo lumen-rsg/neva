@@ -166,6 +166,16 @@ int mmu_remap_page(AddressSpace* as, uintptr_t vaddr, uint64_t flags);
 // physical address that was mapped, or 0 when no mapping existed.
 uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr);
 
+// Preallocates every page-table level needed by a user range without
+// publishing leaf descriptors. Rollback callers prune empty levels.
+int mmu_prepare_user_tables(AddressSpace* as, uintptr_t start, uintptr_t end);
+
+// Transfers one private mapping between a valid user PTE and retained VM side
+// metadata. Neither operation changes the frame's owner reference.
+uintptr_t mmu_hide_private_page(AddressSpace* as, uintptr_t vaddr);
+int mmu_restore_private_page(AddressSpace* as, uintptr_t vaddr,
+                             uintptr_t paddr, uint64_t flags);
+
 // Releases empty private page-table levels left by a rolled-back or removed
 // user range. The caller holds the address-space VM lock.
 void mmu_prune_empty_user_tables(AddressSpace* as, uintptr_t start,

@@ -96,9 +96,10 @@ static void run_mmap_checks(void) {
         fail("colliding hint fallback");
     }
 
-    if (sys_mmap_raw(NULL, USER_PAGE_SIZE, VM_PROT_NONE, flags, 0, 0)
-            != NEVA_STATUS_NOT_SUPPORTED) {
-        fail("PROT_NONE deferral");
+    void* inaccessible = sys_mmap(
+        NULL, USER_PAGE_SIZE, VM_PROT_NONE, flags, 0, 0);
+    if ((uintptr_t)inaccessible != USER_MMAP_TOP - 5 * USER_PAGE_SIZE) {
+        fail("PROT_NONE mapping");
     }
 
     int64_t child = sys_fork();

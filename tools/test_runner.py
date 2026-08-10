@@ -46,6 +46,10 @@ MUNMAP_EXPECTED = [b'MUNMAP_TEST: PASS']
 if SMP > 1:
     MUNMAP_EXPECTED.append(b'MUNMAP_TEST: MIGRATION PASS')
 
+MPROTECT_EXPECTED = [b'MPROTECT_TEST: PASS']
+if SMP > 1:
+    MPROTECT_EXPECTED.append(b'MPROTECT_TEST: MIGRATION PASS')
+
 
 def qemu_command(media_dir):
     return [
@@ -151,6 +155,10 @@ TESTS = [
     # C1: transactional split/remap, holes, exact frame release, and
     # ASID-scoped stale-TLB removal after per-process CPU migration.
     ('test_munmap', MUNMAP_EXPECTED, 'transactional_munmap'),
+
+    # C1: retained PROT_NONE frames, atomic VMA permission splits, fork,
+    # DONTFORK, and ASID-scoped stale-permission removal after migration.
+    ('test_mprotect', MPROTECT_EXPECTED, 'transactional_mprotect'),
 
     # P0.3: externally owned pages and IPC receive windows have exact lifetime.
     ('test_page_ownership', [b'PAGE_OWNERSHIP_TEST: PASS'], 'page_ownership'),

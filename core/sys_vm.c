@@ -26,9 +26,19 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
     if (status != NEVA_STATUS_OK) return status;
     if (!current || !current->address_space) return NEVA_STATUS_ACCESS_DENIED;
 
+    VmRetainedReservation retained = { 0 };
+    if (prot == VM_PROT_NONE) {
+        status = vm_retained_reserve(rounded_length / USER_PAGE_SIZE,
+                                     &retained);
+        if (status != NEVA_STATUS_OK) return status;
+    }
+
     AddressSpace* as = current->address_space;
     status = vm_address_pin(&as->vm);
-    if (status != NEVA_STATUS_OK) return status;
+    if (status != NEVA_STATUS_OK) {
+        vm_retained_cancel(&retained);
+        return status;
+    }
 
     uint64_t irq_state = vm_address_lock(&as->vm);
     uintptr_t start = 0;
@@ -50,6 +60,11 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
     if (status != NEVA_STATUS_OK) goto out;
 
     uintptr_t mapped_end = start;
+    if (prot == VM_PROT_NONE
+        && mmu_prepare_user_tables(as, start, area.end) < 0) {
+        status = NEVA_STATUS_NO_MEMORY;
+        goto rollback;
+    }
     for (uintptr_t va = start; va < area.end; va += USER_PAGE_SIZE) {
         uintptr_t physical = pmm_alloc_page();
         if (physical == 0) {
@@ -57,6 +72,16 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
             goto rollback;
         }
         zero_page(physical);
+        if (prot == VM_PROT_NONE) {
+            if (vm_retained_publish(&as->vm, &retained, va, physical)
+                != NEVA_STATUS_OK) {
+                pmm_free_page(physical);
+                status = NEVA_STATUS_FAULT;
+                goto rollback;
+            }
+            mapped_end = va + USER_PAGE_SIZE;
+            continue;
+        }
         if (mmu_map_page(as, va, physical, anonymous_pte_flags(prot)) < 0) {
             pmm_free_page(physical);
             status = NEVA_STATUS_NO_MEMORY;
@@ -67,11 +92,14 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
 
     vm_address_unlock(&as->vm, irq_state);
     vm_address_unpin(&as->vm);
+    vm_retained_cancel(&retained);
     return (int64_t)start;
 
 rollback:
     for (uintptr_t va = start; va < mapped_end; va += USER_PAGE_SIZE) {
-        (void)mmu_unmap_page(as, va);
+        uintptr_t physical = vm_retained_take(&as->vm, va);
+        if (physical != 0) pmm_free_page(physical);
+        else (void)mmu_unmap_page(as, va);
     }
     (void)vm_area_remove(&as->vm.areas, start, area.end);
     mmu_prune_empty_user_tables(as, start, area.end);
@@ -79,6 +107,7 @@ rollback:
 out:
     vm_address_unlock(&as->vm, irq_state);
     vm_address_unpin(&as->vm);
+    vm_retained_cancel(&retained);
     return status;
 }
 
@@ -106,7 +135,9 @@ NevaStatus sys_vm_munmap(NevaThread* current, uintptr_t address, size_t length) 
         uintptr_t unmap_end = area->end < end ? area->end : end;
         for (uintptr_t va = unmap_start; va < unmap_end;
              va += USER_PAGE_SIZE) {
-            (void)mmu_unmap_page(as, va);
+            uintptr_t physical = vm_retained_take(&as->vm, va);
+            if (physical != 0) pmm_free_page(physical);
+            else (void)mmu_unmap_page(as, va);
         }
     }
     vm_area_remove_commit(&removal);
@@ -120,11 +151,74 @@ out:
 
 NevaStatus sys_vm_mprotect(NevaThread* current, uintptr_t address,
                            size_t length, VmProt prot) {
-    (void)current;
-    (void)address;
-    (void)length;
-    (void)prot;
-    return NEVA_STATUS_NOT_SUPPORTED;
+    uintptr_t end = 0;
+    NevaStatus status = vm_mmap_arena_range(address, length, &end);
+    if (status != NEVA_STATUS_OK) return status;
+
+    uint32_t prot_value = (uint32_t)prot;
+    if ((prot_value & ~VM_PROT_MASK) != 0
+        || ((prot_value & VM_PROT_WRITE) != 0
+            && (prot_value & VM_PROT_READ) == 0)
+        || ((prot_value & VM_PROT_EXEC) != 0
+            && (prot_value & VM_PROT_READ) == 0)) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if ((prot_value & (VM_PROT_WRITE | VM_PROT_EXEC))
+        == (VM_PROT_WRITE | VM_PROT_EXEC)) {
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+    if (!current || !current->address_space) return NEVA_STATUS_ACCESS_DENIED;
+
+    AddressSpace* as = current->address_space;
+    status = vm_address_pin(&as->vm);
+    if (status != NEVA_STATUS_OK) return status;
+
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    VmAreaProtection protection = { 0 };
+    VmRetainedReservation retained = { 0 };
+    status = vm_area_protect_prepare(&as->vm.areas, address, end, prot,
+                                     &protection);
+    if (status != NEVA_STATUS_OK) goto out;
+
+    size_t retain_count = 0;
+    for (uintptr_t va = address; va < end; va += USER_PAGE_SIZE) {
+        uintptr_t hidden = vm_retained_find(&as->vm, va);
+        uintptr_t visible = mmu_get_physical(as, va);
+        if ((hidden == 0) == (visible == 0)) {
+            status = NEVA_STATUS_FAULT;
+            goto cancel_protection;
+        }
+        if (prot == VM_PROT_NONE && hidden == 0) retain_count++;
+    }
+    status = vm_retained_reserve(retain_count, &retained);
+    if (status != NEVA_STATUS_OK) goto cancel_protection;
+
+    vm_area_protect_commit(&protection);
+    for (uintptr_t va = address; va < end; va += USER_PAGE_SIZE) {
+        uintptr_t hidden = vm_retained_find(&as->vm, va);
+        if (prot == VM_PROT_NONE) {
+            if (hidden != 0) continue;
+            uintptr_t physical = mmu_hide_private_page(as, va);
+            (void)vm_retained_publish(&as->vm, &retained, va, physical);
+        } else if (hidden != 0) {
+            (void)mmu_restore_private_page(as, va, hidden,
+                                           anonymous_pte_flags(prot));
+            (void)vm_retained_take(&as->vm, va);
+        } else {
+            (void)mmu_remap_page(as, va, anonymous_pte_flags(prot));
+        }
+    }
+    vm_retained_cancel(&retained);
+    goto out;
+
+cancel_protection:
+    vm_area_protect_cancel(&protection);
+    vm_retained_cancel(&retained);
+
+out:
+    vm_address_unlock(&as->vm, irq_state);
+    vm_address_unpin(&as->vm);
+    return status;
 }
 
 uint64_t sys_vm_sbrk(NevaThread* current, int64_t increment) {

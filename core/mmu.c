@@ -306,6 +306,46 @@ uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr) {
     return paddr;
 }
 
+int mmu_prepare_user_tables(AddressSpace* as, uintptr_t start, uintptr_t end) {
+    if (!as || !as->pgd || start >= end || end > USER_STACK_TOP) return -1;
+    uintptr_t va = start;
+    while (va < end) {
+        if (!walk_table(as->pgd, va, 1)) return -1;
+        uintptr_t next = ((va >> MMU_PMD_SHIFT) + 1) << MMU_PMD_SHIFT;
+        if (next <= va) return -1;
+        va = next < end ? next : end;
+    }
+    return 0;
+}
+
+uintptr_t mmu_hide_private_page(AddressSpace* as, uintptr_t vaddr) {
+    if (!as || !as->pgd) return 0;
+    uint64_t* pte = walk_table(as->pgd, vaddr, 0);
+    if (!pte || !(*pte & PTE_VALID)
+        || (*pte & PTE_BACKING_MASK) != PTE_BACKING_PRIVATE) {
+        return 0;
+    }
+    uintptr_t paddr = pte_to_paddr(*pte);
+    *pte = 0;
+    mmu_tlb_invalidate_page(as, vaddr);
+    return paddr;
+}
+
+int mmu_restore_private_page(AddressSpace* as, uintptr_t vaddr,
+                             uintptr_t paddr, uint64_t flags) {
+    if (!as || !as->pgd || (flags & PTE_BACKING_MASK) != PTE_BACKING_PRIVATE
+        || !user_mapping_matches_area(as, vaddr, flags)) {
+        return -1;
+    }
+    uint64_t* pte = walk_table(as->pgd, vaddr, 0);
+    if (!pte || *pte != 0) return -1;
+    *pte = make_page_entry(paddr, flags);
+    // The inaccessible interval may have produced a cached translation fault.
+    // Complete an ASID-qualified invalidation before returning to EL0.
+    mmu_tlb_invalidate_page(as, vaddr);
+    return 0;
+}
+
 static int table_is_empty(const uint64_t* table) {
     for (int i = 0; i < MMU_PTE_PER_TABLE; i++) {
         if (table[i] != 0) return 0;
@@ -563,9 +603,47 @@ int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent) {
     uint64_t parent_irq_state = vm_address_lock(&parent->vm);
     uint64_t child_irq_state = vm_address_lock(&child->vm);
     int result = -1;
+    VmRetainedReservation retained = { 0 };
     if (vm_area_clone_inheritable(&child->vm.areas, &parent->vm.areas)
         != NEVA_STATUS_OK) {
         goto out;
+    }
+
+    size_t retained_count = 0;
+    for (const VmRetainedPage* page = parent->vm.retained_pages;
+         page; page = page->next) {
+        const VmArea* area = vm_area_find(&parent->vm.areas,
+                                          page->virtual_address);
+        if (area && (area->map_flags & VM_MAP_DONTFORK) == 0) {
+            retained_count++;
+        }
+    }
+    if (vm_retained_reserve(retained_count, &retained) != NEVA_STATUS_OK) {
+        goto out;
+    }
+    for (const VmRetainedPage* page = parent->vm.retained_pages;
+         page; page = page->next) {
+        const VmArea* area = vm_area_find(&parent->vm.areas,
+                                          page->virtual_address);
+        if (!area || (area->map_flags & VM_MAP_DONTFORK) != 0) continue;
+        uintptr_t copy = pmm_alloc_page();
+        if (copy == 0) goto out;
+        uint8_t* source = (uint8_t*)page->physical_address;
+        uint8_t* destination = (uint8_t*)copy;
+        for (size_t i = 0; i < MMU_PAGE_SIZE; i++) {
+            destination[i] = source[i];
+        }
+        if (mmu_prepare_user_tables(child, page->virtual_address,
+                                    page->virtual_address + MMU_PAGE_SIZE) < 0) {
+            pmm_free_page(copy);
+            goto out;
+        }
+        if (vm_retained_publish(&child->vm, &retained,
+                                page->virtual_address, copy)
+            != NEVA_STATUS_OK) {
+            pmm_free_page(copy);
+            goto out;
+        }
     }
 
     for (int pgd_i = 0; pgd_i < MMU_PTE_PER_TABLE; pgd_i++) {
@@ -597,6 +675,10 @@ int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent) {
                                       ((uintptr_t)pud_i << MMU_PUD_SHIFT) |
                                       ((uintptr_t)pmd_i << MMU_PMD_SHIFT) |
                                       ((uintptr_t)pte_i << MMU_PTE_SHIFT);
+                    const VmArea* area = vm_area_find(&parent->vm.areas, vaddr);
+                    if (!area || (area->map_flags & VM_MAP_DONTFORK) != 0) {
+                        continue;
+                    }
 
                     // Extract flags (everything except the physical address)
                     uint64_t flags = pte & ~0x0000FFFFFFFFF000ULL;
@@ -625,6 +707,7 @@ int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent) {
     result = 0;
 
 out:
+    vm_retained_cancel(&retained);
     vm_address_unlock(&child->vm, child_irq_state);
     vm_address_unlock(&parent->vm, parent_irq_state);
     vm_address_unpin(&child->vm);
@@ -686,6 +769,12 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
             pmm_free_page((uintptr_t)pud);
             as->pgd[pgd_i] = 0;
         }
+    }
+
+    while (as->vm.retained_pages) {
+        uintptr_t physical = vm_retained_take(
+            &as->vm, as->vm.retained_pages->virtual_address);
+        if (physical != 0) pmm_free_page(physical);
     }
 
 }
