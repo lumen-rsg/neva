@@ -439,6 +439,7 @@ AddressSpace* mmu_create_address_space(void) {
 
     AddressSpace* as = (AddressSpace*)kmalloc(sizeof(AddressSpace));
     if (!as) return NULL;
+    vm_address_state_init(&as->vm);
 
     as->regions = NULL;
     as->region_slot = UINT8_MAX;
@@ -454,6 +455,8 @@ AddressSpace* mmu_create_address_space(void) {
     spinlock_irq_restore(region_flags);
     if (!as->regions) {
         extern void kfree(void* ptr);
+        (void)vm_address_begin_destroy(&as->vm);
+        (void)vm_address_finish_destroy(&as->vm);
         kfree(as);
         return NULL;
     }
@@ -465,6 +468,8 @@ AddressSpace* mmu_create_address_space(void) {
         g_region_pool_used[as->region_slot] = 0;
         spinlock_release(&g_region_lock);
         spinlock_irq_restore(region_flags);
+        (void)vm_address_begin_destroy(&as->vm);
+        (void)vm_address_finish_destroy(&as->vm);
         kfree(as);
         return NULL;
     }
@@ -572,8 +577,13 @@ int mmu_copy_kernel_mapping(AddressSpace* dest) {
     return 0;
 }
 
-void mmu_destroy_address_space(AddressSpace* as) {
-    if (!as) return;
+NevaStatus mmu_destroy_address_space(AddressSpace* as) {
+    if (!as || as == &kernel_as) return NEVA_STATUS_INVALID_ARGUMENT;
+    NevaStatus status = vm_address_begin_destroy(&as->vm);
+    if (status != NEVA_STATUS_OK) return status;
+
+    // Destruction exclusion must precede both data-frame and page-table reuse.
+    mmu_destroy_user_mapping(as);
     if (as->pgd) {
         pmm_free_page((uintptr_t)as->pgd);
         as->pgd = NULL;
@@ -586,6 +596,7 @@ void mmu_destroy_address_space(AddressSpace* as) {
         as->region_slot = UINT8_MAX;
         as->regions = NULL;
     }
+    return vm_address_finish_destroy(&as->vm);
 }
 
 // ============================================================================
@@ -899,6 +910,7 @@ void mmu_init(uintptr_t ram_base, size_t ram_size) {
     kernel_as.region_count = 0;
     kernel_as.regions = NULL;
     kernel_as.region_slot = UINT8_MAX;
+    vm_address_state_init(&kernel_as.vm);
 
     // Map RAM writable and execute-never first, then grant execute only to text.
     // All permissions are final before the first EL0 address space is created.

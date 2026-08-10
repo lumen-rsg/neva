@@ -334,8 +334,8 @@ static int thread_handed_off_locked(const NevaThread* thread) {
     return 0;
 }
 
-static void release_thread_resources(NevaThread* thread) {
-    if (!thread || thread->resources_released) return;
+static int release_thread_resources(NevaThread* thread) {
+    if (!thread || thread->resources_released) return 0;
 
     // External mappings must be released while their address space still
     // exists. Neither path depends on a live capability handle.
@@ -345,12 +345,17 @@ static void release_thread_resources(NevaThread* thread) {
     process_handle_release_all(thread);
 
     AddressSpace* address_space = thread->address_space;
-    thread->address_space = NULL;
     if (address_space) {
-        mmu_destroy_user_mapping(address_space);
-        mmu_destroy_address_space(address_space);
-        kfree(address_space);
+        if (mmu_destroy_address_space(address_space) == NEVA_STATUS_OK) {
+            thread->address_space = NULL;
+            kfree(address_space);
+        } else {
+            // Retain the scheduler-owned pointer and retry on a later reap pass.
+            LOG_ERROR0("VM: reaper deferred by a live address-space pin\n");
+            return -1;
+        }
     }
+    return 0;
 }
 
 static void scheduler_reap_deferred(void) {
@@ -382,7 +387,13 @@ static void scheduler_reap_deferred(void) {
         spinlock_irq_restore(flags);
         if (!candidate) return;
 
-        if (needs_resource_release) release_thread_resources(candidate);
+        if (needs_resource_release && release_thread_resources(candidate) < 0) {
+            flags = spinlock_acquire_irqsave(&g_sched_lock);
+            candidate->lifecycle_refs--;
+            spinlock_release(&g_sched_lock);
+            spinlock_irq_restore(flags);
+            return;
+        }
 
         int free_thread = 0;
         flags = spinlock_acquire_irqsave(&g_sched_lock);

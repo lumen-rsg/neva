@@ -116,6 +116,88 @@ void vm_area_map_destroy(VmAreaMap* map) {
     map->area_count = 0;
 }
 
+void vm_address_state_init(VmAddressState* state) {
+    if (!state) return;
+    vm_area_map_init(&state->areas);
+    spinlock_init(&state->lock);
+    spinlock_init(&state->lifetime_lock);
+    state->lifetime_state = 1U;
+}
+
+NevaStatus vm_address_pin(VmAddressState* state) {
+    if (!state) return NEVA_STATUS_INVALID_ARGUMENT;
+
+    uint64_t irq_state = spinlock_acquire_irqsave(&state->lifetime_lock);
+    uint32_t refs = state->lifetime_state & VM_ADDRESS_REF_MASK;
+    NevaStatus status = NEVA_STATUS_OK;
+    if ((state->lifetime_state & VM_ADDRESS_DESTROYING) != 0 || refs == 0) {
+        status = NEVA_STATUS_NOT_FOUND;
+    } else if (refs == VM_ADDRESS_REF_MASK) {
+        status = NEVA_STATUS_OVERFLOW;
+    } else {
+        state->lifetime_state++;
+    }
+    spinlock_release(&state->lifetime_lock);
+    spinlock_irq_restore(irq_state);
+    return status;
+}
+
+void vm_address_unpin(VmAddressState* state) {
+    if (!state) return;
+
+    uint64_t irq_state = spinlock_acquire_irqsave(&state->lifetime_lock);
+    if ((state->lifetime_state & VM_ADDRESS_REF_MASK) > 1) {
+        state->lifetime_state--;
+    }
+    spinlock_release(&state->lifetime_lock);
+    spinlock_irq_restore(irq_state);
+}
+
+NevaStatus vm_address_begin_destroy(VmAddressState* state) {
+    if (!state) return NEVA_STATUS_INVALID_ARGUMENT;
+
+    uint64_t irq_state = spinlock_acquire_irqsave(&state->lifetime_lock);
+    uint32_t refs = state->lifetime_state & VM_ADDRESS_REF_MASK;
+    NevaStatus status;
+    if (refs == 0) {
+        status = NEVA_STATUS_NOT_FOUND;
+    } else {
+        state->lifetime_state |= VM_ADDRESS_DESTROYING;
+        status = refs == 1 ? NEVA_STATUS_OK : NEVA_STATUS_BUSY;
+    }
+    spinlock_release(&state->lifetime_lock);
+    spinlock_irq_restore(irq_state);
+    return status;
+}
+
+NevaStatus vm_address_finish_destroy(VmAddressState* state) {
+    if (!state) return NEVA_STATUS_INVALID_ARGUMENT;
+
+    uint64_t irq_state = spinlock_acquire_irqsave(&state->lifetime_lock);
+    NevaStatus status = NEVA_STATUS_OK;
+    if ((state->lifetime_state & VM_ADDRESS_REF_MASK) == 0) {
+        status = NEVA_STATUS_NOT_FOUND;
+    } else if (state->lifetime_state != (VM_ADDRESS_DESTROYING | 1U)) {
+        status = NEVA_STATUS_BUSY;
+    } else {
+        state->lifetime_state = 0;
+    }
+    spinlock_release(&state->lifetime_lock);
+    spinlock_irq_restore(irq_state);
+    if (status != NEVA_STATUS_OK) return status;
+    vm_area_map_destroy(&state->areas);
+    return NEVA_STATUS_OK;
+}
+
+uint64_t vm_address_lock(VmAddressState* state) {
+    return spinlock_acquire_irqsave(&state->lock);
+}
+
+void vm_address_unlock(VmAddressState* state, uint64_t irq_state) {
+    spinlock_release(&state->lock);
+    spinlock_irq_restore(irq_state);
+}
+
 NevaStatus vm_range_from_length(uintptr_t start, size_t length,
                                 uintptr_t* rounded_end) {
     if (!rounded_end || length == 0) return NEVA_STATUS_INVALID_ARGUMENT;

@@ -5,6 +5,7 @@ host_test_args = [
     '-Werror',
 ]
 host_include_dirs = include_directories('../../ports', '../../core')
+thread_dependency = dependency('threads', native: true)
 
 item_c_abi_test = executable(
     'item_c_abi_test',
@@ -26,6 +27,7 @@ vm_test = executable(
     native: true,
     c_args: host_test_args + ['-DNEVA_HOST_TEST'],
     include_directories: host_include_dirs,
+    dependencies: thread_dependency,
     install: false,
 )
 test('vm', vm_test, suite: 'host')
@@ -44,7 +46,6 @@ user_access_test = executable(
 )
 test('user-access', user_access_test, suite: 'host')
 
-thread_dependency = dependency('threads', native: true)
 handle_test = executable(
     'handle_test',
     files(

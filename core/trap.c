@@ -72,9 +72,11 @@ static int copy_syscall_argv(NevaThread* current, uintptr_t user_argv,
 
 static void destroy_process_address_space(AddressSpace* as) {
     if (!as) return;
-    mmu_destroy_user_mapping(as);
-    mmu_destroy_address_space(as);
-    kfree(as);
+    if (mmu_destroy_address_space(as) == NEVA_STATUS_OK) {
+        kfree(as);
+    } else {
+        LOG_ERROR0("VM: address space destruction deferred by a live pin\n");
+    }
 }
 
 [[noreturn]] void handle_unhandled_trap(TrapFrame* frame) {
@@ -808,8 +810,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     break;
                 }
                 if (mmu_copy_kernel_mapping(child_as) < 0) {
-                    mmu_destroy_address_space(child_as);
-                    kfree(child_as);
+                    destroy_process_address_space(child_as);
                     kfree(child);
                     kfree(child_kstack);
                     frame->x[0] = (uint64_t)-1;
@@ -818,8 +819,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
                 // Eager-copy user pages
                 if (mmu_fork_user_mapping(child_as, parent->address_space) < 0) {
-                    mmu_destroy_user_mapping(child_as);
-                    mmu_destroy_address_space(child_as);
+                    destroy_process_address_space(child_as);
                     kfree(child);
                     kfree(child_kstack);
                     frame->x[0] = (uint64_t)-1;
@@ -870,8 +870,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 if (handle_table_init(child) < 0
                     || process_handle_clone_all(child, parent) < 0) {
                     process_handle_release_all(child);
-                    mmu_destroy_user_mapping(child_as);
-                    mmu_destroy_address_space(child_as);
+                    destroy_process_address_space(child_as);
                     kfree(child);
                     kfree(child_kstack);
                     frame->x[0] = (uint64_t)-1;
@@ -912,9 +911,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 // Add child to scheduler
                 if (scheduler_add_thread(child) < 0) {
                     process_handle_release_all(child);
-                    mmu_destroy_user_mapping(child_as);
-                    mmu_destroy_address_space(child_as);
-                    kfree(child_as);
+                    destroy_process_address_space(child_as);
                     extern void kfree_thread_owned(NevaThread* owner);
                     kfree_thread_owned(child);
                     frame->x[0] = (uint64_t)-1;

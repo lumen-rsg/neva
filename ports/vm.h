@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "neva_abi.h"
+#include "spinlock.h"
 
 typedef enum {
     VM_AREA_ANONYMOUS = 1,
@@ -60,6 +61,20 @@ typedef struct {
     uint32_t area_count;
 } VmAreaMap;
 
+// The high bit closes the address space to new pins. The remaining bits hold
+// the owner reference plus temporary operation pins. A dedicated lifetime lock
+// makes pin acquisition and destruction exclusion one state transition without
+// relying on compiler-provided atomic runtime helpers.
+#define VM_ADDRESS_DESTROYING (1U << 31)
+#define VM_ADDRESS_REF_MASK   (VM_ADDRESS_DESTROYING - 1U)
+
+typedef struct {
+    VmAreaMap areas;
+    SpinLock lock;
+    SpinLock lifetime_lock;
+    volatile uint32_t lifetime_state;
+} VmAddressState;
+
 typedef enum {
     VM_LAYOUT_INVALID = 0,
     VM_LAYOUT_LOW_GUARD,
@@ -80,6 +95,18 @@ size_t vm_area_pool_available(void);
 
 void vm_area_map_init(VmAreaMap* map);
 void vm_area_map_destroy(VmAreaMap* map);
+
+void vm_address_state_init(VmAddressState* state);
+NevaStatus vm_address_pin(VmAddressState* state);
+void vm_address_unpin(VmAddressState* state);
+
+// Starts destruction and rejects all subsequent pins. BUSY means existing
+// pins must drain before retrying; the destroying state remains set.
+NevaStatus vm_address_begin_destroy(VmAddressState* state);
+NevaStatus vm_address_finish_destroy(VmAddressState* state);
+
+uint64_t vm_address_lock(VmAddressState* state);
+void vm_address_unlock(VmAddressState* state, uint64_t irq_state);
 
 NevaStatus vm_range_from_length(uintptr_t start, size_t length,
                                 uintptr_t* rounded_end);

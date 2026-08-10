@@ -1,5 +1,6 @@
 #include "vm.h"
 
+#include <pthread.h>
 #include <stdio.h>
 
 #define TEST_BASE USER_MMAP_BASE
@@ -199,6 +200,94 @@ static int test_pool_exhaustion_rollback(void) {
     return failed;
 }
 
+typedef struct {
+    VmAddressState* state;
+    volatile uint32_t* start;
+    volatile uint32_t* stop;
+    volatile uint32_t* pin_count;
+    volatile uint32_t* rejected_count;
+} VmPinWorker;
+
+static void* pin_worker(void* context) {
+    VmPinWorker* worker = (VmPinWorker*)context;
+    while (__atomic_load_n(worker->start, __ATOMIC_ACQUIRE) == 0) {
+    }
+    while (__atomic_load_n(worker->stop, __ATOMIC_ACQUIRE) == 0) {
+        if (vm_address_pin(worker->state) == NEVA_STATUS_OK) {
+            __atomic_fetch_add(worker->pin_count, 1U, __ATOMIC_RELAXED);
+            vm_address_unpin(worker->state);
+        } else {
+            __atomic_fetch_add(worker->rejected_count, 1U, __ATOMIC_RELAXED);
+        }
+    }
+    return NULL;
+}
+
+static int test_address_state_lifetime(void) {
+    enum { WORKER_COUNT = 4 };
+    vm_area_pool_init();
+    VmAddressState state;
+    vm_address_state_init(&state);
+    int failed = 0;
+
+    failed += expect(vm_address_pin(&state) == NEVA_STATUS_OK,
+                     "address state accepts a live pin");
+    failed += expect(vm_address_begin_destroy(&state) == NEVA_STATUS_BUSY,
+                     "destroy reports an outstanding pin");
+    failed += expect(vm_address_pin(&state) == NEVA_STATUS_NOT_FOUND,
+                     "destroying state rejects new pins");
+    failed += expect(vm_address_finish_destroy(&state) == NEVA_STATUS_BUSY,
+                     "finish cannot reclaim a pinned address state");
+    vm_address_unpin(&state);
+    failed += expect(vm_address_begin_destroy(&state) == NEVA_STATUS_OK,
+                     "destroy becomes ready after pins drain");
+    failed += expect(vm_address_finish_destroy(&state) == NEVA_STATUS_OK,
+                     "finish destroys an unpinned address state");
+    failed += expect(vm_address_pin(&state) == NEVA_STATUS_NOT_FOUND,
+                     "destroyed state rejects pins");
+
+    vm_address_state_init(&state);
+    volatile uint32_t start = 0;
+    volatile uint32_t stop = 0;
+    volatile uint32_t pin_count = 0;
+    volatile uint32_t rejected_count = 0;
+    pthread_t threads[WORKER_COUNT];
+    VmPinWorker workers[WORKER_COUNT];
+    for (size_t i = 0; i < WORKER_COUNT; i++) {
+        workers[i] = (VmPinWorker) {
+            .state = &state,
+            .start = &start,
+            .stop = &stop,
+            .pin_count = &pin_count,
+            .rejected_count = &rejected_count,
+        };
+        failed += expect(pthread_create(&threads[i], NULL, pin_worker,
+                                        &workers[i]) == 0,
+                         "create address pin worker");
+    }
+    __atomic_store_n(&start, 1U, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&pin_count, __ATOMIC_ACQUIRE) < 1000U) {
+    }
+    NevaStatus destroy_status = vm_address_begin_destroy(&state);
+    failed += expect(destroy_status == NEVA_STATUS_OK
+                         || destroy_status == NEVA_STATUS_BUSY,
+                     "concurrent destroy starts");
+    while (__atomic_load_n(&rejected_count, __ATOMIC_ACQUIRE) < WORKER_COUNT) {
+    }
+    __atomic_store_n(&stop, 1U, __ATOMIC_RELEASE);
+    for (size_t i = 0; i < WORKER_COUNT; i++) {
+        failed += expect(pthread_join(threads[i], NULL) == 0,
+                         "join address pin worker");
+    }
+    failed += expect(vm_address_begin_destroy(&state) == NEVA_STATUS_OK,
+                     "concurrent pins drain after destruction starts");
+    failed += expect(vm_address_finish_destroy(&state) == NEVA_STATUS_OK,
+                     "finish destroys the drained concurrent state");
+    failed += expect(state.lifetime_state == 0,
+                     "finish consumes the owner reference");
+    return failed;
+}
+
 static uint32_t random_next(uint32_t* state) {
     *state = *state * 1664525U + 1013904223U;
     return *state;
@@ -251,6 +340,7 @@ int main(void) {
     failed += test_insert_merge_and_overlap();
     failed += test_remove_splits_and_reservations();
     failed += test_pool_exhaustion_rollback();
+    failed += test_address_state_lifetime();
     failed += test_randomized_reference_model();
     if (failed == 0) puts("vm_test: PASS");
     return failed == 0 ? 0 : 1;

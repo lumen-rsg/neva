@@ -247,9 +247,11 @@ static void destroy_unpublished_process(NevaThread* thread, uint8_t* kernel_stac
                                         AddressSpace* address_space) {
     if (thread && thread->handles) process_handle_release_all(thread);
     if (address_space) {
-        mmu_destroy_user_mapping(address_space);
-        mmu_destroy_address_space(address_space);
-        kfree(address_space);
+        if (mmu_destroy_address_space(address_space) == NEVA_STATUS_OK) {
+            kfree(address_space);
+        } else {
+            LOG_ERROR0("VM: unpublished address space retained by a live pin\n");
+        }
     }
     if (kernel_stack) kfree(kernel_stack);
     if (thread) kfree(thread);
@@ -360,8 +362,7 @@ static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
     }
     if (mmu_copy_kernel_mapping(as) < 0) {
         kfree(code_mem);
-        mmu_destroy_address_space(as);
-        kfree(as);
+        destroy_unpublished_process(NULL, NULL, as);
         return (uint64_t)-1;
     }
 
@@ -372,9 +373,7 @@ static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
     ElfLoadResult elf_result;
     if (elf_load(as, code_mem, file_size, load_bias, &elf_result) < 0) {
         kfree(code_mem);
-        mmu_destroy_user_mapping(as);
-        mmu_destroy_address_space(as);
-        kfree(as);
+        destroy_unpublished_process(NULL, NULL, as);
         return (uint64_t)-1;
     }
     kfree(code_mem);
@@ -525,9 +524,11 @@ static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
 
     if (scheduler_add_thread(t) < 0) {
         process_handle_release_all(t);
-        mmu_destroy_user_mapping(as);
-        mmu_destroy_address_space(as);
-        kfree(as);
+        if (mmu_destroy_address_space(as) == NEVA_STATUS_OK) {
+            kfree(as);
+        } else {
+            LOG_ERROR0("VM: rejected child address space retained by a live pin\n");
+        }
         kfree_thread_owned(t);
         return (uint64_t)-1;
     }

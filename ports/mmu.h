@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "neva_abi.h"
+#include "vm.h"
 
 // ============================================================================
 // Page Table Constants
@@ -138,6 +139,7 @@ typedef struct AddressSpace {
     uint32_t  region_count;
     MmuRegion* regions;       // Explicit EL0 mapping ownership ledger
     uint8_t   region_slot;    // Static ledger-pool slot, UINT8_MAX for kernel
+    VmAddressState vm;        // Bounded VMA map, lock, and lifetime pin
 } AddressSpace;
 
 // ============================================================================
@@ -151,8 +153,10 @@ void mmu_init(uintptr_t ram_base, size_t ram_size);
 // Create a new empty address space (allocates a PGD)
 AddressSpace* mmu_create_address_space(void);
 
-// Destroy an address space and free all page tables
-void mmu_destroy_address_space(AddressSpace* as);
+// Close an address space to new pins, destroy all user mappings and page tables,
+// and release its VMA state. BUSY leaves the closed address space allocated so
+// the caller can retry after outstanding pins drain.
+NevaStatus mmu_destroy_address_space(AddressSpace* as);
 
 // Clear all EL0 mappings, release private frames, and free unshared page tables.
 void mmu_destroy_user_mapping(AddressSpace* as);
