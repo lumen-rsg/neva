@@ -1,0 +1,265 @@
+//
+// C1 test-kernel matrix for transactional allocation-failure rollback.
+//
+
+#include "libneva.h"
+
+#define VM_FAILURE_METADATA   1U
+#define VM_FAILURE_DATA_PAGE  2U
+#define VM_FAILURE_PAGE_TABLE 3U
+#define SYSTEM_RPC_VM_FAILURE_ARM   0xF100U
+#define SYSTEM_RPC_VM_FAILURE_STATE 0xF101U
+
+#define TEST_BASE (USER_MMAP_BASE + 0x02000000ULL)
+#define TWO_MIB   0x00200000ULL
+
+static int read_memory_info(uint64_t info[4]) {
+    return sys_rpc(3, SYSTEM_RPC_MEM_INFO, (uint64_t)(uintptr_t)info,
+                   4 * sizeof(uint64_t)) == 4 ? 0 : -1;
+}
+
+static int memory_unchanged(const uint64_t before[4]) {
+    uint64_t after[4] = { 0, 0, 0, 0 };
+    return read_memory_info(after) == 0
+        && after[0] == before[0] && after[2] == before[2];
+}
+
+static int arm_failure(uint32_t kind, uint32_t fail_on_match) {
+    return sys_rpc(3, SYSTEM_RPC_VM_FAILURE_ARM,
+                   kind, fail_on_match) == 0 ? 0 : -1;
+}
+
+static int failure_consumed(void) {
+    return sys_rpc(3, SYSTEM_RPC_VM_FAILURE_STATE, 0, 0) == 0 ? 0 : -1;
+}
+
+static void fail(const char* reason) {
+    neva_print("VM_FAILURE_TEST: FAIL ");
+    neva_println(reason);
+    sys_exit(1);
+}
+
+static uint8_t* fixed_map(uintptr_t address, size_t length) {
+    const uint32_t flags = VM_MAP_PRIVATE | VM_MAP_ANONYMOUS
+        | VM_MAP_INHERIT | VM_MAP_FIXED_NOREPLACE;
+    return (uint8_t*)sys_mmap((void*)address, length,
+                              VM_PROT_READ | VM_PROT_WRITE,
+                              flags, 0, 0);
+}
+
+static void test_mmap_failures(void) {
+    const uint32_t flags = VM_MAP_PRIVATE | VM_MAP_ANONYMOUS
+        | VM_MAP_INHERIT | VM_MAP_FIXED_NOREPLACE;
+    uint64_t before[4] = { 0, 0, 0, 0 };
+    if (read_memory_info(before) < 0
+        || arm_failure(VM_FAILURE_METADATA, 1) < 0
+        || sys_mmap_raw((void*)TEST_BASE, USER_PAGE_SIZE,
+                        VM_PROT_READ | VM_PROT_WRITE, flags, 0, 0)
+            != NEVA_STATUS_NO_MEMORY
+        || failure_consumed() < 0 || !memory_unchanged(before)) {
+        fail("mmap metadata rollback");
+    }
+    uint8_t* probe = fixed_map(TEST_BASE, USER_PAGE_SIZE);
+    if ((uintptr_t)probe != TEST_BASE || probe[0] != 0
+        || sys_munmap(probe, USER_PAGE_SIZE) != NEVA_STATUS_OK
+        || !memory_unchanged(before)) {
+        fail("mmap metadata recovery");
+    }
+
+    uintptr_t data_address = TEST_BASE + 0x00400000ULL;
+    if (read_memory_info(before) < 0
+        || arm_failure(VM_FAILURE_DATA_PAGE, 2) < 0
+        || sys_mmap_raw((void*)data_address, 2 * USER_PAGE_SIZE,
+                        VM_PROT_READ | VM_PROT_WRITE, flags, 0, 0)
+            != NEVA_STATUS_NO_MEMORY
+        || failure_consumed() < 0 || !memory_unchanged(before)) {
+        fail("mmap PMM rollback");
+    }
+    probe = fixed_map(data_address, 2 * USER_PAGE_SIZE);
+    if ((uintptr_t)probe != data_address || probe[0] != 0
+        || probe[USER_PAGE_SIZE] != 0
+        || sys_munmap(probe, 2 * USER_PAGE_SIZE) != NEVA_STATUS_OK
+        || !memory_unchanged(before)) {
+        fail("mmap PMM recovery");
+    }
+
+    uintptr_t boundary = TEST_BASE + 0x00800000ULL + TWO_MIB
+        - USER_PAGE_SIZE;
+    if (read_memory_info(before) < 0
+        || arm_failure(VM_FAILURE_PAGE_TABLE, 2) < 0
+        || sys_mmap_raw((void*)boundary, 2 * USER_PAGE_SIZE,
+                        VM_PROT_READ | VM_PROT_WRITE, flags, 0, 0)
+            != NEVA_STATUS_NO_MEMORY
+        || failure_consumed() < 0 || !memory_unchanged(before)) {
+        fail("mmap page-table rollback");
+    }
+    probe = fixed_map(boundary, 2 * USER_PAGE_SIZE);
+    if ((uintptr_t)probe != boundary || probe[0] != 0
+        || probe[USER_PAGE_SIZE] != 0
+        || sys_munmap(probe, 2 * USER_PAGE_SIZE) != NEVA_STATUS_OK
+        || !memory_unchanged(before)) {
+        fail("mmap page-table recovery");
+    }
+}
+
+static void test_range_metadata_failures(void) {
+    uintptr_t unmap_address = TEST_BASE + 0x00c00000ULL;
+    uint8_t* mapping = fixed_map(unmap_address, 3 * USER_PAGE_SIZE);
+    if ((uintptr_t)mapping != unmap_address) fail("munmap setup");
+    mapping[0] = 0x11;
+    mapping[USER_PAGE_SIZE] = 0x22;
+    mapping[2 * USER_PAGE_SIZE] = 0x33;
+
+    uint64_t before[4] = { 0, 0, 0, 0 };
+    if (read_memory_info(before) < 0
+        || arm_failure(VM_FAILURE_METADATA, 1) < 0
+        || sys_munmap(mapping + USER_PAGE_SIZE, USER_PAGE_SIZE)
+            != NEVA_STATUS_NO_MEMORY
+        || failure_consumed() < 0 || !memory_unchanged(before)
+        || mapping[0] != 0x11 || mapping[USER_PAGE_SIZE] != 0x22
+        || mapping[2 * USER_PAGE_SIZE] != 0x33) {
+        fail("munmap split rollback");
+    }
+    if (sys_munmap(mapping, 3 * USER_PAGE_SIZE) != NEVA_STATUS_OK) {
+        fail("munmap recovery");
+    }
+
+    uintptr_t protect_address = TEST_BASE + 0x01000000ULL;
+    mapping = fixed_map(protect_address, 3 * USER_PAGE_SIZE);
+    if ((uintptr_t)mapping != protect_address) fail("mprotect setup");
+    mapping[0] = 0x41;
+    mapping[USER_PAGE_SIZE] = 0x42;
+    mapping[2 * USER_PAGE_SIZE] = 0x43;
+    if (read_memory_info(before) < 0
+        || arm_failure(VM_FAILURE_METADATA, 1) < 0
+        || sys_mprotect(mapping + USER_PAGE_SIZE, USER_PAGE_SIZE,
+                        VM_PROT_READ) != NEVA_STATUS_NO_MEMORY
+        || failure_consumed() < 0 || !memory_unchanged(before)) {
+        fail("mprotect split rollback");
+    }
+    mapping[USER_PAGE_SIZE] = 0x52;
+
+    if (read_memory_info(before) < 0
+        || arm_failure(VM_FAILURE_METADATA, 3) < 0
+        || sys_mprotect(mapping + USER_PAGE_SIZE, USER_PAGE_SIZE,
+                        VM_PROT_NONE) != NEVA_STATUS_NO_MEMORY
+        || failure_consumed() < 0 || !memory_unchanged(before)
+        || mapping[0] != 0x41 || mapping[USER_PAGE_SIZE] != 0x52
+        || mapping[2 * USER_PAGE_SIZE] != 0x43) {
+        fail("mprotect retained rollback");
+    }
+    mapping[USER_PAGE_SIZE] = 0x62;
+    if (sys_mprotect(mapping + USER_PAGE_SIZE, USER_PAGE_SIZE,
+                     VM_PROT_NONE) != NEVA_STATUS_OK
+        || sys_mprotect(mapping + USER_PAGE_SIZE, USER_PAGE_SIZE,
+                        VM_PROT_READ | VM_PROT_WRITE) != NEVA_STATUS_OK
+        || mapping[USER_PAGE_SIZE] != 0x62
+        || sys_munmap(mapping, 3 * USER_PAGE_SIZE) != NEVA_STATUS_OK) {
+        fail("mprotect recovery");
+    }
+}
+
+static void test_sbrk_failures(void) {
+    uint8_t* floor = (uint8_t*)sys_sbrk(0);
+    uint64_t before[4] = { 0, 0, 0, 0 };
+    if (floor == (uint8_t*)UINTPTR_MAX || read_memory_info(before) < 0
+        || arm_failure(VM_FAILURE_METADATA, 1) < 0
+        || sys_sbrk(USER_PAGE_SIZE) != (void*)UINTPTR_MAX
+        || failure_consumed() < 0 || sys_sbrk(0) != floor
+        || !memory_unchanged(before)) {
+        fail("sbrk metadata rollback");
+    }
+    if (arm_failure(VM_FAILURE_DATA_PAGE, 2) < 0
+        || sys_sbrk(2 * USER_PAGE_SIZE) != (void*)UINTPTR_MAX
+        || failure_consumed() < 0 || sys_sbrk(0) != floor
+        || !memory_unchanged(before)) {
+        fail("sbrk PMM rollback");
+    }
+    uint8_t* growth = (uint8_t*)sys_sbrk(2 * USER_PAGE_SIZE);
+    if (growth != floor || growth[0] != 0 || growth[USER_PAGE_SIZE] != 0) {
+        fail("sbrk recovery growth");
+    }
+    growth[0] = 0x71;
+    growth[USER_PAGE_SIZE] = 0x72;
+    if (sys_sbrk(-(intptr_t)(2 * USER_PAGE_SIZE))
+            != floor + 2 * USER_PAGE_SIZE
+        || sys_sbrk(0) != floor || !memory_unchanged(before)) {
+        fail("sbrk recovery shrink");
+    }
+}
+
+static void test_shm_failures(void) {
+    uint64_t before_create[4] = { 0, 0, 0, 0 };
+    if (read_memory_info(before_create) < 0
+        || arm_failure(VM_FAILURE_DATA_PAGE, 2) < 0) {
+        fail("SHM create setup");
+    }
+    uint32_t failed = sys_shm_create(2 * USER_PAGE_SIZE);
+    if ((failed != NEVA_INVALID_HANDLE && failed != UINT32_MAX)
+        || failure_consumed() < 0 || !memory_unchanged(before_create)) {
+        fail("SHM create PMM rollback");
+    }
+
+    uint32_t handle = sys_shm_create(USER_PAGE_SIZE);
+    uint64_t before_map[4] = { 0, 0, 0, 0 };
+    if (handle == NEVA_INVALID_HANDLE || handle == UINT32_MAX
+        || read_memory_info(before_map) < 0
+        || arm_failure(VM_FAILURE_METADATA, 1) < 0
+        || sys_shm_map(handle) != NULL
+        || failure_consumed() < 0 || !memory_unchanged(before_map)) {
+        fail("SHM metadata rollback");
+    }
+    if (arm_failure(VM_FAILURE_PAGE_TABLE, 1) < 0
+        || sys_shm_map(handle) != NULL
+        || failure_consumed() < 0 || !memory_unchanged(before_map)) {
+        fail("SHM page-table rollback");
+    }
+    uint8_t* mapping = (uint8_t*)sys_shm_map(handle);
+    if ((uintptr_t)mapping != USER_SHM_BASE) fail("SHM recovery map");
+    mapping[0] = 0x81;
+    if (sys_shm_unmap(handle) != 0 || !memory_unchanged(before_create)) {
+        fail("SHM recovery cleanup");
+    }
+}
+
+static void warm_allocator(void) {
+    uint8_t* mapping = fixed_map(TEST_BASE, USER_PAGE_SIZE);
+    if ((uintptr_t)mapping != TEST_BASE
+        || sys_munmap(mapping, USER_PAGE_SIZE) != NEVA_STATUS_OK) {
+        sys_exit(1);
+    }
+    uint32_t handle = sys_shm_create(USER_PAGE_SIZE);
+    void* shared = sys_shm_map(handle);
+    if (handle == NEVA_INVALID_HANDLE || !shared
+        || sys_shm_unmap(handle) != 0) {
+        sys_exit(1);
+    }
+    sys_exit(0);
+}
+
+static void run_failure_matrix(void) {
+    uint64_t baseline[4] = { 0, 0, 0, 0 };
+    if (read_memory_info(baseline) < 0) fail("live baseline");
+    test_mmap_failures();
+    test_range_metadata_failures();
+    test_sbrk_failures();
+    test_shm_failures();
+    if (!memory_unchanged(baseline)) fail("live final accounting");
+    sys_exit(0);
+}
+
+void main(void) {
+    int64_t warmup = sys_fork();
+    if (warmup == 0) warm_allocator();
+    if (warmup < 0 || sys_wait((uint32_t)warmup) != 0) fail("warmup");
+
+    uint64_t baseline[4] = { 0, 0, 0, 0 };
+    if (read_memory_info(baseline) < 0) fail("baseline");
+    int64_t child = sys_fork();
+    if (child == 0) run_failure_matrix();
+    if (child < 0 || sys_wait((uint32_t)child) != 0) fail("child");
+    if (!memory_unchanged(baseline)) fail("exit accounting");
+
+    neva_println("VM_FAILURE_TEST: PASS");
+    sys_exit(0);
+}

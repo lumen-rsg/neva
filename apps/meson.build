@@ -34,6 +34,7 @@ app_names = [
     'test',
     'test_fault',
     'test_vm_faults',
+    'test_vm_failures',
     'test_signal',
     'test_sigsegv',
     'test_sigkill',

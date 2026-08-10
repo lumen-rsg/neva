@@ -12,6 +12,7 @@
 #include "user_access.h"
 #include "process_authority.h"
 #include "input.h"
+#include "vm_failure.h"
 #include <stdint.h>
 
 // Process info entry: 24 bytes
@@ -31,6 +32,18 @@ static int system_copy_to_caller(const NevaMessage* msg, uintptr_t destination,
 
 static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
     (void)self;
+#ifdef NEVA_VM_FAILURE_TEST
+    if (msg->method == SYSTEM_RPC_VM_FAILURE_ARM) {
+        if (!msg->caller) return (uint64_t)-1;
+        return (uint64_t)(int64_t)vm_failure_test_arm(
+            msg->caller->id, (VmFailureKind)msg->arg0,
+            (uint32_t)msg->arg1);
+    }
+    if (msg->method == SYSTEM_RPC_VM_FAILURE_STATE) {
+        if (!msg->caller) return (uint64_t)-1;
+        return vm_failure_test_remaining(msg->caller->id);
+    }
+#endif
     if (msg->method == SYSTEM_RPC_GET_CPU_ID) {
         return cpulocal_get()->cpu_id;
     }

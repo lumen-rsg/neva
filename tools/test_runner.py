@@ -32,6 +32,12 @@ SMP = next(
      if arg.startswith('--smp=')),
     1,
 )
+KERNEL_NAME = next(
+    (arg.removeprefix('--kernel=') for arg in sys.argv[1:]
+     if arg.startswith('--kernel=')),
+    'neva.elf',
+)
+VM_FAILURE_TEST = '--vm-failure-test' in sys.argv[1:]
 ONLY = next(
     (set(arg.removeprefix('--only=').split(',')) for arg in sys.argv[1:]
      if arg.startswith('--only=')),
@@ -58,7 +64,7 @@ def qemu_command(media_dir):
         '-cpu', 'cortex-a72',
         '-smp', str(SMP),
         '-nographic',
-        '-kernel', str(BUILD_DIR / 'neva.elf'),
+        '-kernel', str(BUILD_DIR / KERNEL_NAME),
         '-drive', f'file={media_dir / "disk.img"},format=raw,if=none,id=hd0',
         '-device', 'virtio-blk-device,drive=hd0',
         '-drive', f'file={media_dir / "ext4.img"},format=raw,if=none,id=hd1',
@@ -206,6 +212,12 @@ TESTS = [
     ('/tmp/p18-hello', [b'Hello from TCC on Silt!'], 'tcc_execute'),
 ]
 
+if VM_FAILURE_TEST:
+    TESTS.append(
+        ('test_vm_failures', [b'VM_FAILURE_TEST: PASS'],
+         'vm_failure_injection'),
+    )
+
 # Boot log checks (phase verification via kernel messages)
 BOOT_CHECKS = [
     (b'booting neva microkernel', 'Phase 1: kernel init'),
@@ -251,7 +263,7 @@ class QemuSession:
         for image in ('disk.img', 'ext4.img', 'nevfs.img'):
             shutil.copyfile(BUILD_DIR / image, media_dir / image)
         self.command_context = prepared_qemu_command(
-            qemu_command(media_dir), BUILD_DIR / 'neva.elf',
+            qemu_command(media_dir), BUILD_DIR / KERNEL_NAME,
         )
         command = self.command_context.__enter__()
         self.proc = subprocess.Popen(

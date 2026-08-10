@@ -11,6 +11,7 @@
 #include "handle.h"
 #include "thread.h"
 #include "debug.h"
+#include "vm_failure.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -79,7 +80,8 @@ ShmRegion* shm_create(size_t size) {
     }
 
     for (uint32_t i = 0; i < page_count; i++) {
-        uintptr_t paddr = pmm_alloc_page();
+        uintptr_t paddr = vm_failure_test_should_fail(VM_FAILURE_DATA_PAGE)
+            ? 0 : pmm_alloc_page();
         if (!paddr) {
             // Rollback: free already-allocated pages
             for (uint32_t j = 0; j < i; j++) {

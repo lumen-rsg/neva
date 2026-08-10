@@ -1,6 +1,7 @@
 #include "vm.h"
 
 #include "spinlock.h"
+#include "vm_failure.h"
 
 static VmArea g_vm_area_nodes[VM_GLOBAL_AREA_NODES];
 static VmArea* g_vm_area_free;
@@ -77,6 +78,7 @@ static VmAreaSpec vm_area_spec_from_area(const VmArea* area) {
 }
 
 static VmArea* vm_area_node_acquire(void) {
+    if (vm_failure_test_should_fail(VM_FAILURE_METADATA)) return NULL;
     uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_area_pool_lock);
     VmArea* node = g_vm_area_free;
     if (node) {
@@ -100,6 +102,7 @@ static void vm_area_node_release(VmArea* node) {
 }
 
 static VmRetainedPage* vm_retained_node_acquire(void) {
+    if (vm_failure_test_should_fail(VM_FAILURE_METADATA)) return NULL;
     uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_retained_pool_lock);
     VmRetainedPage* node = g_vm_retained_free;
     if (node) {

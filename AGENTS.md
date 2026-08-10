@@ -359,6 +359,9 @@ meson compile -C build-meson qemu-test   # Automated UART/QEMU regression suite
 meson compile -C build-meson qemu-test-smp4  # Same regression suite on four CPUs
 meson compile -C build-meson qemu-test-smp8  # Same regression suite on eight CPUs
 meson compile -C build-meson host-fuzz-test  # Sanitizer-backed parser fuzz smoke test
+meson compile -C build-meson vm-failure-test # C1 allocation rollback matrix (1 CPU)
+meson compile -C build-meson vm-failure-test-smp4  # Same rollback matrix on four CPUs
+meson compile -C build-meson vm-failure-test-smp8  # Same rollback matrix on eight CPUs
 meson compile -C build-meson reproducible-build-test  # Compare two isolated builds
 ```
 

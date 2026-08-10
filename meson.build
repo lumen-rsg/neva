@@ -84,6 +84,7 @@ kernel_sources = files(
     'core/pmm.c',
     'core/mmu.c',
     'core/vm.c',
+    'core/vm_failure.c',
     'core/sys_vm.c',
     'core/user_access.c',
     'core/elf.c',
@@ -165,6 +166,19 @@ panic_kernel = executable(
     name_suffix: 'elf',
     include_directories: kernel_include_dirs,
     c_args: kernel_c_args + ['-DNEVA_PANIC_SELF_TEST'],
+    link_args: kernel_link_args,
+    link_depends: files('linker.ld'),
+    build_by_default: false,
+    install: false,
+)
+
+vm_failure_kernel = executable(
+    'neva-vm-failure',
+    kernel_sources,
+    name_prefix: '',
+    name_suffix: 'elf',
+    include_directories: kernel_include_dirs,
+    c_args: kernel_c_args + ['-DNEVA_VM_FAILURE_TEST'],
     link_args: kernel_link_args,
     link_depends: files('linker.ld'),
     build_by_default: false,
@@ -334,6 +348,28 @@ if qemu.found()
         ],
         depends: [kernel, fat32_image, ext4_image, nevfs_image],
     )
+    foreach vm_failure_smp : [1, 4, 8]
+        vm_failure_suffix = ''
+        if vm_failure_smp != 1
+            vm_failure_suffix = '-smp' + vm_failure_smp.to_string()
+        endif
+        run_target(
+            'vm-failure-test' + vm_failure_suffix,
+            command: [
+                python,
+                files('tools/test_runner.py'),
+                build_root,
+                '--skip-build',
+                '--kernel=neva-vm-failure.elf',
+                '--vm-failure-test',
+                '--only=vm_failure_injection',
+                '--smp=' + vm_failure_smp.to_string(),
+            ],
+            depends: [
+                vm_failure_kernel, fat32_image, ext4_image, nevfs_image,
+            ],
+        )
+    endforeach
 endif
 
 summary(

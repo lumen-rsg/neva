@@ -3,6 +3,7 @@
 #include "mmu.h"
 #include "pmm.h"
 #include "vm.h"
+#include "vm_failure.h"
 
 static void zero_page(uintptr_t physical) {
     uint64_t* words = (uint64_t*)physical;
@@ -66,7 +67,8 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
         goto rollback;
     }
     for (uintptr_t va = start; va < area.end; va += USER_PAGE_SIZE) {
-        uintptr_t physical = pmm_alloc_page();
+        uintptr_t physical = vm_failure_test_should_fail(VM_FAILURE_DATA_PAGE)
+            ? 0 : pmm_alloc_page();
         if (physical == 0) {
             status = NEVA_STATUS_NO_MEMORY;
             goto rollback;
@@ -287,7 +289,8 @@ uint64_t sys_vm_sbrk(NevaThread* current, int64_t increment) {
     uintptr_t mapped_end = old_page_end;
     for (uintptr_t va = old_page_end; va < new_page_end;
          va += USER_PAGE_SIZE) {
-        uintptr_t physical = pmm_alloc_page();
+        uintptr_t physical = vm_failure_test_should_fail(VM_FAILURE_DATA_PAGE)
+            ? 0 : pmm_alloc_page();
         if (physical == 0) goto rollback;
         zero_page(physical);
         if (mmu_map_page(as, va, physical, PTE_USER_PRIVATE_RW) < 0) {

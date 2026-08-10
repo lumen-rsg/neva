@@ -11,6 +11,7 @@
 #include "pmm.h"
 #include "debug.h"
 #include "spinlock.h"
+#include "vm_failure.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -141,6 +142,7 @@ static inline uint64_t make_page_entry(uintptr_t paddr, uint64_t flags) {
 
 // Allocate a zeroed page table (4 KB = 512 entries)
 static uint64_t* alloc_table(void) {
+    if (vm_failure_test_should_fail(VM_FAILURE_PAGE_TABLE)) return NULL;
     uintptr_t paddr = pmm_alloc_page();
     if (paddr == 0) return NULL;
     (void)pmm_frame_set_kind(paddr, PMM_FRAME_PAGE_TABLE);
