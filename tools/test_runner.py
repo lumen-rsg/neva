@@ -38,6 +38,10 @@ ONLY = next(
     None,
 )
 
+ASID_ISOLATION_EXPECTED = [b'ASID_ISOLATION_TEST: PASS']
+if SMP > 1:
+    ASID_ISOLATION_EXPECTED.append(b'ASID_ISOLATION_TEST: MIGRATION PASS')
+
 
 def qemu_command(media_dir):
     return [
@@ -126,8 +130,15 @@ TESTS = [
     # Phase 2: exception handling (fault kills process, shell continues)
     ('test_fault', [b'About to fault...'], 'fault_test'),
 
+    # C0: guards and copied kernel/RAM/MMIO mappings fault at EL0 and reclaim
+    # every process-local frame and allocation after the faulting child exits.
+    ('test_vm_faults', [b'VM_FAULT_TEST: PASS'], 'vm_fault_boundaries'),
+
     # Phase 2/9: address space isolation
     ('test_isolation', [b'ISOLATION_TEST: PASS'], 'isolation_test'),
+
+    # C0: same-VA private mappings survive migration and an ASID epoch rollover.
+    ('test_asid_isolation', ASID_ISOLATION_EXPECTED, 'asid_isolation'),
 
     # P0.3: externally owned pages and IPC receive windows have exact lifetime.
     ('test_page_ownership', [b'PAGE_OWNERSHIP_TEST: PASS'], 'page_ownership'),
