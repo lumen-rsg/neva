@@ -83,10 +83,39 @@ out:
 }
 
 NevaStatus sys_vm_munmap(NevaThread* current, uintptr_t address, size_t length) {
-    (void)current;
-    (void)address;
-    (void)length;
-    return NEVA_STATUS_NOT_SUPPORTED;
+    uintptr_t end = 0;
+    NevaStatus status = vm_mmap_arena_range(address, length, &end);
+    if (status != NEVA_STATUS_OK) return status;
+    if (!current || !current->address_space) return NEVA_STATUS_ACCESS_DENIED;
+
+    AddressSpace* as = current->address_space;
+    status = vm_address_pin(&as->vm);
+    if (status != NEVA_STATUS_OK) return status;
+
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    VmAreaRemoval removal = { 0 };
+    status = vm_area_remove_prepare(&as->vm.areas, address, end, &removal);
+    if (status != NEVA_STATUS_OK) goto out;
+
+    // Preparation makes both the following PTE release and metadata commit
+    // non-failing. Iterate only published areas so large holes remain cheap.
+    for (const VmArea* area = as->vm.areas.head;
+         area && area->start < end; area = area->next) {
+        if (area->end <= address) continue;
+        uintptr_t unmap_start = area->start > address ? area->start : address;
+        uintptr_t unmap_end = area->end < end ? area->end : end;
+        for (uintptr_t va = unmap_start; va < unmap_end;
+             va += USER_PAGE_SIZE) {
+            (void)mmu_unmap_page(as, va);
+        }
+    }
+    vm_area_remove_commit(&removal);
+    mmu_prune_empty_user_tables(as, address, end);
+
+out:
+    vm_address_unlock(&as->vm, irq_state);
+    vm_address_unpin(&as->vm);
+    return status;
 }
 
 NevaStatus sys_vm_mprotect(NevaThread* current, uintptr_t address,

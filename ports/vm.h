@@ -73,6 +73,15 @@ typedef struct {
     uint32_t area_count;
 } VmAreaMap;
 
+// Prepared range removal. The caller must exclude mutations of the map between
+// prepare and commit/cancel. Preparation reserves every node needed by commit.
+typedef struct {
+    VmAreaMap* map;
+    uintptr_t start;
+    uintptr_t end;
+    VmArea* split_node;
+} VmAreaRemoval;
+
 // The high bit closes the address space to new pins. The remaining bits hold
 // the owner reference plus temporary operation pins. A dedicated lifetime lock
 // makes pin acquisition and destruction exclusion one state transition without
@@ -138,7 +147,15 @@ NevaStatus vm_mmap_select_range(const VmAreaMap* map, uintptr_t hint,
                                 uintptr_t rounded_length, uint32_t map_flags,
                                 uintptr_t* selected_start);
 
+// Validates a page-aligned syscall range wholly inside the ordinary mmap arena.
+NevaStatus vm_mmap_arena_range(uintptr_t address, size_t length,
+                               uintptr_t* rounded_end);
+
 NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec);
+NevaStatus vm_area_remove_prepare(VmAreaMap* map, uintptr_t start,
+                                  uintptr_t end, VmAreaRemoval* removal);
+void vm_area_remove_commit(VmAreaRemoval* removal);
+void vm_area_remove_cancel(VmAreaRemoval* removal);
 NevaStatus vm_area_remove(VmAreaMap* map, uintptr_t start, uintptr_t end);
 NevaStatus vm_area_remove_owned(VmAreaMap* map, uintptr_t start, uintptr_t end,
                                 VmAreaKind kind, uint64_t owner_id);

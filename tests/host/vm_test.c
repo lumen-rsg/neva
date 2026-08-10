@@ -74,6 +74,32 @@ static int test_range_and_layout(void) {
                                         USER_STACK_GUARD_BASE)
                          == VM_LAYOUT_INVALID,
                      "cross-class interval rejected");
+
+    failed += expect(vm_mmap_arena_range(USER_MMAP_BASE, 1, &end)
+                         == NEVA_STATUS_OK
+                     && end == USER_MMAP_BASE + USER_PAGE_SIZE,
+                     "ordinary mmap range rounds length");
+    failed += expect(vm_mmap_arena_range(USER_MMAP_BASE + 1,
+                                         USER_PAGE_SIZE, &end)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "ordinary mmap range requires aligned address");
+    failed += expect(vm_mmap_arena_range(USER_MMAP_BASE, 0, &end)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "ordinary mmap range rejects zero length");
+    uintptr_t overflow_start = UINTPTR_MAX
+        & ~((uintptr_t)USER_PAGE_SIZE - 1);
+    failed += expect(vm_mmap_arena_range(overflow_start,
+                                         2 * USER_PAGE_SIZE, &end)
+                         == NEVA_STATUS_OVERFLOW,
+                     "ordinary mmap range rejects overflow");
+    failed += expect(vm_mmap_arena_range(USER_STACK_BASE,
+                                         USER_PAGE_SIZE, &end)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "ordinary mmap range rejects stack reservation");
+    failed += expect(vm_mmap_arena_range(USER_MMAP_TOP - USER_PAGE_SIZE,
+                                         2 * USER_PAGE_SIZE, &end)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "ordinary mmap range rejects arena crossing");
     return failed;
 }
 
@@ -290,13 +316,31 @@ static int test_remove_splits_and_reservations(void) {
     failed += expect(vm_area_remove(&map, TEST_PAGE(7), TEST_PAGE(8)) == NEVA_STATUS_OK
                      && map.head->end == TEST_PAGE(7),
                      "remove tail");
-    failed += expect(vm_area_remove(&map, TEST_PAGE(3), TEST_PAGE(5)) == NEVA_STATUS_OK
-                     && map.area_count == 2
+    size_t before_prepare = vm_area_pool_available();
+    VmAreaRemoval removal = { 0 };
+    failed += expect(vm_area_remove_prepare(&map, TEST_PAGE(3),
+                                            TEST_PAGE(5), &removal)
+                         == NEVA_STATUS_OK,
+                     "prepare middle removal");
+    failed += expect(map.area_count == 1 && map.head->start == TEST_PAGE(1)
+                     && map.head->end == TEST_PAGE(7)
+                     && vm_area_pool_available() + 1 == before_prepare,
+                     "prepare reserves split metadata without mutation");
+    vm_area_remove_cancel(&removal);
+    failed += expect(map.area_count == 1
+                     && vm_area_pool_available() == before_prepare,
+                     "cancel returns split metadata without mutation");
+    failed += expect(vm_area_remove_prepare(&map, TEST_PAGE(3),
+                                            TEST_PAGE(5), &removal)
+                         == NEVA_STATUS_OK,
+                     "prepare middle removal for commit");
+    vm_area_remove_commit(&removal);
+    failed += expect(map.area_count == 2
                      && map.head->start == TEST_PAGE(1)
                      && map.head->end == TEST_PAGE(3)
                      && map.head->next->start == TEST_PAGE(5)
                      && map.head->next->end == TEST_PAGE(7),
-                     "remove middle transactionally splits");
+                     "commit middle removal with reserved metadata");
     failed += expect(vm_area_remove(&map, TEST_PAGE(20), TEST_PAGE(21)) == NEVA_STATUS_OK
                      && map.area_count == 2,
                      "unmapping a hole succeeds");

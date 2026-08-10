@@ -51,6 +51,7 @@ app_names = [
     'test_isolation',
     'test_asid_isolation',
     'test_mmap',
+    'test_munmap',
     'test_fork',
     'test_exec',
     'ipc_buf_parent',

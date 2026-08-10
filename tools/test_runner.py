@@ -42,6 +42,10 @@ ASID_ISOLATION_EXPECTED = [b'ASID_ISOLATION_TEST: PASS']
 if SMP > 1:
     ASID_ISOLATION_EXPECTED.append(b'ASID_ISOLATION_TEST: MIGRATION PASS')
 
+MUNMAP_EXPECTED = [b'MUNMAP_TEST: PASS']
+if SMP > 1:
+    MUNMAP_EXPECTED.append(b'MUNMAP_TEST: MIGRATION PASS')
+
 
 def qemu_command(media_dir):
     return [
@@ -143,6 +147,10 @@ TESTS = [
     # C1: anonymous-private mmap ABI, placement, zero-fill, fork isolation,
     # and process-exit accounting.
     ('test_mmap', [b'MMAP_TEST: PASS'], 'anonymous_mmap'),
+
+    # C1: transactional split/remap, holes, exact frame release, and
+    # ASID-scoped stale-TLB removal after per-process CPU migration.
+    ('test_munmap', MUNMAP_EXPECTED, 'transactional_munmap'),
 
     # P0.3: externally owned pages and IPC receive windows have exact lifetime.
     ('test_page_ownership', [b'PAGE_OWNERSHIP_TEST: PASS'], 'page_ownership'),

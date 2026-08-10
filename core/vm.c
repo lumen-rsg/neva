@@ -369,6 +369,17 @@ NevaStatus vm_mmap_select_range(const VmAreaMap* map, uintptr_t hint,
     return NEVA_STATUS_NO_MEMORY;
 }
 
+NevaStatus vm_mmap_arena_range(uintptr_t address, size_t length,
+                               uintptr_t* rounded_end) {
+    if ((address & (USER_PAGE_SIZE - 1)) != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    NevaStatus status = vm_range_from_length(address, length, rounded_end);
+    if (status != NEVA_STATUS_OK) return status;
+    return vm_layout_classify(address, *rounded_end) == VM_LAYOUT_MMAP_ARENA
+        ? NEVA_STATUS_OK : NEVA_STATUS_ACCESS_DENIED;
+}
+
 static int vm_area_spec_valid(const VmAreaSpec* spec) {
     if (!spec || spec->start >= spec->end) return 0;
     if ((spec->start & (USER_PAGE_SIZE - 1)) != 0
@@ -515,9 +526,10 @@ NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec) {
     return NEVA_STATUS_OK;
 }
 
-static NevaStatus vm_area_remove_range(VmAreaMap* map, uintptr_t start,
-                                       uintptr_t end, int allow_reserved) {
-    if (!map || start >= end
+static NevaStatus vm_area_remove_prepare_internal(
+    VmAreaMap* map, uintptr_t start, uintptr_t end, int allow_reserved,
+    VmAreaRemoval* removal) {
+    if (!map || !removal || removal->map || start >= end
         || (start & (USER_PAGE_SIZE - 1)) != 0
         || (end & (USER_PAGE_SIZE - 1)) != 0) {
         return NEVA_STATUS_INVALID_ARGUMENT;
@@ -538,6 +550,26 @@ static NevaStatus vm_area_remove_range(VmAreaMap* map, uintptr_t start,
         split_node = vm_area_node_acquire();
         if (!split_node) return NEVA_STATUS_NO_MEMORY;
     }
+
+    removal->map = map;
+    removal->start = start;
+    removal->end = end;
+    removal->split_node = split_node;
+    return NEVA_STATUS_OK;
+}
+
+NevaStatus vm_area_remove_prepare(VmAreaMap* map, uintptr_t start,
+                                  uintptr_t end, VmAreaRemoval* removal) {
+    return vm_area_remove_prepare_internal(map, start, end, 0, removal);
+}
+
+void vm_area_remove_commit(VmAreaRemoval* removal) {
+    if (!removal || !removal->map) return;
+
+    VmAreaMap* map = removal->map;
+    uintptr_t start = removal->start;
+    uintptr_t end = removal->end;
+    VmArea* split_node = removal->split_node;
 
     VmArea* previous = NULL;
     VmArea* area = map->head;
@@ -582,11 +614,22 @@ static NevaStatus vm_area_remove_range(VmAreaMap* map, uintptr_t start,
     }
 
     vm_area_node_release(split_node);
-    return NEVA_STATUS_OK;
+    removal->map = NULL;
+    removal->split_node = NULL;
+}
+
+void vm_area_remove_cancel(VmAreaRemoval* removal) {
+    if (!removal || !removal->map) return;
+    vm_area_node_release(removal->split_node);
+    removal->map = NULL;
+    removal->split_node = NULL;
 }
 
 NevaStatus vm_area_remove(VmAreaMap* map, uintptr_t start, uintptr_t end) {
-    return vm_area_remove_range(map, start, end, 0);
+    VmAreaRemoval removal = { 0 };
+    NevaStatus status = vm_area_remove_prepare(map, start, end, &removal);
+    if (status == NEVA_STATUS_OK) vm_area_remove_commit(&removal);
+    return status;
 }
 
 NevaStatus vm_area_remove_owned(VmAreaMap* map, uintptr_t start, uintptr_t end,
@@ -608,7 +651,11 @@ NevaStatus vm_area_remove_owned(VmAreaMap* map, uintptr_t start, uintptr_t end,
         covered_end = area->end < end ? area->end : end;
     }
     if (covered_end != end) return NEVA_STATUS_NOT_FOUND;
-    return vm_area_remove_range(map, start, end, 1);
+    VmAreaRemoval removal = { 0 };
+    NevaStatus status = vm_area_remove_prepare_internal(
+        map, start, end, 1, &removal);
+    if (status == NEVA_STATUS_OK) vm_area_remove_commit(&removal);
+    return status;
 }
 
 NevaStatus vm_area_clone_inheritable(VmAreaMap* destination,
