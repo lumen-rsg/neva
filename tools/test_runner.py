@@ -160,6 +160,10 @@ TESTS = [
     # DONTFORK, and ASID-scoped stale-permission removal after migration.
     ('test_mprotect', MPROTECT_EXPECTED, 'transactional_mprotect'),
 
+    # C1: byte-granular growth, partial-page-preserving shrink, zero-fill,
+    # revocation, and thousands of exact-accounting grow/shrink cycles.
+    ('test_sbrk', [b'SBRK_TEST: PASS'], 'transactional_sbrk'),
+
     # P0.3: externally owned pages and IPC receive windows have exact lifetime.
     ('test_page_ownership', [b'PAGE_OWNERSHIP_TEST: PASS'], 'page_ownership'),
     ('ipc_parent', [b'IPC_CHILD: PASS', b'IPC_PARENT: PASS'],

@@ -284,6 +284,7 @@ static int setup_user_thread(NevaThread* t, uintptr_t entry_point,
     object_init(&t->base, NULL);
     t->id = id;
     t->address_space = as;
+    t->brk_floor = brk_base;
     t->brk_base = brk_base;
     t->brk_limit = brk_base + (2048 * MMU_PAGE_SIZE);  // Default: 8 MB heap
     t->k_stack = k_stack;

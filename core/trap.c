@@ -840,6 +840,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 child->id = scheduler_alloc_pid();
                 child->parent_pid = parent->id;
                 child->address_space = child_as;
+                child->brk_floor = parent->brk_floor;
                 child->brk_base = parent->brk_base;
                 child->brk_limit = parent->brk_limit;
                 child->k_stack = child_kstack;
@@ -978,6 +979,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
                 AddressSpace* old_as = current->address_space;
                 current->address_space = new_as;
+                current->brk_floor = elf_result.brk_base;
                 current->brk_base = elf_result.brk_base;
                 current->brk_limit = elf_result.brk_base + (2048 * MMU_PAGE_SIZE);
                 current->shm_next_vaddr = 0;

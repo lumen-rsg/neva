@@ -269,6 +269,25 @@ NevaStatus vm_range_from_length(uintptr_t start, size_t length,
     return NEVA_STATUS_OK;
 }
 
+NevaStatus vm_brk_adjust(uintptr_t current, uintptr_t floor, uintptr_t limit,
+                         int64_t increment, uintptr_t* adjusted) {
+    if (!adjusted || floor > current || current > limit) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (increment >= 0) {
+        uintptr_t amount = (uintptr_t)increment;
+        if (amount > limit - current) return NEVA_STATUS_NO_MEMORY;
+        *adjusted = current + amount;
+        return NEVA_STATUS_OK;
+    }
+
+    // Avoid negating INT64_MIN in signed arithmetic.
+    uint64_t amount = (uint64_t)(-(increment + 1)) + 1U;
+    if (amount > current - floor) return NEVA_STATUS_INVALID_ARGUMENT;
+    *adjusted = current - (uintptr_t)amount;
+    return NEVA_STATUS_OK;
+}
+
 VmLayoutClass vm_layout_classify(uintptr_t start, uintptr_t end) {
     if (start >= end) return VM_LAYOUT_INVALID;
     if (end <= USER_CODE_BASE) return VM_LAYOUT_LOW_GUARD;
@@ -603,6 +622,30 @@ NevaStatus vm_area_remove_prepare(VmAreaMap* map, uintptr_t start,
     return vm_area_remove_prepare_internal(map, start, end, 0, removal);
 }
 
+NevaStatus vm_area_remove_owned_prepare(VmAreaMap* map, uintptr_t start,
+                                        uintptr_t end, VmAreaKind kind,
+                                        uint64_t owner_id,
+                                        VmAreaRemoval* removal) {
+    if (!map || !removal || removal->map || start >= end
+        || (start & (USER_PAGE_SIZE - 1)) != 0
+        || (end & (USER_PAGE_SIZE - 1)) != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+
+    uintptr_t covered_end = start;
+    for (const VmArea* area = map->head; area && covered_end < end;
+         area = area->next) {
+        if (area->end <= covered_end) continue;
+        if (area->start > covered_end) return NEVA_STATUS_NOT_FOUND;
+        if (area->kind != kind || area->owner_id != owner_id) {
+            return NEVA_STATUS_ACCESS_DENIED;
+        }
+        covered_end = area->end < end ? area->end : end;
+    }
+    if (covered_end != end) return NEVA_STATUS_NOT_FOUND;
+    return vm_area_remove_prepare_internal(map, start, end, 1, removal);
+}
+
 void vm_area_remove_commit(VmAreaRemoval* removal) {
     if (!removal || !removal->map) return;
 
@@ -674,26 +717,9 @@ NevaStatus vm_area_remove(VmAreaMap* map, uintptr_t start, uintptr_t end) {
 
 NevaStatus vm_area_remove_owned(VmAreaMap* map, uintptr_t start, uintptr_t end,
                                 VmAreaKind kind, uint64_t owner_id) {
-    if (!map || start >= end
-        || (start & (USER_PAGE_SIZE - 1)) != 0
-        || (end & (USER_PAGE_SIZE - 1)) != 0) {
-        return NEVA_STATUS_INVALID_ARGUMENT;
-    }
-
-    uintptr_t covered_end = start;
-    for (const VmArea* area = map->head; area && covered_end < end;
-         area = area->next) {
-        if (area->end <= covered_end) continue;
-        if (area->start > covered_end) return NEVA_STATUS_NOT_FOUND;
-        if (area->kind != kind || area->owner_id != owner_id) {
-            return NEVA_STATUS_ACCESS_DENIED;
-        }
-        covered_end = area->end < end ? area->end : end;
-    }
-    if (covered_end != end) return NEVA_STATUS_NOT_FOUND;
     VmAreaRemoval removal = { 0 };
-    NevaStatus status = vm_area_remove_prepare_internal(
-        map, start, end, 1, &removal);
+    NevaStatus status = vm_area_remove_owned_prepare(
+        map, start, end, kind, owner_id, &removal);
     if (status == NEVA_STATUS_OK) vm_area_remove_commit(&removal);
     return status;
 }

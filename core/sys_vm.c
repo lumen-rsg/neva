@@ -223,27 +223,53 @@ out:
 
 uint64_t sys_vm_sbrk(NevaThread* current, int64_t increment) {
     if (!current) return UINT64_MAX;
-    uintptr_t old_brk = current->brk_base;
-    if (increment <= 0 || !current->address_space) return old_brk;
+    if (increment == 0) return current->brk_base;
+    if (!current->address_space) return UINT64_MAX;
 
     AddressSpace* as = current->address_space;
-    uintptr_t amount = (uintptr_t)increment;
-    if (old_brk > current->brk_limit
-        || amount > current->brk_limit - old_brk
-        || vm_address_pin(&as->vm) != NEVA_STATUS_OK) {
+    if (vm_address_pin(&as->vm) != NEVA_STATUS_OK) return UINT64_MAX;
+
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    uintptr_t old_brk = current->brk_base;
+    uintptr_t new_brk = 0;
+    if (vm_brk_adjust(old_brk, current->brk_floor, current->brk_limit,
+                      increment, &new_brk) != NEVA_STATUS_OK) {
+        vm_address_unlock(&as->vm, irq_state);
+        vm_address_unpin(&as->vm);
         return UINT64_MAX;
     }
 
-    uint64_t irq_state = vm_address_lock(&as->vm);
-    uintptr_t new_brk = old_brk + amount;
-    uintptr_t start = (old_brk + USER_PAGE_SIZE - 1)
+    uintptr_t old_page_end = (old_brk + USER_PAGE_SIZE - 1)
         & ~((uintptr_t)USER_PAGE_SIZE - 1);
-    uintptr_t end = (new_brk + USER_PAGE_SIZE - 1)
+    uintptr_t new_page_end = (new_brk + USER_PAGE_SIZE - 1)
         & ~((uintptr_t)USER_PAGE_SIZE - 1);
-    if (start < end) {
+
+    if (new_page_end < old_page_end) {
+        VmAreaRemoval removal = { 0 };
+        NevaStatus status = vm_area_remove_owned_prepare(
+            &as->vm.areas, new_page_end, old_page_end,
+            VM_AREA_HEAP, VM_OWNER_HEAP, &removal);
+        if (status != NEVA_STATUS_OK) {
+            vm_address_unlock(&as->vm, irq_state);
+            vm_address_unpin(&as->vm);
+            return UINT64_MAX;
+        }
+        for (uintptr_t va = new_page_end; va < old_page_end;
+             va += USER_PAGE_SIZE) {
+            (void)mmu_unmap_page(as, va);
+        }
+        mmu_prune_empty_user_tables(as, new_page_end, old_page_end);
+        vm_area_remove_commit(&removal);
+        current->brk_base = new_brk;
+        vm_address_unlock(&as->vm, irq_state);
+        vm_address_unpin(&as->vm);
+        return old_brk;
+    }
+
+    if (old_page_end < new_page_end) {
         VmAreaSpec heap = {
-            .start = start,
-            .end = end,
+            .start = old_page_end,
+            .end = new_page_end,
             .prot = VM_PROT_READ | VM_PROT_WRITE,
             .max_prot = VM_PROT_READ | VM_PROT_WRITE,
             .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
@@ -258,10 +284,12 @@ uint64_t sys_vm_sbrk(NevaThread* current, int64_t increment) {
         }
     }
 
-    uintptr_t mapped_end = start;
-    for (uintptr_t va = start; va < end; va += USER_PAGE_SIZE) {
+    uintptr_t mapped_end = old_page_end;
+    for (uintptr_t va = old_page_end; va < new_page_end;
+         va += USER_PAGE_SIZE) {
         uintptr_t physical = pmm_alloc_page();
         if (physical == 0) goto rollback;
+        zero_page(physical);
         if (mmu_map_page(as, va, physical, PTE_USER_PRIVATE_RW) < 0) {
             pmm_free_page(physical);
             goto rollback;
@@ -274,14 +302,16 @@ uint64_t sys_vm_sbrk(NevaThread* current, int64_t increment) {
     return old_brk;
 
 rollback:
-    for (uintptr_t va = start; va < mapped_end; va += USER_PAGE_SIZE) {
+    for (uintptr_t va = old_page_end; va < mapped_end;
+         va += USER_PAGE_SIZE) {
         (void)mmu_unmap_page(as, va);
     }
-    if (start < end) {
-        (void)vm_area_remove_owned(&as->vm.areas, start, end,
+    if (old_page_end < new_page_end) {
+        (void)vm_area_remove_owned(&as->vm.areas,
+                                   old_page_end, new_page_end,
                                    VM_AREA_HEAP, VM_OWNER_HEAP);
     }
-    mmu_prune_empty_user_tables(as, start, end);
+    mmu_prune_empty_user_tables(as, old_page_end, new_page_end);
     vm_address_unlock(&as->vm, irq_state);
     vm_address_unpin(&as->vm);
     return UINT64_MAX;

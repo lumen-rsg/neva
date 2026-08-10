@@ -66,9 +66,10 @@ The plan is based on the current tree, not only on the audit sentence:
   tightened before EL0 starts. Kernel-only `AP` permissions do not replace
   `PTE_UXN`; copied kernel leaves must be EL0-XN and writable kernel leaves must
   be EL1-XN.
-- `core/trap.c` implements `sbrk` by allocating every page immediately. Partial
-  allocation or mapping failure is not rolled back, negative increments do not
-  shrink, and the fixed 8 MiB limit is only a `brk_limit` arithmetic check.
+- `core/sys_vm.c` implements eager C1 `sbrk` through the typed VMA transaction.
+  Growth is zero-filled and rolls back partial allocation; shrink releases the
+  page-aligned suffix while retaining bytes in a partial final page. C2 still
+  needs to replace eager data-page allocation with bounded lazy commitment.
 - The lower-EL fault path treats every non-SVC synchronous exception as a signal
   or fatal process fault. It does not distinguish translation, access-flag,
   permission, COW, guard, or pager faults.
@@ -283,7 +284,11 @@ Verification gate:
 
 ### Milestone C1: Anonymous mapping, unmapping, protection, and `brk`
 
-Status: active as of 2026-08-10.
+Status: active as of 2026-08-10. Production items 1-5 are implemented. The
+transactional `sbrk` slice passed 17/17 native host tests, all four sanitizer
+fuzz domains, and the complete QEMU suites at 1, 4, and 8 vCPUs (52/52, 55/55,
+and 59/59 checks respectively). Legacy SHM placement and the remaining explicit
+allocation-failure matrix keep C1 open.
 
 Production work:
 

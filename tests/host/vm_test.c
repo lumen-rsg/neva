@@ -103,6 +103,43 @@ static int test_range_and_layout(void) {
     return failed;
 }
 
+static int test_brk_adjustment(void) {
+    const uintptr_t floor = USER_CODE_BASE + 2 * USER_PAGE_SIZE;
+    const uintptr_t limit = floor + USER_DEFAULT_BRK_RESERVE;
+    uintptr_t adjusted = 0;
+    int failed = 0;
+
+    failed += expect(vm_brk_adjust(floor, floor, limit, 0, &adjusted)
+                         == NEVA_STATUS_OK
+                     && adjusted == floor,
+                     "zero increment queries current break");
+    failed += expect(vm_brk_adjust(floor, floor, limit, 37, &adjusted)
+                         == NEVA_STATUS_OK
+                     && adjusted == floor + 37,
+                     "positive increment is byte granular");
+    failed += expect(vm_brk_adjust(floor + USER_PAGE_SIZE + 37, floor,
+                                   limit, -(int64_t)(USER_PAGE_SIZE + 9),
+                                   &adjusted) == NEVA_STATUS_OK
+                     && adjusted == floor + 28,
+                     "shrink may retain a partial final page");
+    failed += expect(vm_brk_adjust(floor, floor, limit, -1, &adjusted)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "shrink below initial break is rejected");
+    failed += expect(vm_brk_adjust(floor, floor, limit, INT64_MIN, &adjusted)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "minimum signed increment cannot underflow");
+    failed += expect(vm_brk_adjust(limit, floor, limit, 1, &adjusted)
+                         == NEVA_STATUS_NO_MEMORY,
+                     "growth beyond heap reservation is rejected");
+    failed += expect(vm_brk_adjust(floor - 1, floor, limit, 0, &adjusted)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "current break below floor is rejected");
+    failed += expect(vm_brk_adjust(floor, floor, limit, 0, NULL)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "break adjustment requires output storage");
+    return failed;
+}
+
 static int test_mmap_validation_and_selection(void) {
     const uint32_t private_flags = VM_MAP_PRIVATE | VM_MAP_ANONYMOUS
         | VM_MAP_INHERIT;
@@ -738,6 +775,7 @@ static int test_randomized_reference_model(void) {
 int main(void) {
     int failed = 0;
     failed += test_range_and_layout();
+    failed += test_brk_adjustment();
     failed += test_mmap_validation_and_selection();
     failed += test_insert_merge_and_overlap();
     failed += test_remove_splits_and_reservations();

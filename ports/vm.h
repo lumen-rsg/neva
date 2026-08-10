@@ -153,6 +153,8 @@ void vm_address_unlock(VmAddressState* state, uint64_t irq_state);
 
 NevaStatus vm_range_from_length(uintptr_t start, size_t length,
                                 uintptr_t* rounded_end);
+NevaStatus vm_brk_adjust(uintptr_t current, uintptr_t floor, uintptr_t limit,
+                         int64_t increment, uintptr_t* adjusted);
 VmLayoutClass vm_layout_classify(uintptr_t start, uintptr_t end);
 
 // Validates the frozen mmap ABI and returns its page-rounded length. C1
@@ -176,6 +178,10 @@ NevaStatus vm_mmap_arena_range(uintptr_t address, size_t length,
 NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec);
 NevaStatus vm_area_remove_prepare(VmAreaMap* map, uintptr_t start,
                                   uintptr_t end, VmAreaRemoval* removal);
+NevaStatus vm_area_remove_owned_prepare(VmAreaMap* map, uintptr_t start,
+                                        uintptr_t end, VmAreaKind kind,
+                                        uint64_t owner_id,
+                                        VmAreaRemoval* removal);
 void vm_area_remove_commit(VmAreaRemoval* removal);
 void vm_area_remove_cancel(VmAreaRemoval* removal);
 NevaStatus vm_area_remove(VmAreaMap* map, uintptr_t start, uintptr_t end);

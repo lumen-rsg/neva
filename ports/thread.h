@@ -74,7 +74,8 @@ typedef struct NevaThread {
     ThreadPriority priority;
     HandleEntry* handles;        // Per-process handle table (NULL = use global)
     uint32_t handle_count;       // Next free slot in handles[]
-    uintptr_t brk_base;          // Process break address (for SBRK)
+    uintptr_t brk_floor;         // Immutable initial process break
+    uintptr_t brk_base;          // Current process break (legacy field name)
     uintptr_t brk_limit;         // Maximum brk address (resource limit)
     void* k_stack;               // Kernel stack pointer (for cleanup on exit)
 
