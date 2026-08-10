@@ -33,6 +33,18 @@ static int failure_consumed(void) {
     return sys_rpc(3, SYSTEM_RPC_VM_FAILURE_STATE, 0, 0) == 0 ? 0 : -1;
 }
 
+static volatile uint32_t g_sigbus_count;
+
+static void sigbus_handler(int signal) {
+    if (signal == SIGBUS) g_sigbus_count++;
+}
+
+static void fault_read(uintptr_t address) {
+    uint32_t value;
+    __asm__ volatile("ldrb %w0, [%1]" : "=r"(value) : "r"(address) : "memory");
+    (void)value;
+}
+
 static void fail(const char* reason) {
     neva_print("VM_FAILURE_TEST: FAIL ");
     neva_println(reason);
@@ -45,6 +57,35 @@ static uint8_t* fixed_map(uintptr_t address, size_t length) {
     return (uint8_t*)sys_mmap((void*)address, length,
                               VM_PROT_READ | VM_PROT_WRITE,
                               flags, 0, 0);
+}
+
+static void test_lazy_fault_failure(uint32_t kind, uint32_t fail_on_match,
+                                    uintptr_t address, const char* reason) {
+    uint8_t* mapping = fixed_map(address, 2 * USER_PAGE_SIZE);
+    uint64_t before[4] = { 0, 0, 0, 0 };
+    uint64_t after[4] = { 0, 0, 0, 0 };
+    if ((uintptr_t)mapping != address || read_memory_info(before) < 0
+        || arm_failure(kind, fail_on_match) < 0) {
+        fail(reason);
+    }
+    if (fail_on_match > 1) {
+        fault_read((uintptr_t)mapping);
+        if (read_memory_info(before) < 0) fail(reason);
+    }
+    g_sigbus_count = 0;
+    uintptr_t failed_page = (uintptr_t)mapping
+        + (fail_on_match > 1 ? USER_PAGE_SIZE : 0);
+    fault_read(failed_page);
+    if (g_sigbus_count != 1 || failure_consumed() < 0
+        || read_memory_info(after) < 0
+        || after[0] != before[0] || after[2] != before[2]) {
+        fail(reason);
+    }
+    fault_read(failed_page);
+    if (*(volatile uint8_t*)failed_page != 0
+        || sys_munmap(mapping, 2 * USER_PAGE_SIZE) != NEVA_STATUS_OK) {
+        fail(reason);
+    }
 }
 
 static void test_mmap_failures(void) {
@@ -66,40 +107,17 @@ static void test_mmap_failures(void) {
         fail("mmap metadata recovery");
     }
 
-    uintptr_t data_address = TEST_BASE + 0x00400000ULL;
-    if (read_memory_info(before) < 0
-        || arm_failure(VM_FAILURE_DATA_PAGE, 2) < 0
-        || sys_mmap_raw((void*)data_address, 2 * USER_PAGE_SIZE,
-                        VM_PROT_READ | VM_PROT_WRITE, flags, 0, 0)
-            != NEVA_STATUS_NO_MEMORY
-        || failure_consumed() < 0 || !memory_unchanged(before)) {
-        fail("mmap PMM rollback");
-    }
-    probe = fixed_map(data_address, 2 * USER_PAGE_SIZE);
-    if ((uintptr_t)probe != data_address || probe[0] != 0
-        || probe[USER_PAGE_SIZE] != 0
-        || sys_munmap(probe, 2 * USER_PAGE_SIZE) != NEVA_STATUS_OK
-        || !memory_unchanged(before)) {
-        fail("mmap PMM recovery");
-    }
+    test_lazy_fault_failure(VM_FAILURE_METADATA, 1,
+                            TEST_BASE + 0x00400000ULL,
+                            "fault metadata rollback");
+    test_lazy_fault_failure(VM_FAILURE_DATA_PAGE, 2,
+                            TEST_BASE + 0x00600000ULL,
+                            "fault PMM rollback");
 
     uintptr_t boundary = TEST_BASE + 0x00800000ULL + TWO_MIB
         - USER_PAGE_SIZE;
-    if (read_memory_info(before) < 0
-        || arm_failure(VM_FAILURE_PAGE_TABLE, 2) < 0
-        || sys_mmap_raw((void*)boundary, 2 * USER_PAGE_SIZE,
-                        VM_PROT_READ | VM_PROT_WRITE, flags, 0, 0)
-            != NEVA_STATUS_NO_MEMORY
-        || failure_consumed() < 0 || !memory_unchanged(before)) {
-        fail("mmap page-table rollback");
-    }
-    probe = fixed_map(boundary, 2 * USER_PAGE_SIZE);
-    if ((uintptr_t)probe != boundary || probe[0] != 0
-        || probe[USER_PAGE_SIZE] != 0
-        || sys_munmap(probe, 2 * USER_PAGE_SIZE) != NEVA_STATUS_OK
-        || !memory_unchanged(before)) {
-        fail("mmap page-table recovery");
-    }
+    test_lazy_fault_failure(VM_FAILURE_PAGE_TABLE, 2, boundary,
+                            "fault page-table rollback");
 }
 
 static void test_range_metadata_failures(void) {
@@ -169,12 +187,6 @@ static void test_sbrk_failures(void) {
         || !memory_unchanged(before)) {
         fail("sbrk metadata rollback");
     }
-    if (arm_failure(VM_FAILURE_DATA_PAGE, 2) < 0
-        || sys_sbrk(2 * USER_PAGE_SIZE) != (void*)UINTPTR_MAX
-        || failure_consumed() < 0 || sys_sbrk(0) != floor
-        || !memory_unchanged(before)) {
-        fail("sbrk PMM rollback");
-    }
     uint8_t* growth = (uint8_t*)sys_sbrk(2 * USER_PAGE_SIZE);
     if (growth != floor || growth[0] != 0 || growth[USER_PAGE_SIZE] != 0) {
         fail("sbrk recovery growth");
@@ -240,6 +252,7 @@ static void warm_allocator(void) {
 static void run_failure_matrix(void) {
     uint64_t baseline[4] = { 0, 0, 0, 0 };
     if (read_memory_info(baseline) < 0) fail("live baseline");
+    sys_sigaction(SIGBUS, sigbus_handler);
     test_mmap_failures();
     test_range_metadata_failures();
     test_sbrk_failures();

@@ -71,3 +71,19 @@ size_t pmm_rejected_free_count(void);
 
 // Enable SMP-safe locking in PMM. Call after MMU init completes.
 void pmm_enable_smp(void);
+
+// Establish the ordinary-user reserve after permanent PMM/MMU metadata has
+// been allocated. Private lazy commitments are protected from every ordinary
+// allocator until they are materialized or released.
+int pmm_commit_pool_init(size_t system_reserve_pages);
+int pmm_commit_reserve(size_t page_count);
+void pmm_commit_release(size_t page_count);
+void pmm_commit_restore(size_t page_count);
+void pmm_commit_materialize(size_t page_count);
+size_t pmm_commit_reserved_count(void);
+size_t pmm_system_reserve_count(void);
+
+// Allocate a page against an already-reserved private commitment. Ordinary
+// user allocations may not consume the system reserve or private commitments.
+uintptr_t pmm_alloc_committed_page(void);
+uintptr_t pmm_alloc_user_page(void);

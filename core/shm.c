@@ -81,7 +81,7 @@ ShmRegion* shm_create(size_t size) {
 
     for (uint32_t i = 0; i < page_count; i++) {
         uintptr_t paddr = vm_failure_test_should_fail(VM_FAILURE_DATA_PAGE)
-            ? 0 : pmm_alloc_page();
+            ? 0 : pmm_alloc_user_page();
         if (!paddr) {
             // Rollback: free already-allocated pages
             for (uint32_t j = 0; j < i; j++) {

@@ -27,6 +27,7 @@ TARGETS = {
     "elf": [
         "core/elf.c",
         "core/vm.c",
+        "core/vm_quota.c",
         "core/spinlock.c",
         "tests/fuzz/elf_fuzz.c",
         "-DNEVA_HOST_TEST",

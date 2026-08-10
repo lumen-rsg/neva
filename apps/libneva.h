@@ -566,6 +566,7 @@ void neva_print_int(uint64_t val);
 
 #define SIGHUP    1
 #define SIGINT    2
+#define SIGBUS    7
 #define SIGKILL   9
 #define SIGSEGV   11
 #define SIGTERM   15

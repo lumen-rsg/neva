@@ -49,6 +49,9 @@ void main(void) {
         neva_println("ASID_ISOLATION_TEST: FAIL sbrk");
         sys_exit(1);
     }
+    // C2 sbrk reserves lazily. Materialize the test page before recording the
+    // physical-page baseline used by the ASID rollover loop.
+    *page = 0;
 
     uint64_t baseline[4] = { 0, 0, 0, 0 };
     if (read_memory_info(baseline) < 0) {

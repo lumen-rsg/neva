@@ -170,6 +170,10 @@ TESTS = [
     # revocation, and thousands of exact-accounting grow/shrink cycles.
     ('test_sbrk', [b'SBRK_TEST: PASS'], 'transactional_sbrk'),
 
+    # C2: reservations consume no frame, first touch is zero-filled, quota and
+    # system-reserve boundaries fail closed, and lazy user copies prevalidate.
+    ('test_demand_paging', [b'DEMAND_PAGING_TEST: PASS'], 'demand_paging'),
+
     # P0.3: externally owned pages and IPC receive windows have exact lifetime.
     ('test_page_ownership', [b'PAGE_OWNERSHIP_TEST: PASS'], 'page_ownership'),
 

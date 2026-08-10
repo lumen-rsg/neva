@@ -164,6 +164,7 @@ void vm_area_map_init(VmAreaMap* map) {
     if (!map) return;
     map->head = NULL;
     map->area_count = 0;
+    map->quota = NULL;
 }
 
 void vm_area_map_destroy(VmAreaMap* map) {
@@ -171,6 +172,9 @@ void vm_area_map_destroy(VmAreaMap* map) {
     VmArea* area = map->head;
     while (area) {
         VmArea* next = area->next;
+        if (map->quota) {
+            vm_quota_area_release(map->quota, area, area->start, area->end);
+        }
         vm_area_node_release(area);
         area = next;
     }
@@ -181,6 +185,8 @@ void vm_area_map_destroy(VmAreaMap* map) {
 void vm_address_state_init(VmAddressState* state) {
     if (!state) return;
     vm_area_map_init(&state->areas);
+    state->quota = (VmQuota){ 0 };
+    state->areas.quota = &state->quota;
     state->retained_pages = NULL;
     spinlock_init(&state->lock);
     spinlock_init(&state->lifetime_lock);
@@ -602,6 +608,21 @@ NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec) {
 
     int merge_previous = vm_area_merges_before(previous, spec);
     int merge_next = vm_area_merges_after(spec, next);
+    VmArea* inserted = NULL;
+    if (!merge_previous && !merge_next) {
+        if (map->area_count >= VM_MAX_AREAS_PER_PROCESS) {
+            return NEVA_STATUS_NO_MEMORY;
+        }
+        inserted = vm_area_node_acquire();
+        if (!inserted) return NEVA_STATUS_NO_MEMORY;
+    }
+    if (map->quota) {
+        NevaStatus quota_status = vm_quota_area_charge(map->quota, spec);
+        if (quota_status != NEVA_STATUS_OK) {
+            vm_area_node_release(inserted);
+            return quota_status;
+        }
+    }
     if (merge_previous) {
         previous->end = spec->end;
         if (merge_next) {
@@ -618,9 +639,6 @@ NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec) {
         return NEVA_STATUS_OK;
     }
 
-    if (map->area_count >= VM_MAX_AREAS_PER_PROCESS) return NEVA_STATUS_NO_MEMORY;
-    VmArea* inserted = vm_area_node_acquire();
-    if (!inserted) return NEVA_STATUS_NO_MEMORY;
     vm_area_copy_spec(inserted, spec);
     inserted->next = next;
     if (previous) previous->next = inserted;
@@ -705,6 +723,13 @@ void vm_area_remove_commit(VmAreaRemoval* removal) {
             previous = area;
             area = area->next;
             continue;
+        }
+
+        uintptr_t release_start = area->start > start ? area->start : start;
+        uintptr_t release_end = area->end < end ? area->end : end;
+        if (map->quota) {
+            vm_quota_area_release(map->quota, area,
+                                  release_start, release_end);
         }
 
         if (start <= area->start && end >= area->end) {
@@ -941,6 +966,7 @@ NevaStatus vm_retained_publish(VmAddressState* state,
     reservation->count--;
     node->virtual_address = virtual_address;
     node->physical_address = physical_address;
+    node->state = VM_PAGE_RETAINED;
     node->next = *link;
     *link = node;
     return NEVA_STATUS_OK;
@@ -952,7 +978,8 @@ uintptr_t vm_retained_find(const VmAddressState* state,
     for (const VmRetainedPage* page = state->retained_pages;
          page && page->virtual_address <= virtual_address; page = page->next) {
         if (page->virtual_address == virtual_address) {
-            return page->physical_address;
+            return page->state == VM_PAGE_RETAINED
+                ? page->physical_address : 0;
         }
     }
     return 0;
@@ -964,12 +991,79 @@ uintptr_t vm_retained_take(VmAddressState* state, uintptr_t virtual_address) {
     while (*link && (*link)->virtual_address < virtual_address) {
         link = &(*link)->next;
     }
-    if (!*link || (*link)->virtual_address != virtual_address) return 0;
+    if (!*link || (*link)->virtual_address != virtual_address
+        || (*link)->state != VM_PAGE_RETAINED) {
+        return 0;
+    }
     VmRetainedPage* page = *link;
     uintptr_t physical = page->physical_address;
     *link = page->next;
     vm_retained_node_release(page);
     return physical;
+}
+
+NevaStatus vm_fault_page_claim(VmAddressState* state,
+                               uintptr_t virtual_address,
+                               uint64_t* claim_id) {
+    if (!state || !claim_id
+        || (virtual_address & (USER_PAGE_SIZE - 1)) != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    VmRetainedPage** link = &state->retained_pages;
+    while (*link && (*link)->virtual_address < virtual_address) {
+        link = &(*link)->next;
+    }
+    if (*link && (*link)->virtual_address == virtual_address) {
+        return NEVA_STATUS_BUSY;
+    }
+    VmRetainedPage* page = vm_retained_node_acquire();
+    if (!page) return NEVA_STATUS_NO_MEMORY;
+    page->virtual_address = virtual_address;
+    page->physical_address = 0;
+    page->claim_id++;
+    if (page->claim_id == 0) page->claim_id++;
+    page->state = VM_PAGE_FAULTING;
+    page->next = *link;
+    *link = page;
+    *claim_id = page->claim_id;
+    return NEVA_STATUS_OK;
+}
+
+int vm_fault_page_release(VmAddressState* state, uintptr_t virtual_address,
+                          uint64_t claim_id) {
+    if (!state) return 0;
+    VmRetainedPage** link = &state->retained_pages;
+    while (*link && (*link)->virtual_address < virtual_address) {
+        link = &(*link)->next;
+    }
+    if (!*link || (*link)->virtual_address != virtual_address
+        || (*link)->state != VM_PAGE_FAULTING
+        || (*link)->claim_id != claim_id) {
+        return 0;
+    }
+    VmRetainedPage* page = *link;
+    *link = page->next;
+    vm_retained_node_release(page);
+    return 1;
+}
+
+size_t vm_fault_page_cancel_range(VmAddressState* state, uintptr_t start,
+                                  uintptr_t end) {
+    if (!state || start >= end) return 0;
+    size_t cancelled = 0;
+    VmRetainedPage** link = &state->retained_pages;
+    while (*link) {
+        VmRetainedPage* page = *link;
+        if (page->virtual_address >= end) break;
+        if (page->virtual_address < start || page->state != VM_PAGE_FAULTING) {
+            link = &page->next;
+            continue;
+        }
+        *link = page->next;
+        vm_retained_node_release(page);
+        cancelled++;
+    }
+    return cancelled;
 }
 
 NevaStatus vm_area_clone_inheritable(VmAreaMap* destination,

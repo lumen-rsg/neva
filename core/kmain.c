@@ -131,19 +131,8 @@ int process_setup_user_address_space(AddressSpace* as, const char* argv_buf,
         return -1;
     }
 
-    // 1. Map the stack pages at USER_STACK_BASE (16 pages = 64 KB)
-    for (int i = 0; i < 16; i++) {
-        uintptr_t stack_phys = pmm_alloc_page();
-        if (stack_phys == 0) {
-            LOG_ERROR0("process image: failed to allocate stack page\n");
-            return -1;
-        }
-        if (mmu_map_page(as, USER_STACK_BASE + (i * MMU_PAGE_SIZE),
-                         stack_phys, PTE_USER_PRIVATE_RW) < 0) {
-            pmm_free_page(stack_phys);
-            return -1;
-        }
-    }
+    // The fixed stack is a committed reservation. C2 materializes each page
+    // only when EL0 first accesses it.
 
     // 2. Map the exit trampoline page at USER_TRAMPOLINE_BASE
     VmAreaSpec trampoline = {
@@ -157,7 +146,7 @@ int process_setup_user_address_space(AddressSpace* as, const char* argv_buf,
         .owner_id = VM_OWNER_EXIT_TRAMPOLINE,
     };
     if (process_publish_area(as, &trampoline) < 0) return -1;
-    uintptr_t trampoline_phys = pmm_alloc_page();
+    uintptr_t trampoline_phys = pmm_alloc_user_page();
     if (trampoline_phys == 0) {
         LOG_ERROR0("process image: failed to allocate exit trampoline\n");
         return -1;
@@ -186,7 +175,7 @@ int process_setup_user_address_space(AddressSpace* as, const char* argv_buf,
         .owner_id = VM_OWNER_SIGNAL_TRAMPOLINE,
     };
     if (process_publish_area(as, &signal_trampoline) < 0) return -1;
-    uintptr_t sigtramp_phys = pmm_alloc_page();
+    uintptr_t sigtramp_phys = pmm_alloc_user_page();
     if (sigtramp_phys == 0) {
         LOG_ERROR0("process image: failed to allocate signal trampoline\n");
         return -1;
@@ -241,7 +230,7 @@ int process_setup_user_address_space(AddressSpace* as, const char* argv_buf,
             .owner_id = VM_OWNER_ARGV,
         };
         if (process_publish_area(as, &argv) < 0) return -1;
-        uintptr_t argv_phys = pmm_alloc_page();
+        uintptr_t argv_phys = pmm_alloc_committed_page();
         if (!argv_phys) return -1;
 
         uint8_t* page = (uint8_t*)argv_phys;

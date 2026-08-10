@@ -1,0 +1,180 @@
+#include "vm_fault.h"
+
+#include "pmm.h"
+#include "vm.h"
+#include "vm_failure.h"
+
+static uintptr_t page_floor(uintptr_t address) {
+    return address & ~((uintptr_t)USER_PAGE_SIZE - 1);
+}
+
+static void zero_page(uintptr_t physical) {
+    uint64_t* words = (uint64_t*)physical;
+    for (size_t i = 0; i < USER_PAGE_SIZE / sizeof(uint64_t); i++) {
+        words[i] = 0;
+    }
+}
+
+static int area_allows(const VmArea* area, VmAccessType access) {
+    if (!area || area->kind == VM_AREA_GUARD || area->prot == VM_PROT_NONE) {
+        return 0;
+    }
+    if (access == VM_ACCESS_WRITE) {
+        return (area->prot & VM_PROT_WRITE) != 0;
+    }
+    if (access == VM_ACCESS_EXECUTE) {
+        return (area->prot & VM_PROT_EXEC) != 0;
+    }
+    return (area->prot & VM_PROT_READ) != 0;
+}
+
+static int area_is_lazy_private(const VmArea* area) {
+    return area && (area->map_flags & VM_MAP_PRIVATE) != 0
+        && (area->max_prot & VM_PROT_WRITE) != 0
+        && (area->kind == VM_AREA_ANONYMOUS
+            || area->kind == VM_AREA_HEAP
+            || area->kind == VM_AREA_STACK);
+}
+
+static uint64_t pte_flags_for_area(const VmArea* area) {
+    return (area->prot & VM_PROT_WRITE) != 0
+        ? PTE_USER_PRIVATE_RW : PTE_USER_PRIVATE_RO;
+}
+
+VmFaultResult vm_fault_resolve(AddressSpace* as, uintptr_t address,
+                               VmAccessType access) {
+    if (!as || address >= USER_STACK_TOP
+        || (access != VM_ACCESS_READ && access != VM_ACCESS_WRITE
+            && access != VM_ACCESS_EXECUTE)) {
+        return VM_FAULT_INVALID;
+    }
+    NevaStatus pin_status = vm_address_pin(&as->vm);
+    if (pin_status != NEVA_STATUS_OK) return VM_FAULT_INVALID;
+
+    uintptr_t virtual_page = page_floor(address);
+    uint64_t claim_id = 0;
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    const VmArea* area = vm_area_find(&as->vm.areas, address);
+    if (!area_allows(area, access) || !area_is_lazy_private(area)
+        || mmu_get_physical(as, virtual_page) != 0
+        || vm_retained_find(&as->vm, virtual_page) != 0) {
+        vm_address_unlock(&as->vm, irq_state);
+        vm_address_unpin(&as->vm);
+        return VM_FAULT_INVALID;
+    }
+    NevaStatus claim_status = vm_fault_page_claim(
+        &as->vm, virtual_page, &claim_id);
+    if (claim_status != NEVA_STATUS_OK) {
+        vm_address_unlock(&as->vm, irq_state);
+        vm_address_unpin(&as->vm);
+        return claim_status == NEVA_STATUS_BUSY
+            ? VM_FAULT_RETRY : VM_FAULT_NO_MEMORY;
+    }
+    vm_address_unlock(&as->vm, irq_state);
+
+    uintptr_t physical = vm_failure_test_should_fail(VM_FAILURE_DATA_PAGE)
+        ? 0 : pmm_alloc_committed_page();
+    if (physical != 0) zero_page(physical);
+
+    irq_state = vm_address_lock(&as->vm);
+    area = vm_area_find(&as->vm.areas, address);
+    int claim_owned = vm_fault_page_release(
+        &as->vm, virtual_page, claim_id);
+    int still_valid = claim_owned && area_allows(area, access)
+        && area_is_lazy_private(area)
+        && mmu_get_physical(as, virtual_page) == 0
+        && vm_retained_find(&as->vm, virtual_page) == 0;
+    VmFaultResult result = VM_FAULT_INVALID;
+    if (still_valid && physical == 0) {
+        result = VM_FAULT_NO_MEMORY;
+    } else if (still_valid) {
+        int map_status = mmu_map_page(as, virtual_page, physical,
+                                      pte_flags_for_area(area));
+        if (map_status == 0) {
+            physical = 0;
+            result = VM_FAULT_RESOLVED;
+        } else {
+            mmu_prune_empty_user_tables(
+                as, virtual_page, virtual_page + USER_PAGE_SIZE);
+            result = VM_FAULT_NO_MEMORY;
+        }
+    }
+    vm_address_unlock(&as->vm, irq_state);
+    vm_address_unpin(&as->vm);
+    if (physical != 0) pmm_free_page(physical);
+    return result;
+}
+
+static NevaStatus validate_vma_range_locked(AddressSpace* as,
+                                            uintptr_t address,
+                                            uintptr_t end,
+                                            VmAccessType access) {
+    uintptr_t cursor = address;
+    while (cursor < end) {
+        const VmArea* area = vm_area_find(&as->vm.areas, cursor);
+        if (!area_allows(area, access)) return NEVA_STATUS_FAULT;
+        cursor = area->end < end ? area->end : end;
+    }
+    return NEVA_STATUS_OK;
+}
+
+NevaStatus vm_user_range_prepare(AddressSpace* as, uintptr_t address,
+                                 size_t size, int write_access) {
+    if (!as) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (size == 0) return NEVA_STATUS_OK;
+    if (address >= USER_STACK_TOP || size > USER_STACK_TOP - address) {
+        return NEVA_STATUS_FAULT;
+    }
+    uintptr_t end = address + size;
+    NevaStatus status = vm_address_pin(&as->vm);
+    if (status != NEVA_STATUS_OK) return status;
+
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    status = validate_vma_range_locked(
+        as, address, end, write_access ? VM_ACCESS_WRITE : VM_ACCESS_READ);
+    vm_address_unlock(&as->vm, irq_state);
+    if (status != NEVA_STATUS_OK) {
+        vm_address_unpin(&as->vm);
+        return status;
+    }
+
+    uintptr_t page = page_floor(address);
+    while (page < end) {
+        uintptr_t translated = 0;
+        if (mmu_translate_user(as, page, write_access, &translated) < 0) {
+            VmFaultResult result = vm_fault_resolve(
+                as, page, write_access ? VM_ACCESS_WRITE : VM_ACCESS_READ);
+            if (result != VM_FAULT_RESOLVED) {
+                vm_address_unpin(&as->vm);
+                return result == VM_FAULT_NO_MEMORY
+                    ? NEVA_STATUS_NO_MEMORY : NEVA_STATUS_FAULT;
+            }
+        }
+        if (page > UINTPTR_MAX - USER_PAGE_SIZE) break;
+        page += USER_PAGE_SIZE;
+    }
+    vm_address_unpin(&as->vm);
+    return NEVA_STATUS_OK;
+}
+
+size_t vm_user_accessible_prefix(AddressSpace* as, uintptr_t address,
+                                 size_t maximum, int write_access) {
+    if (!as || maximum == 0 || address >= USER_STACK_TOP) return 0;
+    size_t bounded = maximum;
+    if (bounded > USER_STACK_TOP - address) {
+        bounded = USER_STACK_TOP - address;
+    }
+    if (vm_address_pin(&as->vm) != NEVA_STATUS_OK) return 0;
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    uintptr_t cursor = address;
+    uintptr_t end = address + bounded;
+    VmAccessType access = write_access ? VM_ACCESS_WRITE : VM_ACCESS_READ;
+    while (cursor < end) {
+        const VmArea* area = vm_area_find(&as->vm.areas, cursor);
+        if (!area_allows(area, access)) break;
+        cursor = area->end < end ? area->end : end;
+    }
+    vm_address_unlock(&as->vm, irq_state);
+    vm_address_unpin(&as->vm);
+    return (size_t)(cursor - address);
+}

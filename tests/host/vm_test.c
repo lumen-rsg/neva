@@ -871,6 +871,39 @@ static int test_randomized_reference_model(void) {
     return failed;
 }
 
+static int test_fault_claim_cancellation(void) {
+    vm_area_pool_init();
+    VmAddressState state;
+    vm_address_state_init(&state);
+    size_t retained_before = vm_retained_pool_available();
+    uint64_t first_claim = 0;
+    uint64_t second_claim = 0;
+    int failed = 0;
+    failed += expect(vm_fault_page_claim(&state, TEST_PAGE(0), &first_claim)
+                         == NEVA_STATUS_OK
+                     && first_claim != 0,
+                     "first-touch claim publishes one owner");
+    failed += expect(vm_fault_page_claim(&state, TEST_PAGE(0), &second_claim)
+                         == NEVA_STATUS_BUSY,
+                     "concurrent first touch observes the winner");
+    failed += expect(vm_fault_page_cancel_range(
+                         &state, TEST_PAGE(0), TEST_PAGE(1)) == 1,
+                     "unmap cancels an in-flight first touch");
+    failed += expect(vm_fault_page_claim(&state, TEST_PAGE(0), &second_claim)
+                         == NEVA_STATUS_OK
+                     && second_claim != first_claim,
+                     "remap receives a fresh fault claim generation");
+    failed += expect(vm_fault_page_release(
+                         &state, TEST_PAGE(0), first_claim) == 0,
+                     "stale fault winner cannot release remapped claim");
+    failed += expect(vm_fault_page_release(
+                         &state, TEST_PAGE(0), second_claim) == 1,
+                     "current fault winner releases its claim");
+    failed += expect(vm_retained_pool_available() == retained_before,
+                     "fault claim cancellation restores metadata baseline");
+    return failed;
+}
+
 int main(void) {
     int failed = 0;
     failed += test_range_and_layout();
@@ -885,6 +918,7 @@ int main(void) {
     failed += test_protect_and_retained_transactions();
     failed += test_fork_clone_pool_rollback();
     failed += test_randomized_reference_model();
+    failed += test_fault_claim_cancellation();
     if (failed == 0) puts("vm_test: PASS");
     return failed == 0 ? 0 : 1;
 }

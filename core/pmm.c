@@ -47,6 +47,9 @@ static size_t total_pages = 0;
 static size_t free_pages = 0;
 static size_t first_managed_page = 0;
 static size_t rejected_frees = 0;
+static size_t committed_pages = 0;
+static size_t system_reserve_pages = 0;
+static int commit_pool_ready = 0;
 
 // SMP-safe locking
 static SpinLock g_pmm_lock;
@@ -54,6 +57,106 @@ static int pmm_smp_ready = 0;
 
 void pmm_enable_smp(void) {
     pmm_smp_ready = 1;
+}
+
+int pmm_commit_pool_init(size_t reserve_pages) {
+    int need_lock = pmm_smp_ready;
+    uint64_t flags = 0;
+    if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
+    int result = -1;
+    if (!commit_pool_ready && reserve_pages > 0 && reserve_pages < free_pages) {
+        system_reserve_pages = reserve_pages;
+        committed_pages = 0;
+        commit_pool_ready = 1;
+        result = 0;
+    }
+    if (need_lock) {
+        spinlock_release(&g_pmm_lock);
+        spinlock_irq_restore(flags);
+    }
+    return result;
+}
+
+int pmm_commit_reserve(size_t page_count) {
+    if (page_count == 0) return 0;
+    int need_lock = pmm_smp_ready;
+    uint64_t flags = 0;
+    if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
+    int result = -1;
+    if (commit_pool_ready && page_count <= SIZE_MAX - committed_pages
+        && system_reserve_pages <= free_pages
+        && committed_pages <= free_pages - system_reserve_pages
+        && page_count <= free_pages - system_reserve_pages - committed_pages) {
+        committed_pages += page_count;
+        result = 0;
+    }
+    if (need_lock) {
+        spinlock_release(&g_pmm_lock);
+        spinlock_irq_restore(flags);
+    }
+    return result;
+}
+
+void pmm_commit_release(size_t page_count) {
+    if (page_count == 0) return;
+    int need_lock = pmm_smp_ready;
+    uint64_t flags = 0;
+    if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
+    if (commit_pool_ready && page_count <= committed_pages) {
+        committed_pages -= page_count;
+    } else {
+        rejected_frees++;
+    }
+    if (need_lock) {
+        spinlock_release(&g_pmm_lock);
+        spinlock_irq_restore(flags);
+    }
+}
+
+void pmm_commit_restore(size_t page_count) {
+    if (page_count == 0) return;
+    int need_lock = pmm_smp_ready;
+    uint64_t flags = 0;
+    if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
+    if (commit_pool_ready && page_count <= SIZE_MAX - committed_pages) {
+        // The caller still owns the resident frame. Restoring its promise
+        // before releasing that frame therefore cannot overcommit memory.
+        committed_pages += page_count;
+    } else {
+        rejected_frees++;
+    }
+    if (need_lock) {
+        spinlock_release(&g_pmm_lock);
+        spinlock_irq_restore(flags);
+    }
+}
+
+void pmm_commit_materialize(size_t page_count) {
+    pmm_commit_release(page_count);
+}
+
+size_t pmm_commit_reserved_count(void) {
+    int need_lock = pmm_smp_ready;
+    uint64_t flags = 0;
+    if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
+    size_t count = committed_pages;
+    if (need_lock) {
+        spinlock_release(&g_pmm_lock);
+        spinlock_irq_restore(flags);
+    }
+    return count;
+}
+
+size_t pmm_system_reserve_count(void) {
+    int need_lock = pmm_smp_ready;
+    uint64_t flags = 0;
+    if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
+    size_t count = system_reserve_pages;
+    if (need_lock) {
+        spinlock_release(&g_pmm_lock);
+        spinlock_irq_restore(flags);
+    }
+    return count;
 }
 
 // ============================================================================
@@ -145,10 +248,48 @@ static int free_list_contains(int order, size_t target_idx) {
 // Core allocation
 // ============================================================================
 
-static uintptr_t buddy_alloc(int order) {
+typedef enum {
+    PMM_ALLOC_KERNEL = 0,
+    PMM_ALLOC_USER,
+    PMM_ALLOC_COMMITTED,
+} PmmAllocationClass;
+
+static uintptr_t buddy_alloc(int order, PmmAllocationClass allocation_class) {
     int need_lock = pmm_smp_ready;
     uint64_t flags = 0;
     if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
+
+    size_t requested_pages = block_size(order);
+    if (commit_pool_ready) {
+        size_t protected_pages = committed_pages;
+        if (allocation_class == PMM_ALLOC_USER) {
+            if (protected_pages > SIZE_MAX - system_reserve_pages) {
+                if (need_lock) {
+                    spinlock_release(&g_pmm_lock);
+                    spinlock_irq_restore(flags);
+                }
+                return 0;
+            }
+            protected_pages += system_reserve_pages;
+        } else if (allocation_class == PMM_ALLOC_COMMITTED) {
+            if (committed_pages < requested_pages) {
+                if (need_lock) {
+                    spinlock_release(&g_pmm_lock);
+                    spinlock_irq_restore(flags);
+                }
+                return 0;
+            }
+            protected_pages = committed_pages - requested_pages;
+        }
+        if (free_pages < requested_pages
+            || free_pages - requested_pages < protected_pages) {
+            if (need_lock) {
+                spinlock_release(&g_pmm_lock);
+                spinlock_irq_restore(flags);
+            }
+            return 0;
+        }
+    }
 
     // Find first available order >= requested
     int avail = order;
@@ -161,7 +302,6 @@ static uintptr_t buddy_alloc(int order) {
     }
 
     size_t block = paddr_to_idx((uintptr_t)free_lists[avail]);
-    size_t requested_pages = block_size(order);
     if (!block_metadata_matches(block, avail, PAGE_STATE_FREE_HEAD,
                                 PAGE_STATE_FREE_TAIL)
         || free_pages < requested_pages) {
@@ -297,6 +437,9 @@ void pmm_init(uintptr_t ram_base, size_t ram_size, uintptr_t kernel_end) {
     pmm_smp_ready = 0;
     spinlock_init(&g_pmm_lock);
     rejected_frees = 0;
+    committed_pages = 0;
+    system_reserve_pages = 0;
+    commit_pool_ready = 0;
 
     // Place page_order_map right after kernel, page-aligned
     uintptr_t meta = (kernel_end + PAGE_SIZE - 1) & ~((uintptr_t)PAGE_SIZE - 1);
@@ -348,7 +491,15 @@ void pmm_init(uintptr_t ram_base, size_t ram_size, uintptr_t kernel_end) {
 }
 
 uintptr_t pmm_alloc_page(void) {
-    return buddy_alloc(0);
+    return buddy_alloc(0, PMM_ALLOC_KERNEL);
+}
+
+uintptr_t pmm_alloc_user_page(void) {
+    return buddy_alloc(0, PMM_ALLOC_USER);
+}
+
+uintptr_t pmm_alloc_committed_page(void) {
+    return buddy_alloc(0, PMM_ALLOC_COMMITTED);
 }
 
 void pmm_free_page(uintptr_t paddr) {
@@ -359,7 +510,7 @@ void pmm_free_page(uintptr_t paddr) {
 
 uintptr_t pmm_alloc_pages(int order) {
     if (order < 0 || order > BUDDY_MAX_ORDER) return 0;
-    return buddy_alloc(order);
+    return buddy_alloc(order, PMM_ALLOC_KERNEL);
 }
 
 void pmm_free_pages(uintptr_t paddr, int order) {

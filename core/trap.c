@@ -24,6 +24,7 @@
 #include "panic.h"
 #include "neva_abi.h"
 #include "sys_vm.h"
+#include "vm_fault.h"
 
 #define SYSCALL_BINARY_NAME_MAX 64
 #define SYSCALL_SERVICE_NAME_MAX 32
@@ -1650,13 +1651,40 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
     } else {
         // Fault in current thread
         NevaThread* current = scheduler_current_thread();
+        int fault_signal = SIGSEGV;
 
-        // If user process has SIGSEGV handler, deliver signal instead of killing
         if (current && current->address_space
-            && current->signals.handlers[SIGSEGV] != SIG_DFL
-            && current->signals.handlers[SIGSEGV] != SIG_IGN
+            && (exception_class == 0x20 || exception_class == 0x24)) {
+            uint64_t far;
+            __asm__ volatile("mrs %0, far_el1" : "=r"(far));
+            uint32_t fault_status = (uint32_t)(esr & 0x3FU);
+            int translation_or_access = (fault_status >= 0x04U
+                                         && fault_status <= 0x0BU);
+            if (translation_or_access) {
+                VmAccessType access = exception_class == 0x20
+                    ? VM_ACCESS_EXECUTE
+                    : ((esr & (1ULL << 6)) != 0
+                        ? VM_ACCESS_WRITE : VM_ACCESS_READ);
+                VmFaultResult fault_result = vm_fault_resolve(
+                    current->address_space, (uintptr_t)far, access);
+                if (fault_result == VM_FAULT_RESOLVED) {
+                    return (uint64_t)frame;
+                }
+                if (fault_result == VM_FAULT_RETRY) {
+                    return scheduler_switch((uint64_t)frame);
+                }
+                if (fault_result == VM_FAULT_NO_MEMORY) {
+                    fault_signal = SIGBUS;
+                }
+            }
+        }
+
+        // Deliver a typed memory signal when the process installed a handler.
+        if (current && current->address_space
+            && current->signals.handlers[fault_signal] != SIG_DFL
+            && current->signals.handlers[fault_signal] != SIG_IGN
             && !current->signals.in_signal) {
-            current->signals.pending |= (1U << SIGSEGV);
+            current->signals.pending |= (1U << fault_signal);
             int sig = signal_check_pending(current);
             if (sig > 0) {
                 uint64_t new_sp = signal_deliver(frame, sig, current);

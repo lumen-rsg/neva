@@ -12,6 +12,7 @@
 #include "debug.h"
 #include "spinlock.h"
 #include "vm_failure.h"
+#include "panic.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -251,17 +252,31 @@ int mmu_map_page(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr, uint64_t fl
     if ((paddr & (MMU_PAGE_SIZE - 1)) != 0) return -1;
     if (!user_mapping_matches_area(as, vaddr, flags)) return -1;
 
-    uint64_t* pte = walk_table(as->pgd, vaddr, 1);
-    if (!pte) return -1;
+    int account_resident = (flags & PTE_USER) != 0 && as != &kernel_as;
+    if (account_resident) {
+        NevaStatus quota_status = vm_quota_resident_acquire(&as->vm);
+        if (quota_status != NEVA_STATUS_OK) return quota_status;
+    }
 
-    if (*pte & PTE_VALID) {
-        LOG_WARN0("mmu_map_page: already mapped\n");
+    uint64_t* pte = walk_table(as->pgd, vaddr, 1);
+    if (!pte) {
+        if (account_resident) vm_quota_resident_release(&as->vm);
         return -1;
     }
 
-    if (mapping_frame_acquire(paddr, flags) < 0) return -1;
+    if (*pte & PTE_VALID) {
+        LOG_WARN0("mmu_map_page: already mapped\n");
+        if (account_resident) vm_quota_resident_release(&as->vm);
+        return -1;
+    }
+
+    if (mapping_frame_acquire(paddr, flags) < 0) {
+        if (account_resident) vm_quota_resident_release(&as->vm);
+        return -1;
+    }
 
     *pte = make_page_entry(paddr, flags);
+    if (account_resident) vm_quota_materialize(&as->vm, vaddr);
     return 0;
 }
 
@@ -300,11 +315,14 @@ uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr) {
 
     uintptr_t paddr = pte_to_paddr(*pte);
     uint64_t flags = *pte & ~0x0000FFFFFFFFF000ULL;
+    int account_resident = (flags & PTE_USER) != 0 && as != &kernel_as;
+    if (account_resident) vm_quota_dematerialize(&as->vm, vaddr);
     *pte = 0;
     // A frame may become reusable only after every participating CPU has
     // discarded this address-space-qualified translation.
     mmu_tlb_invalidate_page(as, vaddr);
     mapping_frame_release(paddr, flags);
+    if (account_resident) vm_quota_resident_release(&as->vm);
     return paddr;
 }
 
@@ -628,7 +646,7 @@ int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent) {
         const VmArea* area = vm_area_find(&parent->vm.areas,
                                           page->virtual_address);
         if (!area || (area->map_flags & VM_MAP_DONTFORK) != 0) continue;
-        uintptr_t copy = pmm_alloc_page();
+        uintptr_t copy = pmm_alloc_committed_page();
         if (copy == 0) goto out;
         uint8_t* source = (uint8_t*)page->physical_address;
         uint8_t* destination = (uint8_t*)copy;
@@ -687,7 +705,13 @@ int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent) {
 
                     // Allocate new physical page and copy contents
                     uintptr_t src_paddr = pte_to_paddr(pte);
-                    uintptr_t new_page = pmm_alloc_page();
+                    int committed = (area->map_flags & VM_MAP_PRIVATE) != 0
+                        && (area->max_prot & VM_PROT_WRITE) != 0
+                        && (area->kind == VM_AREA_ANONYMOUS
+                            || area->kind == VM_AREA_HEAP
+                            || area->kind == VM_AREA_STACK);
+                    uintptr_t new_page = committed
+                        ? pmm_alloc_committed_page() : pmm_alloc_user_page();
                     if (new_page == 0) goto out;
 
                     // Copy page data
@@ -757,8 +781,14 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
                     if (pte_table[pte_i] & PTE_USER) {
                         uintptr_t paddr = pte_to_paddr(pte_table[pte_i]);
                         uint64_t pte = pte_table[pte_i];
+                        uintptr_t vaddr = ((uintptr_t)pgd_i << MMU_PGD_SHIFT)
+                            | ((uintptr_t)pud_i << MMU_PUD_SHIFT)
+                            | ((uintptr_t)pmd_i << MMU_PMD_SHIFT)
+                            | ((uintptr_t)pte_i << MMU_PTE_SHIFT);
+                        vm_quota_dematerialize(&as->vm, vaddr);
                         pte_table[pte_i] = 0; // Clear the entry
                         mapping_frame_release(paddr, pte);
+                        vm_quota_resident_release(&as->vm);
                     }
                 }
 
@@ -774,9 +804,19 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
     }
 
     while (as->vm.retained_pages) {
-        uintptr_t physical = vm_retained_take(
-            &as->vm, as->vm.retained_pages->virtual_address);
-        if (physical != 0) pmm_free_page(physical);
+        if (as->vm.retained_pages->state == VM_PAGE_FAULTING) {
+            (void)vm_fault_page_cancel_range(
+                &as->vm, as->vm.retained_pages->virtual_address,
+                as->vm.retained_pages->virtual_address + USER_PAGE_SIZE);
+            continue;
+        }
+        uintptr_t virtual_address = as->vm.retained_pages->virtual_address;
+        uintptr_t physical = vm_retained_take(&as->vm, virtual_address);
+        if (physical != 0) {
+            vm_quota_dematerialize(&as->vm, virtual_address);
+            vm_quota_resident_release(&as->vm);
+            pmm_free_page(physical);
+        }
     }
 
 }
@@ -990,6 +1030,11 @@ void mmu_init(uintptr_t ram_base, size_t ram_size) {
     mmu_identity_map(&kernel_as, 0x080A0000UL, 0x081A0000UL, PTE_DEVICE);
     // Virtio-MMIO: 0x0A000000 (transports 0-31, 16KB)
     mmu_identity_map(&kernel_as, 0x0A000000UL, 0x0A004000UL, PTE_DEVICE);
+
+    if (vm_quota_system_init(pmm_total_count(), pmm_free_count())
+        != NEVA_STATUS_OK) {
+        panic_now("vm-system-reserve");
+    }
 
     LOG_INFO0("MMU: Kernel page tables created.\n");
     LOG_INFO_U("  RAM identity-mapped bytes: ", ram_size);

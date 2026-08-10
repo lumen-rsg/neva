@@ -56,6 +56,7 @@ app_names = [
     'test_munmap',
     'test_mprotect',
     'test_sbrk',
+    'test_demand_paging',
     'test_fork',
     'test_exec',
     'ipc_buf_parent',

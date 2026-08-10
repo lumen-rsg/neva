@@ -344,7 +344,7 @@ int elf_load(AddressSpace* as, const void* image, size_t image_size,
         // Map each page in the segment
         for (uintptr_t va = range.page_start; va < range.page_end;
              va += MMU_PAGE_SIZE) {
-            uintptr_t phys = pmm_alloc_page();
+            uintptr_t phys = pmm_alloc_user_page();
             if (phys == 0) {
                 LOG_ERROR0("ELF: out of physical pages\n");
                 elf_rollback(as, img, image_size, &hdr, load_bias, i, va,

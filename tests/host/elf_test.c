@@ -66,6 +66,10 @@ uintptr_t pmm_alloc_page(void) {
     return 0;
 }
 
+uintptr_t pmm_alloc_user_page(void) {
+    return pmm_alloc_page();
+}
+
 void pmm_free_page(uintptr_t paddr) {
     for (int i = 0; i < TEST_PAGES; i++) {
         if (paddr == (uintptr_t)g_pages[i] && g_page_used[i]) {

@@ -85,6 +85,38 @@ int mmu_translate_user(AddressSpace* as, uintptr_t vaddr, int write_access,
     return -1;
 }
 
+NevaStatus vm_user_range_prepare(AddressSpace* as, uintptr_t address,
+                                 size_t size, int write_access) {
+    if (!as) return NEVA_STATUS_INVALID_ARGUMENT;
+    size_t checked = 0;
+    while (checked < size) {
+        uintptr_t current = address + checked;
+        if (current < address) return NEVA_STATUS_FAULT;
+        uintptr_t translated = 0;
+        if (mmu_translate_user(as, current, write_access, &translated) < 0) {
+            return NEVA_STATUS_FAULT;
+        }
+        size_t remaining = MMU_PAGE_SIZE
+            - (current & (MMU_PAGE_SIZE - 1));
+        checked += remaining < size - checked ? remaining : size - checked;
+    }
+    return NEVA_STATUS_OK;
+}
+
+size_t vm_user_accessible_prefix(AddressSpace* as, uintptr_t address,
+                                 size_t maximum, int write_access) {
+    size_t checked = 0;
+    while (checked < maximum) {
+        uintptr_t translated = 0;
+        if (mmu_translate_user(as, address + checked, write_access,
+                               &translated) < 0) {
+            break;
+        }
+        checked++;
+    }
+    return checked;
+}
+
 static int expect(int condition, const char* name) {
     if (condition) return 0;
     printf("FAIL: %s\n", name);

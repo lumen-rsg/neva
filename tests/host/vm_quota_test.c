@@ -1,0 +1,122 @@
+#include "vm.h"
+
+#include <stdio.h>
+
+static int expect(int condition, const char* name) {
+    if (condition) return 0;
+    printf("FAIL: %s\n", name);
+    return 1;
+}
+
+static VmAreaSpec private_area(uintptr_t start, uint64_t pages,
+                               VmProt max_prot, uint64_t owner) {
+    return (VmAreaSpec){
+        .start = start,
+        .end = start + pages * USER_PAGE_SIZE,
+        .prot = max_prot,
+        .max_prot = max_prot,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT,
+        .kind = VM_AREA_ANONYMOUS,
+        .owner_id = owner,
+    };
+}
+
+int main(void) {
+    int failed = 0;
+    vm_area_pool_init();
+    failed += expect(vm_quota_system_init(32768, 10000) == NEVA_STATUS_OK,
+                     "global quota initialization");
+
+    VmAddressState first;
+    VmAddressState second;
+    vm_address_state_init(&first);
+    vm_address_state_init(&second);
+    VmAreaSpec first_commit = private_area(
+        USER_MMAP_BASE, VM_LIMIT_COMMITTED_PRIVATE_PAGES,
+        VM_PROT_READ | VM_PROT_WRITE, 1);
+    VmAreaSpec second_commit = private_area(
+        USER_MMAP_BASE, 3856, VM_PROT_READ | VM_PROT_WRITE, 2);
+    VmAreaSpec one_more = private_area(
+        second_commit.end, 1, VM_PROT_READ | VM_PROT_WRITE, 3);
+    failed += expect(vm_area_insert(&first.areas, &first_commit)
+                         == NEVA_STATUS_OK,
+                     "per-process commit boundary accepted");
+    VmAreaSpec process_over = private_area(
+        first_commit.end, 1, VM_PROT_READ | VM_PROT_WRITE, 4);
+    failed += expect(vm_area_insert(&first.areas, &process_over)
+                         == NEVA_STATUS_QUOTA_EXCEEDED,
+                     "per-process commit boundary rejected");
+    failed += expect(vm_area_insert(&second.areas, &second_commit)
+                         == NEVA_STATUS_OK
+                     && vm_area_insert(&second.areas, &one_more)
+                         == NEVA_STATUS_QUOTA_EXCEEDED,
+                     "global no-overcommit boundary rejected");
+    vm_area_map_destroy(&first.areas);
+    failed += expect(vm_area_insert(&second.areas, &one_more)
+                         == NEVA_STATUS_OK,
+                     "released global credit is reusable");
+    vm_area_map_destroy(&second.areas);
+
+    VmAddressState reserved_state;
+    vm_address_state_init(&reserved_state);
+    VmAreaSpec reserved = private_area(
+        USER_MMAP_BASE, VM_LIMIT_RESERVED_PAGES, VM_PROT_READ, 5);
+    VmAreaSpec reserved_over = private_area(
+        reserved.end, 1, VM_PROT_READ, 6);
+    failed += expect(vm_area_insert(&reserved_state.areas, &reserved)
+                         == NEVA_STATUS_OK
+                     && vm_area_insert(&reserved_state.areas, &reserved_over)
+                         == NEVA_STATUS_QUOTA_EXCEEDED,
+                     "reserved virtual-page boundary");
+    vm_area_map_destroy(&reserved_state.areas);
+
+    VmAddressState shared_state;
+    vm_address_state_init(&shared_state);
+    VmAreaSpec shared = {
+        .start = USER_SHM_BASE,
+        .end = USER_SHM_BASE
+            + VM_LIMIT_SHARED_MAPPED_PAGES * USER_PAGE_SIZE,
+        .prot = VM_PROT_READ,
+        .max_prot = VM_PROT_READ,
+        .map_flags = VM_MAP_SHARED | VM_MAP_DONTFORK,
+        .attributes = VM_AREA_RESERVED,
+        .kind = VM_AREA_SHM,
+        .object = &shared_state,
+        .owner_id = 7,
+    };
+    VmAreaSpec shared_over = shared;
+    shared_over.start = shared.end;
+    shared_over.end = shared.end + USER_PAGE_SIZE;
+    shared_over.owner_id = 8;
+    failed += expect(vm_area_insert(&shared_state.areas, &shared)
+                         == NEVA_STATUS_OK
+                     && vm_area_insert(&shared_state.areas, &shared_over)
+                         == NEVA_STATUS_QUOTA_EXCEEDED,
+                     "shared mapping boundary");
+
+    for (uint64_t i = 0; i < VM_LIMIT_RESIDENT_PAGES; i++) {
+        if (vm_quota_resident_acquire(&shared_state) != NEVA_STATUS_OK) {
+            failed += expect(0, "resident boundary setup");
+            break;
+        }
+    }
+    failed += expect(vm_quota_resident_acquire(&shared_state)
+                         == NEVA_STATUS_QUOTA_EXCEEDED,
+                     "resident boundary rejected");
+    failed += expect(vm_quota_pin_acquire(
+                         &shared_state, VM_LIMIT_PINNED_PAGES)
+                         == NEVA_STATUS_OK
+                     && vm_quota_pin_acquire(&shared_state, 1)
+                         == NEVA_STATUS_QUOTA_EXCEEDED,
+                     "pinned boundary rejected");
+    vm_quota_pin_release(&shared_state, VM_LIMIT_PINNED_PAGES);
+    for (uint64_t i = 0; i < VM_LIMIT_RESIDENT_PAGES; i++) {
+        vm_quota_resident_release(&shared_state);
+    }
+    vm_area_map_destroy(&shared_state.areas);
+
+    failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
+                     "quota test VMA cleanup");
+    if (failed == 0) puts("vm_quota_test: PASS");
+    return failed == 0 ? 0 : 1;
+}

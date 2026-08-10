@@ -5,6 +5,7 @@
 #include "user_access.h"
 #include "fault_access.h"
 #include "thread.h"
+#include "vm_fault.h"
 
 static int user_range_valid(uintptr_t address, size_t size) {
     if (size == 0) return 1;
@@ -23,6 +24,10 @@ static size_t page_chunk_size(uintptr_t address, size_t remaining) {
 int user_range_accessible(AddressSpace* as, uintptr_t address, size_t size,
                           int write_access) {
     if (!as || !user_range_valid(address, size)) return 0;
+    if (vm_user_range_prepare(as, address, size, write_access)
+        != NEVA_STATUS_OK) {
+        return 0;
+    }
 
     size_t checked = 0;
     while (checked < size) {
@@ -85,8 +90,15 @@ int copy_string_from_user(AddressSpace* as, char* kernel_dst, size_t dst_size,
     if (!kernel_dst || dst_size == 0) return -1;
     kernel_dst[0] = '\0';
     if (!as || user_src > MMU_USER_VA_TOP) return -1;
+    size_t readable = vm_user_accessible_prefix(
+        as, user_src, dst_size - 1, 0);
+    if (readable == 0
+        || vm_user_range_prepare(as, user_src, readable, 0)
+            != NEVA_STATUS_OK) {
+        return -1;
+    }
 
-    for (size_t copied = 0; copied < dst_size - 1; copied++) {
+    for (size_t copied = 0; copied < readable; copied++) {
         uintptr_t current = user_src + copied;
         if (current < user_src || current > MMU_USER_VA_TOP) {
             kernel_dst[copied] = '\0';
@@ -109,7 +121,7 @@ int copy_string_from_user(AddressSpace* as, char* kernel_dst, size_t dst_size,
         if (value == '\0') return (int)copied;
     }
 
-    kernel_dst[dst_size - 1] = '\0';
+    kernel_dst[readable < dst_size ? readable : dst_size - 1] = '\0';
     return -1;
 }
 

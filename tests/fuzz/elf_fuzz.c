@@ -29,6 +29,10 @@ uintptr_t pmm_alloc_page(void) {
     return (uintptr_t)g_pages[g_allocated++];
 }
 
+uintptr_t pmm_alloc_user_page(void) {
+    return pmm_alloc_page();
+}
+
 void pmm_free_page(uintptr_t address) {
     (void)address;
 }

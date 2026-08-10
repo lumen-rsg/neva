@@ -40,6 +40,15 @@ typedef enum {
 typedef struct VmArea VmArea;
 typedef struct VmRetainedPage VmRetainedPage;
 
+typedef struct {
+    uint64_t reserved_pages;
+    uint64_t committed_private_pages;
+    uint64_t resident_pages;
+    uint64_t shared_mapped_pages;
+    uint64_t pinned_pages;
+    uint64_t lazy_committed_pages;
+} VmQuota;
+
 struct VmArea {
     uintptr_t start;
     uintptr_t end;
@@ -58,8 +67,15 @@ struct VmArea {
 struct VmRetainedPage {
     uintptr_t virtual_address;
     uintptr_t physical_address;
+    uint64_t claim_id;
+    uint8_t state;
     VmRetainedPage* next;
 };
+
+typedef enum {
+    VM_PAGE_RETAINED = 1,
+    VM_PAGE_FAULTING,
+} VmPageState;
 
 typedef struct {
     uintptr_t start;
@@ -78,6 +94,7 @@ typedef struct {
 typedef struct {
     VmArea* head;
     uint32_t area_count;
+    VmQuota* quota;
 } VmAreaMap;
 
 // Prepared range removal. The caller must exclude mutations of the map between
@@ -112,6 +129,7 @@ typedef struct {
 typedef struct {
     VmAreaMap areas;
     VmRetainedPage* retained_pages;
+    VmQuota quota;
     SpinLock lock;
     SpinLock lifetime_lock;
     volatile uint32_t lifetime_state;
@@ -140,6 +158,21 @@ typedef enum {
 void vm_area_pool_init(void);
 size_t vm_area_pool_available(void);
 size_t vm_retained_pool_available(void);
+
+// Initializes the global no-overcommit pool after permanent PMM/MMU metadata
+// is accounted. Failure means the frozen system reserve cannot be established.
+NevaStatus vm_quota_system_init(uint64_t managed_pages,
+                                uint64_t available_pages);
+NevaStatus vm_quota_area_charge(VmQuota* quota, const VmAreaSpec* spec);
+void vm_quota_area_release(VmQuota* quota, const VmArea* area,
+                           uintptr_t start, uintptr_t end);
+void vm_quota_snapshot(const VmAddressState* state, VmQuota* snapshot);
+NevaStatus vm_quota_resident_acquire(VmAddressState* state);
+void vm_quota_resident_release(VmAddressState* state);
+NevaStatus vm_quota_pin_acquire(VmAddressState* state, uint64_t pages);
+void vm_quota_pin_release(VmAddressState* state, uint64_t pages);
+void vm_quota_materialize(VmAddressState* state, uintptr_t virtual_address);
+void vm_quota_dematerialize(VmAddressState* state, uintptr_t virtual_address);
 
 void vm_area_map_init(VmAreaMap* map);
 void vm_area_map_destroy(VmAreaMap* map);
@@ -221,6 +254,13 @@ NevaStatus vm_retained_publish(VmAddressState* state,
 uintptr_t vm_retained_find(const VmAddressState* state,
                            uintptr_t virtual_address);
 uintptr_t vm_retained_take(VmAddressState* state, uintptr_t virtual_address);
+NevaStatus vm_fault_page_claim(VmAddressState* state,
+                               uintptr_t virtual_address,
+                               uint64_t* claim_id);
+int vm_fault_page_release(VmAddressState* state, uintptr_t virtual_address,
+                          uint64_t claim_id);
+size_t vm_fault_page_cancel_range(VmAddressState* state, uintptr_t start,
+                                  uintptr_t end);
 
 // Returns zero only when ordering, interval, count, and semantic invariants hold.
 int vm_area_check_invariants(const VmAreaMap* map);

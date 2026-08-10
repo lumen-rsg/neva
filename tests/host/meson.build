@@ -21,6 +21,7 @@ vm_test = executable(
     'vm_test',
     files(
         '../../core/vm.c',
+        '../../core/vm_quota.c',
         '../../core/spinlock.c',
         'vm_test.c',
     ),
@@ -31,6 +32,21 @@ vm_test = executable(
     install: false,
 )
 test('vm', vm_test, suite: 'host')
+
+vm_quota_test = executable(
+    'vm_quota_test',
+    files(
+        '../../core/vm.c',
+        '../../core/vm_quota.c',
+        '../../core/spinlock.c',
+        'vm_quota_test.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST'],
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('vm-quota', vm_quota_test, suite: 'host')
 
 user_access_test = executable(
     'user_access_test',
@@ -66,6 +82,7 @@ elf_test = executable(
     files(
         '../../core/elf.c',
         '../../core/vm.c',
+        '../../core/vm_quota.c',
         '../../core/spinlock.c',
         'elf_test.c',
     ),

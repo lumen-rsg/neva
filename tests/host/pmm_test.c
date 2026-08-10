@@ -175,6 +175,45 @@ int main(void) {
         return fail("randomized stress cleanup");
     }
 
+    if (pmm_commit_pool_init(128) < 0
+        || pmm_system_reserve_count() != 128
+        || pmm_commit_reserve(256) < 0
+        || pmm_commit_reserved_count() != 256) {
+        return fail("commit pool initialization");
+    }
+    uintptr_t user_pages[ARENA_PAGES];
+    size_t user_page_count = 0;
+    while (user_page_count < ARENA_PAGES) {
+        uintptr_t page = pmm_alloc_user_page();
+        if (page == 0) break;
+        user_pages[user_page_count++] = page;
+    }
+    if (pmm_free_count() != 384
+        || user_page_count != initial_free - 384
+        || pmm_alloc_user_page() != 0) {
+        return fail("ordinary user reserve enforcement");
+    }
+    uintptr_t committed = pmm_alloc_committed_page();
+    if (committed == 0 || pmm_free_count() != 383
+        || pmm_commit_reserved_count() != 256) {
+        return fail("committed candidate allocation");
+    }
+    pmm_commit_materialize(1);
+    pmm_commit_restore(1);
+    if (pmm_commit_reserved_count() != 256) {
+        return fail("commit materialize and restore");
+    }
+    pmm_free_page(committed);
+    pmm_commit_release(256);
+    for (size_t i = 0; i < user_page_count; i++) {
+        pmm_free_page(user_pages[i]);
+    }
+    if (pmm_free_count() != initial_free
+        || pmm_commit_reserved_count() != 0
+        || pmm_check_invariants() < 0) {
+        return fail("commit pool cleanup");
+    }
+
     pmm_enable_smp();
     pthread_t threads[STRESS_THREADS];
     ThreadStress thread_stress[STRESS_THREADS];
