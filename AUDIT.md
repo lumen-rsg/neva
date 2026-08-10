@@ -504,23 +504,31 @@ Progress:
   VMA placement for legacy `DONTFORK` SHM. Deterministic test-only injection
   covers VMA/retained metadata, PMM data frames, and partial page-table
   construction with exact content and accounting rollback at 1, 4, and 8
-  vCPUs. Item C remains open for C2 and later milestones.
+  vCPUs.
+- [x] C2 added hard per-process reserved, committed-private, resident, shared,
+  and pinned-page quotas; global no-overcommit credit with a protected system
+  reserve; and lazy anonymous `mmap`, `brk`, and fixed-stack allocation. Typed
+  lower-EL fault resolution, first-touch claim generations, transactional lazy
+  user copies, `SIGBUS` exhaustion, and deterministic metadata/data/page-table
+  failure injection preserve exact accounting under unmap, exec, exit, and OOM.
+  Item C remains open for C3 and later milestones.
 
 ## Observed verification baseline
 
 - The pinned Arm GNU 15.3.Rel1 toolchain completes the warning-clean cross-build;
   an immediate incremental build is a no-op, and generated dependency records
   track kernel and userspace headers.
-- Two isolated builds produce identical SHA-256 digests for all 85 shipped
+- Two isolated builds produce identical SHA-256 digests for all 86 shipped
   kernel, application, runtime, and filesystem artifacts. Kernel ELF load
   segments are independently checked as RX, R, and RW.
-- All 17 host suites pass. Sanitizer-backed libFuzzer harnesses each process
+- All 18 host suites pass. Sanitizer-backed libFuzzer harnesses each process
   5,000 ELF, DTB, filesystem, and network-protocol inputs without a finding.
-- Full QEMU runs pass 53 checks at 1 vCPU, 56 at 4 vCPUs, and 60 at 8 vCPUs,
+- Full QEMU runs pass 54 checks at 1 vCPU, 57 at 4 vCPUs, and 61 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
-  hostile pointers, handle exhaustion, transactional C1 VM operations, and SMP
-  stress. Test media remain byte-identical because each QEMU session uses
-  private temporary copies.
+  hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
+  and demand-fault behavior, and SMP stress. The injected C2 kernel separately
+  passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs. Test media remain
+  byte-identical because each QEMU session uses private temporary copies.
 - Fault-access and structured-panic injection pass. FAT32 oversized geometry,
   ext4 unsupported incompatibility bits, and inconsistent NevFS free counts all
   fail closed in dedicated corrupt-media boots.

@@ -1,6 +1,6 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C1 closed and C2 next as of 2026-08-10;
+Status: implementation active; C0-C2 closed and C3 next as of 2026-08-11;
 C0-C5 foundation contracts frozen v1 on 2026-08-09
 
 Audit source: `AUDIT.md`, architectural roadmap Item C
@@ -52,27 +52,19 @@ the transitional in-kernel VFS from a page-fault path.
 
 The plan is based on the current tree, not only on the audit sentence:
 
-- `ports/mmu.h` exposes a 32-entry `MmuRegion` ledger containing only virtual
-  address, physical address, page count, and leaf flags. It cannot describe an
-  unmapped reservation, a guard, a lazy page, a backing object and offset, COW,
-  or maximum protection.
-- `core/mmu.c` mutates PTEs a page at a time. Region removal can require a split,
-  and the fixed ledger cannot represent that split when full. Range operations
-  and VMA changes are not transactional.
-- User PTE templates do not currently include `PTE_NG`, even though address
-  spaces use ASIDs. Correct non-global EL0 mappings and ASID-scoped TLB
-  invalidation are prerequisites, not an optional optimization.
-- The initial RAM identity template is RWX, and pages after `.rodata` are not
-  tightened before EL0 starts. Kernel-only `AP` permissions do not replace
-  `PTE_UXN`; copied kernel leaves must be EL0-XN and writable kernel leaves must
-  be EL1-XN.
-- `core/sys_vm.c` implements eager C1 `sbrk` through the typed VMA transaction.
-  Growth is zero-filled and rolls back partial allocation; shrink releases the
-  page-aligned suffix while retaining bytes in a partial final page. C2 still
-  needs to replace eager data-page allocation with bounded lazy commitment.
-- The lower-EL fault path treats every non-SVC synchronous exception as a signal
-  or fatal process fault. It does not distinguish translation, access-flag,
-  permission, COW, guard, or pager faults.
+- Each address space now owns a sorted, bounded `VmArea` map with transactional
+  split/remove/protect operations, authoritative guards and reservations, and
+  IRQ-safe lifetime/VM locking. C3 still needs the COW page state.
+- EL0 mappings are non-global and ASID-scoped; copied kernel mappings are EL0-XN,
+  and kernel text/rodata/data permissions are tightened before userspace starts.
+- `core/sys_vm.c` publishes anonymous `mmap` and `brk` reservations without data
+  pages. The fixed stack is also lazy, while private writable commitments are
+  charged before VMA publication under hard per-process and global limits.
+- The lower-EL path decodes instruction/data translation and access faults,
+  resolves authorized anonymous first touches, distinguishes read/write/execute,
+  and delivers `SIGBUS` for impossible committed allocation and `SIGSEGV` for
+  invalid, protection, guard, or kernel-range faults. C3 and C6 add COW and pager
+  outcomes to the same classifier.
 - `mmu_fork_user_mapping()` eagerly allocates and copies every present private
   page. It deliberately excludes SHM, IPC, and device windows and has no VMA
   inheritance policy.
@@ -294,10 +286,9 @@ page-table allocation failures at 1, 4, and 8 vCPUs (14/14, 17/17, and 21/21
 runner checks). Every failure was consumed at its intended boundary, preserved
 mapping contents and addresses, and returned kernel-heap and PMM counts to the
 exact pre-operation baseline before the same operation succeeded. Injection
-control symbols are absent from the production kernel. Per-process quota
-counters do not exist until C2; C2 retains the corresponding rollback gate when
-it introduces them. Item C remains open; the next implementation milestone is
-C2.
+control symbols are absent from the production kernel. C2 below supersedes the
+eager data-page path while retaining the same rollback gate. Item C remains open;
+the next implementation milestone is C3.
 
 Production work:
 
@@ -330,6 +321,20 @@ Verification gate:
   heap baselines.
 
 ### Milestone C2: Quotas and demand allocation
+
+Status: closed on 2026-08-11. Implementation and focused tests are recorded in
+`578c23d`. The closure gate passed the warning-clean production build followed by
+an immediate no-op build, 18/18 native host suites, all four sanitizer fuzz
+domains at 5,000 inputs each, and reproducible comparison of all 86 shipped
+artifacts. Production-kernel QEMU suites passed at 1, 4, and 8 vCPUs (54/54,
+57/57, and 61/61 checks); the PID-scoped failure kernel passed 14/14, 17/17, and
+21/21 checks at the same CPU counts while forcing lazy-fault metadata, data-frame,
+and cross-boundary page-table failures. Tests directly verify reservation without
+a data frame, exactly one zero-filled frame on first touch, per-process and global
+commit boundaries, system-reserve protection, transactional cross-page user copy,
+typed `SIGBUS`/`SIGSEGV` outcomes, first-touch claim generations, unmap/remap
+cancellation, and exact exec/exit/OOM accounting baselines. Item C remains open;
+the next implementation milestone is C3.
 
 Production work:
 
