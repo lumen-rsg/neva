@@ -495,21 +495,32 @@ Progress:
   child wait, and close-on-exec flags. This is a design gate, not implementation
   or runtime evidence. Pager/VMO, process-manager/group, and TTY/PTY protocols
   remain deliberately unfrozen until their milestone dependencies are ready.
+- [x] C0 established typed bounded VMAs, the frozen user layout and guards,
+  non-global EL0 mappings, kernel W^X/EL0-XN, ASID-qualified invalidation, and
+  exact page ownership. Host, fuzz, and 1/4/8-vCPU fault/isolation gates are
+  recorded in `docs/plans/item-c-vm-process-primitives.md`.
+- [x] C1 added anonymous-private `mmap`, transactional `munmap`/`mprotect`,
+  retained `PROT_NONE` frames, shrink-capable transactional `sbrk`, and common
+  VMA placement for legacy `DONTFORK` SHM. Deterministic test-only injection
+  covers VMA/retained metadata, PMM data frames, and partial page-table
+  construction with exact content and accounting rollback at 1, 4, and 8
+  vCPUs. Item C remains open for C2 and later milestones.
 
 ## Observed verification baseline
 
 - The pinned Arm GNU 15.3.Rel1 toolchain completes the warning-clean cross-build;
   an immediate incremental build is a no-op, and generated dependency records
   track kernel and userspace headers.
-- Two isolated builds produce identical SHA-256 digests for all 77 shipped
+- Two isolated builds produce identical SHA-256 digests for all 85 shipped
   kernel, application, runtime, and filesystem artifacts. Kernel ELF load
   segments are independently checked as RX, R, and RW.
-- All 15 host suites pass. Sanitizer-backed libFuzzer harnesses each process
+- All 17 host suites pass. Sanitizer-backed libFuzzer harnesses each process
   5,000 ELF, DTB, filesystem, and network-protocol inputs without a finding.
-- Full QEMU runs pass 46 checks at 1 vCPU, 49 at 4 vCPUs, and 53 at 8 vCPUs,
+- Full QEMU runs pass 53 checks at 1 vCPU, 56 at 4 vCPUs, and 60 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
-  hostile pointers, handle exhaustion, and SMP stress. Test media remain
-  byte-identical because each QEMU session uses private temporary copies.
+  hostile pointers, handle exhaustion, transactional C1 VM operations, and SMP
+  stress. Test media remain byte-identical because each QEMU session uses
+  private temporary copies.
 - Fault-access and structured-panic injection pass. FAT32 oversized geometry,
   ext4 unsupported incompatibility bits, and inconsistent NevFS free counts all
   fail closed in dedicated corrupt-media boots.

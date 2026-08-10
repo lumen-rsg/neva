@@ -1,6 +1,6 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0 closed and C1 active as of 2026-08-10;
+Status: implementation active; C0-C1 closed and C2 next as of 2026-08-10;
 C0-C5 foundation contracts frozen v1 on 2026-08-09
 
 Audit source: `AUDIT.md`, architectural roadmap Item C
@@ -284,14 +284,20 @@ Verification gate:
 
 ### Milestone C1: Anonymous mapping, unmapping, protection, and `brk`
 
-Status: active as of 2026-08-10. All six production items are implemented. The
-common allocator provides deterministic top-down ordinary placement and
-bottom-up legacy SHM placement with hole reuse; SHM retains explicit
-`VM_MAP_DONTFORK` behavior and transactional page-table cleanup. The complete
-gate passed 17/17 native host tests, all four sanitizer fuzz domains, and QEMU
-at 1, 4, and 8 vCPUs (53/53, 56/56, and 60/60 checks respectively). The explicit
-metadata, PMM, and page-table allocation-failure matrix remains before C1 can
-close.
+Status: closed on 2026-08-10. Implementation and verification are recorded in
+`84f09f5`, `5a92d2a`, `df63d00`, `deae483`, `d336588`, and `19f5e2d`. The
+closure gate passed 17/17 native host tests, all four sanitizer fuzz domains,
+and the production-kernel QEMU suites at 1, 4, and 8 vCPUs (53/53, 56/56, and
+60/60 checks respectively). The PID-scoped test kernel forced early and late
+VMA metadata, retained-page metadata, PMM data-frame, and cross-boundary
+page-table allocation failures at 1, 4, and 8 vCPUs (14/14, 17/17, and 21/21
+runner checks). Every failure was consumed at its intended boundary, preserved
+mapping contents and addresses, and returned kernel-heap and PMM counts to the
+exact pre-operation baseline before the same operation succeeded. Injection
+control symbols are absent from the production kernel. Per-process quota
+counters do not exist until C2; C2 retains the corresponding rollback gate when
+it introduces them. Item C remains open; the next implementation milestone is
+C2.
 
 Production work:
 
