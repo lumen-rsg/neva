@@ -14,6 +14,10 @@
 #include "vfs.h"
 #include "spinlock.h"
 #include "event.h"
+#include "service.h"
+#ifndef NEVA_HOST_TEST
+#include "service_runtime.h"
+#endif
 
 #define MAX_HANDLES 1024
 #define PROCESS_HANDLE_SLOT_BITS 5U
@@ -28,6 +32,25 @@
 static NevaObject* handle_table[MAX_HANDLES] = { 0 };
 static neva_handle_t next_free = 1;
 static SpinLock capability_lock = { 0 };
+
+static NevaStatus reserve_domain_handles(NevaThread* thread, uint32_t count) {
+#ifdef NEVA_HOST_TEST
+    (void)thread;
+    (void)count;
+    return NEVA_STATUS_OK;
+#else
+    return service_domain_reserve_handles(thread, count);
+#endif
+}
+
+static void release_domain_handles(NevaThread* thread, uint32_t count) {
+#ifdef NEVA_HOST_TEST
+    (void)thread;
+    (void)count;
+#else
+    service_domain_release_handles(thread, count);
+#endif
+}
 
 static void capability_unlock(uint64_t irq_state) {
     spinlock_release(&capability_lock);
@@ -107,6 +130,33 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
         return HANDLE_RIGHT_READ;
     case NEVA_OBJECT_FRAMEBUFFER:
         return method == FB_RPC_FLUSH ? HANDLE_RIGHT_WRITE : HANDLE_RIGHT_READ;
+    case NEVA_OBJECT_PROCESS_FACTORY:
+        return HANDLE_RIGHT_ADMIN;
+    case NEVA_OBJECT_PROCESS:
+        switch (method) {
+        case PROCESS_RPC_QUERY:
+        case PROCESS_RPC_DUP_EXIT_EVENT:
+            return HANDLE_RIGHT_INSPECT;
+        case PROCESS_RPC_SIGNAL:
+        case PROCESS_RPC_TERMINATE:
+            return HANDLE_RIGHT_SIGNAL;
+        case PROCESS_RPC_RESUME:
+            return HANDLE_RIGHT_ADMIN;
+        default:
+            return 0;
+        }
+    case NEVA_OBJECT_SERVICE_DOMAIN:
+        return method == SERVICE_DOMAIN_RPC_QUERY
+                   || method == SERVICE_DOMAIN_RPC_DUP_EMPTY_EVENT
+            ? HANDLE_RIGHT_INSPECT : HANDLE_RIGHT_SIGNAL;
+    case NEVA_OBJECT_SERVICE_PORT:
+        return method == SERVICE_PORT_RPC_QUERY ? HANDLE_RIGHT_INSPECT
+                                                : HANDLE_RIGHT_ADMIN;
+    case NEVA_OBJECT_REMOTE_OBJECT:
+        return HANDLE_RIGHT_INSPECT;
+    case NEVA_OBJECT_SERVICE_BINDING:
+        return method == SERVICE_BINDING_RPC_QUERY ? HANDLE_RIGHT_INSPECT
+                                                   : HANDLE_RIGHT_ADMIN;
     case NEVA_OBJECT_UNKNOWN:
     case NEVA_OBJECT_SHM:
     case NEVA_OBJECT_DRIVER:
@@ -130,6 +180,31 @@ static int capref_insert_locked(NevaObject* obj, NevaThread* holder,
     ref->next = obj->cap_refs;
     obj->cap_refs = ref;
     return 0;
+}
+
+static void capref_insert_node_locked(NevaObject* obj, CapRef* ref,
+                                      NevaThread* holder, uint32_t slot,
+                                      uint32_t rights) {
+    ref->holder = holder;
+    ref->slot = slot;
+    ref->rights = rights;
+    ref->next = obj->cap_refs;
+    obj->cap_refs = ref;
+}
+
+static CapRef* capref_detach_locked(NevaObject* obj, NevaThread* holder,
+                                    uint32_t slot) {
+    CapRef** link = &obj->cap_refs;
+    while (*link) {
+        CapRef* current = *link;
+        if (current->holder == holder && current->slot == slot) {
+            *link = current->next;
+            current->next = NULL;
+            return current;
+        }
+        link = &current->next;
+    }
+    return NULL;
 }
 
 // Remove a specific CapRef from the linked list
@@ -258,6 +333,7 @@ int handle_table_init(NevaThread* t) {
         handles[i].rights = 0;
         handles[i].flags = 0;
         handles[i].generation = 0;
+        handles[i].domain_accounted = 0;
     }
     uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
     t->handles = handles;
@@ -279,6 +355,7 @@ static neva_handle_t process_handle_register_locked(NevaThread* t,
             t->handles[i].obj = obj;
             t->handles[i].rights = rights;
             t->handles[i].flags = 0;
+            t->handles[i].domain_accounted = 0;
             obj->ref_count++;
             return process_handle_encode(i, t->handles[i].generation);
         }
@@ -294,6 +371,7 @@ static neva_handle_t process_handle_register_locked(NevaThread* t,
     t->handles[h].obj = obj;
     t->handles[h].rights = rights;
     t->handles[h].flags = 0;
+    t->handles[h].domain_accounted = 0;
     obj->ref_count++;
     return process_handle_encode(h, t->handles[h].generation);
 }
@@ -301,9 +379,18 @@ static neva_handle_t process_handle_register_locked(NevaThread* t,
 neva_handle_t process_handle_register(NevaThread* t, NevaObject* obj,
                                       uint32_t rights) {
     if (!obj) return NEVA_INVALID_HANDLE;
+    int account = t && t->handles && t->service_domain;
+    if (account && reserve_domain_handles(t, 1) != NEVA_STATUS_OK) {
+        return NEVA_INVALID_HANDLE;
+    }
     uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
     neva_handle_t handle = process_handle_register_locked(t, obj, rights);
+    if (handle != NEVA_INVALID_HANDLE && account) {
+        HandleEntry* entry = process_handle_entry_locked(t, handle);
+        if (entry) entry->domain_accounted = 1;
+    }
     capability_unlock(irq_state);
+    if (handle == NEVA_INVALID_HANDLE && account) release_domain_handles(t, 1);
     return handle;
 }
 
@@ -433,17 +520,27 @@ int process_handle_attenuate(NevaThread* t, neva_handle_t handle,
 }
 
 neva_handle_t process_handle_copy(NevaThread* t, neva_handle_t src, uint32_t attenuated_rights) {
+    int account = t && t->handles && t->service_domain;
+    if (account && reserve_domain_handles(t, 1) != NEVA_STATUS_OK) {
+        return NEVA_INVALID_HANDLE;
+    }
     uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
     HandleEntry* entry = process_handle_entry_locked(t, src);
     if (!entry) {
         capability_unlock(irq_state);
+        if (account) release_domain_handles(t, 1);
         return NEVA_INVALID_HANDLE;
     }
     // Attenuate: can only reduce rights, never add new ones
     uint32_t new_rights = entry->rights & attenuated_rights;
     neva_handle_t handle = process_handle_register_locked(t, entry->obj,
                                                            new_rights);
+    if (handle != NEVA_INVALID_HANDLE && account) {
+        HandleEntry* destination = process_handle_entry_locked(t, handle);
+        if (destination) destination->domain_accounted = 1;
+    }
     capability_unlock(irq_state);
+    if (handle == NEVA_INVALID_HANDLE && account) release_domain_handles(t, 1);
     return handle;
 }
 
@@ -454,18 +551,181 @@ neva_handle_t process_handle_transfer(NevaThread* source,
     if (!source || !destination) {
         return NEVA_INVALID_HANDLE;
     }
+    int account = destination->handles && destination->service_domain;
+    if (account
+        && reserve_domain_handles(destination, 1) != NEVA_STATUS_OK) {
+        return NEVA_INVALID_HANDLE;
+    }
     uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
     HandleEntry* entry = process_handle_entry_locked(source, source_handle);
     if (!entry || (entry->rights & HANDLE_RIGHT_TRANSFER) == 0) {
         capability_unlock(irq_state);
+        if (account) release_domain_handles(destination, 1);
         return NEVA_INVALID_HANDLE;
     }
 
     uint32_t transferred_rights = entry->rights & requested_rights;
     neva_handle_t handle = process_handle_register_locked(
         destination, entry->obj, transferred_rights);
+    if (handle != NEVA_INVALID_HANDLE && account) {
+        HandleEntry* destination_entry = process_handle_entry_locked(
+            destination, handle);
+        if (destination_entry) destination_entry->domain_accounted = 1;
+    }
     capability_unlock(irq_state);
+    if (handle == NEVA_INVALID_HANDLE && account) {
+        release_domain_handles(destination, 1);
+    }
     return handle;
+}
+
+NevaStatus process_handle_commit_spawn(
+    NevaThread* source, NevaThread* destination, NevaObject* process_object,
+    NevaObject* domain_object, const SpawnHandleTransfer* transfers,
+    uint16_t transfer_count, neva_handle_t* child_handles,
+    neva_handle_t* caller_process_handle) {
+    if (!source || !destination || !destination->handles || !process_object
+        || !domain_object || !child_handles || !caller_process_handle
+        || transfer_count > NEVA_SPAWN_MAX_HANDLES
+        || (transfer_count > 0 && !transfers)
+        || (uint32_t)transfer_count + 3U > PROCESS_MAX_HANDLES) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    int account_caller = source->service_domain != NULL;
+    if (account_caller
+        && reserve_domain_handles(source, 1) != NEVA_STATUS_OK) {
+        return NEVA_STATUS_QUOTA_EXCEEDED;
+    }
+
+    // COPY entries, the two intrinsic child handles, and the caller result each
+    // need a tracking node. MOVE entries reuse their exact source CapRef.
+    CapRef* prepared[NEVA_SPAWN_MAX_HANDLES + 3] = { 0 };
+    uint32_t prepared_count = 0;
+    uint32_t needed = 3;
+    for (uint16_t i = 0; i < transfer_count; i++) {
+        if (!transfers[i].move) needed++;
+    }
+    for (; prepared_count < needed; prepared_count++) {
+        prepared[prepared_count] = (CapRef*)kmalloc(sizeof(CapRef));
+        if (!prepared[prepared_count]) {
+            for (uint32_t j = 0; j < prepared_count; j++) kfree(prepared[j]);
+            if (account_caller) release_domain_handles(source, 1);
+            return NEVA_STATUS_NO_MEMORY;
+        }
+    }
+
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    if (destination->handle_count != 1) {
+        capability_unlock(irq_state);
+        for (uint32_t i = 0; i < prepared_count; i++) kfree(prepared[i]);
+        if (account_caller) release_domain_handles(source, 1);
+        return NEVA_STATUS_BAD_STATE;
+    }
+
+    uint32_t caller_slot = 0;
+    for (uint32_t slot = 1; slot < source->handle_count; slot++) {
+        if (!source->handles[slot].obj) {
+            caller_slot = slot;
+            break;
+        }
+    }
+    if (caller_slot == 0) {
+        if (source->handle_count >= PROCESS_MAX_HANDLES) {
+            capability_unlock(irq_state);
+            for (uint32_t i = 0; i < prepared_count; i++) kfree(prepared[i]);
+            if (account_caller) release_domain_handles(source, 1);
+            return NEVA_STATUS_LIMIT_REACHED;
+        }
+        caller_slot = source->handle_count;
+    }
+
+    for (uint16_t i = 0; i < transfer_count; i++) {
+        const SpawnHandleTransfer* transfer = &transfers[i];
+        HandleEntry* entry = process_handle_entry_locked(
+            source, transfer->source_handle);
+        if (!entry || entry->obj != transfer->pinned_object
+            || transfer->requested_rights == 0
+            || (transfer->requested_rights & ~entry->rights) != 0
+            || (entry->rights & HANDLE_RIGHT_TRANSFER) == 0
+            || entry->flags != transfer->handle_flags) {
+            capability_unlock(irq_state);
+            for (uint32_t j = 0; j < prepared_count; j++) kfree(prepared[j]);
+            if (account_caller) release_domain_handles(source, 1);
+            return entry ? NEVA_STATUS_ACCESS_DENIED : NEVA_STATUS_STALE;
+        }
+    }
+
+    uint32_t node_index = 0;
+    uint32_t moved_accounted = 0;
+    for (uint16_t i = 0; i < transfer_count; i++) {
+        const SpawnHandleTransfer* transfer = &transfers[i];
+        uint32_t source_slot = process_handle_slot(transfer->source_handle);
+        HandleEntry* source_entry = &source->handles[source_slot];
+        uint32_t destination_slot = destination->handle_count++;
+        HandleEntry* destination_entry = &destination->handles[destination_slot];
+        CapRef* ref = NULL;
+        if (transfer->move) {
+            ref = capref_detach_locked(source_entry->obj, source, source_slot);
+            moved_accounted += source_entry->domain_accounted;
+            source_entry->obj = NULL;
+            source_entry->rights = 0;
+            source_entry->flags = 0;
+            source_entry->domain_accounted = 0;
+            process_handle_advance_generation(source_entry);
+        } else {
+            ref = prepared[node_index++];
+            transfer->pinned_object->ref_count++;
+        }
+        capref_insert_node_locked(transfer->pinned_object, ref, destination,
+                                  destination_slot,
+                                  transfer->requested_rights);
+        destination_entry->obj = transfer->pinned_object;
+        destination_entry->rights = transfer->requested_rights;
+        destination_entry->flags = transfer->handle_flags;
+        destination_entry->domain_accounted = 0;
+        child_handles[i + 2U] = process_handle_encode(
+            destination_slot, destination_entry->generation);
+    }
+
+    NevaObject* intrinsic[2] = { process_object, domain_object };
+    const uint32_t intrinsic_rights[2] = {
+        HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_INSPECT
+            | HANDLE_RIGHT_ADMIN,
+        HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_INSPECT
+            | HANDLE_RIGHT_ADMIN,
+    };
+    for (uint32_t i = 0; i < 2; i++) {
+        uint32_t slot = destination->handle_count++;
+        HandleEntry* entry = &destination->handles[slot];
+        capref_insert_node_locked(intrinsic[i], prepared[node_index++],
+                                  destination, slot, intrinsic_rights[i]);
+        entry->obj = intrinsic[i];
+        entry->rights = intrinsic_rights[i];
+        entry->flags = 0;
+        entry->domain_accounted = 0;
+        intrinsic[i]->ref_count++;
+        child_handles[i] = process_handle_encode(slot, entry->generation);
+    }
+
+    if (caller_slot == source->handle_count) source->handle_count++;
+    HandleEntry* caller_entry = &source->handles[caller_slot];
+    uint32_t caller_rights = HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL
+        | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_ADMIN | HANDLE_RIGHT_TRANSFER;
+    capref_insert_node_locked(process_object, prepared[node_index++], source,
+                              caller_slot, caller_rights);
+    caller_entry->obj = process_object;
+    caller_entry->rights = caller_rights;
+    caller_entry->flags = 0;
+    caller_entry->domain_accounted = (uint8_t)account_caller;
+    process_object->ref_count++;
+    *caller_process_handle = process_handle_encode(caller_slot,
+                                                    caller_entry->generation);
+    capability_unlock(irq_state);
+    if (moved_accounted) release_domain_handles(source, moved_accounted);
+
+    // Every prepared node is consumed by a published capability.
+    return node_index == prepared_count ? NEVA_STATUS_OK
+                                        : NEVA_STATUS_BAD_STATE;
 }
 
 int process_handle_release(NevaThread* t, neva_handle_t handle) {
@@ -478,10 +738,12 @@ int process_handle_release(NevaThread* t, neva_handle_t handle) {
 
     uint32_t slot = process_handle_slot(handle);
     NevaObject* obj = entry->obj;
+    int domain_accounted = entry->domain_accounted;
     capref_remove_locked(obj, t, slot);
     entry->obj = NULL;
     entry->rights = 0;
     entry->flags = 0;
+    entry->domain_accounted = 0;
     process_handle_advance_generation(entry);
 
     int notify_event = obj->type == NEVA_OBJECT_EVENT;
@@ -494,6 +756,7 @@ int process_handle_release(NevaThread* t, neva_handle_t handle) {
     } else {
         object_destroy(destroy);
     }
+    if (domain_accounted) release_domain_handles(t, 1);
     return 0;
 }
 
@@ -523,6 +786,7 @@ int process_handle_clone_all(NevaThread* destination, const NevaThread* source) 
                 rollback_entry->obj = NULL;
                 rollback_entry->rights = 0;
                 rollback_entry->flags = 0;
+                rollback_entry->domain_accounted = 0;
             }
             destination->handle_count = 1;
             capability_unlock(irq_state);
@@ -531,6 +795,7 @@ int process_handle_clone_all(NevaThread* destination, const NevaThread* source) 
         destination_entry->obj = source_entry->obj;
         destination_entry->rights = source_entry->rights;
         destination_entry->flags = source_entry->flags;
+        destination_entry->domain_accounted = 0;
         destination_entry->obj->ref_count++;
     }
     capability_unlock(irq_state);
@@ -542,6 +807,7 @@ typedef struct {
     NevaEvent* notify[PROCESS_MAX_HANDLES - 1];
     uint32_t destroy_count;
     uint32_t notify_count;
+    uint32_t domain_accounted_count;
 } HandleCloseBatch;
 
 static void process_handle_detach_cloexec_locked(NevaThread* t,
@@ -553,10 +819,12 @@ static void process_handle_detach_cloexec_locked(NevaThread* t,
         if (!entry->obj || (entry->flags & HANDLE_FLAG_CLOEXEC) == 0) continue;
 
         NevaObject* obj = entry->obj;
+        batch->domain_accounted_count += entry->domain_accounted;
         capref_remove_locked(obj, t, slot);
         entry->obj = NULL;
         entry->rights = 0;
         entry->flags = 0;
+        entry->domain_accounted = 0;
         process_handle_advance_generation(entry);
 
         if (obj->type == NEVA_OBJECT_EVENT) {
@@ -582,6 +850,9 @@ static void process_handle_finish_close_batch(NevaThread* t,
     }
     for (uint32_t i = 0; i < batch->destroy_count; i++) {
         object_destroy(batch->destroy[i]);
+    }
+    if (batch->domain_accounted_count) {
+        release_domain_handles(t, batch->domain_accounted_count);
     }
 }
 
@@ -620,6 +891,7 @@ void process_handle_release_all(NevaThread* t) {
     if (!t) return;
     NevaObject* destroy[PROCESS_MAX_HANDLES - 1] = { 0 };
     uint32_t destroy_count = 0;
+    uint32_t domain_accounted_count = 0;
     uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
     if (!t->handles) {
         capability_unlock(irq_state);
@@ -629,6 +901,7 @@ void process_handle_release_all(NevaThread* t) {
 
     for (uint32_t i = 1; i < t->handle_count; i++) {
         NevaObject* obj = handles[i].obj;
+        domain_accounted_count += handles[i].domain_accounted;
         if (obj) {
             capref_remove_locked(obj, t, i);
             NevaObject* dead = object_drop_locked(obj);
@@ -637,11 +910,15 @@ void process_handle_release_all(NevaThread* t) {
         handles[i].obj = NULL;
         handles[i].rights = 0;
         handles[i].flags = 0;
+        handles[i].domain_accounted = 0;
     }
     t->handles = NULL;
     t->handle_count = 0;
     capability_unlock(irq_state);
     for (uint32_t i = 0; i < destroy_count; i++) object_destroy(destroy[i]);
+    if (domain_accounted_count) {
+        release_domain_handles(t, domain_accounted_count);
+    }
     kfree(handles);
 }
 
@@ -687,9 +964,13 @@ int process_handle_revoke(NevaThread* caller, neva_handle_t handle, uint32_t tar
                 }
             }
             // Invalidate the handle slot in the target process
+            if (cur->holder->handles[cur->slot].domain_accounted) {
+                release_domain_handles(cur->holder, 1);
+            }
             cur->holder->handles[cur->slot].obj = NULL;
             cur->holder->handles[cur->slot].rights = 0;
             cur->holder->handles[cur->slot].flags = 0;
+            cur->holder->handles[cur->slot].domain_accounted = 0;
             process_handle_advance_generation(&cur->holder->handles[cur->slot]);
 
             // Decrement ref_count

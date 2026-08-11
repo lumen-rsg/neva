@@ -59,6 +59,7 @@ kernel_sources = files(
     'core/boot_bundle_format.c',
     'core/filesystem_service_format.c',
     'core/service_format.c',
+    'core/service_runtime.c',
     'core/handle.c',
     'core/event.c',
     'core/event_state.c',

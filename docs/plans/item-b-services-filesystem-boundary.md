@@ -1,7 +1,7 @@
 # Audit Item B: Isolated Services and Filesystem Boundary
 
-Status: implementation active as of 2026-08-11; B0 contracts and baselines are
-closed, B1 is next, and Item B remains open
+Status: implementation active as of 2026-08-11; B0 and B1 are closed, B2 is next,
+and Item B remains open
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
 
@@ -773,34 +773,36 @@ consume the same headers that production uses.
 
 ### B1: Capability-native spawn and supervision mechanisms
 
-Contract progress: `docs/architecture/item-b-service-abi.md` freezes the shared
-v1 allocations, bounded structures, rights, spawn commit/rollback order, domain
-teardown, startup page, and stable-port generation/cancellation semantics in
-`ports/service.h`. Syscalls 50-54 intentionally return `NOT_SUPPORTED` until the
-production objects and failure matrices exist; ABI conformance is not B1 closure.
-The contract slice passes the strict build, 22 host tests, all five fuzz domains,
-57/60/64 QEMU checks at 1/4/8 vCPUs including an EL0 fail-closed syscall probe,
-and reproducibility across 92 artifacts.
+Status: complete 2026-08-11.
 
-Implementation progress: the allocation-free production spawn-spec decoder in
-`core/service_format.c` now rejects noncanonical regions, malformed argv,
-duplicate or invalid bootstrap names, unknown rights/flags, invalid copy/move
-modes, reserved data, and generation zero before state mutation. It is shared by
-the kernel, a native test, and an eighth 5,000-input fuzz domain. The strict build,
-all 25 host tests, full 58/61/65 QEMU checks at 1/4/8 vCPUs, and reproducibility
-across 95 artifacts pass. Process/domain objects, atomic publication, startup
-mapping, and service ports remain open, so this is not B1 closure.
+`core/service_runtime.c` implements typed Process, ServiceDomain,
+ProcessFactory, ServicePort, RemoteObject, and ServiceBinding objects. Spawn
+validates an executable capability and canonical specification, reserves
+scheduler/domain resources, constructs an unpublished image, maps the read-only
+named startup page, commits copy/move plus intrinsic capabilities atomically, and
+only then publishes the child. Init is the sole bootstrap factory holder;
+ordinary capability-native children receive no implicit handles, while legacy
+spawn remains isolated as an explicit compatibility path.
 
-1. Add stable `Process` and `ServiceDomain` objects, exact domain teardown, exit
-   events, domain quotas, and capability-authorized signal/inspect/wait.
-2. Add `ProcessFactory` and atomic spawn-from-executable-capability with named
-   handle copy/move bindings and no implicit inheritance.
-3. Add the read-only startup-information page and migrate libsilt/libneva away
-   from fixed handles.
-4. Add `ServicePort`/`RemoteObject`, bounded activation queues, generation-safe
-   rebind, peer-death completion, and service-owned mint authority.
-5. Keep compatibility adapters for existing endpoint and spawn callers without
-   granting the new root authorities to them.
+Domain process, live-handle, reserved, committed-private, resident, shared, and
+pinned charges remain exact after spawn and release after address-space and
+capability teardown. Per-duplicate exit events preserve terminal observation.
+Stable ports enforce queue, caller, payload, and inflight ceilings; activation,
+blocking deadlines, caller/server cancellation, borrowed-handle lifetime,
+generation-safe crash/rebind, stale replies, and async wait publication share
+IRQ-safe state transitions.
+
+The transitional `apps/init.c` is a real capability-native consumer: it spawns
+configured services from executable capabilities and runs bounded activation,
+crash, rebind, deadline, queue exhaustion, stale-reply, concurrent exit-wait,
+handle-quota, and exact domain-teardown scenarios. This closes B1 mechanisms;
+the BootBundle and initd boot cutover remain B2.
+
+Closing evidence: strict build and all 25 host tests pass; eight sanitizer fuzz
+domains pass 5,000 inputs each; the atomic capability-allocation matrix and
+19/22/26-check VM failure-injection runs at 1/4/8 vCPUs pass; canonical full QEMU
+regression passes 63/66/70 checks at 1/4/8 vCPUs, with a second clean 70-check
+8-vCPU run; and two isolated builds match across 96 artifacts.
 
 Gate: failure injection at every allocation/publication point preserves exact
 handles, rights, flags, references, process/domain membership, quotas, queue

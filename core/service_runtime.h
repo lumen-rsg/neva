@@ -1,0 +1,25 @@
+#pragma once
+
+#include "service.h"
+#include "thread.h"
+
+typedef struct NevaProcessObject NevaProcessObject;
+typedef struct NevaServiceDomain NevaServiceDomain;
+
+void service_runtime_init(void);
+int service_bootstrap_init_process(NevaThread* thread);
+
+// Scheduler lifecycle hooks. They never retain a scheduler pointer after the
+// resource-release hook drops the kernel's Process reference.
+void service_process_stopped(NevaThread* thread, int exit_status);
+void service_process_resources_released(NevaThread* thread);
+NevaStatus service_domain_reserve_handles(NevaThread* thread, uint32_t count);
+void service_domain_release_handles(NevaThread* thread, uint32_t count);
+
+// Stable-port syscalls. A return value of one means the caller was blocked and
+// the trap handler must switch; zero means frame->x[0...] already holds output.
+int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous);
+int service_syscall_recv(TrapFrame* frame, NevaThread* server);
+int service_syscall_reply(TrapFrame* frame, NevaThread* server);
+int service_syscall_wait(TrapFrame* frame, NevaThread* caller);
+int service_wait_timed_out(NevaThread* caller, BlockReason reason);

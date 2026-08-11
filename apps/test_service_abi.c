@@ -1,13 +1,14 @@
 #include "libneva.h"
 
-static int64_t invoke_reserved_service_syscall(uint64_t number) {
+static int64_t invoke_service_syscall(uint64_t number, uint64_t argument1,
+                                      uint64_t deadline) {
     register uint64_t x0 __asm__("x0") = 0;
-    register uint64_t x1 __asm__("x1") = 0;
+    register uint64_t x1 __asm__("x1") = argument1;
     register uint64_t x2 __asm__("x2") = 0;
     register uint64_t x3 __asm__("x3") = 0;
     register uint64_t x4 __asm__("x4") = 0;
     register uint64_t x5 __asm__("x5") = 0;
-    register uint64_t x6 __asm__("x6") = 0;
+    register uint64_t x6 __asm__("x6") = deadline;
     register uint64_t x8 __asm__("x8") = number;
     __asm__ volatile("svc #0"
                      : "+r"(x0)
@@ -18,14 +19,28 @@ static int64_t invoke_reserved_service_syscall(uint64_t number) {
 }
 
 void main(void) {
-    for (uint64_t number = SYS_SERVICE_CALL; number <= SYS_SERVICE_WAIT;
-         number++) {
-        if (invoke_reserved_service_syscall(number)
-            != NEVA_STATUS_NOT_SUPPORTED) {
-            neva_println("SERVICE_ABI_TEST: FAIL partial syscall exposure");
-            sys_exit(1);
-        }
+    if (invoke_service_syscall(SYS_SERVICE_CALL, 1, NEVA_DEADLINE_INFINITE)
+               != NEVA_STATUS_BAD_HANDLE
+        || invoke_service_syscall(SYS_SERVICE_RECV, NEVA_DEADLINE_INFINITE, 0)
+               != NEVA_STATUS_BAD_HANDLE
+        || invoke_service_syscall(SYS_SERVICE_REPLY, 1, 0)
+               != NEVA_STATUS_BAD_HANDLE
+        || invoke_service_syscall(SYS_SERVICE_ASYNC_CALL, 1,
+                                  NEVA_DEADLINE_INFINITE)
+               != NEVA_STATUS_BAD_HANDLE) {
+        neva_println("SERVICE_RUNTIME_TEST: FAIL typed handles");
+        sys_exit(1);
     }
-    neva_println("SERVICE_ABI_TEST: PASS");
+    // Slot four is outside the per-process async ceiling and must fail without
+    // blocking even with an infinite deadline.
+    register uint64_t x0 __asm__("x0") = NEVA_SERVICE_CALLS_PER_PROCESS_MAX;
+    register uint64_t x1 __asm__("x1") = NEVA_DEADLINE_INFINITE;
+    register uint64_t x8 __asm__("x8") = SYS_SERVICE_WAIT;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory");
+    if ((int64_t)x0 != NEVA_STATUS_INVALID_ARGUMENT) {
+        neva_println("SERVICE_RUNTIME_TEST: FAIL wait bound");
+        sys_exit(1);
+    }
+    neva_println("SERVICE_RUNTIME_TEST: PASS");
     sys_exit(0);
 }

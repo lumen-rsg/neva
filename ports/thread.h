@@ -73,6 +73,8 @@ typedef enum {
 } BlockReason;
 
 struct NevaThread;
+struct NevaProcessObject;
+struct NevaServiceDomain;
 
 typedef struct {
     BlockReason reason;
@@ -154,11 +156,24 @@ typedef struct NevaThread {
     uint8_t  resources_released;
     uint8_t  reap_requested;
     uint64_t wait_sequence;
+
+    // Capability-native lifecycle ownership. These are kernel-held object
+    // references, never user-visible pointers or ambient PID authority.
+    struct NevaProcessObject* service_process;
+    struct NevaServiceDomain* service_domain;
+    void* service_binding;
+    uint64_t service_invocation_id;
+    neva_handle_t service_borrowed_handle;
 } NevaThread;
 
 // Scheduler Contract
 // Publishes a constructed thread, or returns -1 without taking ownership.
 int scheduler_add_thread(NevaThread* thread);
+// Reserve publication capacity before an all-or-nothing spawn commit. A
+// successful reservation must be consumed or cancelled exactly once.
+int scheduler_reserve_thread(void);
+int scheduler_add_reserved_thread(NevaThread* thread, int start_suspended);
+void scheduler_cancel_thread_reservation(void);
 uint64_t scheduler_switch(uint64_t current_sp);
 [[noreturn]] void scheduler_start(void);
 [[noreturn]] void scheduler_kill_current(int exit_code);
@@ -171,9 +186,12 @@ NevaThread* scheduler_find_by_pid(uint32_t pid);
 void scheduler_thread_release(NevaThread* thread);
 void scheduler_unblock(NevaThread* t);
 void scheduler_block_thread(NevaThread* t, BlockReason reason);
+void scheduler_block_thread_until(NevaThread* t, BlockReason reason,
+                                  uint64_t deadline_ns);
 void scheduler_cancel_current_block(NevaThread* t);
 NevaThread* scheduler_get_thread(int idx);
 int scheduler_request_kill(uint32_t pid, int exit_code);
+int scheduler_resume_thread(uint32_t pid);
 int scheduler_signal_thread(NevaThread* thread, int signal_number);
 
 // Blocking syscalls prepare their saved TrapFrame before switching away.

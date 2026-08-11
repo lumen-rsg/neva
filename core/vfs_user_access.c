@@ -18,7 +18,8 @@ static int copy_path_argument(const NevaMessage* msg, char* destination,
         ? -1 : 0;
 }
 
-static uint64_t promote_open_handle(const NevaMessage* msg, uint64_t result) {
+static uint64_t promote_open_handle(const NevaMessage* msg, uint64_t result,
+                                    int executable) {
     if (result == NEVA_INVALID_HANDLE || result == (uint64_t)-1) return result;
     if (result > UINT32_MAX) return (uint64_t)-1;
 
@@ -26,8 +27,10 @@ static uint64_t promote_open_handle(const NevaMessage* msg, uint64_t result) {
     NevaObject* object = handle_acquire(global_handle);
     if (!object) return (uint64_t)-1;
 
-    neva_handle_t process_handle = process_handle_register(
-        msg->caller, object, HANDLE_RIGHT_ALL);
+    uint32_t rights = HANDLE_RIGHT_ALL;
+    if (executable) rights |= HANDLE_RIGHT_EXECUTE | HANDLE_RIGHT_EXECUTE_MAP;
+    neva_handle_t process_handle = process_handle_register(msg->caller, object,
+                                                            rights);
     handle_release(global_handle);
     object_release(object);
     return process_handle != NEVA_INVALID_HANDLE
@@ -115,7 +118,8 @@ uint64_t vfs_dispatch_with_user_copy(NevaObject* self, const NevaMessage* msg,
     uint64_t result = trusted_rpc(self, &safe);
     if (msg->method == VFS_RPC_OPEN || msg->method == VFS_RPC_OPEN_EXEC
         || msg->method == VFS_RPC_CREATE) {
-        return promote_open_handle(msg, result);
+        return promote_open_handle(msg, result,
+                                   msg->method == VFS_RPC_OPEN_EXEC);
     }
     return result;
 }

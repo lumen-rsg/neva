@@ -74,7 +74,9 @@ def qemu_command(media_dir):
     ]
 
 PROMPT = b'# '
-TIMEOUT_PER_CMD = 30  # lifecycle/ASID stress is intentionally heavier at 8 vCPUs
+# TCG storage latency rises sharply with eight emulated CPUs. Keep the ordinary
+# bound tight while allowing the measured 1 MiB baseline to return its prompt.
+TIMEOUT_PER_CMD = 75 if SMP >= 8 else 30
 TOTAL_TIMEOUT = 120   # seconds for the entire test run
 
 # ============================================================================
@@ -186,7 +188,7 @@ TESTS = [
     # overflow, timeout, signal interruption, revocation, wait-any, and nohang
     # all resolve through one scheduler wait record.
     ('test_events_wait', [b'EVENT_WAIT_TEST: PASS'], 'events_blocking_wait'),
-    ('test_service_abi', [b'SERVICE_ABI_TEST: PASS'], 'service_abi_fail_closed'),
+    ('test_service_abi', [b'SERVICE_RUNTIME_TEST: PASS'], 'service_runtime_types'),
     ('test_item_b_baseline', [b'ITEM_B_BASELINE: ipc_roundtrip_median_ticks=',
                               b'ITEM_B_BASELINE: storage_1m_write_ticks=',
                               b'ITEM_B_BASELINE: PASS'],
@@ -253,6 +255,11 @@ BOOT_CHECKS = [
     (b'nameserver: initialized', 'Phase 5: nameserver'),
     (b'authd: ready', 'P1.6: authentication service ready'),
     (b'init: service manager starting', 'Phase 7: init spawn'),
+    (b'B1_CAPABILITY_INIT: PASS', 'B1: capability-native init consumer'),
+    (b'B1_SERVICE_PORT: DEADLINE PASS', 'B1: deadline cancellation/recovery'),
+    (b'B1_SERVICE_PORT: QUEUE PASS', 'B1: queue exhaustion/stale reply'),
+    (b'B1_LIFECYCLE: PASS', 'B1: process/domain lifecycle and quotas'),
+    (b'B1_SERVICE_PORT: PASS', 'B1: stable service-port lifecycle'),
 ]
 
 
@@ -386,6 +393,15 @@ def run_tests():
     print("Waiting for boot...")
     if not session.read_until(PROMPT, timeout=30):
         print("BOOT FAILED: never got shell prompt")
+        print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-2000:]}")
+        session.kill()
+        return 1
+
+    # The interactive shell may publish its prompt while init is still
+    # completing the independent B1 supervision consumer. Do not classify boot
+    # evidence until that bounded transaction reaches its terminal marker.
+    if not session.read_until(b'B1_SERVICE_PORT: PASS', timeout=30):
+        print("BOOT FAILED: B1 supervision consumer did not complete")
         print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-2000:]}")
         session.kill()
         return 1

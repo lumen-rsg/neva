@@ -19,7 +19,16 @@ typedef struct {
     uint32_t rights;
     uint32_t flags;
     uint32_t generation;
+    uint8_t domain_accounted;
 } HandleEntry;
+
+typedef struct {
+    neva_handle_t source_handle;
+    NevaObject* pinned_object;
+    uint32_t requested_rights;
+    uint32_t handle_flags;
+    uint8_t move;
+} SpawnHandleTransfer;
 
 // Forward declaration
 struct NevaThread;
@@ -73,6 +82,17 @@ neva_handle_t process_handle_transfer(struct NevaThread* source,
 int           process_handle_release(struct NevaThread* t, neva_handle_t handle);
 int           process_handle_clone_all(struct NevaThread* destination,
                                        const struct NevaThread* source);
+// Commit all child capabilities, source MOVE removals, and the caller's
+// Process capability as one capability-lock transaction. The destination must
+// be unpublished and empty. Declared transfers occupy the first child slots so
+// compatibility services may explicitly request console/vfs/system as 1/2/3;
+// intrinsic Process and ServiceDomain handles follow. child_handles is ordered
+// as Process, ServiceDomain, then transfers for startup-page construction.
+NevaStatus process_handle_commit_spawn(
+    struct NevaThread* source, struct NevaThread* destination,
+    NevaObject* process_object, NevaObject* domain_object,
+    const SpawnHandleTransfer* transfers, uint16_t transfer_count,
+    neva_handle_t* child_handles, neva_handle_t* caller_process_handle);
 void          process_handle_close_on_exec(struct NevaThread* t);
 #ifndef NEVA_HOST_TEST
 struct AddressSpace* process_handle_exec_commit(struct NevaThread* t,

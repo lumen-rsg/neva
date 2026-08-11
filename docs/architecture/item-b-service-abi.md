@@ -1,6 +1,6 @@
 # Item B Capability-Native Service ABI
 
-Status: B1 ABI v1 frozen 2026-08-11; kernel implementation not started
+Status: B1 ABI v1 frozen and kernel implementation complete 2026-08-11
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
 
@@ -10,16 +10,17 @@ Implementation plan: `docs/plans/item-b-services-filesystem-boundary.md`
 
 ## Scope and implementation status
 
-This document freezes the kernel-facing process, service-domain, bootstrap, and
-stable service-port boundary required by Item B B1. It allocates values and fixes
-validation, authority, ownership, rollback, generation, and terminal failure
-semantics before kernel objects are implemented.
+This document defines the kernel-facing process, service-domain, bootstrap, and
+stable service-port boundary implemented for Item B B1. The production runtime
+constructs the allocated typed objects, enforces method rights, and implements
+syscalls 50 through 54 with bounded admission, deadlines, cancellation, and
+generation-qualified replies.
 
-The allocations are intentionally visible before implementation. Syscalls 50
-through 54 currently reach the unknown-syscall path and return
-`NEVA_STATUS_NOT_SUPPORTED`. No object of a newly allocated type is constructed or
-published yet. ABI conformance tests are therefore contract evidence, not B1
-runtime evidence.
+Kernel bootstrap grants the root ProcessFactory only to init through its named
+startup page. Capability-native descendants receive exactly their declared named
+bindings; the legacy spawn path remains a compatibility adapter without factory
+or domain authority. B1 runtime evidence and the exact verification matrix are
+recorded in `AUDIT.md` and the B1 plan milestone.
 
 Filesystem-provider, namespace, and pager-entry protocols are frozen separately
 in `item-b-filesystem-pager-abi.md`. Device/DMA and block transport are frozen in
@@ -410,4 +411,4 @@ This contract slice is implemented only when:
 - the audit records real capability-native init consumer evidence rather than ABI
   tests alone.
 
-Until that gate passes, B1 and Item B remain open.
+This gate passed on 2026-08-11. B1 is closed; Item B remains open for B2-B6.

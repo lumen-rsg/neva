@@ -37,6 +37,17 @@ static int area_counts_shared(VmAreaKind kind) {
     return kind == VM_AREA_SHM;
 }
 
+static NevaStatus parent_charge(VmQuota* quota, const VmQuota* delta) {
+    if (!quota->parent_charge) return NEVA_STATUS_OK;
+    return quota->parent_charge(quota->parent_context, delta);
+}
+
+static void parent_release(VmQuota* quota, const VmQuota* delta) {
+    if (quota->parent_release) {
+        quota->parent_release(quota->parent_context, delta);
+    }
+}
+
 static NevaStatus reserve_global_commit(uint64_t pages) {
     if (pages == 0 || !g_quota_ready) return NEVA_STATUS_OK;
 #ifdef NEVA_HOST_TEST
@@ -119,8 +130,18 @@ NevaStatus vm_quota_area_charge(VmQuota* quota, const VmAreaSpec* spec) {
                          VM_LIMIT_SHARED_MAPPED_PAGES)) {
         return NEVA_STATUS_QUOTA_EXCEEDED;
     }
-    NevaStatus status = reserve_global_commit(committed);
+    VmQuota delta = {
+        .reserved_pages = reserved,
+        .committed_private_pages = committed,
+        .shared_mapped_pages = shared,
+    };
+    NevaStatus status = parent_charge(quota, &delta);
     if (status != NEVA_STATUS_OK) return status;
+    status = reserve_global_commit(committed);
+    if (status != NEVA_STATUS_OK) {
+        parent_release(quota, &delta);
+        return status;
+    }
 
     quota->reserved_pages += reserved;
     quota->committed_private_pages += committed;
@@ -156,6 +177,12 @@ void vm_quota_area_release(VmQuota* quota, const VmArea* area,
     quota->committed_private_pages -= committed;
     quota->lazy_committed_pages -= committed;
     quota->shared_mapped_pages -= shared;
+    VmQuota delta = {
+        .reserved_pages = reserved,
+        .committed_private_pages = committed,
+        .shared_mapped_pages = shared,
+    };
+    parent_release(quota, &delta);
     release_global_commit(committed);
 }
 
@@ -165,7 +192,23 @@ void vm_quota_snapshot(const VmAddressState* state, VmQuota* snapshot) {
         *snapshot = (VmQuota){ 0 };
         return;
     }
-    *snapshot = state->quota;
+    *snapshot = (VmQuota){
+        .reserved_pages = state->quota.reserved_pages,
+        .committed_private_pages = state->quota.committed_private_pages,
+        .resident_pages = state->quota.resident_pages,
+        .shared_mapped_pages = state->quota.shared_mapped_pages,
+        .pinned_pages = state->quota.pinned_pages,
+        .lazy_committed_pages = state->quota.lazy_committed_pages,
+    };
+}
+
+void vm_quota_set_parent(VmAddressState* state, void* context,
+                         VmQuotaParentCharge charge,
+                         VmQuotaParentRelease release) {
+    if (!state) return;
+    state->quota.parent_context = context;
+    state->quota.parent_charge = charge;
+    state->quota.parent_release = release;
 }
 
 NevaStatus vm_quota_resident_acquire(VmAddressState* state) {
@@ -173,6 +216,9 @@ NevaStatus vm_quota_resident_acquire(VmAddressState* state) {
     if (state->quota.resident_pages >= VM_LIMIT_RESIDENT_PAGES) {
         return NEVA_STATUS_QUOTA_EXCEEDED;
     }
+    VmQuota delta = { .resident_pages = 1 };
+    NevaStatus status = parent_charge(&state->quota, &delta);
+    if (status != NEVA_STATUS_OK) return status;
     state->quota.resident_pages++;
     return NEVA_STATUS_OK;
 }
@@ -180,6 +226,8 @@ NevaStatus vm_quota_resident_acquire(VmAddressState* state) {
 void vm_quota_resident_release(VmAddressState* state) {
     if (state && state->quota.resident_pages > 0) {
         state->quota.resident_pages--;
+        VmQuota delta = { .resident_pages = 1 };
+        parent_release(&state->quota, &delta);
     }
 }
 
@@ -189,6 +237,9 @@ NevaStatus vm_quota_pin_acquire(VmAddressState* state, uint64_t pages) {
         return state ? NEVA_STATUS_QUOTA_EXCEEDED
                      : NEVA_STATUS_INVALID_ARGUMENT;
     }
+    VmQuota delta = { .pinned_pages = pages };
+    NevaStatus status = parent_charge(&state->quota, &delta);
+    if (status != NEVA_STATUS_OK) return status;
     state->quota.pinned_pages += pages;
     return NEVA_STATUS_OK;
 }
@@ -196,6 +247,8 @@ NevaStatus vm_quota_pin_acquire(VmAddressState* state, uint64_t pages) {
 void vm_quota_pin_release(VmAddressState* state, uint64_t pages) {
     if (state && pages <= state->quota.pinned_pages) {
         state->quota.pinned_pages -= pages;
+        VmQuota delta = { .pinned_pages = pages };
+        parent_release(&state->quota, &delta);
     }
 }
 

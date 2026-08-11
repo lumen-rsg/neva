@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "neva_abi.h"
+#include "service.h"
 
 // ============================================================================
 // RPC Method Numbers (mirrored from kernel port headers)
@@ -119,6 +120,207 @@ static inline uint64_t sys_rpc5(uint32_t handle, uint32_t method,
     __asm__ volatile("svc #0" : "+r"(x0)
         : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8) : "memory");
     return x0;
+}
+
+// Validate and resolve the immutable capability-native startup page. Callers
+// that opt into this ABI fail closed on a missing or duplicate name; they never
+// substitute a fixed slot.
+static inline NevaStatus neva_startup_find(const char* name,
+                                           NevaStartupHandleV1* output) {
+    if (!name || !output) return NEVA_STATUS_INVALID_ARGUMENT;
+    size_t wanted = 0;
+    while (name[wanted] != '\0' && wanted <= NEVA_BOOTSTRAP_NAME_MAX) wanted++;
+    if (wanted == 0 || wanted > NEVA_BOOTSTRAP_NAME_MAX) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    const NevaStartupInfoV1* info =
+        (const NevaStartupInfoV1*)(uintptr_t)USER_STARTUP_INFO_BASE;
+    if (info->magic != NEVA_STARTUP_INFO_MAGIC
+        || info->version != NEVA_SERVICE_ABI_VERSION
+        || info->header_size != sizeof(*info)
+        || info->total_size < sizeof(*info)
+        || info->total_size > USER_PAGE_SIZE
+        || info->handle_count > NEVA_STARTUP_MAX_HANDLES
+        || info->string_bytes > NEVA_STARTUP_MAX_STRING_BYTES
+        || (info->flags & ~NEVA_STARTUP_FLAGS_MASK) != 0 || info->reserved != 0
+        || info->handles_offset != sizeof(*info)
+        || info->strings_offset
+               != info->handles_offset
+                    + info->handle_count * sizeof(NevaStartupHandleV1)
+        || info->total_size != info->strings_offset + info->string_bytes) {
+        return NEVA_STATUS_BAD_STATE;
+    }
+    const NevaStartupHandleV1* records =
+        (const NevaStartupHandleV1*)((const uint8_t*)info
+                                    + info->handles_offset);
+    const uint8_t* strings = (const uint8_t*)info + info->strings_offset;
+    int found = -1;
+    for (uint16_t i = 0; i < info->handle_count; i++) {
+        const NevaStartupHandleV1* record = &records[i];
+        if (record->handle == NEVA_INVALID_HANDLE || record->rights == 0
+            || (record->rights & ~HANDLE_RIGHT_KNOWN_MASK) != 0
+            || (record->flags & ~HANDLE_FLAGS_MASK) != 0 || record->reserved != 0
+            || record->name_length == 0
+            || record->name_length > NEVA_BOOTSTRAP_NAME_MAX
+            || record->name_offset > info->string_bytes
+            || record->name_length > info->string_bytes - record->name_offset
+            || record->object_type == 0
+            || record->object_type > NEVA_OBJECT_TYPE_PAGER_FILE) {
+            return NEVA_STATUS_BAD_STATE;
+        }
+        int match = record->name_length == wanted;
+        for (uint16_t j = 0; j < record->name_length; j++) {
+            uint8_t byte = strings[record->name_offset + j];
+            int valid = (byte >= 'A' && byte <= 'Z')
+                || (byte >= 'a' && byte <= 'z')
+                || (byte >= '0' && byte <= '9') || byte == '.'
+                || byte == '_' || byte == '-';
+            if (!valid) return NEVA_STATUS_BAD_STATE;
+            if (match && byte != (uint8_t)name[j]) match = 0;
+        }
+        for (uint16_t old = 0; old < i; old++) {
+            if (records[old].name_length != record->name_length) continue;
+            int duplicate = 1;
+            for (uint16_t j = 0; j < record->name_length; j++) {
+                if (strings[records[old].name_offset + j]
+                    != strings[record->name_offset + j]) {
+                    duplicate = 0;
+                }
+            }
+            if (duplicate) return NEVA_STATUS_ALREADY_EXISTS;
+        }
+        if (match) {
+            if (found >= 0) return NEVA_STATUS_ALREADY_EXISTS;
+            found = i;
+        }
+    }
+    if (found < 0) return NEVA_STATUS_NOT_FOUND;
+    *output = records[found];
+    return NEVA_STATUS_OK;
+}
+
+static inline int64_t sys_factory_create_domain(
+    uint32_t factory, const NevaDomainLimitsV1* limits) {
+    return (int64_t)sys_rpc(factory, PROCESS_FACTORY_RPC_CREATE_DOMAIN,
+                            (uint64_t)(uintptr_t)limits, sizeof(*limits));
+}
+
+static inline int64_t sys_factory_spawn(uint32_t factory,
+                                        const void* specification,
+                                        size_t size) {
+    return (int64_t)sys_rpc(factory, PROCESS_FACTORY_RPC_SPAWN,
+                            (uint64_t)(uintptr_t)specification, size);
+}
+
+typedef struct {
+    NevaStatus status;
+    uint64_t value;
+    uint32_t handle;
+} NevaServiceResult;
+
+static inline NevaServiceResult sys_service_call(
+    uint32_t remote, uint32_t method, uint64_t arg0, uint64_t arg1,
+    uint32_t transfer_handle, uint32_t payload_length, uint64_t deadline) {
+    register uint64_t x0 __asm__("x0") = remote;
+    register uint64_t x1 __asm__("x1") = method;
+    register uint64_t x2 __asm__("x2") = arg0;
+    register uint64_t x3 __asm__("x3") = arg1;
+    register uint64_t x4 __asm__("x4") = transfer_handle;
+    register uint64_t x5 __asm__("x5") = payload_length;
+    register uint64_t x6 __asm__("x6") = deadline;
+    register uint64_t x8 __asm__("x8") = SYS_SERVICE_CALL;
+    __asm__ volatile("svc #0" : "+r"(x0), "+r"(x1)
+        : "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x6), "r"(x8)
+        : "memory");
+    return (NevaServiceResult){
+        .status = (NevaStatus)(int64_t)x0,
+        .value = x0,
+        .handle = (uint32_t)x1,
+    };
+}
+
+static inline int64_t sys_service_async_call(
+    uint32_t remote, uint32_t method, uint64_t arg0, uint64_t arg1,
+    uint32_t transfer_handle, uint32_t payload_length, uint64_t deadline) {
+    register uint64_t x0 __asm__("x0") = remote;
+    register uint64_t x1 __asm__("x1") = method;
+    register uint64_t x2 __asm__("x2") = arg0;
+    register uint64_t x3 __asm__("x3") = arg1;
+    register uint64_t x4 __asm__("x4") = transfer_handle;
+    register uint64_t x5 __asm__("x5") = payload_length;
+    register uint64_t x6 __asm__("x6") = deadline;
+    register uint64_t x8 __asm__("x8") = SYS_SERVICE_ASYNC_CALL;
+    __asm__ volatile("svc #0" : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x6),
+          "r"(x8) : "memory");
+    return (int64_t)x0;
+}
+
+typedef struct {
+    NevaStatus status;
+    uint64_t invocation;
+    uint32_t method;
+    uint64_t arg0;
+    uint64_t arg1;
+    uint32_t payload_length;
+    uint32_t handle;
+} NevaServiceInvocation;
+
+static inline NevaServiceInvocation sys_service_recv(uint32_t binding,
+                                                       uint64_t deadline) {
+    for (;;) {
+        register uint64_t x0 __asm__("x0") = binding;
+        register uint64_t x1 __asm__("x1") = deadline;
+        register uint64_t x2 __asm__("x2") = 0;
+        register uint64_t x3 __asm__("x3") = 0;
+        register uint64_t x4 __asm__("x4") = 0;
+        register uint64_t x5 __asm__("x5") = 0;
+        register uint64_t x6 __asm__("x6") = 0;
+        register uint64_t x8 __asm__("x8") = SYS_SERVICE_RECV;
+        __asm__ volatile("svc #0"
+            : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4),
+              "+r"(x5), "+r"(x6)
+            : "r"(x8) : "memory");
+        if ((NevaStatus)(int64_t)x0 == NEVA_STATUS_OK && x1 == 0) continue;
+        return (NevaServiceInvocation){
+            .status = (NevaStatus)(int64_t)x0,
+            .invocation = x1,
+            .method = (uint32_t)x2,
+            .arg0 = x3,
+            .arg1 = x4,
+            .payload_length = (uint32_t)x5,
+            .handle = (uint32_t)x6,
+        };
+    }
+}
+
+static inline NevaStatus sys_service_reply(uint32_t binding,
+                                            uint64_t invocation,
+                                            uint64_t result,
+                                            uint32_t reply_handle) {
+    register uint64_t x0 __asm__("x0") = binding;
+    register uint64_t x1 __asm__("x1") = invocation;
+    register uint64_t x2 __asm__("x2") = result;
+    register uint64_t x3 __asm__("x3") = reply_handle;
+    register uint64_t x8 __asm__("x8") = SYS_SERVICE_REPLY;
+    __asm__ volatile("svc #0" : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory");
+    return (NevaStatus)(int64_t)x0;
+}
+
+static inline NevaServiceResult sys_service_wait(uint64_t slot,
+                                                  uint64_t deadline) {
+    register uint64_t x0 __asm__("x0") = slot;
+    register uint64_t x1 __asm__("x1") = deadline;
+    register uint64_t x2 __asm__("x2") = 0;
+    register uint64_t x8 __asm__("x8") = SYS_SERVICE_WAIT;
+    __asm__ volatile("svc #0" : "+r"(x0), "+r"(x1), "+r"(x2)
+        : "r"(x8) : "memory");
+    return (NevaServiceResult){
+        .status = (int64_t)x0 < 0 ? (NevaStatus)(int64_t)x0 : NEVA_STATUS_OK,
+        .value = x1,
+        .handle = (uint32_t)x2,
+    };
 }
 
 static inline int sys_handle_close(uint32_t handle) {

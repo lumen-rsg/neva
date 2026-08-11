@@ -29,6 +29,7 @@ typedef enum {
     VM_OWNER_SIGNAL_TRAMPOLINE,
     VM_OWNER_ARGV,
     VM_OWNER_IPC_WINDOW,
+    VM_OWNER_STARTUP_INFO,
 } VmAreaOwner;
 
 typedef enum {
@@ -40,14 +41,22 @@ typedef enum {
 typedef struct VmArea VmArea;
 typedef struct VmRetainedPage VmRetainedPage;
 
-typedef struct {
+typedef struct VmQuota VmQuota;
+typedef NevaStatus (*VmQuotaParentCharge)(void* context,
+                                          const VmQuota* delta);
+typedef void (*VmQuotaParentRelease)(void* context, const VmQuota* delta);
+
+struct VmQuota {
     uint64_t reserved_pages;
     uint64_t committed_private_pages;
     uint64_t resident_pages;
     uint64_t shared_mapped_pages;
     uint64_t pinned_pages;
     uint64_t lazy_committed_pages;
-} VmQuota;
+    void* parent_context;
+    VmQuotaParentCharge parent_charge;
+    VmQuotaParentRelease parent_release;
+};
 
 struct VmArea {
     uintptr_t start;
@@ -167,6 +176,9 @@ NevaStatus vm_quota_area_charge(VmQuota* quota, const VmAreaSpec* spec);
 void vm_quota_area_release(VmQuota* quota, const VmArea* area,
                            uintptr_t start, uintptr_t end);
 void vm_quota_snapshot(const VmAddressState* state, VmQuota* snapshot);
+void vm_quota_set_parent(VmAddressState* state, void* context,
+                         VmQuotaParentCharge charge,
+                         VmQuotaParentRelease release);
 NevaStatus vm_quota_resident_acquire(VmAddressState* state);
 void vm_quota_resident_release(VmAddressState* state);
 NevaStatus vm_quota_pin_acquire(VmAddressState* state, uint64_t pages);

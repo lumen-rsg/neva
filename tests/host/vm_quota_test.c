@@ -21,6 +21,34 @@ static VmAreaSpec private_area(uintptr_t start, uint64_t pages,
     };
 }
 
+typedef struct {
+    VmQuota used;
+    VmQuota limit;
+} ParentQuota;
+
+static NevaStatus parent_charge(void* context, const VmQuota* delta) {
+    ParentQuota* parent = (ParentQuota*)context;
+    if (delta->reserved_pages
+            > parent->limit.reserved_pages - parent->used.reserved_pages
+        || delta->resident_pages
+            > parent->limit.resident_pages - parent->used.resident_pages
+        || delta->pinned_pages
+            > parent->limit.pinned_pages - parent->used.pinned_pages) {
+        return NEVA_STATUS_QUOTA_EXCEEDED;
+    }
+    parent->used.reserved_pages += delta->reserved_pages;
+    parent->used.resident_pages += delta->resident_pages;
+    parent->used.pinned_pages += delta->pinned_pages;
+    return NEVA_STATUS_OK;
+}
+
+static void parent_release(void* context, const VmQuota* delta) {
+    ParentQuota* parent = (ParentQuota*)context;
+    parent->used.reserved_pages -= delta->reserved_pages;
+    parent->used.resident_pages -= delta->resident_pages;
+    parent->used.pinned_pages -= delta->pinned_pages;
+}
+
 int main(void) {
     int failed = 0;
     vm_area_pool_init();
@@ -130,6 +158,43 @@ int main(void) {
         vm_quota_resident_release(&shared_state);
     }
     vm_area_map_destroy(&shared_state.areas);
+
+    VmAddressState domain_state;
+    vm_address_state_init(&domain_state);
+    ParentQuota parent = {
+        .limit = {
+            .reserved_pages = 2,
+            .resident_pages = 1,
+            .pinned_pages = 1,
+        },
+    };
+    vm_quota_set_parent(&domain_state, &parent, parent_charge, parent_release);
+    VmAreaSpec domain_area = private_area(
+        USER_MMAP_BASE, 2, VM_PROT_READ, 10);
+    VmAreaSpec domain_over = private_area(
+        domain_area.end, 1, VM_PROT_READ, 11);
+    failed += expect(vm_area_insert(&domain_state.areas, &domain_area)
+                         == NEVA_STATUS_OK
+                     && vm_area_insert(&domain_state.areas, &domain_over)
+                         == NEVA_STATUS_QUOTA_EXCEEDED
+                     && parent.used.reserved_pages == 2,
+                     "parent domain reserved-page ceiling is atomic");
+    failed += expect(vm_quota_resident_acquire(&domain_state)
+                         == NEVA_STATUS_OK
+                     && vm_quota_resident_acquire(&domain_state)
+                         == NEVA_STATUS_QUOTA_EXCEEDED
+                     && vm_quota_pin_acquire(&domain_state, 1)
+                         == NEVA_STATUS_OK
+                     && vm_quota_pin_acquire(&domain_state, 1)
+                         == NEVA_STATUS_QUOTA_EXCEEDED,
+                     "parent domain resident and pin ceilings are enforced");
+    vm_quota_resident_release(&domain_state);
+    vm_quota_pin_release(&domain_state, 1);
+    vm_area_map_destroy(&domain_state.areas);
+    failed += expect(parent.used.reserved_pages == 0
+                     && parent.used.resident_pages == 0
+                     && parent.used.pinned_pages == 0,
+                     "parent domain charges release exactly");
 
     failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
                      "quota test VMA cleanup");

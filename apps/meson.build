@@ -60,6 +60,7 @@ app_names = [
     'test_cow_fork',
     'test_events_wait',
     'test_service_abi',
+    'test_b1_server',
     'test_item_b_baseline',
     'item_b_baseline_peer',
     'test_fork',

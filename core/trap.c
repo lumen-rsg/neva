@@ -26,6 +26,7 @@
 #include "sys_vm.h"
 #include "vm_fault.h"
 #include "event.h"
+#include "service_runtime.h"
 
 #define SYSCALL_BINARY_NAME_MAX 64
 #define SYSCALL_SERVICE_NAME_MAX 32
@@ -153,10 +154,16 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                             && msg.method == FB_RPC_MAP);
                     if (returns_handle && result != NEVA_INVALID_HANDLE
                         && result != (uint64_t)-1) {
+                        uint32_t result_ceiling = capability_rights;
+                        if (obj->type == NEVA_OBJECT_VFS
+                            && msg.method == VFS_RPC_OPEN_EXEC) {
+                            result_ceiling |= HANDLE_RIGHT_EXECUTE
+                                | HANDLE_RIGHT_EXECUTE_MAP;
+                        }
                         if (result > UINT32_MAX
                             || process_handle_attenuate(
                                    current, (neva_handle_t)result,
-                                   capability_rights) < 0) {
+                                   result_ceiling) < 0) {
                             if (result <= UINT32_MAX) {
                                 process_handle_release(
                                     current, (neva_handle_t)result);
@@ -1734,6 +1741,32 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             frame->x[0] = (uint64_t)(int64_t)status;
             break;
         }
+
+        case SYS_SERVICE_CALL:
+            if (service_syscall_call(frame, scheduler_current_thread(), 0)) {
+                return scheduler_switch((uint64_t)frame);
+            }
+            break;
+
+        case SYS_SERVICE_ASYNC_CALL:
+            (void)service_syscall_call(frame, scheduler_current_thread(), 1);
+            break;
+
+        case SYS_SERVICE_RECV:
+            if (service_syscall_recv(frame, scheduler_current_thread())) {
+                return scheduler_switch((uint64_t)frame);
+            }
+            break;
+
+        case SYS_SERVICE_REPLY:
+            (void)service_syscall_reply(frame, scheduler_current_thread());
+            break;
+
+        case SYS_SERVICE_WAIT:
+            if (service_syscall_wait(frame, scheduler_current_thread())) {
+                return scheduler_switch((uint64_t)frame);
+            }
+            break;
 
         default:
             frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;

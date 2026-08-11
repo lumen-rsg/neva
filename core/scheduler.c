@@ -14,6 +14,7 @@
 #include "shm.h"
 #include "gic.h"
 #include "event.h"
+#include "service_runtime.h"
 
 #include <stdint.h>
 
@@ -28,6 +29,7 @@ extern void scheduler_idle(void);
 
 static NevaThread* threads[MAX_THREADS];
 static int thread_count = 0;
+static uint32_t reserved_thread_slots = 0;
 static SpinLock g_sched_lock;
 volatile int g_scheduler_active = 0;
 static uint32_t next_pid = 10;
@@ -77,10 +79,13 @@ static void switch_ttbr0(AddressSpace* as) {
     mmu_activate_address_space(as);
 }
 
-int scheduler_add_thread(NevaThread* thread) {
-    if (!thread) return -1;
-    if (g_scheduler_active) scheduler_reap_deferred();
-    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+static int scheduler_add_thread_locked(NevaThread* thread,
+                                       int start_suspended) {
+    int live_count = 0;
+    for (int i = 0; i < thread_count; i++) {
+        if (threads[i]) live_count++;
+    }
+    if ((uint32_t)live_count + reserved_thread_slots >= MAX_THREADS) return -1;
 
     // Find a free slot (NULL entry) or append
     int slot = -1;
@@ -90,30 +95,73 @@ int scheduler_add_thread(NevaThread* thread) {
             break;
         }
     }
-    if (slot == -1 && thread_count < MAX_THREADS) {
-        slot = thread_count++;
-    }
+    if (slot == -1 && thread_count < MAX_THREADS) slot = thread_count++;
+    if (slot < 0) return -1;
 
-    int result = -1;
-    if (slot >= 0) {
-        thread->state = THREAD_READY;
-        thread->running_cpu = THREAD_CPU_NONE;
-        thread->lifecycle_refs = 0;
-        thread->resources_released = 0;
-        thread->reap_requested = 0;
-        thread->wait_sequence = 0;
-        wait_reset_locked(thread);
-        threads[slot] = thread;
-        result = 0;
-    } else {
-        LOG_ERROR0("sched: no thread slots!\n");
-    }
+    thread->state = start_suspended ? THREAD_BLOCKED : THREAD_READY;
+    thread->running_cpu = THREAD_CPU_NONE;
+    thread->lifecycle_refs = 0;
+    thread->resources_released = 0;
+    thread->reap_requested = 0;
+    thread->wait_sequence = 0;
+    wait_reset_locked(thread);
+    threads[slot] = thread;
+    return 0;
+}
+
+int scheduler_add_thread(NevaThread* thread) {
+    if (!thread) return -1;
+    if (g_scheduler_active) scheduler_reap_deferred();
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    int result = scheduler_add_thread_locked(thread, 0);
+    if (result < 0) LOG_ERROR0("sched: no thread slots!\n");
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
 
     // Wake any idle secondary CPUs so they can pick up the new thread
     if (result == 0) __asm__ volatile("sev" ::: "memory");
     return result;
+}
+
+int scheduler_reserve_thread(void) {
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    int live_count = 0;
+    for (int i = 0; i < thread_count; i++) {
+        if (threads[i]) live_count++;
+    }
+    int result = -1;
+    if ((uint32_t)live_count + reserved_thread_slots < MAX_THREADS) {
+        reserved_thread_slots++;
+        result = 0;
+    }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+    return result;
+}
+
+int scheduler_add_reserved_thread(NevaThread* thread, int start_suspended) {
+    if (!thread) return -1;
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    if (reserved_thread_slots == 0) {
+        spinlock_release(&g_sched_lock);
+        spinlock_irq_restore(flags);
+        return -1;
+    }
+    reserved_thread_slots--;
+    // The consumed reservation makes this insertion infallible unless the
+    // scheduler's own accounting is corrupt.
+    int result = scheduler_add_thread_locked(thread, start_suspended);
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+    if (result == 0 && !start_suspended) __asm__ volatile("sev" ::: "memory");
+    return result;
+}
+
+void scheduler_cancel_thread_reservation(void) {
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    if (reserved_thread_slots > 0) reserved_thread_slots--;
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
 }
 
 NevaThread* scheduler_current_thread(void) {
@@ -234,7 +282,12 @@ static void wait_cancel_locked(NevaThread* thread, NevaStatus status,
         event_unlink_waiter_locked((NevaEvent*)thread->wait.source, thread);
     }
     if (thread->kernel_sp && (thread->wait.reason == BLOCK_REASON_EVENT
-                              || thread->wait.reason == BLOCK_REASON_CHILD)) {
+                              || thread->wait.reason == BLOCK_REASON_CHILD
+                              || (status != NEVA_STATUS_OK
+                                  && (thread->wait.reason
+                                          == BLOCK_REASON_IPC_CALL
+                                      || thread->wait.reason
+                                          == BLOCK_REASON_IPC_ASYNC)))) {
         ((TrapFrame*)thread->kernel_sp)->x[0] = (uint64_t)(int64_t)status;
     }
     wait_reset_locked(thread);
@@ -244,12 +297,18 @@ static void wait_cancel_locked(NevaThread* thread, NevaStatus status,
 }
 
 void scheduler_block_thread(NevaThread* thread, BlockReason reason) {
+    scheduler_block_thread_until(thread, reason, NEVA_DEADLINE_INFINITE);
+}
+
+void scheduler_block_thread_until(NevaThread* thread, BlockReason reason,
+                                  uint64_t deadline_ns) {
     if (!thread || reason == BLOCK_REASON_NONE) return;
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     if (thread->wait.reason == BLOCK_REASON_NONE
         && thread->state < THREAD_DYING) {
         thread->wait.reason = reason;
-        thread->wait.deadline_ns = NEVA_DEADLINE_INFINITE;
+        thread->wait.deadline_ns = deadline_ns;
+        deadline_enqueue_locked(thread);
         thread->state = THREAD_BLOCKED;
     }
     spinlock_release(&g_sched_lock);
@@ -297,6 +356,9 @@ NevaThread* scheduler_get_thread(int idx) {
 
 void scheduler_tick(void) {
     uint64_t now = timekeeping_monotonic_ns();
+    NevaThread* service_timeouts[MAX_THREADS] = { 0 };
+    BlockReason timeout_reasons[MAX_THREADS] = { 0 };
+    uint32_t service_timeout_count = 0;
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
 
     // Deadlines are sorted and use the system-wide architectural counter, so
@@ -308,12 +370,33 @@ void scheduler_tick(void) {
         } else if (thread->wait.reason == BLOCK_REASON_EVENT
                    || thread->wait.reason == BLOCK_REASON_CHILD) {
             wait_cancel_locked(thread, NEVA_STATUS_TIMED_OUT, 1);
+        } else if (thread->wait.reason == BLOCK_REASON_IPC_CALL
+                   || thread->wait.reason == BLOCK_REASON_IPC_ASYNC) {
+            deadline_unlink_locked(thread);
+            thread->wait.deadline_ns = NEVA_DEADLINE_INFINITE;
+            if (service_timeout_count < MAX_THREADS) {
+                service_timeouts[service_timeout_count] = thread;
+                timeout_reasons[service_timeout_count] = thread->wait.reason;
+                service_timeout_count++;
+            }
         } else {
             deadline_unlink_locked(thread);
         }
     }
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
+    for (uint32_t i = 0; i < service_timeout_count; i++) {
+        NevaThread* thread = service_timeouts[i];
+        BlockReason reason = timeout_reasons[i];
+        if (!service_wait_timed_out(thread, reason)) continue;
+        flags = spinlock_acquire_irqsave(&g_sched_lock);
+        if (thread->state == THREAD_BLOCKED
+            && thread->wait.reason == reason) {
+            wait_cancel_locked(thread, NEVA_STATUS_TIMED_OUT, 1);
+        }
+        spinlock_release(&g_sched_lock);
+        spinlock_irq_restore(flags);
+    }
 }
 
 void scheduler_sleep_current(NevaThread* thread, uint64_t milliseconds) {
@@ -708,6 +791,7 @@ static void stop_thread_locked(NevaThread* thread, int exit_code) {
     thread->running_cpu = THREAD_CPU_NONE;
     thread->state = parent_alive_locked(thread) ? THREAD_ZOMBIE : THREAD_REAPABLE;
     thread->reap_requested = thread->state == THREAD_REAPABLE;
+    service_process_stopped(thread, exit_code);
 
     // A dying parent can no longer wait. Detach living children and make
     // already-stopped children immediately reapable.
@@ -753,6 +837,7 @@ static int release_thread_resources(NevaThread* thread) {
             return -1;
         }
     }
+    service_process_resources_released(thread);
     return 0;
 }
 
@@ -857,6 +942,25 @@ int scheduler_request_kill(uint32_t pid, int exit_code) {
         gic_send_reschedule();
         __asm__ volatile("sev" ::: "memory");
     }
+    return result;
+}
+
+int scheduler_resume_thread(uint32_t pid) {
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    int result = -1;
+    for (int i = 0; i < thread_count; i++) {
+        NevaThread* target = threads[i];
+        if (!target || target->id != pid || target->state != THREAD_BLOCKED
+            || target->wait.reason != BLOCK_REASON_NONE) {
+            continue;
+        }
+        target->state = THREAD_READY;
+        result = 0;
+        break;
+    }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+    if (result == 0) __asm__ volatile("sev" ::: "memory");
     return result;
 }
 

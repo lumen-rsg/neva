@@ -502,19 +502,21 @@ Progress:
   vCPUs with 56, 59, and 63 checks; and isolated reproducibility across 91
   artifacts including `initd.elf` and `initd.manifest`. These QEMU runs prove
   packaging and regression safety, not new-init runtime supervision: the kernel
-  still boots transitional `apps/init.c`. Capability-native spawn, service
-  domains/ports, and named bootstrap handles remain B0/B1 prerequisites before
-  cutover. Contracts are in `docs/architecture/item-b-init-contracts.md`.
+  still boots transitional `apps/init.c`. At that milestone capability-native
+  spawn, service domains/ports, and named bootstrap handles were B0/B1
+  prerequisites; the later B1 closure below implements them. Contracts are in
+  `docs/architecture/item-b-init-contracts.md`.
 - The B0 service slice freezes B1's append-only capability ABI in
   `docs/architecture/item-b-service-abi.md` and shared `ports/service.h`: stable
   Process/ServiceDomain/ProcessFactory identities, atomic named-handle spawn,
   read-only startup information, ServicePort generations, RemoteObject call
   authority, ServiceBinding leases, BootBundle methods, hard bounds, rights,
-  rollback, teardown, and cancellation. Allocated service syscalls currently fail
-  explicitly with `NOT_SUPPORTED`; the EL0 fail-closed probe passes in the 57/60/64
-  check QEMU matrix at 1/4/8 vCPUs. The strict build, all 22 host tests, five fuzz
-  domains, and reproducibility across 92 artifacts also pass. This is contract and
-  reserved-boundary evidence, not B1 runtime completion.
+  rollback, teardown, and cancellation. At that contract-only milestone allocated
+  service syscalls failed explicitly with `NOT_SUPPORTED`; the EL0 fail-closed
+  probe passed in the 57/60/64 check QEMU matrix at 1/4/8 vCPUs. The strict build,
+  all 22 host tests, five fuzz domains, and reproducibility across 92 artifacts
+  also passed. This was contract and reserved-boundary evidence; the later B1
+  closure below supersedes its runtime status.
 - The hardware/storage B0 slice freezes object values 23-28 for filtered device
   catalogs and typed Device/IRQ/MMIO/DMA resources in `ports/device_abi.h`, plus a
   bounded `BlockVolume`/`BlockQueue` remote transport in
@@ -537,8 +539,9 @@ Progress:
   domains pass 5,000 inputs each; QEMU current-boot regression passes 57/60/64
   checks at 1/4/8 vCPUs plus a second 64-check 8-vCPU run; and two isolated builds
   match across 93 artifacts including the bundle. This is format, parser, and
-  regression evidence only. There is no BootBundle object, Ed25519/trusted-key
-  implementation, B1 spawn backend, or boot cutover, so B2 remains open.
+  regression evidence only. That slice did not include a BootBundle object,
+  Ed25519/trusted-key implementation, B1 spawn backend, or boot cutover; B1 is now
+  closed below, while the bundle and cutover keep B2 open.
 - B0 is closed. The final contract in
   `docs/architecture/item-b-filesystem-pager-abi.md` freezes object values 29-34
   and the bounded Namespace/Directory/File/FileDescription/MountProvider/PagerFile
@@ -549,17 +552,30 @@ Progress:
   1 MiB storage baseline is recorded for 1/4/8 vCPUs. The closing gates pass all
   24 host tests, seven 5,000-input fuzz domains, 58/61/65 full QEMU checks at
   1/4/8 vCPUs plus a second 65-check 8-vCPU run, and reproducibility across 95
-  artifacts. This is contract, parser, baseline, and regression evidence only;
-  B1 production service objects and every EL0 migration remain open.
-- B1 implementation has begun with an allocation-free production spawn-spec
-  decoder shared by kernel, host, and sanitizer fuzz paths. It fail-closes
-  noncanonical regions, malformed argv, duplicate/invalid bootstrap names,
-  unknown rights/flags, invalid copy/move modes, reserved data, and generation
-  zero before publication. The slice passes the strict build, all 25 host tests,
-  eight 5,000-input fuzz domains, full 58/61/65 QEMU checks at 1/4/8 vCPUs, and
-  reproducibility across 95 artifacts. This is parser and regression evidence;
-  B1 process/domain objects, atomic spawn, startup mapping, and stable service
-  ports remain open.
+  artifacts. This was contract, parser, baseline, and regression evidence only;
+  the later B1 closure below supplies production service objects, while the EL0
+  service migrations remain open.
+- B1 is closed. Production typed Process, ServiceDomain, ProcessFactory,
+  ServicePort, RemoteObject, and ServiceBinding objects now enforce the frozen
+  method rights and syscalls 50-54. Capability-native spawn uses executable
+  capabilities, exact named copy/move bindings, an immutable startup page,
+  scheduler/domain reservations, and one atomic capability publication; it has
+  no implicit inheritance. Only kernel-bootstrapped init receives the root
+  factory, while legacy spawn remains an authority-free compatibility path.
+  Live domain handle and VM quotas, level-preserving per-duplicate exit events,
+  exact teardown, bounded activation queues/payloads, deadlines, cancellation,
+  borrowed handles, crash/rebind generations, stale replies, and async wait
+  publication are implemented. Transitional `apps/init.c` supplies real
+  capability-native consumer evidence for configured services plus activation,
+  crash, rebind, deadline cleanup/recovery, queue exhaustion, stale reply,
+  concurrent exit waits, handle quota, and empty-domain teardown. Allocation
+  failure matrices preserve the atomic capability transaction, rights, flags,
+  references, and source/destination tokens; the 19/22/26-check VM failure matrix
+  also passes at 1/4/8 vCPUs. The strict build and all 25 host tests pass; eight
+  sanitizer fuzz domains pass 5,000 inputs each; canonical full QEMU regression
+  passes 63/66/70 checks at 1/4/8 vCPUs plus a second clean 70-check 8-vCPU run;
+  and two isolated builds match across 96 artifacts. B2 remains the BootBundle
+  and real initd boot cutover.
 
 Item B remains open. Its B6 acceptance gate provides the EL0 filesystem/pager
 entry boundary required by Item C C6.

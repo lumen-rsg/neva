@@ -2,6 +2,7 @@
 #include "thread.h"
 #include "vfs.h"
 #include "event.h"
+#include "service.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -10,6 +11,7 @@
 #include <stdatomic.h>
 
 static int g_fail_allocation;
+static int g_fail_allocation_after;
 static int g_destroy_count;
 static int g_event_removal_count;
 static uint32_t g_event_removal_pid;
@@ -30,6 +32,10 @@ static void count_destroy(NevaObject* object) {
 }
 
 void* kmalloc(size_t size) {
+    if (g_fail_allocation_after > 0
+        && --g_fail_allocation_after == 0) {
+        return NULL;
+    }
     if (g_fail_allocation) {
         g_fail_allocation = 0;
         return NULL;
@@ -424,6 +430,111 @@ int main(void) {
     }
     process_handle_release_all(&smp_client);
     process_handle_release_all(&smp_owner);
+
+    NevaThread spawn_source = { .id = 40 };
+    NevaThread spawn_destination = { .id = 41 };
+    NevaObject process_object;
+    NevaObject domain_object;
+    NevaObject copy_object;
+    NevaObject move_object;
+    object_init_typed(&process_object, &test_vtable, NEVA_OBJECT_PROCESS);
+    object_init_typed(&domain_object, &test_vtable,
+                      NEVA_OBJECT_SERVICE_DOMAIN);
+    object_init(&copy_object, &test_vtable);
+    object_init(&move_object, &test_vtable);
+    failed += expect(handle_table_init(&spawn_source) == 0
+                     && handle_table_init(&spawn_destination) == 0,
+                     "spawn transaction tables initialized");
+    neva_handle_t copy_source = process_handle_register(
+        &spawn_source, &copy_object,
+        HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER);
+    neva_handle_t move_source = process_handle_register(
+        &spawn_source, &move_object,
+        HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER);
+    failed += expect(process_handle_set_flags(&spawn_source, move_source,
+                                              HANDLE_FLAG_CLOEXEC)
+                         == NEVA_STATUS_OK,
+                     "spawn move fixture retains exact local flags");
+    NevaObject* copy_pin = process_handle_acquire(
+        &spawn_source, copy_source, HANDLE_RIGHT_TRANSFER, NULL);
+    NevaObject* move_pin = process_handle_acquire(
+        &spawn_source, move_source, HANDLE_RIGHT_TRANSFER, NULL);
+    SpawnHandleTransfer spawn_transfers[2] = {
+        {
+            .source_handle = copy_source,
+            .pinned_object = copy_pin,
+            .requested_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC,
+        },
+        {
+            .source_handle = move_source,
+            .pinned_object = move_pin,
+            .requested_rights = HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
+            .handle_flags = HANDLE_FLAG_CLOEXEC,
+            .move = 1,
+        },
+    };
+    neva_handle_t child_handles[4] = { 0 };
+    neva_handle_t caller_process = 0;
+    uint32_t source_count_before = spawn_source.handle_count;
+    uint32_t copy_refs_before = copy_object.ref_count;
+    uint32_t move_refs_before = move_object.ref_count;
+    for (int fail_at = 1; fail_at <= 4; fail_at++) {
+        caller_process = NEVA_INVALID_HANDLE;
+        g_fail_allocation_after = fail_at;
+        failed += expect(process_handle_commit_spawn(
+                             &spawn_source, &spawn_destination, &process_object,
+                             &domain_object, spawn_transfers, 2, child_handles,
+                             &caller_process) == NEVA_STATUS_NO_MEMORY,
+                         "spawn allocation failure matrix is reported");
+        failed += expect(spawn_source.handle_count == source_count_before
+                         && spawn_destination.handle_count == 1
+                         && copy_object.ref_count == copy_refs_before
+                         && move_object.ref_count == move_refs_before
+                         && caller_process == NEVA_INVALID_HANDLE
+                         && expect_process_object(
+                                &spawn_source, copy_source, HANDLE_RIGHT_READ,
+                                &copy_object,
+                                "failed spawn preserves copy source") == 0
+                         && expect_process_object(
+                                &spawn_source, move_source, HANDLE_RIGHT_WRITE,
+                                &move_object,
+                                "failed spawn preserves move source") == 0,
+                         "failed spawn leaves tokens, refs, and destination exact");
+    }
+    failed += expect(process_handle_commit_spawn(
+                         &spawn_source, &spawn_destination, &process_object,
+                         &domain_object, spawn_transfers, 2, child_handles,
+                         &caller_process) == NEVA_STATUS_OK,
+                     "spawn capability transaction commits");
+    uint32_t moved_flags = 0;
+    failed += expect(child_handles[0] == 3 && child_handles[1] == 4
+                     && child_handles[2] == 1 && child_handles[3] == 2
+                     && caller_process != NEVA_INVALID_HANDLE,
+                     "spawn publishes deterministic opaque startup tokens");
+    failed += expect_process_object(&spawn_destination, child_handles[2],
+                                    HANDLE_RIGHT_READ, &copy_object,
+                                    "spawn copy reaches child");
+    failed += expect_process_object(&spawn_destination, child_handles[3],
+                                    HANDLE_RIGHT_WRITE, &move_object,
+                                    "spawn move reaches child");
+    failed += expect(expect_process_object(&spawn_source, move_source,
+                                           HANDLE_RIGHT_WRITE, NULL,
+                                           "committed move consumes exact source")
+                         == 0
+                     && expect_process_object(&spawn_source, copy_source,
+                                              HANDLE_RIGHT_READ, &copy_object,
+                                              "committed copy preserves source")
+                            == 0
+                     && process_handle_get_flags(&spawn_destination,
+                                                 child_handles[3],
+                                                 &moved_flags)
+                            == NEVA_STATUS_OK
+                     && moved_flags == HANDLE_FLAG_CLOEXEC,
+                     "spawn copy/move and flags commit atomically");
+    object_release(copy_pin);
+    object_release(move_pin);
+    process_handle_release_all(&spawn_destination);
+    process_handle_release_all(&spawn_source);
 
     process_handle_release_all(&child);
     process_handle_release_all(&parent);

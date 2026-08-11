@@ -29,6 +29,7 @@
 #include "ipc_buffer.h"
 #include "ipc_endpoint.h"
 #include "credential.h"
+#include "service_runtime.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -102,8 +103,9 @@ static int process_publish_area(AddressSpace* as, const VmAreaSpec* spec) {
  * Populate the non-ELF portion of a fresh userspace image. Both spawn and exec
  * use this transaction before publishing or activating the address space.
  */
-int process_setup_user_address_space(AddressSpace* as, const char* argv_buf,
-                                     size_t argv_len, int* out_argc) {
+static int process_setup_user_address_space_internal(
+    AddressSpace* as, const uint8_t* argv_buf, size_t argv_len,
+    uint16_t expected_argc, int nul_separated, int* out_argc) {
     if (!as || !out_argc || (argv_len > 0 && !argv_buf)) return -1;
 
     VmAreaSpec stack_guard = {
@@ -203,16 +205,25 @@ int process_setup_user_address_space(AddressSpace* as, const char* argv_buf,
         size_t string_bytes = 0;
 
         while (offset < argv_len) {
-            while (offset < argv_len && argv_buf[offset] == ' ') offset++;
-            if (offset == argv_len) break;
+            if (!nul_separated) {
+                while (offset < argv_len && argv_buf[offset] == ' ') offset++;
+                if (offset == argv_len) break;
+            }
             if (actual_argc == 16) return -1;
 
             starts[actual_argc] = offset;
-            while (offset < argv_len && argv_buf[offset] != ' ') offset++;
+            if (nul_separated) {
+                while (offset < argv_len && argv_buf[offset] != 0) offset++;
+                if (offset == argv_len || offset == starts[actual_argc]) return -1;
+            } else {
+                while (offset < argv_len && argv_buf[offset] != ' ') offset++;
+            }
             lens[actual_argc] = offset - starts[actual_argc];
             string_bytes += lens[actual_argc] + 1;
             actual_argc++;
+            if (nul_separated) offset++;
         }
+        if (nul_separated && actual_argc != expected_argc) return -1;
 
         size_t ptr_area = (size_t)(actual_argc + 1) * sizeof(uint64_t);
         if (ptr_area > MMU_PAGE_SIZE || string_bytes > MMU_PAGE_SIZE - ptr_area) {
@@ -256,6 +267,22 @@ int process_setup_user_address_space(AddressSpace* as, const char* argv_buf,
 
     *out_argc = actual_argc;
     return 0;
+}
+
+int process_setup_user_address_space(AddressSpace* as, const char* argv_buf,
+                                     size_t argv_len, int* out_argc) {
+    return process_setup_user_address_space_internal(
+        as, (const uint8_t*)argv_buf, argv_len, 0, 0, out_argc);
+}
+
+int process_setup_user_address_space_vector(AddressSpace* as,
+                                            const uint8_t* argument_bytes,
+                                            size_t argument_length,
+                                            uint16_t argument_count,
+                                            int* out_argc) {
+    if ((argument_length == 0) != (argument_count == 0)) return -1;
+    return process_setup_user_address_space_internal(
+        as, argument_bytes, argument_length, argument_count, 1, out_argc);
 }
 
 static int setup_user_thread(NevaThread* t, uintptr_t entry_point,
@@ -310,6 +337,115 @@ static void destroy_unpublished_process(NevaThread* thread, uint8_t* kernel_stac
     }
     if (kernel_stack) kfree(kernel_stack);
     if (thread) kfree(thread);
+}
+
+void process_destroy_unpublished(NevaThread* thread) {
+    if (!thread) return;
+    destroy_unpublished_process(thread, (uint8_t*)thread->k_stack,
+                                thread->address_space);
+}
+
+NevaStatus process_construct_capability(
+    const void* image, size_t image_size, const uint8_t* argument_bytes,
+    size_t argument_length, uint16_t argument_count, NevaThread* creator,
+    NevaThread** output) {
+    if (!image || image_size == 0 || !output
+        || (argument_length > 0 && !argument_bytes)) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    *output = NULL;
+    AddressSpace* as = mmu_create_address_space();
+    if (!as) return NEVA_STATUS_NO_MEMORY;
+    if (mmu_copy_kernel_mapping(as) < 0) {
+        destroy_unpublished_process(NULL, NULL, as);
+        return NEVA_STATUS_NO_MEMORY;
+    }
+
+    ElfLoadResult elf_result;
+    if (elf_load(as, image, image_size, 0, &elf_result) < 0) {
+        destroy_unpublished_process(NULL, NULL, as);
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+
+    NevaThread* thread = (NevaThread*)kmalloc(sizeof(NevaThread));
+    uint8_t* kernel_stack = (uint8_t*)kmalloc(16384);
+    if (!thread || !kernel_stack) {
+        destroy_unpublished_process(thread, kernel_stack, as);
+        return NEVA_STATUS_NO_MEMORY;
+    }
+
+    uint32_t pid = scheduler_alloc_pid();
+    int actual_argc = 0;
+    if (process_setup_user_address_space_vector(
+            as, argument_bytes, argument_length, argument_count, &actual_argc) < 0) {
+        destroy_unpublished_process(thread, kernel_stack, as);
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+
+    object_init(&thread->base, NULL);
+    thread->id = pid;
+    thread->parent_pid = 0;
+    thread->address_space = as;
+    thread->brk_floor = elf_result.brk_base;
+    thread->brk_base = elf_result.brk_base;
+    thread->brk_limit = elf_result.brk_base + 2048 * MMU_PAGE_SIZE;
+    thread->k_stack = kernel_stack;
+    thread->priority = THREAD_PRIORITY_LOW;
+    thread->ipc_wait_slot = 0xFF;
+    thread->wait.reason = BLOCK_REASON_NONE;
+    thread->uid = creator ? creator->uid : 0;
+    thread->gid = creator ? creator->gid : 0;
+    thread->euid = creator ? creator->euid : 0;
+    thread->egid = creator ? creator->egid : 0;
+    thread->suid = creator ? creator->suid : 0;
+    thread->sgid = creator ? creator->sgid : 0;
+    thread->ngroups = creator ? creator->ngroups : 0;
+    if (creator) {
+        for (uint8_t i = 0; i < creator->ngroups && i < 16; i++) {
+            thread->groups[i] = creator->groups[i];
+        }
+    }
+    for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
+        thread->shm_mappings[i].handle = 0;
+    }
+
+    TrapFrame* frame = (TrapFrame*)(kernel_stack + 16384 - sizeof(TrapFrame));
+    frame->elr_el1 = elf_result.entry_point;
+    frame->sp_el0 = USER_STACK_TOP;
+    frame->spsr_el1 = 0x340;
+    frame->lr = USER_TRAMPOLINE_BASE;
+    frame->x[0] = (uint64_t)actual_argc;
+    frame->x[1] = actual_argc > 0 ? USER_ARGV_BASE : 0;
+    thread->kernel_sp = (uint64_t)frame;
+
+    if (handle_table_init(thread) < 0) {
+        destroy_unpublished_process(thread, kernel_stack, as);
+        return NEVA_STATUS_NO_MEMORY;
+    }
+    *output = thread;
+    return NEVA_STATUS_OK;
+}
+
+NevaStatus process_publish_capability(NevaThread* thread,
+                                      int start_suspended) {
+    if (!thread || !thread->k_stack || !thread->address_space) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    extern void kmalloc_track(void* ptr, NevaThread* owner);
+    kmalloc_track(thread, thread);
+    kmalloc_track(thread->k_stack, thread);
+    if (scheduler_add_reserved_thread(thread, start_suspended) < 0) {
+        // This indicates an internal reservation-accounting violation. Keep the
+        // failure closed even though the public path should make it unreachable.
+        process_handle_release_all(thread);
+        if (mmu_destroy_address_space(thread->address_space) == NEVA_STATUS_OK) {
+            kfree(thread->address_space);
+        }
+        extern void kfree_thread_owned(NevaThread* owner);
+        kfree_thread_owned(thread);
+        return NEVA_STATUS_BAD_STATE;
+    }
+    return NEVA_STATUS_OK;
 }
 
 static inline void sys_yield(void) {
@@ -527,6 +663,15 @@ static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
             destroy_unpublished_process(t, k_stack, as);
             return (uint64_t)-1;
         }
+    }
+
+    // Init is the single kernel bootstrap exception: it receives the root
+    // factory through a named, read-only startup page. Ordinary legacy spawn
+    // never inherits ProcessFactory or ServiceDomain authority.
+    if (!current && strcmp(name, "init") == 0
+        && service_bootstrap_init_process(t) < 0) {
+        destroy_unpublished_process(t, k_stack, as);
+        return (uint64_t)-1;
     }
 
     // Delegate one explicit send endpoint for the parent. Kernel-spawned
@@ -1017,6 +1162,7 @@ void kmain(uintptr_t dtb_base) {
     // 3. Start the privileged authenticator before init. The kernel nameserver
     // is the sole default registry; the legacy unauthenticated userspace broker
     // remains an optional application and is not granted a bootstrap endpoint.
+    service_runtime_init();
     task_spawn_ext("authd", NULL, 0);
 
     // 3a. Spawn init process from root filesystem
