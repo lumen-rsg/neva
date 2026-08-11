@@ -514,8 +514,19 @@ Progress:
   explicitly with `NOT_SUPPORTED`; the EL0 fail-closed probe passes in the 57/60/64
   check QEMU matrix at 1/4/8 vCPUs. The strict build, all 22 host tests, five fuzz
   domains, and reproducibility across 92 artifacts also pass. This is contract and
-  reserved-boundary evidence, not B1 runtime completion. Bundle binary/signature,
-  driver, block, filesystem, namespace, and pager protocols remain B0 work.
+  reserved-boundary evidence, not B1 runtime completion.
+- The hardware/storage B0 slice freezes object values 23-28 for filtered device
+  catalogs and typed Device/IRQ/MMIO/DMA resources in `ports/device_abi.h`, plus a
+  bounded `BlockVolume`/`BlockQueue` remote transport in
+  `ports/block_service.h`. The normative contract records exact layouts and
+  rights, no-IOMMU bounce-buffer behavior, DMA ownership, shared-ring ordering,
+  flush/FUA durability, generation-safe reset/restart, quotas, rollback, and the
+  B4 failure gate. ABI conformance passes within the strict build and all 22 host
+  tests; all five fuzz domains, QEMU's 57/60/64 checks at 1/4/8 vCPUs, and
+  reproducibility across 92 artifacts also pass. This proves contract stability
+  and regression safety only: no production resource object or EL0 block path
+  exists, so B4 remains open. Bundle binary/signature, filesystem, namespace,
+  mount-provider, and pager protocols remain B0 work.
 
 Item B remains open. Its B6 acceptance gate provides the EL0 filesystem/pager
 entry boundary required by Item C C6.

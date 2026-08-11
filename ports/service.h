@@ -33,10 +33,12 @@
 #define NEVA_DOMAIN_MAX_PROCESSES 64U
 #define NEVA_DOMAIN_MAX_HANDLES 1024U
 
-#define NEVA_SERVICE_QUEUE_MAX 32U
+#define NEVA_SERVICE_QUEUE_MAX 8U
 #define NEVA_SERVICE_INFLIGHT_MAX 32U
 #define NEVA_SERVICE_CALLS_PER_PROCESS_MAX 4U
 #define NEVA_SERVICE_PAYLOAD_MAX 4096U
+#define NEVA_SERVICE_PORT_PAYLOAD_MAX (32U * 1024U)
+#define NEVA_SERVICE_GLOBAL_PAYLOAD_MAX (256U * 1024U)
 #define NEVA_BOOT_ARTIFACT_MAX 64U
 
 typedef enum {
@@ -141,7 +143,9 @@ typedef struct {
     uint32_t names_length;
     uint16_t binding_count;
     uint16_t argument_count;
-    uint64_t reserved[2];
+    uint32_t unit_id;
+    uint32_t instance_generation;
+    uint64_t reserved;
 } NevaSpawnSpecV1;
 
 typedef struct {
@@ -169,7 +173,9 @@ typedef struct {
     uint16_t string_bytes;
     uint32_t flags;
     uint64_t boot_nonce;
-    uint64_t reserved[2];
+    uint32_t unit_id;
+    uint32_t instance_generation;
+    uint64_t reserved;
 } NevaStartupInfoV1;
 
 typedef struct {

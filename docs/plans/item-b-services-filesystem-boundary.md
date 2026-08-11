@@ -202,11 +202,9 @@ versioned spawn transaction invoked through a `ProcessFactory` capability. The
 v1 request contains:
 
 - an executable file or executable-image capability, never a pathname;
-- argv and bounded environment data;
-- an optional credential snapshot capability;
-- a service-domain capability and resource limits;
-- scheduling priority and CPU-affinity constraints;
-- up to 24 named handle bindings, each with requested rights, handle flags, and
+- bounded argv data; v1 has no inherited environment block;
+- a service-domain capability;
+- up to 16 named handle bindings, each with requested rights, handle flags, and
   copy-or-move semantics; and
 - the unit ID and monotonically increasing instance generation placed in a
   read-only startup-information page.
@@ -323,8 +321,9 @@ The v1 manifest is little-endian, length-delimited, checksummed, and bounded to:
 - 512 total dependency edges;
 - 16 dependencies, 8 provided/required capabilities, and 16 filesystem rules per
   unit;
-- 24 bootstrap handle bindings per service;
-- 256 bytes of argv data and 512 bytes of non-secret environment data per unit;
+- 16 bootstrap handle bindings per service;
+- 256 bytes of argv data per unit; v1 passes configuration and credentials as
+  named capabilities rather than an inherited environment block;
   and
 - 63-byte UTF-8 unit and capability names restricted to a conservative validated
   subset for v1.
@@ -736,8 +735,10 @@ host-side compiler, native tests, and sanitizer fuzz target live under
 `services/initd`. `docs/architecture/item-b-service-abi.md` additionally freezes
 the B1 capability-native spawn, Process/ServiceDomain/ProcessFactory, named
 startup-page, stable ServicePort/RemoteObject/ServiceBinding, and BootBundle
-object interface allocations. Bundle binary/signature, driver-resource, block,
-filesystem, namespace, and pager wire protocols remain unfrozen B0 work.
+object interface allocations. `docs/architecture/item-b-device-block-abi.md`
+freezes typed DeviceCatalog/Device/IRQ/MMIO/DMA resources and the bounded remote
+BlockVolume/BlockQueue transport. Bundle binary/signature, filesystem, namespace,
+mount-provider, and pager wire protocols remain unfrozen B0 work.
 
 1. Create a normative Item B contract document with append-only ABI allocations
    for process, service-domain, service-port, remote-object, device, block,
@@ -843,6 +844,19 @@ enumerate or acquire undeclared services, rights never amplify across publicatio
 and queued callers survive or fail exactly as each restart policy specifies.
 
 ### B4: IRQ/MMIO/DMA delegation and EL0 block driver
+
+Contract progress: `docs/architecture/item-b-device-block-abi.md` and the shared
+`ports/device_abi.h` / `ports/block_service.h` headers freeze object/interface
+allocations, exact records, resource ceilings, IRQ generations, MMIO mapping,
+no-IOMMU bounce-buffer behavior, DMA ownership, block-ring memory ordering,
+flush/barrier semantics, reset/restart handling, rollback, and failure gates.
+No production object or EL0 block path exists yet; this is not B4 closure.
+
+Contract evidence on 2026-08-11: the strict cross-build and all 22 host tests
+pass, including exact ABI layout assertions; all five sanitizer fuzz domains
+pass; QEMU regression passes 57/60/64 checks at 1/4/8 vCPUs; and two isolated
+builds match across 92 shipped artifacts. These runs establish contract stability
+and regression safety, not resource-object or EL0 block-driver behavior.
 
 1. Implement the typed hardware-resource objects and a read-only device catalog
    from validated DTB/platform discovery.

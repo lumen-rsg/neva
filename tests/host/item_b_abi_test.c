@@ -1,3 +1,5 @@
+#include "block_service.h"
+#include "device_abi.h"
 #include "neva_abi.h"
 #include "object.h"
 #include "service.h"
@@ -25,6 +27,12 @@ ABI_ASSERT(NEVA_OBJECT_SERVICE_PORT == 19);
 ABI_ASSERT(NEVA_OBJECT_REMOTE_OBJECT == 20);
 ABI_ASSERT(NEVA_OBJECT_SERVICE_BINDING == 21);
 ABI_ASSERT(NEVA_OBJECT_BOOT_BUNDLE == 22);
+ABI_ASSERT(NEVA_OBJECT_DEVICE_CATALOG == 23);
+ABI_ASSERT(NEVA_OBJECT_DEVICE == 24);
+ABI_ASSERT(NEVA_OBJECT_IRQ == 25);
+ABI_ASSERT(NEVA_OBJECT_MMIO_REGION == 26);
+ABI_ASSERT(NEVA_OBJECT_DMA_DOMAIN == 27);
+ABI_ASSERT(NEVA_OBJECT_DMA_BUFFER == 28);
 
 ABI_ASSERT(HANDLE_RIGHT_ALL == 0xFU);
 ABI_ASSERT(HANDLE_RIGHT_EXECUTE == (1U << 4));
@@ -42,20 +50,24 @@ ABI_ASSERT(NEVA_SPAWN_SPEC_MAX_BYTES == USER_PAGE_SIZE);
 ABI_ASSERT(NEVA_SPAWN_MAX_ARGUMENTS == 32U);
 ABI_ASSERT(NEVA_SPAWN_MAX_HANDLES == 16U);
 ABI_ASSERT(NEVA_STARTUP_MAX_HANDLES == 16U);
-ABI_ASSERT(NEVA_SERVICE_QUEUE_MAX == 32U);
+ABI_ASSERT(NEVA_SERVICE_QUEUE_MAX == 8U);
 ABI_ASSERT(NEVA_SERVICE_INFLIGHT_MAX == 32U);
 ABI_ASSERT(NEVA_SERVICE_CALLS_PER_PROCESS_MAX == 4U);
+ABI_ASSERT(NEVA_SERVICE_PORT_PAYLOAD_MAX == 32768U);
+ABI_ASSERT(NEVA_SERVICE_GLOBAL_PAYLOAD_MAX == 262144U);
 
 ABI_ASSERT(sizeof(NevaSpawnSpecV1) == 64U);
 ABI_ASSERT(offsetof(NevaSpawnSpecV1, executable_handle) == 16U);
 ABI_ASSERT(offsetof(NevaSpawnSpecV1, arguments_offset) == 24U);
 ABI_ASSERT(offsetof(NevaSpawnSpecV1, binding_count) == 44U);
+ABI_ASSERT(offsetof(NevaSpawnSpecV1, unit_id) == 48U);
 ABI_ASSERT(sizeof(NevaSpawnHandleV1) == 24U);
 ABI_ASSERT(offsetof(NevaSpawnHandleV1, name_offset) == 16U);
 
 ABI_ASSERT(sizeof(NevaStartupInfoV1) == 64U);
 ABI_ASSERT(offsetof(NevaStartupInfoV1, handles_offset) == 24U);
 ABI_ASSERT(offsetof(NevaStartupInfoV1, handle_count) == 32U);
+ABI_ASSERT(offsetof(NevaStartupInfoV1, unit_id) == 48U);
 ABI_ASSERT(sizeof(NevaStartupHandleV1) == 24U);
 
 ABI_ASSERT(sizeof(NevaDomainLimitsV1) == 64U);
@@ -91,6 +103,55 @@ ABI_ASSERT(SERVICE_PORT_RPC_MINT_REMOTE == 1);
 ABI_ASSERT(SERVICE_PORT_RPC_BIND == 2);
 ABI_ASSERT(SERVICE_BINDING_RPC_UNBIND == 1);
 ABI_ASSERT(BOOT_BUNDLE_RPC_VERIFY == 4);
+
+ABI_ASSERT(NEVA_DEVICE_CATALOG_MAX == 64U);
+ABI_ASSERT(NEVA_DEVICE_IRQ_MAX == 8U);
+ABI_ASSERT(NEVA_DEVICE_MMIO_MAX == 8U);
+ABI_ASSERT(NEVA_DMA_DOMAIN_BUFFER_MAX == 64U);
+ABI_ASSERT(NEVA_DMA_BUFFER_MAX_BYTES == 1048576U);
+ABI_ASSERT(NEVA_DMA_DOMAIN_MAX_BYTES == 16777216U);
+ABI_ASSERT(NEVA_DEVICE_INFO_MAGIC == 0x3145444EU);
+ABI_ASSERT(sizeof(NevaDeviceCatalogInfoV1) == 32U);
+ABI_ASSERT(sizeof(NevaDeviceCatalogListV1) == 32U);
+ABI_ASSERT(sizeof(NevaDeviceCatalogEntryV1) == 64U);
+ABI_ASSERT(sizeof(NevaDeviceCatalogOpenV1) == 32U);
+ABI_ASSERT(sizeof(NevaDeviceInfoV1) == 64U);
+ABI_ASSERT(sizeof(NevaDeviceResourceOpenV1) == 32U);
+ABI_ASSERT(sizeof(NevaDeviceResetV1) == 32U);
+ABI_ASSERT(sizeof(NevaIrqInfoV1) == 32U);
+ABI_ASSERT(sizeof(NevaIrqBindV1) == 32U);
+ABI_ASSERT(sizeof(NevaIrqCompleteV1) == 32U);
+ABI_ASSERT(sizeof(NevaMmioInfoV1) == 48U);
+ABI_ASSERT(sizeof(NevaMmioMapV1) == 32U);
+ABI_ASSERT(sizeof(NevaDmaDomainInfoV1) == 48U);
+ABI_ASSERT(sizeof(NevaDmaDomainCreateV1) == 32U);
+ABI_ASSERT(sizeof(NevaDmaAllocateV1) == 32U);
+ABI_ASSERT(sizeof(NevaDmaBufferInfoV1) == 48U);
+ABI_ASSERT(sizeof(NevaDmaSyncV1) == 32U);
+ABI_ASSERT(sizeof(NevaResourceGenerationV1) == 32U);
+ABI_ASSERT(DEVICE_CATALOG_RPC_OPEN == 3);
+ABI_ASSERT(DEVICE_RPC_RESET == 5);
+ABI_ASSERT(IRQ_RPC_COMPLETE == 6);
+ABI_ASSERT(DMA_BUFFER_RPC_SYNC_FOR_CPU == 5);
+
+ABI_ASSERT(NEVA_BLOCK_VOLUME_INTERFACE_ID == 0x4E455641424C4B31ULL);
+ABI_ASSERT(NEVA_BLOCK_QUEUE_DEPTH_MAX == 32U);
+ABI_ASSERT(NEVA_BLOCK_REQUEST_SECTORS_MAX == 128U);
+ABI_ASSERT(NEVA_BLOCK_DATA_REGION_MAX == 262144U);
+ABI_ASSERT(NEVA_BLOCK_QUEUE_INFO_MAGIC == 0x3151424EU);
+ABI_ASSERT(sizeof(NevaBlockVolumeInfoV1) == 64U);
+ABI_ASSERT(sizeof(NevaBlockQueueOpenV1) == 32U);
+ABI_ASSERT(sizeof(NevaBlockQueueInfoV1) == 48U);
+ABI_ASSERT(sizeof(NevaBlockFlushV1) == 32U);
+ABI_ASSERT(sizeof(NevaBlockDiscardV1) == 48U);
+ABI_ASSERT(sizeof(NevaBlockRingHeaderV1) == 64U);
+ABI_ASSERT(sizeof(NevaBlockDescriptorV1) == 64U);
+ABI_ASSERT(offsetof(NevaBlockRingHeaderV1, request_producer) == 16U);
+ABI_ASSERT(offsetof(NevaBlockDescriptorV1, start_sector) == 16U);
+ABI_ASSERT(BLOCK_VOLUME_RPC_OPEN_QUEUE == 2);
+ABI_ASSERT(BLOCK_QUEUE_RPC_CLOSE == 3);
+ABI_ASSERT(NEVA_BLOCK_OP_READ == 1);
+ABI_ASSERT(NEVA_BLOCK_OP_DISCARD == 4);
 
 int main(void) {
     puts("item_b_abi_test: PASS");

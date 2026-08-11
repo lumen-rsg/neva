@@ -129,6 +129,12 @@ typedef enum {
 #define NEVA_OBJECT_TYPE_REMOTE_OBJECT 20U
 #define NEVA_OBJECT_TYPE_SERVICE_BINDING 21U
 #define NEVA_OBJECT_TYPE_BOOT_BUNDLE 22U
+#define NEVA_OBJECT_TYPE_DEVICE_CATALOG 23U
+#define NEVA_OBJECT_TYPE_DEVICE 24U
+#define NEVA_OBJECT_TYPE_IRQ 25U
+#define NEVA_OBJECT_TYPE_MMIO_REGION 26U
+#define NEVA_OBJECT_TYPE_DMA_DOMAIN 27U
+#define NEVA_OBJECT_TYPE_DMA_BUFFER 28U
 
 #define USER_PAGE_SIZE           0x00001000ULL
 #define USER_CODE_BASE           0x00010000ULL
@@ -210,3 +216,6 @@ _Static_assert(NEVA_OBJECT_TYPE_EVENT == 15U, "event object type changed");
 _Static_assert(NEVA_OBJECT_TYPE_PROCESS == 16U
                && NEVA_OBJECT_TYPE_BOOT_BUNDLE == 22U,
                "Item B object type allocation changed");
+_Static_assert(NEVA_OBJECT_TYPE_DEVICE_CATALOG == 23U
+               && NEVA_OBJECT_TYPE_DMA_BUFFER == 28U,
+               "Item B device object type allocation changed");

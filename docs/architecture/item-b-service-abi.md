@@ -201,6 +201,11 @@ strings and no trailing bytes. It is at most 1,024 bytes and contains at most 32
 arguments. Strings contain printable ASCII in v1. The kernel constructs the
 ordinary `argc`/`argv` page; the child never sees the spawn blob.
 
+`unit_id` and the nonzero `instance_generation` are manager-selected identity
+metadata copied unchanged into the startup page. They do not grant authority;
+the generation-bound control capability installed by the same spawn transaction
+is authoritative for readiness and watchdog messages.
+
 The executable handle names immutable content and requires `READ`, `RPC`,
 `EXECUTE`, and `EXECUTE_MAP`. The domain handle requires `ADMIN`. Neither handle
 is inherited. The executable is completely validated before any child state is
@@ -262,6 +267,10 @@ and bootstrap name. Userspace discovers `console`, `process`, `domain`, `control
 changes on exec and never authorizes a stale token by itself—the handle table
 generation remains authoritative.
 
+The page also carries the manager-selected unit ID and instance generation from
+the committed spawn specification. Libraries expose these as immutable metadata
+and never accept them as a substitute for the named control capability.
+
 The bootstrap flag identifies the kernel-spawned init instance. Only that startup
 page may contain the private root `ProcessFactory` and `BootBundle` authorities.
 Ordinary descendants receive only manifest-declared attenuated bindings.
@@ -291,10 +300,11 @@ between query and event wait.
 ### Port lifecycle
 
 A ServicePort has one stable identity, a nonzero monotonically advancing binding
-generation, one interface ID, and fixed queue/inflight ceilings no greater than
-32 each. At most four service calls per caller process may be live. Queue slots,
-payload pages, borrowed handles, and waiter references are charged before a call
-is admitted.
+generation, one interface ID, a queue ceiling no greater than eight, and an
+inflight ceiling no greater than 32. At most four service calls per caller process
+may be live. One port may pin at most 32 KiB of payload and all ports together may
+pin at most 256 KiB. Queue slots, payload pages, borrowed handles, and waiter
+references are charged before a call is admitted.
 
 An activatable unbound port may queue calls and signal its activation event. A
 nonactivatable unbound port returns `PEER_CLOSED`. Queue exhaustion returns
