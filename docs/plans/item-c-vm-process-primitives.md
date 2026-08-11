@@ -1,6 +1,6 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C4 closed and C5 next as of 2026-08-11;
+Status: implementation active; C0-C5 closed and C6 next as of 2026-08-11;
 C0-C5 foundation contracts frozen v1 on 2026-08-09
 
 Audit source: `AUDIT.md`, architectural roadmap Item C
@@ -486,6 +486,33 @@ Verification gate:
   reaped once and accounting returns to baseline.
 
 ### Milestone C5: Close-on-exec
+
+Status: closed on 2026-08-11. Implementation and focused tests are recorded in
+`38814b7`. Handle entries now carry process-local flags independently of rights;
+syscalls 48 and 49 read and replace the frozen flag mask without requiring an
+object right. Fork copies flags, while duplication, attenuation, and ordinary
+IPC transfer create receiver-local entries with flags clear. Successful exec
+atomically detaches every `CLOEXEC` entry, advances its generation, and publishes
+the prepared replacement address space under the capability lock. TTBR0 changes
+with local IRQs masked after that lock is dropped, and event notifications plus
+last-reference destructors run afterward. Failed image preparation does not
+touch the handle table. libsilt and TCC file adapters mark transient handles
+close-on-exec and now release their process-local handle slots on normal close.
+
+The closure gate passed the warning-clean production build followed by an
+immediate no-op build, all 19 native host suites, all four sanitizer fuzz domains
+at 5,000 inputs each, and reproducible comparison of all 89 shipped artifacts.
+Fresh-media production QEMU suites passed at 1, 4, and 8 vCPUs (56/56, 59/59,
+and 63/63 checks), followed by a second consecutive clean full 8-vCPU run. The
+allocation-failure kernel passed 14/14, 17/17, and 21/21 checks at the same CPU
+counts. Host coverage checks flag validation, rights independence, fork
+inheritance, transfer and duplicate clearing, atomic multi-handle detach, event
+notification, generation reuse, last-close destruction, and separately retained
+mapping references. The EL0 exec helper observes a stale flagged token and an
+unchanged usable unflagged token after success; invalid ELF plus injected VMA and
+page-table preparation failures preserve both handles and flags, and a live SHM
+mapping survives explicit closure of its originating handle. Item C remains
+open; C6 is next and retains its documented Item B/pager entry dependency.
 
 Production work:
 
