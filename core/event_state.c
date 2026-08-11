@@ -1,0 +1,60 @@
+#include "event.h"
+
+#include <stddef.h>
+
+NevaStatus event_state_consume(NevaEvent* event) {
+    if (!event) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (event->destroyed) return NEVA_STATUS_PEER_CLOSED;
+    if (event->counter == 0) return NEVA_STATUS_WOULD_BLOCK;
+    event->counter--;
+    return NEVA_STATUS_OK;
+}
+
+NevaStatus event_state_prepare_signal(NevaEvent* event, uint64_t count,
+                                      uint64_t* wake_count) {
+    if (!event || !wake_count || count == 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    *wake_count = 0;
+    if (event->destroyed) return NEVA_STATUS_PEER_CLOSED;
+
+    uint64_t waiter_count = 0;
+    for (NevaThread* waiter = event->wait_head; waiter;
+         waiter = waiter->wait.queue_next) {
+        waiter_count++;
+    }
+    uint64_t delivered = count < waiter_count ? count : waiter_count;
+    uint64_t remainder = count - delivered;
+    if (remainder > event->maximum - event->counter) {
+        return NEVA_STATUS_OVERFLOW;
+    }
+    event->counter += remainder;
+    *wake_count = delivered;
+    return NEVA_STATUS_OK;
+}
+
+void event_state_enqueue(NevaEvent* event, NevaThread* thread) {
+    if (!event || !thread) return;
+    thread->wait.source = event;
+    thread->wait.queue_previous = event->wait_tail;
+    thread->wait.queue_next = NULL;
+    if (event->wait_tail) event->wait_tail->wait.queue_next = thread;
+    else event->wait_head = thread;
+    event->wait_tail = thread;
+}
+
+void event_state_unlink(NevaEvent* event, NevaThread* thread) {
+    if (!event || !thread || thread->wait.source != event) return;
+    NevaThread* previous = thread->wait.queue_previous;
+    NevaThread* next = thread->wait.queue_next;
+    if (previous) previous->wait.queue_next = next;
+    else if (event->wait_head == thread) event->wait_head = next;
+    if (next) next->wait.queue_previous = previous;
+    else if (event->wait_tail == thread) event->wait_tail = previous;
+    thread->wait.queue_previous = NULL;
+    thread->wait.queue_next = NULL;
+}
+
+void event_state_mark_destroyed(NevaEvent* event) {
+    if (event) event->destroyed = 1;
+}

@@ -190,19 +190,66 @@ static inline uint32_t sys_getpid(void) {
     return (uint32_t)x0;
 }
 
+typedef struct {
+    NevaStatus status;
+    uint32_t child_pid;
+    int32_t exit_status;
+    WaitKind kind;
+} NevaWaitResult;
+
+static inline NevaWaitResult sys_wait_raw(uint32_t selector, uint32_t options,
+                                          uint64_t deadline_ns) {
+    register uint64_t x0 __asm__("x0") = selector;
+    register uint64_t x1 __asm__("x1") = options;
+    register uint64_t x2 __asm__("x2") = deadline_ns;
+    register uint64_t x3 __asm__("x3") = 0;
+    register uint64_t x8 __asm__("x8") = SYS_WAIT;
+    __asm__ volatile("svc #0"
+        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+        : "r"(x8) : "memory");
+    NevaWaitResult result = {
+        .status = (NevaStatus)(int64_t)x0,
+        .child_pid = (uint32_t)x1,
+        .exit_status = (int32_t)x2,
+        .kind = (WaitKind)x3,
+    };
+    return result;
+}
+
 static inline int sys_wait(uint32_t pid) {
-    int result;
-    uint64_t status = 0;
-    do {
-        register uint64_t x0 __asm__("x0") = pid;
-        register uint64_t x1 __asm__("x1");
-        register uint64_t x8 __asm__("x8") = SYS_WAIT;
-        __asm__ volatile("svc #0" : "+r"(x0), "=r"(x1) : "r"(x8) : "memory");
-        result = (int)x0;
-        status = x1;
-        // 0 = child exited (status in x1), -1 = invalid, 1 = alive.
-    } while (result == 1);
-    return result == 0 ? (int)status : result;
+    NevaWaitResult result = sys_wait_raw(
+        pid, WAIT_REPORT_EXITED, NEVA_DEADLINE_INFINITE);
+    return result.status == NEVA_STATUS_OK ? result.exit_status : result.status;
+}
+
+static inline int64_t sys_event_create(uint64_t initial_count,
+                                       uint64_t maximum_count) {
+    register uint64_t x0 __asm__("x0") = initial_count;
+    register uint64_t x1 __asm__("x1") = maximum_count;
+    register uint64_t x2 __asm__("x2") = 0;
+    register uint64_t x8 __asm__("x8") = SYS_EVENT_CREATE;
+    __asm__ volatile("svc #0" : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    return (int64_t)x0;
+}
+
+static inline NevaStatus sys_event_signal(uint32_t handle, uint64_t count) {
+    register uint64_t x0 __asm__("x0") = handle;
+    register uint64_t x1 __asm__("x1") = count;
+    register uint64_t x8 __asm__("x8") = SYS_EVENT_SIGNAL;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory");
+    return (NevaStatus)(int64_t)x0;
+}
+
+static inline NevaStatus sys_event_wait(uint32_t handle, uint64_t deadline_ns,
+                                        uint32_t flags) {
+    register uint64_t x0 __asm__("x0") = handle;
+    register uint64_t x1 __asm__("x1") = deadline_ns;
+    register uint64_t x2 __asm__("x2") = flags;
+    register uint64_t x8 __asm__("x8") = SYS_EVENT_WAIT;
+    __asm__ volatile("svc #0" : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    return (NevaStatus)(int64_t)x0;
 }
 
 static inline void* sys_sbrk(intptr_t increment) {

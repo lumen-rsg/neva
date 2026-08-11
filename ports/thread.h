@@ -62,6 +62,30 @@ typedef struct AsyncIpcSlot {
     uint8_t     completed;       // 1 = reply received, not yet collected
 } AsyncIpcSlot;
 
+typedef enum {
+    BLOCK_REASON_NONE = 0,
+    BLOCK_REASON_SLEEP,
+    BLOCK_REASON_IPC_CALL,
+    BLOCK_REASON_IPC_RECEIVE,
+    BLOCK_REASON_IPC_ASYNC,
+    BLOCK_REASON_EVENT,
+    BLOCK_REASON_CHILD,
+} BlockReason;
+
+struct NevaThread;
+
+typedef struct {
+    BlockReason reason;
+    void* source;
+    struct NevaThread* queue_previous;
+    struct NevaThread* queue_next;
+    struct NevaThread* deadline_previous;
+    struct NevaThread* deadline_next;
+    uint64_t deadline_ns;
+    uint32_t child_selector;
+    uint32_t child_options;
+} SchedulerWaitRecord;
+
 // A Thread is a NevaObject!
 typedef struct NevaThread {
     NevaObject base;
@@ -97,8 +121,8 @@ typedef struct NevaThread {
     uint8_t     async_count;     // Number of in-use async slots
     uint8_t     ipc_wait_slot;   // Slot being waited on in IPC_WAIT (0xFF = any)
 
-    // Sleep/wakeup support
-    uint64_t wakeup_time;        // Architectural-counter deadline (0 = none)
+    // Exactly one scheduler-owned blocking source may be active at a time.
+    SchedulerWaitRecord wait;
 
     // Per-thread memory ownership tracking
     void* owned_allocs;          // Validated intrusive list head (BlockHeader*, opaque here)
@@ -129,6 +153,7 @@ typedef struct NevaThread {
     uint16_t lifecycle_refs;
     uint8_t  resources_released;
     uint8_t  reap_requested;
+    uint64_t wait_sequence;
 } NevaThread;
 
 // Scheduler Contract
@@ -140,14 +165,22 @@ uint64_t scheduler_switch(uint64_t current_sp);
 NevaThread* scheduler_current_thread(void);
 uint32_t scheduler_alloc_pid(void);
 int scheduler_thread_count(void);
-int scheduler_reap_child(uint32_t parent_pid, uint32_t child_pid);
 
 // IPC helpers (used by trap handler)
 NevaThread* scheduler_find_by_pid(uint32_t pid);
 void scheduler_thread_release(NevaThread* thread);
 void scheduler_unblock(NevaThread* t);
+void scheduler_block_thread(NevaThread* t, BlockReason reason);
+void scheduler_cancel_current_block(NevaThread* t);
 NevaThread* scheduler_get_thread(int idx);
 int scheduler_request_kill(uint32_t pid, int exit_code);
+int scheduler_signal_thread(NevaThread* thread, int signal_number);
+
+// Blocking syscalls prepare their saved TrapFrame before switching away.
+NevaStatus scheduler_wait_child(NevaThread* parent, uint32_t child_selector,
+                                uint32_t options, uint64_t deadline_ns,
+                                TrapFrame* frame, int* blocked_out);
+void scheduler_sleep_current(NevaThread* thread, uint64_t milliseconds);
 
 // Per-CPU timer tick — check system-wide monotonic sleep deadlines.
 void scheduler_tick(void);

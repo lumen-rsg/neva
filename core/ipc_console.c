@@ -146,8 +146,8 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
     }
 
     // 4. Block the caller
-    caller->state = THREAD_BLOCKED;
     caller->ipc_state = IPC_CALLING;
+    scheduler_block_thread(caller, BLOCK_REASON_IPC_CALL);
 
     // 5. Try to deliver immediately if server is waiting for IPC
     if (server->state == THREAD_BLOCKED && server->ipc_state == IPC_RECEIVING) {
@@ -164,8 +164,8 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
         if (caller->ipc_buf_paddr && server->address_space) {
             if (ipc_window_map(server, caller->ipc_buf_paddr,
                                caller->ipc_buf_len) < 0) {
-                caller->state = THREAD_RUNNING;
                 caller->ipc_state = IPC_NONE;
+                scheduler_cancel_current_block(caller);
                 ipc_buffer_cleanup_thread(caller);
                 scheduler_thread_release(server);
                 frame->x[0] = (uint64_t)-1;

@@ -5,6 +5,8 @@
 #include <stdint.h>
 
 #define MILLISECONDS_PER_SECOND 1000U
+#define NANOSECONDS_PER_SECOND 1000000000ULL
+#define NANOSECONDS_PER_MILLISECOND 1000000ULL
 
 static uint64_t g_frequency_hz;
 static uint64_t g_epoch;
@@ -81,4 +83,24 @@ uint64_t timekeeping_uptime_ms(void) {
 
     return seconds * MILLISECONDS_PER_SECOND
         + (remainder * MILLISECONDS_PER_SECOND) / g_frequency_hz;
+}
+
+uint64_t timekeeping_monotonic_ns(void) {
+    if (g_frequency_hz == 0) return 0;
+
+    uint64_t ticks = timekeeping_uptime_ticks();
+    uint64_t seconds = ticks / g_frequency_hz;
+    uint64_t remainder = ticks % g_frequency_hz;
+    if (seconds > UINT64_MAX / NANOSECONDS_PER_SECOND) return UINT64_MAX;
+
+    return seconds * NANOSECONDS_PER_SECOND
+        + (remainder * NANOSECONDS_PER_SECOND) / g_frequency_hz;
+}
+
+uint64_t timekeeping_deadline_after_ms_ns(uint64_t milliseconds) {
+    uint64_t now = timekeeping_monotonic_ns();
+    if (milliseconds > UINT64_MAX / NANOSECONDS_PER_MILLISECOND) {
+        return UINT64_MAX;
+    }
+    return saturating_add(now, milliseconds * NANOSECONDS_PER_MILLISECOND);
 }

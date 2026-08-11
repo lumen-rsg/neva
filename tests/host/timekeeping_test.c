@@ -37,6 +37,10 @@ int main(void) {
     counter += 62500000 + 31250000;
     failures += expect(timekeeping_uptime_ms() == 1500,
                        "uptime is not counter-derived");
+    failures += expect(timekeeping_monotonic_ns() == 1500000000ULL,
+                       "monotonic nanoseconds are not counter-derived");
+    failures += expect(timekeeping_deadline_after_ms_ns(20) == 1520000000ULL,
+                       "nanosecond deadline conversion is inaccurate");
 
     counter = UINT64_MAX - 10;
     failures += expect(timekeeping_init(1000, counter, read_counter) == 0,

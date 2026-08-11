@@ -58,6 +58,7 @@ app_names = [
     'test_sbrk',
     'test_demand_paging',
     'test_cow_fork',
+    'test_events_wait',
     'test_fork',
     'test_exec',
     'ipc_buf_parent',

@@ -1,6 +1,7 @@
 #include "handle.h"
 #include "thread.h"
 #include "vfs.h"
+#include "event.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -14,6 +15,11 @@ static atomic_int g_smp_ready;
 static atomic_int g_smp_continue;
 static atomic_int g_smp_rpc_count;
 static atomic_int g_smp_destroy_count;
+
+void event_capability_removed(NevaEvent* event, uint32_t holder_pid) {
+    (void)event;
+    (void)holder_pid;
+}
 
 static void count_destroy(NevaObject* object) {
     (void)object;

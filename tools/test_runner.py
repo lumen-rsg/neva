@@ -182,6 +182,11 @@ TESTS = [
                        b'COW_FORK_TEST: ORPHAN PASS', b'COW_FORK_TEST: PASS'],
      'cow_fork'),
 
+    # C4: counter events and child reports block without polling; FIFO signal,
+    # overflow, timeout, signal interruption, revocation, wait-any, and nohang
+    # all resolve through one scheduler wait record.
+    ('test_events_wait', [b'EVENT_WAIT_TEST: PASS'], 'events_blocking_wait'),
+
     # P0.3: externally owned pages and IPC receive windows have exact lifetime.
     ('test_page_ownership', [b'PAGE_OWNERSHIP_TEST: PASS'], 'page_ownership'),
 

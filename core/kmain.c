@@ -455,7 +455,7 @@ static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
     t->ipc_window_paddr = 0;
     t->ipc_window_len = 0;
     t->ipc_recv_async = 0;
-    t->wakeup_time = 0;
+    t->wait.reason = BLOCK_REASON_NONE;
     for (int a = 0; a < IPC_ASYNC_SLOTS; a++) {
         t->async_slots[a].target_pid = 0;
     }

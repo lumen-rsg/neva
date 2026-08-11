@@ -140,11 +140,14 @@ typedef enum {
 
 #define NEVA_DEADLINE_INFINITE UINT64_MAX
 #define EVENT_WAIT_NONBLOCK    (1U << 0)
+#define EVENT_WAIT_FLAGS_MASK  EVENT_WAIT_NONBLOCK
 
 #define WAIT_REPORT_EXITED    (1U << 0)
 #define WAIT_REPORT_STOPPED   (1U << 1)
 #define WAIT_REPORT_CONTINUED (1U << 2)
 #define WAIT_NOHANG           (1U << 3)
+#define WAIT_OPTIONS_MASK     (WAIT_REPORT_EXITED | WAIT_REPORT_STOPPED | \
+                               WAIT_REPORT_CONTINUED | WAIT_NOHANG)
 
 typedef enum {
     WAIT_KIND_EXITED = 1,

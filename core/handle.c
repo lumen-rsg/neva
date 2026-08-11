@@ -13,6 +13,7 @@
 #include "system.h"
 #include "vfs.h"
 #include "spinlock.h"
+#include "event.h"
 
 #define MAX_HANDLES 1024
 #define PROCESS_HANDLE_SLOT_BITS 5U
@@ -447,9 +448,16 @@ int process_handle_release(NevaThread* t, neva_handle_t handle) {
     entry->rights = 0;
     process_handle_advance_generation(entry);
 
+    int notify_event = obj->type == NEVA_OBJECT_EVENT;
+    if (notify_event) obj->ref_count++; // Pin across scheduler notification.
     NevaObject* destroy = object_drop_locked(obj);
     capability_unlock(irq_state);
-    object_destroy(destroy);
+    if (notify_event) {
+        event_capability_removed((NevaEvent*)obj, t->id);
+        object_release(obj);
+    } else {
+        object_destroy(destroy);
+    }
     return 0;
 }
 
@@ -520,6 +528,8 @@ void process_handle_release_all(NevaThread* t) {
 // Revoke a capability from other processes (or all processes)
 // Returns 0 on success, -1 on error
 int process_handle_revoke(NevaThread* caller, neva_handle_t handle, uint32_t target_pid) {
+    uint32_t revoked_holder_pids[32] = { 0 };
+    uint32_t revoked_count = 0;
     uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
     if (!caller || !caller->handles) {
         capability_unlock(irq_state);
@@ -545,6 +555,17 @@ int process_handle_revoke(NevaThread* caller, neva_handle_t handle, uint32_t tar
         CapRef* cur = *pp;
         if (cur->holder != caller
             && (target_pid == 0 || cur->holder->id == target_pid)) {
+            if (obj->type == NEVA_OBJECT_EVENT) {
+                int already_recorded = 0;
+                for (uint32_t i = 0; i < revoked_count; i++) {
+                    if (revoked_holder_pids[i] == cur->holder->id) {
+                        already_recorded = 1;
+                    }
+                }
+                if (!already_recorded && revoked_count < 32) {
+                    revoked_holder_pids[revoked_count++] = cur->holder->id;
+                }
+            }
             // Invalidate the handle slot in the target process
             cur->holder->handles[cur->slot].obj = NULL;
             cur->holder->handles[cur->slot].rights = 0;
@@ -565,6 +586,11 @@ int process_handle_revoke(NevaThread* caller, neva_handle_t handle, uint32_t tar
     NevaObject* destroy = obj->ref_count == 0 && obj->vtable
         && obj->vtable->destroy ? obj : NULL;
     capability_unlock(irq_state);
+    if (!destroy && obj->type == NEVA_OBJECT_EVENT) {
+        for (uint32_t i = 0; i < revoked_count; i++) {
+            event_capability_removed((NevaEvent*)obj, revoked_holder_pids[i]);
+        }
+    }
     object_destroy(destroy);
 
     return 0;

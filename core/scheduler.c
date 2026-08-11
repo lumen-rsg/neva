@@ -13,6 +13,7 @@
 #include "nameserver.h"
 #include "shm.h"
 #include "gic.h"
+#include "event.h"
 
 #include <stdint.h>
 
@@ -30,9 +31,26 @@ static int thread_count = 0;
 static SpinLock g_sched_lock;
 volatile int g_scheduler_active = 0;
 static uint32_t next_pid = 10;
+static uint64_t next_wait_sequence = 1;
+static NevaThread* deadline_wait_head;
+static NevaThread* deadline_wait_tail;
 
 static void scheduler_reap_deferred(void);
 static int thread_handed_off_locked(const NevaThread* thread);
+static void wait_reset_locked(NevaThread* thread);
+static void deadline_enqueue_locked(NevaThread* thread);
+static void deadline_unlink_locked(NevaThread* thread);
+static void event_unlink_waiter_locked(NevaEvent* event, NevaThread* thread);
+static void wait_cancel_locked(NevaThread* thread, NevaStatus status,
+                               int make_runnable);
+
+typedef struct {
+    NevaThread* parent;
+    NevaThread* child;
+} DeferredWaitCompletion;
+
+static void complete_parent_wait_locked(NevaThread* child,
+                                        DeferredWaitCompletion* completion);
 
 uint32_t scheduler_alloc_pid(void) {
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
@@ -83,6 +101,8 @@ int scheduler_add_thread(NevaThread* thread) {
         thread->lifecycle_refs = 0;
         thread->resources_released = 0;
         thread->reap_requested = 0;
+        thread->wait_sequence = 0;
+        wait_reset_locked(thread);
         threads[slot] = thread;
         result = 0;
     } else {
@@ -98,33 +118,6 @@ int scheduler_add_thread(NevaThread* thread) {
 
 NevaThread* scheduler_current_thread(void) {
     return cpulocal_current_thread();
-}
-
-// Check if a child PID belongs to the given parent and has exited.
-// Returns: 1 = dead, 0 = alive, -1 = not found / not our child
-// On dead, writes exit code to *out_exit_code.
-int scheduler_is_child_dead(uint32_t parent_pid, uint32_t child_pid,
-                            int* out_exit_code) {
-    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
-    int result = -1;
-    for (int i = 0; i < thread_count; i++) {
-        if (threads[i] == NULL) continue;
-        if (threads[i]->id == child_pid) {
-            if (threads[i]->parent_pid != parent_pid) {
-                result = -1;
-            } else if (threads[i]->state == THREAD_ZOMBIE
-                       || threads[i]->state == THREAD_REAPABLE) {
-                result = 1;
-                if (out_exit_code) *out_exit_code = threads[i]->exit_code;
-            } else {
-                result = 0; // alive
-            }
-            break;
-        }
-    }
-    spinlock_release(&g_sched_lock);
-    spinlock_irq_restore(flags);
-    return result;
 }
 
 // Find the highest-priority runnable thread, starting from `start` (inclusive).
@@ -177,11 +170,108 @@ void scheduler_thread_release(NevaThread* thread) {
     spinlock_irq_restore(flags);
 }
 
-// Unblock a thread — set it to READY so the scheduler picks it up.
+static void wait_reset_locked(NevaThread* thread) {
+    thread->wait.reason = BLOCK_REASON_NONE;
+    thread->wait.source = NULL;
+    thread->wait.queue_previous = NULL;
+    thread->wait.queue_next = NULL;
+    thread->wait.deadline_previous = NULL;
+    thread->wait.deadline_next = NULL;
+    thread->wait.deadline_ns = NEVA_DEADLINE_INFINITE;
+    thread->wait.child_selector = 0;
+    thread->wait.child_options = 0;
+}
+
+static void deadline_enqueue_locked(NevaThread* thread) {
+    if (!thread || thread->wait.deadline_ns == NEVA_DEADLINE_INFINITE) return;
+    NevaThread* next = deadline_wait_head;
+    while (next && next->wait.deadline_ns <= thread->wait.deadline_ns) {
+        next = next->wait.deadline_next;
+    }
+    if (!next) {
+        thread->wait.deadline_previous = deadline_wait_tail;
+        thread->wait.deadline_next = NULL;
+        if (deadline_wait_tail) deadline_wait_tail->wait.deadline_next = thread;
+        else deadline_wait_head = thread;
+        deadline_wait_tail = thread;
+        return;
+    }
+    thread->wait.deadline_previous = next->wait.deadline_previous;
+    thread->wait.deadline_next = next;
+    if (next->wait.deadline_previous) {
+        next->wait.deadline_previous->wait.deadline_next = thread;
+    } else {
+        deadline_wait_head = thread;
+    }
+    next->wait.deadline_previous = thread;
+}
+
+static void deadline_unlink_locked(NevaThread* thread) {
+    if (!thread || (deadline_wait_head != thread
+                    && thread->wait.deadline_previous == NULL
+                    && thread->wait.deadline_next == NULL)) {
+        return;
+    }
+    NevaThread* previous = thread->wait.deadline_previous;
+    NevaThread* next = thread->wait.deadline_next;
+    if (previous) previous->wait.deadline_next = next;
+    else if (deadline_wait_head == thread) deadline_wait_head = next;
+    if (next) next->wait.deadline_previous = previous;
+    else if (deadline_wait_tail == thread) deadline_wait_tail = previous;
+    thread->wait.deadline_previous = NULL;
+    thread->wait.deadline_next = NULL;
+}
+
+static void event_unlink_waiter_locked(NevaEvent* event, NevaThread* thread) {
+    event_state_unlink(event, thread);
+}
+
+static void wait_cancel_locked(NevaThread* thread, NevaStatus status,
+                               int make_runnable) {
+    if (!thread || thread->wait.reason == BLOCK_REASON_NONE) return;
+    deadline_unlink_locked(thread);
+    if (thread->wait.reason == BLOCK_REASON_EVENT) {
+        event_unlink_waiter_locked((NevaEvent*)thread->wait.source, thread);
+    }
+    if (thread->kernel_sp && (thread->wait.reason == BLOCK_REASON_EVENT
+                              || thread->wait.reason == BLOCK_REASON_CHILD)) {
+        ((TrapFrame*)thread->kernel_sp)->x[0] = (uint64_t)(int64_t)status;
+    }
+    wait_reset_locked(thread);
+    if (make_runnable && thread->state == THREAD_BLOCKED) {
+        thread->state = THREAD_READY;
+    }
+}
+
+void scheduler_block_thread(NevaThread* thread, BlockReason reason) {
+    if (!thread || reason == BLOCK_REASON_NONE) return;
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    if (thread->wait.reason == BLOCK_REASON_NONE
+        && thread->state < THREAD_DYING) {
+        thread->wait.reason = reason;
+        thread->wait.deadline_ns = NEVA_DEADLINE_INFINITE;
+        thread->state = THREAD_BLOCKED;
+    }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+}
+
+void scheduler_cancel_current_block(NevaThread* thread) {
+    if (!thread) return;
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    wait_cancel_locked(thread, NEVA_STATUS_CANCELLED, 0);
+    if (thread->state == THREAD_BLOCKED) thread->state = THREAD_RUNNING;
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+}
+
+// Unblock a protocol wait after its producer has filled the saved return frame.
 void scheduler_unblock(NevaThread* t) {
     if (!t) return;
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
-    if (t->state == THREAD_BLOCKED) t->state = THREAD_READY;
+    if (t->state == THREAD_BLOCKED) {
+        wait_cancel_locked(t, NEVA_STATUS_OK, 1);
+    }
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
 }
@@ -206,20 +296,35 @@ NevaThread* scheduler_get_thread(int idx) {
 // ============================================================================
 
 void scheduler_tick(void) {
-    uint64_t now = timekeeping_monotonic_ticks();
+    uint64_t now = timekeeping_monotonic_ns();
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
 
-    // Every CPU may check sleepers on its local scheduling tick. Deadlines are
-    // system-wide counter values, so multiple timer IRQ streams cannot advance time.
-    for (int i = 0; i < thread_count; i++) {
-        if (threads[i] == NULL) continue;
-        if (threads[i]->state == THREAD_BLOCKED
-            && threads[i]->wakeup_time != 0
-            && threads[i]->ipc_state == IPC_NONE
-            && timekeeping_deadline_reached(now, threads[i]->wakeup_time)) {
-            threads[i]->wakeup_time = 0;
-            threads[i]->state = THREAD_READY;
+    // Deadlines are sorted and use the system-wide architectural counter, so
+    // every local timer can service the head without scanning the thread table.
+    while (deadline_wait_head && now >= deadline_wait_head->wait.deadline_ns) {
+        NevaThread* thread = deadline_wait_head;
+        if (thread->wait.reason == BLOCK_REASON_SLEEP) {
+            wait_cancel_locked(thread, NEVA_STATUS_OK, 1);
+        } else if (thread->wait.reason == BLOCK_REASON_EVENT
+                   || thread->wait.reason == BLOCK_REASON_CHILD) {
+            wait_cancel_locked(thread, NEVA_STATUS_TIMED_OUT, 1);
+        } else {
+            deadline_unlink_locked(thread);
         }
+    }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+}
+
+void scheduler_sleep_current(NevaThread* thread, uint64_t milliseconds) {
+    if (!thread || milliseconds == 0) return;
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    if (thread->wait.reason == BLOCK_REASON_NONE
+        && thread->state < THREAD_DYING) {
+        thread->wait.reason = BLOCK_REASON_SLEEP;
+        thread->wait.deadline_ns = timekeeping_deadline_after_ms_ns(milliseconds);
+        deadline_enqueue_locked(thread);
+        thread->state = THREAD_BLOCKED;
     }
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
@@ -231,6 +336,294 @@ uint64_t scheduler_uptime_ms(void) {
 
 uint64_t scheduler_uptime_ticks_get(void) {
     return timekeeping_uptime_ticks();
+}
+
+static int signal_is_deliverable_locked(const NevaThread* thread) {
+    if (!thread || thread->signals.in_signal) return 0;
+    uint32_t pending = thread->signals.pending & ~thread->signals.blocked;
+    for (int signal_number = 1; signal_number < NSIG; signal_number++) {
+        if ((pending & (1U << signal_number)) != 0
+            && thread->signals.handlers[signal_number] != SIG_IGN) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void event_enqueue_locked(NevaEvent* event, NevaThread* thread) {
+    event_state_enqueue(event, thread);
+}
+
+static void event_complete_locked(NevaThread* thread, NevaStatus status) {
+    if (!thread || thread->wait.reason != BLOCK_REASON_EVENT) return;
+    event_unlink_waiter_locked((NevaEvent*)thread->wait.source, thread);
+    deadline_unlink_locked(thread);
+    if (thread->kernel_sp) {
+        ((TrapFrame*)thread->kernel_sp)->x[0] = (uint64_t)(int64_t)status;
+    }
+    wait_reset_locked(thread);
+    if (thread->state == THREAD_BLOCKED) thread->state = THREAD_READY;
+}
+
+NevaStatus scheduler_event_signal(NevaEvent* event, uint64_t count) {
+    if (!event || count == 0) return NEVA_STATUS_INVALID_ARGUMENT;
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    if (event->destroyed) {
+        spinlock_release(&g_sched_lock);
+        spinlock_irq_restore(flags);
+        return NEVA_STATUS_PEER_CLOSED;
+    }
+
+    uint64_t delivered = 0;
+    NevaStatus prepared = event_state_prepare_signal(event, count, &delivered);
+    if (prepared != NEVA_STATUS_OK) {
+        spinlock_release(&g_sched_lock);
+        spinlock_irq_restore(flags);
+        return prepared;
+    }
+
+    for (uint64_t i = 0; i < delivered; i++) {
+        NevaThread* waiter = event->wait_head;
+        event_complete_locked(waiter, NEVA_STATUS_OK);
+    }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+    if (delivered != 0) __asm__ volatile("sev" ::: "memory");
+    return NEVA_STATUS_OK;
+}
+
+NevaStatus scheduler_event_wait(NevaEvent* event, NevaThread* thread,
+                                uint64_t deadline_ns, uint32_t flags,
+                                TrapFrame* frame, int* blocked_out) {
+    if (!event || !thread || !frame || !blocked_out
+        || (flags & ~EVENT_WAIT_FLAGS_MASK) != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+
+    *blocked_out = 0;
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_sched_lock);
+    NevaStatus status = event_state_consume(event);
+    if (status == NEVA_STATUS_WOULD_BLOCK
+        && (flags & EVENT_WAIT_NONBLOCK) != 0) {
+        status = NEVA_STATUS_WOULD_BLOCK;
+    } else if (status == NEVA_STATUS_WOULD_BLOCK
+               && signal_is_deliverable_locked(thread)) {
+        status = NEVA_STATUS_INTERRUPTED;
+    } else if (status == NEVA_STATUS_WOULD_BLOCK
+               && deadline_ns != NEVA_DEADLINE_INFINITE
+               && timekeeping_monotonic_ns() >= deadline_ns) {
+        status = NEVA_STATUS_TIMED_OUT;
+    } else if (status == NEVA_STATUS_WOULD_BLOCK
+               && thread->wait.reason != BLOCK_REASON_NONE) {
+        status = NEVA_STATUS_BUSY;
+    } else if (status == NEVA_STATUS_WOULD_BLOCK) {
+        thread->wait.reason = BLOCK_REASON_EVENT;
+        thread->wait.deadline_ns = deadline_ns;
+        event_enqueue_locked(event, thread);
+        deadline_enqueue_locked(thread);
+        thread->state = THREAD_BLOCKED;
+        *blocked_out = 1;
+    }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(irq_state);
+    return status;
+}
+
+void scheduler_event_destroy(NevaEvent* event) {
+    if (!event) return;
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    event_state_mark_destroyed(event);
+    int woke = 0;
+    while (event->wait_head) {
+        event_complete_locked(event->wait_head, NEVA_STATUS_PEER_CLOSED);
+        woke = 1;
+    }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+    if (woke) __asm__ volatile("sev" ::: "memory");
+}
+
+void scheduler_event_capability_removed(NevaEvent* event,
+                                        uint32_t holder_pid) {
+    if (!event || holder_pid == 0) return;
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    for (NevaThread* waiter = event->wait_head; waiter;
+         waiter = waiter->wait.queue_next) {
+        if (waiter->id == holder_pid) {
+            event_complete_locked(waiter, NEVA_STATUS_PEER_CLOSED);
+            spinlock_release(&g_sched_lock);
+            spinlock_irq_restore(flags);
+            __asm__ volatile("sev" ::: "memory");
+            return;
+        }
+    }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+}
+
+static int child_matches_wait_locked(const NevaThread* parent,
+                                     const NevaThread* child) {
+    return parent && child && child->parent_pid == parent->id
+        && (parent->wait.child_selector == 0
+            || parent->wait.child_selector == child->id)
+        && (parent->wait.child_options & WAIT_REPORT_EXITED) != 0;
+}
+
+static void consume_child_report_locked(NevaThread* parent,
+                                        NevaThread* child,
+                                        int make_runnable) {
+    TrapFrame* frame = (TrapFrame*)parent->kernel_sp;
+    if (frame) {
+        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_OK;
+        frame->x[1] = child->id;
+        frame->x[2] = (uint64_t)(int64_t)child->exit_code;
+        frame->x[3] = WAIT_KIND_EXITED;
+    }
+    deadline_unlink_locked(parent);
+    wait_reset_locked(parent);
+    if (make_runnable && parent->state == THREAD_BLOCKED) {
+        parent->state = THREAD_READY;
+    }
+    child->parent_pid = 0;
+    child->state = THREAD_REAPABLE;
+    child->reap_requested = 1;
+}
+
+static void complete_parent_wait_locked(NevaThread* child,
+                                        DeferredWaitCompletion* completion) {
+    if (!child || !completion || completion->parent
+        || !child->resources_released || child->parent_pid == 0
+        || child->state != THREAD_ZOMBIE) {
+        return;
+    }
+    for (int i = 0; i < thread_count; i++) {
+        NevaThread* parent = threads[i];
+        if (!parent || parent->id != child->parent_pid
+            || parent->state != THREAD_BLOCKED
+            || parent->wait.reason != BLOCK_REASON_CHILD
+            || !child_matches_wait_locked(parent, child)) {
+            continue;
+        }
+        NevaThread* oldest = child;
+        if (parent->wait.child_selector == 0) {
+            for (int child_index = 0; child_index < thread_count; child_index++) {
+                NevaThread* candidate = threads[child_index];
+                if (!candidate || candidate->parent_pid != parent->id
+                    || candidate->state != THREAD_ZOMBIE) {
+                    continue;
+                }
+                if (candidate->wait_sequence < oldest->wait_sequence) {
+                    oldest = candidate;
+                }
+            }
+        }
+        if (!oldest->resources_released || oldest->lifecycle_refs != 0
+            || thread_handed_off_locked(oldest)
+            || parent->lifecycle_refs == UINT16_MAX) {
+            return;
+        }
+        parent->lifecycle_refs++;
+        consume_child_report_locked(parent, oldest, 0);
+        completion->parent = parent;
+        completion->child = oldest;
+        return;
+    }
+}
+
+NevaStatus scheduler_wait_child(NevaThread* parent, uint32_t child_selector,
+                                uint32_t options, uint64_t deadline_ns,
+                                TrapFrame* frame, int* blocked_out) {
+    if (!parent || !frame || !blocked_out) return NEVA_STATUS_INVALID_ARGUMENT;
+    scheduler_reap_deferred();
+
+    *blocked_out = 0;
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    NevaThread* oldest_report = NULL;
+    NevaThread* free_thread = NULL;
+    int matching_children = 0;
+    for (int i = 0; i < thread_count; i++) {
+        NevaThread* child = threads[i];
+        if (!child || child->parent_pid != parent->id
+            || (child_selector != 0 && child->id != child_selector)) {
+            continue;
+        }
+        matching_children = 1;
+        if (child->state != THREAD_ZOMBIE) continue;
+        if (!oldest_report || child->wait_sequence < oldest_report->wait_sequence) {
+            oldest_report = child;
+        }
+    }
+
+    NevaStatus status;
+    if (oldest_report && oldest_report->resources_released) {
+        consume_child_report_locked(parent, oldest_report, 1);
+        if (oldest_report->lifecycle_refs == 0
+            && !thread_handed_off_locked(oldest_report)) {
+            for (int i = 0; i < thread_count; i++) {
+                if (threads[i] == oldest_report) {
+                    threads[i] = NULL;
+                    free_thread = oldest_report;
+                    break;
+                }
+            }
+        }
+        status = NEVA_STATUS_OK;
+    } else if (!matching_children) {
+        status = NEVA_STATUS_NO_CHILD;
+    } else if ((options & WAIT_NOHANG) != 0) {
+        status = NEVA_STATUS_WOULD_BLOCK;
+    } else if (signal_is_deliverable_locked(parent)) {
+        status = NEVA_STATUS_INTERRUPTED;
+    } else if (deadline_ns != NEVA_DEADLINE_INFINITE
+               && timekeeping_monotonic_ns() >= deadline_ns) {
+        status = NEVA_STATUS_TIMED_OUT;
+    } else if (parent->wait.reason != BLOCK_REASON_NONE) {
+        status = NEVA_STATUS_BUSY;
+    } else {
+        parent->wait.reason = BLOCK_REASON_CHILD;
+        parent->wait.deadline_ns = deadline_ns;
+        parent->wait.child_selector = child_selector;
+        parent->wait.child_options = options;
+        deadline_enqueue_locked(parent);
+        parent->state = THREAD_BLOCKED;
+        *blocked_out = 1;
+        status = NEVA_STATUS_OK;
+    }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+    if (free_thread) {
+        extern void kfree_thread_owned(NevaThread* owner);
+        kfree_thread_owned(free_thread);
+    }
+    return status;
+}
+
+int scheduler_signal_thread(NevaThread* thread, int signal_number) {
+    if (!thread || signal_number <= 0 || signal_number >= NSIG) return -1;
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    if (thread->state >= THREAD_DYING) {
+        spinlock_release(&g_sched_lock);
+        spinlock_irq_restore(flags);
+        return -1;
+    }
+    if (thread->signals.handlers[signal_number] == SIG_IGN) {
+        spinlock_release(&g_sched_lock);
+        spinlock_irq_restore(flags);
+        return 0;
+    }
+    thread->signals.pending |= (1U << signal_number);
+    if (thread->state == THREAD_BLOCKED) {
+        if (thread->wait.reason == BLOCK_REASON_EVENT
+            || thread->wait.reason == BLOCK_REASON_CHILD) {
+            wait_cancel_locked(thread, NEVA_STATUS_INTERRUPTED, 1);
+        } else {
+            wait_cancel_locked(thread, NEVA_STATUS_OK, 1);
+        }
+    }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+    __asm__ volatile("sev" ::: "memory");
+    return 0;
 }
 
 static int parent_alive_locked(const NevaThread* thread) {
@@ -264,6 +657,7 @@ static void ipc_notify_peer_death_locked(uint32_t dead_pid) {
             peer->ipc_peer = 0;
             peer->ipc_state = IPC_NONE;
             ((TrapFrame*)peer->kernel_sp)->x[0] = (uint64_t)-1;
+            wait_reset_locked(peer);
             peer->state = THREAD_READY;
         }
 
@@ -297,6 +691,7 @@ static void ipc_notify_peer_death_locked(uint32_t dead_pid) {
                 if (peer->async_count > 0) peer->async_count--;
                 peer->ipc_wait_slot = 0xFF;
                 peer->ipc_state = IPC_NONE;
+                wait_reset_locked(peer);
                 peer->state = THREAD_READY;
             }
         }
@@ -306,7 +701,10 @@ static void ipc_notify_peer_death_locked(uint32_t dead_pid) {
 static void stop_thread_locked(NevaThread* thread, int exit_code) {
     if (!thread || thread->state >= THREAD_ZOMBIE) return;
     ipc_notify_peer_death_locked(thread->id);
+    wait_cancel_locked(thread, NEVA_STATUS_CANCELLED, 0);
     thread->exit_code = exit_code;
+    thread->wait_sequence = next_wait_sequence++;
+    if (next_wait_sequence == 0) next_wait_sequence = 1;
     thread->running_cpu = THREAD_CPU_NONE;
     thread->state = parent_alive_locked(thread) ? THREAD_ZOMBIE : THREAD_REAPABLE;
     thread->reap_requested = thread->state == THREAD_REAPABLE;
@@ -399,11 +797,14 @@ static void scheduler_reap_deferred(void) {
         flags = spinlock_acquire_irqsave(&g_sched_lock);
         candidate->resources_released = 1;
         candidate->lifecycle_refs--;
-        if (candidate->state == THREAD_REAPABLE
-            && candidate->lifecycle_refs == 0
-            && !thread_handed_off_locked(candidate)) {
+        DeferredWaitCompletion completion = { 0 };
+        complete_parent_wait_locked(candidate, &completion);
+        NevaThread* reaped = completion.child ? completion.child : candidate;
+        if (reaped->state == THREAD_REAPABLE
+            && reaped->lifecycle_refs == 0
+            && !thread_handed_off_locked(reaped)) {
             for (int i = 0; i < thread_count; i++) {
-                if (threads[i] == candidate) {
+                if (threads[i] == reaped) {
                     threads[i] = NULL;
                     free_thread = 1;
                     break;
@@ -415,7 +816,18 @@ static void scheduler_reap_deferred(void) {
 
         if (free_thread) {
             extern void kfree_thread_owned(NevaThread* owner);
-            kfree_thread_owned(candidate);
+            kfree_thread_owned(reaped);
+        }
+        if (completion.parent) {
+            flags = spinlock_acquire_irqsave(&g_sched_lock);
+            if (completion.parent->state == THREAD_BLOCKED
+                && completion.parent->wait.reason == BLOCK_REASON_NONE) {
+                completion.parent->state = THREAD_READY;
+            }
+            completion.parent->lifecycle_refs--;
+            spinlock_release(&g_sched_lock);
+            spinlock_irq_restore(flags);
+            __asm__ volatile("sev" ::: "memory");
         }
     }
 }
@@ -571,51 +983,6 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     // Return the new stack pointer
     return cl->current_thread->kernel_sp;
 }
-int scheduler_reap_child(uint32_t parent_pid, uint32_t child_pid) {
-    // Release stopped-thread resources before reporting wait completion. A
-    // ZOMBIE remains published until its parent has collected the status, so
-    // the deferred reaper can safely tear it down without losing that status.
-    scheduler_reap_deferred();
-
-    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
-    int result = -1;
-    NevaThread* free_thread = NULL;
-    for (int i = 0; i < thread_count; i++) {
-        NevaThread* child = threads[i];
-        if (!child || child->id != child_pid || child->parent_pid != parent_pid
-            || (child->state != THREAD_ZOMBIE
-                && child->state != THREAD_REAPABLE)) {
-            continue;
-        }
-
-        if (!child->resources_released || child->lifecycle_refs != 0
-            || thread_handed_off_locked(child)) {
-            // The caller must yield and retry. Keeping the child as a zombie
-            // preserves its exit status while another CPU crosses a safe
-            // reaper point.
-            result = 1;
-            break;
-        }
-
-        child->state = THREAD_REAPABLE;
-        child->reap_requested = 1;
-        threads[i] = NULL;
-        free_thread = child;
-        result = 0;
-        break;
-    }
-    spinlock_release(&g_sched_lock);
-    spinlock_irq_restore(flags);
-
-    if (free_thread) {
-        extern void kfree_thread_owned(NevaThread* owner);
-        kfree_thread_owned(free_thread);
-    } else if (result == 1) {
-        __asm__ volatile("sev" ::: "memory");
-    }
-    return result;
-}
-
 [[noreturn]] void scheduler_kill_current(int exit_code) {
     (void)ipc_rendezvous_lock();
     (void)spinlock_acquire_irqsave(&g_sched_lock);

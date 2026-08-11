@@ -13,6 +13,8 @@ uint64_t timekeeping_frequency(void);
 uint64_t timekeeping_monotonic_ticks(void);
 uint64_t timekeeping_uptime_ticks(void);
 uint64_t timekeeping_uptime_ms(void);
+uint64_t timekeeping_monotonic_ns(void);
+uint64_t timekeeping_deadline_after_ms_ns(uint64_t milliseconds);
 
 // Deadlines use the architectural counter domain, not timer-interrupt counts.
 uint64_t timekeeping_ticks_from_ms(uint64_t milliseconds);

@@ -25,6 +25,7 @@
 #include "neva_abi.h"
 #include "sys_vm.h"
 #include "vm_fault.h"
+#include "event.h"
 
 #define SYSCALL_BINARY_NAME_MAX 64
 #define SYSCALL_SERVICE_NAME_MAX 32
@@ -202,35 +203,32 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case SYS_WAIT: { // WAIT(pid) — polling: yield until child is dead, then reap
+        case SYS_WAIT: {
             NevaThread* current = scheduler_current_thread();
-            uint32_t child_pid = (uint32_t)frame->x[0];
-            // Check if child exists and is dead
-            int child_exit_code = 0;
-            int found = 0;
-            extern int scheduler_is_child_dead(uint32_t parent_pid, uint32_t child_pid, int* out_exit_code);
-            found = scheduler_is_child_dead(current->id, child_pid, &child_exit_code);
-            if (found == 1) {
-                extern int scheduler_reap_child(uint32_t parent_pid, uint32_t child_pid);
-                int reap_result = scheduler_reap_child(current->id, child_pid);
-                if (reap_result == 0) {
-                    frame->x[0] = 0; // Completed; exit status is separate from poll state.
-                    frame->x[1] = (uint64_t)(int64_t)child_exit_code;
-                } else if (reap_result == 1) {
-                    // Resources are still handed off on another CPU. Yield
-                    // while the zombie remains published with its status.
-                    frame->x[0] = 1;
-                    return scheduler_switch((uint64_t)frame);
-                } else {
-                    frame->x[0] = (uint64_t)-1;
-                }
-            } else if (found == -1) {
-                frame->x[0] = (uint64_t)-1; // Not our child
-            } else {
-                // Child still alive — yield and retry
-                frame->x[0] = 1;  // 1 = child alive, user space must retry
-                return scheduler_switch((uint64_t)frame);
+            uint64_t selector_value = frame->x[0];
+            uint64_t options_value = frame->x[1];
+            uint32_t options = (uint32_t)options_value;
+            uint64_t deadline_ns = frame->x[2];
+            uint32_t report_bits = options & (WAIT_REPORT_EXITED
+                                               | WAIT_REPORT_STOPPED
+                                               | WAIT_REPORT_CONTINUED);
+            if (selector_value > UINT32_MAX || options_value > UINT32_MAX
+                || report_bits == 0
+                || (options & ~WAIT_OPTIONS_MASK) != 0) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+                break;
             }
+            if ((report_bits & (WAIT_REPORT_STOPPED | WAIT_REPORT_CONTINUED)) != 0) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+                break;
+            }
+
+            int blocked = 0;
+            NevaStatus status = scheduler_wait_child(
+                current, (uint32_t)selector_value, options, deadline_ns,
+                frame, &blocked);
+            if (blocked) return scheduler_switch((uint64_t)frame);
+            frame->x[0] = (uint64_t)(int64_t)status;
             break;
         }
 
@@ -338,8 +336,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 && user_range_accessible(caller->address_space, buf_va, buf_len, 1)
                     ? buf_va : 0;
             caller->ipc_transfer_handle = transfer_h;
-            caller->state = THREAD_BLOCKED;
             caller->ipc_state = IPC_CALLING;
+            scheduler_block_thread(caller, BLOCK_REASON_IPC_CALL);
 
             if (target->state == THREAD_BLOCKED && target->ipc_state == IPC_RECEIVING) {
                 // Target is already waiting — deliver immediately
@@ -359,8 +357,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 if (caller->ipc_buf_paddr
                     && ipc_window_map(target, caller->ipc_buf_paddr,
                                       caller->ipc_buf_len) < 0) {
-                    caller->state = THREAD_RUNNING;
                     caller->ipc_state = IPC_NONE;
+                    scheduler_cancel_current_block(caller);
                     ipc_buffer_cleanup_thread(caller);
                     scheduler_thread_release(target);
                     frame->x[0] = (uint64_t)-1;
@@ -498,8 +496,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 receiver->ipc_recv_async = 1;
             } else {
                 // No sender waiting — block until one arrives
-                receiver->state = THREAD_BLOCKED;
                 receiver->ipc_state = IPC_RECEIVING;
+                scheduler_block_thread(receiver, BLOCK_REASON_IPC_RECEIVE);
                 ipc_rendezvous_unlock(ipc_irq_state);
                 return scheduler_switch((uint64_t)frame);
             }
@@ -683,9 +681,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             NevaThread* current = scheduler_current_thread();
             uint64_t ms = frame->x[0];
             if (ms == 0) return scheduler_switch((uint64_t)frame);  // yield
-            current->wakeup_time = timekeeping_deadline_after_ms(ms);
-            current->state = THREAD_BLOCKED;
             current->ipc_state = IPC_NONE;
+            scheduler_sleep_current(current, ms);
             return scheduler_switch((uint64_t)frame);
         }
 
@@ -771,14 +768,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 break;
             }
 
-            target->signals.pending |= (1U << sig);
-
-            // If target is blocked, unblock so it can receive the signal
-            if (target->state == THREAD_BLOCKED) {
-                scheduler_unblock(target);
-            }
-
-            frame->x[0] = 0;
+            frame->x[0] = (uint64_t)scheduler_signal_thread(target, sig);
             scheduler_thread_release(target);
             break;
         }
@@ -860,7 +850,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 child->ipc_window_paddr = 0;
                 child->ipc_window_len = 0;
                 child->ipc_recv_async = 0;
-                child->wakeup_time = 0;
+                child->wait.reason = BLOCK_REASON_NONE;
 
                 // Zero async IPC state
                 for (int a = 0; a < IPC_ASYNC_SLOTS; a++) {
@@ -1000,7 +990,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 current->ipc_window_paddr = 0;
                 current->ipc_window_len = 0;
                 current->ipc_recv_async = 0;
-                current->wakeup_time = 0;
+                current->wait.reason = BLOCK_REASON_NONE;
 
                 // Reset async IPC state
                 for (int a = 0; a < IPC_ASYNC_SLOTS; a++) {
@@ -1189,9 +1179,9 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     }
                 }
                 // No completed slot yet — block
-                waiter->state = THREAD_BLOCKED;
                 waiter->ipc_state = IPC_ASYNC_WAITING;
                 waiter->ipc_wait_slot = 0xFF;
+                scheduler_block_thread(waiter, BLOCK_REASON_IPC_ASYNC);
                 ipc_rendezvous_unlock(ipc_irq_state);
                 return scheduler_switch((uint64_t)frame);
             } else {
@@ -1210,9 +1200,9 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     frame->x[0] = ret;
                 } else {
                     // Block waiting for this specific slot
-                    waiter->state = THREAD_BLOCKED;
                     waiter->ipc_state = IPC_ASYNC_WAITING;
                     waiter->ipc_wait_slot = (uint8_t)s;
+                    scheduler_block_thread(waiter, BLOCK_REASON_IPC_ASYNC);
                     ipc_rendezvous_unlock(ipc_irq_state);
                     return scheduler_switch((uint64_t)frame);
                 }
@@ -1644,6 +1634,73 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             object_release(token);
             if (result == 0) process_handle_release(current, token_handle);
             frame->x[0] = (uint64_t)result;
+            break;
+        }
+
+        case SYS_EVENT_CREATE: {
+            uint64_t initial_count = frame->x[0];
+            uint64_t maximum_count = frame->x[1];
+            if (frame->x[2] != 0 || maximum_count == 0
+                || initial_count > maximum_count) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+                break;
+            }
+            NevaEvent* event = event_create(initial_count, maximum_count);
+            if (!event) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+                break;
+            }
+            neva_handle_t handle = process_handle_register(
+                scheduler_current_thread(), &event->base, HANDLE_RIGHT_ALL);
+            if (handle == NEVA_INVALID_HANDLE) {
+                event->base.vtable->destroy(&event->base);
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+                break;
+            }
+            frame->x[0] = handle;
+            break;
+        }
+
+        case SYS_EVENT_SIGNAL: {
+            if (frame->x[0] > UINT32_MAX) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+                break;
+            }
+            NevaObject* object = process_handle_acquire_typed(
+                scheduler_current_thread(), (neva_handle_t)frame->x[0],
+                HANDLE_RIGHT_WRITE, NEVA_OBJECT_EVENT, NULL);
+            if (!object) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+                break;
+            }
+            NevaStatus status = event_signal((NevaEvent*)object, frame->x[1]);
+            object_release(object);
+            frame->x[0] = (uint64_t)(int64_t)status;
+            break;
+        }
+
+        case SYS_EVENT_WAIT: {
+            NevaThread* current = scheduler_current_thread();
+            if (frame->x[0] > UINT32_MAX || frame->x[2] > UINT32_MAX) {
+                frame->x[0] = frame->x[0] > UINT32_MAX
+                    ? (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE
+                    : (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+                break;
+            }
+            NevaObject* object = process_handle_acquire_typed(
+                current, (neva_handle_t)frame->x[0], HANDLE_RIGHT_READ,
+                NEVA_OBJECT_EVENT, NULL);
+            if (!object) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+                break;
+            }
+            int blocked = 0;
+            NevaStatus status = event_wait(
+                (NevaEvent*)object, current, frame->x[1], (uint32_t)frame->x[2],
+                frame, &blocked);
+            object_release(object);
+            if (blocked) return scheduler_switch((uint64_t)frame);
+            frame->x[0] = (uint64_t)(int64_t)status;
             break;
         }
 
