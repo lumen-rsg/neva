@@ -24,7 +24,7 @@ app_link_args = [
 
 app_names = [
     'sysinfo',
-    'nameserv',
+    'named',
     'init',
     'ps',
     'meminfo',
@@ -61,6 +61,7 @@ app_names = [
     'test_events_wait',
     'test_service_abi',
     'test_b1_server',
+    'test_b3_catalog',
     'test_item_b_baseline',
     'item_b_baseline_peer',
     'test_fork',

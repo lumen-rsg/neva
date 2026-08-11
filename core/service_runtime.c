@@ -5,6 +5,7 @@
 #include "debug.h"
 #include "event.h"
 #include "handle.h"
+#include "nameserver.h"
 #include "ipc_buffer.h"
 #include "mmu.h"
 #include "pmm.h"
@@ -1105,6 +1106,10 @@ void service_runtime_set_init_recovery(void (*handler)(void)) {
     g_init_recovery_handler = handler;
 }
 
+int service_runtime_is_bootstrap_init(const NevaThread* thread) {
+    return thread && thread->service_process == g_bootstrap_init_process;
+}
+
 int service_bootstrap_init_process(NevaThread* thread,
                                    NevaObject* boot_bundle,
                                    NevaObject* bootstrap_vfs) {
@@ -1128,11 +1133,11 @@ int service_bootstrap_init_process(NevaThread* thread,
         object_release(system);
         return -1;
     }
-    NevaObject* objects[8] = {
+    NevaObject* objects[12] = {
         console, bootstrap_vfs, system, &process->base, &domain->base,
         &g_root_factory.base, boot_bundle, credential_authority(),
     };
-    const uint32_t rights[8] = {
+    uint32_t rights[12] = {
         HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
             | HANDLE_RIGHT_TRANSFER,
         HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
@@ -1147,20 +1152,37 @@ int service_bootstrap_init_process(NevaThread* thread,
             | HANDLE_RIGHT_ENUMERATE | HANDLE_RIGHT_INSPECT,
         HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER,
     };
-    const char* names[8] = {
+    const char* names[12] = {
         "console", "vfs", "system", "process", "domain", "factory",
         "bundle", "credential",
     };
-    uint16_t name_lengths[8] = { 7, 3, 6, 7, 6, 7, 6, 10 };
-    neva_handle_t handles[8] = { 0 };
-    for (uint32_t i = 0; i < 8; i++) {
+    uint16_t name_lengths[12] = { 7, 3, 6, 7, 6, 7, 6, 10 };
+    uint32_t handle_count = 8;
+    static const char* optional_names[] = { "kmsg", "fb0", "input0", "net0" };
+    static const uint16_t optional_lengths[] = { 4, 3, 6, 4 };
+    for (uint32_t i = 0; i < 4; i++) {
+        uint32_t optional_rights = 0;
+        NevaObject* optional = ns_lookup(optional_names[i], &optional_rights);
+        if (!optional) continue;
+        objects[handle_count] = optional;
+        rights[handle_count] = optional_rights;
+        names[handle_count] = optional_names[i];
+        name_lengths[handle_count] = optional_lengths[i];
+        handle_count++;
+    }
+    neva_handle_t handles[12] = { 0 };
+    for (uint32_t i = 0; i < handle_count; i++) {
         handles[i] = process_handle_register(thread, objects[i], rights[i]);
         if (handles[i] == NEVA_INVALID_HANDLE) {
+            for (uint32_t j = 8; j < handle_count; j++) {
+                object_release(objects[j]);
+            }
             object_release(console);
             object_release(system);
             return -1;
         }
     }
+    for (uint32_t i = 8; i < handle_count; i++) object_release(objects[i]);
     object_release(console);
     object_release(system);
 
@@ -1169,8 +1191,12 @@ int service_bootstrap_init_process(NevaThread* thread,
     uint8_t* page = (uint8_t*)physical;
     for (size_t i = 0; i < MMU_PAGE_SIZE; i++) page[i] = 0;
     uint32_t handles_offset = sizeof(NevaStartupInfoV1);
-    uint32_t strings_offset = handles_offset + 8 * sizeof(NevaStartupHandleV1);
-    uint16_t string_bytes = 52;
+    uint32_t strings_offset = handles_offset
+        + handle_count * sizeof(NevaStartupHandleV1);
+    uint16_t string_bytes = 0;
+    for (uint32_t i = 0; i < handle_count; i++) {
+        string_bytes += name_lengths[i];
+    }
     NevaStartupInfoV1* info = (NevaStartupInfoV1*)page;
     *info = (NevaStartupInfoV1){
         .magic = NEVA_STARTUP_INFO_MAGIC,
@@ -1182,7 +1208,7 @@ int service_bootstrap_init_process(NevaThread* thread,
         .domain_id = domain->domain_id,
         .handles_offset = handles_offset,
         .strings_offset = strings_offset,
-        .handle_count = 8,
+        .handle_count = (uint16_t)handle_count,
         .string_bytes = string_bytes,
         .flags = NEVA_STARTUP_FLAG_BOOTSTRAP,
         .boot_nonce = prng_next(),
@@ -1196,7 +1222,7 @@ int service_bootstrap_init_process(NevaThread* thread,
     NevaStartupHandleV1* records = (NevaStartupHandleV1*)(page + handles_offset);
     uint8_t* strings = page + strings_offset;
     uint16_t cursor = 0;
-    for (uint32_t i = 0; i < 8; i++) {
+    for (uint32_t i = 0; i < handle_count; i++) {
         records[i] = (NevaStartupHandleV1){
             .handle = handles[i],
             .rights = rights[i],
@@ -1232,11 +1258,14 @@ int service_bootstrap_init_process(NevaThread* thread,
     }
     VmQuota quota;
     vm_quota_snapshot(&thread->address_space->vm, &quota);
-    if (domain_reserve_process(domain, &quota, 8) != NEVA_STATUS_OK) return -1;
+    if (domain_reserve_process(domain, &quota, handle_count)
+            != NEVA_STATUS_OK) {
+        return -1;
+    }
     vm_quota_set_parent(&thread->address_space->vm, domain,
                         domain_quota_charge, domain_quota_release);
     process->reserved_quota = (VmQuota){ 0 };
-    process->reserved_handles = 8;
+    process->reserved_handles = handle_count;
     object_acquire(&process->base);
     thread->service_process = process;
     thread->service_domain = domain;
@@ -2016,6 +2045,7 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
         frame->x[4] = 0;
         frame->x[5] = 0;
         frame->x[6] = 0;
+        frame->x[7] = 0;
         int blocked = 0;
         NevaStatus wait_status = event_wait(
             binding->receive_event, server, deadline, 0, frame, &blocked);
@@ -2083,6 +2113,7 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
     frame->x[4] = delivered.arg1;
     frame->x[5] = delivered.payload_length;
     frame->x[6] = received;
+    frame->x[7] = delivered.caller_pid;
     object_release(object);
     return 0;
 }

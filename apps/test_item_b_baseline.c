@@ -25,7 +25,7 @@ static int run_ipc_baseline(void) {
 
 static int run_storage_baseline(void) {
     static uint8_t block[BLOCK_BYTES];
-    uint32_t vfs = sys_ns_lookup("vfs");
+    uint32_t vfs = neva_catalog_lookup("vfs");
     if (vfs == 0) {
         neva_println("ITEM_B_BASELINE: storage_stage=lookup");
         return -1;

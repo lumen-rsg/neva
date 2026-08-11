@@ -8,7 +8,7 @@ void main(void) {
     uint16_t uid = neva_getuid();
 
     // Try to look up username from /etc/passwd
-    uint32_t vfs_h = sys_ns_lookup("vfs");
+    uint32_t vfs_h = neva_catalog_lookup("vfs");
     static char passwd_buf[2048];
     uint32_t ph = (uint32_t)sys_rpc(vfs_h, VFS_RPC_OPEN, (uint64_t)"/etc/passwd", 0);
     if (ph) {

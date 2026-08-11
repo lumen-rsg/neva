@@ -298,7 +298,7 @@ static void test_cow_failures(void) {
 }
 
 static void test_exec_failures(void) {
-    uint32_t vfs = sys_ns_lookup("vfs");
+    uint32_t vfs = neva_catalog_lookup("vfs");
     uint32_t flagged = (uint32_t)sys_rpc(
         vfs, VFS_RPC_OPEN, (uint64_t)(uintptr_t)"/etc/passwd", 0);
     uint32_t retained = (uint32_t)sys_rpc(

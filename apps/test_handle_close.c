@@ -5,7 +5,7 @@
 #include "libneva.h"
 
 void main(void) {
-    uint32_t vfs = sys_ns_lookup("vfs");
+    uint32_t vfs = neva_catalog_lookup("vfs");
     uint32_t previous = 0;
     uint64_t before[4] = { 0, 0, 0, 0 };
     uint64_t after[4] = { 0, 0, 0, 0 };

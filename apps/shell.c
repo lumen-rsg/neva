@@ -9,8 +9,9 @@
 #include "libneva.h"
 
 void main(void) {
-    // Resolve VFS handles via nameserver
-    uint32_t vfs_h = sys_ns_lookup("vfs");
+    NevaStartupHandleV1 vfs_record;
+    uint32_t vfs_h = neva_startup_find("vfs", &vfs_record) == NEVA_STATUS_OK
+        ? vfs_record.handle : NEVA_INVALID_HANDLE;
 
     neva_print("\n======================\n");
     neva_print("d8b   db .d8888. db   db\n");

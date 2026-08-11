@@ -1,8 +1,8 @@
 [Unit]
 Name=shell.service
 Type=service
-Requires=compositor.service
-After=compositor.service
+Requires=compositor.service,named.service
+After=compositor.service,named.service
 
 [Service]
 Exec=shell

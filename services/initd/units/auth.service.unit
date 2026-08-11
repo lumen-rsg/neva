@@ -1,14 +1,14 @@
 [Unit]
 Name=auth.service
 Type=service
-Requires=auth.endpoint,provision.service
-After=auth.endpoint,provision.service
+Requires=auth.endpoint,provision.service,named.service
+After=auth.endpoint,provision.service,named.service
 CriticalAction=rescue
 
 [Service]
 Exec=authd
 Type=notify
-Restart=no
+Restart=on-failure
 StartTimeoutMs=5000
 StopTimeoutMs=3000
 RestartDelayMs=100

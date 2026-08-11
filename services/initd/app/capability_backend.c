@@ -1,10 +1,19 @@
 #include "capability_backend.h"
 
 #include "libneva.h"
+#include "named.h"
 
 #define INITD_CONTROL_READY 1U
 #define INITD_CONTROL_WATCHDOG 2U
 #define INITD_CONTROL_INTERFACE 0x494E495444435452ULL
+
+static int unit_executable_is(const InitManifest* manifest, uint16_t unit,
+                              const char* expected) {
+    return unit < manifest->unit_count
+        && manifest->units[unit].kind == INIT_UNIT_SERVICE
+        && init_manifest_string_equals(
+               manifest, manifest->units[unit].executable, expected);
+}
 
 static uint32_t startup_handle(const char* name, uint32_t type) {
     NevaStartupHandleV1 record;
@@ -33,35 +42,63 @@ static uint32_t create_domain(uint32_t factory, uint32_t flags) {
     return result > 0 && result <= UINT32_MAX ? (uint32_t)result : 0;
 }
 
-static InitStatus prepare_control(InitCapabilityBackend* context,
-                                  uint16_t unit) {
+static uint32_t create_port(uint32_t factory, uint64_t interface_id,
+                            uint32_t flags, uint16_t queue_limit,
+                            uint16_t inflight_limit) {
+    uint32_t activation_event = NEVA_INVALID_HANDLE;
+    if ((flags & NEVA_SERVICE_PORT_FLAG_ACTIVATABLE) != 0) {
+        int64_t event = sys_event_create(0, 1);
+        if (event <= 0 || event > UINT32_MAX) return NEVA_INVALID_HANDLE;
+        activation_event = (uint32_t)event;
+    }
     NevaServicePortCreateV1 create = {
         .magic = NEVA_SERVICE_PORT_MAGIC,
         .version = NEVA_SERVICE_ABI_VERSION,
         .size = sizeof(create),
-        .queue_limit = 2,
-        .inflight_limit = 2,
-        .interface_id = INITD_CONTROL_INTERFACE + unit + 1U,
+        .flags = flags,
+        .activation_event_handle = activation_event,
+        .queue_limit = queue_limit,
+        .inflight_limit = inflight_limit,
+        .interface_id = interface_id,
     };
-    int64_t port = (int64_t)sys_rpc(
-        context->factory, PROCESS_FACTORY_RPC_CREATE_SERVICE_PORT,
+    int64_t result = (int64_t)sys_rpc(
+        factory, PROCESS_FACTORY_RPC_CREATE_SERVICE_PORT,
         (uint64_t)(uintptr_t)&create, sizeof(create));
-    if (port <= 0 || port > UINT32_MAX) return INIT_STATUS_BACKEND;
-    context->control_port[unit] = (uint32_t)port;
+    if (activation_event != NEVA_INVALID_HANDLE) {
+        (void)sys_handle_close(activation_event);
+    }
+    return result > 0 && result <= UINT32_MAX ? (uint32_t)result
+                                              : NEVA_INVALID_HANDLE;
+}
 
+static uint32_t mint_remote(uint32_t port, uint64_t interface_id,
+                            uint32_t methods, uint32_t flags) {
     NevaRemoteMintV1 mint = {
         .magic = NEVA_REMOTE_MINT_MAGIC,
         .version = NEVA_SERVICE_ABI_VERSION,
         .size = sizeof(mint),
-        .rights = (1U << (INITD_CONTROL_READY - 1U))
-            | (1U << (INITD_CONTROL_WATCHDOG - 1U)),
-        .interface_id = create.interface_id,
+        .rights = methods,
+        .flags = flags,
+        .interface_id = interface_id,
     };
-    int64_t remote = (int64_t)sys_rpc(
-        context->control_port[unit], SERVICE_PORT_RPC_MINT_REMOTE,
+    int64_t result = (int64_t)sys_rpc(
+        port, SERVICE_PORT_RPC_MINT_REMOTE,
         (uint64_t)(uintptr_t)&mint, sizeof(mint));
-    if (remote <= 0 || remote > UINT32_MAX) return INIT_STATUS_BACKEND;
-    context->control_remote[unit] = (uint32_t)remote;
+    return result > 0 && result <= UINT32_MAX ? (uint32_t)result
+                                              : NEVA_INVALID_HANDLE;
+}
+
+static InitStatus prepare_control(InitCapabilityBackend* context) {
+    uint64_t interface_id = INITD_CONTROL_INTERFACE;
+    context->control_port = create_port(
+        context->factory, interface_id, 0, 8, 8);
+    context->control_remote = mint_remote(
+        context->control_port, interface_id,
+        (1U << (INITD_CONTROL_READY - 1U))
+            | (1U << (INITD_CONTROL_WATCHDOG - 1U)), 0);
+    if (!context->control_port || !context->control_remote) {
+        return INIT_STATUS_BACKEND;
+    }
 
     NevaServicePortBindV1 bind = {
         .magic = NEVA_SERVICE_BIND_MAGIC,
@@ -71,10 +108,10 @@ static InitStatus prepare_control(InitCapabilityBackend* context,
         .domain_handle = context->init_domain,
     };
     int64_t binding = (int64_t)sys_rpc(
-        context->control_port[unit], SERVICE_PORT_RPC_BIND,
+        context->control_port, SERVICE_PORT_RPC_BIND,
         (uint64_t)(uintptr_t)&bind, sizeof(bind));
     if (binding <= 0 || binding > UINT32_MAX) return INIT_STATUS_BACKEND;
-    context->control_binding[unit] = (uint32_t)binding;
+    context->control_binding = (uint32_t)binding;
     return INIT_STATUS_OK;
 }
 
@@ -90,6 +127,10 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
     context->system = startup_handle("system", 0);
     context->vfs = startup_handle("vfs", 0);
     context->credential = startup_handle("credential", 0);
+    context->kmsg = startup_handle("kmsg", 0);
+    context->framebuffer = startup_handle("fb0", 0);
+    context->input = startup_handle("input0", 0);
+    context->net = startup_handle("net0", 0);
     context->init_domain = startup_handle(
         "domain", NEVA_OBJECT_TYPE_SERVICE_DOMAIN);
     if (!context->factory || !context->bundle || !context->console
@@ -98,14 +139,53 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
         return INIT_STATUS_BACKEND;
     }
     context->virtual_cookie = 0x80000000U;
-    for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
-        if (manifest->units[unit].kind == INIT_UNIT_SERVICE
-            && manifest->units[unit].service_type == INIT_SERVICE_NOTIFY
-            && prepare_control(context, unit) != INIT_STATUS_OK) {
+    for (uint32_t view = 0; view < 3; view++) {
+        uint64_t interface_id = NEVA_NAMED_INTERFACE_ID + view + 1U;
+        context->catalog_port[view] = create_port(
+            context->factory, interface_id,
+            NEVA_SERVICE_PORT_FLAG_ACTIVATABLE, 8, 8);
+        uint32_t methods = neva_named_method_mask(NAMED_RPC_LOOKUP);
+        if (view == NEVA_NAMED_VIEW_ADMIN - 1U) {
+            methods |= neva_named_method_mask(NAMED_RPC_COUNT);
+        }
+        context->catalog_remote[view] = mint_remote(
+            context->catalog_port[view], interface_id, methods, 0);
+        if (!context->catalog_port[view] || !context->catalog_remote[view]) {
             return INIT_STATUS_BACKEND;
         }
     }
-    return INIT_STATUS_OK;
+    if (sys_ns_register("named",
+                        context->catalog_remote[NEVA_NAMED_VIEW_PUBLIC - 1U],
+                        HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC) < 0) {
+        return INIT_STATUS_BACKEND;
+    }
+    (void)sys_handle_close(
+        context->catalog_remote[NEVA_NAMED_VIEW_PUBLIC - 1U]);
+    context->catalog_remote[NEVA_NAMED_VIEW_PUBLIC - 1U] = 0;
+    for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
+        if (unit_executable_is(manifest, unit, "authd")
+            || unit_executable_is(manifest, unit, "compositord")
+            || unit_executable_is(manifest, unit, "tcpipd")) {
+            uint64_t interface_id = NEVA_ACTIVATION_INTERFACE_BASE + unit + 1U;
+            context->activation_port[unit] = create_port(
+                context->factory, interface_id,
+                NEVA_SERVICE_PORT_FLAG_ACTIVATABLE, 8, 8);
+            context->activation_remote[unit] = mint_remote(
+                context->activation_port[unit], interface_id,
+                neva_named_method_mask(SERVICE_ACTIVATION_RPC_RESOLVE),
+                NEVA_REMOTE_FLAG_ALLOW_ASYNC);
+            if (!context->activation_port[unit]
+                || !context->activation_remote[unit]) {
+                return INIT_STATUS_BACKEND;
+            }
+        }
+    }
+    InitStatus status = prepare_control(context);
+    if (status == INIT_STATUS_OK) {
+        (void)sys_handle_close(context->control_port);
+        context->control_port = 0;
+    }
+    return status;
 }
 
 static int provider_handle(InitCapabilityBackend* context,
@@ -123,10 +203,22 @@ static int provider_handle(InitCapabilityBackend* context,
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "bootstrap.system")) {
         *handle = context->system;
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "bootstrap.kmsg")) {
+        *handle = context->kmsg;
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "bootstrap.fb0")) {
+        *handle = context->framebuffer;
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "bootstrap.input0")) {
+        *handle = context->input;
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "bootstrap.net0")) {
+        *handle = context->net;
     } else {
         return -1;
     }
-    return 0;
+    return *handle == NEVA_INVALID_HANDLE ? -1 : 0;
 }
 
 static InitStatus append_binding(uint8_t* blob, uint16_t* count,
@@ -168,6 +260,8 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
         return INIT_STATUS_OK;
     }
     if (definition->kind != INIT_UNIT_SERVICE) return INIT_STATUS_BAD_STATE;
+
+    int is_named = unit_executable_is(manifest, unit, "named");
 
     const char* executable_name = init_manifest_string(
         manifest, definition->executable);
@@ -213,8 +307,10 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
     uint32_t name_cursor = spec->bindings_offset
         + NEVA_SPAWN_MAX_HANDLES * sizeof(NevaSpawnHandleV1);
     uint16_t binding_count = 0;
+    uint32_t console_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
+        | HANDLE_RIGHT_RPC | (is_named ? HANDLE_RIGHT_TRANSFER : 0U);
     if (append_binding(blob, &binding_count, &name_cursor, context->console,
-                       HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
+                       console_rights,
                        NEVA_SPAWN_TRANSFER_COPY, "console", 7) != INIT_STATUS_OK
         || append_binding(blob, &binding_count, &name_cursor, context->system,
                           HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC,
@@ -222,9 +318,70 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
                != INIT_STATUS_OK) {
         goto fail;
     }
+    if (!is_named
+        && append_binding(
+               blob, &binding_count, &name_cursor,
+               context->catalog_remote[NEVA_NAMED_VIEW_SYSTEM - 1U],
+               HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
+               NEVA_SPAWN_TRANSFER_COPY, "catalog", 7) != INIT_STATUS_OK) {
+        goto fail;
+    }
+    if (context->activation_port[unit] != NEVA_INVALID_HANDLE
+        && append_binding(blob, &binding_count, &name_cursor,
+                          context->activation_port[unit],
+                          HANDLE_RIGHT_RPC | HANDLE_RIGHT_ADMIN
+                              | HANDLE_RIGHT_INSPECT,
+                          NEVA_SPAWN_TRANSFER_COPY, "activation", 10)
+               != INIT_STATUS_OK) {
+        goto fail;
+    }
+    if (is_named) {
+        static const char* port_names[] = {
+            "public.port", "system.port", "admin.port",
+        };
+        static const size_t port_name_lengths[] = { 11, 11, 10 };
+        for (uint32_t view = 0; view < 3; view++) {
+            if (append_binding(blob, &binding_count, &name_cursor,
+                               context->catalog_port[view],
+                               HANDLE_RIGHT_RPC | HANDLE_RIGHT_ADMIN
+                                   | HANDLE_RIGHT_INSPECT,
+                               NEVA_SPAWN_TRANSFER_COPY, port_names[view],
+                               port_name_lengths[view]) != INIT_STATUS_OK) {
+                goto fail;
+            }
+        }
+        static const char* service_names[] = { "auth", "compositor", "tcpip" };
+        static const char* executable_names[] = {
+            "authd", "compositord", "tcpipd",
+        };
+        static const size_t service_name_lengths[] = { 4, 10, 5 };
+        for (uint32_t service = 0; service < 3; service++) {
+            int service_unit = -1;
+            for (uint16_t candidate = 0;
+                 candidate < manifest->unit_count; candidate++) {
+                if (unit_executable_is(
+                        manifest, candidate, executable_names[service])) {
+                    service_unit = candidate;
+                    break;
+                }
+            }
+            if (service_unit < 0
+                || context->activation_remote[service_unit]
+                       == NEVA_INVALID_HANDLE
+                || append_binding(
+                       blob, &binding_count, &name_cursor,
+                       context->activation_remote[service_unit],
+                       HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+                           | HANDLE_RIGHT_TRANSFER,
+                       NEVA_SPAWN_TRANSFER_COPY, service_names[service],
+                       service_name_lengths[service]) != INIT_STATUS_OK) {
+                goto fail;
+            }
+        }
+    }
     if (definition->service_type == INIT_SERVICE_NOTIFY
         && append_binding(blob, &binding_count, &name_cursor,
-                          context->control_remote[unit],
+                          context->control_remote,
                           HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
                           NEVA_SPAWN_TRANSFER_COPY, "control", 7)
                != INIT_STATUS_OK) {
@@ -272,10 +429,29 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
     }
     context->domain[unit] = domain;
     context->process[unit] = (uint32_t)process;
+    NevaProcessInfoV1 process_info;
+    if ((NevaStatus)(int64_t)sys_rpc(
+            context->process[unit], PROCESS_RPC_QUERY,
+            (uint64_t)(uintptr_t)&process_info, sizeof(process_info))
+            != NEVA_STATUS_OK
+        || process_info.process_id == 0) {
+        goto spawned_fail;
+    }
+    context->process_pid[unit] = process_info.process_id;
+    (void)sys_handle_close(domain);
+    context->domain[unit] = 0;
     *process_cookie = (uint32_t)process;
     neva_print("initd: start unit=");
     neva_println(init_manifest_string(manifest, definition->name));
     return INIT_STATUS_OK;
+
+spawned_fail:
+    (void)sys_rpc(context->process[unit], PROCESS_RPC_TERMINATE,
+                  INIT_RESULT_SIGNAL, 0);
+    (void)sys_handle_close(context->process[unit]);
+    (void)sys_handle_close(domain);
+    context->process[unit] = 0;
+    return INIT_STATUS_BACKEND;
 
 fail:
     (void)sys_handle_close((uint32_t)executable);
@@ -387,16 +563,18 @@ void initd_capability_poll_controls(InitCapabilityBackend* context,
                                     InitSupervisor* supervisor,
                                     uint64_t now_ms) {
     if (!context || !supervisor) return;
-    for (uint16_t unit = 0; unit < supervisor->manifest->unit_count; unit++) {
-        uint32_t binding = context->control_binding[unit];
-        if (!binding) continue;
-        uint64_t receive_now = sys_rpc(
-            context->system, SYSTEM_RPC_UPTIME, 0, 0);
-        NevaServiceInvocation invocation = sys_service_recv(
-            binding, (receive_now + 1U) * 1000000ULL);
-        if (invocation.status != NEVA_STATUS_OK) continue;
-        InitStatus status = INIT_STATUS_STALE;
-        if (invocation.arg0 == (uint64_t)unit + 1U) {
+    uint32_t binding = context->control_binding;
+    if (!binding) return;
+    uint64_t receive_now = sys_rpc(
+        context->system, SYSTEM_RPC_UPTIME, 0, 0);
+    NevaServiceInvocation invocation = sys_service_recv(
+        binding, (receive_now + 1U) * 1000000ULL);
+    if (invocation.status != NEVA_STATUS_OK) return;
+    InitStatus status = INIT_STATUS_STALE;
+    if (invocation.arg0 > 0
+        && invocation.arg0 <= supervisor->manifest->unit_count) {
+        uint16_t unit = (uint16_t)invocation.arg0 - 1U;
+        if (context->process_pid[unit] == invocation.caller_pid) {
             if (invocation.method == INITD_CONTROL_READY) {
                 status = init_supervisor_notify_ready(
                     supervisor, unit, (uint32_t)invocation.arg1, now_ms);
@@ -407,14 +585,14 @@ void initd_capability_poll_controls(InitCapabilityBackend* context,
                 status = INIT_STATUS_INVALID_ARGUMENT;
             }
         }
-        (void)sys_service_reply(binding, invocation.invocation,
-                                (uint64_t)(int64_t)status, 0);
         if (status == INIT_STATUS_OK && invocation.method == INITD_CONTROL_READY) {
             neva_print("initd: ready unit=");
             neva_println(init_manifest_string(
                 supervisor->manifest, supervisor->manifest->units[unit].name));
         }
     }
+    (void)sys_service_reply(binding, invocation.invocation,
+                            (uint64_t)(int64_t)status, 0);
 }
 
 void initd_capability_poll_processes(InitCapabilityBackend* context,
@@ -435,8 +613,11 @@ void initd_capability_poll_processes(InitCapabilityBackend* context,
             ? INIT_RESULT_SUCCESS : INIT_RESULT_EXIT_CODE;
         uint32_t generation = supervisor->units[unit].generation;
         (void)sys_handle_close(process);
-        (void)sys_handle_close(context->domain[unit]);
+        if (context->domain[unit]) {
+            (void)sys_handle_close(context->domain[unit]);
+        }
         context->process[unit] = 0;
+        context->process_pid[unit] = 0;
         context->domain[unit] = 0;
         (void)init_supervisor_notify_exit(
             supervisor, unit, generation, result, now_ms);

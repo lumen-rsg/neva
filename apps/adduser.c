@@ -80,7 +80,7 @@ void main(int argc, char* argv[]) {
         if (username[0] == '\0') return;
     }
 
-    uint32_t vfs_h = sys_ns_lookup("vfs");
+    uint32_t vfs_h = neva_catalog_lookup("vfs");
 
     // Read current passwd
     static char passwd_buf[2048];

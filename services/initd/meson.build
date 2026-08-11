@@ -12,11 +12,15 @@ initd_native_args = [
 initd_unit_sources = files(
     'units/auth.endpoint.unit',
     'units/auth.service.unit',
+    'units/compositor.endpoint.unit',
     'units/compositor.service.unit',
     'units/default.target.unit',
+    'units/named.service.unit',
     'units/provision.service.unit',
     'units/root.mount.unit',
     'units/shell.service.unit',
+    'units/tcpip.endpoint.unit',
+    'units/tcpip.service.unit',
 )
 initd_unitc = files('tools/unitc.py')
 initd_manifest = custom_target(

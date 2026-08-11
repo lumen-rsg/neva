@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "neva_abi.h"
+#include "named.h"
 #include "service.h"
 
 // ============================================================================
@@ -264,6 +265,7 @@ typedef struct {
     uint64_t arg1;
     uint32_t payload_length;
     uint32_t handle;
+    uint32_t caller_pid;
 } NevaServiceInvocation;
 
 static inline NevaServiceInvocation sys_service_recv(uint32_t binding,
@@ -276,10 +278,11 @@ static inline NevaServiceInvocation sys_service_recv(uint32_t binding,
         register uint64_t x4 __asm__("x4") = 0;
         register uint64_t x5 __asm__("x5") = 0;
         register uint64_t x6 __asm__("x6") = 0;
+        register uint64_t x7 __asm__("x7") = 0;
         register uint64_t x8 __asm__("x8") = SYS_SERVICE_RECV;
         __asm__ volatile("svc #0"
             : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4),
-              "+r"(x5), "+r"(x6)
+              "+r"(x5), "+r"(x6), "+r"(x7)
             : "r"(x8) : "memory");
         if ((NevaStatus)(int64_t)x0 == NEVA_STATUS_OK && x1 == 0) continue;
         return (NevaServiceInvocation){
@@ -290,6 +293,7 @@ static inline NevaServiceInvocation sys_service_recv(uint32_t binding,
             .arg1 = x4,
             .payload_length = (uint32_t)x5,
             .handle = (uint32_t)x6,
+            .caller_pid = (uint32_t)x7,
         };
     }
 }
@@ -344,6 +348,14 @@ static inline NevaStatus sys_handle_set_flags(uint32_t handle,
     register uint64_t x8 __asm__("x8") = SYS_HANDLE_SET_FLAGS;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory");
     return (NevaStatus)(int64_t)x0;
+}
+
+static inline uint32_t sys_handle_dup(uint32_t handle, uint32_t rights) {
+    register uint64_t x0 __asm__("x0") = handle;
+    register uint64_t x1 __asm__("x1") = rights;
+    register uint64_t x8 __asm__("x8") = SYS_HANDLE_DUP;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory");
+    return (uint32_t)x0;
 }
 
 static inline uint32_t sys_ipc_endpoint_create(void) {
@@ -777,6 +789,90 @@ static inline uint32_t sys_ns_lookup(const char* name) {
     return (uint32_t)x0;
 }
 
+// B3 compatibility discovery. The kernel registry exposes only this fixed
+// public catalog capability; all name policy and object selection live in EL0.
+static inline uint32_t neva_catalog_lookup(const char* name) {
+    if (!name) return NEVA_INVALID_HANDLE;
+    size_t length = 0;
+    while (name[length] != '\0' && length <= NEVA_NAMED_NAME_MAX) length++;
+    if (length == 0 || length > NEVA_NAMED_NAME_MAX) {
+        return NEVA_INVALID_HANDLE;
+    }
+    uint32_t catalog = sys_ns_lookup("named");
+    if (catalog == NEVA_INVALID_HANDLE) return NEVA_INVALID_HANDLE;
+    NevaServiceResult result = sys_service_call(
+        catalog, NAMED_RPC_LOOKUP, (uint64_t)(uintptr_t)name, 0,
+        NEVA_INVALID_HANDLE, (uint32_t)length + 1U, NEVA_DEADLINE_INFINITE);
+    (void)sys_handle_close(catalog);
+    return result.status == NEVA_STATUS_OK ? result.handle
+                                           : NEVA_INVALID_HANDLE;
+}
+
+static inline uint32_t neva_service_resolve(const char* name) {
+    uint32_t activation = neva_catalog_lookup(name);
+    if (activation == NEVA_INVALID_HANDLE) return NEVA_INVALID_HANDLE;
+    NevaServiceResult result = sys_service_call(
+        activation, SERVICE_ACTIVATION_RPC_RESOLVE, 0, 0,
+        NEVA_INVALID_HANDLE, 0, NEVA_DEADLINE_INFINITE);
+    (void)sys_handle_close(activation);
+    return result.status == NEVA_STATUS_OK ? result.handle
+                                           : NEVA_INVALID_HANDLE;
+}
+
+static inline uint32_t neva_activation_bind(void) {
+    NevaStartupHandleV1 activation_record;
+    NevaStartupHandleV1 domain_record;
+    if (neva_startup_find("activation", &activation_record) != NEVA_STATUS_OK
+        || activation_record.object_type != NEVA_OBJECT_TYPE_SERVICE_PORT
+        || neva_startup_find("domain", &domain_record) != NEVA_STATUS_OK
+        || domain_record.object_type != NEVA_OBJECT_TYPE_SERVICE_DOMAIN) {
+        return NEVA_INVALID_HANDLE;
+    }
+    NevaServicePortInfoV1 info;
+    if ((NevaStatus)(int64_t)sys_rpc(
+            activation_record.handle, SERVICE_PORT_RPC_QUERY,
+            (uint64_t)(uintptr_t)&info, sizeof(info)) != NEVA_STATUS_OK) {
+        return NEVA_INVALID_HANDLE;
+    }
+    NevaServicePortBindV1 bind = {
+        .magic = NEVA_SERVICE_BIND_MAGIC,
+        .version = NEVA_SERVICE_ABI_VERSION,
+        .size = sizeof(bind),
+        .expected_generation = info.generation,
+        .domain_handle = domain_record.handle,
+    };
+    int64_t result = (int64_t)sys_rpc(
+        activation_record.handle, SERVICE_PORT_RPC_BIND,
+        (uint64_t)(uintptr_t)&bind, sizeof(bind));
+    return result > 0 && result <= UINT32_MAX ? (uint32_t)result
+                                              : NEVA_INVALID_HANDLE;
+}
+
+static inline void neva_activation_serve_once(uint32_t binding,
+                                               uint32_t endpoint,
+                                               uint64_t deadline) {
+    if (!binding || !endpoint) return;
+    NevaServiceInvocation invocation = sys_service_recv(binding, deadline);
+    if (invocation.status != NEVA_STATUS_OK) return;
+    if (invocation.method != SERVICE_ACTIVATION_RPC_RESOLVE) {
+        (void)sys_service_reply(
+            binding, invocation.invocation,
+            (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED, 0);
+        return;
+    }
+    uint32_t duplicate = sys_handle_dup(
+        endpoint, HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
+    if (!duplicate) {
+        (void)sys_service_reply(
+            binding, invocation.invocation,
+            (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY, 0);
+        return;
+    }
+    NevaStatus status = sys_service_reply(
+        binding, invocation.invocation, NEVA_STATUS_OK, duplicate);
+    if (status != NEVA_STATUS_OK) (void)sys_handle_close(duplicate);
+}
+
 // Sleep for the specified duration in milliseconds.
 static inline void sys_sleep(uint64_t ms) {
     register uint64_t x0 __asm__("x0") = ms;
@@ -1033,7 +1129,7 @@ static inline uint64_t neva_random(void) {
 #define TCPIP_GETMAC     12
 
 // Socket convenience wrappers (communicate with tcpipd via IPC)
-// The endpoint capability must be discovered with sys_ns_lookup("tcpip").
+// The endpoint capability must be resolved through the public named catalog.
 
 static inline int tcpip_socket(uint32_t tcpip_endpoint, int type) {
     return (int)sys_ipc_call(tcpip_endpoint, TCPIP_SOCKET, (uint64_t)type, 0, 0);

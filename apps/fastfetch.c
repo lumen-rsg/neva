@@ -40,7 +40,7 @@ static void info_set(const char* text) {
 
 static void get_username(uint16_t uid, char* out, int maxlen) {
     out[0] = '\0';
-    uint32_t vfs_h = sys_ns_lookup("vfs");
+    uint32_t vfs_h = neva_catalog_lookup("vfs");
     if (!vfs_h) return;
 
     static char pwbuf[2048];
@@ -167,7 +167,7 @@ void main(void) {
     memmove(kname, "neva\0", 5);
     memmove(krelease, "0.1.0\0", 6);
 
-    uint32_t vfs_h = sys_ns_lookup("vfs");
+    uint32_t vfs_h = neva_catalog_lookup("vfs");
     if (vfs_h) {
         static char verbuf[128];
         uint32_t fh = (uint32_t)sys_rpc(vfs_h, VFS_RPC_OPEN,

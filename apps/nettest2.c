@@ -23,7 +23,7 @@ static void print_ip(uint32_t ip) {
 }
 
 static uint32_t discover_tcpipd(void) {
-    return sys_ns_lookup("tcpip");
+    return neva_service_resolve("tcpip");
 }
 
 void main(void) {

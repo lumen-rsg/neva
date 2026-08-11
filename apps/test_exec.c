@@ -31,7 +31,7 @@ void main(void) {
     uint64_t before[4];
     uint64_t after[4];
 
-    uint32_t vfs = sys_ns_lookup("vfs");
+    uint32_t vfs = neva_catalog_lookup("vfs");
     if (vfs == 0) fail("VFS lookup");
     if (read_memory_info(before) < 0) fail("meminfo before");
 

@@ -17,7 +17,7 @@ void main(int argc, char* argv[]) {
     const char* src = argv[1];
     const char* dest = argv[2];
 
-    uint32_t vfs_h = sys_ns_lookup("vfs");
+    uint32_t vfs_h = neva_catalog_lookup("vfs");
     if (vfs_h == 0) {
         neva_println("cp: VFS not found");
         sys_exit(0);

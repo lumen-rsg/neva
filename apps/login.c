@@ -7,7 +7,7 @@
 #define AUTH_LOGIN 1U
 
 static int authenticate(const char* username, const char* password) {
-    uint32_t auth = sys_ns_lookup("auth");
+    uint32_t auth = neva_service_resolve("auth");
     if (auth == 0) return -1;
 
     char request[160];

@@ -53,7 +53,7 @@ void main(int argc, char* argv[]) {
         target_user = "root";
     }
 
-    uint32_t vfs_h = sys_ns_lookup("vfs");
+    uint32_t vfs_h = neva_catalog_lookup("vfs");
 
     // If not root, prompt for current password
     if (my_uid != 0) {

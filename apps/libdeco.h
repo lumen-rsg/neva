@@ -35,9 +35,9 @@ static inline uint64_t sys_ipc_call_with_handle(uint32_t endpoint, uint32_t meth
 #define COMP_GET_KEYBOARD    4
 #define COMP_GET_MOUSE       5
 
-// Find the compositor's endpoint capability via the kernel nameserver.
+// Resolve the compositor endpoint through the bounded EL0 catalog.
 static inline uint32_t deco_connect(void) {
-    return sys_ns_lookup("compositor");
+    return neva_service_resolve("compositor");
 }
 
 // Create a rendering surface.

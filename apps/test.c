@@ -50,12 +50,12 @@ void main(int argc, char* argv[]) {
     check("SLEEP", 1);
 
     // TEST 7: NS_LOOKUP console
-    uint32_t console_h = sys_ns_lookup("console");
+    uint32_t console_h = neva_catalog_lookup("console");
     check("NS_LOOKUP_CONSOLE", console_h != 0);
 
-    // TEST 8: NS_LOOKUP ramfs
+    // TEST 8: kernel namespace is not a general service inventory.
     uint32_t ramfs_h = sys_ns_lookup("ramfs");
-    check("NS_LOOKUP_RAMFS", ramfs_h != 0);
+    check("NS_LOOKUP_BOUNDED", ramfs_h == 0);
 
     // TEST 9: RPC to console (PRINT method)
     if (console_h != 0) {
@@ -65,16 +65,18 @@ void main(int argc, char* argv[]) {
         check("RPC_CONSOLE", 0);
     }
 
-    // TEST 10: File open from ramfs
-    if (ramfs_h != 0) {
-        uint32_t file_h = (uint32_t)sys_rpc(ramfs_h, VFS_RPC_OPEN, (uint64_t)"etc/hello.txt", 0);
+    // TEST 10: File open through the catalog-selected VFS.
+    uint32_t vfs_h = neva_catalog_lookup("vfs");
+    if (vfs_h != 0) {
+        uint32_t file_h = (uint32_t)sys_rpc(vfs_h, VFS_RPC_OPEN,
+                                             (uint64_t)"/etc/passwd", 0);
         check("FILE_OPEN", file_h != 0);
 
         if (file_h != 0) {
             char buf[128];
             for (int i = 0; i < 128; i++) buf[i] = 0;
             sys_rpc(file_h, FILE_RPC_READ, (uint64_t)buf, sizeof(buf));
-            check("FILE_READ", buf[0] == 'H');  // "Hello from Neva!"
+            check("FILE_READ", buf[0] == 'r');
         }
     } else {
         check("FILE_OPEN", 0);

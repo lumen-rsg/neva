@@ -345,7 +345,7 @@ static void editor_load_file(void) {
     }
 
     // Resolve VFS handle
-    uint32_t vfs_h = sys_ns_lookup("vfs");
+    uint32_t vfs_h = neva_catalog_lookup("vfs");
     if (!vfs_h) {
         // No VFS — start empty
         g_buf.lines = (Line*)editor_alloc(sizeof(Line) * 16);
@@ -443,7 +443,7 @@ static void editor_load_file(void) {
 static void editor_save(void) {
     if (!g_filename[0]) return;
 
-    uint32_t vfs_h = sys_ns_lookup("vfs");
+    uint32_t vfs_h = neva_catalog_lookup("vfs");
     if (!vfs_h) return;
 
     // Create (overwrite) file

@@ -52,7 +52,7 @@ static void fds_init(void) {
 static uint32_t cached_vfs = 0;
 
 static uint32_t get_vfs(void) {
-    if (!cached_vfs) cached_vfs = sys_ns_lookup("vfs");
+    if (!cached_vfs) cached_vfs = neva_catalog_lookup("vfs");
     return cached_vfs;
 }
 

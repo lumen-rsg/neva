@@ -16,7 +16,7 @@ void main(int argc, char* argv[]) {
 
     const char* path = argv[1];
 
-    uint32_t vfs_h = sys_ns_lookup("vfs");
+    uint32_t vfs_h = neva_catalog_lookup("vfs");
     if (vfs_h == 0) {
         neva_println("rm: VFS not found");
         sys_exit(1);

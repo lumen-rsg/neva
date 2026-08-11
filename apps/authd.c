@@ -176,10 +176,11 @@ static void notify_ready(void) {
 
 void main(void) {
     uint32_t authority = startup_handle("authority", 0);
+    uint32_t system = startup_handle("system", 0);
     uint32_t endpoint = sys_ipc_endpoint_create();
-    if (endpoint == 0
-        || sys_ns_register("auth", endpoint, HANDLE_RIGHT_WRITE) < 0) {
-        neva_println("authd: endpoint registration failed");
+    uint32_t activation = neva_activation_bind();
+    if (endpoint == 0 || activation == 0 || system == 0) {
+        neva_println("authd: activation binding failed");
         sys_exit(1);
     }
 
@@ -194,8 +195,14 @@ void main(void) {
     notify_ready();
 
     while (1) {
+        uint64_t now_ms = sys_rpc(system, SYSTEM_RPC_UPTIME, 0, 0);
+        neva_activation_serve_once(
+            activation, endpoint, (now_ms + 1U) * 1000000ULL);
         IpcMessage message;
-        sys_ipc_recv(&message);
+        if (sys_ipc_poll(&message) == (uint64_t)-1) {
+            sys_sleep(1);
+            continue;
+        }
         // Authentication never accepts delegated handles. Closing unexpected
         // transfers prevents an untrusted client from filling authd's table.
         if (message.handle != 0) sys_handle_close(message.handle);

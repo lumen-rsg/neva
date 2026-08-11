@@ -224,7 +224,7 @@ void main(void) {
     neva_println("init: service manager starting");
 
     uint32_t factory = startup_handle("factory", NEVA_OBJECT_TYPE_PROCESS_FACTORY);
-    uint32_t bootstrap_vfs = sys_ns_lookup("vfs");
+    uint32_t bootstrap_vfs = neva_catalog_lookup("vfs");
     uint32_t console = startup_handle("console", 0);
     uint32_t system = startup_handle("system", 0);
     if (!factory || !bootstrap_vfs || !console || !system) {

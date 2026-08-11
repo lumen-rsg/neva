@@ -64,7 +64,7 @@ static int verify_bundle_object(void) {
         (uint64_t)(uintptr_t)&info, sizeof(info));
     if (status != NEVA_STATUS_OK || info.magic != NEVA_BOOT_INFO_MAGIC
         || info.version != NEVA_SERVICE_ABI_VERSION || info.size != sizeof(info)
-        || info.flags != 0 || info.artifact_count != 7 || info.bundle_id == 0
+        || info.flags != 0 || info.artifact_count != 9 || info.bundle_id == 0
         || info.rollback_index != 0) {
         return -1;
     }
@@ -72,6 +72,64 @@ static int verify_bundle_object(void) {
         g_backend.bundle, BOOT_BUNDLE_RPC_LIST,
         (uint64_t)(uintptr_t)artifacts, NEVA_BOOT_ARTIFACT_MAX);
     return status == (int64_t)info.artifact_count ? 0 : -1;
+}
+
+static int verify_activation_restart(void) {
+    int unit = init_manifest_find_unit(&g_manifest, "compositor.service");
+    if (unit < 0 || !g_backend.process[unit]
+        || !g_backend.activation_remote[unit]) {
+        return -1;
+    }
+    NevaRemoteObjectInfoV1 before;
+    if ((NevaStatus)(int64_t)sys_rpc(
+            g_backend.activation_remote[unit], REMOTE_OBJECT_RPC_QUERY,
+            (uint64_t)(uintptr_t)&before, sizeof(before)) != NEVA_STATUS_OK) {
+        return -2;
+    }
+    if ((NevaStatus)(int64_t)sys_rpc(
+            g_backend.process[unit], PROCESS_RPC_TERMINATE,
+            INIT_RESULT_SIGNAL, 0) != NEVA_STATUS_OK) {
+        return -3;
+    }
+
+    uint64_t deadline_ms = now_ms() + 5000U;
+    while (g_backend.process[unit] && now_ms() < deadline_ms) {
+        uint64_t current = now_ms();
+        initd_capability_poll_controls(&g_backend, &g_supervisor, current);
+        initd_capability_poll_processes(&g_backend, &g_supervisor, current);
+        (void)init_supervisor_step(&g_supervisor, current);
+        sys_sleep(1);
+    }
+    if (g_backend.process[unit]) return -4;
+
+    int64_t slot = sys_service_async_call(
+        g_backend.activation_remote[unit], SERVICE_ACTIVATION_RPC_RESOLVE,
+        0, 0, 0, 0, deadline_ms * 1000000ULL);
+    if (slot < 0) return -5;
+
+    while (now_ms() < deadline_ms) {
+        uint64_t current = now_ms();
+        initd_capability_poll_controls(&g_backend, &g_supervisor, current);
+        initd_capability_poll_processes(&g_backend, &g_supervisor, current);
+        (void)init_supervisor_step(&g_supervisor, current);
+        if (g_supervisor.units[unit].state == INIT_STATE_READY
+            && g_supervisor.units[unit].generation > 1U) {
+            break;
+        }
+        sys_sleep(1);
+    }
+    if (g_supervisor.units[unit].state != INIT_STATE_READY) return -6;
+
+    NevaServiceResult resolved = sys_service_wait(
+        (uint64_t)slot, deadline_ms * 1000000ULL);
+    NevaRemoteObjectInfoV1 after;
+    int valid = resolved.status == NEVA_STATUS_OK && resolved.handle != 0
+        && (NevaStatus)(int64_t)sys_rpc(
+               g_backend.activation_remote[unit], REMOTE_OBJECT_RPC_QUERY,
+               (uint64_t)(uintptr_t)&after, sizeof(after)) == NEVA_STATUS_OK
+        && after.generation > before.generation;
+    if (resolved.handle) (void)sys_handle_close(resolved.handle);
+    return valid ? 0 : -7;
 }
 
 void main(void) {
@@ -122,6 +180,16 @@ void main(void) {
         }
         sys_sleep(1);
     }
+    int restart_check = verify_activation_restart();
+    if (restart_check < 0) {
+        neva_println("B3_ACTIVATION_RESTART: FAIL");
+        neva_print("B3_ACTIVATION_RESTART: stage=");
+        neva_print_int((uint64_t)(-restart_check));
+        neva_putc('\n');
+        sys_exit(1);
+    }
+    neva_println("B3_ACTIVATION_RESTART: PASS");
+    neva_println("B3_INITD_READY: PASS");
     while (1) {
         uint64_t current = now_ms();
         initd_capability_poll_controls(&g_backend, &g_supervisor, current);

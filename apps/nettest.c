@@ -1,7 +1,7 @@
 //
 // nettest — Userspace network device test for Neva OS
 //
-// Looks up the "net0" service via nameserver, prints MAC address,
+// Looks up the bounded "net0" catalog entry, prints its MAC address,
 // sends a test broadcast Ethernet frame, and receives packets.
 //
 
@@ -24,7 +24,7 @@ static void print_hex_byte(uint8_t b) {
 
 void main(void) {
     // Look up the network device
-    uint32_t net_h = sys_ns_lookup("net0");
+    uint32_t net_h = neva_catalog_lookup("net0");
     if (net_h == 0) {
         neva_println("nettest: net0 not found");
         sys_exit(0);

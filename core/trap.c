@@ -32,6 +32,15 @@
 #define SYSCALL_SERVICE_NAME_MAX 32
 #define SYSCALL_ARGV_MAX 128
 
+static int syscall_service_name_is_named(const char* name) {
+    static const char expected[] = "named";
+    if (!name) return 0;
+    for (size_t index = 0; index < sizeof(expected); index++) {
+        if (name[index] != expected[index]) return 0;
+    }
+    return 1;
+}
+
 // Forward declarations
 extern uint64_t task_spawn_ext(const char* name, const char* argv_buf, size_t argv_len);
 extern uint64_t task_spawn_ext_with_console(const char* name, const char* argv_buf,
@@ -640,7 +649,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
             if (copy_syscall_string(current, (uintptr_t)frame->x[0], name,
                                     sizeof(name)) < 0
-                || !process_may_register_name(current, name)) {
+                || !syscall_service_name_is_named(name)
+                || !service_runtime_is_bootstrap_init(current)) {
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
@@ -666,7 +676,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             uint32_t rights = 0;
 
             if (copy_syscall_string(current, (uintptr_t)frame->x[0], name,
-                                    sizeof(name)) < 0) {
+                                    sizeof(name)) < 0
+                || !syscall_service_name_is_named(name)) {
                 frame->x[0] = NEVA_INVALID_HANDLE;
                 break;
             }
@@ -1604,6 +1615,18 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 break;
             }
             frame->x[0] = (uint64_t)(int64_t)process_handle_set_flags(
+                scheduler_current_thread(), (neva_handle_t)frame->x[0],
+                (uint32_t)frame->x[1]);
+            break;
+        }
+
+        case SYS_HANDLE_DUP: {
+            if (frame->x[0] > UINT32_MAX || frame->x[1] > UINT32_MAX
+                || ((uint32_t)frame->x[1] & ~HANDLE_RIGHT_KNOWN_MASK) != 0) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+                break;
+            }
+            frame->x[0] = process_handle_copy(
                 scheduler_current_thread(), (neva_handle_t)frame->x[0],
                 (uint32_t)frame->x[1]);
             break;

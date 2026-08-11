@@ -350,7 +350,9 @@ reply handle in `x1`. Async call returns a slot 0 through 3.
 `SYS_SERVICE_RECV` uses `x0=binding`, `x1=absolute deadline`. It returns status in
 `x0`, invocation ID in `x1`, method in `x2`, scalar/payload metadata in `x3-x5`,
 and an optional borrowed handle in `x6`. Invocation IDs are binding-generation
-qualified and cannot alias after wrap or rebind.
+qualified and cannot alias after wrap or rebind. `x7` returns the immutable
+caller PID as authenticated routing metadata; it does not grant process
+authority.
 
 `SYS_SERVICE_REPLY` uses `x0=binding`, `x1=invocation ID`, `x2=result`, and
 `x3=optional reply handle`. Exactly one reply commits. Wrong binding, generation,

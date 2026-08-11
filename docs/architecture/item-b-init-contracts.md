@@ -252,8 +252,10 @@ An event for an older generation returns `INIT_STATUS_STALE` and changes no stat
 Targets become ready when their hard dependencies and ordering predecessors meet
 the rules above. Simple services become ready after successful backend start.
 Notify services remain starting until an authenticated readiness event arrives.
-The future control port must authenticate the service instance; the transitional
-PID adapter is not sufficient for production cutover.
+The production control port returns kernel-authenticated caller PID metadata;
+initd requires it to match the current process for the supplied unit and then
+validates the instance generation. A sibling cannot report readiness on another
+unit's behalf.
 
 Start timeout or watchdog expiry requests forced stop and retains the initiating
 failure reason through the eventual exit event. Stop timeout repeats the forced

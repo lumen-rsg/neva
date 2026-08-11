@@ -31,7 +31,7 @@ void main(int argc, char* argv[]) {
     const char* kname = "neva";
     const char* release = "0.1.0";
     static char ver_buf[128];
-    uint32_t vfs_h = sys_ns_lookup("vfs");
+    uint32_t vfs_h = neva_catalog_lookup("vfs");
     if (vfs_h) {
         uint32_t fh = (uint32_t)sys_rpc(vfs_h, VFS_RPC_OPEN, (uint64_t)"/proc/version", 0);
         if (fh) {

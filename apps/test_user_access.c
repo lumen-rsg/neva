@@ -158,8 +158,9 @@ void main(void) {
         failed++;
     }
 
-    uint32_t console = sys_ns_lookup("console");
-    if (console == 0 || sys_ns_register(unmapped, console, 0) != -1) {
+    uint32_t console = neva_catalog_lookup("console");
+    if (console == 0 || sys_ns_lookup("console") != 0
+        || sys_ns_register(unmapped, console, 0) != -1) {
         neva_println("USER_ACCESS_TEST: FAIL NS_REGISTER input accepted");
         failed++;
     }
@@ -213,7 +214,7 @@ void main(void) {
         failed++;
     }
 
-    uint32_t net = sys_ns_lookup("net0");
+    uint32_t net = neva_catalog_lookup("net0");
     if (net != 0) {
         uint8_t mac[6];
         if (sys_rpc(net, NET_RPC_GET_MAC, (uint64_t)mac, 0) != 0
@@ -227,7 +228,7 @@ void main(void) {
         }
     }
 
-    uint32_t input = sys_ns_lookup("input0");
+    uint32_t input = neva_catalog_lookup("input0");
     if (input != 0) {
         NevaInputEvent event;
         if (sys_rpc(input, INPUT_RPC_GET_RAW, (uint64_t)&event, 1) == (uint64_t)-1
@@ -240,37 +241,20 @@ void main(void) {
         }
     }
 
-    uint32_t ramfs = sys_ns_lookup("ramfs");
-    uint32_t fat32 = sys_ns_lookup("fat32");
-    uint32_t ext4 = sys_ns_lookup("ext4");
-    uint32_t nevfs = sys_ns_lookup("nevfs");
-    uint32_t vfs = sys_ns_lookup("vfs");
-    uint32_t kmsg = sys_ns_lookup("kmsg");
+    uint32_t vfs = neva_catalog_lookup("vfs");
+    uint32_t kmsg = neva_catalog_lookup("kmsg");
 
-    if (check_vfs_boundary(ramfs, "etc/hello.txt") < 0
-        || check_vfs_boundary(fat32, "test.txt") < 0
-        || check_vfs_boundary(ext4, "test.txt") < 0
-        || check_vfs_boundary(nevfs, "etc/passwd") < 0
-        || check_vfs_boundary(vfs, "/etc/passwd") < 0) {
+    if (check_vfs_boundary(vfs, "/etc/passwd") < 0) {
         neva_println("USER_ACCESS_TEST: FAIL VFS path/list boundary");
         failed++;
     }
 
-    uint32_t ram_file = (uint32_t)sys_rpc(ramfs, VFS_RPC_OPEN,
-                                           (uint64_t)(uintptr_t)"etc/hello.txt", 0);
-    uint32_t fat_file = (uint32_t)sys_rpc(fat32, VFS_RPC_OPEN,
-                                           (uint64_t)(uintptr_t)"test.txt", 0);
-    uint32_t ext_file = (uint32_t)sys_rpc(ext4, VFS_RPC_OPEN,
-                                           (uint64_t)(uintptr_t)"test.txt", 0);
-    uint32_t nev_file = (uint32_t)sys_rpc(nevfs, VFS_RPC_OPEN,
-                                           (uint64_t)(uintptr_t)"etc/passwd", 0);
+    uint32_t passwd_file = (uint32_t)sys_rpc(
+        vfs, VFS_RPC_OPEN, (uint64_t)(uintptr_t)"/etc/passwd", 0);
     uint32_t proc_file = (uint32_t)sys_rpc(vfs, VFS_RPC_OPEN,
                                             (uint64_t)(uintptr_t)"/proc/version", 0);
 
-    if (check_file_read_boundary(ram_file, 'H') < 0
-        || check_file_read_boundary(fat_file, 'H') < 0
-        || check_file_read_boundary(ext_file, 'H') < 0
-        || check_file_read_boundary(nev_file, 'r') < 0
+    if (check_file_read_boundary(passwd_file, 'r') < 0
         || check_file_read_boundary(proc_file, 'n') < 0
         || check_file_read_boundary(kmsg, '\0') < 0) {
         neva_println("USER_ACCESS_TEST: FAIL file read boundary");

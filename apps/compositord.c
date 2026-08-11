@@ -989,9 +989,16 @@ void main(void) {
         sys_exit(1);
     }
 
-    // 1. Discover fb0 and input0
-    g_fb_handle = sys_ns_lookup("fb0");
-    g_input_handle = sys_ns_lookup("input0");
+    // initd injects the exact device capabilities declared by this unit.
+    g_fb_handle = startup_handle("fb0", 0);
+    g_input_handle = startup_handle("input0", 0);
+
+    uint32_t endpoint = sys_ipc_endpoint_create();
+    uint32_t activation = neva_activation_bind();
+    if (endpoint == 0 || activation == 0) {
+        neva_print("compositord: activation binding failed\n");
+        sys_exit(1);
+    }
 
     if (g_fb_handle == 0) {
         neva_print("compositord: fb0 not found\n");
@@ -1007,17 +1014,20 @@ void main(void) {
     // framebuffer state; the same supervised unit uses the full path on GUI
     // boots where both resources exist.
     if (g_input_handle == 0 || g_fb_width == 0 || g_fb_height == 0) {
-        uint32_t endpoint = sys_ipc_endpoint_create();
-        if (endpoint == 0
-            || sys_ns_register("compositor", endpoint,
-                               HANDLE_RIGHT_WRITE) < 0) {
-            sys_exit(1);
-        }
         neva_print("compositord: headless ready\n");
         if (!initd_notify(INITD_CONTROL_READY)) sys_exit(1);
+        uint64_t next_watchdog =
+            sys_rpc(g_system_handle, SYSTEM_RPC_UPTIME, 0, 0) + 1000U;
         while (1) {
-            sys_sleep(1000);
-            if (!initd_notify(INITD_CONTROL_WATCHDOG)) sys_exit(1);
+            uint64_t current_ms =
+                sys_rpc(g_system_handle, SYSTEM_RPC_UPTIME, 0, 0);
+            neva_activation_serve_once(
+                activation, endpoint, (current_ms + 1U) * 1000000ULL);
+            if (current_ms >= next_watchdog) {
+                if (!initd_notify(INITD_CONTROL_WATCHDOG)) sys_exit(1);
+                next_watchdog = current_ms + 1000U;
+            }
+            sys_sleep(1);
         }
     }
 
@@ -1034,14 +1044,6 @@ void main(void) {
         sys_exit(1);
     }
 
-    // 4. Publish only an endpoint capability, never a routable PID.
-    uint32_t endpoint = sys_ipc_endpoint_create();
-    if (endpoint == 0
-        || sys_ns_register("compositor", endpoint, HANDLE_RIGHT_WRITE) < 0) {
-        neva_print("compositord: endpoint registration failed\n");
-        sys_exit(1);
-    }
-
     neva_print("compositord: ready\n");
     if (!initd_notify(INITD_CONTROL_READY)) sys_exit(1);
     uint64_t next_watchdog =
@@ -1051,6 +1053,8 @@ void main(void) {
     while (1) {
         uint64_t current_ms =
             sys_rpc(g_system_handle, SYSTEM_RPC_UPTIME, 0, 0);
+        neva_activation_serve_once(
+            activation, endpoint, (current_ms + 1U) * 1000000ULL);
         if (current_ms >= next_watchdog) {
             if (!initd_notify(INITD_CONTROL_WATCHDOG)) sys_exit(1);
             next_watchdog = current_ms + 1000U;

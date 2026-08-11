@@ -418,14 +418,15 @@ Progress:
   digest comparison, and returns one-shot UID/GID tokens bound to the requesting
   PID. Ordinary set-ID/group syscalls cannot manufacture new authority.
 - [x] Signal delivery now permits root, self, or matching process credentials;
-  process-list RPCs expose only root or same-EUID processes. Non-root nameserver
-  registration is confined to `user.<uid>.*`, and registrations are removed when
-  their owner dies while lookups hold a pinned object reference.
+  process-list RPCs expose only root or same-EUID processes. B3 subsequently
+  reduced kernel nameserver publication and lookup to the fixed initd-owned
+  `named` bootstrap capability; its owner-death teardown retains pinned-reference
+  safety.
 - [x] Synchronous and asynchronous IPC calls now require typed write-capability
   endpoints instead of accepting ambient target PIDs. Spawn delegates a parent
-  endpoint, and `authd`, the compositor, and TCP/IP daemon publish attenuated
-  endpoints through the kernel nameserver; the legacy userspace PID registry was
-  removed.
+  endpoint. B3 now exposes `authd`, compositor, and TCP/IP endpoints through
+  stable activation capabilities owned by supervised EL0 `named`; neither raw
+  PIDs nor a dynamic kernel registry are ambient send authority.
 - [x] One IRQ-safe rendezvous lock serializes sender commit, receiver blocking,
   reply/wait completion, context-switch teardown, and peer death across CPUs.
   Server death fails outstanding sync/async calls; caller death removes borrowed
@@ -576,14 +577,15 @@ Progress:
   passes 63/66/70 checks at 1/4/8 vCPUs plus a second clean 70-check 8-vCPU run;
   and two isolated builds match across 96 artifacts. At that closure, B2 remained
   the BootBundle and real initd boot cutover; the following slice closes it.
-- B2 is closed. A deterministic seven-entry kernel-embedded production bundle
+- B2 is closed. The deterministic kernel-embedded production bundle
   contains fixed initd, the compiled manifest, every referenced bootstrap
   executable, and a sealed rescue image. EL1 proves the exact generated image
   range, validates the complete manifest/artifact profile, constructs the typed
   BootBundle, and spawns only initd; neither init nor later bootstrap services
   are selected through ramfs or path lookup. Initd opens immutable executable
   capabilities through BootBundle and uses B1 atomic spawn, a bounded domain per
-  service, exact named copy/move bindings, and per-unit stable control ports.
+  service, exact named copy/move bindings, and a caller-authenticated control
+  port.
   Credential authority moves once to authd, while account setup is a separate
   one-shot provisioning unit. The supervisor covers all four unit kinds,
   readiness ordering, watchdog/start/stop deadlines, restart/backoff/rate
@@ -599,6 +601,25 @@ Progress:
   and init-death kernels reach their sealed recovery markers; canonical full
   QEMU regression passes 62/65/69 checks at 1/4/8 vCPUs plus a second clean
   69-check 8-vCPU run; and two isolated builds match across 98 artifacts.
+- B3 is closed. Supervised EL0 `named` owns bounded public, system, and explicit
+  administrator catalog views. EL1 accepts registration and lookup only for the
+  exact fixed `named` bootstrap capability, so its legacy registry is no longer
+  a normal service inventory. Initd precreates stable activation ports for
+  `authd`, `compositord`, and `tcpipd`; services bind the current generation and
+  receive VFS/device capabilities directly from their compiled unit. The shared
+  readiness port authenticates caller PID, unit ID, and instance generation.
+  Normal EL0 consumers now use direct startup handles, bounded catalog lookup,
+  or activation resolution; arbitrary kernel registration and lookup are
+  absent. Public enumeration and hidden names fail, duplicates can only
+  attenuate rights, and the runtime gate kills the compositor, queues a resolver
+  while it is unbound, restarts it, observes a newer generation, and receives
+  the endpoint on the original stable capability. The frozen contract is
+  `docs/architecture/item-b-named-abi.md`. The strict cross-build and all 25
+  host tests pass; all eight sanitizer fuzz domains pass; the allocation-failure
+  matrix passes 21/24/28 checks at 1/4/8 vCPUs; bundle corruption and initd-death
+  recovery reach their sealed markers; canonical full QEMU regression passes
+  66/69/73 checks at 1/4/8 vCPUs plus a second consecutive clean 73-check
+  8-vCPU run; and two isolated builds match across 99 artifacts.
 
 Item B remains open. Its B6 acceptance gate provides the EL0 filesystem/pager
 entry boundary required by Item C C6.

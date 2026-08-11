@@ -18,7 +18,7 @@ static int check_kdf(void) {
 }
 
 static int check_shadow(void) {
-    uint32_t vfs = sys_ns_lookup("vfs");
+    uint32_t vfs = neva_catalog_lookup("vfs");
     uint32_t shadow = (uint32_t)sys_rpc(
         vfs, VFS_RPC_OPEN, (uint64_t)"/etc/shadow", 0);
     if (shadow == 0) return -1;
@@ -53,7 +53,7 @@ static int check_endpoint_authority(void) {
 }
 
 static int check_locked_authentication(void) {
-    uint32_t auth = sys_ns_lookup("auth");
+    uint32_t auth = neva_service_resolve("auth");
     if (auth == 0) return -1;
 
     char request[] = "root\0not-the-password";

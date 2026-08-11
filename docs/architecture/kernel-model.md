@@ -57,7 +57,7 @@ use delegated IRQ, MMIO, and DMA capabilities once those primitives exist.
 
 | Functionality | Present location | Target owner | Required kernel mechanism |
 | --- | --- | --- | --- |
-| Nameserver registry | EL1 | supervised EL0 nameserver | endpoint bootstrap and capability transfer |
+| Fixed `named` bootstrap | EL1 exact-name mapping; policy and inventory are absent | supervised EL0 `named` | stable ports and capability transfer |
 | VirtIO block | EL1 | EL0 block service | IRQ, MMIO, and bounded DMA capabilities |
 | FAT32, ext4, NevFS | EL1 | EL0 filesystem services | block endpoint and shared-memory/page grants |
 | Mount VFS, devfs, procfs | EL1 | EL0 VFS/policy services | service and process-information capabilities |
@@ -67,7 +67,8 @@ use delegated IRQ, MMIO, and DMA capabilities once those primitives exist.
 | Network stack | `tcpipd` at EL0 | EL0 `tcpipd` | endpoint IPC and shared packet buffers |
 | Compositor | EL0 | EL0 | input, framebuffer, and shared-surface capabilities |
 
-The migration order remains: nameserver, block driver, filesystems, input/GPU,
+The nameserver migration is complete. The remaining order is: block driver,
+filesystems, input/GPU,
 network device, then remaining process policy. Each move requires restart and
 peer-death handling, bounded bootstrap authority, and behavior-level regression
 coverage before the former EL1 implementation is removed.

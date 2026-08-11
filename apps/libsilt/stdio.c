@@ -11,7 +11,7 @@
 
 static uint32_t get_vfs_handle(void) {
     static uint32_t cached = 0;
-    if (!cached) cached = sys_ns_lookup("vfs");
+    if (!cached) cached = neva_catalog_lookup("vfs");
     return cached;
 }
 

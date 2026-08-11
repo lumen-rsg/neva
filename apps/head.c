@@ -33,7 +33,7 @@ void main(int argc, char* argv[]) {
         sys_exit(1);
     }
 
-    uint32_t vfs_h = sys_ns_lookup("vfs");
+    uint32_t vfs_h = neva_catalog_lookup("vfs");
     if (!vfs_h) { neva_println("head: vfs not found"); sys_exit(1); }
 
     uint32_t fh = (uint32_t)sys_rpc(vfs_h, VFS_RPC_OPEN, (uint64_t)argv[file_arg], 0);

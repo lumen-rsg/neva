@@ -76,7 +76,8 @@ def qemu_command(media_dir):
 PROMPT = b'# '
 # TCG storage latency rises sharply with eight emulated CPUs. Keep the ordinary
 # bound tight while allowing the measured 1 MiB baseline to return its prompt.
-TIMEOUT_PER_CMD = 75 if SMP >= 8 else 30
+# Slow shared CI hosts can take just over two minutes for the uncached write.
+TIMEOUT_PER_CMD = 150 if SMP >= 8 else 30
 TOTAL_TIMEOUT = 120   # seconds for the entire test run
 
 # ============================================================================
@@ -124,7 +125,7 @@ TESTS = [
         b'YIELD ... PASS',
         b'SLEEP ... PASS',
         b'NS_LOOKUP_CONSOLE ... PASS',
-        b'NS_LOOKUP_RAMFS ... PASS',
+        b'NS_LOOKUP_BOUNDED ... PASS',
         b'RPC_CONSOLE ... PASS',
         b'FILE_OPEN ... PASS',
         b'FILE_READ ... PASS',
@@ -189,6 +190,7 @@ TESTS = [
     # all resolve through one scheduler wait record.
     ('test_events_wait', [b'EVENT_WAIT_TEST: PASS'], 'events_blocking_wait'),
     ('test_service_abi', [b'SERVICE_RUNTIME_TEST: PASS'], 'service_runtime_types'),
+    ('test_b3_catalog', [b'B3_CATALOG_TEST: PASS'], 'bounded_named_catalog'),
     ('test_item_b_baseline', [b'ITEM_B_BASELINE: ipc_roundtrip_median_ticks=',
                               b'ITEM_B_BASELINE: storage_1m_write_ticks=',
                               b'ITEM_B_BASELINE: PASS'],
@@ -260,6 +262,10 @@ BOOT_CHECKS = [
      'B2: real initd spawn'),
     (b'B2_BOOT_BUNDLE_OBJECT: PASS', 'B2: BootBundle object methods'),
     (b'B2_INITD_READY: PASS', 'B2: explicit readiness transaction'),
+    (b'B3_NAMED_READY: PASS', 'B3: supervised EL0 named ready'),
+    (b'B3_ACTIVATION_RESTART: PASS',
+     'B3: queued caller survived service restart'),
+    (b'B3_INITD_READY: PASS', 'B3: named cutover complete'),
 ]
 
 
@@ -402,6 +408,11 @@ def run_tests():
     # target reaches its terminal marker.
     if not session.read_until(b'B2_INITD_READY: PASS', timeout=30):
         print("BOOT FAILED: B2 initd transaction did not complete")
+        print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-2000:]}")
+        session.kill()
+        return 1
+    if not session.read_until(b'B3_INITD_READY: PASS', timeout=30):
+        print("BOOT FAILED: B3 named cutover did not complete")
         print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-2000:]}")
         session.kill()
         return 1

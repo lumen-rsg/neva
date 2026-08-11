@@ -18,36 +18,29 @@ void main(void) {
     neva_println("[revoke] starting test");
     int pass = 1;
 
-    // Look up the console handle via nameserver
-    uint32_t vfs_h = sys_ns_lookup("vfs");
+    uint32_t vfs_h = neva_catalog_lookup("vfs");
     neva_print("[revoke] vfs handle=");
     neva_print_int(vfs_h);
     neva_print("\n");
 
-    // Register an attenuated VFS capability, then try to amplify it through a
-    // second registration. The final handle must still lack RPC authority.
-    int attenuated_rc = sys_ns_register(
-        "revoke-vfs-attenuated", vfs_h,
-        TEST_RIGHT_READ | TEST_RIGHT_TRANSFER);
-    uint32_t attenuated_h = sys_ns_lookup("revoke-vfs-attenuated");
-    int chained_rc = sys_ns_register(
-        "revoke-vfs-chained", attenuated_h, TEST_RIGHT_ALL);
-    uint32_t chained_h = sys_ns_lookup("revoke-vfs-chained");
+    // Local duplication is attenuating: asking a second copy for more rights
+    // cannot restore authority removed by the first copy.
+    uint32_t attenuated_h = sys_handle_dup(
+        vfs_h, TEST_RIGHT_READ | TEST_RIGHT_TRANSFER);
+    uint32_t chained_h = sys_handle_dup(attenuated_h, TEST_RIGHT_ALL);
     char list_buf[16];
     uint64_t amplified_rpc = sys_rpc(
         chained_h, VFS_RPC_LIST, (uint64_t)list_buf, sizeof(list_buf));
-    if (attenuated_rc != 0 || attenuated_h == 0 || chained_rc != 0
-        || chained_h == 0 || amplified_rpc != (uint64_t)-1) {
-        neva_println("[revoke] FAIL: nameserver amplified rights");
+    if (attenuated_h == 0 || chained_h == 0
+        || amplified_rpc != (uint64_t)-1) {
+        neva_println("[revoke] FAIL: handle duplication amplified rights");
         pass = 0;
     } else {
-        neva_println("[revoke] nameserver rights attenuation PASS");
+        neva_println("[revoke] handle duplication attenuation PASS");
     }
 
-    int read_only_rc = sys_ns_register(
-        "revoke-vfs-read-only", vfs_h,
-        TEST_RIGHT_READ | TEST_RIGHT_RPC | TEST_RIGHT_TRANSFER);
-    uint32_t read_only_vfs = sys_ns_lookup("revoke-vfs-read-only");
+    uint32_t read_only_vfs = sys_handle_dup(
+        vfs_h, TEST_RIGHT_READ | TEST_RIGHT_RPC | TEST_RIGHT_TRANSFER);
     uint64_t read_list = sys_rpc(
         read_only_vfs, VFS_RPC_LIST, (uint64_t)list_buf, sizeof(list_buf));
     uint64_t denied_create = sys_rpc(
@@ -62,7 +55,7 @@ void main(void) {
         read_only_file, FILE_RPC_WRITE,
         (uint64_t)(uintptr_t)denied_write, sizeof(denied_write) - 1);
     int read_only_close = sys_handle_close(read_only_file);
-    if (read_only_rc != 0 || read_only_vfs == 0
+    if (read_only_vfs == 0
         || read_list == (uint64_t)-1 || denied_create != (uint64_t)-1
         || read_only_file == 0 || read_only_file == (uint32_t)-1
         || file_size == (uint64_t)-1
@@ -73,17 +66,16 @@ void main(void) {
         neva_println("[revoke] method rights attenuation PASS");
     }
 
-    uint32_t console_h = sys_ns_lookup("console");
-    int console_register_rc = sys_ns_register(
-        "revoke-console-transfer", console_h, TEST_RIGHT_TRANSFER);
-    uint32_t transfer_only_console = sys_ns_lookup("revoke-console-transfer");
+    uint32_t console_h = neva_catalog_lookup("console");
+    uint32_t transfer_only_console = sys_handle_dup(
+        console_h, TEST_RIGHT_TRANSFER);
     uint64_t wrong_type_console_child = sys_spawn_with_console(
         "test_console_rights", vfs_h, NULL, 0);
     uint64_t console_child = sys_spawn_with_console(
         "test_console_rights", transfer_only_console, NULL, 0);
     int console_child_status = console_child == (uint64_t)-1
         ? -1 : sys_wait((uint32_t)console_child);
-    if (console_register_rc != 0 || transfer_only_console == 0
+    if (transfer_only_console == 0
         || wrong_type_console_child != (uint64_t)-1
         || console_child == (uint64_t)-1 || console_child_status != 0) {
         neva_println("[revoke] FAIL: spawn amplified console rights");

@@ -1,0 +1,7 @@
+[Unit]
+Name=tcpip.endpoint
+Type=endpoint
+
+[Filesystem]
+Root=empty
+PrivateTmp=no

@@ -111,12 +111,8 @@ static void test_event_rights(void) {
     int64_t created = sys_event_create(0, 2);
     if (created <= 0) fail("rights create");
     uint32_t event = (uint32_t)created;
-    if (sys_ns_register("c4.event.read", event, HANDLE_RIGHT_READ) != 0
-        || sys_ns_register("c4.event.write", event, HANDLE_RIGHT_WRITE) != 0) {
-        fail("rights publish");
-    }
-    uint32_t read_event = sys_ns_lookup("c4.event.read");
-    uint32_t write_event = sys_ns_lookup("c4.event.write");
+    uint32_t read_event = sys_handle_dup(event, HANDLE_RIGHT_READ);
+    uint32_t write_event = sys_handle_dup(event, HANDLE_RIGHT_WRITE);
     if (read_event == NEVA_INVALID_HANDLE || write_event == NEVA_INVALID_HANDLE
         || sys_event_signal(read_event, 1) != NEVA_STATUS_BAD_HANDLE
         || sys_event_wait(write_event, 0, EVENT_WAIT_NONBLOCK)

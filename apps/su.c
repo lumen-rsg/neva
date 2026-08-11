@@ -14,7 +14,7 @@ void main(int argc, char* argv[]) {
     neva_print("Password: ");
     neva_readline_mask(password, sizeof(password), '*');
 
-    uint32_t auth = sys_ns_lookup("auth");
+    uint32_t auth = neva_service_resolve("auth");
     char request[160];
     size_t username_length = strlen(username);
     size_t password_length = strlen(password);

@@ -9,6 +9,27 @@
 #include "libneva.h"
 #include "net_packet.h"
 
+#define INITD_CONTROL_READY 1U
+
+static uint32_t startup_handle(const char* name, uint32_t type) {
+    NevaStartupHandleV1 record;
+    if (neva_startup_find(name, &record) != NEVA_STATUS_OK
+        || (type != 0 && record.object_type != type)) {
+        return NEVA_INVALID_HANDLE;
+    }
+    return record.handle;
+}
+
+static int notify_ready(void) {
+    uint32_t control = startup_handle("control", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
+    const NevaStartupInfoV1* startup =
+        (const NevaStartupInfoV1*)(uintptr_t)USER_STARTUP_INFO_BASE;
+    NevaServiceResult result = sys_service_call(
+        control, INITD_CONTROL_READY, startup->unit_id,
+        startup->instance_generation, 0, 0, NEVA_DEADLINE_INFINITE);
+    return control != 0 && result.status == NEVA_STATUS_OK;
+}
+
 // ============================================================================
 // Protocol Constants
 // ============================================================================
@@ -1373,16 +1394,29 @@ static void dhcp_start(void) {
 
 void main(void) {
     g_my_pid = sys_getpid();
+    uint32_t system = startup_handle("system", 0);
+    uint32_t endpoint = sys_ipc_endpoint_create();
+    uint32_t activation = neva_activation_bind();
+    if (!system || !endpoint || !activation) {
+        neva_println("tcpipd: activation binding failed");
+        sys_exit(1);
+    }
 
     neva_print("tcpipd: started, pid=");
     neva_print_int(g_my_pid);
     neva_putc('\n');
 
-    // Look up the network device
-    g_net_h = sys_ns_lookup("net0");
+    // initd injects the exact device capability declared by this unit.
+    g_net_h = startup_handle("net0", 0);
     if (g_net_h == 0) {
-        neva_println("tcpipd: net0 not found");
-        sys_exit(0);
+        neva_println("tcpipd: headless ready");
+        if (!notify_ready()) sys_exit(1);
+        while (1) {
+            uint64_t current_ms = sys_rpc(system, SYSTEM_RPC_UPTIME, 0, 0);
+            neva_activation_serve_once(
+                activation, endpoint, (current_ms + 1U) * 1000000ULL);
+            sys_sleep(1);
+        }
     }
 
     // Get MAC address
@@ -1401,20 +1435,15 @@ void main(void) {
     g_subnet_mask = pack_ip(255, 255, 255, 0);
     g_gateway_resolved = 0;
 
-    // Publish a transferable send endpoint. Clients can invoke the service
-    // only after receiving this capability from the kernel nameserver.
-    uint32_t endpoint = sys_ipc_endpoint_create();
-    if (endpoint == 0
-        || sys_ns_register("tcpip", endpoint, HANDLE_RIGHT_WRITE) < 0) {
-        neva_println("tcpipd: endpoint registration failed");
-        sys_exit(1);
-    }
-
     // Start DHCP
     dhcp_start();
+    if (!notify_ready()) sys_exit(1);
 
     // Main loop
     while (1) {
+        uint64_t current_ms = sys_rpc(system, SYSTEM_RPC_UPTIME, 0, 0);
+        neva_activation_serve_once(
+            activation, endpoint, (current_ms + 1U) * 1000000ULL);
         g_ticks++;
         drain_packets();
         process_timers();

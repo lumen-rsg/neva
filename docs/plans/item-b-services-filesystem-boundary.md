@@ -1,6 +1,6 @@
 # Audit Item B: Isolated Services and Filesystem Boundary
 
-Status: implementation active as of 2026-08-11; B0-B2 are closed, B3 is next,
+Status: implementation active as of 2026-08-11; B0-B3 are closed, B4 is next,
 and Item B remains open through B6
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
@@ -821,9 +821,10 @@ objects. Ordinary VFS lookup cannot select init or any bootstrap executable.
 EL1 now spawns only the fixed `initd` image. Its read-only startup page names the
 root factory, BootBundle, owning domain/process, console, system clock, transitional
 bootstrap VFS grant, and one-shot credential authority. The capability backend
-opens executables only through BootBundle, prepares authenticated per-unit control
-ports before starting services, creates a bounded domain per service, and uses the
-B1 atomic spawn transaction for all named copy/move bindings. The credential root
+opens executables only through BootBundle, prepares one bounded control port with
+kernel-authenticated caller identity before starting services, creates a bounded
+domain per service, and uses the B1 atomic spawn transaction for all named
+copy/move bindings. The credential root
 is moved once into `authd`; first-boot account setup runs in the separate
 `provision.service`. Namespace/path attenuation remains the B6 enforcement step;
 until then the compiled filesystem rules are validated policy and the explicitly
@@ -857,7 +858,7 @@ forged/stale readiness, crash loops, watchdog timeouts, init death, rescue entry
 and shutdown deadlines have deterministic host and QEMU coverage. No readiness
 test depends on a yield or sleep.
 
-### B3: EL0 service discovery and activation
+### B3: EL0 service discovery and activation — closed
 
 1. Start `named` under init and move dynamic registry policy out of
    `core/nameserver.c`.
@@ -873,6 +874,26 @@ test depends on a yield or sleep.
 Gate: no system unit needs textual lookup to start, an unprivileged client cannot
 enumerate or acquire undeclared services, rights never amplify across publication,
 and queued callers survive or fail exactly as each restart policy specifies.
+
+Closure on 2026-08-11: supervised `named` owns the bounded public, system, and
+administrator catalog views frozen in
+`docs/architecture/item-b-named-abi.md`. The kernel syscall boundary accepts only
+the exact fixed `named` bootstrap publication and lookup. Initd precreates stable
+activation ports for `authd`, `compositord`, and `tcpipd`, injects devices and VFS
+capabilities directly from each compiled unit, and authenticates shared readiness
+traffic by caller PID plus instance generation. All normal EL0 consumers use the
+bounded catalog or direct startup handles; dynamic kernel registration is absent
+from the service path. Runtime acceptance denies kernel-inventory bypass and
+public enumeration, proves attenuation, resolves all activation services, then
+queues a resolver while the compositor is down and receives it after a newer
+generation binds. B4 is the next open Item B milestone.
+
+Closing evidence: the strict cross-build and all 25 host tests pass; all eight
+sanitizer fuzz domains pass; the allocation-failure matrix passes 21/24/28
+checks at 1/4/8 vCPUs; bundle corruption and initd-death recovery reach their
+sealed markers; canonical full QEMU regression passes 66/69/73 checks at
+1/4/8 vCPUs plus a second consecutive clean 73-check 8-vCPU run; and two
+isolated builds match across 99 artifacts.
 
 ### B4: IRQ/MMIO/DMA delegation and EL0 block driver
 

@@ -1,6 +1,8 @@
 [Unit]
 Name=compositor.service
 Type=service
+Requires=compositor.endpoint,named.service
+After=compositor.endpoint,named.service
 CriticalAction=rescue
 
 [Service]
@@ -15,6 +17,9 @@ RestartBackoffMaxMs=5000
 StartLimitIntervalMs=10000
 StartLimitBurst=5
 StableReadyMs=30000
+
+[Capabilities]
+Require=fb0=bootstrap.fb0|read+write+rpc+transfer|optional,input0=bootstrap.input0|read+rpc+transfer|optional
 
 [Filesystem]
 Root=empty
