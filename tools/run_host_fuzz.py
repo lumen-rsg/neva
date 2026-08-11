@@ -46,6 +46,10 @@ TARGETS = {
         "core/filesystem_service_format.c",
         "tests/fuzz/filesystem_service_fuzz.c",
     ],
+    "service-format": [
+        "core/service_format.c",
+        "tests/fuzz/service_format_fuzz.c",
+    ],
     "protocol": ["apps/net_packet.c", "tests/fuzz/net_packet_fuzz.c"],
 }
 

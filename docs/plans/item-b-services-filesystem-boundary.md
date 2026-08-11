@@ -782,6 +782,15 @@ The contract slice passes the strict build, 22 host tests, all five fuzz domains
 57/60/64 QEMU checks at 1/4/8 vCPUs including an EL0 fail-closed syscall probe,
 and reproducibility across 92 artifacts.
 
+Implementation progress: the allocation-free production spawn-spec decoder in
+`core/service_format.c` now rejects noncanonical regions, malformed argv,
+duplicate or invalid bootstrap names, unknown rights/flags, invalid copy/move
+modes, reserved data, and generation zero before state mutation. It is shared by
+the kernel, a native test, and an eighth 5,000-input fuzz domain. The strict build,
+all 25 host tests, full 58/61/65 QEMU checks at 1/4/8 vCPUs, and reproducibility
+across 95 artifacts pass. Process/domain objects, atomic publication, startup
+mapping, and service ports remain open, so this is not B1 closure.
+
 1. Add stable `Process` and `ServiceDomain` objects, exact domain teardown, exit
    events, domain quotas, and capability-authorized signal/inspect/wait.
 2. Add `ProcessFactory` and atomic spawn-from-executable-capability with named

@@ -551,6 +551,15 @@ Progress:
   1/4/8 vCPUs plus a second 65-check 8-vCPU run, and reproducibility across 95
   artifacts. This is contract, parser, baseline, and regression evidence only;
   B1 production service objects and every EL0 migration remain open.
+- B1 implementation has begun with an allocation-free production spawn-spec
+  decoder shared by kernel, host, and sanitizer fuzz paths. It fail-closes
+  noncanonical regions, malformed argv, duplicate/invalid bootstrap names,
+  unknown rights/flags, invalid copy/move modes, reserved data, and generation
+  zero before publication. The slice passes the strict build, all 25 host tests,
+  eight 5,000-input fuzz domains, full 58/61/65 QEMU checks at 1/4/8 vCPUs, and
+  reproducibility across 95 artifacts. This is parser and regression evidence;
+  B1 process/domain objects, atomic spawn, startup mapping, and stable service
+  ports remain open.
 
 Item B remains open. Its B6 acceptance gate provides the EL0 filesystem/pager
 entry boundary required by Item C C6.
@@ -620,16 +629,16 @@ Progress:
 - Two isolated builds produce identical SHA-256 digests for all 95 shipped
   kernel, application, runtime, and filesystem artifacts. Kernel ELF load
   segments are independently checked as RX, R, and RW.
-- All 24 host suites pass. Sanitizer-backed libFuzzer harnesses seven domains for
-  5,000 ELF, DTB, filesystem, init-manifest, boot-bundle, filesystem-service, and
-  network-protocol inputs without a finding.
+- All 25 host suites pass. Sanitizer-backed libFuzzer harnesses eight domains for
+  5,000 ELF, DTB, filesystem, init-manifest, boot-bundle, filesystem-service,
+  service-format, and network-protocol inputs without a finding.
 - Full QEMU runs pass 58 checks at 1 vCPU, 61 at 4 vCPUs, and 65 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
   hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
   close-on-exec commit/rollback behavior, the Item B baseline, and SMP stress.
-  Two consecutive full
-  8-vCPU runs pass on the C5 implementation; the earlier C4 lifecycle handoff
+  Two consecutive full 8-vCPU runs pass on the C5 implementation; the earlier
+  C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
   passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.
   Test media remain byte-identical because each QEMU session uses private
