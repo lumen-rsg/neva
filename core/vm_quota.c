@@ -28,8 +28,9 @@ static int area_counts_commit(const VmAreaSpec* spec) {
         || (spec->max_prot & VM_PROT_WRITE) == 0) {
         return 0;
     }
-    return spec->kind == VM_AREA_ANONYMOUS || spec->kind == VM_AREA_HEAP
-        || spec->kind == VM_AREA_STACK;
+    return spec->kind == VM_AREA_ANONYMOUS || spec->kind == VM_AREA_IMAGE
+        || spec->kind == VM_AREA_HEAP || spec->kind == VM_AREA_STACK
+        || spec->kind == VM_AREA_PAGER;
 }
 
 static int area_counts_shared(VmAreaKind kind) {
@@ -232,5 +233,44 @@ void vm_quota_dematerialize(VmAddressState* state,
             < state->quota.committed_private_pages) {
         state->quota.lazy_committed_pages++;
         restore_global_commit(1);
+    }
+}
+
+NevaStatus vm_quota_transfer_to_cow(VmAddressState* state,
+                                    uintptr_t virtual_address) {
+    if (!state) return NEVA_STATUS_INVALID_ARGUMENT;
+    const VmArea* area = vm_area_find(&state->areas, virtual_address);
+    if (!area) return NEVA_STATUS_NOT_FOUND;
+    VmAreaSpec spec = {
+        .start = area->start,
+        .end = area->end,
+        .max_prot = area->max_prot,
+        .map_flags = area->map_flags,
+        .kind = area->kind,
+    };
+    if (!area_counts_commit(&spec)) return NEVA_STATUS_OK;
+    if (state->quota.lazy_committed_pages == 0) {
+        return NEVA_STATUS_FAULT;
+    }
+    state->quota.lazy_committed_pages--;
+    return NEVA_STATUS_OK;
+}
+
+void vm_quota_restore_from_cow(VmAddressState* state,
+                               uintptr_t virtual_address) {
+    if (!state) return;
+    const VmArea* area = vm_area_find(&state->areas, virtual_address);
+    if (!area) return;
+    VmAreaSpec spec = {
+        .start = area->start,
+        .end = area->end,
+        .max_prot = area->max_prot,
+        .map_flags = area->map_flags,
+        .kind = area->kind,
+    };
+    if (area_counts_commit(&spec)
+        && state->quota.lazy_committed_pages
+            < state->quota.committed_private_pages) {
+        state->quota.lazy_committed_pages++;
     }
 }

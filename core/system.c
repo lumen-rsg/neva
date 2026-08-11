@@ -13,6 +13,7 @@
 #include "process_authority.h"
 #include "input.h"
 #include "vm_failure.h"
+#include "mmu.h"
 #include <stdint.h>
 
 // Process info entry: 24 bytes
@@ -42,6 +43,11 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
     if (msg->method == SYSTEM_RPC_VM_FAILURE_STATE) {
         if (!msg->caller) return (uint64_t)-1;
         return vm_failure_test_remaining(msg->caller->id);
+    }
+    if (msg->method == SYSTEM_RPC_VM_PAGE_STATE) {
+        if (!msg->caller || !msg->caller->address_space) return 0;
+        return mmu_user_page_state(msg->caller->address_space,
+                                   (uintptr_t)msg->arg0);
     }
 #endif
     if (msg->method == SYSTEM_RPC_GET_CPU_ID) {

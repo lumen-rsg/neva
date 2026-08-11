@@ -18,6 +18,15 @@ static int wait_for_baseline(const uint64_t baseline[4]) {
             return 0;
         }
     }
+    neva_print("DEMAND_PAGING_TEST: baseline heap/free ");
+    neva_print_int(baseline[0]);
+    neva_print("/");
+    neva_print_int(baseline[2]);
+    neva_print(" current ");
+    neva_print_int(current[0]);
+    neva_print("/");
+    neva_print_int(current[2]);
+    neva_println("");
     return -1;
 }
 

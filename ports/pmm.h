@@ -49,6 +49,19 @@ void pmm_free_pages(uintptr_t paddr, int order);
 // free, interior, and wrong-order addresses.
 int pmm_frame_acquire(uintptr_t paddr);
 int pmm_frame_release(uintptr_t paddr);
+// Add/remove private fork mappings while transferring one already-reserved
+// commit credit for every potentially writable shared frame.
+int pmm_frame_share(uintptr_t paddr, int committed_private);
+void pmm_frame_share_rollback(uintptr_t paddr, int committed_private);
+int pmm_frame_mapping_release(uintptr_t paddr);
+
+// Serialize COW resolution per shared frame without holding the PMM lock while
+// copying. Claim adds a temporary frame reference and consumes one frame-owned
+// commit credit. Commit materializes that credit; abort restores or releases it
+// according to the remaining mapping count.
+int pmm_cow_claim(uintptr_t paddr);
+void pmm_cow_claim_commit(uintptr_t paddr);
+void pmm_cow_claim_abort(uintptr_t paddr);
 int pmm_frame_pin(uintptr_t paddr);
 int pmm_frame_unpin(uintptr_t paddr);
 int pmm_frame_set_kind(uintptr_t paddr, PmmFrameKind kind);

@@ -149,8 +149,9 @@ NevaStatus mmu_destroy_address_space(AddressSpace* as);
 // Clear all EL0 mappings, release private frames, and free unshared page tables.
 void mmu_destroy_user_mapping(AddressSpace* as);
 
-// Copy all user-mapped pages from parent to child (eager fork).
-// Child must already have kernel mappings. Returns 0 on success, -1 on OOM.
+// Clone inheritable user mappings with copy-on-write private pages. The child
+// must already have kernel mappings. Preparation failure leaves parent leaf
+// descriptors unchanged and returns -1.
 int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent);
 
 // Map a single page: virtual → physical with given flags. EL0 callers must
@@ -160,6 +161,21 @@ int mmu_map_page(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr, uint64_t fl
 
 // Remap a single page under the same VM-lock/VMA precondition.
 int mmu_remap_page(AddressSpace* as, uintptr_t vaddr, uint64_t flags);
+
+// Derive private leaf permissions from VMA protection and the frame's current
+// sharing state. A writable mapping stays read-only+COW while another frame
+// reference exists.
+uint64_t mmu_private_page_flags(uintptr_t paddr, VmProt prot);
+
+// Inspect and resolve a private COW leaf while the address-space VM lock is
+// held. A zero replacement restores write access to a sole-owned frame; a
+// nonzero replacement transfers that new frame into the mapping and releases
+// the mapping reference to the expected old frame.
+int mmu_get_cow_page(AddressSpace* as, uintptr_t vaddr,
+                     uintptr_t* out_paddr);
+int mmu_resolve_cow_page(AddressSpace* as, uintptr_t vaddr,
+                         uintptr_t expected_paddr,
+                         uintptr_t replacement_paddr);
 
 // Unmap a single page and release its mapping-held ownership reference. Typed
 // callers update the covering VMA in the same VM-lock transaction. Returns the
@@ -192,6 +208,9 @@ int mmu_translate_user(AddressSpace* as, uintptr_t vaddr, int write_access,
 
 // Return 1 only when vaddr resolves to an EL0-accessible executable page.
 int mmu_user_executable(AddressSpace* as, uintptr_t vaddr);
+
+// Return only non-address leaf state for diagnostics and invariant tests.
+uint64_t mmu_user_page_state(AddressSpace* as, uintptr_t vaddr);
 
 // Map a range of pages (convenience wrapper)
 int mmu_map_range(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr,

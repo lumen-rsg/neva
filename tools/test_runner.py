@@ -174,6 +174,14 @@ TESTS = [
     # system-reserve boundaries fail closed, and lazy user copies prevalidate.
     ('test_demand_paging', [b'DEMAND_PAGING_TEST: PASS'], 'demand_paging'),
 
+    # C3: fork shares hundreds of resident pages, resolves concurrent private
+    # writes one page at a time, preserves RX image pages, and survives exec plus
+    # both child-first and parent-first teardown.
+    ('test_cow_fork', [b'COW_FORK_TEST: SHARE PASS',
+                       b'COW_FORK_TEST: RACE PASS',
+                       b'COW_FORK_TEST: ORPHAN PASS', b'COW_FORK_TEST: PASS'],
+     'cow_fork'),
+
     # P0.3: externally owned pages and IPC receive windows have exact lifetime.
     ('test_page_ownership', [b'PAGE_OWNERSHIP_TEST: PASS'], 'page_ownership'),
 

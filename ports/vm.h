@@ -173,6 +173,12 @@ NevaStatus vm_quota_pin_acquire(VmAddressState* state, uint64_t pages);
 void vm_quota_pin_release(VmAddressState* state, uint64_t pages);
 void vm_quota_materialize(VmAddressState* state, uintptr_t virtual_address);
 void vm_quota_dematerialize(VmAddressState* state, uintptr_t virtual_address);
+// Transfer one lazy private commitment into frame-owned COW credit. This does
+// not alter the global committed-page pool.
+NevaStatus vm_quota_transfer_to_cow(VmAddressState* state,
+                                    uintptr_t virtual_address);
+void vm_quota_restore_from_cow(VmAddressState* state,
+                               uintptr_t virtual_address);
 
 void vm_area_map_init(VmAreaMap* map);
 void vm_area_map_destroy(VmAreaMap* map);

@@ -6,10 +6,12 @@ typedef enum {
     VM_FAILURE_METADATA = 1,
     VM_FAILURE_DATA_PAGE,
     VM_FAILURE_PAGE_TABLE,
+    VM_FAILURE_FRAME_REFERENCE,
 } VmFailureKind;
 
 #define SYSTEM_RPC_VM_FAILURE_ARM   0xF100U
 #define SYSTEM_RPC_VM_FAILURE_STATE 0xF101U
+#define SYSTEM_RPC_VM_PAGE_STATE    0xF102U
 
 #ifdef NEVA_VM_FAILURE_TEST
 int vm_failure_test_arm(uint32_t pid, VmFailureKind kind,

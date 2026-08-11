@@ -4,11 +4,6 @@
 #include "pmm.h"
 #include "vm.h"
 
-static uint64_t anonymous_pte_flags(VmProt prot) {
-    return (prot & VM_PROT_WRITE) != 0
-        ? PTE_USER_PRIVATE_RW : PTE_USER_PRIVATE_RO;
-}
-
 int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
                     VmProt prot, uint32_t map_flags, uint32_t object_handle,
                     uint64_t offset) {
@@ -82,7 +77,7 @@ NevaStatus sys_vm_munmap(NevaThread* current, uintptr_t address, size_t length) 
             if (physical != 0) {
                 vm_quota_dematerialize(&as->vm, va);
                 vm_quota_resident_release(&as->vm);
-                pmm_free_page(physical);
+                (void)pmm_frame_mapping_release(physical);
             } else {
                 (void)mmu_unmap_page(as, va);
             }
@@ -154,10 +149,12 @@ NevaStatus sys_vm_mprotect(NevaThread* current, uintptr_t address,
             (void)vm_retained_publish(&as->vm, &retained, va, physical);
         } else if (hidden != 0) {
             (void)mmu_restore_private_page(as, va, hidden,
-                                           anonymous_pte_flags(prot));
+                                           mmu_private_page_flags(hidden,
+                                                                  prot));
             (void)vm_retained_take(&as->vm, va);
         } else if (visible != 0) {
-            (void)mmu_remap_page(as, va, anonymous_pte_flags(prot));
+            (void)mmu_remap_page(as, va,
+                                 mmu_private_page_flags(visible, prot));
         }
     }
     vm_retained_cancel(&retained);
@@ -214,7 +211,7 @@ uint64_t sys_vm_sbrk(NevaThread* current, int64_t increment) {
             if (physical != 0) {
                 vm_quota_dematerialize(&as->vm, va);
                 vm_quota_resident_release(&as->vm);
-                pmm_free_page(physical);
+                (void)pmm_frame_mapping_release(physical);
             } else {
                 (void)mmu_unmap_page(as, va);
             }

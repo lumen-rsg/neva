@@ -820,7 +820,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     break;
                 }
 
-                // Eager-copy user pages
+                // Transactionally share inheritable private pages with COW.
                 if (mmu_fork_user_mapping(child_as, parent->address_space) < 0) {
                     destroy_process_address_space(child_as);
                     kfree(child);
@@ -1658,9 +1658,9 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             uint64_t far;
             __asm__ volatile("mrs %0, far_el1" : "=r"(far));
             uint32_t fault_status = (uint32_t)(esr & 0x3FU);
-            int translation_or_access = (fault_status >= 0x04U
-                                         && fault_status <= 0x0BU);
-            if (translation_or_access) {
+            int translation_access_or_permission = (fault_status >= 0x04U
+                                                     && fault_status <= 0x0FU);
+            if (translation_access_or_permission) {
                 VmAccessType access = exception_class == 0x20
                     ? VM_ACCESS_EXECUTE
                     : ((esr & (1ULL << 6)) != 0

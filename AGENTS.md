@@ -130,7 +130,7 @@ Every kernel object follows this pattern:
 | SIGACTION | 14 | Register signal handler (x0=sig, x1=handler, returns old handler) |
 | SIGRETURN | 15 | Return from signal handler (restores saved trap frame) |
 | KILL | 16 | Send signal to process (x0=pid, x1=sig) |
-| FORK | 17 | Fork process (eager copy) |
+| FORK | 17 | Fork process (copy-on-write private mappings) |
 | EXEC | 18 | Replace process image |
 | IPC_ASYNC_CALL | 19 | Non-blocking send through an endpoint capability (returns slot_id 0-3) |
 | IPC_WAIT | 20 | Wait for async IPC reply (x0=slot or -1) |
@@ -290,8 +290,10 @@ per-interface, defined as typed enums in port headers. Userspace mirrors these a
 - Every EL0 PTE must carry one `PTE_BACKING_*` kind. Address spaces own and
   release only `PTE_BACKING_PRIVATE` frames; SHM objects, IPC senders, and
   devices retain ownership of their mappings.
-- Fork eagerly copies private EL0 mappings and omits externally backed SHM,
-  IPC, and device windows; those subsystems must reconstruct mappings explicitly.
+- Fork clones inheritable VMAs, shares private frames with read-only COW PTEs,
+  and omits externally backed SHM, IPC, and device windows; those subsystems
+  must reconstruct mappings explicitly. COW faults use frame-owned commit
+  credit and a per-frame claim so concurrent writers allocate at most one copy.
 - The ELF loader accepts static AArch64 `ET_EXEC` images at zero load bias.
   It validates the complete image before mapping, requires W^X segments and an
   executable entry point, confines load pages below `USER_SHM_BASE`, and rolls

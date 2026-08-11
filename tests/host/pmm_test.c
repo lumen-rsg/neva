@@ -214,6 +214,47 @@ int main(void) {
         return fail("commit pool cleanup");
     }
 
+    size_t cow_free = pmm_free_count();
+    uintptr_t cow_source = pmm_alloc_page();
+    if (cow_source == 0 || pmm_commit_reserve(1) < 0
+        || pmm_frame_share(cow_source, 1) < 0
+        || pmm_frame_refcount(cow_source) != 2
+        || pmm_commit_reserved_count() != 1
+        || pmm_cow_claim(cow_source) != 0
+        || pmm_cow_claim(cow_source) != 1
+        || pmm_frame_refcount(cow_source) != 3) {
+        return fail("COW frame claim");
+    }
+    uintptr_t cow_replacement = pmm_alloc_committed_page();
+    if (cow_replacement == 0
+        || pmm_frame_mapping_release(cow_source) < 0) {
+        return fail("COW replacement allocation");
+    }
+    pmm_cow_claim_commit(cow_source);
+    if (pmm_frame_refcount(cow_source) != 1
+        || pmm_commit_reserved_count() != 0
+        || pmm_frame_mapping_release(cow_source) < 0
+        || pmm_frame_mapping_release(cow_replacement) < 0
+        || pmm_free_count() != cow_free || pmm_check_invariants() < 0) {
+        return fail("COW claim commit");
+    }
+
+    cow_source = pmm_alloc_page();
+    if (cow_source == 0 || pmm_commit_reserve(1) < 0
+        || pmm_frame_share(cow_source, 1) < 0
+        || pmm_cow_claim(cow_source) != 0) {
+        return fail("COW abort setup");
+    }
+    pmm_cow_claim_abort(cow_source);
+    if (pmm_frame_refcount(cow_source) != 2
+        || pmm_commit_reserved_count() != 1
+        || pmm_frame_mapping_release(cow_source) < 0
+        || pmm_commit_reserved_count() != 0
+        || pmm_frame_mapping_release(cow_source) < 0
+        || pmm_free_count() != cow_free || pmm_check_invariants() < 0) {
+        return fail("COW claim abort");
+    }
+
     pmm_enable_smp();
     pthread_t threads[STRESS_THREADS];
     ThreadStress thread_stress[STRESS_THREADS];

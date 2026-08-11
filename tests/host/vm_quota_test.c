@@ -70,6 +70,22 @@ int main(void) {
                      "reserved virtual-page boundary");
     vm_area_map_destroy(&reserved_state.areas);
 
+    VmAddressState cow_state;
+    vm_address_state_init(&cow_state);
+    VmAreaSpec cow_area = private_area(
+        USER_MMAP_BASE, 2, VM_PROT_READ | VM_PROT_WRITE, 9);
+    failed += expect(vm_area_insert(&cow_state.areas, &cow_area)
+                         == NEVA_STATUS_OK
+                     && cow_state.quota.lazy_committed_pages == 2
+                     && vm_quota_transfer_to_cow(
+                         &cow_state, USER_MMAP_BASE) == NEVA_STATUS_OK
+                     && cow_state.quota.lazy_committed_pages == 1,
+                     "COW credit transfer");
+    vm_quota_restore_from_cow(&cow_state, USER_MMAP_BASE);
+    failed += expect(cow_state.quota.lazy_committed_pages == 2,
+                     "COW credit rollback");
+    vm_area_map_destroy(&cow_state.areas);
+
     VmAddressState shared_state;
     vm_address_state_init(&shared_state);
     VmAreaSpec shared = {

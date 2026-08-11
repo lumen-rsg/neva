@@ -15,6 +15,14 @@ static void zero_page(uintptr_t physical) {
     }
 }
 
+static void copy_page(uintptr_t destination, uintptr_t source) {
+    const uint64_t* source_words = (const uint64_t*)source;
+    uint64_t* destination_words = (uint64_t*)destination;
+    for (size_t i = 0; i < USER_PAGE_SIZE / sizeof(uint64_t); i++) {
+        destination_words[i] = source_words[i];
+    }
+}
+
 static int area_allows(const VmArea* area, VmAccessType access) {
     if (!area || area->kind == VM_AREA_GUARD || area->prot == VM_PROT_NONE) {
         return 0;
@@ -55,7 +63,83 @@ VmFaultResult vm_fault_resolve(AddressSpace* as, uintptr_t address,
     uint64_t claim_id = 0;
     uint64_t irq_state = vm_address_lock(&as->vm);
     const VmArea* area = vm_area_find(&as->vm.areas, address);
-    if (!area_allows(area, access) || !area_is_lazy_private(area)
+    if (!area_allows(area, access)) {
+        vm_address_unlock(&as->vm, irq_state);
+        vm_address_unpin(&as->vm);
+        return VM_FAULT_INVALID;
+    }
+
+    uintptr_t cow_source = 0;
+    if (access == VM_ACCESS_WRITE
+        && mmu_get_cow_page(as, virtual_page, &cow_source) == 0) {
+        if (pmm_frame_refcount(cow_source) == 1) {
+            int resolved = mmu_resolve_cow_page(
+                as, virtual_page, cow_source, 0) == 0;
+            vm_address_unlock(&as->vm, irq_state);
+            vm_address_unpin(&as->vm);
+            return resolved ? VM_FAULT_RESOLVED : VM_FAULT_INVALID;
+        }
+
+        NevaStatus claim_status = vm_fault_page_claim(
+            &as->vm, virtual_page, &claim_id);
+        if (claim_status != NEVA_STATUS_OK) {
+            vm_address_unlock(&as->vm, irq_state);
+            vm_address_unpin(&as->vm);
+            return claim_status == NEVA_STATUS_BUSY
+                ? VM_FAULT_RETRY : VM_FAULT_NO_MEMORY;
+        }
+        int cow_claim = pmm_cow_claim(cow_source);
+        if (cow_claim != 0) {
+            (void)vm_fault_page_release(&as->vm, virtual_page, claim_id);
+            if (cow_claim < 0 && pmm_frame_refcount(cow_source) == 1) {
+                uintptr_t current_source = 0;
+                int resolved = mmu_get_cow_page(
+                    as, virtual_page, &current_source) == 0
+                    && current_source == cow_source
+                    && mmu_resolve_cow_page(
+                        as, virtual_page, cow_source, 0) == 0;
+                vm_address_unlock(&as->vm, irq_state);
+                vm_address_unpin(&as->vm);
+                return resolved ? VM_FAULT_RESOLVED : VM_FAULT_INVALID;
+            }
+            vm_address_unlock(&as->vm, irq_state);
+            vm_address_unpin(&as->vm);
+            return cow_claim > 0 ? VM_FAULT_RETRY : VM_FAULT_NO_MEMORY;
+        }
+        vm_address_unlock(&as->vm, irq_state);
+
+        uintptr_t replacement = vm_failure_test_should_fail(
+            VM_FAILURE_DATA_PAGE) ? 0 : pmm_alloc_committed_page();
+        if (replacement != 0) copy_page(replacement, cow_source);
+
+        irq_state = vm_address_lock(&as->vm);
+        area = vm_area_find(&as->vm.areas, address);
+        int claim_owned = vm_fault_page_release(
+            &as->vm, virtual_page, claim_id);
+        uintptr_t current_source = 0;
+        int still_valid = claim_owned && area_allows(area, VM_ACCESS_WRITE)
+            && mmu_get_cow_page(as, virtual_page, &current_source) == 0
+            && current_source == cow_source;
+        VmFaultResult result = VM_FAULT_INVALID;
+        if (still_valid && replacement == 0) {
+            pmm_cow_claim_abort(cow_source);
+            result = VM_FAULT_NO_MEMORY;
+        } else if (still_valid
+                   && mmu_resolve_cow_page(as, virtual_page, cow_source,
+                                           replacement) == 0) {
+            replacement = 0;
+            pmm_cow_claim_commit(cow_source);
+            result = VM_FAULT_RESOLVED;
+        } else {
+            pmm_cow_claim_abort(cow_source);
+        }
+        vm_address_unlock(&as->vm, irq_state);
+        vm_address_unpin(&as->vm);
+        if (replacement != 0) pmm_free_page(replacement);
+        return result;
+    }
+
+    if (!area_is_lazy_private(area)
         || mmu_get_physical(as, virtual_page) != 0
         || vm_retained_find(&as->vm, virtual_page) != 0) {
         vm_address_unlock(&as->vm, irq_state);

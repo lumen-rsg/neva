@@ -1,5 +1,5 @@
 //
-// C1 test-kernel matrix for transactional allocation-failure rollback.
+// VM test-kernel matrix for transactional allocation-failure rollback.
 //
 
 #include "libneva.h"
@@ -7,8 +7,10 @@
 #define VM_FAILURE_METADATA   1U
 #define VM_FAILURE_DATA_PAGE  2U
 #define VM_FAILURE_PAGE_TABLE 3U
+#define VM_FAILURE_FRAME_REFERENCE 4U
 #define SYSTEM_RPC_VM_FAILURE_ARM   0xF100U
 #define SYSTEM_RPC_VM_FAILURE_STATE 0xF101U
+#define SYSTEM_RPC_VM_PAGE_STATE    0xF102U
 
 #define TEST_BASE (USER_MMAP_BASE + 0x02000000ULL)
 #define TWO_MIB   0x00200000ULL
@@ -31,6 +33,10 @@ static int arm_failure(uint32_t kind, uint32_t fail_on_match) {
 
 static int failure_consumed(void) {
     return sys_rpc(3, SYSTEM_RPC_VM_FAILURE_STATE, 0, 0) == 0 ? 0 : -1;
+}
+
+static uint64_t page_state(uintptr_t address) {
+    return sys_rpc(3, SYSTEM_RPC_VM_PAGE_STATE, address, 0);
 }
 
 static volatile uint32_t g_sigbus_count;
@@ -234,6 +240,63 @@ static void test_shm_failures(void) {
     }
 }
 
+static void test_cow_failures(void) {
+    uintptr_t address = TEST_BASE + 0x01400000ULL;
+    uint64_t initial[4] = { 0, 0, 0, 0 };
+    if (read_memory_info(initial) < 0) fail("COW baseline");
+    uint8_t* mapping = fixed_map(address, 4 * USER_PAGE_SIZE);
+    if ((uintptr_t)mapping != address) fail("COW setup");
+    for (size_t page = 0; page < 4; page++) {
+        mapping[page * USER_PAGE_SIZE] = (uint8_t)(0x90U + page);
+    }
+
+    uint64_t before[4] = { 0, 0, 0, 0 };
+    uint64_t parent_state = page_state(address);
+    const uint32_t fork_failures[] = {
+        VM_FAILURE_METADATA,
+        VM_FAILURE_PAGE_TABLE,
+        VM_FAILURE_FRAME_REFERENCE,
+    };
+    const uint32_t fail_matches[] = { 1U, 1U, 2U };
+    if (read_memory_info(before) < 0 || parent_state == 0) {
+        fail("fork rollback baseline");
+    }
+    for (size_t i = 0; i < sizeof(fork_failures) / sizeof(fork_failures[0]);
+         i++) {
+        if (arm_failure(fork_failures[i], fail_matches[i]) < 0
+            || sys_fork() != -1 || failure_consumed() < 0
+            || !memory_unchanged(before) || page_state(address) != parent_state) {
+            fail("fork preparation rollback");
+        }
+    }
+    for (size_t page = 0; page < 4; page++) {
+        uint8_t expected = (uint8_t)(0x90U + page);
+        if (mapping[page * USER_PAGE_SIZE] != expected) {
+            fail("fork parent PTE rollback");
+        }
+        mapping[page * USER_PAGE_SIZE] = (uint8_t)(expected + 0x10U);
+    }
+
+    int64_t child = sys_fork();
+    if (child == 0) {
+        g_sigbus_count = 0;
+        if (arm_failure(VM_FAILURE_DATA_PAGE, 1) < 0) sys_exit(6);
+        mapping[0] = 0xE0U;
+        if (g_sigbus_count != 1 || failure_consumed() < 0
+            || mapping[0] != 0xA0U) {
+            sys_exit(6);
+        }
+        mapping[0] = 0xE1U;
+        sys_exit(mapping[0] == 0xE1U ? 0 : 6);
+    }
+    if (child < 0 || sys_wait((uint32_t)child) != 0
+        || mapping[0] != 0xA0U
+        || sys_munmap(mapping, 4 * USER_PAGE_SIZE) != NEVA_STATUS_OK
+        || !memory_unchanged(initial)) {
+        fail("COW allocation rollback");
+    }
+}
+
 static void warm_allocator(void) {
     uint8_t* mapping = fixed_map(TEST_BASE, USER_PAGE_SIZE);
     if ((uintptr_t)mapping != TEST_BASE
@@ -250,6 +313,9 @@ static void warm_allocator(void) {
 }
 
 static void run_failure_matrix(void) {
+    // Materialize this writable-image page before any exact PMM baselines. The
+    // failure matrix itself is a fork child, so its first write is a COW fault.
+    g_sigbus_count = 0;
     uint64_t baseline[4] = { 0, 0, 0, 0 };
     if (read_memory_info(baseline) < 0) fail("live baseline");
     sys_sigaction(SIGBUS, sigbus_handler);
@@ -257,6 +323,7 @@ static void run_failure_matrix(void) {
     test_range_metadata_failures();
     test_sbrk_failures();
     test_shm_failures();
+    test_cow_failures();
     if (!memory_unchanged(baseline)) fail("live final accounting");
     sys_exit(0);
 }
