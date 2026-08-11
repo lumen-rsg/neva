@@ -21,9 +21,8 @@ through 54 currently reach the unknown-syscall path and return
 published yet. ABI conformance tests are therefore contract evidence, not B1
 runtime evidence.
 
-This document does not freeze filesystem-provider, namespace, or pager
-protocols. Those remain B0 work and require separate versioned contracts before
-their implementation milestones. Device/DMA and block transport are frozen in
+Filesystem-provider, namespace, and pager-entry protocols are frozen separately
+in `item-b-filesystem-pager-abi.md`. Device/DMA and block transport are frozen in
 `item-b-device-block-abi.md`; the bundle format and authentication boundary are
 frozen in `item-b-boot-bundle-abi.md`.
 

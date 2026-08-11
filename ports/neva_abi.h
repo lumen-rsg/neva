@@ -135,6 +135,12 @@ typedef enum {
 #define NEVA_OBJECT_TYPE_MMIO_REGION 26U
 #define NEVA_OBJECT_TYPE_DMA_DOMAIN 27U
 #define NEVA_OBJECT_TYPE_DMA_BUFFER 28U
+#define NEVA_OBJECT_TYPE_NAMESPACE_VIEW 29U
+#define NEVA_OBJECT_TYPE_DIRECTORY 30U
+#define NEVA_OBJECT_TYPE_REMOTE_FILE 31U
+#define NEVA_OBJECT_TYPE_FILE_DESCRIPTION 32U
+#define NEVA_OBJECT_TYPE_MOUNT_PROVIDER 33U
+#define NEVA_OBJECT_TYPE_PAGER_FILE 34U
 
 #define USER_PAGE_SIZE           0x00001000ULL
 #define USER_CODE_BASE           0x00010000ULL
@@ -219,3 +225,6 @@ _Static_assert(NEVA_OBJECT_TYPE_PROCESS == 16U
 _Static_assert(NEVA_OBJECT_TYPE_DEVICE_CATALOG == 23U
                && NEVA_OBJECT_TYPE_DMA_BUFFER == 28U,
                "Item B device object type allocation changed");
+_Static_assert(NEVA_OBJECT_TYPE_NAMESPACE_VIEW == 29U
+               && NEVA_OBJECT_TYPE_PAGER_FILE == 34U,
+               "Item B filesystem object type allocation changed");

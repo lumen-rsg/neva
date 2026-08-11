@@ -39,6 +39,8 @@
 #define SYSTEM_RPC_INPUT_STATS 5  // arg0 = uint64_t[8] out -> pointer-free input counters
 #define SYSTEM_INPUT_STATS_WORDS 8
 #define SYSTEM_RPC_RANDOM      6  // returns prng_next()
+#define SYSTEM_RPC_COUNTER_FREQUENCY 7 // returns architectural counter Hz
+#define SYSTEM_RPC_COUNTER_TICKS 8 // returns monotonic architectural ticks
 
 // Framebuffer device RPC methods (ports/fb.h)
 #define FB_RPC_GET_INFO  1   // returns (width << 32) | height

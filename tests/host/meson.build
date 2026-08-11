@@ -27,6 +27,23 @@ item_b_abi_test = executable(
 )
 test('item-b-abi', item_b_abi_test, suite: 'host')
 
+filesystem_service_format_test = executable(
+    'filesystem_service_format_test',
+    files(
+        '../../core/filesystem_service_format.c',
+        'filesystem_service_format_test.c',
+    ),
+    native: true,
+    c_args: host_test_args,
+    include_directories: host_include_dirs,
+    install: false,
+)
+test(
+    'filesystem-service-format',
+    filesystem_service_format_test,
+    suite: 'host',
+)
+
 boot_bundle_test = executable(
     'boot_bundle_test',
     files('../../core/boot_bundle_format.c', 'boot_bundle_test.c'),

@@ -187,6 +187,10 @@ TESTS = [
     # all resolve through one scheduler wait record.
     ('test_events_wait', [b'EVENT_WAIT_TEST: PASS'], 'events_blocking_wait'),
     ('test_service_abi', [b'SERVICE_ABI_TEST: PASS'], 'service_abi_fail_closed'),
+    ('test_item_b_baseline', [b'ITEM_B_BASELINE: ipc_roundtrip_median_ticks=',
+                              b'ITEM_B_BASELINE: storage_1m_write_ticks=',
+                              b'ITEM_B_BASELINE: PASS'],
+     'item_b_performance_baseline'),
 
     # P0.3: externally owned pages and IPC receive windows have exact lifetime.
     ('test_page_ownership', [b'PAGE_OWNERSHIP_TEST: PASS'], 'page_ownership'),
@@ -441,6 +445,11 @@ def run_tests():
 
         if all_pass:
             print(f"  [PASS] {test_name}")
+            if test_name == 'item_b_performance_baseline':
+                decoded = cmd_output.decode('utf-8', errors='replace')
+                for line in decoded.splitlines():
+                    if line.startswith('ITEM_B_BASELINE:') and 'PASS' not in line:
+                        print(f"         {line}")
             passed += 1
             results.append((test_name, True, ""))
         else:

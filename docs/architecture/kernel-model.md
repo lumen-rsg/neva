@@ -91,10 +91,17 @@ batching, and shared-memory optimizations. The exception must be narrowly scoped
 must document the added trusted code and failure blast radius, and changes the
 kernel classification if it introduces service policy into EL1.
 
-## TODO: grounded performance model
+## Grounded performance model
 
-Create a reproducible IPC and service-boundary performance model before moving
-the block and filesystem stacks:
+Item B B0 establishes `test_item_b_baseline` as the reproducible pre-migration
+QEMU workload and fixes the evidence contract in
+`docs/architecture/item-b-filesystem-pager-abi.md`. It measures the current short
+endpoint round trip and a complete 1 MiB create/write/read/unlink storage flow.
+B1 adds controlled same/cross-core and contention placement; B4/B5 rerun the same
+storage workload through the EL0 service path; B7 adds network and compositor
+consumer workloads.
+
+Every migration report must:
 
 - measure short call/reply and one-way notification cost in counter ticks;
 - measure same-core, cross-core, uncontended, and contended paths;
@@ -106,5 +113,6 @@ the block and filesystem stacks:
 - record explicit performance budgets and the evidence required for an EL1
   exception.
 
-This TODO does not defer the kernel-model decision. It grounds implementation and
-exception decisions within the accepted microkernel architecture.
+The initial figures are QEMU-relative and do not support physical ARM64 claims.
+The performance model grounds implementation and exception decisions without
+deferring the accepted microkernel boundary.

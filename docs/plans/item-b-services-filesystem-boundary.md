@@ -1,8 +1,7 @@
 # Audit Item B: Isolated Services and Filesystem Boundary
 
-Status: implementation active as of 2026-08-11; initd foundation and the service,
-device/block, and boot-bundle B0 contracts are frozen; Item B remains open and B0
-continues
+Status: implementation active as of 2026-08-11; B0 contracts and baselines are
+closed, B1 is next, and Item B remains open
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
 
@@ -729,7 +728,7 @@ device/filesystem authority in init.
 
 ### B0: Freeze protocols, limits, and threat model
 
-Status: active. `docs/architecture/item-b-init-contracts.md` freezes the initd v1
+Status: complete 2026-08-11. `docs/architecture/item-b-init-contracts.md` freezes the initd v1
 manifest, dependency-transaction, generation, readiness, watchdog, restart,
 backoff, and rate-limit semantics. The shared freestanding implementation,
 host-side compiler, native tests, and sanitizer fuzz target live under
@@ -740,9 +739,18 @@ object interface allocations. `docs/architecture/item-b-device-block-abi.md`
 freezes typed DeviceCatalog/Device/IRQ/MMIO/DMA resources and the bounded remote
 BlockVolume/BlockQueue transport. `docs/architecture/item-b-boot-bundle-abi.md`
 freezes the canonical immutable bundle, artifact identity, embedded/external
-trust split, Ed25519 transcript, and rollback boundary. Filesystem, namespace,
-mount-provider, and pager wire protocols and performance baselines remain
-unfrozen B0 work.
+trust split, Ed25519 transcript, and rollback boundary.
+`docs/architecture/item-b-filesystem-pager-abi.md` freezes the remaining
+filesystem, namespace, mount-provider, stable-identity, authenticated-subject,
+restart, ownership, lock-order, and pager-entry boundary. Its production decoder
+is shared with host/fuzz tests, and the 1/4/8-vCPU QEMU-relative IPC/storage
+baseline is recorded there.
+
+Closing evidence: the strict build and all 24 host tests pass; seven sanitizer
+fuzz domains pass 5,000 inputs each; full QEMU regression passes 58/61/65 checks
+at 1/4/8 vCPUs plus a second 65-check 8-vCPU run; and two isolated builds match
+across 95 shipped artifacts. This closes the design/format gate only. No B1
+runtime service object or EL0 filesystem path exists yet.
 
 1. Create a normative Item B contract document with append-only ABI allocations
    for process, service-domain, service-port, remote-object, device, block,

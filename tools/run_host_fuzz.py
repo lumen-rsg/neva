@@ -42,6 +42,10 @@ TARGETS = {
         "core/boot_bundle_format.c",
         "tests/fuzz/boot_bundle_fuzz.c",
     ],
+    "filesystem-service": [
+        "core/filesystem_service_format.c",
+        "tests/fuzz/filesystem_service_fuzz.c",
+    ],
     "protocol": ["apps/net_packet.c", "tests/fuzz/net_packet_fuzz.c"],
 }
 

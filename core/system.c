@@ -14,6 +14,7 @@
 #include "input.h"
 #include "vm_failure.h"
 #include "mmu.h"
+#include "timekeeping.h"
 #include <stdint.h>
 
 // Process info entry: 24 bytes
@@ -123,6 +124,12 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
     if (msg->method == SYSTEM_RPC_RANDOM) {
         extern uint64_t prng_next(void);
         return prng_next();
+    }
+    if (msg->method == SYSTEM_RPC_COUNTER_FREQUENCY) {
+        return timekeeping_frequency();
+    }
+    if (msg->method == SYSTEM_RPC_COUNTER_TICKS) {
+        return timekeeping_monotonic_ticks();
     }
     return (uint64_t)-1;
 }

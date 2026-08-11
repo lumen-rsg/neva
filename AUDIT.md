@@ -505,7 +505,7 @@ Progress:
   still boots transitional `apps/init.c`. Capability-native spawn, service
   domains/ports, and named bootstrap handles remain B0/B1 prerequisites before
   cutover. Contracts are in `docs/architecture/item-b-init-contracts.md`.
-- The next B0 slice freezes B1's append-only capability ABI in
+- The B0 service slice freezes B1's append-only capability ABI in
   `docs/architecture/item-b-service-abi.md` and shared `ports/service.h`: stable
   Process/ServiceDomain/ProcessFactory identities, atomic named-handle spawn,
   read-only startup information, ServicePort generations, RemoteObject call
@@ -539,8 +539,18 @@ Progress:
   match across 93 artifacts including the bundle. This is format, parser, and
   regression evidence only. There is no BootBundle object, Ed25519/trusted-key
   implementation, B1 spawn backend, or boot cutover, so B2 remains open.
-  Filesystem, namespace, mount-provider, pager protocols, and performance
-  baselines remain B0 work.
+- B0 is closed. The final contract in
+  `docs/architecture/item-b-filesystem-pager-abi.md` freezes object values 29-34
+  and the bounded Namespace/Directory/File/FileDescription/MountProvider/PagerFile
+  interfaces, rooted resolution, filesystem-specific rights, stable identity,
+  authenticated subjects, immutable views, restart/cancellation, ownership, and
+  lock ordering. The allocation-free decoder is shared by the kernel, host test,
+  and new sanitizer fuzz domain. A reproducible QEMU-relative legacy endpoint and
+  1 MiB storage baseline is recorded for 1/4/8 vCPUs. The closing gates pass all
+  24 host tests, seven 5,000-input fuzz domains, 58/61/65 full QEMU checks at
+  1/4/8 vCPUs plus a second 65-check 8-vCPU run, and reproducibility across 95
+  artifacts. This is contract, parser, baseline, and regression evidence only;
+  B1 production service objects and every EL0 migration remain open.
 
 Item B remains open. Its B6 acceptance gate provides the EL0 filesystem/pager
 entry boundary required by Item C C6.
@@ -607,17 +617,18 @@ Progress:
 - The pinned Arm GNU 15.3.Rel1 toolchain completes the warning-clean cross-build;
   an immediate incremental build is a no-op, and generated dependency records
   track kernel and userspace headers.
-- Two isolated builds produce identical SHA-256 digests for all 89 shipped
+- Two isolated builds produce identical SHA-256 digests for all 95 shipped
   kernel, application, runtime, and filesystem artifacts. Kernel ELF load
   segments are independently checked as RX, R, and RW.
-- All 19 host suites pass; the concurrent event-state suite also passes 20
-  consecutive runs. Sanitizer-backed libFuzzer harnesses each process
-  5,000 ELF, DTB, filesystem, and network-protocol inputs without a finding.
-- Full QEMU runs pass 56 checks at 1 vCPU, 59 at 4 vCPUs, and 63 at 8 vCPUs,
+- All 24 host suites pass. Sanitizer-backed libFuzzer harnesses seven domains for
+  5,000 ELF, DTB, filesystem, init-manifest, boot-bundle, filesystem-service, and
+  network-protocol inputs without a finding.
+- Full QEMU runs pass 58 checks at 1 vCPU, 61 at 4 vCPUs, and 65 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
   hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
-  close-on-exec commit/rollback behavior, and SMP stress. Two consecutive full
+  close-on-exec commit/rollback behavior, the Item B baseline, and SMP stress.
+  Two consecutive full
   8-vCPU runs pass on the C5 implementation; the earlier C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
   passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.

@@ -16,6 +16,8 @@ typedef enum {
     SYSTEM_RPC_MEM_INFO   = 4,  // arg0=uint64_t[4] out -> {heap_used, heap_size, pmm_free, pmm_total}
     SYSTEM_RPC_INPUT_STATS = 5, // arg0=uint64_t[8] out -> pointer-free input counters
     SYSTEM_RPC_RANDOM     = 6,  // returns prng_next()
+    SYSTEM_RPC_COUNTER_FREQUENCY = 7, // returns architectural counter Hz
+    SYSTEM_RPC_COUNTER_TICKS = 8, // returns system-wide monotonic counter ticks
 } SystemRpc;
 
 // Initialize the global system object
