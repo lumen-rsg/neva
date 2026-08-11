@@ -1,0 +1,10 @@
+[Unit]
+Name=default.target
+Type=target
+Requires=compositor.service,shell.service
+After=compositor.service,shell.service
+CriticalAction=rescue
+
+[Filesystem]
+Root=empty
+PrivateTmp=no

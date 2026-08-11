@@ -135,7 +135,11 @@ def pack_dir_entry(inode_num, name, file_type):
 
 def main():
     if len(sys.argv) < 3:
-        print(f"Usage: {sys.argv[0]} <output.img> <size_mb> [--populate <dir>] [--bin-dir <dir> --apps <list>]")
+        print(
+            f"Usage: {sys.argv[0]} <output.img> <size_mb> "
+            "[--populate <dir>] [--bin-dir <dir> --apps <list>] "
+            "[--extra-app <name> <path>] [--init-manifest <path>]"
+        )
         sys.exit(1)
 
     output_path = sys.argv[1]
@@ -143,6 +147,8 @@ def main():
     populate_dir = None
     bin_dir = None
     apps_list = []
+    extra_apps = []
+    init_manifest_path = None
 
     if '--populate' in sys.argv:
         idx = sys.argv.index('--populate')
@@ -158,6 +164,16 @@ def main():
         idx = sys.argv.index('--apps')
         if idx + 1 < len(sys.argv):
             apps_list = sys.argv[idx + 1].split()
+
+    if '--extra-app' in sys.argv:
+        idx = sys.argv.index('--extra-app')
+        if idx + 2 < len(sys.argv):
+            extra_apps.append((sys.argv[idx + 1], sys.argv[idx + 2]))
+
+    if '--init-manifest' in sys.argv:
+        idx = sys.argv.index('--init-manifest')
+        if idx + 1 < len(sys.argv):
+            init_manifest_path = sys.argv[idx + 1]
 
     total_bytes = size_mb * 1024 * 1024
     total_blocks = total_bytes // NEVFS_BLOCK_SIZE
@@ -682,8 +698,22 @@ def main():
             with open(noexec_source, 'rb') as f:
                 write_path('bin/noexec-test', f.read(), mode=0o644, uid=0, gid=0)
 
+    for app_name, app_path in extra_apps:
+        if not app_name or '/' in app_name or not os.path.isfile(app_path):
+            raise ValueError(f"invalid extra application: {app_name}={app_path}")
+        with open(app_path, 'rb') as app_file:
+            write_path('bin/' + app_name, app_file.read(),
+                       mode=0o755, uid=0, gid=0)
+
     # Write init.cfg
     write_path('etc/init.cfg', b'service compositord\nservice shell\n', mode=0o644, uid=0, gid=0)
+
+    if init_manifest_path:
+        if not os.path.isfile(init_manifest_path):
+            raise ValueError(f"missing init manifest: {init_manifest_path}")
+        with open(init_manifest_path, 'rb') as manifest_file:
+            write_path('etc/neva/initd.manifest', manifest_file.read(),
+                       mode=0o644, uid=0, gid=0)
 
     # Create /tmp directory
     ensure_dir('tmp')

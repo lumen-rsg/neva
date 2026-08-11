@@ -481,6 +481,33 @@ Recommended order: nameserver, block driver, filesystems, input/GPU, networking,
 then process policy. Add IRQ/DMA capabilities, restart supervision, and bounded
 bootstrap authority.
 
+Architecture and implementation milestones are specified in
+`docs/plans/item-b-services-filesystem-boundary.md`. The plan replaces the current
+yield-based init script with transactional capability-native supervision and
+defines a strict, per-service, capability-rooted filesystem boundary.
+
+Progress:
+
+- The separate `services/initd` project implements the frozen v1 bounded manifest,
+  dependency transaction, explicit readiness, generation, watchdog, restart,
+  backoff, and rate-limit core. A host compiler, native tests, sanitizer fuzz
+  target, staged EL0 image, and NevFS manifest/image packaging exist. Named root
+  identities, canonical absolute filesystem paths, known rights, binary layout,
+  integrity, and all record/string bounds fail closed in the production decoder.
+  The planner's largest measured stack frame is 432 bytes and the complete initd
+  core's largest is 640 bytes, within the 4 KiB EL0 stack contract.
+- Foundation verification passes all 21 host tests; all five host fuzz domains
+  including `init-manifest`; QEMU's current-boot regression suites at 1, 4, and 8
+  vCPUs with 56, 59, and 63 checks; and isolated reproducibility across 91
+  artifacts including `initd.elf` and `initd.manifest`. These QEMU runs prove
+  packaging and regression safety, not new-init runtime supervision: the kernel
+  still boots transitional `apps/init.c`. Capability-native spawn, service
+  domains/ports, and named bootstrap handles remain B0/B1 prerequisites before
+  cutover. Contracts are in `docs/architecture/item-b-init-contracts.md`.
+
+Item B remains open. Its B6 acceptance gate provides the EL0 filesystem/pager
+entry boundary required by Item C C6.
+
 ### [ ] C. Complete virtual memory and process primitives
 
 Add guard pages, `mmap`/`munmap`/`mprotect`, copy-on-write fork, demand paging,

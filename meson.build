@@ -121,6 +121,7 @@ kernel_sources = files(
 )
 
 subdir('apps')
+subdir('services/initd')
 
 kernel_sources += bootstrap_elf_headers
 kernel_sources += [ramfs_entries]
@@ -213,9 +214,11 @@ nevfs_image = custom_target(
         '8',
         '--bin-dir', build_root / 'apps',
         '--apps', ' '.join(app_names),
+        '--extra-app', 'initd', initd_app,
+        '--init-manifest', initd_manifest,
         '--populate', source_root / 'tools/tcc_test',
     ],
-    depends: app_targets + tcc_runtime_targets,
+    depends: app_targets + tcc_runtime_targets + [initd_app, initd_manifest],
     build_by_default: true,
 )
 
@@ -380,6 +383,7 @@ summary(
     {
         'Cross compiler': meson.get_compiler('c').get_id(),
         'Kernel': kernel.full_path(),
+        'Init service': initd_app.full_path(),
         'Userspace applications': app_names.length(),
         'QEMU run targets': qemu.found(),
     },

@@ -34,6 +34,10 @@ TARGETS = {
     ],
     "dtb": ["core/dtb.c", "tests/fuzz/dtb_fuzz.c", "-DLOG_LEVEL=4"],
     "filesystem": ["core/fs_format.c", "tests/fuzz/fs_format_fuzz.c"],
+    "init-manifest": [
+        "services/initd/src/manifest.c",
+        "tests/fuzz/init_manifest_fuzz.c",
+    ],
     "protocol": ["apps/net_packet.c", "tests/fuzz/net_packet_fuzz.c"],
 }
 
@@ -56,6 +60,7 @@ def main() -> int:
                 f"-I{SOURCE_DIR / 'ports'}",
                 f"-I{SOURCE_DIR / 'core'}",
                 f"-I{SOURCE_DIR / 'apps'}",
+                f"-I{SOURCE_DIR / 'services' / 'initd' / 'include'}",
                 *[
                     str(SOURCE_DIR / item) if not item.startswith("-") else item
                     for item in sources

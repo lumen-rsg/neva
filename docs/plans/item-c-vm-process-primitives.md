@@ -541,9 +541,11 @@ Verification gate:
 
 ### Milestone C6: Pager-backed memory objects and page cache
 
-This milestone starts only after Item B provides an EL0 filesystem/pager boundary,
-or against a deliberately temporary pager test service. It must not introduce a
-new dependency from the fault path to the transitional in-kernel VFS.
+This milestone starts only after the B6 gate in
+`docs/plans/item-b-services-filesystem-boundary.md` provides an EL0
+filesystem/pager boundary, or against a deliberately temporary pager test
+service. It must not introduce a new dependency from the fault path to the
+transitional in-kernel VFS.
 
 Production work:
 
