@@ -1,6 +1,6 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C3 closed and C4 next as of 2026-08-11;
+Status: implementation active; C0-C4 closed and C5 next as of 2026-08-11;
 C0-C5 foundation contracts frozen v1 on 2026-08-09
 
 Audit source: `AUDIT.md`, architectural roadmap Item C
@@ -70,10 +70,11 @@ The plan is based on the current tree, not only on the audit sentence:
   and `VM_MAP_DONTFORK` mappings, shares present private frames, and downgrades
   writable parent leaves only after the child transaction is complete. Legacy
   SHM, IPC, and device windows remain explicitly non-inherited.
-- `sys_wait` is a userspace retry loop. The kernel yields when a child is alive,
-  but does not atomically enqueue the parent on a child-exit condition, so wait
-  consumes runnable turns and has no wait-any, no-hang, stop/continue, or signal
-  interruption semantics.
+- Scheduler blocking now has one authoritative wait record per thread, typed
+  counter events use intrusive FIFO queues and absolute monotonic deadlines, and
+  syscall 6 blocks for exact or any children with no-hang, timeout, and signal
+  interruption. Stopped/continued reports remain deliberately unsupported until
+  the C7 job-control state machine exists.
 - `HandleEntry` stores rights and generation only. Fork clones every handle and
   successful exec closes none.
 - A `NevaThread` is currently both the schedulable entity and the process. There
@@ -394,7 +395,7 @@ reference, and COW replacement allocation failures; exact non-address parent PTE
 state, contents, heap use, PMM counts, and recovery are checked. Pager-backed
 private pages and inheritable shared memory objects remain C6 work because no
 `VmObject`/pager implementation exists yet; handle-flag preservation remains C5.
-Item C remains open; the next implementation milestone is C4.
+At C3 closure Item C remained open with C4 next.
 
 Production work:
 
@@ -428,6 +429,30 @@ Verification gate:
   exact frame references and data isolation.
 
 ### Milestone C4: Event objects and blocking child wait
+
+Status: closed on 2026-08-11. Typed event capabilities implement bounded
+`uint64_t` counter semantics, read/write rights, atomic overflow rejection,
+intrusive FIFO waiters, nonblocking poll, absolute monotonic deadlines, signal
+interruption, and terminal wakeup on capability revocation or object death. One
+scheduler-owned wait record now covers sleep, IPC, event, and child waits; its
+sorted intrusive deadline queue avoids timer scans of the thread table. Syscall 6
+now blocks for an exact child or any child, preserves exit-event order, supports
+`WAIT_NOHANG`, timeout, and interruption, and reports a child only after its
+address space, capabilities, mappings, stack, and owned thread allocations have
+reached a safe accounting baseline. Stopped/continued reports return
+`NEVA_STATUS_NOT_SUPPORTED` until C7 supplies job-control states.
+
+The closure gate passed a warning-clean production build followed by an
+immediate no-op build, 19/19 native host suites, 20 consecutive event-state host
+runs, all four sanitizer fuzz domains at 5,000 inputs each, and reproducible
+comparison of all 88 shipped artifacts. Fresh-media production QEMU suites pass
+at 1, 4, and 8 vCPUs (56/56, 59/59, and 63/63 checks), followed by five
+consecutive clean full 8-vCPU runs. The allocation-failure kernel passes 14/14,
+17/17, and 21/21 checks at the same CPU counts; fault-access and structured-panic
+injection also pass. The EL0 C4 flow covers capability rights, counter
+accumulation and overflow atomicity, FIFO delivery, timeout, signal interruption,
+revocation, exit-before-wait, wait-before-exit, no-hang, wait-any ordering, and
+single-consumption retry behavior. Item C remains open; C5 is next.
 
 Production work:
 

@@ -518,23 +518,35 @@ Progress:
   write access without copying. Tests cover 256 resident pages, parent/child
   divergence, read-only images, child exec, both exit orders, SMP writer races,
   ASID rollover, and exact metadata/page-table/frame-reference/COW-allocation
-  rollback. Item C remains open for C4 and later milestones.
+  rollback.
+- [x] C4 added typed bounded counter events with read/write capability rights,
+  atomic overflow rejection, intrusive FIFO waiters, absolute monotonic
+  deadlines, nonblocking poll, signal interruption, and terminal revocation or
+  destruction wakeups. One scheduler wait record now owns every blocking source
+  and a sorted deadline queue; syscall 6 blocks for exact/any children with
+  no-hang and ordered one-shot exit reports. Child reports are withheld until the
+  safe reaper has released final thread-owned allocations, preserving exact SMP
+  accounting. Stopped/continued reports remain C7 work. Item C remains open for
+  C5 and later milestones.
 
 ## Observed verification baseline
 
 - The pinned Arm GNU 15.3.Rel1 toolchain completes the warning-clean cross-build;
   an immediate incremental build is a no-op, and generated dependency records
   track kernel and userspace headers.
-- Two isolated builds produce identical SHA-256 digests for all 87 shipped
+- Two isolated builds produce identical SHA-256 digests for all 88 shipped
   kernel, application, runtime, and filesystem artifacts. Kernel ELF load
   segments are independently checked as RX, R, and RW.
-- All 18 host suites pass. Sanitizer-backed libFuzzer harnesses each process
+- All 19 host suites pass; the concurrent event-state suite also passes 20
+  consecutive runs. Sanitizer-backed libFuzzer harnesses each process
   5,000 ELF, DTB, filesystem, and network-protocol inputs without a finding.
-- Full QEMU runs pass 55 checks at 1 vCPU, 58 at 4 vCPUs, and 62 at 8 vCPUs,
+- Full QEMU runs pass 56 checks at 1 vCPU, 59 at 4 vCPUs, and 63 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
   hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
-  and demand-fault behavior, C3 COW fork, and SMP stress. The injected VM kernel
-  separately passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.
+  and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, and
+  SMP stress. Five consecutive full 8-vCPU runs pass after the final lifecycle
+  handoff change. The injected VM kernel separately passes 14/14, 17/17, and
+  21/21 checks at 1, 4, and 8 vCPUs.
   Test media remain byte-identical because each QEMU session uses private
   temporary copies.
 - Fault-access and structured-panic injection pass. FAT32 oversized geometry,
