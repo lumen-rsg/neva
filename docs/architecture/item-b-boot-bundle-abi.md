@@ -1,7 +1,7 @@
 # Item B Immutable Boot-Bundle ABI
 
-Status: B0 binary format and authentication boundary v1 frozen 2026-08-11;
-BootBundle object construction and boot cutover are not implemented
+Status: B0 binary format frozen and B2 embedded production path implemented
+2026-08-11; external boot remains disabled without a platform trusted-key store
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
 
@@ -17,14 +17,15 @@ This document freezes the bounded binary directory that supplies init and its
 bootstrap artifacts without depending on a mounted filesystem. It fixes the
 wire layout, canonical encoding, content identity, embedded and external trust
 modes, signature transcript, rollback rule, validation order, ownership, and
-terminal failures before the B2 BootBundle object and boot cutover exist.
+terminal failures and the implemented B2 BootBundle/boot cutover boundary.
 
 The freestanding validator is compiled into the kernel and is also exercised by
-the host suite and sanitizer fuzz target. The deterministic build fixture
-contains `init` and `manifest.base`; it proves format/tool/parser agreement and
-reproducibility only. The kernel still boots the transitional embedded ramfs,
-does not construct a `NEVA_OBJECT_BOOT_BUNDLE`, and does not run initd through
-the capability-native B1 spawn path. This is not B1 or B2 runtime evidence.
+the host suite and sanitizer fuzz target. The production deterministic image
+contains `init`, `manifest.base`, every service executable referenced by that
+manifest, and the sealed `rescue` tool. The kernel proves exact generated-range
+embedded provenance, validates the manifest-to-artifact closure, constructs a
+`NEVA_OBJECT_BOOT_BUNDLE`, and loads only fixed init from it. Initd opens every
+later bootstrap executable through the B1 capability-native spawn path.
 
 This contract does not freeze the filesystem, namespace, mount-provider, or C6
 pager protocols. Those remain separate B0 slices.
@@ -143,13 +144,14 @@ profile invalid. `RECOVERY` means recovery mode may retain the entry after
 normal-only artifacts are dropped. These flags do not grant read or execute
 authority; the BootBundle method and caller rights remain authoritative.
 
-The B2 production profile has exactly one required recovery executable named
-`init` and exactly one required recovery manifest named `manifest.base`. Every
-required bootstrap unit referenced by that manifest must resolve to a matching
-bundle entry of the declared kind before init is spawned. Additional data and
-recovery tools are permitted within the fixed count and size bounds. The current
-two-entry build output is a conformance fixture, not proof that the complete B2
-service profile exists.
+The B2 production profile has exactly seven entries: required recovery artifacts
+`init`, `manifest.base`, `authd`, `compositord`, `provisiond`, and `shell`, plus
+the recovery-only `rescue` executable. Every required bootstrap unit referenced
+by the manifest must resolve to a matching bundle entry of the declared kind
+before init is spawned. Additional data and recovery tools are permitted by the
+format within its fixed count and size bounds, but the current production-profile
+validator deliberately rejects them. A separate two-entry external-mode image is
+retained only as a host conformance fixture.
 
 ## Authentication and rollback
 
@@ -243,7 +245,7 @@ then publish the first handle. Any failure releases staging storage outside the
 capability lock and leaves no global registry, handle, executable mapping, or
 partial bundle object.
 
-## B0 acceptance evidence and remaining work
+## Acceptance evidence and remaining work
 
 This slice is frozen when:
 
@@ -255,9 +257,11 @@ This slice is frozen when:
 - deterministic tooling emits the same build fixture in isolated builds; and
 - the strict build and current QEMU matrix show no regression.
 
-B0 remains active after this slice. Filesystem, namespace, mount-provider, and
-pager wire contracts and the required performance baselines are still open. B2
-must construct the production BootBundle object, embed or authenticate the real
-complete service set, spawn only init through B1, remove ordinary ramfs lookup
-from bootstrap, and pass corruption, wrong-key, rollback, allocation-failure,
-and recovery boot matrices before claiming runtime completion.
+B0 and B2 are closed. The production embedded path constructs the object,
+enforces the complete manifest profile, removes ordinary ramfs lookup from init
+and service bootstrap, and has dedicated corrupt-content and init-death recovery
+boots. External input remains categorically unavailable: host validation covers
+wrong trust mode, unknown key callback, signature failure, and rollback rejection,
+but enabling an external boot source still requires a platform Ed25519 trusted-key
+store and protected rollback floor. Filesystem, namespace, mount-provider, and
+pager implementation remain B6 work.

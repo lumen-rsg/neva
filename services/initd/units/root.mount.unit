@@ -1,0 +1,7 @@
+[Unit]
+Name=root.mount
+Type=mount
+
+[Filesystem]
+Root=system-ro
+PrivateTmp=no

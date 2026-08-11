@@ -1,5 +1,7 @@
 #include "service_runtime.h"
 
+#include "credential.h"
+
 #include "debug.h"
 #include "event.h"
 #include "handle.h"
@@ -136,6 +138,8 @@ struct NevaProcessFactory {
 static NevaProcessFactory g_root_factory;
 static uint32_t g_next_domain_id = 1;
 static uint32_t g_next_process_generation = 1;
+static NevaProcessObject* g_bootstrap_init_process;
+static void (*g_init_recovery_handler)(void);
 static uint8_t g_runtime_ready;
 static SpinLock g_port_registry_lock;
 static NevaServicePort* g_ports[64];
@@ -1097,8 +1101,16 @@ void service_runtime_init(void) {
     g_runtime_ready = 1;
 }
 
-int service_bootstrap_init_process(NevaThread* thread) {
-    if (!thread || !thread->address_space || !thread->handles || !g_runtime_ready) {
+void service_runtime_set_init_recovery(void (*handler)(void)) {
+    g_init_recovery_handler = handler;
+}
+
+int service_bootstrap_init_process(NevaThread* thread,
+                                   NevaObject* boot_bundle,
+                                   NevaObject* bootstrap_vfs) {
+    if (!thread || !thread->address_space || !thread->handles || !g_runtime_ready
+        || !boot_bundle || boot_bundle->type != NEVA_OBJECT_BOOT_BUNDLE
+        || !bootstrap_vfs || bootstrap_vfs->type != NEVA_OBJECT_VFS) {
         return -1;
     }
     NevaDomainLimitsV1 limits = g_root_factory.ceiling;
@@ -1109,34 +1121,56 @@ int service_bootstrap_init_process(NevaThread* thread) {
         thread, domain, NEVA_PROCESS_CREATED);
     if (!process) return -1;
 
-    NevaObject* objects[6] = {
-        &process->base, &domain->base, &g_root_factory.base,
-        thread->handles[1].obj, thread->handles[2].obj, thread->handles[3].obj,
+    NevaObject* console = handle_acquire(1);
+    NevaObject* system = handle_acquire(3);
+    if (!console || !system) {
+        object_release(console);
+        object_release(system);
+        return -1;
+    }
+    NevaObject* objects[8] = {
+        console, bootstrap_vfs, system, &process->base, &domain->base,
+        &g_root_factory.base, boot_bundle, credential_authority(),
     };
-    const uint32_t rights[6] = {
+    const uint32_t rights[8] = {
+        HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+            | HANDLE_RIGHT_TRANSFER,
+        HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+            | HANDLE_RIGHT_TRANSFER,
+        HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER,
         HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_INSPECT
             | HANDLE_RIGHT_ADMIN,
         HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_INSPECT
             | HANDLE_RIGHT_ADMIN,
         HANDLE_RIGHT_RPC | HANDLE_RIGHT_ADMIN,
-        thread->handles[1].rights, thread->handles[2].rights,
-        thread->handles[3].rights,
+        HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_EXECUTE
+            | HANDLE_RIGHT_ENUMERATE | HANDLE_RIGHT_INSPECT,
+        HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER,
     };
-    const char* names[6] = { "process", "domain", "factory", "console", "vfs", "system" };
-    uint16_t name_lengths[6] = { 7, 6, 7, 7, 3, 6 };
-    neva_handle_t handles[6] = { 0 };
-    for (uint32_t i = 0; i < 6; i++) {
+    const char* names[8] = {
+        "console", "vfs", "system", "process", "domain", "factory",
+        "bundle", "credential",
+    };
+    uint16_t name_lengths[8] = { 7, 3, 6, 7, 6, 7, 6, 10 };
+    neva_handle_t handles[8] = { 0 };
+    for (uint32_t i = 0; i < 8; i++) {
         handles[i] = process_handle_register(thread, objects[i], rights[i]);
-        if (handles[i] == NEVA_INVALID_HANDLE) return -1;
+        if (handles[i] == NEVA_INVALID_HANDLE) {
+            object_release(console);
+            object_release(system);
+            return -1;
+        }
     }
+    object_release(console);
+    object_release(system);
 
     uintptr_t physical = pmm_alloc_committed_page();
     if (!physical) return -1;
     uint8_t* page = (uint8_t*)physical;
     for (size_t i = 0; i < MMU_PAGE_SIZE; i++) page[i] = 0;
     uint32_t handles_offset = sizeof(NevaStartupInfoV1);
-    uint32_t strings_offset = handles_offset + 6 * sizeof(NevaStartupHandleV1);
-    uint16_t string_bytes = 36;
+    uint32_t strings_offset = handles_offset + 8 * sizeof(NevaStartupHandleV1);
+    uint16_t string_bytes = 52;
     NevaStartupInfoV1* info = (NevaStartupInfoV1*)page;
     *info = (NevaStartupInfoV1){
         .magic = NEVA_STARTUP_INFO_MAGIC,
@@ -1148,17 +1182,21 @@ int service_bootstrap_init_process(NevaThread* thread) {
         .domain_id = domain->domain_id,
         .handles_offset = handles_offset,
         .strings_offset = strings_offset,
-        .handle_count = 6,
+        .handle_count = 8,
         .string_bytes = string_bytes,
         .flags = NEVA_STARTUP_FLAG_BOOTSTRAP,
         .boot_nonce = prng_next(),
+#ifdef NEVA_B2_INIT_DEATH_TEST
+        .unit_id = 0xB2DEADU,
+#else
         .unit_id = 1,
+#endif
         .instance_generation = 1,
     };
     NevaStartupHandleV1* records = (NevaStartupHandleV1*)(page + handles_offset);
     uint8_t* strings = page + strings_offset;
     uint16_t cursor = 0;
-    for (uint32_t i = 0; i < 6; i++) {
+    for (uint32_t i = 0; i < 8; i++) {
         records[i] = (NevaStartupHandleV1){
             .handle = handles[i],
             .rights = rights[i],
@@ -1194,15 +1232,16 @@ int service_bootstrap_init_process(NevaThread* thread) {
     }
     VmQuota quota;
     vm_quota_snapshot(&thread->address_space->vm, &quota);
-    if (domain_reserve_process(domain, &quota, 6) != NEVA_STATUS_OK) return -1;
+    if (domain_reserve_process(domain, &quota, 8) != NEVA_STATUS_OK) return -1;
     vm_quota_set_parent(&thread->address_space->vm, domain,
                         domain_quota_charge, domain_quota_release);
     process->reserved_quota = (VmQuota){ 0 };
-    process->reserved_handles = 6;
+    process->reserved_handles = 8;
     object_acquire(&process->base);
     thread->service_process = process;
     thread->service_domain = domain;
     if (domain_publish_member(domain, thread->id) < 0) return -1;
+    g_bootstrap_init_process = process;
     return 0;
 }
 
@@ -1222,6 +1261,7 @@ void service_process_stopped(NevaThread* thread, int exit_status) {
 void service_process_resources_released(NevaThread* thread) {
     if (!thread || !thread->service_process || !thread->service_domain) return;
     NevaProcessObject* process = thread->service_process;
+    int bootstrap_init_died = process == g_bootstrap_init_process;
     service_cancel_calls(thread->id);
     NevaEvent* waiters[PROCESS_EXIT_WAITER_MAX] = { 0 };
     uint64_t flags = spinlock_acquire_irqsave(&process->lock);
@@ -1243,6 +1283,11 @@ void service_process_resources_released(NevaThread* thread) {
     thread->service_process = NULL;
     thread->service_domain = NULL;
     object_release(&process->base);
+    if (bootstrap_init_died) {
+        g_bootstrap_init_process = NULL;
+        LOG_ERROR0("B2_INIT_DEATH_RECOVERY: ENTER\n");
+        if (g_init_recovery_handler) g_init_recovery_handler();
+    }
 }
 
 static int deadline_expired(uint64_t deadline) {

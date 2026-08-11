@@ -157,6 +157,19 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
     case NEVA_OBJECT_SERVICE_BINDING:
         return method == SERVICE_BINDING_RPC_QUERY ? HANDLE_RIGHT_INSPECT
                                                    : HANDLE_RIGHT_ADMIN;
+    case NEVA_OBJECT_BOOT_BUNDLE:
+        switch (method) {
+        case BOOT_BUNDLE_RPC_OPEN_EXECUTABLE:
+            return HANDLE_RIGHT_EXECUTE;
+        case BOOT_BUNDLE_RPC_OPEN_MANIFEST:
+            return HANDLE_RIGHT_READ;
+        case BOOT_BUNDLE_RPC_LIST:
+            return HANDLE_RIGHT_ENUMERATE;
+        case BOOT_BUNDLE_RPC_VERIFY:
+            return HANDLE_RIGHT_INSPECT;
+        default:
+            return 0;
+        }
     case NEVA_OBJECT_UNKNOWN:
     case NEVA_OBJECT_SHM:
     case NEVA_OBJECT_DRIVER:

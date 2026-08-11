@@ -10,8 +10,12 @@ initd_native_args = [
 ]
 
 initd_unit_sources = files(
+    'units/auth.endpoint.unit',
+    'units/auth.service.unit',
     'units/compositor.service.unit',
     'units/default.target.unit',
+    'units/provision.service.unit',
+    'units/root.mount.unit',
     'units/shell.service.unit',
 )
 initd_unitc = files('tools/unitc.py')
@@ -55,7 +59,7 @@ foreach source_name : initd_core_source_names
 endforeach
 
 initd_app_objects = []
-foreach source_name : ['legacy_backend', 'main']
+foreach source_name : ['capability_backend', 'main']
     output_name = 'initd_' + source_name + '.o'
     app_object = custom_target(
         'initd-' + source_name + '-object',

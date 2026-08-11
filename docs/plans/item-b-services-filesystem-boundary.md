@@ -1,7 +1,7 @@
 # Audit Item B: Isolated Services and Filesystem Boundary
 
-Status: implementation active as of 2026-08-11; B0 and B1 are closed, B2 is next,
-and Item B remains open
+Status: implementation active as of 2026-08-11; B0-B2 are closed, B3 is next,
+and Item B remains open through B6
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
 
@@ -810,44 +810,47 @@ charges, and address-space state. Kill/restart races pass at 1, 4, and 8 vCPUs.
 
 ### B2: Boot bundle and real initd
 
-Foundation progress: the separate `services/initd` project builds a staged
-`initd.elf` and compiled manifest, implements the bounded graph/supervisor core,
-and packages both artifacts in NevFS. A deterministic two-entry boot-bundle
-fixture and the production freestanding validator now enforce the frozen B0
-format. The production kernel deliberately continues to boot transitional
-`apps/init.c` until B1 supplies the capability-native backend; no BootBundle
-object or trusted-key store exists. This is not B2 closure or runtime supervision
-evidence.
+Status: closed 2026-08-11. The build-generated production bundle contains the
+fixed `initd` image, compiled base manifest, every referenced bootstrap
+executable, and a sealed recovery executable. `core/boot_bundle.c` accepts only
+the exact generated kernel-image range as embedded provenance, validates the
+complete bundle and manifest service profile before publication, and implements
+the typed `BootBundle` open/list/verify methods with immutable per-open artifact
+objects. Ordinary VFS lookup cannot select init or any bootstrap executable.
 
-Foundation evidence on 2026-08-11:
+EL1 now spawns only the fixed `initd` image. Its read-only startup page names the
+root factory, BootBundle, owning domain/process, console, system clock, transitional
+bootstrap VFS grant, and one-shot credential authority. The capability backend
+opens executables only through BootBundle, prepares authenticated per-unit control
+ports before starting services, creates a bounded domain per service, and uses the
+B1 atomic spawn transaction for all named copy/move bindings. The credential root
+is moved once into `authd`; first-boot account setup runs in the separate
+`provision.service`. Namespace/path attenuation remains the B6 enforcement step;
+until then the compiled filesystem rules are validated policy and the explicitly
+delegated bootstrap VFS is the documented compatibility grant.
 
-- the strict build and all 23 host tests pass, including bundle ABI/layout,
-  embedded/external trust, rollback, corruption, and empty-publication checks;
-- sanitizer fuzzing passes 5,000 cases in each of six domains, including the
-  production `init-manifest` and `boot-bundle` decoders;
-- QEMU current-boot regression passes 57 checks at 1 vCPU, 60 at 4 vCPUs, and
-  two consecutive 64-check runs at 8 vCPUs;
-- two isolated builds match across 93 shipped artifacts, explicitly including
-  `initd.elf`, `initd.manifest`, and `item-b-boot-bundle.bin`; and
-- compiler stack reports show a 640-byte maximum initd core frame and a 432-byte
-  transaction-planner frame, below one page and within the current fixed 64 KiB
-  EL0 stack reservation.
+The production supervisor implements service, endpoint, mount, and target units;
+hard readiness ordering; generation-authenticated readiness/watchdog calls;
+start/stop deadlines; restart backoff and rate limits; `OnFailure` recovery;
+critical rescue/reboot/halt selection; successful one-shot completion; and
+reverse-order shutdown with forced deadline escalation. Structured unit start,
+ready, exit, terminal-action, bundle identity, and boot-transaction records are
+emitted without using a yield or sleep as readiness evidence. Kernel-observed
+initd death launches only the sealed recovery image after exact teardown.
 
-The QEMU evidence is deliberately classified as current-boot regression and image
-packaging evidence. It is not evidence for initd readiness, restart, watchdog, or
-filesystem isolation in Neva until the B1 backend exists and boot cutover occurs.
+The dedicated recovery kernels prove that corrupt bundle content publishes no
+view or executable authority and that initd death enters the immutable rescue
+path. Embedded production mode is selected for B2. External bundles remain
+disabled without a platform Ed25519 trusted-key store; the frozen wrong-key,
+signature, and rollback rules continue to fail closed in the shared host-tested
+validator rather than being treated as an enabled boot source.
 
-1. Construct the BootBundle object from the validated immutable bundle, add the
-   embedded-range or trusted-key provenance check, and make the kernel spawn only
-   initd from the fixed image.
-2. Implement the compiled unit-manifest parser, graph transaction engine, four
-   unit types, explicit readiness, deadlines, watchdog, restart/backoff/rate
-   limits, recovery targets, and reverse-order shutdown.
-3. Create endpoints before services, inject declared capability sets atomically,
-   and use service domains for complete lifecycle ownership.
-4. Move first-boot account/file provisioning out of init into a one-shot
-   provisioning unit with a narrowly writable filesystem grant.
-5. Add structured unit/instance logging and boot transaction records.
+Closing evidence: the strict cross-build and all 25 host tests pass; all eight
+sanitizer fuzz domains pass; the VM allocation-failure matrix passes 18/21/25
+checks at 1/4/8 vCPUs; the dedicated corruption and init-death kernels reach
+`B2_CORRUPTION_RECOVERY: PASS` and the sealed rescue marker; canonical full QEMU
+regression passes 62/65/69 checks at 1/4/8 vCPUs plus a second clean 69-check
+8-vCPU run; and two isolated builds match across 98 artifacts.
 
 Gate: dependency and ordering graphs, cycles, conflicts, partial allocation,
 forged/stale readiness, crash loops, watchdog timeouts, init death, rescue entry,

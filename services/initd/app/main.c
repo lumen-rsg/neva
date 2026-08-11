@@ -1,32 +1,35 @@
 #include "initd/manifest.h"
 #include "initd/supervisor.h"
-#include "legacy_backend.h"
+#include "capability_backend.h"
 #include "libneva.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
-#define INITD_MANIFEST_PATH "/etc/neva/initd.manifest"
 #define INITD_MANIFEST_BUFFER_SIZE (128U * 1024U)
-#define INITD_CONTROL_READY 1U
-#define INITD_CONTROL_WATCHDOG 2U
 
 static uint8_t g_manifest_bytes[INITD_MANIFEST_BUFFER_SIZE];
 static InitManifest g_manifest;
 static InitSupervisor g_supervisor;
+static InitCapabilityBackend g_backend;
+
+static uint32_t startup_handle(const char* name, uint32_t type) {
+    NevaStartupHandleV1 record;
+    if (neva_startup_find(name, &record) != NEVA_STATUS_OK
+        || (type != 0 && record.object_type != type)) {
+        return NEVA_INVALID_HANDLE;
+    }
+    return record.handle;
+}
 
 static uint64_t now_ms(void) {
-    // Transitional fixed handle. B1 replaces this with a named clock
-    // capability in NevaBootstrapInfoV1.
-    return sys_rpc(3, SYSTEM_RPC_UPTIME, 0, 0);
+    return sys_rpc(g_backend.system, SYSTEM_RPC_UPTIME, 0, 0);
 }
 
 static int read_manifest(void) {
-    uint32_t vfs = sys_ns_lookup("ramfs");
-    if (vfs == 0) return -1;
     uint32_t file = (uint32_t)sys_rpc(
-        vfs, VFS_RPC_OPEN, (uint64_t)INITD_MANIFEST_PATH, 0);
-    sys_handle_close(vfs);
+        g_backend.bundle, BOOT_BUNDLE_RPC_OPEN_MANIFEST,
+        (uint64_t)(uintptr_t)"manifest.base", 13);
     if (file == 0) return -1;
 
     uint64_t size = sys_rpc(file, FILE_RPC_SIZE, 0, 0);
@@ -53,70 +56,77 @@ static int read_manifest(void) {
         ? 0 : -1;
 }
 
-static void poll_control(void) {
-    IpcMessage message;
-    while (sys_ipc_poll(&message) != (uint64_t)-1) {
-        int unit = init_supervisor_find_cookie(
-            &g_supervisor, message.from_pid);
-        InitStatus status = INIT_STATUS_STALE;
-        if (unit >= 0) {
-            uint32_t generation = (uint32_t)message.arg0;
-            uint64_t current = now_ms();
-            if (message.method == INITD_CONTROL_READY) {
-                status = init_supervisor_notify_ready(
-                    &g_supervisor, (uint16_t)unit, generation, current);
-            } else if (message.method == INITD_CONTROL_WATCHDOG) {
-                status = init_supervisor_notify_watchdog(
-                    &g_supervisor, (uint16_t)unit, generation, current);
-            } else {
-                status = INIT_STATUS_INVALID_ARGUMENT;
-            }
-        }
-        if (message.handle != 0) sys_handle_close(message.handle);
-        sys_ipc_reply((uint64_t)(int64_t)status, 0);
+static int verify_bundle_object(void) {
+    NevaBootBundleInfoV1 info;
+    NevaBootArtifactV1 artifacts[NEVA_BOOT_ARTIFACT_MAX];
+    int64_t status = (int64_t)sys_rpc(
+        g_backend.bundle, BOOT_BUNDLE_RPC_VERIFY,
+        (uint64_t)(uintptr_t)&info, sizeof(info));
+    if (status != NEVA_STATUS_OK || info.magic != NEVA_BOOT_INFO_MAGIC
+        || info.version != NEVA_SERVICE_ABI_VERSION || info.size != sizeof(info)
+        || info.flags != 0 || info.artifact_count != 7 || info.bundle_id == 0
+        || info.rollback_index != 0) {
+        return -1;
     }
-}
-
-static void poll_children(void) {
-    for (;;) {
-        NevaWaitResult report = sys_wait_raw(
-            0, WAIT_REPORT_EXITED | WAIT_NOHANG, NEVA_DEADLINE_INFINITE);
-        if (report.status == NEVA_STATUS_WOULD_BLOCK
-            || report.status == NEVA_STATUS_NO_CHILD) {
-            return;
-        }
-        if (report.status != NEVA_STATUS_OK) return;
-        int unit = init_supervisor_find_cookie(
-            &g_supervisor, report.child_pid);
-        if (unit < 0) continue;
-        InitUnitResult result = report.exit_status == 0
-            ? INIT_RESULT_SUCCESS : INIT_RESULT_EXIT_CODE;
-        InitUnitRuntime* runtime = &g_supervisor.units[unit];
-        (void)init_supervisor_notify_exit(
-            &g_supervisor, (uint16_t)unit, runtime->generation, result,
-            now_ms());
-    }
+    status = (int64_t)sys_rpc(
+        g_backend.bundle, BOOT_BUNDLE_RPC_LIST,
+        (uint64_t)(uintptr_t)artifacts, NEVA_BOOT_ARTIFACT_MAX);
+    return status == (int64_t)info.artifact_count ? 0 : -1;
 }
 
 void main(void) {
-    neva_println("initd: starting staged service manager");
+    neva_println("initd: capability-native service manager starting");
+    const NevaStartupInfoV1* startup =
+        (const NevaStartupInfoV1*)(uintptr_t)USER_STARTUP_INFO_BASE;
+    if (startup->unit_id == 0xB2DEADU) sys_exit(77);
+    // Resolve the immutable bootstrap authorities before interpreting policy.
+    g_backend.bundle = startup_handle("bundle", NEVA_OBJECT_TYPE_BOOT_BUNDLE);
+    g_backend.system = startup_handle("system", 0);
+    if (!g_backend.bundle || !g_backend.system) sys_exit(1);
+    if (verify_bundle_object() < 0) {
+        neva_println("initd: BootBundle object verification failed");
+        sys_exit(1);
+    }
+    neva_println("B2_BOOT_BUNDLE_OBJECT: PASS");
     if (read_manifest() < 0) {
         neva_println("initd: manifest validation failed");
         sys_exit(1);
     }
-    InitBackend backend = initd_legacy_backend();
-    if (init_supervisor_init(&g_supervisor, &g_manifest, backend)
-            != INIT_STATUS_OK
-        || init_supervisor_start(&g_supervisor, "default.target", now_ms())
-            != INIT_STATUS_OK) {
+    InitStatus status = initd_capability_backend_init(&g_backend, &g_manifest);
+    if (status == INIT_STATUS_OK) {
+        status = init_supervisor_init(
+            &g_supervisor, &g_manifest, initd_capability_backend(&g_backend));
+    }
+    if (status == INIT_STATUS_OK) {
+        status = init_supervisor_start(
+            &g_supervisor, "default.target", now_ms());
+    }
+    if (status != INIT_STATUS_OK) {
+        neva_print("initd: transaction status=");
+        neva_print_int((uint64_t)(int64_t)status);
+        neva_putc('\n');
         neva_println("initd: default transaction failed");
         sys_exit(1);
     }
 
     while (1) {
-        poll_control();
-        poll_children();
-        (void)init_supervisor_step(&g_supervisor, now_ms());
-        sys_sleep(10);
+        uint64_t current = now_ms();
+        initd_capability_poll_controls(&g_backend, &g_supervisor, current);
+        initd_capability_poll_processes(&g_backend, &g_supervisor, current);
+        (void)init_supervisor_step(&g_supervisor, current);
+        if (!g_supervisor.transaction_active
+            && g_supervisor.units[g_supervisor.transaction.root_unit].state
+                   == INIT_STATE_READY) {
+            neva_println("B2_INITD_READY: PASS");
+            break;
+        }
+        sys_sleep(1);
+    }
+    while (1) {
+        uint64_t current = now_ms();
+        initd_capability_poll_controls(&g_backend, &g_supervisor, current);
+        initd_capability_poll_processes(&g_backend, &g_supervisor, current);
+        (void)init_supervisor_step(&g_supervisor, current);
+        sys_sleep(1);
     }
 }

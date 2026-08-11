@@ -16,6 +16,9 @@ StartLimitIntervalMs=10000
 StartLimitBurst=5
 StableReadyMs=30000
 
+[Capabilities]
+Require=vfs=bootstrap.vfs|read+write+rpc+transfer
+
 [Filesystem]
 Root=system-ro
 PrivateTmp=yes

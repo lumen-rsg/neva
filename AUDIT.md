@@ -574,8 +574,31 @@ Progress:
   also passes at 1/4/8 vCPUs. The strict build and all 25 host tests pass; eight
   sanitizer fuzz domains pass 5,000 inputs each; canonical full QEMU regression
   passes 63/66/70 checks at 1/4/8 vCPUs plus a second clean 70-check 8-vCPU run;
-  and two isolated builds match across 96 artifacts. B2 remains the BootBundle
-  and real initd boot cutover.
+  and two isolated builds match across 96 artifacts. At that closure, B2 remained
+  the BootBundle and real initd boot cutover; the following slice closes it.
+- B2 is closed. A deterministic seven-entry kernel-embedded production bundle
+  contains fixed initd, the compiled manifest, every referenced bootstrap
+  executable, and a sealed rescue image. EL1 proves the exact generated image
+  range, validates the complete manifest/artifact profile, constructs the typed
+  BootBundle, and spawns only initd; neither init nor later bootstrap services
+  are selected through ramfs or path lookup. Initd opens immutable executable
+  capabilities through BootBundle and uses B1 atomic spawn, a bounded domain per
+  service, exact named copy/move bindings, and per-unit stable control ports.
+  Credential authority moves once to authd, while account setup is a separate
+  one-shot provisioning unit. The supervisor covers all four unit kinds,
+  readiness ordering, watchdog/start/stop deadlines, restart/backoff/rate
+  limits, successful one-shot completion, recovery targets, terminal critical
+  actions, and reverse shutdown. Corrupt bundle content publishes no view, and
+  kernel-observed initd death enters the sealed recovery image after teardown.
+  External bundle boot remains disabled without a platform Ed25519 key store;
+  its wrong-key/signature/rollback boundary continues to fail closed in the
+  shared validator. Filesystem-rule path isolation remains honestly deferred to
+  B6 rather than being inferred from the B2 compatibility VFS grant. The strict
+  build and all 25 host tests pass; all eight sanitizer fuzz domains pass; the
+  VM failure matrix passes 18/21/25 checks at 1/4/8 vCPUs; dedicated corruption
+  and init-death kernels reach their sealed recovery markers; canonical full
+  QEMU regression passes 62/65/69 checks at 1/4/8 vCPUs plus a second clean
+  69-check 8-vCPU run; and two isolated builds match across 98 artifacts.
 
 Item B remains open. Its B6 acceptance gate provides the EL0 filesystem/pager
 entry boundary required by Item C C6.

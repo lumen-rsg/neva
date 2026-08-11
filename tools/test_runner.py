@@ -254,12 +254,12 @@ BOOT_CHECKS = [
     (b'ext4: mounted', 'Phase 9: ext4'),
     (b'nameserver: initialized', 'Phase 5: nameserver'),
     (b'authd: ready', 'P1.6: authentication service ready'),
-    (b'init: service manager starting', 'Phase 7: init spawn'),
-    (b'B1_CAPABILITY_INIT: PASS', 'B1: capability-native init consumer'),
-    (b'B1_SERVICE_PORT: DEADLINE PASS', 'B1: deadline cancellation/recovery'),
-    (b'B1_SERVICE_PORT: QUEUE PASS', 'B1: queue exhaustion/stale reply'),
-    (b'B1_LIFECYCLE: PASS', 'B1: process/domain lifecycle and quotas'),
-    (b'B1_SERVICE_PORT: PASS', 'B1: stable service-port lifecycle'),
+    (b'B2_BOOT_BUNDLE: VERIFIED', 'B2: embedded bundle provenance'),
+    (b'B2_KERNEL_CUTOVER: initd-only PASS', 'B2: initd-only kernel cutover'),
+    (b'initd: capability-native service manager starting',
+     'B2: real initd spawn'),
+    (b'B2_BOOT_BUNDLE_OBJECT: PASS', 'B2: BootBundle object methods'),
+    (b'B2_INITD_READY: PASS', 'B2: explicit readiness transaction'),
 ]
 
 
@@ -397,11 +397,11 @@ def run_tests():
         session.kill()
         return 1
 
-    # The interactive shell may publish its prompt while init is still
-    # completing the independent B1 supervision consumer. Do not classify boot
-    # evidence until that bounded transaction reaches its terminal marker.
-    if not session.read_until(b'B1_SERVICE_PORT: PASS', timeout=30):
-        print("BOOT FAILED: B1 supervision consumer did not complete")
+    # The shell may publish its prompt while initd is still completing the
+    # explicit-readiness boot transaction. Classify boot only after the root
+    # target reaches its terminal marker.
+    if not session.read_until(b'B2_INITD_READY: PASS', timeout=30):
+        print("BOOT FAILED: B2 initd transaction did not complete")
         print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-2000:]}")
         session.kill()
         return 1

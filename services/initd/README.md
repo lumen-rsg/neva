@@ -1,7 +1,7 @@
 # Neva initd
 
-`services/initd` is the capability-native service manager project for Audit Item
-B. It is deliberately separate from the transitional `apps/init.c` boot script.
+`services/initd` is the production capability-native service manager for Audit
+Item B. The transitional `apps/init.c` is no longer in the boot path.
 
 The project owns:
 
@@ -21,15 +21,12 @@ unchanged into native tests and the EL0 image. Platform operations are behind
 
 ## Current integration status
 
-The component builds an `initd.elf` image and a compiled `initd.manifest`, but the
-kernel continues to boot the transitional `init.elf`. The new image must not become
-the production init until Item B B1 supplies atomic spawn-from-capability,
-service-domain, stable service-port, and named bootstrap-handle mechanisms. The
-temporary Neva backend is explicitly isolated so it can be deleted at that cutover.
-
-This staging is intentional: replacing the boot image while readiness and
-capability injection are unavailable would turn declared contracts into timing-
-based behavior.
+The component builds `initd.elf` and a compiled manifest into the authenticated
+kernel-embedded BootBundle. EL1 loads only fixed initd. The capability backend
+opens service images through BootBundle, creates per-unit service domains, injects
+the complete named capability set atomically, and authenticates readiness and
+watchdog messages through dedicated stable ports. The former legacy backend has
+been removed.
 
 ## Unit source
 

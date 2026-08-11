@@ -68,7 +68,7 @@ static int test_embedded(const char* path) {
                                           NULL, NULL, &view)
                          == NEVA_STATUS_OK,
                      "validate embedded bundle");
-    failed += expect(view.artifact_count == 2, "artifact count");
+    failed += expect(view.artifact_count == 7, "production artifact count");
     failed += expect(view.bundle_id != 0, "nonzero bundle identity");
 
     NevaBootArtifactView artifact;
@@ -103,12 +103,13 @@ static int test_embedded(const char* path) {
                      "failure does not publish a partial view");
     bytes[payload_offset] ^= 0x80U;
 
+    uint8_t original_name = bytes[NEVA_BOOT_BUNDLE_HEADER_SIZE];
     bytes[NEVA_BOOT_BUNDLE_HEADER_SIZE] = '/';
     failed += expect(boot_bundle_validate(bytes, size, NEVA_BOOT_TRUST_EMBEDDED, 0,
                                           NULL, NULL, &view)
                          == NEVA_STATUS_INVALID_ARGUMENT,
                      "reject path-like directory entry");
-    bytes[NEVA_BOOT_BUNDLE_HEADER_SIZE] = 'i';
+    bytes[NEVA_BOOT_BUNDLE_HEADER_SIZE] = original_name;
 
     bytes[24] ^= 1U;
     failed += expect(boot_bundle_validate(bytes, size, NEVA_BOOT_TRUST_EMBEDDED, 0,

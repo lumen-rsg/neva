@@ -78,6 +78,8 @@ app_names = [
     'shell',
     'login',
     'authd',
+    'provisiond',
+    'rescue',
     'passwd',
     'su',
     'id',

@@ -7,7 +7,10 @@ typedef struct NevaProcessObject NevaProcessObject;
 typedef struct NevaServiceDomain NevaServiceDomain;
 
 void service_runtime_init(void);
-int service_bootstrap_init_process(NevaThread* thread);
+void service_runtime_set_init_recovery(void (*handler)(void));
+int service_bootstrap_init_process(NevaThread* thread,
+                                   NevaObject* boot_bundle,
+                                   NevaObject* bootstrap_vfs);
 
 // Scheduler lifecycle hooks. They never retain a scheduler pointer after the
 // resource-release hook drops the kernel's Process reference.

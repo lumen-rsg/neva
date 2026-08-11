@@ -4,8 +4,8 @@
 
 #include "libneva.h"
 
-#define AUTHORITY_HANDLE 4U
 #define AUTH_LOGIN 1U
+#define INITD_CONTROL_READY 1U
 #define PBKDF2_MIN_ITERATIONS 1000U
 #define PBKDF2_MAX_ITERATIONS 100000U
 
@@ -149,7 +149,33 @@ static int read_file(uint32_t vfs, const char* path, char* buffer,
     return length;
 }
 
+static uint32_t startup_handle(const char* name, uint32_t type) {
+    NevaStartupHandleV1 record;
+    if (neva_startup_find(name, &record) != NEVA_STATUS_OK
+        || (type != 0 && record.object_type != type)) {
+        return NEVA_INVALID_HANDLE;
+    }
+    return record.handle;
+}
+
+static void notify_ready(void) {
+    uint32_t control = startup_handle("control", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
+    const NevaStartupInfoV1* startup =
+        (const NevaStartupInfoV1*)(uintptr_t)USER_STARTUP_INFO_BASE;
+    NevaServiceResult result = sys_service_call(
+        control, INITD_CONTROL_READY, startup->unit_id,
+        startup->instance_generation, 0, 0, NEVA_DEADLINE_INFINITE);
+    if (!control || result.status != NEVA_STATUS_OK) {
+        neva_print("authd: readiness status=");
+        neva_print_int((uint64_t)(int64_t)result.status);
+        neva_putc('\n');
+        neva_println("authd: readiness failed");
+        sys_exit(1);
+    }
+}
+
 void main(void) {
+    uint32_t authority = startup_handle("authority", 0);
     uint32_t endpoint = sys_ipc_endpoint_create();
     if (endpoint == 0
         || sys_ns_register("auth", endpoint, HANDLE_RIGHT_WRITE) < 0) {
@@ -157,14 +183,15 @@ void main(void) {
         sys_exit(1);
     }
 
-    uint32_t vfs = sys_ns_lookup("vfs");
-    if (vfs == 0) {
+    uint32_t vfs = startup_handle("vfs", 0);
+    if (vfs == 0 || authority == 0) {
         neva_println("authd: VFS discovery failed");
         sys_exit(1);
     }
     static char passwd_data[2048];
     static char shadow_data[2048];
     neva_println("authd: ready");
+    notify_ready();
 
     while (1) {
         IpcMessage message;
@@ -204,7 +231,7 @@ void main(void) {
                                  &uid, &gid) == 0
                 && verify_shadow(shadow_data, shadow_length, request,
                                  request + password_start) == 0) {
-                token = sys_credential_mint(AUTHORITY_HANDLE,
+                token = sys_credential_mint(authority,
                                             message.from_pid, uid, gid);
             }
         }

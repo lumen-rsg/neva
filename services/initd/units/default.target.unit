@@ -1,8 +1,8 @@
 [Unit]
 Name=default.target
 Type=target
-Requires=compositor.service,shell.service
-After=compositor.service,shell.service
+Requires=auth.endpoint,root.mount,provision.service,auth.service,compositor.service,shell.service
+After=auth.endpoint,root.mount,provision.service,auth.service,compositor.service,shell.service
 CriticalAction=rescue
 
 [Filesystem]

@@ -50,13 +50,18 @@ kernel_link_args = [
     '-T' + source_root / 'linker.ld',
 ]
 
-kernel_include_dirs = include_directories('ports', 'core', 'adapters', 'apps')
+kernel_include_dirs = [
+    include_directories('ports', 'core', 'adapters', 'apps'),
+    include_directories('services/initd/include'),
+]
 
 kernel_sources = files(
     'boot/boot.S',
     'boot/vectors.S',
     'core/kmain.c',
     'core/boot_bundle_format.c',
+    'core/boot_bundle.c',
+    'services/initd/src/manifest.c',
     'core/filesystem_service_format.c',
     'core/service_format.c',
     'core/service_runtime.c',
@@ -129,7 +134,10 @@ subdir('services/initd')
 
 boot_bundle_fixture = custom_target(
     'item-b-boot-bundle-fixture',
-    input: [initd_app, initd_manifest],
+    input: [initd_app, initd_manifest,
+            app_target_by_name['authd'], app_target_by_name['compositord'],
+            app_target_by_name['provisiond'], app_target_by_name['rescue'],
+            app_target_by_name['shell']],
     output: 'item-b-boot-bundle.bin',
     command: [
         python,
@@ -137,8 +145,20 @@ boot_bundle_fixture = custom_target(
         '--output', '@OUTPUT@',
         '--artifact', 'init', 'executable', 'required,recovery', '@INPUT0@',
         '--artifact', 'manifest.base', 'manifest', 'required,recovery', '@INPUT1@',
+        '--artifact', 'authd', 'executable', 'required,recovery', '@INPUT2@',
+        '--artifact', 'compositord', 'executable', 'required,recovery', '@INPUT3@',
+        '--artifact', 'provisiond', 'executable', 'required,recovery', '@INPUT4@',
+        '--artifact', 'rescue', 'executable', 'recovery', '@INPUT5@',
+        '--artifact', 'shell', 'executable', 'required,recovery', '@INPUT6@',
     ],
     build_by_default: true,
+)
+boot_bundle_blob_header = custom_target(
+    'item-b-boot-bundle-header',
+    input: boot_bundle_fixture,
+    output: 'boot_bundle_blob.h',
+    command: [python, files('tools/embed_blob.py'),
+              '--symbol', 'neva_boot_bundle_blob', '@INPUT@', '@OUTPUT@'],
 )
 boot_bundle_external_fixture = custom_target(
     'item-b-external-boot-bundle-fixture',
@@ -162,6 +182,7 @@ boot_bundle_external_fixture = custom_target(
 
 kernel_sources += bootstrap_elf_headers
 kernel_sources += [ramfs_entries]
+kernel_sources += [boot_bundle_blob_header]
 
 kernel = executable(
     'neva',
@@ -221,6 +242,32 @@ vm_failure_kernel = executable(
     name_suffix: 'elf',
     include_directories: kernel_include_dirs,
     c_args: kernel_c_args + ['-DNEVA_VM_FAILURE_TEST'],
+    link_args: kernel_link_args,
+    link_depends: files('linker.ld'),
+    build_by_default: false,
+    install: false,
+)
+
+b2_recovery_kernel = executable(
+    'neva-b2-recovery',
+    kernel_sources,
+    name_prefix: '',
+    name_suffix: 'elf',
+    include_directories: kernel_include_dirs,
+    c_args: kernel_c_args + ['-DNEVA_B2_RECOVERY_TEST'],
+    link_args: kernel_link_args,
+    link_depends: files('linker.ld'),
+    build_by_default: false,
+    install: false,
+)
+
+b2_init_death_kernel = executable(
+    'neva-b2-init-death',
+    kernel_sources,
+    name_prefix: '',
+    name_suffix: 'elf',
+    include_directories: kernel_include_dirs,
+    c_args: kernel_c_args + ['-DNEVA_B2_INIT_DEATH_TEST'],
     link_args: kernel_link_args,
     link_depends: files('linker.ld'),
     build_by_default: false,
@@ -359,6 +406,31 @@ if qemu.found()
             '--nevfs', nevfs_image,
         ],
         depends: [kernel, fat32_image, ext4_image, nevfs_image],
+    )
+    run_target(
+        'b2-recovery-test',
+        command: [
+            python,
+            files('tools/run_b2_recovery_test.py'),
+            '--kernel', b2_recovery_kernel,
+            '--disk', fat32_image,
+            '--ext4', ext4_image,
+            '--nevfs', nevfs_image,
+        ],
+        depends: [b2_recovery_kernel, fat32_image, ext4_image, nevfs_image],
+    )
+    run_target(
+        'b2-init-death-test',
+        command: [
+            python,
+            files('tools/run_b2_recovery_test.py'),
+            '--kernel', b2_init_death_kernel,
+            '--disk', fat32_image,
+            '--ext4', ext4_image,
+            '--nevfs', nevfs_image,
+            '--marker', 'B2_RESCUE_MODE: initd death recovered',
+        ],
+        depends: [b2_init_death_kernel, fat32_image, ext4_image, nevfs_image],
     )
     run_target(
         'qemu-test',

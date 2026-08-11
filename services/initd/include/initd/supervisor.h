@@ -35,6 +35,9 @@ typedef struct {
     InitStatus (*request_stop)(void* context, uint16_t unit,
                                uint32_t generation, uint64_t process_cookie,
                                int force);
+    void (*terminal_action)(void* context, uint16_t unit,
+                            InitCriticalAction action,
+                            InitUnitResult result);
 } InitBackendVTable;
 
 typedef struct {
@@ -65,6 +68,9 @@ typedef struct {
     InitTransaction transaction;
     InitUnitRuntime units[INITD_MAX_UNITS];
     uint8_t transaction_active;
+    uint8_t shutdown_active;
+    int16_t shutdown_cursor;
+    InitCriticalAction terminal_action;
     InitStatus transaction_result;
 } InitSupervisor;
 
@@ -74,6 +80,8 @@ InitStatus init_supervisor_init(InitSupervisor* supervisor,
 InitStatus init_supervisor_start(InitSupervisor* supervisor,
                                  const char* root_name, uint64_t now_ms);
 InitStatus init_supervisor_step(InitSupervisor* supervisor, uint64_t now_ms);
+InitStatus init_supervisor_shutdown(InitSupervisor* supervisor,
+                                    uint64_t now_ms);
 InitStatus init_supervisor_notify_ready(InitSupervisor* supervisor,
                                         uint16_t unit, uint32_t generation,
                                         uint64_t now_ms);

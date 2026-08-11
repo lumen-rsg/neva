@@ -13,6 +13,9 @@
 
 #include "libneva.h"
 
+#define INITD_CONTROL_READY 1U
+#define INITD_CONTROL_WATCHDOG 2U
+
 // ============================================================================
 // Constants
 // ============================================================================
@@ -79,6 +82,7 @@ static const uint8_t g_cursor_shape[CURSOR_H] = {
 
 static uint32_t g_fb_handle;
 static uint32_t g_input_handle;
+static uint32_t g_system_handle;
 static uint32_t g_fb_shm_handle;
 static uint32_t* g_fb_pixels;
 static uint32_t g_fb_width;
@@ -97,6 +101,31 @@ static uint32_t g_focused_pid;
 static int32_t  g_mouse_x;
 static int32_t  g_mouse_y;
 static int      g_alt_pressed;
+
+static uint32_t startup_handle(const char* name, uint32_t type) {
+    NevaStartupHandleV1 record;
+    if (neva_startup_find(name, &record) != NEVA_STATUS_OK
+        || (type != 0 && record.object_type != type)) {
+        return NEVA_INVALID_HANDLE;
+    }
+    return record.handle;
+}
+
+static int initd_notify(uint32_t method) {
+    uint32_t control = startup_handle("control", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
+    const NevaStartupInfoV1* startup =
+        (const NevaStartupInfoV1*)(uintptr_t)USER_STARTUP_INFO_BASE;
+    NevaServiceResult result = sys_service_call(
+        control, method, startup->unit_id, startup->instance_generation,
+        0, 0, NEVA_DEADLINE_INFINITE);
+    if (!control || result.status != NEVA_STATUS_OK) {
+        neva_print("compositord: control status=");
+        neva_print_int((uint64_t)(int64_t)result.status);
+        neva_putc('\n');
+        return 0;
+    }
+    return 1;
+}
 
 // WM state
 static uint32_t g_wm_pid;          // 0 = no WM registered
@@ -954,6 +983,12 @@ static void handle_request(IpcMessage* msg) {
 // ============================================================================
 
 void main(void) {
+    g_system_handle = startup_handle("system", 0);
+    if (g_system_handle == NEVA_INVALID_HANDLE) {
+        neva_print("compositord: system capability not found\n");
+        sys_exit(1);
+    }
+
     // 1. Discover fb0 and input0
     g_fb_handle = sys_ns_lookup("fb0");
     g_input_handle = sys_ns_lookup("input0");
@@ -962,15 +997,29 @@ void main(void) {
         neva_print("compositord: fb0 not found\n");
         sys_exit(1);
     }
-    if (g_input_handle == 0) {
-        neva_print("compositord: input0 not found\n");
-        sys_exit(1);
-    }
-
     // 2. Get framebuffer info
     uint64_t info = sys_rpc(g_fb_handle, FB_RPC_GET_INFO, 0, 0);
     g_fb_width = (uint32_t)(info >> 32);
     g_fb_height = (uint32_t)(info & 0xFFFFFFFF);
+
+    // The nographic acceptance profile deliberately has no GPU/input device.
+    // Publish the control endpoint and readiness without touching zero-sized
+    // framebuffer state; the same supervised unit uses the full path on GUI
+    // boots where both resources exist.
+    if (g_input_handle == 0 || g_fb_width == 0 || g_fb_height == 0) {
+        uint32_t endpoint = sys_ipc_endpoint_create();
+        if (endpoint == 0
+            || sys_ns_register("compositor", endpoint,
+                               HANDLE_RIGHT_WRITE) < 0) {
+            sys_exit(1);
+        }
+        neva_print("compositord: headless ready\n");
+        if (!initd_notify(INITD_CONTROL_READY)) sys_exit(1);
+        while (1) {
+            sys_sleep(1000);
+            if (!initd_notify(INITD_CONTROL_WATCHDOG)) sys_exit(1);
+        }
+    }
 
     // 3. Map framebuffer
     g_fb_shm_handle = (uint32_t)sys_rpc(g_fb_handle, FB_RPC_MAP, 0, 0);
@@ -994,9 +1043,18 @@ void main(void) {
     }
 
     neva_print("compositord: ready\n");
+    if (!initd_notify(INITD_CONTROL_READY)) sys_exit(1);
+    uint64_t next_watchdog =
+        sys_rpc(g_system_handle, SYSTEM_RPC_UPTIME, 0, 0) + 1000U;
 
     // 5. Main loop
     while (1) {
+        uint64_t current_ms =
+            sys_rpc(g_system_handle, SYSTEM_RPC_UPTIME, 0, 0);
+        if (current_ms >= next_watchdog) {
+            if (!initd_notify(INITD_CONTROL_WATCHDOG)) sys_exit(1);
+            next_watchdog = current_ms + 1000U;
+        }
         if (g_active) {
             poll_input();
         }

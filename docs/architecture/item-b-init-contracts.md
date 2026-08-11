@@ -1,7 +1,7 @@
 # Item B Init Foundation Contracts
 
-Status: init foundation v1 accepted 2026-08-11; capability-native spawn,
-service-domain, service-port, and bootstrap protocols remain unfrozen
+Status: init v1 accepted and capability-native B2 production cutover complete
+2026-08-11; filesystem namespace enforcement remains B6
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
 
@@ -13,7 +13,8 @@ Plan: `docs/plans/item-b-services-filesystem-boundary.md`
 
 This document freezes the bounded manifest, dependency transaction, and service
 state semantics shared by the host unit compiler and the freestanding EL0 init
-manager. It does not freeze the B1 kernel protocols needed for production cutover.
+manager. The B1 kernel protocols used by the production backend are frozen in
+`docs/architecture/item-b-service-abi.md`.
 
 The following are normative v1 contracts:
 
@@ -24,15 +25,12 @@ The following are normative v1 contracts:
 - generation validation for readiness, watchdog, and exit events; and
 - restart delay, exponential backoff, watchdog, timeout, and rate-limit behavior.
 
-The following remain transitional or unfrozen:
-
-- `apps/init.c` and `/etc/init.cfg`;
-- the PID/path-based backend in `services/initd/app/legacy_backend.c`;
-- spawn-from-executable-capability and named bootstrap handles;
-- process and service-domain capability ABIs;
-- stable service-port, remote-object, readiness-control, and credential ABIs;
-- boot-bundle authentication and recovery-action ABIs; and
-- filesystem namespace/provider protocols beyond the declarative manifest fields.
+The production backend is `services/initd/app/capability_backend.c`. Transitional
+`apps/init.c`, `/etc/init.cfg`, and the PID/path backend are not in the boot path.
+Spawn, process/domain, stable-port, named-startup, BootBundle, credential move,
+and recovery-action behavior is capability-native. Filesystem namespace/provider
+protocols beyond the declarative manifest fields remain B6; until then those
+records are validated policy rather than claims of sealed path isolation.
 
 No unfrozen mechanism may change the observable v1 manifest or transaction
 semantics without a versioned contract amendment.
