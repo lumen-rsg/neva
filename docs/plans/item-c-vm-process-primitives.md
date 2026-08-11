@@ -1,6 +1,6 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C2 closed and C3 next as of 2026-08-11;
+Status: implementation active; C0-C3 closed and C4 next as of 2026-08-11;
 C0-C5 foundation contracts frozen v1 on 2026-08-09
 
 Audit source: `AUDIT.md`, architectural roadmap Item C
@@ -54,20 +54,22 @@ The plan is based on the current tree, not only on the audit sentence:
 
 - Each address space now owns a sorted, bounded `VmArea` map with transactional
   split/remove/protect operations, authoritative guards and reservations, and
-  IRQ-safe lifetime/VM locking. C3 still needs the COW page state.
+  IRQ-safe lifetime/VM locking. Private fork mappings now use referenced COW
+  frames with frame-owned commit credit and serialized resolution claims.
 - EL0 mappings are non-global and ASID-scoped; copied kernel mappings are EL0-XN,
   and kernel text/rodata/data permissions are tightened before userspace starts.
 - `core/sys_vm.c` publishes anonymous `mmap` and `brk` reservations without data
   pages. The fixed stack is also lazy, while private writable commitments are
   charged before VMA publication under hard per-process and global limits.
 - The lower-EL path decodes instruction/data translation and access faults,
-  resolves authorized anonymous first touches, distinguishes read/write/execute,
-  and delivers `SIGBUS` for impossible committed allocation and `SIGSEGV` for
-  invalid, protection, guard, or kernel-range faults. C3 and C6 add COW and pager
-  outcomes to the same classifier.
-- `mmu_fork_user_mapping()` eagerly allocates and copies every present private
-  page. It deliberately excludes SHM, IPC, and device windows and has no VMA
-  inheritance policy.
+  resolves authorized anonymous first touches and COW permission faults,
+  distinguishes read/write/execute, and delivers `SIGBUS` for impossible
+  committed allocation and `SIGSEGV` for invalid, protection, guard, or
+  kernel-range faults. C6 adds pager outcomes to the same classifier.
+- `mmu_fork_user_mapping()` clones inheritable VMAs, omits transient fault state
+  and `VM_MAP_DONTFORK` mappings, shares present private frames, and downgrades
+  writable parent leaves only after the child transaction is complete. Legacy
+  SHM, IPC, and device windows remain explicitly non-inherited.
 - `sys_wait` is a userspace retry loop. The kernel yields when a child is alive,
   but does not atomically enqueue the parent on a child-exit condition, so wait
   consumes runnable turns and has no wait-any, no-hang, stop/continue, or signal
@@ -287,8 +289,8 @@ runner checks). Every failure was consumed at its intended boundary, preserved
 mapping contents and addresses, and returned kernel-heap and PMM counts to the
 exact pre-operation baseline before the same operation succeeded. Injection
 control symbols are absent from the production kernel. C2 below supersedes the
-eager data-page path while retaining the same rollback gate. Item C remains open;
-the next implementation milestone is C3.
+eager data-page path while retaining the same rollback gate. At this closure,
+C2 was the next implementation milestone.
 
 Production work:
 
@@ -334,7 +336,7 @@ a data frame, exactly one zero-filled frame on first touch, per-process and glob
 commit boundaries, system-reserve protection, transactional cross-page user copy,
 typed `SIGBUS`/`SIGSEGV` outcomes, first-touch claim generations, unmap/remap
 cancellation, and exact exec/exit/OOM accounting baselines. Item C remains open;
-the next implementation milestone is C3.
+C3 was the next implementation milestone at this closure.
 
 Production work:
 
@@ -372,6 +374,27 @@ Verification gate:
   exit, and OOM injection tests converge to exact accounting baselines.
 
 ### Milestone C3: Copy-on-write fork
+
+Status: closed on 2026-08-11. Implementation and focused tests are recorded in
+`80b3592`. The closure gate passed the warning-clean production build followed
+by an immediate no-op build, 18/18 native host suites, all four sanitizer fuzz
+domains at 5,000 inputs each, and reproducible comparison of all 87 shipped
+artifacts. Production-kernel QEMU suites passed at 1, 4, and 8 vCPUs (55/55,
+58/58, and 62/62 checks). The PID-scoped failure kernel passed its focused gate
+at the same CPU counts (14/14, 17/17, and 21/21), with a consecutive clean
+8-vCPU repeat for both the COW writer race and failure rollback.
+
+The C3 test maps and touches 256 private pages, observes only page-table and
+metadata cost across fork rather than 256 duplicate data frames, verifies
+identical initial contents and page-at-a-time divergence, races parent and child
+writes, rejects writes to read-only image pages, and covers child exec plus both
+child-first and parent-first exit. Existing shared-page and ASID-rollover tests
+remain green. Test-only injection forces VMA metadata, child page-table, frame
+reference, and COW replacement allocation failures; exact non-address parent PTE
+state, contents, heap use, PMM counts, and recovery are checked. Pager-backed
+private pages and inheritable shared memory objects remain C6 work because no
+`VmObject`/pager implementation exists yet; handle-flag preservation remains C5.
+Item C remains open; the next implementation milestone is C4.
 
 Production work:
 

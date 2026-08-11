@@ -146,11 +146,11 @@ Progress:
   own references, the final release performs the free, and invalid, pinned, or
   wrong-kind releases are rejected under the PMM lock. Host tests cover shared
   references, pins, last-release reuse, and rejected frees.
-- [x] EL0 mappings are recorded in an explicit per-address-space region ledger
-  and tagged as private, SHM, IPC, or device-backed. Teardown releases only the
-  ownership recorded for each region, fork eagerly copies private mappings and
-  excludes external windows, and failed map/load operations roll back their
-  frame and mapping references.
+- [x] EL0 mappings are recorded in explicit typed VMAs and tagged as private,
+  SHM, IPC, or device-backed. Teardown releases only the ownership recorded for
+  each mapping. Fork clones inheritable VMAs, shares private frames through
+  read-only COW PTEs, excludes external windows, and rolls back failed
+  preparation without changing parent leaf state or frame references.
 - [x] SHM mappings retain both their object and frame independently of process
   handles, enforce read-only versus writable grants, and are released in a
   defined unmap/exec/exit order. The QEMU ownership test proves a shared page
@@ -511,24 +511,32 @@ Progress:
   lower-EL fault resolution, first-touch claim generations, transactional lazy
   user copies, `SIGBUS` exhaustion, and deterministic metadata/data/page-table
   failure injection preserve exact accounting under unmap, exec, exit, and OOM.
-  Item C remains open for C3 and later milestones.
+- [x] C3 replaced eager private-page copying with transactional COW fork.
+  Frame-owned commit credits and per-frame claims serialize concurrent writers
+  without holding the PMM lock across a page copy; permission faults revalidate
+  and replace one leaf with ASID-qualified invalidation, while sole owners regain
+  write access without copying. Tests cover 256 resident pages, parent/child
+  divergence, read-only images, child exec, both exit orders, SMP writer races,
+  ASID rollover, and exact metadata/page-table/frame-reference/COW-allocation
+  rollback. Item C remains open for C4 and later milestones.
 
 ## Observed verification baseline
 
 - The pinned Arm GNU 15.3.Rel1 toolchain completes the warning-clean cross-build;
   an immediate incremental build is a no-op, and generated dependency records
   track kernel and userspace headers.
-- Two isolated builds produce identical SHA-256 digests for all 86 shipped
+- Two isolated builds produce identical SHA-256 digests for all 87 shipped
   kernel, application, runtime, and filesystem artifacts. Kernel ELF load
   segments are independently checked as RX, R, and RW.
 - All 18 host suites pass. Sanitizer-backed libFuzzer harnesses each process
   5,000 ELF, DTB, filesystem, and network-protocol inputs without a finding.
-- Full QEMU runs pass 54 checks at 1 vCPU, 57 at 4 vCPUs, and 61 at 8 vCPUs,
+- Full QEMU runs pass 55 checks at 1 vCPU, 58 at 4 vCPUs, and 62 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
   hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
-  and demand-fault behavior, and SMP stress. The injected C2 kernel separately
-  passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs. Test media remain
-  byte-identical because each QEMU session uses private temporary copies.
+  and demand-fault behavior, C3 COW fork, and SMP stress. The injected VM kernel
+  separately passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.
+  Test media remain byte-identical because each QEMU session uses private
+  temporary copies.
 - Fault-access and structured-panic injection pass. FAT32 oversized geometry,
   ext4 unsupported incompatibility bits, and inconsistent NevFS free counts all
   fail closed in dedicated corrupt-media boots.
