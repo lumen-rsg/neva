@@ -206,7 +206,8 @@ TESTS = [
 
     # P1.1: execute permissions, rollback, and successful image replacement.
     ('test_exec', [b'EXEC_PERMISSION_TEST: PASS',
-                   b'EXEC_TRANSACTION_TEST: ROLLBACK PASS', b'PID  STATE'],
+                   b'EXEC_TRANSACTION_TEST: ROLLBACK PASS',
+                   b'CLOEXEC_TEST: PASS'],
      'exec_transaction'),
 
     # P0.4: >256 process lifetimes force ASID rollover while exit, remote

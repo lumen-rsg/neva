@@ -967,12 +967,16 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 shm_unmap_all(current);
                 ipc_buffer_cleanup_thread(current);
 
-                AddressSpace* old_as = current->address_space;
-                current->address_space = new_as;
                 current->brk_floor = elf_result.brk_base;
                 current->brk_base = elf_result.brk_base;
                 current->brk_limit = elf_result.brk_base + (2048 * MMU_PAGE_SIZE);
-                mmu_activate_address_space(new_as);
+
+                // All fallible image preparation is complete. Detach the
+                // process-local CLOEXEC set and publish the new address space
+                // at one commit point. TTBR0 changes with local IRQs masked;
+                // final destructors run afterward without the capability lock.
+                AddressSpace* old_as = process_handle_exec_commit(current,
+                                                                   new_as);
                 destroy_process_address_space(old_as);
 
                 // Reset signal state
@@ -1568,6 +1572,33 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             NevaThread* current = scheduler_current_thread();
             frame->x[0] = (uint64_t)process_handle_release(
                 current, (neva_handle_t)frame->x[0]);
+            break;
+        }
+
+        case SYS_HANDLE_GET_FLAGS: {
+            if (frame->x[0] > UINT32_MAX) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+                break;
+            }
+            uint32_t flags = 0;
+            NevaStatus status = process_handle_get_flags(
+                scheduler_current_thread(), (neva_handle_t)frame->x[0],
+                &flags);
+            frame->x[0] = status == NEVA_STATUS_OK
+                ? flags : (uint64_t)(int64_t)status;
+            break;
+        }
+
+        case SYS_HANDLE_SET_FLAGS: {
+            if (frame->x[0] > UINT32_MAX || frame->x[1] > UINT32_MAX) {
+                frame->x[0] = frame->x[0] > UINT32_MAX
+                    ? (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE
+                    : (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+                break;
+            }
+            frame->x[0] = (uint64_t)(int64_t)process_handle_set_flags(
+                scheduler_current_thread(), (neva_handle_t)frame->x[0],
+                (uint32_t)frame->x[1]);
             break;
         }
 

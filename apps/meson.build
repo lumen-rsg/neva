@@ -61,6 +61,7 @@ app_names = [
     'test_events_wait',
     'test_fork',
     'test_exec',
+    'test_cloexec_helper',
     'ipc_buf_parent',
     'ipc_buf_child',
     'async_server',

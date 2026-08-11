@@ -97,6 +97,13 @@ int open(const char *path, int flags, ...) {
 
     if (file_h == 0 || file_h == (uint64_t)-1) return -1;
 
+    if (sys_handle_set_flags((uint32_t)file_h, HANDLE_FLAG_CLOEXEC)
+        != NEVA_STATUS_OK) {
+        sys_rpc((uint32_t)file_h, FILE_RPC_CLOSE, 0, 0);
+        sys_handle_close((uint32_t)file_h);
+        return -1;
+    }
+
     // Find free fd
     for (int i = 3; i < MAX_FDS; i++) {
         if (fd_table[i].handle == 0) {
@@ -108,6 +115,7 @@ int open(const char *path, int flags, ...) {
     }
     // No free fd — close the file handle
     sys_rpc((uint32_t)file_h, FILE_RPC_CLOSE, 0, 0);
+    sys_handle_close((uint32_t)file_h);
     return -1;
 }
 
@@ -118,6 +126,7 @@ int close(int fd) {
     uint32_t h = fd_table[fd].handle;
     if (h == 0) return -1;
     sys_rpc(h, FILE_RPC_CLOSE, 0, 0);
+    sys_handle_close(h);
     fd_table[fd].handle = 0;
     return 0;
 }

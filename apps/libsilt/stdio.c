@@ -330,9 +330,17 @@ FILE* fopen(const char* path, const char* mode) {
 
     if (file_h == 0 || file_h == (uint64_t)-1) return NULL;
 
+    if (sys_handle_set_flags((uint32_t)file_h, HANDLE_FLAG_CLOEXEC)
+        != NEVA_STATUS_OK) {
+        sys_rpc((uint32_t)file_h, FILE_RPC_CLOSE, 0, 0);
+        sys_handle_close((uint32_t)file_h);
+        return NULL;
+    }
+
     FILE* f = (FILE*)malloc(sizeof(FILE));
     if (!f) {
         sys_rpc((uint32_t)file_h, FILE_RPC_CLOSE, 0, 0);
+        sys_handle_close((uint32_t)file_h);
         return NULL;
     }
 
@@ -360,6 +368,7 @@ int fclose(FILE* f) {
     if (!f) return EOF;
     if (f == stdin || f == stdout || f == stderr) return 0;
     sys_rpc(f->file_handle, FILE_RPC_CLOSE, 0, 0);
+    sys_handle_close(f->file_handle);
     free(f);
     return 0;
 }

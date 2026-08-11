@@ -126,6 +126,22 @@ static inline int sys_handle_close(uint32_t handle) {
     return (int)x0;
 }
 
+static inline int64_t sys_handle_get_flags(uint32_t handle) {
+    register uint64_t x0 __asm__("x0") = handle;
+    register uint64_t x8 __asm__("x8") = SYS_HANDLE_GET_FLAGS;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+    return (int64_t)x0;
+}
+
+static inline NevaStatus sys_handle_set_flags(uint32_t handle,
+                                               uint32_t flags) {
+    register uint64_t x0 __asm__("x0") = handle;
+    register uint64_t x1 __asm__("x1") = flags;
+    register uint64_t x8 __asm__("x8") = SYS_HANDLE_SET_FLAGS;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory");
+    return (NevaStatus)(int64_t)x0;
+}
+
 static inline uint32_t sys_ipc_endpoint_create(void) {
     register uint64_t x0 __asm__("x0");
     register uint64_t x8 __asm__("x8") = SYS_IPC_ENDPOINT_CREATE;

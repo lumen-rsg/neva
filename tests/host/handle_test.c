@@ -11,6 +11,8 @@
 
 static int g_fail_allocation;
 static int g_destroy_count;
+static int g_event_removal_count;
+static uint32_t g_event_removal_pid;
 static atomic_int g_smp_ready;
 static atomic_int g_smp_continue;
 static atomic_int g_smp_rpc_count;
@@ -18,7 +20,8 @@ static atomic_int g_smp_destroy_count;
 
 void event_capability_removed(NevaEvent* event, uint32_t holder_pid) {
     (void)event;
-    (void)holder_pid;
+    g_event_removal_count++;
+    g_event_removal_pid = holder_pid;
 }
 
 static void count_destroy(NevaObject* object) {
@@ -167,6 +170,24 @@ int main(void) {
     neva_handle_t attenuated = process_handle_register(
         &transfer_source, &transfer_object,
         HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER);
+    failed += expect(process_handle_set_flags(&transfer_source, attenuated,
+                                              HANDLE_FLAG_CLOEXEC)
+                     == NEVA_STATUS_OK,
+                     "valid handle flags are accepted without consuming rights");
+    uint32_t source_flags = 0;
+    failed += expect(process_handle_get_flags(&transfer_source, attenuated,
+                                              &source_flags)
+                     == NEVA_STATUS_OK
+                     && source_flags == HANDLE_FLAG_CLOEXEC,
+                     "handle flags round-trip independently of rights");
+    failed += expect(process_handle_set_flags(&transfer_source, attenuated,
+                                              HANDLE_FLAGS_MASK << 1)
+                     == NEVA_STATUS_INVALID_ARGUMENT
+                     && process_handle_get_flags(&transfer_source, attenuated,
+                                                 &source_flags)
+                        == NEVA_STATUS_OK
+                     && source_flags == HANDLE_FLAG_CLOEXEC,
+                     "unknown handle flags fail without changing the entry");
     neva_handle_t received = process_handle_transfer(
         &transfer_source, &transfer_destination, attenuated, HANDLE_RIGHT_ALL);
     failed += expect(received != NEVA_INVALID_HANDLE,
@@ -183,6 +204,20 @@ int main(void) {
                      && received_rights
                         == (HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER),
                      "reported transfer rights equal attenuated source rights");
+    uint32_t received_flags = UINT32_MAX;
+    failed += expect(process_handle_get_flags(&transfer_destination, received,
+                                              &received_flags)
+                     == NEVA_STATUS_OK && received_flags == 0,
+                     "ordinary IPC-style transfer clears local flags");
+    neva_handle_t copied = process_handle_copy(
+        &transfer_source, attenuated, HANDLE_RIGHT_RPC);
+    uint32_t copied_flags = UINT32_MAX;
+    failed += expect(copied != NEVA_INVALID_HANDLE
+                     && process_handle_get_flags(&transfer_source, copied,
+                                                 &copied_flags)
+                        == NEVA_STATUS_OK
+                     && copied_flags == 0,
+                     "duplicate and attenuated handles start with flags clear");
 
     NevaObject immobile_object;
     object_init(&immobile_object, &test_vtable);
@@ -237,13 +272,112 @@ int main(void) {
                      "stale generation cannot close replacement object");
 
     NevaThread clone = { .id = 22 };
-    failed += expect(handle_table_init(&clone) == 0
+    failed += expect(process_handle_set_flags(&transfer_destination,
+                                              replacement,
+                                              HANDLE_FLAG_CLOEXEC)
+                     == NEVA_STATUS_OK
+                     && handle_table_init(&clone) == 0
                      && process_handle_clone_all(&clone,
                                                  &transfer_destination) == 0,
                      "fork-style handle clone succeeds");
     failed += expect_process_object(&clone, replacement, HANDLE_RIGHT_RPC,
                                     &replacement_object,
                                     "fork-style clone preserves opaque handle generation");
+    uint32_t clone_flags = 0;
+    failed += expect(process_handle_get_flags(&clone, replacement,
+                                              &clone_flags)
+                     == NEVA_STATUS_OK
+                     && clone_flags == HANDLE_FLAG_CLOEXEC,
+                     "fork-style clone preserves process-local flags");
+    process_handle_close_on_exec(&clone);
+    failed += expect(process_handle_get_flags(&clone, replacement,
+                                              &clone_flags)
+                     == NEVA_STATUS_BAD_HANDLE
+                     && expect_process_object(&transfer_destination,
+                                              replacement, HANDLE_RIGHT_RPC,
+                                              &replacement_object,
+                                              "parent handle survives child exec")
+                        == 0,
+                     "forked flags close only the execing child's handle");
+
+    NevaThread exec_process = { .id = 23 };
+    NevaObject exec_destroyed;
+    NevaObject exec_survivor;
+    NevaObject mapped_object;
+    NevaObject event_object;
+    object_init(&exec_destroyed, &lifetime_vtable);
+    object_init(&exec_survivor, &test_vtable);
+    object_init(&mapped_object, &lifetime_vtable);
+    object_init_typed(&event_object, &lifetime_vtable, NEVA_OBJECT_EVENT);
+    failed += expect(handle_table_init(&exec_process) == 0,
+                     "exec fixture handle table initialized");
+    neva_handle_t exec_closed = process_handle_register(
+        &exec_process, &exec_destroyed, HANDLE_RIGHT_READ);
+    neva_handle_t exec_kept = process_handle_register(
+        &exec_process, &exec_survivor, HANDLE_RIGHT_RPC);
+    neva_handle_t mapped_handle = process_handle_register(
+        &exec_process, &mapped_object, HANDLE_RIGHT_ALL);
+    neva_handle_t event_handle = process_handle_register(
+        &exec_process, &event_object, HANDLE_RIGHT_ALL);
+    NevaObject* mapping_reference = object_acquire(&mapped_object);
+    failed += expect(exec_closed != NEVA_INVALID_HANDLE
+                     && exec_kept != NEVA_INVALID_HANDLE
+                     && mapped_handle != NEVA_INVALID_HANDLE
+                     && event_handle != NEVA_INVALID_HANDLE
+                     && mapping_reference == &mapped_object
+                     && process_handle_set_flags(&exec_process, exec_closed,
+                                                 HANDLE_FLAG_CLOEXEC)
+                        == NEVA_STATUS_OK
+                     && process_handle_set_flags(&exec_process, mapped_handle,
+                                                 HANDLE_FLAG_CLOEXEC)
+                        == NEVA_STATUS_OK
+                     && process_handle_set_flags(&exec_process, event_handle,
+                                                 HANDLE_FLAG_CLOEXEC)
+                        == NEVA_STATUS_OK,
+                     "exec fixture publishes flagged and retained handles");
+    int destroys_before_exec = g_destroy_count;
+    process_handle_close_on_exec(&exec_process);
+    uint32_t kept_flags = UINT32_MAX;
+    failed += expect(process_handle_get_flags(&exec_process, exec_closed, NULL)
+                     == NEVA_STATUS_INVALID_ARGUMENT
+                     && process_handle_get_flags(&exec_process, exec_closed,
+                                                 &source_flags)
+                        == NEVA_STATUS_BAD_HANDLE
+                     && process_handle_get_flags(&exec_process, exec_kept,
+                                                 &kept_flags)
+                        == NEVA_STATUS_OK
+                     && kept_flags == 0
+                     && expect_process_object(&exec_process, exec_kept,
+                                              HANDLE_RIGHT_RPC,
+                                              &exec_survivor,
+                                              "unflagged exec handle preserves rights")
+                        == 0,
+                     "exec closes only flagged entries and preserves survivors");
+    failed += expect(g_destroy_count == destroys_before_exec + 2
+                     && mapped_object.ref_count == 1,
+                     "last-close destruction runs while mapping references survive");
+    failed += expect(g_event_removal_count == 1
+                     && g_event_removal_pid == exec_process.id,
+                     "exec close reports removed event capability outside lock");
+    neva_handle_t exec_replacement = process_handle_register(
+        &exec_process, &capability_object, HANDLE_RIGHT_READ);
+    uint32_t replacement_flags = UINT32_MAX;
+    failed += expect(exec_replacement != NEVA_INVALID_HANDLE
+                     && exec_replacement != exec_closed
+                     && process_handle_get_flags(&exec_process,
+                                                 exec_replacement,
+                                                 &replacement_flags)
+                        == NEVA_STATUS_OK
+                     && replacement_flags == 0
+                     && expect_process_object(&exec_process, exec_closed,
+                                              HANDLE_RIGHT_READ, NULL,
+                                              "exec-stale generation is rejected")
+                        == 0,
+                     "exec advances generations before slot reuse");
+    object_release(mapping_reference);
+    failed += expect(g_destroy_count == destroys_before_exec + 3,
+                     "mapped object is destroyed after its final mapping reference");
+    process_handle_release_all(&exec_process);
 
     static const INevaObjectVTable smp_vtable = {
         .destroy = smp_destroy,

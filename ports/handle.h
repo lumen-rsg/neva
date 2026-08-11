@@ -17,11 +17,13 @@ typedef uint32_t neva_handle_t;
 typedef struct {
     NevaObject* obj;
     uint32_t rights;
+    uint32_t flags;
     uint32_t generation;
 } HandleEntry;
 
 // Forward declaration
 struct NevaThread;
+struct AddressSpace;
 
 // Core contract: The Handle Manager maps handles to objects securely.
 neva_handle_t handle_register(NevaObject* obj);
@@ -54,6 +56,12 @@ NevaObject*   process_handle_acquire_rpc(struct NevaThread* t,
                                          uint32_t* rights_out);
 int           process_handle_get_rights(struct NevaThread* t, neva_handle_t handle,
                                         uint32_t* rights_out);
+NevaStatus    process_handle_get_flags(struct NevaThread* t,
+                                       neva_handle_t handle,
+                                       uint32_t* flags_out);
+NevaStatus    process_handle_set_flags(struct NevaThread* t,
+                                       neva_handle_t handle,
+                                       uint32_t flags);
 int           process_handle_attenuate(struct NevaThread* t,
                                        neva_handle_t handle,
                                        uint32_t requested_rights);
@@ -65,6 +73,11 @@ neva_handle_t process_handle_transfer(struct NevaThread* source,
 int           process_handle_release(struct NevaThread* t, neva_handle_t handle);
 int           process_handle_clone_all(struct NevaThread* destination,
                                        const struct NevaThread* source);
+void          process_handle_close_on_exec(struct NevaThread* t);
+#ifndef NEVA_HOST_TEST
+struct AddressSpace* process_handle_exec_commit(struct NevaThread* t,
+                                                struct AddressSpace* new_as);
+#endif
 void          process_handle_release_all(struct NevaThread* t);
 
 // Revoke a capability from other processes (0 = all other processes)

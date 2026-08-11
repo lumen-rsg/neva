@@ -297,6 +297,46 @@ static void test_cow_failures(void) {
     }
 }
 
+static void test_exec_failures(void) {
+    uint32_t vfs = sys_ns_lookup("vfs");
+    uint32_t flagged = (uint32_t)sys_rpc(
+        vfs, VFS_RPC_OPEN, (uint64_t)(uintptr_t)"/etc/passwd", 0);
+    uint32_t retained = (uint32_t)sys_rpc(
+        vfs, VFS_RPC_OPEN, (uint64_t)(uintptr_t)"/etc/passwd", 0);
+    if (vfs == NEVA_INVALID_HANDLE || flagged == NEVA_INVALID_HANDLE
+        || flagged == UINT32_MAX || retained == NEVA_INVALID_HANDLE
+        || retained == UINT32_MAX
+        || sys_handle_set_flags(flagged, HANDLE_FLAG_CLOEXEC)
+            != NEVA_STATUS_OK) {
+        fail("exec failure setup");
+    }
+
+    const uint32_t failure_kinds[] = {
+        VM_FAILURE_PAGE_TABLE,
+        VM_FAILURE_METADATA,
+    };
+    for (size_t i = 0; i < sizeof(failure_kinds) / sizeof(failure_kinds[0]);
+         i++) {
+        if (arm_failure(failure_kinds[i], 1) < 0
+            || sys_exec("true", NULL, 0) != -1
+            || failure_consumed() < 0
+            || sys_handle_get_flags(flagged) != HANDLE_FLAG_CLOEXEC
+            || sys_handle_get_flags(retained) != 0
+            || sys_rpc(flagged, FILE_RPC_SIZE, 0, 0) == (uint64_t)-1
+            || sys_rpc(retained, FILE_RPC_SIZE, 0, 0) == (uint64_t)-1) {
+            fail("exec preparation preserves handles");
+        }
+    }
+
+    if (sys_rpc(flagged, FILE_RPC_CLOSE, 0, 0) == (uint64_t)-1
+        || sys_handle_close(flagged) != 0
+        || sys_rpc(retained, FILE_RPC_CLOSE, 0, 0) == (uint64_t)-1
+        || sys_handle_close(retained) != 0
+        || sys_handle_close(vfs) != 0) {
+        fail("exec failure cleanup");
+    }
+}
+
 static void warm_allocator(void) {
     uint8_t* mapping = fixed_map(TEST_BASE, USER_PAGE_SIZE);
     if ((uintptr_t)mapping != TEST_BASE
@@ -324,6 +364,7 @@ static void run_failure_matrix(void) {
     test_sbrk_failures();
     test_shm_failures();
     test_cow_failures();
+    test_exec_failures();
     if (!memory_unchanged(baseline)) fail("live final accounting");
     sys_exit(0);
 }

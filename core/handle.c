@@ -256,6 +256,7 @@ int handle_table_init(NevaThread* t) {
     for (int i = 0; i < PROCESS_MAX_HANDLES; i++) {
         handles[i].obj = NULL;
         handles[i].rights = 0;
+        handles[i].flags = 0;
         handles[i].generation = 0;
     }
     uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
@@ -277,6 +278,7 @@ static neva_handle_t process_handle_register_locked(NevaThread* t,
             }
             t->handles[i].obj = obj;
             t->handles[i].rights = rights;
+            t->handles[i].flags = 0;
             obj->ref_count++;
             return process_handle_encode(i, t->handles[i].generation);
         }
@@ -291,6 +293,7 @@ static neva_handle_t process_handle_register_locked(NevaThread* t,
     t->handle_count++;
     t->handles[h].obj = obj;
     t->handles[h].rights = rights;
+    t->handles[h].flags = 0;
     obj->ref_count++;
     return process_handle_encode(h, t->handles[h].generation);
 }
@@ -375,6 +378,38 @@ int process_handle_get_rights(NevaThread* t, neva_handle_t handle,
     return result;
 }
 
+NevaStatus process_handle_get_flags(NevaThread* t, neva_handle_t handle,
+                                    uint32_t* flags_out) {
+    if (!flags_out) return NEVA_STATUS_INVALID_ARGUMENT;
+
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    HandleEntry* entry = process_handle_entry_locked(t, handle);
+    if (!entry) {
+        capability_unlock(irq_state);
+        return NEVA_STATUS_BAD_HANDLE;
+    }
+    *flags_out = entry->flags;
+    capability_unlock(irq_state);
+    return NEVA_STATUS_OK;
+}
+
+NevaStatus process_handle_set_flags(NevaThread* t, neva_handle_t handle,
+                                    uint32_t flags) {
+    if ((flags & ~HANDLE_FLAGS_MASK) != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    HandleEntry* entry = process_handle_entry_locked(t, handle);
+    if (!entry) {
+        capability_unlock(irq_state);
+        return NEVA_STATUS_BAD_HANDLE;
+    }
+    entry->flags = flags;
+    capability_unlock(irq_state);
+    return NEVA_STATUS_OK;
+}
+
 int process_handle_attenuate(NevaThread* t, neva_handle_t handle,
                              uint32_t requested_rights) {
     uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
@@ -446,6 +481,7 @@ int process_handle_release(NevaThread* t, neva_handle_t handle) {
     capref_remove_locked(obj, t, slot);
     entry->obj = NULL;
     entry->rights = 0;
+    entry->flags = 0;
     process_handle_advance_generation(entry);
 
     int notify_event = obj->type == NEVA_OBJECT_EVENT;
@@ -486,6 +522,7 @@ int process_handle_clone_all(NevaThread* destination, const NevaThread* source) 
                 rollback_entry->obj->ref_count--;
                 rollback_entry->obj = NULL;
                 rollback_entry->rights = 0;
+                rollback_entry->flags = 0;
             }
             destination->handle_count = 1;
             capability_unlock(irq_state);
@@ -493,11 +530,91 @@ int process_handle_clone_all(NevaThread* destination, const NevaThread* source) 
         }
         destination_entry->obj = source_entry->obj;
         destination_entry->rights = source_entry->rights;
+        destination_entry->flags = source_entry->flags;
         destination_entry->obj->ref_count++;
     }
     capability_unlock(irq_state);
     return 0;
 }
+
+typedef struct {
+    NevaObject* destroy[PROCESS_MAX_HANDLES - 1];
+    NevaEvent* notify[PROCESS_MAX_HANDLES - 1];
+    uint32_t destroy_count;
+    uint32_t notify_count;
+} HandleCloseBatch;
+
+static void process_handle_detach_cloexec_locked(NevaThread* t,
+                                                  HandleCloseBatch* batch) {
+    if (!t || !t->handles || !batch) return;
+
+    for (uint32_t slot = 1; slot < t->handle_count; slot++) {
+        HandleEntry* entry = &t->handles[slot];
+        if (!entry->obj || (entry->flags & HANDLE_FLAG_CLOEXEC) == 0) continue;
+
+        NevaObject* obj = entry->obj;
+        capref_remove_locked(obj, t, slot);
+        entry->obj = NULL;
+        entry->rights = 0;
+        entry->flags = 0;
+        process_handle_advance_generation(entry);
+
+        if (obj->type == NEVA_OBJECT_EVENT) {
+            // Keep the event alive while cancellation observes the detached
+            // capability. The final release, including destruction, is done
+            // after the capability lock is dropped.
+            obj->ref_count++;
+            batch->notify[batch->notify_count++] = (NevaEvent*)obj;
+            (void)object_drop_locked(obj);
+        } else {
+            NevaObject* dead = object_drop_locked(obj);
+            if (dead) batch->destroy[batch->destroy_count++] = dead;
+        }
+    }
+}
+
+static void process_handle_finish_close_batch(NevaThread* t,
+                                               HandleCloseBatch* batch) {
+    if (!t || !batch) return;
+    for (uint32_t i = 0; i < batch->notify_count; i++) {
+        event_capability_removed(batch->notify[i], t->id);
+        object_release(&batch->notify[i]->base);
+    }
+    for (uint32_t i = 0; i < batch->destroy_count; i++) {
+        object_destroy(batch->destroy[i]);
+    }
+}
+
+void process_handle_close_on_exec(NevaThread* t) {
+    if (!t) return;
+
+    HandleCloseBatch batch = { 0 };
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    process_handle_detach_cloexec_locked(t, &batch);
+    capability_unlock(irq_state);
+    process_handle_finish_close_batch(t, &batch);
+}
+
+#ifndef NEVA_HOST_TEST
+AddressSpace* process_handle_exec_commit(NevaThread* t, AddressSpace* new_as) {
+    if (!t || !new_as) return NULL;
+
+    HandleCloseBatch batch = { 0 };
+    uint64_t irq_state = spinlock_acquire_irqsave(&capability_lock);
+    process_handle_detach_cloexec_locked(t, &batch);
+    AddressSpace* old_as = t->address_space;
+    t->address_space = new_as;
+    spinlock_release(&capability_lock);
+
+    // Keep local IRQs masked between publishing the replacement address-space
+    // pointer and loading its TTBR0. The capability lock is not held while the
+    // ASID allocator runs or while object callbacks execute.
+    mmu_activate_address_space(new_as);
+    spinlock_irq_restore(irq_state);
+    process_handle_finish_close_batch(t, &batch);
+    return old_as;
+}
+#endif
 
 void process_handle_release_all(NevaThread* t) {
     if (!t) return;
@@ -517,6 +634,9 @@ void process_handle_release_all(NevaThread* t) {
             NevaObject* dead = object_drop_locked(obj);
             if (dead) destroy[destroy_count++] = dead;
         }
+        handles[i].obj = NULL;
+        handles[i].rights = 0;
+        handles[i].flags = 0;
     }
     t->handles = NULL;
     t->handle_count = 0;
@@ -569,6 +689,7 @@ int process_handle_revoke(NevaThread* caller, neva_handle_t handle, uint32_t tar
             // Invalidate the handle slot in the target process
             cur->holder->handles[cur->slot].obj = NULL;
             cur->holder->handles[cur->slot].rights = 0;
+            cur->holder->handles[cur->slot].flags = 0;
             process_handle_advance_generation(&cur->holder->handles[cur->slot]);
 
             // Decrement ref_count

@@ -15,6 +15,17 @@ static void fail(const char* reason) {
     sys_exit(1);
 }
 
+static size_t append_uint(char* buffer, size_t offset, uint32_t value) {
+    char digits[10];
+    size_t count = 0;
+    do {
+        digits[count++] = (char)('0' + value % 10U);
+        value /= 10U;
+    } while (value != 0);
+    while (count > 0) buffer[offset++] = digits[--count];
+    return offset;
+}
+
 void main(void) {
     uint32_t pid_before = sys_getpid();
     uint64_t before[4];
@@ -57,7 +68,58 @@ void main(void) {
 
     neva_println("EXEC_TRANSACTION_TEST: ROLLBACK PASS");
 
-    if (sys_exec("ps", NULL, 0) == -1) fail("valid exec rejected");
+    uint32_t flagged = (uint32_t)sys_rpc(
+        vfs, VFS_RPC_OPEN, (uint64_t)(uintptr_t)"/etc/passwd", 0);
+    uint32_t retained = (uint32_t)sys_rpc(
+        vfs, VFS_RPC_OPEN, (uint64_t)(uintptr_t)"/etc/passwd", 0);
+    if (flagged == NEVA_INVALID_HANDLE || flagged == UINT32_MAX
+        || retained == NEVA_INVALID_HANDLE || retained == UINT32_MAX
+        || sys_handle_set_flags(flagged, HANDLE_FLAG_CLOEXEC)
+            != NEVA_STATUS_OK
+        || sys_handle_set_flags(retained, HANDLE_FLAGS_MASK << 1)
+            != NEVA_STATUS_INVALID_ARGUMENT
+        || sys_handle_get_flags(flagged) != HANDLE_FLAG_CLOEXEC
+        || sys_handle_get_flags(retained) != 0) {
+        fail("handle flag ABI");
+    }
+
+    if (sys_exec("/hello.c", NULL, 0) != -1
+        || sys_handle_get_flags(flagged) != HANDLE_FLAG_CLOEXEC
+        || sys_handle_get_flags(retained) != 0
+        || sys_rpc(flagged, FILE_RPC_SIZE, 0, 0) == (uint64_t)-1
+        || sys_rpc(retained, FILE_RPC_SIZE, 0, 0) == (uint64_t)-1) {
+        fail("failed exec changed handles");
+    }
+
+    int64_t child = sys_fork();
+    if (child == 0) {
+        sys_exit(sys_handle_get_flags(flagged) == HANDLE_FLAG_CLOEXEC
+                 && sys_handle_get_flags(retained) == 0 ? 0 : 2);
+    }
+    if (child < 0 || sys_wait((uint32_t)child) != 0) {
+        fail("fork flag inheritance");
+    }
+
+    uint32_t shm = sys_shm_create(USER_PAGE_SIZE);
+    volatile uint32_t* mapping = (volatile uint32_t*)sys_shm_map(shm);
+    if (shm == NEVA_INVALID_HANDLE || shm == UINT32_MAX || !mapping) {
+        fail("SHM mapping setup");
+    }
+    *mapping = 0xC105E5U;
+    if (sys_handle_close(shm) != 0 || *mapping != 0xC105E5U) {
+        fail("SHM mapping lost with handle");
+    }
+
+    char arguments[64] = "test_cloexec_helper ";
+    size_t length = sizeof("test_cloexec_helper ") - 1;
+    length = append_uint(arguments, length, flagged);
+    arguments[length++] = ' ';
+    length = append_uint(arguments, length, retained);
+    arguments[length] = '\0';
+
+    if (sys_exec("test_cloexec_helper", arguments, length) == -1) {
+        fail("valid exec rejected");
+    }
 
     fail("valid exec returned");
 }
