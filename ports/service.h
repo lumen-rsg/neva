@@ -128,6 +128,9 @@ typedef enum {
 #define NEVA_REMOTE_FLAG_ALLOW_ASYNC (1U << 0)
 #define NEVA_REMOTE_FLAGS_MASK NEVA_REMOTE_FLAG_ALLOW_ASYNC
 
+#define NEVA_BOOT_INFO_FLAG_EXTERNAL (1U << 0)
+#define NEVA_BOOT_INFO_FLAGS_MASK NEVA_BOOT_INFO_FLAG_EXTERNAL
+
 typedef struct {
     uint32_t magic;
     uint16_t version;
@@ -315,7 +318,7 @@ typedef struct {
     uint32_t artifact_count;
     uint64_t bundle_id;
     uint8_t sha256[32];
-    uint64_t reserved;
+    uint64_t rollback_index;
 } NevaBootBundleInfoV1;
 
 typedef struct {

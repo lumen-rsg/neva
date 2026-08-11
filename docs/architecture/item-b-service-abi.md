@@ -21,9 +21,11 @@ through 54 currently reach the unknown-syscall path and return
 published yet. ABI conformance tests are therefore contract evidence, not B1
 runtime evidence.
 
-This document does not freeze filesystem-provider, namespace, device-resource,
-DMA, block-ring, or pager protocols. Those remain B0 work and require separate
-versioned contracts before their implementation milestones.
+This document does not freeze filesystem-provider, namespace, or pager
+protocols. Those remain B0 work and require separate versioned contracts before
+their implementation milestones. Device/DMA and block transport are frozen in
+`item-b-device-block-abi.md`; the bundle format and authentication boundary are
+frozen in `item-b-boot-bundle-abi.md`.
 
 ## Append-only allocations
 
@@ -177,9 +179,13 @@ bundle storage until their final reference is released.
 `LIST` takes a caller array and entry capacity no greater than 64 and returns the
 required count without partial output when capacity is insufficient. Artifact
 names are NUL-terminated fixed 32-byte fields, unused bytes are zero, kind is
-executable, manifest, or data, flags are zero in v1, and the SHA-256 digest covers
-the exact immutable artifact bytes. Bundle binary layout and signature policy are
-separate B2 contracts; these object replies do not expose unchecked bundle data.
+executable, manifest, or data, and the SHA-256 digest covers the exact immutable
+artifact bytes. Artifact flags report the frozen `REQUIRED` and `RECOVERY` bundle
+properties. `VERIFY` reports the authenticated descriptor digest and
+content-derived bundle ID. Its `EXTERNAL` flag and rollback index are zero for a
+kernel-embedded bundle; an external bundle reports both the flag and its
+authenticated nonzero rollback index. The binary and signature policy are fixed
+by `item-b-boot-bundle-abi.md`; these replies never expose unchecked bytes.
 
 ## Atomic spawn specification
 

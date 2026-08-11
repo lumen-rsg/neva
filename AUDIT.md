@@ -525,8 +525,22 @@ Progress:
   tests; all five fuzz domains, QEMU's 57/60/64 checks at 1/4/8 vCPUs, and
   reproducibility across 92 artifacts also pass. This proves contract stability
   and regression safety only: no production resource object or EL0 block path
-  exists, so B4 remains open. Bundle binary/signature, filesystem, namespace,
-  mount-provider, and pager protocols remain B0 work.
+  exists, so B4 remains open.
+- The boot B0 slice freezes a canonical bounded immutable bundle in
+  `docs/architecture/item-b-boot-bundle-abi.md` and `ports/boot_bundle.h`:
+  sorted capability names, exact offsets and zero padding, SHA-256 descriptor and
+  artifact identity, a strict kernel-embedded versus external trust split,
+  Ed25519 signature transcript, trusted key identity, and rollback floor. The
+  allocation-free production validator is compiled into the kernel and shared by
+  host/fuzz tests; deterministic tooling emits the staged `init` and
+  `manifest.base` fixture. The strict build and all 23 host tests pass; six fuzz
+  domains pass 5,000 inputs each; QEMU current-boot regression passes 57/60/64
+  checks at 1/4/8 vCPUs plus a second 64-check 8-vCPU run; and two isolated builds
+  match across 93 artifacts including the bundle. This is format, parser, and
+  regression evidence only. There is no BootBundle object, Ed25519/trusted-key
+  implementation, B1 spawn backend, or boot cutover, so B2 remains open.
+  Filesystem, namespace, mount-provider, pager protocols, and performance
+  baselines remain B0 work.
 
 Item B remains open. Its B6 acceptance gate provides the EL0 filesystem/pager
 entry boundary required by Item C C6.

@@ -1,7 +1,8 @@
 # Audit Item B: Isolated Services and Filesystem Boundary
 
-Status: implementation active as of 2026-08-11; initd manifest, transaction, and
-supervisor foundation v1 is implemented; Item B remains open and B0 continues
+Status: implementation active as of 2026-08-11; initd foundation and the service,
+device/block, and boot-bundle B0 contracts are frozen; Item B remains open and B0
+continues
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
 
@@ -737,8 +738,11 @@ the B1 capability-native spawn, Process/ServiceDomain/ProcessFactory, named
 startup-page, stable ServicePort/RemoteObject/ServiceBinding, and BootBundle
 object interface allocations. `docs/architecture/item-b-device-block-abi.md`
 freezes typed DeviceCatalog/Device/IRQ/MMIO/DMA resources and the bounded remote
-BlockVolume/BlockQueue transport. Bundle binary/signature, filesystem, namespace,
-mount-provider, and pager wire protocols remain unfrozen B0 work.
+BlockVolume/BlockQueue transport. `docs/architecture/item-b-boot-bundle-abi.md`
+freezes the canonical immutable bundle, artifact identity, embedded/external
+trust split, Ed25519 transcript, and rollback boundary. Filesystem, namespace,
+mount-provider, and pager wire protocols and performance baselines remain
+unfrozen B0 work.
 
 1. Create a normative Item B contract document with append-only ABI allocations
    for process, service-domain, service-port, remote-object, device, block,
@@ -789,19 +793,23 @@ charges, and address-space state. Kill/restart races pass at 1, 4, and 8 vCPUs.
 
 Foundation progress: the separate `services/initd` project builds a staged
 `initd.elf` and compiled manifest, implements the bounded graph/supervisor core,
-and packages both artifacts in NevFS. The production kernel deliberately continues
-to boot transitional `apps/init.c` until B1 supplies the capability-native backend;
-this is not B2 closure or runtime supervision evidence.
+and packages both artifacts in NevFS. A deterministic two-entry boot-bundle
+fixture and the production freestanding validator now enforce the frozen B0
+format. The production kernel deliberately continues to boot transitional
+`apps/init.c` until B1 supplies the capability-native backend; no BootBundle
+object or trusted-key store exists. This is not B2 closure or runtime supervision
+evidence.
 
 Foundation evidence on 2026-08-11:
 
-- the strict build and all 21 host tests pass, including shared-parser manifest
-  negatives, deterministic compiler output, graph and supervisor state tests;
-- sanitizer fuzzing passes 5,000 cases in each of five domains, including the
-  production `init-manifest` decoder;
-- QEMU regression passes 56 checks at 1 vCPU, 59 at 4 vCPUs, and 63 at 8 vCPUs;
-- two isolated builds match across 91 shipped artifacts, explicitly including
-  `services/initd/initd.elf` and `services/initd/initd.manifest`; and
+- the strict build and all 23 host tests pass, including bundle ABI/layout,
+  embedded/external trust, rollback, corruption, and empty-publication checks;
+- sanitizer fuzzing passes 5,000 cases in each of six domains, including the
+  production `init-manifest` and `boot-bundle` decoders;
+- QEMU current-boot regression passes 57 checks at 1 vCPU, 60 at 4 vCPUs, and
+  two consecutive 64-check runs at 8 vCPUs;
+- two isolated builds match across 93 shipped artifacts, explicitly including
+  `initd.elf`, `initd.manifest`, and `item-b-boot-bundle.bin`; and
 - compiler stack reports show a 640-byte maximum initd core frame and a 432-byte
   transaction-planner frame, below one page and within the current fixed 64 KiB
   EL0 stack reservation.
@@ -810,7 +818,8 @@ The QEMU evidence is deliberately classified as current-boot regression and imag
 packaging evidence. It is not evidence for initd readiness, restart, watchdog, or
 filesystem isolation in Neva until the B1 backend exists and boot cutover occurs.
 
-1. Generate and validate the immutable boot bundle and make the kernel spawn only
+1. Construct the BootBundle object from the validated immutable bundle, add the
+   embedded-range or trusted-key provenance check, and make the kernel spawn only
    initd from the fixed image.
 2. Implement the compiled unit-manifest parser, graph transaction engine, four
    unit types, explicit readiness, deadlines, watchdog, restart/backoff/rate

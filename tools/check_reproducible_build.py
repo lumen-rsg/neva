@@ -48,6 +48,7 @@ def artifact_digests(build_dir: Path) -> dict[str, str]:
         build_dir / "apps/libc.a",
         build_dir / "services/initd/initd.elf",
         build_dir / "services/initd/initd.manifest",
+        build_dir / "item-b-boot-bundle.bin",
         *sorted((build_dir / "apps").glob("*.elf")),
     ]
     return {

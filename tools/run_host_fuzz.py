@@ -38,6 +38,10 @@ TARGETS = {
         "services/initd/src/manifest.c",
         "tests/fuzz/init_manifest_fuzz.c",
     ],
+    "boot-bundle": [
+        "core/boot_bundle_format.c",
+        "tests/fuzz/boot_bundle_fuzz.c",
+    ],
     "protocol": ["apps/net_packet.c", "tests/fuzz/net_packet_fuzz.c"],
 }
 

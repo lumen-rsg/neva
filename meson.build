@@ -56,6 +56,7 @@ kernel_sources = files(
     'boot/boot.S',
     'boot/vectors.S',
     'core/kmain.c',
+    'core/boot_bundle_format.c',
     'core/handle.c',
     'core/event.c',
     'core/event_state.c',
@@ -122,6 +123,39 @@ kernel_sources = files(
 
 subdir('apps')
 subdir('services/initd')
+
+boot_bundle_fixture = custom_target(
+    'item-b-boot-bundle-fixture',
+    input: [initd_app, initd_manifest],
+    output: 'item-b-boot-bundle.bin',
+    command: [
+        python,
+        files('tools/mkbootbundle.py'),
+        '--output', '@OUTPUT@',
+        '--artifact', 'init', 'executable', 'required,recovery', '@INPUT0@',
+        '--artifact', 'manifest.base', 'manifest', 'required,recovery', '@INPUT1@',
+    ],
+    build_by_default: true,
+)
+boot_bundle_external_fixture = custom_target(
+    'item-b-external-boot-bundle-fixture',
+    input: [initd_app, initd_manifest],
+    output: 'item-b-external-boot-bundle.bin',
+    command: [
+        python,
+        files('tools/mkbootbundle.py'),
+        '--output', '@OUTPUT@',
+        '--external-key-id',
+        '1111111111111111111111111111111111111111111111111111111111111111',
+        '--external-signature',
+        '2222222222222222222222222222222222222222222222222222222222222222'
+        + '2222222222222222222222222222222222222222222222222222222222222222',
+        '--rollback-index', '7',
+        '--artifact', 'init', 'executable', 'required,recovery', '@INPUT0@',
+        '--artifact', 'manifest.base', 'manifest', 'required,recovery', '@INPUT1@',
+    ],
+    build_by_default: false,
+)
 
 kernel_sources += bootstrap_elf_headers
 kernel_sources += [ramfs_entries]

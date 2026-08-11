@@ -1,4 +1,5 @@
 #include "block_service.h"
+#include "boot_bundle.h"
 #include "device_abi.h"
 #include "neva_abi.h"
 #include "object.h"
@@ -82,7 +83,23 @@ ABI_ASSERT(sizeof(NevaServicePortInfoV1) == 32U);
 ABI_ASSERT(sizeof(NevaRemoteObjectInfoV1) == 32U);
 ABI_ASSERT(sizeof(NevaServiceBindingInfoV1) == 32U);
 ABI_ASSERT(sizeof(NevaBootBundleInfoV1) == 64U);
+ABI_ASSERT(offsetof(NevaBootBundleInfoV1, rollback_index) == 56U);
+ABI_ASSERT(NEVA_BOOT_INFO_FLAG_EXTERNAL == 1U);
 ABI_ASSERT(sizeof(NevaBootArtifactV1) == 80U);
+ABI_ASSERT(NEVA_BOOT_BUNDLE_MAGIC == 0x3142424EU);
+ABI_ASSERT(NEVA_BOOT_BUNDLE_HEADER_SIZE == 128U);
+ABI_ASSERT(NEVA_BOOT_BUNDLE_ENTRY_SIZE == 96U);
+ABI_ASSERT(NEVA_BOOT_BUNDLE_SIGNATURE_SIZE == 96U);
+ABI_ASSERT(NEVA_BOOT_BUNDLE_MAX_BYTES == 67108864U);
+ABI_ASSERT(NEVA_BOOT_ARTIFACT_MAX_BYTES == 16777216U);
+ABI_ASSERT(NEVA_BOOT_SIGNATURE_NONE == 0);
+ABI_ASSERT(NEVA_BOOT_SIGNATURE_ED25519 == 1);
+ABI_ASSERT(sizeof(NevaBootBundleHeaderV1) == 128U);
+ABI_ASSERT(offsetof(NevaBootBundleHeaderV1, total_size) == 24U);
+ABI_ASSERT(offsetof(NevaBootBundleHeaderV1, descriptor_sha256) == 72U);
+ABI_ASSERT(sizeof(NevaBootBundleEntryV1) == 96U);
+ABI_ASSERT(offsetof(NevaBootBundleEntryV1, data_offset) == 40U);
+ABI_ASSERT(sizeof(NevaBootBundleSignatureV1) == 96U);
 
 ABI_ASSERT(NEVA_PROCESS_CREATED == 1);
 ABI_ASSERT(NEVA_PROCESS_EXITED == 5);
