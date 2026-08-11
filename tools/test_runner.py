@@ -186,6 +186,7 @@ TESTS = [
     # overflow, timeout, signal interruption, revocation, wait-any, and nohang
     # all resolve through one scheduler wait record.
     ('test_events_wait', [b'EVENT_WAIT_TEST: PASS'], 'events_blocking_wait'),
+    ('test_service_abi', [b'SERVICE_ABI_TEST: PASS'], 'service_abi_fail_closed'),
 
     # P0.3: externally owned pages and IPC receive windows have exact lifetime.
     ('test_page_ownership', [b'PAGE_OWNERSHIP_TEST: PASS'], 'page_ownership'),

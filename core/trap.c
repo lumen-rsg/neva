@@ -1735,6 +1735,10 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
+        default:
+            frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+            break;
+
         }
     } else {
         // Fault in current thread

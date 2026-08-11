@@ -17,6 +17,16 @@ item_c_abi_test = executable(
 )
 test('item-c-abi', item_c_abi_test, suite: 'host')
 
+item_b_abi_test = executable(
+    'item_b_abi_test',
+    files('item_b_abi_test.c'),
+    native: true,
+    c_args: host_test_args,
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('item-b-abi', item_b_abi_test, suite: 'host')
+
 event_state_test = executable(
     'event_state_test',
     files('../../core/event_state.c', 'event_state_test.c'),

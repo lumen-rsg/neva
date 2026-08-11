@@ -495,7 +495,8 @@ Progress:
   identities, canonical absolute filesystem paths, known rights, binary layout,
   integrity, and all record/string bounds fail closed in the production decoder.
   The planner's largest measured stack frame is 432 bytes and the complete initd
-  core's largest is 640 bytes, within the 4 KiB EL0 stack contract.
+  core's largest is 640 bytes, below one page and within the current 64 KiB EL0
+  stack reservation.
 - Foundation verification passes all 21 host tests; all five host fuzz domains
   including `init-manifest`; QEMU's current-boot regression suites at 1, 4, and 8
   vCPUs with 56, 59, and 63 checks; and isolated reproducibility across 91
@@ -504,6 +505,17 @@ Progress:
   still boots transitional `apps/init.c`. Capability-native spawn, service
   domains/ports, and named bootstrap handles remain B0/B1 prerequisites before
   cutover. Contracts are in `docs/architecture/item-b-init-contracts.md`.
+- The next B0 slice freezes B1's append-only capability ABI in
+  `docs/architecture/item-b-service-abi.md` and shared `ports/service.h`: stable
+  Process/ServiceDomain/ProcessFactory identities, atomic named-handle spawn,
+  read-only startup information, ServicePort generations, RemoteObject call
+  authority, ServiceBinding leases, BootBundle methods, hard bounds, rights,
+  rollback, teardown, and cancellation. Allocated service syscalls currently fail
+  explicitly with `NOT_SUPPORTED`; the EL0 fail-closed probe passes in the 57/60/64
+  check QEMU matrix at 1/4/8 vCPUs. The strict build, all 22 host tests, five fuzz
+  domains, and reproducibility across 92 artifacts also pass. This is contract and
+  reserved-boundary evidence, not B1 runtime completion. Bundle binary/signature,
+  driver, block, filesystem, namespace, and pager protocols remain B0 work.
 
 Item B remains open. Its B6 acceptance gate provides the EL0 filesystem/pager
 entry boundary required by Item C C6.

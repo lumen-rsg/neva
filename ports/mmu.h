@@ -260,6 +260,7 @@ _Static_assert((USER_CODE_BASE % USER_PAGE_SIZE) == 0
                && (USER_SIGTRAMP_BASE % USER_PAGE_SIZE) == 0
                && (USER_ARGV_BASE % USER_PAGE_SIZE) == 0
                && (USER_TRAMPOLINE_BASE % USER_PAGE_SIZE) == 0
+               && (USER_STARTUP_INFO_BASE % USER_PAGE_SIZE) == 0
                && (USER_MMAP_BASE % USER_PAGE_SIZE) == 0
                && (USER_MMAP_TOP % USER_PAGE_SIZE) == 0
                && (USER_STACK_GUARD_BASE % USER_PAGE_SIZE) == 0
@@ -273,7 +274,8 @@ _Static_assert(USER_CODE_BASE < USER_IMAGE_LIMIT
                && USER_IPCBUF_BASE < USER_SIGTRAMP_BASE
                && USER_SIGTRAMP_BASE < USER_ARGV_BASE
                && USER_ARGV_BASE < USER_TRAMPOLINE_BASE
-               && USER_TRAMPOLINE_BASE < USER_MMAP_BASE
+               && USER_TRAMPOLINE_BASE < USER_STARTUP_INFO_BASE
+               && USER_STARTUP_INFO_BASE < USER_MMAP_BASE
                && USER_MMAP_BASE < USER_MMAP_TOP
                && USER_MMAP_TOP < USER_STACK_GUARD_BASE
                && USER_STACK_GUARD_BASE < USER_STACK_BASE
@@ -286,3 +288,6 @@ _Static_assert(USER_STACK_TOP - USER_STACK_BASE == 16 * USER_PAGE_SIZE,
                "user stack must be 64 KiB");
 _Static_assert(USER_STACK_TOP == 0x40000000ULL,
                "user stack must end below the QEMU RAM aperture");
+_Static_assert(USER_STARTUP_INFO_BASE
+                   == USER_TRAMPOLINE_BASE + USER_PAGE_SIZE,
+               "startup page must follow the exit trampoline");

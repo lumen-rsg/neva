@@ -1,4 +1,7 @@
-initd_include_dirs = include_directories('include')
+initd_include_dirs = [
+    include_directories('include'),
+    include_directories('../../ports'),
+]
 initd_native_args = [
     '-Wall',
     '-Wextra',

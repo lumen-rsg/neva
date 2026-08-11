@@ -25,6 +25,10 @@ typedef enum {
     NEVA_STATUS_CANCELLED = -16,
     NEVA_STATUS_NO_CHILD = -17,
     NEVA_STATUS_FAULT = -18,
+    NEVA_STATUS_STALE = -19,
+    NEVA_STATUS_BAD_STATE = -20,
+    NEVA_STATUS_PEER_RESTARTED = -21,
+    NEVA_STATUS_LIMIT_REACHED = -22,
 } NevaStatus;
 
 #define SYS_RPC                    1
@@ -76,6 +80,11 @@ typedef enum {
 #define SYS_EVENT_WAIT            47
 #define SYS_HANDLE_GET_FLAGS      48
 #define SYS_HANDLE_SET_FLAGS      49
+#define SYS_SERVICE_CALL          50
+#define SYS_SERVICE_RECV          51
+#define SYS_SERVICE_REPLY         52
+#define SYS_SERVICE_ASYNC_CALL    53
+#define SYS_SERVICE_WAIT          54
 
 #define NEVA_INVALID_HANDLE 0U
 
@@ -83,13 +92,43 @@ typedef enum {
 #define HANDLE_RIGHT_WRITE      (1U << 1)
 #define HANDLE_RIGHT_RPC        (1U << 2)
 #define HANDLE_RIGHT_TRANSFER   (1U << 3)
+#define HANDLE_RIGHT_EXECUTE    (1U << 4)
+#define HANDLE_RIGHT_SIGNAL     (1U << 5)
+#define HANDLE_RIGHT_INSPECT    (1U << 6)
+#define HANDLE_RIGHT_ADMIN      (1U << 7)
+#define HANDLE_RIGHT_LOOKUP     (1U << 8)
+#define HANDLE_RIGHT_ENUMERATE  (1U << 9)
+#define HANDLE_RIGHT_READ_DATA  (1U << 10)
+#define HANDLE_RIGHT_WRITE_DATA (1U << 11)
+#define HANDLE_RIGHT_CREATE     (1U << 12)
+#define HANDLE_RIGHT_REMOVE     (1U << 13)
+#define HANDLE_RIGHT_RENAME_LINK (1U << 14)
+#define HANDLE_RIGHT_EXECUTE_MAP (1U << 15)
+#define HANDLE_RIGHT_METADATA_READ (1U << 16)
+#define HANDLE_RIGHT_METADATA_WRITE (1U << 17)
+#define HANDLE_RIGHT_MOUNT_ADMIN (1U << 18)
 #define HANDLE_RIGHT_ALL        (HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | \
                                  HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER)
+#define HANDLE_RIGHT_KNOWN_MASK \
+    (HANDLE_RIGHT_ALL | HANDLE_RIGHT_EXECUTE | HANDLE_RIGHT_SIGNAL \
+     | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_ADMIN | HANDLE_RIGHT_LOOKUP \
+     | HANDLE_RIGHT_ENUMERATE | HANDLE_RIGHT_READ_DATA \
+     | HANDLE_RIGHT_WRITE_DATA | HANDLE_RIGHT_CREATE | HANDLE_RIGHT_REMOVE \
+     | HANDLE_RIGHT_RENAME_LINK | HANDLE_RIGHT_EXECUTE_MAP \
+     | HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_METADATA_WRITE \
+     | HANDLE_RIGHT_MOUNT_ADMIN)
 
 #define HANDLE_FLAG_CLOEXEC (1U << 0)
 #define HANDLE_FLAGS_MASK   HANDLE_FLAG_CLOEXEC
 
 #define NEVA_OBJECT_TYPE_EVENT 15U
+#define NEVA_OBJECT_TYPE_PROCESS 16U
+#define NEVA_OBJECT_TYPE_PROCESS_FACTORY 17U
+#define NEVA_OBJECT_TYPE_SERVICE_DOMAIN 18U
+#define NEVA_OBJECT_TYPE_SERVICE_PORT 19U
+#define NEVA_OBJECT_TYPE_REMOTE_OBJECT 20U
+#define NEVA_OBJECT_TYPE_SERVICE_BINDING 21U
+#define NEVA_OBJECT_TYPE_BOOT_BUNDLE 22U
 
 #define USER_PAGE_SIZE           0x00001000ULL
 #define USER_CODE_BASE           0x00010000ULL
@@ -101,6 +140,7 @@ typedef enum {
 #define USER_SIGTRAMP_BASE       0x07D00000ULL
 #define USER_ARGV_BASE           0x07D80000ULL
 #define USER_TRAMPOLINE_BASE     0x07E00000ULL
+#define USER_STARTUP_INFO_BASE   0x07E01000ULL
 #define USER_MMAP_BASE           0x10000000ULL
 #define USER_MMAP_TOP            0x3F000000ULL
 #define USER_STACK_GUARD_BASE    0x3FFEF000ULL
@@ -157,6 +197,16 @@ typedef enum {
 
 _Static_assert(SYS_MMAP == 42 && SYS_HANDLE_SET_FLAGS == 49,
                "Item C syscall allocation changed");
-_Static_assert(NEVA_STATUS_FAULT == -18, "NevaStatus allocation changed");
+_Static_assert(SYS_SERVICE_CALL == 50 && SYS_SERVICE_WAIT == 54,
+               "Item B syscall allocation changed");
+_Static_assert(NEVA_STATUS_FAULT == -18 && NEVA_STATUS_LIMIT_REACHED == -22,
+               "NevaStatus allocation changed");
 _Static_assert(HANDLE_FLAGS_MASK == 1U, "handle flags allocation changed");
+_Static_assert(HANDLE_RIGHT_ALL == 15U,
+               "legacy basic-rights inheritance changed");
+_Static_assert(HANDLE_RIGHT_KNOWN_MASK == 0x7FFFFU,
+               "Item B rights allocation changed");
 _Static_assert(NEVA_OBJECT_TYPE_EVENT == 15U, "event object type changed");
+_Static_assert(NEVA_OBJECT_TYPE_PROCESS == 16U
+               && NEVA_OBJECT_TYPE_BOOT_BUNDLE == 22U,
+               "Item B object type allocation changed");

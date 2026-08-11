@@ -59,6 +59,7 @@ app_names = [
     'test_demand_paging',
     'test_cow_fork',
     'test_events_wait',
+    'test_service_abi',
     'test_fork',
     'test_exec',
     'test_cloexec_helper',

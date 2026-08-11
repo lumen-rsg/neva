@@ -733,8 +733,11 @@ Status: active. `docs/architecture/item-b-init-contracts.md` freezes the initd v
 manifest, dependency-transaction, generation, readiness, watchdog, restart,
 backoff, and rate-limit semantics. The shared freestanding implementation,
 host-side compiler, native tests, and sanitizer fuzz target live under
-`services/initd`. Capability-native spawn, service domains/ports, boot bundle,
-driver-resource, and filesystem wire protocols remain unfrozen B0 work.
+`services/initd`. `docs/architecture/item-b-service-abi.md` additionally freezes
+the B1 capability-native spawn, Process/ServiceDomain/ProcessFactory, named
+startup-page, stable ServicePort/RemoteObject/ServiceBinding, and BootBundle
+object interface allocations. Bundle binary/signature, driver-resource, block,
+filesystem, namespace, and pager wire protocols remain unfrozen B0 work.
 
 1. Create a normative Item B contract document with append-only ABI allocations
    for process, service-domain, service-port, remote-object, device, block,
@@ -756,6 +759,15 @@ generation rules, ownership, or terminal failure outcomes. Host parsers/fuzzers
 consume the same headers that production uses.
 
 ### B1: Capability-native spawn and supervision mechanisms
+
+Contract progress: `docs/architecture/item-b-service-abi.md` freezes the shared
+v1 allocations, bounded structures, rights, spawn commit/rollback order, domain
+teardown, startup page, and stable-port generation/cancellation semantics in
+`ports/service.h`. Syscalls 50-54 intentionally return `NOT_SUPPORTED` until the
+production objects and failure matrices exist; ABI conformance is not B1 closure.
+The contract slice passes the strict build, 22 host tests, all five fuzz domains,
+57/60/64 QEMU checks at 1/4/8 vCPUs including an EL0 fail-closed syscall probe,
+and reproducibility across 92 artifacts.
 
 1. Add stable `Process` and `ServiceDomain` objects, exact domain teardown, exit
    events, domain quotas, and capability-authorized signal/inspect/wait.
@@ -790,7 +802,8 @@ Foundation evidence on 2026-08-11:
 - two isolated builds match across 91 shipped artifacts, explicitly including
   `services/initd/initd.elf` and `services/initd/initd.manifest`; and
 - compiler stack reports show a 640-byte maximum initd core frame and a 432-byte
-  transaction-planner frame, below the fixed 4 KiB EL0 stack.
+  transaction-planner frame, below one page and within the current fixed 64 KiB
+  EL0 stack reservation.
 
 The QEMU evidence is deliberately classified as current-boot regression and image
 packaging evidence. It is not evidence for initd readiness, restart, watchdog, or
