@@ -59,7 +59,6 @@
 #define VIRTIO_BLK_T_FLUSH 4U
 #define VIRTIO_BLK_S_OK 0U
 #define BLOCKD_VOLUME_ID 1ULL
-#define BLOCKD_VOLUME_GENERATION 1U
 #define BLOCKD_FAT_VOLUME_ID 2ULL
 #define BLOCKD_EXT4_VOLUME_ID 3ULL
 #define BLOCKD_NEVFS_VOLUME_ID 4ULL
@@ -113,6 +112,7 @@ typedef struct {
     uint32_t irq_handle;
     uint32_t irq_event;
     uint32_t irq_generation;
+    uint32_t reset_generation;
     uint32_t system_handle;
     uint64_t irq_observed_count;
     uint8_t flush_supported;
@@ -124,6 +124,7 @@ typedef struct {
     uint32_t ring_handle;
     uint32_t data_handle;
     uint32_t generation;
+    uint32_t volume_generation;
     uint32_t flags;
     uint32_t queue_depth;
     uint32_t maximum_request_sectors;
@@ -455,6 +456,7 @@ static int open_typed_device(BlockDevice* block, uint32_t device_index) {
         return fail_stage("device-query");
     }
     if (device_info.irq_count != 1) return fail_stage("irq-count");
+    block->reset_generation = device_info.reset_generation;
     NevaDeviceResourceOpenV1 open_irq = {
         .magic = NEVA_DEVICE_RESOURCE_OPEN_MAGIC,
         .version = NEVA_DEVICE_ABI_VERSION,
@@ -838,6 +840,7 @@ static NevaStatus serve_volume_open_queue(
         .ring_handle = ring_handle,
         .data_handle = data_handle,
         .generation = 1,
+        .volume_generation = volume.device->reset_generation,
         .flags = open->flags,
         .queue_depth = open->queue_depth,
         .maximum_request_sectors = open->maximum_request_sectors,
@@ -905,7 +908,7 @@ static NevaStatus serve_block_call(
                 .version = NEVA_BLOCK_ABI_VERSION,
                 .size = sizeof(*info),
                 .volume_id = volume.id,
-                .generation = BLOCKD_VOLUME_GENERATION,
+                .generation = volume.device->reset_generation,
                 .flags = NEVA_BLOCK_VOLUME_FLAG_READ
                     | NEVA_BLOCK_VOLUME_FLAG_WRITE
                     | NEVA_BLOCK_VOLUME_FLAG_FLUSH,
@@ -929,7 +932,7 @@ static NevaStatus serve_block_call(
                 || flush->version != NEVA_BLOCK_ABI_VERSION
                 || flush->size != sizeof(*flush)
                 || flush->expected_volume_generation
-                       != BLOCKD_VOLUME_GENERATION
+                       != volume.device->reset_generation
                 || flush->flags != 0 || flush->reserved != 0) {
                 return NEVA_STATUS_INVALID_ARGUMENT;
             }
@@ -944,6 +947,10 @@ static NevaStatus serve_block_call(
     }
     BlockClientQueue* queue = find_client_queue(call->object_id);
     if (!queue) return NEVA_STATUS_STALE;
+    if (queue->volume_generation
+        != devices[queue->device_index].reset_generation) {
+        return NEVA_STATUS_STALE;
+    }
     if (call->method == BLOCK_QUEUE_RPC_QUERY
         && call->payload_length == sizeof(NevaBlockQueueInfoV1)) {
         NevaBlockQueueInfoV1* info =
@@ -953,7 +960,7 @@ static NevaStatus serve_block_call(
             .version = NEVA_BLOCK_ABI_VERSION,
             .size = sizeof(*info),
             .volume_id = queue->volume_id,
-            .volume_generation = BLOCKD_VOLUME_GENERATION,
+            .volume_generation = queue->volume_generation,
             .queue_generation = queue->generation,
             .queue_depth = queue->ring->queue_depth,
             .inflight_requests = (uint16_t)(queue->ring->request_producer

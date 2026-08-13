@@ -283,10 +283,16 @@ BOOT_CHECKS = [
      'B4: BlockVolume and BlockQueue consumer'),
     (b'B4_BLOCK_VALIDATION: fail-closed PASS',
      'B4: invalid block descriptors fail closed'),
+    (b'B4_RESET_RESTART: stale/inflight/rebind PASS',
+     'B4: reset staleness and driver restart'),
     (b'B5_EL0_PROVIDERS: fat32/ext4/nevfs PASS',
      'B5: EL0 filesystem providers'),
     (b'B5_VFSD: namespace/data PASS',
      'B5: vfsd namespace and direct data path'),
+    (b'B5_BLOCK_RESTART_RECOVERY: namespace/data PASS',
+     'B5: provider queue recovered after blockd restart'),
+    (b'B5_PROVIDER_RESTART: provider/vfsd/data PASS',
+     'B5: provider and namespace restart recovery'),
 ]
 
 

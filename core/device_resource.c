@@ -35,6 +35,7 @@ extern void kfree(void* pointer);
 typedef struct NevaDeviceObject NevaDeviceObject;
 typedef struct NevaDmaDomainObject NevaDmaDomainObject;
 typedef struct NevaIrqObject NevaIrqObject;
+typedef struct NevaIrqHandleObject NevaIrqHandleObject;
 
 typedef struct {
     NevaObject base;
@@ -60,6 +61,8 @@ struct NevaIrqObject {
     NevaDeviceObject* device;
     NevaEvent* event;
     NevaObject* owner_domain;
+    NevaEvent* retired_event;
+    NevaObject* retired_domain;
     uint64_t observed_count;
     uint32_t intid;
     uint32_t generation;
@@ -68,6 +71,12 @@ struct NevaIrqObject {
     uint8_t registered;
     uint8_t bound;
     uint8_t masked;
+};
+
+struct NevaIrqHandleObject {
+    NevaObject base;
+    NevaIrqObject* source;
+    uint32_t reset_generation;
 };
 
 typedef struct {
@@ -329,10 +338,57 @@ static void device_irq_handler(uint32_t intid, void* context) {
     }
 }
 
+void device_resource_domain_stopped(NevaObject* domain) {
+    if (!domain) return;
+    for (uint32_t i = 0; i < g_catalog.device_count; i++) {
+        NevaIrqObject* irq = g_catalog.devices[i]->irq;
+        int retired = 0;
+        uint64_t irq_state = spinlock_acquire_irqsave(&irq->lock);
+        // A replacement bind drains the prior deferred pair before it can own
+        // this IRQ, so these slots are empty for the one current owner.
+        if (irq->owner_domain == domain && !irq->retired_event
+            && !irq->retired_domain) {
+            irq->retired_event = irq->event;
+            irq->retired_domain = irq->owner_domain;
+            irq->event = NULL;
+            irq->owner_domain = NULL;
+            irq->bound = 0;
+            irq->masked = 1;
+            irq->generation++;
+            if (irq->generation == 0) irq->generation++;
+            retired = 1;
+        }
+        spinlock_release(&irq->lock);
+        spinlock_irq_restore(irq_state);
+        if (retired) gic_disable_spi(irq->intid);
+    }
+}
+
+void device_resource_domain_released(NevaObject* domain) {
+    if (!domain) return;
+    for (uint32_t i = 0; i < g_catalog.device_count; i++) {
+        NevaIrqObject* irq = g_catalog.devices[i]->irq;
+        NevaEvent* retired_event = NULL;
+        NevaObject* retired_domain = NULL;
+        uint64_t irq_state = spinlock_acquire_irqsave(&irq->lock);
+        if (irq->retired_domain == domain) {
+            retired_event = irq->retired_event;
+            retired_domain = irq->retired_domain;
+            irq->retired_event = NULL;
+            irq->retired_domain = NULL;
+        }
+        spinlock_release(&irq->lock);
+        spinlock_irq_restore(irq_state);
+        if (retired_event) object_release(&retired_event->base);
+        object_release(retired_domain);
+    }
+}
+
 static uint64_t irq_rpc(NevaObject* object, const NevaMessage* message) {
-    NevaIrqObject* irq = (NevaIrqObject*)object;
+    NevaIrqHandleObject* handle = (NevaIrqHandleObject*)object;
+    NevaIrqObject* irq = handle->source;
     if (!message || !message->caller) return NEVA_STATUS_INVALID_ARGUMENT;
-    if (!device_generation_current(irq->device, irq->reset_generation)) {
+    if (!device_generation_current(irq->device, handle->reset_generation)) {
         return NEVA_STATUS_STALE;
     }
     if (message->method == IRQ_RPC_QUERY) {
@@ -367,10 +423,18 @@ static uint64_t irq_rpc(NevaObject* object, const NevaMessage* message) {
             NEVA_OBJECT_EVENT, NULL);
         if (!event_object) return NEVA_STATUS_BAD_HANDLE;
         NevaObject* domain = (NevaObject*)message->caller->service_domain;
+        NevaEvent* retired_event = NULL;
+        NevaObject* retired_domain = NULL;
         uint64_t irq_state = spinlock_acquire_irqsave(&irq->lock);
+        retired_event = irq->retired_event;
+        retired_domain = irq->retired_domain;
+        irq->retired_event = NULL;
+        irq->retired_domain = NULL;
         if (irq->bound && irq->owner_domain != domain) {
             spinlock_release(&irq->lock);
             spinlock_irq_restore(irq_state);
+            if (retired_event) object_release(&retired_event->base);
+            object_release(retired_domain);
             object_release(event_object);
             return NEVA_STATUS_BUSY;
         }
@@ -387,6 +451,8 @@ static uint64_t irq_rpc(NevaObject* object, const NevaMessage* message) {
         uint32_t generation = irq->generation;
         spinlock_release(&irq->lock);
         spinlock_irq_restore(irq_state);
+        if (retired_event) object_release(&retired_event->base);
+        object_release(retired_domain);
         if (old_event) object_release(&old_event->base);
         object_release(old_domain);
         gic_enable_spi(irq->intid, 0xA0);
@@ -465,10 +531,22 @@ static uint64_t irq_rpc(NevaObject* object, const NevaMessage* message) {
     return NEVA_STATUS_NOT_SUPPORTED;
 }
 
+static void irq_handle_destroy(NevaObject* object) {
+    NevaIrqHandleObject* handle = (NevaIrqHandleObject*)object;
+    object_release(&handle->source->base);
+    kfree(handle);
+}
+
 static const INevaObjectVTable irq_vtable = {
-    .destroy = NULL,
+    .destroy = irq_handle_destroy,
     .get_type = NULL,
     .rpc = irq_rpc,
+};
+
+static const INevaObjectVTable irq_source_vtable = {
+    .destroy = NULL,
+    .get_type = NULL,
+    .rpc = NULL,
 };
 
 static void mmio_destroy(NevaObject* object) {
@@ -877,13 +955,19 @@ static uint64_t device_rpc(NevaObject* object, const NevaMessage* message) {
         spinlock_irq_restore(irq_state);
         NevaIrqObject* irq = device->irq;
         NevaEvent* old_event = NULL;
+        NevaEvent* retired_event = NULL;
         NevaObject* old_domain = NULL;
+        NevaObject* retired_domain = NULL;
         if (irq) {
             irq_state = spinlock_acquire_irqsave(&irq->lock);
             old_event = irq->event;
             old_domain = irq->owner_domain;
+            retired_event = irq->retired_event;
+            retired_domain = irq->retired_domain;
             irq->event = NULL;
             irq->owner_domain = NULL;
+            irq->retired_event = NULL;
+            irq->retired_domain = NULL;
             irq->bound = 0;
             irq->masked = 1;
             irq->generation++;
@@ -895,6 +979,8 @@ static uint64_t device_rpc(NevaObject* object, const NevaMessage* message) {
         }
         if (old_event) object_release(&old_event->base);
         object_release(old_domain);
+        if (retired_event) object_release(&retired_event->base);
+        object_release(retired_domain);
         return generation;
     }
     if (message->method == DEVICE_RPC_OPEN_IRQ) {
@@ -926,9 +1012,19 @@ static uint64_t device_rpc(NevaObject* object, const NevaMessage* message) {
         }
         spinlock_release(&irq->lock);
         spinlock_irq_restore(irq_state);
+        NevaIrqHandleObject* capability =
+            (NevaIrqHandleObject*)kmalloc(sizeof(*capability));
+        if (!capability) return NEVA_STATUS_NO_MEMORY;
+        object_init_typed(&capability->base, &irq_vtable, NEVA_OBJECT_IRQ);
+        capability->source = (NevaIrqObject*)object_acquire(&irq->base);
+        capability->reset_generation = device->reset_generation;
         neva_handle_t handle = process_handle_register(
-            message->caller, &irq->base, request.requested_rights);
-        return handle ? handle : (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+            message->caller, &capability->base, request.requested_rights);
+        if (!handle) {
+            irq_handle_destroy(&capability->base);
+            return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+        }
+        return handle;
     }
     return NEVA_STATUS_NOT_SUPPORTED;
 }
@@ -1074,7 +1170,7 @@ void device_resource_init(const DtbInfo* hardware) {
         device->transport_index = i;
         device->reset_generation = 1;
         NevaIrqObject* irq = &g_irqs[g_catalog.device_count];
-        object_init_typed(&irq->base, &irq_vtable, NEVA_OBJECT_IRQ);
+        object_init_typed(&irq->base, &irq_source_vtable, NEVA_OBJECT_IRQ);
         spinlock_init(&irq->lock);
         irq->device = device;
         irq->intid = (hardware && hardware->virtio_spi_base
@@ -1083,6 +1179,8 @@ void device_resource_init(const DtbInfo* hardware) {
         irq->reset_generation = 1;
         irq->event = NULL;
         irq->owner_domain = NULL;
+        irq->retired_event = NULL;
+        irq->retired_domain = NULL;
         irq->observed_count = 0;
         irq->flags = 0;
         irq->registered = 0;

@@ -637,11 +637,31 @@ Progress:
   current-boundary QEMU gate passes 27/30/34 checks at 1/4/8 vCPUs plus a second
   clean 34-check 8-vCPU run; and the three EL0 corruption cases pass. This is
   durable implementation evidence, but it does not close B4 or B5.
-- B4 remains open on reset/removal and driver/caller-death race injection, exact
-  allocation-failure accounting across typed resource publication, and explicit
-  durable recovery/flush-order evidence. B5 remains open on general traversal,
-  permissions, mutations and rename/link rules, journal/restart recovery,
-  synthetic providers, executable capabilities, and PagerFile. The default QEMU
+- The B4/B5 restart slice landed on 2026-08-13. IRQ capabilities are now
+  per-open generation-stamped leases over a boot-lifetime interrupt source;
+  service-domain stop masks and detaches the old binding without destroying
+  objects under the scheduler lock, and a replacement driver can drain the
+  deferred references and rebind. The boot gate first kills and restarts blockd,
+  then resets the scratch device, proves the old IRQ/MMIO/DMA-domain/DMA-buffer
+  capabilities stale, and forces an asynchronous flush through the invalidated
+  mapping. The faulting driver yields one `PEER_RESTARTED` result and a newer
+  supervised instance reopens the device. Block volume generations now track the
+  device reset generation; read-only filesystem providers discard stale queue
+  objects, reopen their existing bounded shared regions, and retry once. The
+  same stable namespace capability reads NevFS after both blockd restarts, after
+  a NevFS provider restart, and after a vfsd restart. The strict build and all 25
+  host tests pass; all eight sanitizer fuzz domains and the three EL0 corruption
+  cases pass; focused QEMU regression passes 30/33/37 checks at 1/4/8 vCPUs plus
+  a second consecutive clean 37-check 8-vCPU run; and two isolated builds match
+  across 104 artifacts.
+- B4 remains open on device removal, controlled reset-versus-active-I/O
+  injection, explicit caller-death queue reclamation, allocation-failure
+  accounting across every typed resource publication, and durable
+  write/recovery flush-order evidence. B5 remains open on general
+  traversal, permissions, mutations and rename/link rules, journal/crash
+  recovery, synthetic providers, executable capabilities, and PagerFile. The
+  demonstrated restart recovery covers the current bounded read-only provider
+  path only. The default QEMU
   suite now runs only immutable bootstrap commands after disk cutover; the old
   pathname-spawn suite remains available with `--legacy-shell-suite` and is not
   closure evidence while its B6 migration is unfinished.

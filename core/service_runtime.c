@@ -1342,6 +1342,7 @@ int service_bootstrap_init_process(NevaThread* thread,
 
 void service_process_stopped(NevaThread* thread, int exit_status) {
     if (!thread || !thread->service_process) return;
+    device_resource_domain_stopped((NevaObject*)thread->service_domain);
     NevaProcessObject* process = thread->service_process;
     uint64_t flags = spinlock_acquire_irqsave(&process->lock);
     if (process->state != NEVA_PROCESS_EXITED) {
@@ -1357,6 +1358,7 @@ void service_process_resources_released(NevaThread* thread) {
     if (!thread || !thread->service_process || !thread->service_domain) return;
     NevaProcessObject* process = thread->service_process;
     int bootstrap_init_died = process == g_bootstrap_init_process;
+    device_resource_domain_released((NevaObject*)thread->service_domain);
     service_cancel_calls(thread->id);
     NevaEvent* waiters[PROCESS_EXIT_WAITER_MAX] = { 0 };
     uint64_t flags = spinlock_acquire_irqsave(&process->lock);

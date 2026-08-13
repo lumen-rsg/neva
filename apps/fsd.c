@@ -72,36 +72,49 @@ static int notify_ready(void) {
     return result.status == NEVA_STATUS_OK;
 }
 
+static int open_block_queue(FsdState* state);
+
 static int block_submit(FsdState* state, uint64_t sector,
                         uint32_t sector_count, uint8_t* output) {
     if (!state || !output || sector_count == 0 || sector_count > 8) return -1;
-    NevaBlockDescriptorV1* descriptors =
-        (NevaBlockDescriptorV1*)((uint8_t*)state->ring + sizeof(*state->ring));
-    uint32_t index = state->ring->request_producer % state->ring->queue_depth;
-    descriptors[index] = (NevaBlockDescriptorV1){
-        .request_id = state->ring->request_producer + 1U,
-        .opcode = NEVA_BLOCK_OP_READ,
-        .status = NEVA_BLOCK_STATUS_CANCELLED,
-        .start_sector = sector,
-        .sector_count = sector_count,
-        .data_length = sector_count * 512U,
-    };
-    barrier();
-    state->ring->request_producer++;
-    NevaServiceResult result = sys_service_call(
-        state->queue, BLOCK_QUEUE_RPC_KICK, 0, 0, 0, 0,
-        NEVA_DEADLINE_INFINITE);
-    barrier();
-    uint32_t length = sector_count * 512U;
-    if (result.status != NEVA_STATUS_OK
-        || state->ring->completion_producer == state->ring->completion_consumer
-        || descriptors[index].status != NEVA_BLOCK_STATUS_OK
-        || descriptors[index].transferred_bytes != length) {
-        return -1;
+    for (uint32_t attempt = 0; attempt < 2; attempt++) {
+        NevaBlockDescriptorV1* descriptors = (NevaBlockDescriptorV1*)(
+            (uint8_t*)state->ring + sizeof(*state->ring));
+        uint32_t index = state->ring->request_producer
+            % state->ring->queue_depth;
+        descriptors[index] = (NevaBlockDescriptorV1){
+            .request_id = state->ring->request_producer + 1U,
+            .opcode = NEVA_BLOCK_OP_READ,
+            .status = NEVA_BLOCK_STATUS_CANCELLED,
+            .start_sector = sector,
+            .sector_count = sector_count,
+            .data_length = sector_count * 512U,
+        };
+        barrier();
+        state->ring->request_producer++;
+        NevaServiceResult result = sys_service_call(
+            state->queue, BLOCK_QUEUE_RPC_KICK, 0, 0, 0, 0,
+            NEVA_DEADLINE_INFINITE);
+        barrier();
+        uint32_t length = sector_count * 512U;
+        if (result.status == NEVA_STATUS_OK
+            && state->ring->completion_producer
+                   != state->ring->completion_consumer
+            && descriptors[index].status == NEVA_BLOCK_STATUS_OK
+            && descriptors[index].transferred_bytes == length) {
+            memcpy(output, state->data, length);
+            state->ring->completion_consumer++;
+            return 0;
+        }
+        if (attempt != 0
+            || (result.status != NEVA_STATUS_STALE
+                && result.status != NEVA_STATUS_PEER_RESTARTED
+                && result.status != NEVA_STATUS_PEER_CLOSED)) {
+            return -1;
+        }
+        if (open_block_queue(state) < 0) return -1;
     }
-    memcpy(output, state->data, length);
-    state->ring->completion_consumer++;
-    return 0;
+    return -1;
 }
 
 static int open_block_queue(FsdState* state) {
@@ -122,10 +135,17 @@ static int open_block_queue(FsdState* state) {
     state->volume_id = volume.volume_id;
     state->sector_count = volume.sector_count;
     state->volume_generation = volume.generation;
-    state->ring_handle = sys_shm_create(FSD_DATA_BYTES);
-    state->data_handle = sys_shm_create(FSD_DATA_BYTES);
-    state->ring = (NevaBlockRingHeaderV1*)sys_shm_map(state->ring_handle);
-    state->data = (uint8_t*)sys_shm_map(state->data_handle);
+    if (state->queue) {
+        (void)sys_handle_close(state->queue);
+        state->queue = 0;
+    }
+    if (!state->ring_handle) {
+        state->ring_handle = sys_shm_create(FSD_DATA_BYTES);
+        state->data_handle = sys_shm_create(FSD_DATA_BYTES);
+        state->ring = (NevaBlockRingHeaderV1*)sys_shm_map(
+            state->ring_handle);
+        state->data = (uint8_t*)sys_shm_map(state->data_handle);
+    }
     if (!state->ring_handle || !state->data_handle
         || !state->ring || state->ring == (void*)-1
         || !state->data || state->data == (void*)-1) {
@@ -137,6 +157,11 @@ static int open_block_queue(FsdState* state) {
     uint32_t data_transfer = sys_handle_dup(
         state->data_handle, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
                                 | HANDLE_RIGHT_TRANSFER);
+    if (!ring_transfer || !data_transfer) {
+        if (ring_transfer) (void)sys_handle_close(ring_transfer);
+        if (data_transfer) (void)sys_handle_close(data_transfer);
+        return -1;
+    }
     NevaBlockQueueOpenV1 open = {
         .magic = NEVA_BLOCK_QUEUE_OPEN_MAGIC,
         .version = NEVA_BLOCK_ABI_VERSION,
@@ -151,6 +176,10 @@ static int open_block_queue(FsdState* state) {
         state->volume, BLOCK_VOLUME_RPC_OPEN_QUEUE,
         (uint64_t)(uintptr_t)&open, 0, ring_transfer, data_transfer,
         sizeof(open), NEVA_DEADLINE_INFINITE);
+    // Successful admission moved both duplicates; failed admission leaves
+    // them local. Closing is therefore either cleanup or a harmless stale close.
+    (void)sys_handle_close(ring_transfer);
+    (void)sys_handle_close(data_transfer);
     if (opened.status != NEVA_STATUS_OK || !opened.handle) return -1;
     state->queue = opened.handle;
     return 0;

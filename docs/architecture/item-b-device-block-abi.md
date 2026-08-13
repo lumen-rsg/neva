@@ -27,9 +27,19 @@ block queue or parses a disk filesystem during normal boot.
 
 `BlockVolume` and `BlockQueue` remain EL0 service interfaces carried by the
 remote-object mechanism frozen in `item-b-service-abi.md`; they are not new
-kernel object types. B4 is not yet closed: reset/removal and server-death races,
-complete allocation-failure accounting, and durable recovery/flush-order tests
-still need direct fault-injection evidence.
+kernel object types. Per-open IRQ capabilities now retain an immutable device
+reset generation over the boot-lifetime interrupt source, so reset makes old
+IRQ/MMIO/DMA capabilities stale without retargeting their handles. Domain stop
+masks and detaches an IRQ binding before a new supervised driver can rebind;
+object destruction is deferred out of the scheduler lock.
+
+The runtime gate kills and restarts blockd, then resets scratch media and forces
+an asynchronous flush through the invalidated driver mapping. The old call
+terminates once with `PEER_RESTARTED`, the replacement driver binds fresh
+resources, and its volume generation reflects the newer device reset generation.
+B4 is not yet closed: device removal, controlled reset-versus-active-I/O,
+caller-death queue reclamation, complete allocation-failure accounting, and
+durable write/recovery ordering still need direct fault-injection evidence.
 
 Filesystem, namespace, mount-provider, file, directory, boot-bundle binary,
 signature, and pager/VM-object protocols remain separate B0 work.
@@ -312,8 +322,10 @@ then retires queue and volume generations.
 
 A replacement blockd may rebind the stable service port, but an old BlockQueue is
 ephemeral and never recovers across restart. A BlockVolume may be republished with
-the same stable identity only after device identity, partition geometry, and reset
-generation match. Writable filesystem recovery still occurs above blockd before a
+the same stable identity with the current device reset generation only after
+device identity and partition geometry match. Current read-only filesystem
+providers reopen their bounded shared regions as a new queue and retry once after
+`STALE`/`PEER_RESTARTED`; writable recovery still occurs above blockd before a
 mount provider is rebound.
 
 No device, IRQ, DMA, port, scheduler, VM, or capability lock is held across block
@@ -323,12 +335,16 @@ the lock, and performs blocking/unmap/destructor work afterward.
 
 ## Failure matrix and acceptance gate
 
-Implementation tests inject failure at catalog filtering/open, every resource
+The current runtime test directly covers driver kill/rebind, reset-generation
+staleness for IRQ/MMIO/DMA resources, one in-flight terminal result, block queue
+reopen, and real post-restart filesystem reads at 1/4/8 vCPUs. Implementation
+still must inject failure at catalog filtering/open, every resource
 object/handle allocation, IRQ bind, MMIO VMA/PTE publication, DMA quota/frame/IOMMU
 or bounce allocation, queue charge/transfer/publication, request snapshot, device
 submission, completion, flush, cancellation, reset, and last-reference teardown.
 
-Every failure compares exact handles, generations, object references, IRQ masks
+The remaining allocation matrix compares exact handles, generations, object
+references, IRQ masks
 and event counts, domain/process quotas, VMA/PTE state, pinned/free pages, queue
 counters, payload charges, DMA ownership, and waiter completion.
 

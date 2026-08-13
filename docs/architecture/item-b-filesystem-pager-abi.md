@@ -20,7 +20,10 @@ Supervised FAT32, ext4, and NevFS processes now validate their real media throug
 EL0 `BlockVolume`/`BlockQueue` calls and publish typed `MountProvider`,
 `Directory`, and `RemoteFile` capabilities. Vfsd validates all three providers,
 publishes a typed `NamespaceView`, resolves the bounded fixture paths, and stays
-out of the shared-memory data transfer between the client and provider. Corrupt
+out of the shared-memory data transfer between the client and provider. Providers
+now reopen their bounded block queue and retry once after a blockd restart. The
+same stable namespace capability has been exercised after blockd, NevFS provider,
+and vfsd restarts. Corrupt
 FAT32 geometry, unsupported ext4 incompatibility bits, and inconsistent NevFS
 free counts fail before provider readiness. EL1 no longer parses disk formats in
 normal boot.
@@ -28,7 +31,7 @@ normal boot.
 This is deliberately not B5 closure. The current providers expose one bounded
 read-only file per fixture and vfsd exposes a fixed three-mount graph. General
 traversal, permissions, mutation serialization, rename/link rules, journaling,
-crash recovery, synthetic providers, provider-death recovery, executable
+crash recovery, synthetic providers, executable
 capabilities, and PagerFile remain open. The bootstrap ramfs, implicit VFS
 handles, and legacy pathname spawn remain the B6 compatibility boundary and
 must not be cited as filesystem isolation.
@@ -359,6 +362,12 @@ minting, enumeration, mutation, shared I/O, provider binding, and pager entry mu
 be injectable. The pre/post oracle includes handles, object references, namespace
 generation, provider generation, directory generation, service queue slots,
 shared/pinned bytes, block requests, dirty state, and domain/process quotas.
+
+The current bounded read-only runtime gate proves a terminal blockd failure,
+queue reopen and data recovery, plus provider and vfsd restart recovery through
+the original stable capabilities at 1/4/8 vCPUs. It does not yet prove exact
+charge release for every failure point, writable journal recovery, or restart
+during namespace mutation.
 
 ## B0 performance baseline contract
 

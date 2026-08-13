@@ -919,9 +919,15 @@ pass; QEMU regression passes 57/60/64 checks at 1/4/8 vCPUs; and two isolated
 builds match across 92 shipped artifacts. These runs establish contract stability
 and regression safety, not resource-object or EL0 block-driver behavior.
 
-Remaining closure work is the reset/removal and driver/caller-death race matrix,
-allocation-failure accounting for every resource publication, and explicit
-durable recovery/flush ordering. Those omissions keep B4 open.
+The 2026-08-13 restart slice now kills and rebinds blockd, resets scratch media,
+proves old IRQ/MMIO/DMA capabilities stale, observes one terminal in-flight
+`PEER_RESTARTED`, and reopens the device with a newer volume generation. The
+focused gate passes 30/33/37 checks at 1/4/8 vCPUs plus a second clean 37-check
+8-vCPU run; all eight fuzz domains and the three corruption cases pass; and two
+isolated builds match across 104 artifacts. Remaining closure work is device
+removal, controlled reset-versus-active-I/O injection, explicit caller-death
+queue reclamation, allocation-failure accounting for every resource publication,
+and durable write/recovery flush ordering. Those omissions keep B4 open.
 
 1. Implement the typed hardware-resource objects and a read-only device catalog
    from validated DTB/platform discovery.
@@ -945,11 +951,15 @@ Status: read-only provider and namespace slice implemented 2026-08-13;
 acceptance gate open. FAT32, ext4, and NevFS services validate real media through
 blockd, publish typed stable identities, and serve `test.txt` through a direct
 client/provider shared-memory path. Vfsd publishes a typed three-mount namespace,
-and the corruption runner now rejects malformed media before readiness.
+and the corruption runner rejects malformed media before readiness. Providers
+now discard stale block queue objects and reopen their existing bounded regions;
+the stable namespace has passed data reads after blockd, NevFS provider, and vfsd
+restarts at 1/4/8 vCPUs.
 
-General traversal, permission enforcement, mutation/rename/link, journal and
-restart recovery, synthetic providers, eager executable capabilities, and the
-PagerFile entry remain required before B5 can close.
+General traversal, permission enforcement, mutation/rename/link, writable journal
+and crash recovery, synthetic providers, eager executable capabilities, and the
+PagerFile entry remain required before B5 can close. Current restart evidence is
+limited to the bounded read-only provider path.
 
 1. Define one filesystem-service process per mounted volume and port the existing
    bounded format validation, permissions, mutation serialization, journaling, and

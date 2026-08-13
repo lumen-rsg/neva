@@ -2,6 +2,9 @@
 #include "initd/supervisor.h"
 #include "capability_backend.h"
 #include "libneva.h"
+#include "block_service.h"
+#include "device_abi.h"
+#include "filesystem_service.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -132,6 +135,310 @@ static int verify_activation_restart(void) {
     return valid ? 0 : -7;
 }
 
+static void poll_runtime(uint64_t current) {
+    initd_capability_poll_controls(&g_backend, &g_supervisor, current);
+    initd_capability_poll_processes(&g_backend, &g_supervisor, current);
+    (void)init_supervisor_step(&g_supervisor, current);
+}
+
+static int wait_unit_stopped(int unit, uint64_t deadline_ms) {
+    if (unit < 0) return -1;
+    while (g_backend.process[unit] && now_ms() < deadline_ms) {
+        poll_runtime(now_ms());
+        sys_sleep(1);
+    }
+    return g_backend.process[unit] ? -1 : 0;
+}
+
+static int wait_unit_restarted(int unit, uint32_t generation,
+                               uint64_t deadline_ms) {
+    if (unit < 0) return -1;
+    while (now_ms() < deadline_ms) {
+        uint64_t current = now_ms();
+        poll_runtime(current);
+        if (g_backend.process[unit]
+            && g_supervisor.units[unit].state == INIT_STATE_READY
+            && g_supervisor.units[unit].generation > generation) {
+            return 0;
+        }
+        sys_sleep(1);
+    }
+    return -1;
+}
+
+static int terminate_and_restart(int unit) {
+    if (unit < 0 || !g_backend.process[unit]) return -1;
+    uint32_t generation = g_supervisor.units[unit].generation;
+    if ((NevaStatus)(int64_t)sys_rpc(
+            g_backend.process[unit], PROCESS_RPC_TERMINATE,
+            INIT_RESULT_SIGNAL, 0) != NEVA_STATUS_OK) {
+        return -1;
+    }
+    return wait_unit_restarted(unit, generation, now_ms() + 10000U);
+}
+
+static int read_namespace_path(const char* path, const char* expected) {
+    int vfsd = init_manifest_find_unit(&g_manifest, "vfsd.service");
+    if (vfsd < 0 || !g_backend.activation_remote[vfsd]) return -1;
+    size_t path_length = strlen(path);
+    size_t expected_length = strlen(expected);
+    if (path_length > 32 || expected_length > 64) return -1;
+    uint8_t payload[sizeof(NevaFsResolveV1) + 32] = { 0 };
+    NevaFsResolveV1* resolve = (NevaFsResolveV1*)payload;
+    *resolve = (NevaFsResolveV1){
+        .magic = NEVA_RESOLVE_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(*resolve),
+        .path_offset = sizeof(*resolve),
+        .path_length = (uint16_t)path_length,
+        .requested_rights = HANDLE_RIGHT_READ_DATA
+            | HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_RPC
+            | HANDLE_RIGHT_TRANSFER,
+        .expected_namespace_generation = 1,
+    };
+    memcpy(payload + sizeof(*resolve), path, path_length);
+    NevaServiceResult opened = sys_service_call(
+        g_backend.activation_remote[vfsd], NAMESPACE_RPC_RESOLVE,
+        (uint64_t)(uintptr_t)payload, 0, 0,
+        (uint32_t)(sizeof(*resolve) + path_length),
+        NEVA_DEADLINE_INFINITE);
+    if (opened.status != NEVA_STATUS_OK || !opened.handle) return -1;
+
+    uint32_t shm = sys_shm_create(4096);
+    uint8_t* mapping = shm ? (uint8_t*)sys_shm_map(shm) : NULL;
+    uint32_t transfer = shm ? sys_handle_dup(
+        shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER) : 0;
+    NevaRemoteFileInfoV1 info;
+    NevaFileIoV1 io = {
+        .magic = NEVA_FILE_IO_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(io),
+        .data_region_handle = transfer,
+        .data_length = (uint32_t)expected_length,
+        .expected_change_generation = 1,
+    };
+    NevaStatus query = sys_service_call(
+        opened.handle, REMOTE_FILE_RPC_QUERY,
+        (uint64_t)(uintptr_t)&info, 0, 0, sizeof(info),
+        NEVA_DEADLINE_INFINITE).status;
+    NevaServiceResult read = query == NEVA_STATUS_OK && transfer
+        && mapping && mapping != (void*)-1
+        ? sys_service_call(
+              opened.handle, REMOTE_FILE_RPC_READ_AT,
+              (uint64_t)(uintptr_t)&io, 0, transfer, sizeof(io),
+              NEVA_DEADLINE_INFINITE)
+        : (NevaServiceResult){ .status = NEVA_STATUS_BAD_STATE };
+    (void)sys_handle_close(transfer);
+    int valid = read.status == NEVA_STATUS_OK
+        && info.magic == NEVA_FILE_INFO_MAGIC
+        && info.version == NEVA_FILESYSTEM_ABI_VERSION
+        && info.size == sizeof(info)
+        && info.byte_size >= expected_length
+        && memcmp(mapping, expected, expected_length) == 0;
+    (void)sys_handle_close(opened.handle);
+    if (mapping && mapping != (void*)-1) (void)sys_shm_unmap(shm);
+    else if (shm) (void)sys_handle_close(shm);
+    return valid ? 0 : -1;
+}
+
+static int open_scratch_device(uint32_t* device, uint32_t* reset_generation) {
+    if (!device || !reset_generation) return -1;
+    NevaDeviceCatalogInfoV1 info;
+    struct {
+        NevaDeviceCatalogListV1 header;
+        NevaDeviceCatalogEntryV1 entries[8];
+    } listing = {
+        .header = {
+            .magic = NEVA_DEVICE_CATALOG_LIST_MAGIC,
+            .version = NEVA_DEVICE_ABI_VERSION,
+            .size = sizeof(NevaDeviceCatalogListV1),
+            .entry_capacity = 8,
+        },
+    };
+    if ((NevaStatus)(int64_t)sys_rpc(
+            g_backend.devices, DEVICE_CATALOG_RPC_QUERY,
+            (uint64_t)(uintptr_t)&info, sizeof(info)) != NEVA_STATUS_OK
+        || info.device_count < 4) {
+        return -1;
+    }
+    listing.header.expected_generation = info.generation;
+    if ((NevaStatus)(int64_t)sys_rpc(
+            g_backend.devices, DEVICE_CATALOG_RPC_LIST,
+            (uint64_t)(uintptr_t)&listing, sizeof(listing)) != NEVA_STATUS_OK) {
+        return -1;
+    }
+    NevaDeviceCatalogOpenV1 open = {
+        .magic = NEVA_DEVICE_CATALOG_OPEN_MAGIC,
+        .version = NEVA_DEVICE_ABI_VERSION,
+        .size = sizeof(open),
+        .expected_device_id = listing.entries[3].device_id,
+        .expected_generation = info.generation,
+        .entry_index = 3,
+        .requested_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
+            | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_ADMIN,
+    };
+    int64_t opened = (int64_t)sys_rpc(
+        g_backend.devices, DEVICE_CATALOG_RPC_OPEN,
+        (uint64_t)(uintptr_t)&open, sizeof(open));
+    if (opened <= 0 || opened > UINT32_MAX) return -1;
+    NevaDeviceInfoV1 device_info;
+    if ((NevaStatus)(int64_t)sys_rpc(
+            (uint32_t)opened, DEVICE_RPC_QUERY,
+            (uint64_t)(uintptr_t)&device_info, sizeof(device_info))
+        != NEVA_STATUS_OK) {
+        (void)sys_handle_close((uint32_t)opened);
+        return -1;
+    }
+    *device = (uint32_t)opened;
+    *reset_generation = device_info.reset_generation;
+    return 0;
+}
+
+static int verify_block_reset_restart(void) {
+    int blockd = init_manifest_find_unit(&g_manifest, "blockd.service");
+    int block_client = init_manifest_find_unit(
+        &g_manifest, "block-client.service");
+    int vfs_client = init_manifest_find_unit(&g_manifest, "vfs-client.service");
+    uint64_t deadline = now_ms() + 10000U;
+    if (blockd < 0 || wait_unit_stopped(block_client, deadline) < 0
+        || wait_unit_stopped(vfs_client, deadline) < 0) {
+        return -1;
+    }
+    // First prove plain driver death retires the old IRQ owner and permits a
+    // fresh supervised domain to bind the same typed resource.
+    if (terminate_and_restart(blockd) < 0) return -2;
+
+    uint32_t device = 0;
+    uint32_t reset_generation = 0;
+    if (open_scratch_device(&device, &reset_generation) < 0) return -3;
+    NevaDeviceResourceOpenV1 open_resource = {
+        .magic = NEVA_DEVICE_RESOURCE_OPEN_MAGIC,
+        .version = NEVA_DEVICE_ABI_VERSION,
+        .size = sizeof(open_resource),
+        .expected_reset_generation = reset_generation,
+        .requested_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC
+            | HANDLE_RIGHT_INSPECT,
+    };
+    int64_t irq = (int64_t)sys_rpc(
+        device, DEVICE_RPC_OPEN_IRQ,
+        (uint64_t)(uintptr_t)&open_resource, sizeof(open_resource));
+    int64_t mmio = (int64_t)sys_rpc(
+        device, DEVICE_RPC_OPEN_MMIO,
+        (uint64_t)(uintptr_t)&open_resource, sizeof(open_resource));
+    NevaDmaDomainCreateV1 create_domain = {
+        .magic = NEVA_DMA_DOMAIN_CREATE_MAGIC,
+        .version = NEVA_DEVICE_ABI_VERSION,
+        .size = sizeof(create_domain),
+        .mode_ceiling = NEVA_DMA_BOUNCE,
+        .maximum_buffers = 1,
+        .maximum_bytes = 4096,
+    };
+    int64_t domain = (int64_t)sys_rpc(
+        device, DEVICE_RPC_OPEN_DMA_DOMAIN,
+        (uint64_t)(uintptr_t)&create_domain, sizeof(create_domain));
+    NevaDmaAllocateV1 allocate = {
+        .magic = NEVA_DMA_ALLOC_MAGIC,
+        .version = NEVA_DEVICE_ABI_VERSION,
+        .size = sizeof(allocate),
+        .byte_length = 4096,
+        .alignment = 4096,
+        .flags = NEVA_DMA_FLAGS_MASK,
+    };
+    int64_t buffer = domain > 0 ? (int64_t)sys_rpc(
+        (uint32_t)domain, DMA_DOMAIN_RPC_ALLOCATE,
+        (uint64_t)(uintptr_t)&allocate, sizeof(allocate)) : -1;
+    if (irq <= 0 || mmio <= 0 || domain <= 0 || buffer <= 0) {
+        if (buffer > 0) (void)sys_handle_close((uint32_t)buffer);
+        if (domain > 0) (void)sys_handle_close((uint32_t)domain);
+        if (mmio > 0) (void)sys_handle_close((uint32_t)mmio);
+        if (irq > 0) (void)sys_handle_close((uint32_t)irq);
+        (void)sys_handle_close(device);
+        return -4;
+    }
+
+    NevaDeviceResetV1 reset = {
+        .magic = NEVA_DEVICE_RESET_MAGIC,
+        .version = NEVA_DEVICE_ABI_VERSION,
+        .size = sizeof(reset),
+        .expected_reset_generation = reset_generation,
+    };
+    int64_t next_generation = (int64_t)sys_rpc(
+        device, DEVICE_RPC_RESET, (uint64_t)(uintptr_t)&reset, sizeof(reset));
+    NevaIrqInfoV1 irq_info;
+    NevaMmioInfoV1 mmio_info;
+    NevaDmaDomainInfoV1 domain_info;
+    NevaDmaBufferInfoV1 buffer_info;
+    int stale = next_generation > (int64_t)reset_generation
+        && (NevaStatus)(int64_t)sys_rpc(
+               (uint32_t)irq, IRQ_RPC_QUERY,
+               (uint64_t)(uintptr_t)&irq_info, sizeof(irq_info))
+               == NEVA_STATUS_STALE
+        && (NevaStatus)(int64_t)sys_rpc(
+               (uint32_t)mmio, MMIO_RPC_QUERY,
+               (uint64_t)(uintptr_t)&mmio_info, sizeof(mmio_info))
+               == NEVA_STATUS_STALE
+        && (NevaStatus)(int64_t)sys_rpc(
+               (uint32_t)domain, DMA_DOMAIN_RPC_QUERY,
+               (uint64_t)(uintptr_t)&domain_info, sizeof(domain_info))
+               == NEVA_STATUS_STALE
+        && (NevaStatus)(int64_t)sys_rpc(
+               (uint32_t)buffer, DMA_BUFFER_RPC_QUERY,
+               (uint64_t)(uintptr_t)&buffer_info, sizeof(buffer_info))
+               == NEVA_STATUS_STALE;
+    (void)sys_handle_close((uint32_t)buffer);
+    (void)sys_handle_close((uint32_t)domain);
+    (void)sys_handle_close((uint32_t)mmio);
+    (void)sys_handle_close((uint32_t)irq);
+    (void)sys_handle_close(device);
+    if (!stale) return -5;
+
+    uint32_t generation = g_supervisor.units[blockd].generation;
+    NevaBlockFlushV1 flush = {
+        .magic = NEVA_BLOCK_FLUSH_MAGIC,
+        .version = NEVA_BLOCK_ABI_VERSION,
+        .size = sizeof(flush),
+        .expected_volume_generation = reset_generation,
+    };
+    deadline = now_ms() + 10000U;
+    int64_t slot = sys_service_async_call(
+        g_backend.block_volume[0], BLOCK_VOLUME_RPC_FLUSH,
+        (uint64_t)(uintptr_t)&flush, 0, 0, sizeof(flush),
+        deadline * 1000000ULL);
+    if (slot < 0) return -6;
+    NevaServiceResult failed = sys_service_wait(
+        (uint64_t)slot, deadline * 1000000ULL);
+    if (failed.status != NEVA_STATUS_OK
+        || (NevaStatus)(int64_t)failed.value != NEVA_STATUS_PEER_RESTARTED
+        || wait_unit_restarted(blockd, generation, deadline) < 0) {
+        return -7;
+    }
+    NevaBlockVolumeInfoV1 volume;
+    if (sys_service_call(
+            g_backend.block_volume[0], BLOCK_VOLUME_RPC_QUERY,
+            (uint64_t)(uintptr_t)&volume, 0, 0, sizeof(volume),
+            NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_OK
+        || volume.magic != NEVA_BLOCK_VOLUME_MAGIC
+        || volume.generation != (uint32_t)next_generation) {
+        return -8;
+    }
+    return read_namespace_path("nevfs/test.txt", "Hello from Neva!") == 0
+        ? 0 : -9;
+}
+
+static int verify_filesystem_restarts(void) {
+    int provider = init_manifest_find_unit(&g_manifest, "nevfsfs.service");
+    int vfsd = init_manifest_find_unit(&g_manifest, "vfsd.service");
+    if (terminate_and_restart(provider) < 0
+        || read_namespace_path("nevfs/test.txt", "Hello from Neva!") < 0) {
+        return -1;
+    }
+    if (terminate_and_restart(vfsd) < 0
+        || read_namespace_path("nevfs/test.txt", "Hello from Neva!") < 0) {
+        return -2;
+    }
+    return 0;
+}
+
 void main(void) {
     neva_println("initd: capability-native service manager starting");
     const NevaStartupInfoV1* startup =
@@ -189,6 +496,23 @@ void main(void) {
         sys_exit(1);
     }
     neva_println("B3_ACTIVATION_RESTART: PASS");
+    int block_restart = verify_block_reset_restart();
+    if (block_restart < 0) {
+        neva_print("B4_RESET_RESTART: FAIL stage=");
+        neva_print_int((uint64_t)(-block_restart));
+        neva_putc('\n');
+        sys_exit(1);
+    }
+    neva_println("B4_RESET_RESTART: stale/inflight/rebind PASS");
+    neva_println("B5_BLOCK_RESTART_RECOVERY: namespace/data PASS");
+    int filesystem_restart = verify_filesystem_restarts();
+    if (filesystem_restart < 0) {
+        neva_print("B5_PROVIDER_RESTART: FAIL stage=");
+        neva_print_int((uint64_t)(-filesystem_restart));
+        neva_putc('\n');
+        sys_exit(1);
+    }
+    neva_println("B5_PROVIDER_RESTART: provider/vfsd/data PASS");
     neva_println("B3_INITD_READY: PASS");
     while (1) {
         uint64_t current = now_ms();
