@@ -59,6 +59,8 @@ typedef enum {
     DIRECTORY_RPC_CREATE = 4,
     DIRECTORY_RPC_REMOVE = 5,
     DIRECTORY_RPC_SET_METADATA = 6,
+    DIRECTORY_RPC_RENAME = 7,
+    DIRECTORY_RPC_LINK = 8,
 } DirectoryRpc;
 
 typedef enum {

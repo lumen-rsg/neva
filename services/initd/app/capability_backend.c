@@ -230,6 +230,8 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                                 | (1U << (MOUNT_PROVIDER_RPC_OPEN_ROOT - 1U))
                                 | (1U << (MOUNT_PROVIDER_RPC_HEALTH - 1U))
                                 | (1U << (MOUNT_PROVIDER_RPC_FLUSH - 1U))
+                                | (1U << (MOUNT_PROVIDER_RPC_PREPARE_UNMOUNT
+                                          - 1U))
                           : (1U << (NAMESPACE_RPC_QUERY - 1U))
                                 | (1U << (NAMESPACE_RPC_RESOLVE - 1U)),
                       NEVA_REMOTE_FLAG_ALLOW_ASYNC)

@@ -2,18 +2,17 @@
 
 #include "filesystem_service.h"
 
-static int expected_content(uint32_t index, const uint8_t* bytes) {
-    static const char* values[] = {
-        "Hello from FAT32!\n", "Hello from ext4!\n", "Hello from Neva!",
-    };
-    size_t length = strlen(values[index]);
-    return memcmp(bytes, values[index], length) == 0;
-}
+#define TEST_SHM_BYTES 4096U
 
-static int read_path(uint32_t namespace_handle, const char* path,
-                     uint32_t index) {
+static uint32_t resolve_path(uint32_t namespace_handle, const char* path,
+                             uint32_t flags, uint32_t rights,
+                             NevaStatus* status) {
     size_t path_length = strlen(path);
-    uint8_t payload[sizeof(NevaFsResolveV1) + 32] = { 0 };
+    uint8_t payload[sizeof(NevaFsResolveV1) + 64] = { 0 };
+    if (path_length > 64) {
+        *status = NEVA_STATUS_INVALID_ARGUMENT;
+        return 0;
+    }
     NevaFsResolveV1* resolve = (NevaFsResolveV1*)payload;
     *resolve = (NevaFsResolveV1){
         .magic = NEVA_RESOLVE_MAGIC,
@@ -21,9 +20,8 @@ static int read_path(uint32_t namespace_handle, const char* path,
         .size = sizeof(*resolve),
         .path_offset = sizeof(*resolve),
         .path_length = (uint16_t)path_length,
-        .requested_rights = HANDLE_RIGHT_READ_DATA
-            | HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_RPC
-            | HANDLE_RIGHT_TRANSFER,
+        .resolve_flags = flags,
+        .requested_rights = rights | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER,
         .expected_namespace_generation = 1,
     };
     memcpy(payload + sizeof(*resolve), path, path_length);
@@ -31,14 +29,132 @@ static int read_path(uint32_t namespace_handle, const char* path,
         namespace_handle, NAMESPACE_RPC_RESOLVE,
         (uint64_t)(uintptr_t)payload, 0, 0,
         sizeof(*resolve) + path_length, NEVA_DEADLINE_INFINITE);
-    if (opened.status != NEVA_STATUS_OK || !opened.handle) {
-        neva_print("B5_VFSD: resolve FAIL path=");
-        neva_println(path);
-        return -1;
-    }
+    *status = opened.status;
+    return opened.status == NEVA_STATUS_OK ? opened.handle : 0;
+}
+
+static int file_read(uint32_t file, uint8_t* output, uint32_t capacity,
+                     NevaRemoteFileInfoV1* info) {
+    if (!file || !output || capacity == 0) return -1;
+    if (sys_service_call(
+            file, REMOTE_FILE_RPC_QUERY, (uint64_t)(uintptr_t)info,
+            0, 0, sizeof(*info), NEVA_DEADLINE_INFINITE).status
+            != NEVA_STATUS_OK
+        || info->magic != NEVA_FILE_INFO_MAGIC) return -1;
+    uint32_t length = info->byte_size < capacity
+        ? (uint32_t)info->byte_size : capacity;
+    if (length == 0) return 0;
+    uint32_t shm = sys_shm_create(TEST_SHM_BYTES);
+    uint8_t* mapping = shm ? (uint8_t*)sys_shm_map(shm) : NULL;
+    uint32_t transfer = shm ? sys_handle_dup(
+        shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER) : 0;
+    NevaFileIoV1 io = {
+        .magic = NEVA_FILE_IO_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(io),
+        .data_region_handle = transfer,
+        .data_length = length,
+        .expected_change_generation = info->change_generation,
+    };
+    NevaStatus status = transfer && mapping && mapping != (void*)-1
+        ? sys_service_call(
+              file, REMOTE_FILE_RPC_READ_AT,
+              (uint64_t)(uintptr_t)&io, 0, transfer, sizeof(io),
+              NEVA_DEADLINE_INFINITE).status
+        : NEVA_STATUS_BAD_STATE;
+    if (status == NEVA_STATUS_OK) memcpy(output, mapping, length);
+    (void)sys_handle_close(transfer);
+    if (mapping && mapping != (void*)-1) (void)sys_shm_unmap(shm);
+    return status == NEVA_STATUS_OK ? (int)length : -1;
+}
+
+static int expect_path(uint32_t namespace_handle, const char* path,
+                       const char* expected) {
+    NevaStatus status;
+    uint32_t file = resolve_path(
+        namespace_handle, path, 0,
+        HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ, &status);
+    uint8_t bytes[64] = { 0 };
     NevaRemoteFileInfoV1 info;
-    uint32_t shm = sys_shm_create(4096);
-    uint8_t* mapping = (uint8_t*)sys_shm_map(shm);
+    int length = file ? file_read(file, bytes, sizeof(bytes), &info) : -1;
+    if (file) (void)sys_handle_close(file);
+    size_t expected_length = strlen(expected);
+    return status == NEVA_STATUS_OK && length >= (int)expected_length
+            && memcmp(bytes, expected, expected_length) == 0
+        ? 0 : -1;
+}
+
+static NevaStatus directory_remove(uint32_t directory, const char* name) {
+    size_t length = strlen(name);
+    uint8_t payload[sizeof(NevaFsMutationV1) + 32] = { 0 };
+    NevaFsMutationV1* mutation = (NevaFsMutationV1*)payload;
+    *mutation = (NevaFsMutationV1){
+        .magic = NEVA_MUTATION_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(*mutation),
+        .name_offset = sizeof(*mutation),
+        .name_length = (uint16_t)length,
+        .kind = NEVA_FS_KIND_FILE,
+    };
+    memcpy(payload + sizeof(*mutation), name, length);
+    return sys_service_call(
+        directory, DIRECTORY_RPC_REMOVE, (uint64_t)(uintptr_t)payload,
+        0, 0, sizeof(*mutation) + length, NEVA_DEADLINE_INFINITE).status;
+}
+
+static uint32_t directory_create(uint32_t directory, const char* name,
+                                 NevaStatus* status) {
+    size_t length = strlen(name);
+    uint8_t payload[sizeof(NevaFsMutationV1) + 32] = { 0 };
+    NevaFsMutationV1* mutation = (NevaFsMutationV1*)payload;
+    *mutation = (NevaFsMutationV1){
+        .magic = NEVA_MUTATION_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(*mutation),
+        .name_offset = sizeof(*mutation),
+        .name_length = (uint16_t)length,
+        .kind = NEVA_FS_KIND_FILE,
+        .requested_rights = HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_WRITE_DATA,
+        .mode = 0644,
+    };
+    memcpy(payload + sizeof(*mutation), name, length);
+    NevaServiceResult created = sys_service_call(
+        directory, DIRECTORY_RPC_CREATE, (uint64_t)(uintptr_t)payload,
+        0, 0, sizeof(*mutation) + length, NEVA_DEADLINE_INFINITE);
+    *status = created.status;
+    return created.handle;
+}
+
+static NevaStatus directory_rename_link(uint32_t directory, uint32_t method,
+                                        const char* source,
+                                        const char* target) {
+    size_t source_length = strlen(source);
+    size_t target_length = strlen(target);
+    uint8_t payload[sizeof(NevaFsRenameV1) + 64] = { 0 };
+    NevaFsRenameV1* request = (NevaFsRenameV1*)payload;
+    *request = (NevaFsRenameV1){
+        .magic = NEVA_RENAME_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(*request),
+        .source_name_offset = sizeof(*request),
+        .source_name_length = (uint16_t)source_length,
+        .target_name_offset = sizeof(*request) + source_length,
+        .target_name_length = (uint16_t)target_length,
+    };
+    memcpy(payload + sizeof(*request), source, source_length);
+    memcpy(payload + sizeof(*request) + source_length, target, target_length);
+    return sys_service_call(
+        directory, method, (uint64_t)(uintptr_t)payload, 0, 0,
+        sizeof(*request) + source_length + target_length,
+        NEVA_DEADLINE_INFINITE).status;
+}
+
+static int write_file(uint32_t file, const char* value) {
+    uint32_t length = (uint32_t)strlen(value);
+    uint32_t shm = sys_shm_create(TEST_SHM_BYTES);
+    uint8_t* mapping = shm ? (uint8_t*)sys_shm_map(shm) : NULL;
+    if (!mapping || mapping == (void*)-1) return -1;
+    memcpy(mapping, value, length);
     uint32_t transfer = sys_handle_dup(
         shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
     NevaFileIoV1 io = {
@@ -46,43 +162,183 @@ static int read_path(uint32_t namespace_handle, const char* path,
         .version = NEVA_FILESYSTEM_ABI_VERSION,
         .size = sizeof(io),
         .data_region_handle = transfer,
-        .data_length = 64,
-        .expected_change_generation = 1,
+        .data_length = length,
     };
-    NevaStatus query = sys_service_call(
-        opened.handle, REMOTE_FILE_RPC_QUERY,
-        (uint64_t)(uintptr_t)&info, 0, 0, sizeof(info),
-        NEVA_DEADLINE_INFINITE).status;
-    if (query == NEVA_STATUS_OK && info.byte_size < io.data_length) {
-        io.data_length = (uint32_t)info.byte_size;
-    }
-    NevaServiceResult read = sys_service_call(
-        opened.handle, REMOTE_FILE_RPC_READ_AT,
-        (uint64_t)(uintptr_t)&io, 0, transfer, sizeof(io),
-        NEVA_DEADLINE_INFINITE);
-    int result = query == NEVA_STATUS_OK && read.status == NEVA_STATUS_OK
-        && expected_content(index, mapping) ? 0 : -1;
-    if (result < 0) {
-        neva_print("B5_VFSD: read FAIL path=");
-        neva_print(path);
-        neva_print(" query=");
-        neva_print_int((uint64_t)(int64_t)query);
-        neva_print(" read=");
-        neva_print_int((uint64_t)(int64_t)read.status);
-        neva_print(" first=");
-        neva_print_int(mapping ? mapping[0] : UINT64_MAX);
-        neva_putc('\n');
-    }
-    (void)sys_handle_close(opened.handle);
+    NevaStatus status = sys_service_call(
+        file, REMOTE_FILE_RPC_WRITE_AT, (uint64_t)(uintptr_t)&io,
+        0, transfer, sizeof(io), NEVA_DEADLINE_INFINITE).status;
+    (void)sys_handle_close(transfer);
     (void)sys_shm_unmap(shm);
-    return result;
+    return status == NEVA_STATUS_OK ? 0 : -1;
+}
+
+static int test_traversal(uint32_t namespace_handle) {
+    NevaStatus status;
+    uint32_t escaped = resolve_path(
+        namespace_handle, "nevfs/../test.txt", NEVA_RESOLVE_FLAG_BENEATH,
+        HANDLE_RIGHT_READ_DATA, &status);
+    if (escaped) (void)sys_handle_close(escaped);
+    return expect_path(namespace_handle, "/fat32//subdir/./nested.txt",
+                       "Nested file works!\n") < 0
+            || expect_path(namespace_handle, "ext4/subdir/nested.txt",
+                           "ext4 subdir works!\n") < 0
+            || status != NEVA_STATUS_INVALID_ARGUMENT
+        ? -1 : 0;
+}
+
+static int test_enumeration(uint32_t namespace_handle) {
+    NevaStatus status;
+    uint32_t root = resolve_path(
+        namespace_handle, "nevfs", NEVA_RESOLVE_FLAG_DIRECTORY,
+        HANDLE_RIGHT_ENUMERATE | HANDLE_RIGHT_LOOKUP, &status);
+    uint32_t shm = root ? sys_shm_create(TEST_SHM_BYTES) : 0;
+    uint8_t* mapping = shm ? (uint8_t*)sys_shm_map(shm) : NULL;
+    uint32_t transfer = shm ? sys_handle_dup(
+        shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER) : 0;
+    NevaDirectoryEnumerateV1 request = {
+        .magic = NEVA_DIRECTORY_ENUM_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(request),
+        .entry_capacity = 8,
+        .data_region_handle = transfer,
+        .data_length = TEST_SHM_BYTES,
+        .flags = NEVA_ENUM_FLAG_RESTART,
+    };
+    NevaStatus enumerated = transfer && mapping && mapping != (void*)-1
+        ? sys_service_call(
+              root, DIRECTORY_RPC_ENUMERATE,
+              (uint64_t)(uintptr_t)&request, 0, transfer, sizeof(request),
+              NEVA_DEADLINE_INFINITE).status
+        : NEVA_STATUS_BAD_STATE;
+    int valid = status == NEVA_STATUS_OK && enumerated == NEVA_STATUS_OK
+        && request.entry_count >= 2;
+    (void)sys_handle_close(transfer);
+    if (mapping && mapping != (void*)-1) (void)sys_shm_unmap(shm);
+    if (root) (void)sys_handle_close(root);
+    return valid ? 0 : -1;
+}
+
+static int test_permissions(uint32_t namespace_handle) {
+    NevaStatus status;
+    uint32_t file = resolve_path(
+        namespace_handle, "ext4/test.txt", 0,
+        HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_WRITE_DATA
+            | HANDLE_RIGHT_METADATA_READ, &status);
+    if (!file) return -1;
+    uint32_t shm = sys_shm_create(TEST_SHM_BYTES);
+    uint8_t* mapping = shm ? (uint8_t*)sys_shm_map(shm) : NULL;
+    uint32_t transfer = shm ? sys_handle_dup(
+        shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER) : 0;
+    NevaFileIoV1 io = {
+        .magic = NEVA_FILE_IO_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(io),
+        .data_region_handle = transfer,
+        .data_length = 1,
+    };
+    if (mapping && mapping != (void*)-1) mapping[0] = 'X';
+    NevaStatus denied = sys_service_call(
+        file, REMOTE_FILE_RPC_WRITE_AT, (uint64_t)(uintptr_t)&io,
+        0, transfer, sizeof(io), NEVA_DEADLINE_INFINITE).status;
+    (void)sys_handle_close(transfer);
+    if (mapping && mapping != (void*)-1) (void)sys_shm_unmap(shm);
+    (void)sys_handle_close(file);
+    return status == NEVA_STATUS_OK && denied == NEVA_STATUS_ACCESS_DENIED
+        ? 0 : -1;
+}
+
+static int test_synthetic(uint32_t namespace_handle) {
+    NevaStatus status;
+    uint32_t null_file = resolve_path(
+        namespace_handle, "dev/null", 0, HANDLE_RIGHT_WRITE_DATA, &status);
+    int valid = status == NEVA_STATUS_OK && null_file
+        && write_file(null_file, "discard") == 0;
+    if (null_file) (void)sys_handle_close(null_file);
+    uint32_t self = resolve_path(
+        namespace_handle, "proc/self", 0,
+        HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ, &status);
+    uint8_t bytes[32] = { 0 };
+    NevaRemoteFileInfoV1 info;
+    int length = self ? file_read(self, bytes, sizeof(bytes), &info) : -1;
+    if (self) (void)sys_handle_close(self);
+    return valid && status == NEVA_STATUS_OK && length >= 6
+            && memcmp(bytes, "pid=", 4) == 0
+        ? 0 : -1;
+}
+
+static int test_pager(uint32_t namespace_handle) {
+    NevaStatus status;
+    uint32_t file = resolve_path(
+        namespace_handle, "nevfs/bin/true", 0,
+        HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_EXECUTE_MAP
+            | HANDLE_RIGHT_METADATA_READ, &status);
+    uint8_t bytes[4];
+    NevaRemoteFileInfoV1 file_info;
+    int length = file ? file_read(file, bytes, sizeof(bytes), &file_info) : -1;
+    NevaServiceResult opened = file ? sys_service_call(
+        file, REMOTE_FILE_RPC_OPEN_PAGER, 0, 0, 0, 0,
+        NEVA_DEADLINE_INFINITE) : (NevaServiceResult){ .status = status };
+    NevaPagerFileInfoV1 pager_info;
+    NevaStatus queried = opened.handle ? sys_service_call(
+        opened.handle, PAGER_FILE_RPC_QUERY,
+        (uint64_t)(uintptr_t)&pager_info, 0, 0, sizeof(pager_info),
+        NEVA_DEADLINE_INFINITE).status : NEVA_STATUS_BAD_HANDLE;
+    NevaStatus deferred = opened.handle ? sys_service_call(
+        opened.handle, PAGER_FILE_RPC_CREATE_VM_OBJECT,
+        0, 0, 0, 0, NEVA_DEADLINE_INFINITE).status : NEVA_STATUS_BAD_HANDLE;
+    if (opened.handle) (void)sys_handle_close(opened.handle);
+    if (file) (void)sys_handle_close(file);
+    return status == NEVA_STATUS_OK && length == 4
+            && bytes[0] == 0x7FU && bytes[1] == 'E'
+            && bytes[2] == 'L' && bytes[3] == 'F'
+            && (file_info.mode & 0111U) != 0
+            && (file_info.rights & HANDLE_RIGHT_EXECUTE_MAP) != 0
+            && opened.status == NEVA_STATUS_OK
+            && queried == NEVA_STATUS_OK
+            && (pager_info.maximum_protection & NEVA_PAGER_FLAG_EXECUTE) != 0
+            && deferred == NEVA_STATUS_NOT_SUPPORTED
+        ? 0 : -1;
+}
+
+static int test_mutation(uint32_t namespace_handle) {
+    static const char value[] = "B5 durable state\n";
+    NevaStatus status;
+    uint32_t root = resolve_path(
+        namespace_handle, "nevfs", NEVA_RESOLVE_FLAG_DIRECTORY,
+        HANDLE_RIGHT_CREATE | HANDLE_RIGHT_REMOVE | HANDLE_RIGHT_RENAME_LINK,
+        &status);
+    if (!root || status != NEVA_STATUS_OK) return -1;
+    (void)directory_remove(root, "state.tmp");
+    (void)directory_remove(root, "state");
+    (void)directory_remove(root, "state.link");
+    uint32_t file = directory_create(root, "state.tmp", &status);
+    int valid = file && status == NEVA_STATUS_OK
+        && write_file(file, value) == 0
+        && sys_service_call(
+               file, REMOTE_FILE_RPC_SYNC, 0, 0, 0, 0,
+               NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_OK
+        && directory_rename_link(
+               root, DIRECTORY_RPC_RENAME, "state.tmp", "test.txt")
+               == NEVA_STATUS_ALREADY_EXISTS
+        && expect_path(namespace_handle, "nevfs/state.tmp", value) == 0
+        && directory_rename_link(
+               root, DIRECTORY_RPC_RENAME, "state.tmp", "state")
+               == NEVA_STATUS_OK
+        && directory_rename_link(
+               root, DIRECTORY_RPC_LINK, "state", "state.link")
+               == NEVA_STATUS_OK
+        && directory_remove(root, "state") == NEVA_STATUS_OK;
+    if (file) (void)sys_handle_close(file);
+    (void)sys_handle_close(root);
+    return valid
+            && expect_path(namespace_handle, "nevfs/state.link", value) == 0
+        ? 0 : -1;
 }
 
 void main(void) {
     NevaStartupHandleV1 record;
     uint32_t namespace_handle = neva_startup_find("namespace", &record)
-            == NEVA_STATUS_OK
-        ? record.handle : 0;
+            == NEVA_STATUS_OK ? record.handle : 0;
     NevaNamespaceInfoV1 info;
     if (!namespace_handle
         || record.object_type != NEVA_OBJECT_TYPE_NAMESPACE_VIEW
@@ -90,13 +346,43 @@ void main(void) {
                namespace_handle, NAMESPACE_RPC_QUERY,
                (uint64_t)(uintptr_t)&info, 0, 0, sizeof(info),
                NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_OK
-        || info.mount_count != 3
-        || read_path(namespace_handle, "fat32/test.txt", 0) < 0
-        || read_path(namespace_handle, "ext4/test.txt", 1) < 0
-        || read_path(namespace_handle, "nevfs/test.txt", 2) < 0) {
+        || info.mount_count != 5
+        || expect_path(namespace_handle, "fat32/test.txt",
+                       "Hello from FAT32!\n") < 0
+        || expect_path(namespace_handle, "ext4/test.txt",
+                       "Hello from ext4!\n") < 0
+        || expect_path(namespace_handle, "nevfs/test.txt",
+                       "Hello from Neva!") < 0) {
         neva_println("B5_VFSD: FAIL");
         sys_exit(1);
     }
+    if (test_traversal(namespace_handle) < 0
+        || test_enumeration(namespace_handle) < 0) {
+        neva_println("B5_TRAVERSAL: FAIL");
+        sys_exit(1);
+    }
+    neva_println("B5_TRAVERSAL: normalized nested/enumerate PASS");
+    if (test_permissions(namespace_handle) < 0) {
+        neva_println("B5_PERMISSIONS: FAIL");
+        sys_exit(1);
+    }
+    neva_println("B5_PERMISSIONS: read-only method ceiling PASS");
+    if (test_synthetic(namespace_handle) < 0) {
+        neva_println("B5_SYNTHETIC: FAIL");
+        sys_exit(1);
+    }
+    neva_println("B5_SYNTHETIC: dev/null proc/self PASS");
+    if (test_pager(namespace_handle) < 0) {
+        neva_println("B5_PAGER: FAIL");
+        sys_exit(1);
+    }
+    neva_println("B5_PAGER: executable capability/PagerFile PASS");
+    if (test_mutation(namespace_handle) < 0) {
+        neva_println("B5_MUTATION: FAIL");
+        sys_exit(1);
+    }
+    neva_println("B5_MUTATION: create/write/rename/link/unlink PASS");
+    neva_println("B5_MUTATION_FAILURE: conflict rollback PASS");
     neva_println("B5_VFSD: namespace/data PASS");
     sys_exit(0);
 }

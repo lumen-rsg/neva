@@ -1,6 +1,6 @@
 # Audit Item B: Isolated Services and Filesystem Boundary
 
-Status: implementation active as of 2026-08-14; B0-B4 are closed, B5 is next,
+Status: implementation active as of 2026-08-14; B0-B5 are closed, B6 is next,
 and Item B remains open through the later migration milestones
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
@@ -956,19 +956,16 @@ flush transactions pass through the EL0 driver on 1/4/8-vCPU QEMU runs.
 
 ### B5: EL0 filesystem providers and vfsd
 
-Status: read-only provider and namespace slice implemented 2026-08-13;
-acceptance gate open. FAT32, ext4, and NevFS services validate real media through
-blockd, publish typed stable identities, and serve `test.txt` through a direct
-client/provider shared-memory path. Vfsd publishes a typed three-mount namespace,
-and the corruption runner rejects malformed media before readiness. Providers
-now discard stale block queue objects and reopen their existing bounded regions;
-the stable namespace has passed data reads after blockd, NevFS provider, and vfsd
-restarts at 1/4/8 vCPUs.
-
-General traversal, permission enforcement, mutation/rename/link, writable journal
-and crash recovery, synthetic providers, eager executable capabilities, and the
-PagerFile entry remain required before B5 can close. Current restart evidence is
-limited to the bounded read-only provider path.
+Status: closed 2026-08-14. FAT32, ext4, and NevFS services validate real media
+through blockd and publish typed stable identities. Vfsd publishes a typed
+five-mount namespace, normalizes and walks bounded components, and owns synthetic
+`dev/null` and `proc/self` files. Provider-backed shared-memory I/O remains direct.
+Read-only mounts expose sparse method ceilings. NevFS serializes bounded writable
+create/write/resize/rename/link/unlink transactions through a checksummed,
+flush-ordered write-ahead record. The gate kills the provider with a committed
+record pending, requires replay, and reads the surviving hard link after both
+provider and vfsd restarts. An executable NevFS capability exposes a typed
+`PagerFile`; VM-object creation remains explicitly deferred to C6.
 
 1. Define one filesystem-service process per mounted volume and port the existing
    bounded format validation, permissions, mutation serialization, journaling, and

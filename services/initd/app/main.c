@@ -677,13 +677,22 @@ static int verify_block_reset_restart(void) {
 static int verify_filesystem_restarts(void) {
     int provider = init_manifest_find_unit(&g_manifest, "nevfsfs.service");
     int vfsd = init_manifest_find_unit(&g_manifest, "vfsd.service");
-    if (terminate_and_restart(provider) < 0
-        || read_namespace_path("nevfs/test.txt", "Hello from Neva!") < 0) {
+    if (provider < 0 || !g_backend.activation_remote[provider]
+        || sys_service_call(
+               g_backend.activation_remote[provider],
+               MOUNT_PROVIDER_RPC_PREPARE_UNMOUNT,
+               0, 0, 0, 0, NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_OK) {
         return -1;
     }
-    if (terminate_and_restart(vfsd) < 0
-        || read_namespace_path("nevfs/test.txt", "Hello from Neva!") < 0) {
+    if (terminate_and_restart(provider) < 0
+        || read_namespace_path("nevfs/test.txt", "Hello from Neva!") < 0
+        || read_namespace_path("nevfs/state.link", "B5 durable state\n") < 0) {
         return -2;
+    }
+    if (terminate_and_restart(vfsd) < 0
+        || read_namespace_path("nevfs/test.txt", "Hello from Neva!") < 0
+        || read_namespace_path("nevfs/state.link", "B5 durable state\n") < 0) {
+        return -3;
     }
     return 0;
 }

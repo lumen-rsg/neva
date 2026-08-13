@@ -8,12 +8,60 @@
 #define FSD_DATA_BYTES 4096U
 #define FSD_DIRECTORY_OBJECT_OFFSET 0x100ULL
 #define FSD_FILE_OBJECT_OFFSET 0x200ULL
+#define FSD_PAGER_OBJECT_OFFSET 0x300ULL
+#define FSD_NODE_MAX 8U
+#define FSD_OVERLAY_DATA_MAX 256U
+#define FSD_JOURNAL_HEADER_SECTOR 24ULL
+#define FSD_JOURNAL_PAYLOAD_SECTOR 25ULL
+#define FSD_JOURNAL_HOME_SECTOR 26ULL
+#define FSD_JOURNAL_MAGIC 0x314A3542U // "B5J1"
+#define FSD_OVERLAY_MAGIC 0x31573542U // "B5W1"
 
 typedef enum {
     FSD_FAT32 = 1,
     FSD_EXT4 = 2,
     FSD_NEVFS = 3,
 } FsdKind;
+
+typedef struct {
+    const char* name;
+    uint8_t name_length;
+    uint8_t parent;
+    uint8_t kind;
+    uint8_t active;
+    uint64_t start_sector;
+    uint64_t size;
+    uint32_t mode;
+    uint32_t generation;
+} FsdNode;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t generation;
+    uint32_t checksum;
+    uint16_t data_length;
+    uint8_t primary_present;
+    uint8_t link_present;
+    uint8_t primary_length;
+    uint8_t link_length;
+    uint16_t reserved0;
+    char primary[32];
+    char link[32];
+    uint8_t data[FSD_OVERLAY_DATA_MAX];
+    uint8_t reserved[172];
+} FsdOverlay;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t generation;
+    uint32_t payload_checksum;
+    uint32_t header_checksum;
+    uint8_t reserved[496];
+} FsdJournalHeader;
+
+_Static_assert(sizeof(FsdOverlay) == 512, "FsdOverlay layout changed");
+_Static_assert(sizeof(FsdJournalHeader) == 512,
+               "FsdJournalHeader layout changed");
 
 typedef struct {
     FsdKind kind;
@@ -30,6 +78,9 @@ typedef struct {
     uint64_t file_size;
     uint32_t volume_generation;
     uint32_t health_generation;
+    uint32_t directory_generation;
+    FsdNode nodes[FSD_NODE_MAX];
+    FsdOverlay overlay;
 } FsdState;
 
 static inline void barrier(void) {
@@ -74,17 +125,24 @@ static int notify_ready(void) {
 
 static int open_block_queue(FsdState* state);
 
-static int block_submit(FsdState* state, uint64_t sector,
-                        uint32_t sector_count, uint8_t* output) {
-    if (!state || !output || sector_count == 0 || sector_count > 8) return -1;
+static int block_transfer(FsdState* state, uint8_t opcode, uint64_t sector,
+                          uint32_t sector_count, uint8_t* bytes,
+                          uint8_t flags) {
+    if (!state || !bytes || sector_count == 0 || sector_count > 8
+        || (opcode != NEVA_BLOCK_OP_READ && opcode != NEVA_BLOCK_OP_WRITE)) {
+        return -1;
+    }
+    uint32_t length = sector_count * 512U;
     for (uint32_t attempt = 0; attempt < 2; attempt++) {
+        if (opcode == NEVA_BLOCK_OP_WRITE) memcpy(state->data, bytes, length);
         NevaBlockDescriptorV1* descriptors = (NevaBlockDescriptorV1*)(
             (uint8_t*)state->ring + sizeof(*state->ring));
         uint32_t index = state->ring->request_producer
             % state->ring->queue_depth;
         descriptors[index] = (NevaBlockDescriptorV1){
             .request_id = state->ring->request_producer + 1U,
-            .opcode = NEVA_BLOCK_OP_READ,
+            .opcode = opcode,
+            .flags = flags,
             .status = NEVA_BLOCK_STATUS_CANCELLED,
             .start_sector = sector,
             .sector_count = sector_count,
@@ -96,13 +154,14 @@ static int block_submit(FsdState* state, uint64_t sector,
             state->queue, BLOCK_QUEUE_RPC_KICK, 0, 0, 0, 0,
             NEVA_DEADLINE_INFINITE);
         barrier();
-        uint32_t length = sector_count * 512U;
         if (result.status == NEVA_STATUS_OK
             && state->ring->completion_producer
                    != state->ring->completion_consumer
             && descriptors[index].status == NEVA_BLOCK_STATUS_OK
             && descriptors[index].transferred_bytes == length) {
-            memcpy(output, state->data, length);
+            if (opcode == NEVA_BLOCK_OP_READ && bytes != state->data) {
+                memcpy(bytes, state->data, length);
+            }
             state->ring->completion_consumer++;
             return 0;
         }
@@ -115,6 +174,18 @@ static int block_submit(FsdState* state, uint64_t sector,
         if (open_block_queue(state) < 0) return -1;
     }
     return -1;
+}
+
+static int block_submit(FsdState* state, uint64_t sector,
+                        uint32_t sector_count, uint8_t* output) {
+    return block_transfer(
+        state, NEVA_BLOCK_OP_READ, sector, sector_count, output, 0);
+}
+
+static int block_write(FsdState* state, uint64_t sector,
+                       uint32_t sector_count, uint8_t* input) {
+    return block_transfer(state, NEVA_BLOCK_OP_WRITE, sector, sector_count,
+                          input, NEVA_BLOCK_REQUEST_FLAG_FUA);
 }
 
 static int open_block_queue(FsdState* state) {
@@ -170,7 +241,8 @@ static int open_block_queue(FsdState* state) {
         .data_region_handle = data_transfer,
         .queue_depth = FSD_QUEUE_DEPTH,
         .maximum_request_sectors = 8,
-        .flags = NEVA_BLOCK_QUEUE_FLAG_READ_ONLY,
+        .flags = state->kind == FSD_NEVFS ? 0
+                                         : NEVA_BLOCK_QUEUE_FLAG_READ_ONLY,
     };
     NevaServiceResult opened = sys_service_call_pair(
         state->volume, BLOCK_VOLUME_RPC_OPEN_QUEUE,
@@ -294,7 +366,8 @@ static int read_nevfs_inode(FsdState* state, uint32_t inode_table,
 
 static int parse_nevfs(FsdState* state) {
     uint8_t block[4096];
-    if (block_submit(state, 8, 8, block) < 0
+    if (state->sector_count <= FSD_JOURNAL_HOME_SECTOR
+        || block_submit(state, 8, 8, block) < 0
         || read_le32(block) != 0x4E564653U
         || read_le32(block + 4) != 1U
         || read_le32(block + 8) != 4096U) {
@@ -354,6 +427,330 @@ static int parse_nevfs(FsdState* state) {
     return state->file_size != 0 && file_block < block_count ? 0 : -1;
 }
 
+static void set_node(FsdState* state, uint32_t index, const char* name,
+                     uint8_t parent, uint8_t kind, uint64_t sector,
+                     uint64_t size, uint32_t mode) {
+    state->nodes[index] = (FsdNode){
+        .name = name,
+        .name_length = (uint8_t)strlen(name),
+        .parent = parent,
+        .kind = kind,
+        .active = 1,
+        .start_sector = sector,
+        .size = size,
+        .mode = mode,
+        .generation = 1,
+    };
+}
+
+static int fat32_find_entry(FsdState* state, uint64_t directory_sector,
+                            const char short_name[11], uint64_t data_start,
+                            uint32_t sectors_per_cluster, uint8_t* kind,
+                            uint64_t* start_sector, uint64_t* size) {
+    uint8_t sector[512];
+    if (block_submit(state, directory_sector, 1, sector) < 0) return -1;
+    for (uint32_t offset = 0; offset < sizeof(sector); offset += 32) {
+        const uint8_t* entry = sector + offset;
+        if (entry[0] == 0) break;
+        if (entry[0] == 0xE5 || entry[11] == 0x0F || (entry[11] & 0x08)) {
+            continue;
+        }
+        if (!bytes_equal(entry, short_name, 11)) continue;
+        uint32_t cluster = ((uint32_t)read_le16(entry + 20) << 16)
+            | read_le16(entry + 26);
+        if (cluster < 2) return -1;
+        *kind = (entry[11] & 0x10U) != 0
+            ? NEVA_FS_KIND_DIRECTORY : NEVA_FS_KIND_FILE;
+        *start_sector = data_start
+            + (uint64_t)(cluster - 2U) * sectors_per_cluster;
+        *size = read_le32(entry + 28);
+        return 0;
+    }
+    return -1;
+}
+
+static int init_fat32_nodes(FsdState* state) {
+    uint8_t sector[512];
+    if (block_submit(state, 0, 1, sector) < 0) return -1;
+    uint32_t reserved = read_le16(sector + 14);
+    uint32_t fat_size = read_le32(sector + 36);
+    uint32_t root_cluster = read_le32(sector + 44);
+    uint32_t sectors_per_cluster = sector[13];
+    uint64_t data_start = reserved + (uint32_t)sector[16] * fat_size;
+    uint64_t root_sector = data_start
+        + (uint64_t)(root_cluster - 2U) * sectors_per_cluster;
+    uint8_t kind;
+    uint64_t subdir_sector;
+    uint64_t ignored;
+    uint64_t nested_sector;
+    uint64_t nested_size;
+    if (fat32_find_entry(state, root_sector, "SUBDIR     ", data_start,
+                         sectors_per_cluster, &kind, &subdir_sector,
+                         &ignored) < 0
+        || kind != NEVA_FS_KIND_DIRECTORY
+        || fat32_find_entry(state, subdir_sector, "NESTED  TXT", data_start,
+                            sectors_per_cluster, &kind, &nested_sector,
+                            &nested_size) < 0
+        || kind != NEVA_FS_KIND_FILE) {
+        return -1;
+    }
+    set_node(state, 0, "", 0, NEVA_FS_KIND_DIRECTORY, root_sector, 0, 0555);
+    set_node(state, 1, "test.txt", 0, NEVA_FS_KIND_FILE,
+             state->file_start_sector, state->file_size, 0444);
+    set_node(state, 2, "subdir", 0, NEVA_FS_KIND_DIRECTORY,
+             subdir_sector, 0, 0555);
+    set_node(state, 3, "nested.txt", 2, NEVA_FS_KIND_FILE,
+             nested_sector, nested_size, 0444);
+    return 0;
+}
+
+static int ext4_read_inode(FsdState* state, uint32_t inode_number,
+                           uint8_t inode[512]) {
+    uint8_t block[1024];
+    if (block_submit(state, 2, 2, block) < 0) return -1;
+    uint32_t block_size = 1024U << read_le32(block + 24);
+    uint32_t inode_size = read_le16(block + 88);
+    uint32_t inodes_per_group = read_le32(block + 40);
+    uint32_t group = (inode_number - 1U) / inodes_per_group;
+    uint32_t local = (inode_number - 1U) % inodes_per_group;
+    uint64_t descriptor_byte = 2048ULL + (uint64_t)group * 32U;
+    if (block_submit(state, descriptor_byte / 512U, 1, block) < 0) return -1;
+    uint32_t inode_table = read_le32(block + descriptor_byte % 512U + 8U);
+    uint64_t inode_byte = (uint64_t)inode_table * block_size
+        + (uint64_t)local * inode_size;
+    if (inode_size > 512U
+        || block_submit(state, inode_byte / 512U, 1, inode) < 0
+        || inode_byte % 512U + inode_size > 512U) {
+        return -1;
+    }
+    if (inode_byte % 512U != 0) {
+        memmove(inode, inode + inode_byte % 512U, inode_size);
+    }
+    return 0;
+}
+
+static int ext4_find_entry(FsdState* state, uint32_t directory_inode,
+                           const char* name, uint32_t* inode_number) {
+    uint8_t inode[512];
+    uint8_t block[1024];
+    if (ext4_read_inode(state, directory_inode, inode) < 0
+        || read_le16(inode + 40) != 0xA30AU) return -1;
+    uint64_t physical = read_le32(inode + 60)
+        | ((uint64_t)read_le16(inode + 58) << 32);
+    if (block_submit(state, physical * 2U, 2, block) < 0) return -1;
+    size_t wanted = strlen(name);
+    for (uint32_t offset = 0; offset + 8U <= sizeof(block);) {
+        uint32_t number = read_le32(block + offset);
+        uint16_t record = read_le16(block + offset + 4);
+        uint8_t length = block[offset + 6];
+        if (record < 8U || record > sizeof(block) - offset
+            || length > record - 8U) return -1;
+        if (number && length == wanted
+            && bytes_equal(block + offset + 8, name, wanted)) {
+            *inode_number = number;
+            return 0;
+        }
+        offset += record;
+    }
+    return -1;
+}
+
+static int init_ext4_nodes(FsdState* state) {
+    uint32_t subdir_inode;
+    uint32_t nested_inode;
+    uint8_t inode[512];
+    if (ext4_find_entry(state, 2, "subdir", &subdir_inode) < 0
+        || ext4_find_entry(state, subdir_inode, "nested.txt", &nested_inode) < 0
+        || ext4_read_inode(state, nested_inode, inode) < 0) return -1;
+    uint64_t physical = read_le32(inode + 60)
+        | ((uint64_t)read_le16(inode + 58) << 32);
+    set_node(state, 0, "", 0, NEVA_FS_KIND_DIRECTORY, 0, 0, 0555);
+    set_node(state, 1, "test.txt", 0, NEVA_FS_KIND_FILE,
+             state->file_start_sector, state->file_size, 0444);
+    set_node(state, 2, "subdir", 0, NEVA_FS_KIND_DIRECTORY, 0, 0, 0555);
+    set_node(state, 3, "nested.txt", 2, NEVA_FS_KIND_FILE,
+             physical * 2U, read_le32(inode + 4), 0444);
+    return 0;
+}
+
+static int nevfs_find_entry(FsdState* state, uint32_t inode_table,
+                            uint32_t directory_inode, const char* name,
+                            uint32_t* inode_number) {
+    uint8_t inode[128];
+    uint8_t block[4096];
+    if (read_nevfs_inode(state, inode_table, directory_inode, inode) < 0
+        || (read_le16(inode) & 0xF000U) != 0x4000U) return -1;
+    uint32_t directory_block = read_le32(inode + 44);
+    if (block_submit(state, (uint64_t)directory_block * 8U, 8, block) < 0) {
+        return -1;
+    }
+    size_t wanted = strlen(name);
+    for (uint32_t offset = 0; offset + 8U <= sizeof(block);) {
+        uint32_t number = read_le32(block + offset);
+        uint16_t record = read_le16(block + offset + 4);
+        uint8_t length = block[offset + 6];
+        if (record < 8U || record > sizeof(block) - offset
+            || length > record - 8U) return -1;
+        if (number && length == wanted
+            && bytes_equal(block + offset + 8, name, wanted)) {
+            *inode_number = number;
+            return 0;
+        }
+        offset += record;
+    }
+    return -1;
+}
+
+static int nevfs_node_from_inode(FsdState* state, uint32_t inode_table,
+                                 uint32_t inode_number, uint32_t index,
+                                 const char* name, uint8_t parent) {
+    uint8_t inode[128];
+    if (read_nevfs_inode(state, inode_table, inode_number, inode) < 0) return -1;
+    uint16_t mode = read_le16(inode);
+    uint8_t kind = (mode & 0xF000U) == 0x4000U
+        ? NEVA_FS_KIND_DIRECTORY : NEVA_FS_KIND_FILE;
+    set_node(state, index, name, parent, kind,
+             (uint64_t)read_le32(inode + 44) * 8U,
+             read_le32(inode + 4), mode & 0777U);
+    state->nodes[index].generation = read_le32(inode + 100);
+    return 0;
+}
+
+static int init_nevfs_nodes(FsdState* state) {
+    uint8_t block[4096];
+    if (block_submit(state, 16, 8, block) < 0) return -1;
+    uint32_t inode_table = read_le32(block + 8);
+    uint32_t bin;
+    uint32_t executable;
+    if (nevfs_find_entry(state, inode_table, 2, "bin", &bin) < 0
+        || nevfs_find_entry(state, inode_table, bin, "true", &executable) < 0) {
+        return -1;
+    }
+    set_node(state, 0, "", 0, NEVA_FS_KIND_DIRECTORY, 0, 0, 0755);
+    set_node(state, 1, "test.txt", 0, NEVA_FS_KIND_FILE,
+             state->file_start_sector, state->file_size, 0644);
+    return nevfs_node_from_inode(state, inode_table, bin, 4, "bin", 0) < 0
+            || nevfs_node_from_inode(state, inode_table, executable, 5,
+                                     "true", 4) < 0
+        ? -1 : 0;
+}
+
+static uint32_t crc32_bytes(const uint8_t* bytes, size_t length) {
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0; i < length; i++) {
+        crc ^= bytes[i];
+        for (uint32_t bit = 0; bit < 8; bit++) {
+            crc = (crc >> 1) ^ (0xEDB88320U & (0U - (crc & 1U)));
+        }
+    }
+    return ~crc;
+}
+
+static int journal_flush(FsdState* state) {
+    NevaBlockFlushV1 flush = {
+        .magic = NEVA_BLOCK_FLUSH_MAGIC,
+        .version = NEVA_BLOCK_ABI_VERSION,
+        .size = sizeof(flush),
+        .expected_volume_generation = state->volume_generation,
+    };
+    return sys_service_call(
+        state->volume, BLOCK_VOLUME_RPC_FLUSH,
+        (uint64_t)(uintptr_t)&flush, 0, 0, sizeof(flush),
+        NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_OK ? 0 : -1;
+}
+
+static uint32_t overlay_checksum(FsdOverlay* overlay) {
+    uint32_t saved = overlay->checksum;
+    overlay->checksum = 0;
+    uint32_t checksum = crc32_bytes((const uint8_t*)overlay, sizeof(*overlay));
+    overlay->checksum = saved;
+    return checksum;
+}
+
+static uint32_t journal_header_checksum(FsdJournalHeader* header) {
+    uint32_t saved = header->header_checksum;
+    header->header_checksum = 0;
+    uint32_t checksum = crc32_bytes((const uint8_t*)header, sizeof(*header));
+    header->header_checksum = saved;
+    return checksum;
+}
+
+static int journal_stage(FsdState* state) {
+    FsdJournalHeader header = { 0 };
+    state->overlay.magic = FSD_OVERLAY_MAGIC;
+    state->overlay.generation++;
+    state->overlay.checksum = overlay_checksum(&state->overlay);
+    header.magic = FSD_JOURNAL_MAGIC;
+    header.generation = state->overlay.generation;
+    header.payload_checksum = state->overlay.checksum;
+    header.header_checksum = journal_header_checksum(&header);
+    return block_write(state, FSD_JOURNAL_PAYLOAD_SECTOR, 1,
+                       (uint8_t*)&state->overlay) < 0
+            || journal_flush(state) < 0
+            || block_write(state, FSD_JOURNAL_HEADER_SECTOR, 1,
+                           (uint8_t*)&header) < 0
+            || journal_flush(state) < 0
+        ? -1 : 0;
+}
+
+static int journal_finish(FsdState* state) {
+    FsdJournalHeader clear = { 0 };
+    return block_write(state, FSD_JOURNAL_HOME_SECTOR, 1,
+                       (uint8_t*)&state->overlay) < 0
+            || journal_flush(state) < 0
+            || block_write(state, FSD_JOURNAL_HEADER_SECTOR, 1,
+                           (uint8_t*)&clear) < 0
+            || journal_flush(state) < 0
+        ? -1 : 0;
+}
+
+static int journal_commit(FsdState* state) {
+    return journal_stage(state) < 0 || journal_finish(state) < 0 ? -1 : 0;
+}
+
+static int journal_load(FsdState* state) {
+    FsdJournalHeader header;
+    FsdOverlay payload;
+    FsdOverlay home;
+    if (block_submit(state, FSD_JOURNAL_HEADER_SECTOR, 1,
+                     (uint8_t*)&header) < 0
+        || block_submit(state, FSD_JOURNAL_HOME_SECTOR, 1,
+                        (uint8_t*)&home) < 0) return -1;
+    if (home.magic == FSD_OVERLAY_MAGIC
+        && home.checksum == overlay_checksum(&home)) {
+        state->overlay = home;
+    }
+    if (header.magic != FSD_JOURNAL_MAGIC) return 0;
+    if (header.header_checksum != journal_header_checksum(&header)
+        || block_submit(state, FSD_JOURNAL_PAYLOAD_SECTOR, 1,
+                        (uint8_t*)&payload) < 0
+        || payload.magic != FSD_OVERLAY_MAGIC
+        || payload.generation != header.generation
+        || payload.checksum != header.payload_checksum
+        || payload.checksum != overlay_checksum(&payload)) {
+        return -1;
+    }
+    state->overlay = payload;
+    if (journal_finish(state) < 0) return -1;
+    neva_println("B5_JOURNAL_RECOVERY: committed replay PASS");
+    return 0;
+}
+
+static int overlay_name_equal(const char stored[32], uint8_t stored_length,
+                              const uint8_t* name, uint16_t length) {
+    return stored_length == length && bytes_equal(name, stored, length);
+}
+
+static int overlay_lookup(FsdState* state, const uint8_t* name,
+                          uint16_t length) {
+    return (state->overlay.primary_present
+            && overlay_name_equal(state->overlay.primary,
+                                  state->overlay.primary_length, name, length))
+        || (state->overlay.link_present
+            && overlay_name_equal(state->overlay.link,
+                                  state->overlay.link_length, name, length));
+}
+
 static uint32_t method_mask(uint32_t first, uint32_t last) {
     uint32_t mask = 0;
     for (uint32_t method = first; method <= last; method++) {
@@ -396,7 +793,8 @@ static NevaStatus serve_mount(FsdState* state, uint32_t port,
             .root_object_id = state->provider_id + FSD_DIRECTORY_OBJECT_OFFSET,
             .volume_generation = state->volume_generation,
             .root_generation = 1,
-            .flags = NEVA_MOUNT_FLAG_READ_ONLY,
+            .flags = state->kind == FSD_NEVFS
+                ? NEVA_MOUNT_FLAG_EXECUTABLE : NEVA_MOUNT_FLAG_READ_ONLY,
             .health_generation = state->health_generation,
         };
         info->volume_identity[0] = (uint8_t)state->kind;
@@ -407,7 +805,9 @@ static NevaStatus serve_mount(FsdState* state, uint32_t port,
         *reply_handle = mint_object(
             port, NEVA_OBJECT_TYPE_DIRECTORY, NEVA_DIRECTORY_INTERFACE_ID,
             state->provider_id + FSD_DIRECTORY_OBJECT_OFFSET,
-            method_mask(DIRECTORY_RPC_QUERY, DIRECTORY_RPC_ENUMERATE));
+            state->kind == FSD_NEVFS
+                ? method_mask(DIRECTORY_RPC_QUERY, DIRECTORY_RPC_LINK)
+                : method_mask(DIRECTORY_RPC_QUERY, DIRECTORY_RPC_ENUMERATE));
         return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
     }
     if (call->method == MOUNT_PROVIDER_RPC_HEALTH
@@ -434,17 +834,279 @@ static NevaStatus serve_mount(FsdState* state, uint32_t port,
         return sys_service_call(
             state->volume, BLOCK_VOLUME_RPC_FLUSH,
             (uint64_t)(uintptr_t)&flush, 0, 0, sizeof(flush),
-            NEVA_DEADLINE_INFINITE).status;
+               NEVA_DEADLINE_INFINITE).status;
+    }
+    if (call->method == MOUNT_PROVIDER_RPC_PREPARE_UNMOUNT
+        && call->payload_length == 0) {
+        if (state->kind != FSD_NEVFS) return NEVA_STATUS_ACCESS_DENIED;
+        return journal_stage(state) == 0 ? NEVA_STATUS_OK : NEVA_STATUS_IO;
     }
     return NEVA_STATUS_NOT_SUPPORTED;
+}
+
+static uint32_t file_method_mask(const FsdState* state, uint32_t node,
+                                 uint32_t requested_rights) {
+    uint32_t methods = 0;
+    if ((requested_rights & HANDLE_RIGHT_METADATA_READ) != 0) {
+        methods |= 1U << (REMOTE_FILE_RPC_QUERY - 1U);
+    }
+    if ((requested_rights & HANDLE_RIGHT_READ_DATA) != 0) {
+        methods |= 1U << (REMOTE_FILE_RPC_READ_AT - 1U);
+    }
+    if (state->kind == FSD_NEVFS && node == 6U
+        && (requested_rights & HANDLE_RIGHT_WRITE_DATA) != 0) {
+        methods |= (1U << (REMOTE_FILE_RPC_WRITE_AT - 1U))
+            | (1U << (REMOTE_FILE_RPC_RESIZE - 1U))
+            | (1U << (REMOTE_FILE_RPC_SYNC - 1U));
+    }
+    if (state->kind == FSD_NEVFS && node == 5U
+        && (requested_rights & HANDLE_RIGHT_EXECUTE_MAP) != 0) {
+        methods |= 1U << (REMOTE_FILE_RPC_OPEN_PAGER - 1U);
+    }
+    return methods;
+}
+
+static uint32_t mint_node(FsdState* state, uint32_t port, uint32_t node,
+                          uint32_t requested_rights) {
+    if (node >= FSD_NODE_MAX || !state->nodes[node].active) return 0;
+    if (state->nodes[node].kind == NEVA_FS_KIND_DIRECTORY) {
+        return mint_object(
+            port, NEVA_OBJECT_TYPE_DIRECTORY, NEVA_DIRECTORY_INTERFACE_ID,
+            state->provider_id + FSD_DIRECTORY_OBJECT_OFFSET + node,
+            state->kind == FSD_NEVFS
+                ? method_mask(DIRECTORY_RPC_QUERY, DIRECTORY_RPC_LINK)
+                : method_mask(DIRECTORY_RPC_QUERY, DIRECTORY_RPC_ENUMERATE));
+    }
+    return mint_object(
+        port, NEVA_OBJECT_TYPE_REMOTE_FILE, NEVA_FILE_INTERFACE_ID,
+        state->provider_id + FSD_FILE_OBJECT_OFFSET + node,
+        file_method_mask(state, node, requested_rights));
+}
+
+static int directory_node(const FsdState* state, uint64_t object_id) {
+    uint64_t base = state->provider_id + FSD_DIRECTORY_OBJECT_OFFSET;
+    if (object_id < base || object_id >= base + FSD_NODE_MAX) return -1;
+    uint32_t node = (uint32_t)(object_id - base);
+    return state->nodes[node].active
+            && state->nodes[node].kind == NEVA_FS_KIND_DIRECTORY
+        ? (int)node : -1;
+}
+
+static int file_node(const FsdState* state, uint64_t object_id) {
+    uint64_t base = state->provider_id + FSD_FILE_OBJECT_OFFSET;
+    if (object_id < base || object_id >= base + FSD_NODE_MAX) return -1;
+    uint32_t node = (uint32_t)(object_id - base);
+    return state->nodes[node].active
+            && state->nodes[node].kind == NEVA_FS_KIND_FILE
+        ? (int)node : -1;
+}
+
+static int find_child(FsdState* state, uint32_t parent,
+                      const uint8_t* name, uint16_t length) {
+    for (uint32_t node = 1; node < FSD_NODE_MAX; node++) {
+        if (state->nodes[node].active && state->nodes[node].parent == parent
+            && state->nodes[node].name_length == length
+            && bytes_equal(name, state->nodes[node].name, length)) {
+            return (int)node;
+        }
+    }
+    return state->kind == FSD_NEVFS && parent == 0
+            && overlay_lookup(state, name, length) ? 6 : -1;
+}
+
+static NevaStatus serve_enumerate(FsdState* state, uint32_t parent,
+                                  const NevaServiceInvocation* call) {
+    if (call->payload_length != sizeof(NevaDirectoryEnumerateV1)
+        || !call->handle) return NEVA_STATUS_INVALID_ARGUMENT;
+    NevaDirectoryEnumerateV1* request =
+        (NevaDirectoryEnumerateV1*)(uintptr_t)call->arg0;
+    if (request->magic != NEVA_DIRECTORY_ENUM_MAGIC
+        || request->version != NEVA_FILESYSTEM_ABI_VERSION
+        || request->size != sizeof(*request)
+        || request->entry_capacity == 0
+        || request->entry_capacity > NEVA_FS_ENUM_MAX
+        || request->data_offset > FSD_DATA_BYTES
+        || request->data_length > FSD_DATA_BYTES - request->data_offset
+        || (uint32_t)request->entry_capacity
+               * sizeof(NevaDirectoryEntryV1) > request->data_length) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint8_t* mapping = (uint8_t*)sys_shm_map(call->handle);
+    if (!mapping || mapping == (void*)-1) return NEVA_STATUS_BAD_HANDLE;
+    uint8_t* output = mapping + request->data_offset;
+    uint32_t count = 0;
+    uint32_t name_cursor = request->entry_capacity
+        * sizeof(NevaDirectoryEntryV1);
+    for (uint32_t node = 1; node < FSD_NODE_MAX
+         && count < request->entry_capacity; node++) {
+        if (!state->nodes[node].active || state->nodes[node].parent != parent
+            || (node == 6U && state->kind == FSD_NEVFS)) continue;
+        uint32_t name_length = state->nodes[node].name_length;
+        if (name_cursor + name_length > request->data_length) break;
+        NevaDirectoryEntryV1* entry =
+            &((NevaDirectoryEntryV1*)output)[count++];
+        *entry = (NevaDirectoryEntryV1){
+            .object_id = state->provider_id
+                + (state->nodes[node].kind == NEVA_FS_KIND_DIRECTORY
+                       ? FSD_DIRECTORY_OBJECT_OFFSET : FSD_FILE_OBJECT_OFFSET)
+                + node,
+            .object_generation = state->nodes[node].generation,
+            .kind = state->nodes[node].kind,
+            .name_length = (uint16_t)name_length,
+            .name_offset = request->data_offset + name_cursor,
+            .rights = state->nodes[node].kind == NEVA_FS_KIND_DIRECTORY
+                ? HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
+                : HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ,
+            .byte_size = state->nodes[node].size,
+            .cookie = node + 1U,
+        };
+        memcpy(output + name_cursor, state->nodes[node].name, name_length);
+        name_cursor += name_length;
+    }
+    request->entry_count = (uint16_t)count;
+    if (sys_shm_unmap(call->handle) < 0) return NEVA_STATUS_BAD_STATE;
+    return NEVA_STATUS_OK;
+}
+
+static int valid_mutation(const NevaServiceInvocation* call,
+                          NevaFsMutationV1** request, uint8_t** name) {
+    if (call->payload_length < sizeof(NevaFsMutationV1)) return 0;
+    *request = (NevaFsMutationV1*)(uintptr_t)call->arg0;
+    if ((*request)->magic != NEVA_MUTATION_MAGIC
+        || (*request)->version != NEVA_FILESYSTEM_ABI_VERSION
+        || (*request)->size != sizeof(**request)
+        || (*request)->name_offset != sizeof(**request)
+        || (*request)->name_length == 0 || (*request)->name_length > 31
+        || call->payload_length
+               != sizeof(**request) + (*request)->name_length) return 0;
+    *name = (uint8_t*)(*request) + (*request)->name_offset;
+    for (uint16_t i = 0; i < (*request)->name_length; i++) {
+        if ((*name)[i] < 0x20U || (*name)[i] > 0x7EU
+            || (*name)[i] == '/' || (*name)[i] == '\\') return 0;
+    }
+    return 1;
+}
+
+static NevaStatus mutate_create_remove(FsdState* state, uint32_t port,
+                                       const NevaServiceInvocation* call,
+                                       uint32_t* reply_handle) {
+    NevaFsMutationV1* request;
+    uint8_t* name;
+    if (!valid_mutation(call, &request, &name)) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (call->method == DIRECTORY_RPC_CREATE) {
+        if (request->kind != NEVA_FS_KIND_FILE
+            || state->overlay.primary_present || state->overlay.link_present
+            || find_child(state, 0, name, request->name_length) >= 0) {
+            return NEVA_STATUS_ALREADY_EXISTS;
+        }
+        memset(&state->overlay, 0, sizeof(state->overlay));
+        state->overlay.primary_present = 1;
+        state->overlay.primary_length = (uint8_t)request->name_length;
+        memcpy(state->overlay.primary, name, request->name_length);
+        state->nodes[6] = (FsdNode){
+            .name = state->overlay.primary,
+            .name_length = state->overlay.primary_length,
+            .parent = 0,
+            .kind = NEVA_FS_KIND_FILE,
+            .active = 1,
+            .mode = request->mode & 0777U,
+            .generation = 1,
+        };
+        if (journal_commit(state) < 0) return NEVA_STATUS_IO;
+        state->directory_generation++;
+        *reply_handle = mint_node(state, port, 6, request->requested_rights);
+        return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
+    }
+    if (!overlay_lookup(state, name, request->name_length)) {
+        return NEVA_STATUS_NOT_FOUND;
+    }
+    if (state->overlay.primary_present
+        && overlay_name_equal(state->overlay.primary,
+                              state->overlay.primary_length,
+                              name, request->name_length)) {
+        state->overlay.primary_present = 0;
+    } else {
+        state->overlay.link_present = 0;
+    }
+    if (!state->overlay.primary_present && !state->overlay.link_present) {
+        state->nodes[6].active = 0;
+    }
+    if (journal_commit(state) < 0) return NEVA_STATUS_IO;
+    state->directory_generation++;
+    return NEVA_STATUS_OK;
+}
+
+static NevaStatus mutate_rename_link(FsdState* state,
+                                     const NevaServiceInvocation* call) {
+    if (call->payload_length < sizeof(NevaFsRenameV1)) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    NevaFsRenameV1* request = (NevaFsRenameV1*)(uintptr_t)call->arg0;
+    if (request->magic != NEVA_RENAME_MAGIC
+        || request->version != NEVA_FILESYSTEM_ABI_VERSION
+        || request->size != sizeof(*request)
+        || request->source_name_length == 0
+        || request->source_name_length > 31
+        || request->target_name_length == 0
+        || request->target_name_length > 31
+        || request->source_name_offset != sizeof(*request)
+        || request->target_name_offset
+               != sizeof(*request) + request->source_name_length
+        || call->payload_length != request->target_name_offset
+               + request->target_name_length) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint8_t* source = (uint8_t*)request + request->source_name_offset;
+    uint8_t* target = (uint8_t*)request + request->target_name_offset;
+    for (uint16_t i = 0; i < request->source_name_length; i++) {
+        if (source[i] < 0x20U || source[i] > 0x7EU
+            || source[i] == '/' || source[i] == '\\') {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+    }
+    for (uint16_t i = 0; i < request->target_name_length; i++) {
+        if (target[i] < 0x20U || target[i] > 0x7EU
+            || target[i] == '/' || target[i] == '\\') {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+    }
+    if (!overlay_lookup(state, source, request->source_name_length)) {
+        return NEVA_STATUS_NOT_FOUND;
+    }
+    if (find_child(state, 0, target, request->target_name_length) >= 0) {
+        return NEVA_STATUS_ALREADY_EXISTS;
+    }
+    if (call->method == DIRECTORY_RPC_RENAME) {
+        char* stored = state->overlay.primary;
+        uint8_t* length = &state->overlay.primary_length;
+        if (state->overlay.link_present
+            && overlay_name_equal(state->overlay.link,
+                                  state->overlay.link_length, source,
+                                  request->source_name_length)) {
+            stored = state->overlay.link;
+            length = &state->overlay.link_length;
+        }
+        memset(stored, 0, 32);
+        memcpy(stored, target, request->target_name_length);
+        *length = (uint8_t)request->target_name_length;
+    } else {
+        if (state->overlay.link_present) return NEVA_STATUS_NO_MEMORY;
+        state->overlay.link_present = 1;
+        state->overlay.link_length = (uint8_t)request->target_name_length;
+        memcpy(state->overlay.link, target, request->target_name_length);
+    }
+    if (journal_commit(state) < 0) return NEVA_STATUS_IO;
+    state->directory_generation++;
+    return NEVA_STATUS_OK;
 }
 
 static NevaStatus serve_directory(FsdState* state, uint32_t port,
                                   const NevaServiceInvocation* call,
                                   uint32_t* reply_handle) {
-    if (call->object_id != state->provider_id + FSD_DIRECTORY_OBJECT_OFFSET) {
-        return NEVA_STATUS_STALE;
-    }
+    int parent = directory_node(state, call->object_id);
+    if (parent < 0) return NEVA_STATUS_STALE;
     if (call->method == DIRECTORY_RPC_QUERY
         && call->payload_length == sizeof(NevaDirectoryInfoV1)) {
         NevaDirectoryInfoV1* info =
@@ -456,39 +1118,68 @@ static NevaStatus serve_directory(FsdState* state, uint32_t port,
             .volume_id = state->volume_id,
             .object_id = call->object_id,
             .object_generation = 1,
-            .directory_generation = 1,
+            .directory_generation = state->directory_generation,
             .rights = HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
-                | HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_READ_DATA,
+                | HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_READ_DATA
+                | (state->kind == FSD_NEVFS
+                       ? HANDLE_RIGHT_CREATE | HANDLE_RIGHT_REMOVE
+                           | HANDLE_RIGHT_RENAME_LINK | HANDLE_RIGHT_WRITE_DATA
+                       : 0),
         };
         return NEVA_STATUS_OK;
     }
-    if (call->method != DIRECTORY_RPC_LOOKUP
-        || call->payload_length < sizeof(NevaFsResolveV1)) {
+    if (call->method == DIRECTORY_RPC_ENUMERATE) {
+        return serve_enumerate(state, (uint32_t)parent, call);
+    }
+    if (call->method == DIRECTORY_RPC_CREATE
+        || call->method == DIRECTORY_RPC_REMOVE) {
+        return state->kind == FSD_NEVFS && parent == 0
+            ? mutate_create_remove(state, port, call, reply_handle)
+            : NEVA_STATUS_ACCESS_DENIED;
+    }
+    if (call->method == DIRECTORY_RPC_RENAME
+        || call->method == DIRECTORY_RPC_LINK) {
+        return state->kind == FSD_NEVFS && parent == 0
+            ? mutate_rename_link(state, call) : NEVA_STATUS_ACCESS_DENIED;
+    }
+    if (call->method != DIRECTORY_RPC_LOOKUP) {
         return NEVA_STATUS_NOT_SUPPORTED;
+    }
+    if (call->payload_length < sizeof(NevaFsResolveV1)) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
     }
     NevaFsResolveV1* request = (NevaFsResolveV1*)(uintptr_t)call->arg0;
     if (request->magic != NEVA_RESOLVE_MAGIC
         || request->version != NEVA_FILESYSTEM_ABI_VERSION
         || request->size != sizeof(*request)
         || request->path_offset != sizeof(*request)
-        || request->path_length != 8
-        || call->payload_length != sizeof(*request) + 8U
-        || !bytes_equal((uint8_t*)request + request->path_offset,
-                        "test.txt", 8)) {
-        return NEVA_STATUS_NOT_FOUND;
+        || request->path_length == 0
+        || request->path_length > NEVA_FS_COMPONENT_MAX
+        || call->payload_length != sizeof(*request) + request->path_length) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    *reply_handle = mint_object(
-        port, NEVA_OBJECT_TYPE_REMOTE_FILE, NEVA_FILE_INTERFACE_ID,
-        state->provider_id + FSD_FILE_OBJECT_OFFSET,
-        method_mask(REMOTE_FILE_RPC_QUERY, REMOTE_FILE_RPC_SYNC));
+    int node = find_child(state, (uint32_t)parent,
+                          (uint8_t*)request + request->path_offset,
+                          request->path_length);
+    if (node < 0) return NEVA_STATUS_NOT_FOUND;
+    if (state->nodes[node].kind == NEVA_FS_KIND_FILE
+        && file_method_mask(state, (uint32_t)node,
+                            request->requested_rights) == 0) {
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+    *reply_handle = mint_node(
+        state, port, (uint32_t)node, request->requested_rights);
     return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
 }
 
-static NevaStatus serve_file(FsdState* state,
-                             const NevaServiceInvocation* call) {
-    if (call->object_id != state->provider_id + FSD_FILE_OBJECT_OFFSET) {
-        return NEVA_STATUS_STALE;
-    }
+static NevaStatus serve_file(FsdState* state, uint32_t port,
+                             const NevaServiceInvocation* call,
+                             uint32_t* reply_handle) {
+    int node_index = file_node(state, call->object_id);
+    if (node_index < 0) return NEVA_STATUS_STALE;
+    uint32_t node = (uint32_t)node_index;
+    uint64_t byte_size = node == 6U
+        ? state->overlay.data_length : state->nodes[node].size;
     if (call->method == REMOTE_FILE_RPC_QUERY
         && call->payload_length == sizeof(NevaRemoteFileInfoV1)) {
         NevaRemoteFileInfoV1* info =
@@ -499,46 +1190,136 @@ static NevaStatus serve_file(FsdState* state,
             .size = sizeof(*info),
             .volume_id = state->volume_id,
             .object_id = call->object_id,
-            .object_generation = 1,
-            .rights = HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ,
-            .byte_size = state->file_size,
-            .change_generation = 1,
-            .mode = 0444,
+            .object_generation = state->nodes[node].generation,
+            .rights = HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ
+                | (node == 6U ? HANDLE_RIGHT_WRITE_DATA : 0)
+                | (node == 5U ? HANDLE_RIGHT_EXECUTE_MAP : 0),
+            .byte_size = byte_size,
+            .change_generation = node == 6U
+                ? state->overlay.generation : state->nodes[node].generation,
+            .mode = state->nodes[node].mode,
         };
         return NEVA_STATUS_OK;
     }
-    if (call->method != REMOTE_FILE_RPC_READ_AT
+    if (call->method == REMOTE_FILE_RPC_SYNC && call->payload_length == 0) {
+        return state->kind == FSD_NEVFS && journal_flush(state) < 0
+            ? NEVA_STATUS_IO : NEVA_STATUS_OK;
+    }
+    if (call->method == REMOTE_FILE_RPC_OPEN_PAGER
+        && call->payload_length == 0 && node == 5U) {
+        *reply_handle = mint_object(
+            port, NEVA_OBJECT_TYPE_PAGER_FILE, NEVA_PAGER_FILE_INTERFACE_ID,
+            state->provider_id + FSD_PAGER_OBJECT_OFFSET + node,
+            method_mask(PAGER_FILE_RPC_QUERY,
+                        PAGER_FILE_RPC_CREATE_VM_OBJECT));
+        return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
+    }
+    if (call->method == REMOTE_FILE_RPC_RESIZE && node == 6U
+        && call->payload_length == sizeof(NevaFileResizeV1)) {
+        NevaFileResizeV1* resize =
+            (NevaFileResizeV1*)(uintptr_t)call->arg0;
+        if (resize->magic != NEVA_FILE_RESIZE_MAGIC
+            || resize->version != NEVA_FILESYSTEM_ABI_VERSION
+            || resize->size != sizeof(*resize)
+            || resize->byte_size > FSD_OVERLAY_DATA_MAX) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        if (resize->byte_size > state->overlay.data_length) {
+            memset(state->overlay.data + state->overlay.data_length, 0,
+                   resize->byte_size - state->overlay.data_length);
+        }
+        state->overlay.data_length = (uint16_t)resize->byte_size;
+        return journal_commit(state) == 0 ? NEVA_STATUS_OK : NEVA_STATUS_IO;
+    }
+    if ((call->method != REMOTE_FILE_RPC_READ_AT
+         && call->method != REMOTE_FILE_RPC_WRITE_AT)
         || call->payload_length != sizeof(NevaFileIoV1)
         || call->handle == NEVA_INVALID_HANDLE) {
-        return NEVA_STATUS_NOT_SUPPORTED;
+        return call->method == REMOTE_FILE_RPC_WRITE_AT
+            ? NEVA_STATUS_ACCESS_DENIED : NEVA_STATUS_NOT_SUPPORTED;
     }
     NevaFileIoV1* io = (NevaFileIoV1*)(uintptr_t)call->arg0;
     if (io->magic != NEVA_FILE_IO_MAGIC
         || io->version != NEVA_FILESYSTEM_ABI_VERSION
         || io->size != sizeof(*io) || io->flags != 0 || io->reserved != 0
-        || io->offset > state->file_size
-        || io->data_length > state->file_size - io->offset
+        || io->offset > (call->method == REMOTE_FILE_RPC_WRITE_AT
+                             ? FSD_OVERLAY_DATA_MAX : byte_size)
+        || io->data_length > (call->method == REMOTE_FILE_RPC_WRITE_AT
+                                  ? FSD_OVERLAY_DATA_MAX : byte_size) - io->offset
         || io->data_offset > FSD_DATA_BYTES
         || io->data_length > FSD_DATA_BYTES - io->data_offset) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    uint8_t sector[512];
-    uint64_t first_sector = state->file_start_sector + io->offset / 512U;
-    uint32_t sector_offset = (uint32_t)(io->offset % 512U);
-    if (sector_offset + io->data_length > sizeof(sector)
-        || block_submit(state, first_sector, 1, sector) < 0) {
-        return NEVA_STATUS_IO;
-    }
     void* mapping = sys_shm_map(call->handle);
     if (!mapping || mapping == (void*)-1) return NEVA_STATUS_BAD_HANDLE;
-    memcpy((uint8_t*)mapping + io->data_offset,
-           sector + sector_offset, io->data_length);
+    if (call->method == REMOTE_FILE_RPC_WRITE_AT) {
+        if (node != 6U) {
+            (void)sys_shm_unmap(call->handle);
+            return NEVA_STATUS_ACCESS_DENIED;
+        }
+        memcpy(state->overlay.data + io->offset,
+               (uint8_t*)mapping + io->data_offset, io->data_length);
+        if (io->offset + io->data_length > state->overlay.data_length) {
+            state->overlay.data_length = (uint16_t)(io->offset + io->data_length);
+        }
+        if (sys_shm_unmap(call->handle) < 0) return NEVA_STATUS_BAD_STATE;
+        return journal_commit(state) == 0 ? NEVA_STATUS_OK : NEVA_STATUS_IO;
+    }
+    if (node == 6U) {
+        memcpy((uint8_t*)mapping + io->data_offset,
+               state->overlay.data + io->offset, io->data_length);
+    } else {
+        uint32_t sector_offset = (uint32_t)(io->offset % 512U);
+        uint32_t sector_count = (sector_offset + io->data_length + 511U) / 512U;
+        if (sector_count == 0) sector_count = 1;
+        if (sector_count > 8
+            || block_submit(state, state->nodes[node].start_sector
+                                     + io->offset / 512U,
+                            sector_count, state->data) < 0) {
+            (void)sys_shm_unmap(call->handle);
+            return NEVA_STATUS_IO;
+        }
+        memcpy((uint8_t*)mapping + io->data_offset,
+               state->data + sector_offset, io->data_length);
+    }
     if (sys_shm_unmap(call->handle) < 0) return NEVA_STATUS_BAD_STATE;
     return NEVA_STATUS_OK;
 }
 
+static NevaStatus serve_pager(FsdState* state,
+                              const NevaServiceInvocation* call) {
+    if (state->kind != FSD_NEVFS
+        || call->object_id
+               != state->provider_id + FSD_PAGER_OBJECT_OFFSET + 5U) {
+        return NEVA_STATUS_STALE;
+    }
+    if (call->method == PAGER_FILE_RPC_QUERY
+        && call->payload_length == sizeof(NevaPagerFileInfoV1)) {
+        NevaPagerFileInfoV1* info =
+            (NevaPagerFileInfoV1*)(uintptr_t)call->arg0;
+        *info = (NevaPagerFileInfoV1){
+            .magic = NEVA_PAGER_FILE_MAGIC,
+            .version = NEVA_FILESYSTEM_ABI_VERSION,
+            .size = sizeof(*info),
+            .volume_id = state->volume_id,
+            .object_id = state->provider_id + FSD_FILE_OBJECT_OFFSET + 5U,
+            .object_generation = state->nodes[5].generation,
+            .maximum_protection = NEVA_PAGER_FLAG_READ
+                | NEVA_PAGER_FLAG_EXECUTE,
+            .byte_size = state->nodes[5].size,
+            .pager_port_identity = state->provider_id,
+            .flags = NEVA_PAGER_FLAG_READ | NEVA_PAGER_FLAG_EXECUTE,
+        };
+        return NEVA_STATUS_OK;
+    }
+    return NEVA_STATUS_NOT_SUPPORTED;
+}
+
 void main(int argc, char* argv[]) {
-    static FsdState state = { .health_generation = 1 };
+    static FsdState state = {
+        .health_generation = 1,
+        .directory_generation = 1,
+    };
     if (argc < 1 || !argv[0]) {
         neva_println("B5_FSD: FAIL argv");
         sys_exit(1);
@@ -561,6 +1342,31 @@ void main(int argc, char* argv[]) {
     }
     int parsed = state.kind == FSD_FAT32 ? parse_fat32(&state)
         : state.kind == FSD_EXT4 ? parse_ext4(&state) : parse_nevfs(&state);
+    if (parsed == 0) {
+        parsed = state.kind == FSD_FAT32 ? init_fat32_nodes(&state)
+            : state.kind == FSD_EXT4 ? init_ext4_nodes(&state)
+                                     : init_nevfs_nodes(&state);
+    }
+    if (parsed == 0 && state.kind == FSD_NEVFS) {
+        parsed = journal_load(&state);
+        if (parsed == 0 && state.overlay.generation != 0) {
+            state.directory_generation = state.overlay.generation + 1U;
+        }
+        if (parsed == 0
+            && (state.overlay.primary_present || state.overlay.link_present)) {
+            state.nodes[6] = (FsdNode){
+                .name = state.overlay.primary_present
+                    ? state.overlay.primary : state.overlay.link,
+                .name_length = state.overlay.primary_present
+                    ? state.overlay.primary_length : state.overlay.link_length,
+                .parent = 0,
+                .kind = NEVA_FS_KIND_FILE,
+                .active = 1,
+                .mode = 0644,
+                .generation = 1,
+            };
+        }
+    }
     if (parsed < 0) {
         neva_print("B5_FSD: FAIL parse kind=");
         neva_print_int(state.kind);
@@ -568,6 +1374,9 @@ void main(int argc, char* argv[]) {
         sys_exit(1);
     }
     uint32_t port = startup_handle("activation", NEVA_OBJECT_TYPE_SERVICE_PORT);
+    const NevaStartupInfoV1* startup =
+        (const NevaStartupInfoV1*)(uintptr_t)USER_STARTUP_INFO_BASE;
+    state.health_generation = startup->instance_generation;
     uint32_t binding = neva_activation_bind();
     if (!port || !binding || !notify_ready()) {
         neva_println("B5_FSD: FAIL activation");
@@ -585,7 +1394,9 @@ void main(int argc, char* argv[]) {
         } else if (call.interface_id == NEVA_DIRECTORY_INTERFACE_ID) {
             status = serve_directory(&state, port, &call, &reply_handle);
         } else if (call.interface_id == NEVA_FILE_INTERFACE_ID) {
-            status = serve_file(&state, &call);
+            status = serve_file(&state, port, &call, &reply_handle);
+        } else if (call.interface_id == NEVA_PAGER_FILE_INTERFACE_ID) {
+            status = serve_pager(&state, &call);
         } else {
             status = NEVA_STATUS_BAD_HANDLE;
         }

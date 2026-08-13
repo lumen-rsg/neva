@@ -672,18 +672,34 @@ Progress:
   artifacts;
   capability-native failure tests pass 35/38/42 checks at 1/4/8 vCPUs; and three
   consecutive focused SMP-8 runs pass 42/42 checks.
-- B5 remains open on general
-  traversal, permissions, mutations and rename/link rules, journal/crash
-  recovery, synthetic providers, executable capabilities, and PagerFile. The
-  demonstrated restart recovery covers the current bounded read-only provider
-  path only. The default QEMU
-  suite now runs only immutable bootstrap commands after disk cutover; the old
+- B5 is closed. Vfsd now validates a five-mount namespace, normalizes repeated
+  separators and `.` components, rejects `..` before provider delivery, and walks
+  typed directory capabilities for real nested FAT32/ext4 paths. Bounded NevFS
+  enumeration and sparse read-only file method ceilings prove lookup and
+  permission enforcement without returning data policy to EL1. Vfsd-owned
+  `dev/null` and `proc/self` provide synthetic mounts. NevFS publishes an
+  executable `/bin/true` capability and a stable `PagerFile`; the test reads the
+  ELF identity and execute ceiling, while `CREATE_VM_OBJECT` fails explicitly as
+  the documented C6 boundary.
+  The writable NevFS provider serializes create, explicit-offset write, sync,
+  rename, hard-link, and unlink operations. A conflicting rename leaves the
+  original name/data intact. Its checksummed write-ahead record uses
+  payload/flush, commit/flush, home/flush, and clear/flush ordering. Initd kills
+  the provider with a committed record pending, requires the replacement to
+  report replay, and reads the surviving hard link through the original namespace
+  after both provider and vfsd restarts. Corrupt FAT32, ext4, and NevFS media still
+  fail before readiness. The strict cross-build and all 25 host tests pass; all
+  eight sanitizer fuzz domains pass; two isolated builds match across 104
+  artifacts; the hostile-media suite passes all three cases; canonical QEMU
+  regression passes 42/45/49 checks at 1/4/8 vCPUs plus a second consecutive
+  clean 49-check SMP-8 run; and the capability-native allocation-failure build
+  passes the same 42/45/49 matrix. The default QEMU suite
+  runs only immutable bootstrap commands after disk cutover; the old
   pathname-spawn suite remains available with `--legacy-shell-suite` and is not
   closure evidence while its B6 migration is unfinished.
 
-Item B remains open. B5 still has the writable-filesystem and namespace gates
-above; B6 then provides the enforced filesystem/pager entry boundary required by
-Item C C6.
+Item B remains open. B6 next provides per-service namespace construction and the
+enforced eager executable-capability boundary required before Item C C6.
 
 ### [ ] C. Complete virtual memory and process primitives
 

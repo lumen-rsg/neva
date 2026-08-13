@@ -1,7 +1,7 @@
 # Item B Filesystem, Namespace, and Pager-Entry ABI
 
 Status: B0 ABI v1 frozen and B0 gate closed 2026-08-11; production EL0
-read-only provider/namespace slice implemented 2026-08-13; B5 gate open
+filesystem/provider boundary implemented and B5 gate closed 2026-08-14
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
 
@@ -18,23 +18,29 @@ generation behavior, ownership, cancellation, restart, and terminal outcomes.
 
 Supervised FAT32, ext4, and NevFS processes now validate their real media through
 EL0 `BlockVolume`/`BlockQueue` calls and publish typed `MountProvider`,
-`Directory`, and `RemoteFile` capabilities. Vfsd validates all three providers,
-publishes a typed `NamespaceView`, resolves the bounded fixture paths, and stays
-out of the shared-memory data transfer between the client and provider. Providers
-now reopen their bounded block queue and retry once after a blockd restart. The
-same stable namespace capability has been exercised after blockd, NevFS provider,
-and vfsd restarts. Corrupt
+`Directory`, `RemoteFile`, and `PagerFile` capabilities. Vfsd validates all three
+providers, publishes a typed five-mount `NamespaceView`, performs bounded
+component traversal and normalization, and stays out of shared-memory file data
+transfer. Vfsd owns the synthetic `dev/null` and `proc/self` objects without
+returning policy to EL1. Providers reopen their bounded block queue and retry once
+after a blockd restart. The same stable namespace capability has been exercised
+after blockd, NevFS provider, and vfsd restarts. Corrupt
 FAT32 geometry, unsupported ext4 incompatibility bits, and inconsistent NevFS
 free counts fail before provider readiness. EL1 no longer parses disk formats in
 normal boot.
 
-This is deliberately not B5 closure. The current providers expose one bounded
-read-only file per fixture and vfsd exposes a fixed three-mount graph. General
-traversal, permissions, mutation serialization, rename/link rules, journaling,
-crash recovery, synthetic providers, executable
-capabilities, and PagerFile remain open. The bootstrap ramfs, implicit VFS
-handles, and legacy pathname spawn remain the B6 compatibility boundary and
-must not be cited as filesystem isolation.
+NevFS additionally exposes a bounded writable overlay whose create, explicit-
+offset write, resize, rename, hard-link, unlink, and sync operations serialize in
+the provider. Its checksummed write-ahead record uses payload/commit/home/clear
+ordering with flush barriers. The runtime gate kills the provider after a durable
+commit record but before home installation, then requires replay and reads the
+surviving hard link through the original namespace capability. FAT32 and ext4
+mint sparse read-only method ceilings; an attempted write is rejected before
+provider delivery. An executable NevFS file mints a stable `PagerFile`; creating
+the C6 VM object remains explicitly `NOT_SUPPORTED`. The bootstrap ramfs,
+implicit VFS handles, legacy pathname spawn, per-service namespace derivation,
+and kernel eager load from the new capability remain the B6 compatibility and
+enforcement boundary and must not be cited as completed filesystem isolation.
 
 The C6 `VmObject`, frame-grant, fault-cookie, dirty, and invalidation protocol is
 deliberately not allocated here. `PagerFile` proves that an authorized, stable
@@ -130,6 +136,8 @@ does not imply method 9 authority.
 | 4 | create one child | `CREATE` |
 | 5 | remove one child | `REMOVE` |
 | 6 | change metadata | `METADATA_WRITE` plus dedicated policy grant |
+| 7 | atomically rename one child | `RENAME_LINK` |
+| 8 | atomically add one hard link | `RENAME_LINK` |
 
 ### RemoteFile and FileDescription
 
@@ -363,11 +371,13 @@ be injectable. The pre/post oracle includes handles, object references, namespac
 generation, provider generation, directory generation, service queue slots,
 shared/pinned bytes, block requests, dirty state, and domain/process quotas.
 
-The current bounded read-only runtime gate proves a terminal blockd failure,
-queue reopen and data recovery, plus provider and vfsd restart recovery through
-the original stable capabilities at 1/4/8 vCPUs. It does not yet prove exact
-charge release for every failure point, writable journal recovery, or restart
-during namespace mutation.
+The B5 runtime gate proves normalized nested traversal, bounded enumeration,
+sparse read-only method ceilings, synthetic files, executable/PagerFile identity,
+successful writable mutations, conflict rollback before commit, flush-ordered
+journal commits, committed-record replay after provider death, queue reopen, and
+provider/vfsd restart recovery through the original stable capabilities at
+1/4/8 vCPUs. Exact failure injection for the later per-service namespace-view and
+eager executable-load transactions belongs to B6.
 
 ## B0 performance baseline contract
 
