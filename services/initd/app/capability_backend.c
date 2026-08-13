@@ -224,6 +224,7 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                                 | (1U << (BLOCK_VOLUME_RPC_OPEN_QUEUE - 1U))
                                 | (1U << (BLOCK_VOLUME_RPC_FLUSH - 1U))
                                 | (1U << (BLOCK_VOLUME_RPC_DISCARD - 1U))
+                                | (1U << (BLOCK_VOLUME_RPC_QUEUE_STATS - 1U))
                           : is_fsd
                           ? (1U << (MOUNT_PROVIDER_RPC_QUERY - 1U))
                                 | (1U << (MOUNT_PROVIDER_RPC_OPEN_ROOT - 1U))
@@ -250,7 +251,8 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                         (1U << (BLOCK_VOLUME_RPC_QUERY - 1U))
                             | (1U << (BLOCK_VOLUME_RPC_OPEN_QUEUE - 1U))
                             | (1U << (BLOCK_VOLUME_RPC_FLUSH - 1U))
-                            | (1U << (BLOCK_VOLUME_RPC_DISCARD - 1U)),
+                            | (1U << (BLOCK_VOLUME_RPC_DISCARD - 1U))
+                            | (1U << (BLOCK_VOLUME_RPC_QUEUE_STATS - 1U)),
                         NEVA_REMOTE_FLAG_ALLOW_ASYNC);
                     if (!context->block_volume[volume]) {
                         return INIT_STATUS_BACKEND;

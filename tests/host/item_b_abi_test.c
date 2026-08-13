@@ -168,6 +168,7 @@ ABI_ASSERT(sizeof(NevaDmaSyncV1) == 32U);
 ABI_ASSERT(sizeof(NevaResourceGenerationV1) == 32U);
 ABI_ASSERT(DEVICE_CATALOG_RPC_OPEN == 3);
 ABI_ASSERT(DEVICE_RPC_RESET == 5);
+ABI_ASSERT(DEVICE_RPC_REMOVE == 6);
 ABI_ASSERT(IRQ_RPC_COMPLETE == 6);
 ABI_ASSERT(DMA_BUFFER_RPC_SYNC_FOR_CPU == 5);
 
@@ -226,6 +227,8 @@ ABI_ASSERT(sizeof(NevaFileResizeV1) == 32U);
 ABI_ASSERT(sizeof(NevaMountProviderInfoV1) == 64U);
 ABI_ASSERT(sizeof(NevaMountHealthV1) == 48U);
 ABI_ASSERT(sizeof(NevaPagerFileInfoV1) == 64U);
+ABI_ASSERT(sizeof(NevaDeviceRemoveV1) == 32U);
+ABI_ASSERT(sizeof(NevaBlockQueueStatsV1) == 48U);
 
 int main(void) {
     puts("item_b_abi_test: PASS");

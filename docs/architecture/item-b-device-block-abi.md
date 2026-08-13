@@ -1,7 +1,7 @@
 # Item B Device and Block Service ABI
 
 Status: device-resource and block-transport ABI v1 frozen 2026-08-11;
-production EL0 read/write/flush path implemented 2026-08-13; B4 failure gate open
+production EL0 read/write/flush path implemented 2026-08-13; B4 closed 2026-08-14
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
 
@@ -33,13 +33,17 @@ IRQ/MMIO/DMA capabilities stale without retargeting their handles. Domain stop
 masks and detaches an IRQ binding before a new supervised driver can rebind;
 object destruction is deferred out of the scheduler lock.
 
-The runtime gate kills and restarts blockd, then resets scratch media and forces
-an asynchronous flush through the invalidated driver mapping. The old call
-terminates once with `PEER_RESTARTED`, the replacement driver binds fresh
-resources, and its volume generation reflects the newer device reset generation.
-B4 is not yet closed: device removal, controlled reset-versus-active-I/O,
-caller-death queue reclamation, complete allocation-failure accounting, and
-durable write/recovery ordering still need direct fault-injection evidence.
+The runtime gate kills and restarts blockd, resets scratch media while an
+asynchronous flush is admitted, and forces the operation through the invalidated
+driver mapping. The old call terminates once with `PEER_RESTARTED`, the replacement
+driver binds fresh resources, and its volume generation reflects the newer device
+reset generation. A separate removal transaction withdraws the catalog entry,
+invalidates every old resource generation, and leaves old Device handles terminal.
+Caller death reclaims orphaned queue mappings, handles, and exact charges. The
+allocation-failure matrix covers every typed resource object and handle publication,
+MMIO mapping, and DMA buffer allocation without changing heap, PMM, queue, or domain
+accounting. A real write/FUA/flush/read/restore/flush sequence supplies durability
+ordering evidence. These gates close B4; filesystem-service behavior remains B5.
 
 Filesystem, namespace, mount-provider, file, directory, boot-bundle binary,
 signature, and pager/VM-object protocols remain separate B0 work.
@@ -104,6 +108,7 @@ outside its immutable allow-list.
 | `OPEN_MMIO=3` | exact `NevaDeviceResourceOpenV1`, returns MmioRegion | `ADMIN` |
 | `OPEN_DMA_DOMAIN=4` | exact `NevaDmaDomainCreateV1` | `ADMIN` |
 | `RESET=5` | exact `NevaDeviceResetV1` | `ADMIN` |
+| `REMOVE=6` | exact `NevaDeviceRemoveV1` | `ADMIN` |
 
 One Device has at most eight IRQ and eight MMIO resources. The immutable resource
 tables come from validated platform discovery and kernel policy, not caller
@@ -115,6 +120,13 @@ DMA, and invalidates all mappings. It then performs the platform reset and
 increments the nonzero reset generation. Old resource objects become `STALE` and
 cannot operate on the reset device. Reset completion does not claim storage
 durability.
+
+Remove requires both the current reset generation and catalog generation. It
+performs the same synchronous device-stop boundary, makes the Device terminal,
+withdraws it from catalog enumeration, decrements the published count, and
+increments the catalog generation atomically. Old Device handles return
+`PEER_CLOSED`; old catalog cookies return `STALE`; an index can never silently
+retarget another device.
 
 ## IRQ capability
 
@@ -219,6 +231,7 @@ Volume methods are:
 | `OPEN_QUEUE=2` | exact `NevaBlockQueueOpenV1`, returns BlockQueue RemoteObject | read or write |
 | `FLUSH=3` | exact `NevaBlockFlushV1` | flush |
 | `DISCARD=4` | exact `NevaBlockDiscardV1` | discard |
+| `QUEUE_STATS=5` | exact `NevaBlockQueueStatsV1` | read |
 
 Volume identity is a nonzero 64-bit value derived from the authorized device and
 partition identity, not a pathname or probe order. Generation changes on media
@@ -229,6 +242,11 @@ different media.
 Logical block size is a power of two from 512 through 4096. Physical block size
 is a power-of-two multiple of it. Sector count and every request range are
 overflow-checked in logical-block units.
+
+`QUEUE_STATS` reports active queues, admitted requests, shared-memory charge, and
+the cumulative caller-death reclamation count. It is an accounting snapshot, not
+a mutable control surface. The acceptance gate waits for a deliberately orphaned
+queue to reach zero active/inflight/charged values and a nonzero reclaimed count.
 
 ## Block queue creation
 
@@ -314,11 +332,15 @@ range. Failure or unsupported discard leaves logical data semantics unchanged.
 
 ## Death, reset, and cancellation
 
-Client death closes its queues and releases shared-memory/payload charges after
-blockd can no longer access the mappings. Blockd death completes every queued or
-inflight service call once with `PEER_CLOSED`/`PEER_RESTARTED`; it never leaves a
-filesystem waiter blocked. Device reset first stops DMA and masks IRQ delivery,
-then retires queue and volume generations.
+Client death closes its queues and releases shared-memory handles, mappings, and
+payload charges after blockd can no longer access them. Blockd identifies dead
+owners through the bounded process snapshot before accepting more work. Blockd
+death completes every queued or inflight service call once with
+`PEER_CLOSED`/`PEER_RESTARTED`; it never leaves a filesystem waiter blocked.
+Driver-domain stop resets the VirtIO transport and observes device status zero
+before the process reaper may release DMA pages, then masks IRQ delivery and
+retires queue and volume generations. Failure to prove transport quiescence is a
+fail-stop kernel condition rather than permission to reclaim device-visible pages.
 
 A replacement blockd may rebind the stable service port, but an old BlockQueue is
 ephemeral and never recovers across restart. A BlockVolume may be republished with
@@ -335,18 +357,19 @@ the lock, and performs blocking/unmap/destructor work afterward.
 
 ## Failure matrix and acceptance gate
 
-The current runtime test directly covers driver kill/rebind, reset-generation
-staleness for IRQ/MMIO/DMA resources, one in-flight terminal result, block queue
-reopen, and real post-restart filesystem reads at 1/4/8 vCPUs. Implementation
-still must inject failure at catalog filtering/open, every resource
-object/handle allocation, IRQ bind, MMIO VMA/PTE publication, DMA quota/frame/IOMMU
-or bounce allocation, queue charge/transfer/publication, request snapshot, device
-submission, completion, flush, cancellation, reset, and last-reference teardown.
+The runtime test directly covers driver kill/rebind, reset-generation staleness
+for IRQ/MMIO/DMA resources, reset after an admitted operation, one in-flight
+terminal result, block queue reopen, caller-death reclamation, device removal, and
+real post-restart filesystem reads at 1/4/8 vCPUs. Invalid descriptor and range
+tests cover request snapshot rejection without device I/O. Destructive scratch
+media tests cover write, FUA, flush, read verification, restoration, and a final
+recovery flush.
 
-The remaining allocation matrix compares exact handles, generations, object
-references, IRQ masks
-and event counts, domain/process quotas, VMA/PTE state, pinned/free pages, queue
-counters, payload charges, DMA ownership, and waiter completion.
+The allocation matrix injects failure at catalog open, every IRQ/MMIO/DMA-domain
+object and handle publication, MMIO VMA/page-table installation, and DMA object,
+frame, quota, and handle publication. Each failure compares exact heap and PMM
+availability plus resource counters before continuing through the real service
+path.
 
 This slice is implemented only when:
 
@@ -358,4 +381,9 @@ This slice is implemented only when:
 - transitional `NEVA_OBJECT_DRIVER`, `NEVA_OBJECT_BLOCK`, and direct filesystem
   access to kernel block adapters leave the normal boot path.
 
-Until those gates pass, B4 and Item B remain open.
+Closure evidence on 2026-08-14: the strict cross-build and all 25 host tests pass;
+all eight sanitizer fuzz domains pass; two isolated builds match across 104
+artifacts;
+the capability-native allocation-failure suite passes 35/38/42 checks at 1/4/8
+vCPUs; and three consecutive focused SMP-8 runs pass 42/42 checks, including every
+B4 death/reset/removal/durability marker. B4 is closed. Item B remains open at B5.

@@ -197,6 +197,10 @@ void scheduler_unblock(NevaThread* t);
 void scheduler_block_thread(NevaThread* t, BlockReason reason);
 void scheduler_block_thread_until(NevaThread* t, BlockReason reason,
                                   uint64_t deadline_ns);
+// Commit a prepared block at the syscall return boundary. Returns 1 when the
+// caller must switch away, or 0 after consuming a concurrent wakeup and
+// restoring the current thread to RUNNING.
+int scheduler_commit_current_block(NevaThread* t);
 void scheduler_cancel_current_block(NevaThread* t);
 NevaThread* scheduler_get_thread(int idx);
 int scheduler_request_kill(uint32_t pid, int exit_code);

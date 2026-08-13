@@ -228,6 +228,8 @@ static int bundle_profile_valid(const NevaBootBundleView* view) {
           NEVA_BOOT_ARTIFACT_FLAG_REQUIRED | NEVA_BOOT_ARTIFACT_FLAG_RECOVERY },
         { "test_vfs_service", 16, NEVA_BOOT_ARTIFACT_EXECUTABLE,
           NEVA_BOOT_ARTIFACT_FLAG_REQUIRED | NEVA_BOOT_ARTIFACT_FLAG_RECOVERY },
+        { "test_vm_failures", 16, NEVA_BOOT_ARTIFACT_EXECUTABLE,
+          NEVA_BOOT_ARTIFACT_FLAG_REQUIRED | NEVA_BOOT_ARTIFACT_FLAG_RECOVERY },
         { "vfsd", 4, NEVA_BOOT_ARTIFACT_EXECUTABLE,
           NEVA_BOOT_ARTIFACT_FLAG_REQUIRED | NEVA_BOOT_ARTIFACT_FLAG_RECOVERY },
     };
@@ -248,25 +250,30 @@ static int bundle_profile_valid(const NevaBootBundleView* view) {
             != NEVA_STATUS_OK) {
         return 0;
     }
-    InitManifest manifest;
+    InitManifest* manifest = (InitManifest*)kmalloc(sizeof(*manifest));
+    if (!manifest) return 0;
     if (init_manifest_parse(manifest_artifact.bytes, manifest_artifact.size,
-                            &manifest) != INIT_STATUS_OK) {
+                            manifest) != INIT_STATUS_OK) {
+        kfree(manifest);
         return 0;
     }
-    for (uint16_t index = 0; index < manifest.unit_count; index++) {
-        const InitUnit* unit = &manifest.units[index];
+    int valid = 1;
+    for (uint16_t index = 0; index < manifest->unit_count; index++) {
+        const InitUnit* unit = &manifest->units[index];
         if (unit->kind != INIT_UNIT_SERVICE) continue;
-        const char* name = init_manifest_string(&manifest, unit->executable);
+        const char* name = init_manifest_string(manifest, unit->executable);
         NevaBootArtifactView executable;
         if (!name || boot_bundle_find(view, name, unit->executable.length,
                                       &executable) != NEVA_STATUS_OK
             || executable.kind != NEVA_BOOT_ARTIFACT_EXECUTABLE
             || executable.flags != (NEVA_BOOT_ARTIFACT_FLAG_REQUIRED
                                      | NEVA_BOOT_ARTIFACT_FLAG_RECOVERY)) {
-            return 0;
+            valid = 0;
+            break;
         }
     }
-    return 1;
+    kfree(manifest);
+    return valid;
 }
 
 NevaObject* boot_bundle_init_embedded(void) {

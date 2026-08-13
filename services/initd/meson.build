@@ -28,6 +28,7 @@ initd_unit_sources = files(
     'units/tcpip.service.unit',
     'units/vfs-client.service.unit',
     'units/vfsd.service.unit',
+    'units/vm-failure.service.unit',
 )
 initd_unitc = files('tools/unitc.py')
 initd_manifest = custom_target(

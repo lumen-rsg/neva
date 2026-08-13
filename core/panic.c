@@ -122,8 +122,14 @@ static void emit_record(const PanicRecord* record) {
     emergency_hex(record->esr);
     emergency_write(" ec=");
     emergency_u64((record->esr >> 26) & 0x3FU);
+    emergency_write(" far=");
+    emergency_hex(record->far);
     emergency_write(" far_kind=");
     emergency_write(fault_address_kind(record->far));
+    emergency_write(" x0=");
+    emergency_hex(record->x[0]);
+    emergency_write(" x1=");
+    emergency_hex(record->x[1]);
     emergency_write("\nPANIC_CONTEXT registers=");
     emergency_u64(record->register_count);
     emergency_write(" backtrace=");

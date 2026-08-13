@@ -2462,9 +2462,12 @@ int service_syscall_wait(TrapFrame* frame, NevaThread* caller) {
         return 0;
     }
     uint8_t requested = frame->x[0] == UINT64_MAX ? 0xFF : (uint8_t)frame->x[0];
-    caller->ipc_state = IPC_ASYNC_WAITING;
-    caller->ipc_wait_slot = requested;
-    scheduler_block_thread_until(caller, BLOCK_REASON_IPC_ASYNC, frame->x[1]);
+    uint64_t deadline = frame->x[1];
+    if (deadline != 0) {
+        caller->ipc_state = IPC_ASYNC_WAITING;
+        caller->ipc_wait_slot = requested;
+        scheduler_block_thread_until(caller, BLOCK_REASON_IPC_ASYNC, deadline);
+    }
     NevaServicePort* ports[64] = { 0 };
     uint32_t port_count = 0;
     uint64_t registry_flags = spinlock_acquire_irqsave(&g_port_registry_lock);
@@ -2508,14 +2511,13 @@ int service_syscall_wait(TrapFrame* frame, NevaThread* caller) {
         }
         object_release(&port->base);
     }
-    if (frame->x[1] == 0) {
-        scheduler_cancel_current_block(caller);
+    if (deadline == 0) {
         caller->ipc_state = IPC_NONE;
         caller->ipc_wait_slot = 0xFF;
         frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_WOULD_BLOCK;
         return 0;
     }
-    return 1;
+    return scheduler_commit_current_block(caller);
 }
 
 int service_wait_timed_out(NevaThread* caller, BlockReason reason) {

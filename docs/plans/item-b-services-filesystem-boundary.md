@@ -1,7 +1,7 @@
 # Audit Item B: Isolated Services and Filesystem Boundary
 
-Status: implementation active as of 2026-08-11; B0-B3 are closed, B4 is next,
-and Item B remains open through B6
+Status: implementation active as of 2026-08-14; B0-B4 are closed, B5 is next,
+and Item B remains open through the later migration milestones
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
 
@@ -886,7 +886,7 @@ bounded catalog or direct startup handles; dynamic kernel registration is absent
 from the service path. Runtime acceptance denies kernel-inventory bypass and
 public enumeration, proves attenuation, resolves all activation services, then
 queues a resolver while the compositor is down and receives it after a newer
-generation binds. B4 is the next open Item B milestone.
+generation binds. At that closure, B4 was the next open Item B milestone.
 
 Closing evidence: the strict cross-build and all 25 host tests pass; all eight
 sanitizer fuzz domains pass; the allocation-failure matrix passes 21/24/28
@@ -897,7 +897,7 @@ isolated builds match across 99 artifacts.
 
 ### B4: IRQ/MMIO/DMA delegation and EL0 block driver
 
-Status: runtime path implemented 2026-08-13; acceptance gate open.
+Status: closed 2026-08-14.
 
 `core/device_resource.c` now constructs the typed catalog and Device/IRQ/MMIO/DMA
 objects. Supervised `blockd` owns the real QEMU transports, requires delegated
@@ -919,15 +919,24 @@ pass; QEMU regression passes 57/60/64 checks at 1/4/8 vCPUs; and two isolated
 builds match across 92 shipped artifacts. These runs establish contract stability
 and regression safety, not resource-object or EL0 block-driver behavior.
 
-The 2026-08-13 restart slice now kills and rebinds blockd, resets scratch media,
+The 2026-08-13 restart slice kills and rebinds blockd, resets scratch media,
 proves old IRQ/MMIO/DMA capabilities stale, observes one terminal in-flight
 `PEER_RESTARTED`, and reopens the device with a newer volume generation. The
 focused gate passes 30/33/37 checks at 1/4/8 vCPUs plus a second clean 37-check
 8-vCPU run; all eight fuzz domains and the three corruption cases pass; and two
-isolated builds match across 104 artifacts. Remaining closure work is device
-removal, controlled reset-versus-active-I/O injection, explicit caller-death
-queue reclamation, allocation-failure accounting for every resource publication,
-and durable write/recovery flush ordering. Those omissions keep B4 open.
+isolated builds match across 104 artifacts.
+
+Closure on 2026-08-14 adds generation-checked Device removal and catalog
+withdrawal, reset after a demonstrably admitted operation, exact caller-death
+queue/mapping/charge reclamation, resource-publication and MMIO/DMA allocation
+failure injection, and destructive FUA/flush/read/restore/recovery-flush evidence.
+Driver death synchronously resets the transport before DMA reclamation. The work
+also closes two SMP lifecycle hazards found by repetition: a large boot manifest
+validation frame now lives on the heap, and remote death cannot be overwritten by
+a concurrent service wait transition. The strict build and all 25 host tests
+pass; all eight sanitizer fuzz domains pass; two isolated builds match across 104
+artifacts; the allocation-failure suite passes 35/38/42 checks at 1/4/8 vCPUs;
+and three consecutive focused SMP-8 runs pass 42/42 checks. B4 is closed.
 
 1. Implement the typed hardware-resource objects and a read-only device catalog
    from validated DTB/platform discovery.

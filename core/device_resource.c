@@ -6,10 +6,12 @@
 #include "handle.h"
 #include "irq.h"
 #include "mmu.h"
+#include "panic.h"
 #include "pmm.h"
 #include "spinlock.h"
 #include "user_access.h"
 #include "vm.h"
+#include "vm_failure.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -39,9 +41,11 @@ typedef struct NevaIrqHandleObject NevaIrqHandleObject;
 
 typedef struct {
     NevaObject base;
+    SpinLock lock;
     NevaDeviceObject* devices[DEVICE_CATALOG_LIMIT];
     uint32_t generation;
     uint16_t device_count;
+    uint16_t published_count;
 } NevaDeviceCatalogObject;
 
 struct NevaDeviceObject {
@@ -53,6 +57,7 @@ struct NevaDeviceObject {
     uint32_t transport_index;
     uint32_t reset_generation;
     NevaIrqObject* irq;
+    uint8_t present;
 };
 
 struct NevaIrqObject {
@@ -133,7 +138,8 @@ static uint64_t allocate_identity(uint64_t* next) {
 
 static int device_generation_current(const NevaDeviceObject* device,
                                      uint32_t generation) {
-    return device && generation == device->reset_generation;
+    return device && device->present
+        && generation == device->reset_generation;
 }
 
 static uint32_t mmio_read32(uintptr_t base, uint32_t offset) {
@@ -142,6 +148,18 @@ static uint32_t mmio_read32(uintptr_t base, uint32_t offset) {
 
 static void mmio_write32(uintptr_t base, uint32_t offset, uint32_t value) {
     *(volatile uint32_t*)(base + offset) = value;
+}
+
+static int reset_transport(NevaDeviceObject* device) {
+    mmio_write32(device->mmio_base, VIRTIO_MMIO_STATUS, 0);
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (uint32_t spin = 0; spin < 1000000U; spin++) {
+        if (mmio_read32(device->mmio_base, VIRTIO_MMIO_STATUS) == 0) {
+            __asm__ volatile("dsb sy" ::: "memory");
+            return 0;
+        }
+    }
+    return -1;
 }
 
 static int exact_message(const NevaMessage* message, size_t size) {
@@ -341,13 +359,28 @@ static void device_irq_handler(uint32_t intid, void* context) {
 void device_resource_domain_stopped(NevaObject* domain) {
     if (!domain) return;
     for (uint32_t i = 0; i < g_catalog.device_count; i++) {
-        NevaIrqObject* irq = g_catalog.devices[i]->irq;
+        NevaDeviceObject* device = g_catalog.devices[i];
+        NevaIrqObject* irq = device->irq;
         int retired = 0;
-        uint64_t irq_state = spinlock_acquire_irqsave(&irq->lock);
+        uint64_t device_state = spinlock_acquire_irqsave(&device->lock);
+        spinlock_acquire(&irq->lock);
         // A replacement bind drains the prior deferred pair before it can own
         // this IRQ, so these slots are empty for the one current owner.
         if (irq->owner_domain == domain && !irq->retired_event
             && !irq->retired_domain) {
+            // Driver death is a DMA ownership boundary. Quiesce the transport
+            // before the reaper can release the domain's buffers or mappings.
+            // Readback is the device-visible reset completion fence.
+            if (reset_transport(device) < 0) {
+                spinlock_release(&irq->lock);
+                spinlock_release(&device->lock);
+                spinlock_irq_restore(device_state);
+                // Returning would let the process reaper release DMA pages
+                // while the device may still access its old virtqueue.
+                panic_now("device-reset-timeout");
+            }
+            device->reset_generation++;
+            if (device->reset_generation == 0) device->reset_generation++;
             irq->retired_event = irq->event;
             irq->retired_domain = irq->owner_domain;
             irq->event = NULL;
@@ -356,10 +389,12 @@ void device_resource_domain_stopped(NevaObject* domain) {
             irq->masked = 1;
             irq->generation++;
             if (irq->generation == 0) irq->generation++;
+            irq->reset_generation = device->reset_generation;
             retired = 1;
         }
         spinlock_release(&irq->lock);
-        spinlock_irq_restore(irq_state);
+        spinlock_release(&device->lock);
+        spinlock_irq_restore(device_state);
         if (retired) gic_disable_spi(irq->intid);
     }
 }
@@ -794,6 +829,7 @@ static uint64_t dma_domain_rpc(NevaObject* object,
     if (status != NEVA_STATUS_OK) return status;
     uintptr_t physical = pmm_alloc_pages(order);
     NevaDmaBufferObject* buffer = physical
+        && !vm_failure_test_should_fail(VM_FAILURE_RESOURCE)
         ? (NevaDmaBufferObject*)kmalloc(sizeof(*buffer)) : NULL;
     if (!physical || !buffer) {
         if (physical) pmm_free_pages(physical, order);
@@ -817,10 +853,11 @@ static uint64_t dma_domain_rpc(NevaObject* object,
     buffer->flags = request.flags;
     buffer->sync_generation = 1;
     buffer->allocation_order = order;
-    neva_handle_t handle = process_handle_register(
-        message->caller, &buffer->base,
-        HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
-            | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER);
+    neva_handle_t handle = vm_failure_test_should_fail(VM_FAILURE_RESOURCE)
+        ? NEVA_INVALID_HANDLE : process_handle_register(
+              message->caller, &buffer->base,
+              HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+                  | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER);
     if (!handle) {
         dma_buffer_destroy(&buffer->base);
         return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
@@ -834,9 +871,70 @@ static const INevaObjectVTable dma_domain_vtable = {
     .rpc = dma_domain_rpc,
 };
 
+static NevaStatus retire_device(NevaDeviceObject* device,
+                                uint32_t expected_generation,
+                                int remove,
+                                uint32_t* generation_out) {
+    if (!device || !generation_out) return NEVA_STATUS_INVALID_ARGUMENT;
+    uint64_t irq_state = spinlock_acquire_irqsave(&device->lock);
+    if (!device->present) {
+        spinlock_release(&device->lock);
+        spinlock_irq_restore(irq_state);
+        return NEVA_STATUS_PEER_CLOSED;
+    }
+    if (expected_generation != device->reset_generation) {
+        spinlock_release(&device->lock);
+        spinlock_irq_restore(irq_state);
+        return NEVA_STATUS_STALE;
+    }
+    if (reset_transport(device) < 0) {
+        spinlock_release(&device->lock);
+        spinlock_irq_restore(irq_state);
+        return NEVA_STATUS_IO;
+    }
+    device->reset_generation++;
+    if (device->reset_generation == 0) device->reset_generation++;
+    if (remove) device->present = 0;
+    uint32_t generation = device->reset_generation;
+    spinlock_release(&device->lock);
+    spinlock_irq_restore(irq_state);
+
+    NevaIrqObject* irq = device->irq;
+    NevaEvent* old_event = NULL;
+    NevaEvent* retired_event = NULL;
+    NevaObject* old_domain = NULL;
+    NevaObject* retired_domain = NULL;
+    if (irq) {
+        irq_state = spinlock_acquire_irqsave(&irq->lock);
+        old_event = irq->event;
+        old_domain = irq->owner_domain;
+        retired_event = irq->retired_event;
+        retired_domain = irq->retired_domain;
+        irq->event = NULL;
+        irq->owner_domain = NULL;
+        irq->retired_event = NULL;
+        irq->retired_domain = NULL;
+        irq->bound = 0;
+        irq->masked = 1;
+        irq->generation++;
+        if (irq->generation == 0) irq->generation++;
+        irq->reset_generation = generation;
+        spinlock_release(&irq->lock);
+        spinlock_irq_restore(irq_state);
+        gic_disable_spi(irq->intid);
+    }
+    if (old_event) object_release(&old_event->base);
+    object_release(old_domain);
+    if (retired_event) object_release(&retired_event->base);
+    object_release(retired_domain);
+    *generation_out = generation;
+    return NEVA_STATUS_OK;
+}
+
 static uint64_t device_rpc(NevaObject* object, const NevaMessage* message) {
     NevaDeviceObject* device = (NevaDeviceObject*)object;
     if (!message || !message->caller) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (!device->present) return NEVA_STATUS_PEER_CLOSED;
     if (message->method == DEVICE_RPC_QUERY) {
         NevaDeviceInfoV1 info = {
             .magic = NEVA_DEVICE_INFO_MAGIC,
@@ -869,7 +967,8 @@ static uint64_t device_rpc(NevaObject* object, const NevaMessage* message) {
             return request.expected_reset_generation != device->reset_generation
                 ? NEVA_STATUS_STALE : NEVA_STATUS_INVALID_ARGUMENT;
         }
-        NevaMmioObject* region = (NevaMmioObject*)kmalloc(sizeof(*region));
+        NevaMmioObject* region = vm_failure_test_should_fail(VM_FAILURE_RESOURCE)
+            ? NULL : (NevaMmioObject*)kmalloc(sizeof(*region));
         if (!region) return NEVA_STATUS_NO_MEMORY;
         object_init_typed(&region->base, &mmio_vtable,
                           NEVA_OBJECT_MMIO_REGION);
@@ -883,8 +982,9 @@ static uint64_t device_rpc(NevaObject* object, const NevaMessage* message) {
         region->reset_generation = device->reset_generation;
         uint32_t rights = request.requested_rights;
         if ((rights & HANDLE_RIGHT_RPC) == 0) rights |= HANDLE_RIGHT_RPC;
-        neva_handle_t handle = process_handle_register(
-            message->caller, &region->base, rights);
+        neva_handle_t handle = vm_failure_test_should_fail(VM_FAILURE_RESOURCE)
+            ? NEVA_INVALID_HANDLE : process_handle_register(
+                  message->caller, &region->base, rights);
         if (!handle) {
             mmio_destroy(&region->base);
             return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
@@ -907,7 +1007,8 @@ static uint64_t device_rpc(NevaObject* object, const NevaMessage* message) {
             return NEVA_STATUS_INVALID_ARGUMENT;
         }
         NevaDmaDomainObject* domain =
-            (NevaDmaDomainObject*)kmalloc(sizeof(*domain));
+            vm_failure_test_should_fail(VM_FAILURE_RESOURCE)
+            ? NULL : (NevaDmaDomainObject*)kmalloc(sizeof(*domain));
         if (!domain) return NEVA_STATUS_NO_MEMORY;
         object_init_typed(&domain->base, &dma_domain_vtable,
                           NEVA_OBJECT_DMA_DOMAIN);
@@ -919,11 +1020,12 @@ static uint64_t device_rpc(NevaObject* object, const NevaMessage* message) {
         domain->maximum_buffers = request.maximum_buffers;
         domain->buffer_count = 0;
         domain->reset_generation = device->reset_generation;
-        neva_handle_t handle = process_handle_register(
-            message->caller, &domain->base,
-            HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
-                | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_ADMIN
-                | HANDLE_RIGHT_TRANSFER);
+        neva_handle_t handle = vm_failure_test_should_fail(VM_FAILURE_RESOURCE)
+            ? NEVA_INVALID_HANDLE : process_handle_register(
+                  message->caller, &domain->base,
+                  HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+                      | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_ADMIN
+                      | HANDLE_RIGHT_TRANSFER);
         if (!handle) {
             dma_domain_destroy(&domain->base);
             return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
@@ -940,48 +1042,40 @@ static uint64_t device_rpc(NevaObject* object, const NevaMessage* message) {
             || request.reserved[0] != 0 || request.reserved[1] != 0) {
             return NEVA_STATUS_INVALID_ARGUMENT;
         }
-        uint64_t irq_state = spinlock_acquire_irqsave(&device->lock);
-        if (request.expected_reset_generation != device->reset_generation) {
-            spinlock_release(&device->lock);
-            spinlock_irq_restore(irq_state);
+        uint32_t generation = 0;
+        status = retire_device(device, request.expected_reset_generation,
+                               0, &generation);
+        return status == NEVA_STATUS_OK ? generation : (uint64_t)(int64_t)status;
+    }
+    if (message->method == DEVICE_RPC_REMOVE) {
+        NevaDeviceRemoveV1 request;
+        NevaStatus status = copy_request(message, &request, sizeof(request));
+        if (status != NEVA_STATUS_OK) return status;
+        if (request.magic != NEVA_DEVICE_REMOVE_MAGIC
+            || request.version != NEVA_DEVICE_ABI_VERSION
+            || request.size != sizeof(request) || request.flags != 0
+            || request.reserved0 != 0 || request.reserved1 != 0) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        uint64_t catalog_state = spinlock_acquire_irqsave(&g_catalog.lock);
+        if (request.expected_catalog_generation != g_catalog.generation) {
+            spinlock_release(&g_catalog.lock);
+            spinlock_irq_restore(catalog_state);
             return NEVA_STATUS_STALE;
         }
-        mmio_write32(device->mmio_base, VIRTIO_MMIO_STATUS, 0);
-        __asm__ volatile("dsb sy" ::: "memory");
-        device->reset_generation++;
-        if (device->reset_generation == 0) device->reset_generation++;
-        uint32_t generation = device->reset_generation;
-        spinlock_release(&device->lock);
-        spinlock_irq_restore(irq_state);
-        NevaIrqObject* irq = device->irq;
-        NevaEvent* old_event = NULL;
-        NevaEvent* retired_event = NULL;
-        NevaObject* old_domain = NULL;
-        NevaObject* retired_domain = NULL;
-        if (irq) {
-            irq_state = spinlock_acquire_irqsave(&irq->lock);
-            old_event = irq->event;
-            old_domain = irq->owner_domain;
-            retired_event = irq->retired_event;
-            retired_domain = irq->retired_domain;
-            irq->event = NULL;
-            irq->owner_domain = NULL;
-            irq->retired_event = NULL;
-            irq->retired_domain = NULL;
-            irq->bound = 0;
-            irq->masked = 1;
-            irq->generation++;
-            if (irq->generation == 0) irq->generation++;
-            irq->reset_generation = generation;
-            spinlock_release(&irq->lock);
-            spinlock_irq_restore(irq_state);
-            gic_disable_spi(irq->intid);
+        uint32_t ignored_generation = 0;
+        status = retire_device(device, request.expected_reset_generation,
+                               1, &ignored_generation);
+        if (status == NEVA_STATUS_OK) {
+            if (g_catalog.published_count > 0) g_catalog.published_count--;
+            g_catalog.generation++;
+            if (g_catalog.generation == 0) g_catalog.generation++;
         }
-        if (old_event) object_release(&old_event->base);
-        object_release(old_domain);
-        if (retired_event) object_release(&retired_event->base);
-        object_release(retired_domain);
-        return generation;
+        uint32_t catalog_generation = g_catalog.generation;
+        spinlock_release(&g_catalog.lock);
+        spinlock_irq_restore(catalog_state);
+        return status == NEVA_STATUS_OK
+            ? catalog_generation : (uint64_t)(int64_t)status;
     }
     if (message->method == DEVICE_RPC_OPEN_IRQ) {
         NevaDeviceResourceOpenV1 request = { 0 };
@@ -1013,13 +1107,16 @@ static uint64_t device_rpc(NevaObject* object, const NevaMessage* message) {
         spinlock_release(&irq->lock);
         spinlock_irq_restore(irq_state);
         NevaIrqHandleObject* capability =
-            (NevaIrqHandleObject*)kmalloc(sizeof(*capability));
+            vm_failure_test_should_fail(VM_FAILURE_RESOURCE)
+            ? NULL : (NevaIrqHandleObject*)kmalloc(sizeof(*capability));
         if (!capability) return NEVA_STATUS_NO_MEMORY;
         object_init_typed(&capability->base, &irq_vtable, NEVA_OBJECT_IRQ);
         capability->source = (NevaIrqObject*)object_acquire(&irq->base);
         capability->reset_generation = device->reset_generation;
-        neva_handle_t handle = process_handle_register(
-            message->caller, &capability->base, request.requested_rights);
+        neva_handle_t handle = vm_failure_test_should_fail(VM_FAILURE_RESOURCE)
+            ? NEVA_INVALID_HANDLE : process_handle_register(
+                  message->caller, &capability->base,
+                  request.requested_rights);
         if (!handle) {
             irq_handle_destroy(&capability->base);
             return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
@@ -1035,18 +1132,32 @@ static const INevaObjectVTable device_vtable = {
     .rpc = device_rpc,
 };
 
+static NevaDeviceObject* catalog_visible_device(
+    const NevaDeviceCatalogObject* catalog, uint16_t visible_index) {
+    uint16_t seen = 0;
+    for (uint16_t i = 0; i < catalog->device_count; i++) {
+        NevaDeviceObject* device = catalog->devices[i];
+        if (!device->present) continue;
+        if (seen++ == visible_index) return device;
+    }
+    return NULL;
+}
+
 static uint64_t catalog_rpc(NevaObject* object, const NevaMessage* message) {
     NevaDeviceCatalogObject* catalog = (NevaDeviceCatalogObject*)object;
     if (!message || !message->caller) return NEVA_STATUS_INVALID_ARGUMENT;
     if (message->method == DEVICE_CATALOG_RPC_QUERY) {
+        uint64_t catalog_state = spinlock_acquire_irqsave(&catalog->lock);
         NevaDeviceCatalogInfoV1 info = {
             .magic = NEVA_DEVICE_CATALOG_MAGIC,
             .version = NEVA_DEVICE_ABI_VERSION,
             .size = sizeof(info),
             .generation = catalog->generation,
-            .device_count = catalog->device_count,
+            .device_count = catalog->published_count,
             .maximum_devices = NEVA_DEVICE_CATALOG_MAX,
         };
+        spinlock_release(&catalog->lock);
+        spinlock_irq_restore(catalog_state);
         return copy_result(message, &info, sizeof(info));
     }
     if (message->method == DEVICE_CATALOG_RPC_LIST) {
@@ -1062,25 +1173,41 @@ static uint64_t catalog_rpc(NevaObject* object, const NevaMessage* message) {
             || request.magic != NEVA_DEVICE_CATALOG_LIST_MAGIC
             || request.version != NEVA_DEVICE_ABI_VERSION
             || request.size != sizeof(request) || request.flags != 0
-            || request.reserved0 != 0 || request.reserved1 != 0
-            || request.expected_generation != catalog->generation
-            || request.start_index > catalog->device_count) {
-            return request.expected_generation != catalog->generation
-                ? NEVA_STATUS_STALE : NEVA_STATUS_INVALID_ARGUMENT;
+            || request.reserved0 != 0 || request.reserved1 != 0) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
         }
-        uint16_t count = catalog->device_count - request.start_index;
+        NevaDeviceCatalogEntryV1 entries[DEVICE_CATALOG_LIMIT] = { 0 };
+        uint64_t catalog_state = spinlock_acquire_irqsave(&catalog->lock);
+        if (request.expected_generation != catalog->generation) {
+            spinlock_release(&catalog->lock);
+            spinlock_irq_restore(catalog_state);
+            return NEVA_STATUS_STALE;
+        }
+        if (request.start_index > catalog->published_count) {
+            spinlock_release(&catalog->lock);
+            spinlock_irq_restore(catalog_state);
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        uint16_t count = catalog->published_count - request.start_index;
         if (count > request.entry_capacity
             || message->arg1 < sizeof(request)
                              + (uint64_t)count
                                  * sizeof(NevaDeviceCatalogEntryV1)) {
             request.entry_count = count;
+            spinlock_release(&catalog->lock);
+            spinlock_irq_restore(catalog_state);
             (void)copy_to_rpc(message, (uintptr_t)message->arg0,
                               &request, sizeof(request));
             return NEVA_STATUS_LIMIT_REACHED;
         }
-        NevaDeviceCatalogEntryV1 entries[DEVICE_CATALOG_LIMIT] = { 0 };
         for (uint16_t i = 0; i < count; i++) {
-            NevaDeviceObject* device = catalog->devices[request.start_index + i];
+            NevaDeviceObject* device = catalog_visible_device(
+                catalog, (uint16_t)(request.start_index + i));
+            if (!device) {
+                spinlock_release(&catalog->lock);
+                spinlock_irq_restore(catalog_state);
+                return NEVA_STATUS_BAD_STATE;
+            }
             const char prefix[] = "virtio-blk";
             for (uint32_t j = 0; j < sizeof(prefix) - 1; j++) {
                 entries[i].name[j] = prefix[j];
@@ -1096,6 +1223,8 @@ static uint64_t catalog_rpc(NevaObject* object, const NevaMessage* message) {
             entries[i].dma_mode = NEVA_DMA_BOUNCE;
         }
         request.entry_count = count;
+        spinlock_release(&catalog->lock);
+        spinlock_irq_restore(catalog_state);
         if (copy_to_rpc(message, (uintptr_t)message->arg0,
                         &request, sizeof(request)) < 0
             || copy_to_rpc(message,
@@ -1112,14 +1241,25 @@ static uint64_t catalog_rpc(NevaObject* object, const NevaMessage* message) {
         if (request.magic != NEVA_DEVICE_CATALOG_OPEN_MAGIC
             || request.version != NEVA_DEVICE_ABI_VERSION
             || request.size != sizeof(request) || request.flags != 0
-            || request.reserved != 0
-            || request.expected_generation != catalog->generation
-            || request.entry_index >= catalog->device_count) {
-            return request.expected_generation != catalog->generation
-                ? NEVA_STATUS_STALE : NEVA_STATUS_INVALID_ARGUMENT;
+            || request.reserved != 0) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
         }
-        NevaDeviceObject* device = catalog->devices[request.entry_index];
+        uint64_t catalog_state = spinlock_acquire_irqsave(&catalog->lock);
+        if (request.expected_generation != catalog->generation) {
+            spinlock_release(&catalog->lock);
+            spinlock_irq_restore(catalog_state);
+            return NEVA_STATUS_STALE;
+        }
+        NevaDeviceObject* device = catalog_visible_device(
+            catalog, request.entry_index);
+        if (!device) {
+            spinlock_release(&catalog->lock);
+            spinlock_irq_restore(catalog_state);
+            return NEVA_STATUS_NOT_FOUND;
+        }
         if (request.expected_device_id != device->device_id) {
+            spinlock_release(&catalog->lock);
+            spinlock_irq_restore(catalog_state);
             return NEVA_STATUS_STALE;
         }
         uint32_t allowed = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
@@ -1127,10 +1267,17 @@ static uint64_t catalog_rpc(NevaObject* object, const NevaMessage* message) {
             | HANDLE_RIGHT_TRANSFER;
         if (request.requested_rights == 0
             || (request.requested_rights & ~allowed) != 0) {
+            spinlock_release(&catalog->lock);
+            spinlock_irq_restore(catalog_state);
             return NEVA_STATUS_INVALID_ARGUMENT;
         }
-        neva_handle_t handle = process_handle_register(
-            message->caller, &device->base, request.requested_rights);
+        NevaObject* retained = object_acquire(&device->base);
+        spinlock_release(&catalog->lock);
+        spinlock_irq_restore(catalog_state);
+        neva_handle_t handle = vm_failure_test_should_fail(VM_FAILURE_RESOURCE)
+            ? NEVA_INVALID_HANDLE : process_handle_register(
+                  message->caller, retained, request.requested_rights);
+        object_release(retained);
         return handle ? handle : (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
     }
     return NEVA_STATUS_NOT_SUPPORTED;
@@ -1146,8 +1293,10 @@ void device_resource_init(const DtbInfo* hardware) {
     spinlock_init(&g_identity_lock);
     object_init_typed(&g_catalog.base, &catalog_vtable,
                       NEVA_OBJECT_DEVICE_CATALOG);
+    spinlock_init(&g_catalog.lock);
     g_catalog.generation = 1;
     g_catalog.device_count = 0;
+    g_catalog.published_count = 0;
     uintptr_t base = hardware && hardware->virtio_mmio_base
         ? hardware->virtio_mmio_base : VIRTIO_MMIO_FALLBACK_BASE;
     uint32_t count = hardware && hardware->virtio_mmio_count
@@ -1169,6 +1318,7 @@ void device_resource_init(const DtbInfo* hardware) {
         device->vendor_id = mmio_read32(transport, VIRTIO_MMIO_VENDOR_ID);
         device->transport_index = i;
         device->reset_generation = 1;
+        device->present = 1;
         NevaIrqObject* irq = &g_irqs[g_catalog.device_count];
         object_init_typed(&irq->base, &irq_source_vtable, NEVA_OBJECT_IRQ);
         spinlock_init(&irq->lock);
@@ -1190,6 +1340,7 @@ void device_resource_init(const DtbInfo* hardware) {
         (void)object_acquire(&irq->base);
         g_catalog.devices[g_catalog.device_count++] =
             (NevaDeviceObject*)object_acquire(&device->base);
+        g_catalog.published_count++;
     }
     (void)object_acquire(&g_catalog.base); // Boot-lifetime catalog registry.
 }

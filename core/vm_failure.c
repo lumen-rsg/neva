@@ -17,7 +17,7 @@ static VmFailureState g_vm_failure;
 int vm_failure_test_arm(uint32_t pid, VmFailureKind kind,
                         uint32_t fail_on_match) {
     if (pid == 0 || kind < VM_FAILURE_METADATA
-        || kind > VM_FAILURE_FRAME_REFERENCE || fail_on_match == 0
+        || kind > VM_FAILURE_RESOURCE || fail_on_match == 0
         || fail_on_match > 1024) {
         return -1;
     }

@@ -316,6 +316,21 @@ void scheduler_block_thread_until(NevaThread* thread, BlockReason reason,
     spinlock_irq_restore(flags);
 }
 
+int scheduler_commit_current_block(NevaThread* thread) {
+    if (!thread) return 0;
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    int must_switch = thread->state == THREAD_BLOCKED
+        || thread->state >= THREAD_DYING;
+    if (!must_switch && thread->state == THREAD_READY
+        && cpulocal_current_thread() == thread) {
+        thread->state = THREAD_RUNNING;
+        thread->running_cpu = cpulocal_get()->cpu_id;
+    }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+    return must_switch;
+}
+
 void scheduler_cancel_current_block(NevaThread* thread) {
     if (!thread) return;
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
@@ -486,7 +501,16 @@ NevaStatus scheduler_event_wait(NevaEvent* event, NevaThread* thread,
 
     *blocked_out = 0;
     uint64_t irq_state = spinlock_acquire_irqsave(&g_sched_lock);
-    NevaStatus status = event_state_consume(event);
+    NevaStatus status;
+    if (thread->state >= THREAD_DYING) {
+        // A remote kill may win while the current CPU is entering this wait.
+        // Preserve the terminal state and make the trap path switch away so
+        // scheduler_switch() can perform the owning-CPU teardown.
+        status = NEVA_STATUS_CANCELLED;
+        *blocked_out = 1;
+    } else {
+        status = event_state_consume(event);
+    }
     if (status == NEVA_STATUS_WOULD_BLOCK
         && (flags & EVENT_WAIT_NONBLOCK) != 0) {
         status = NEVA_STATUS_WOULD_BLOCK;
@@ -639,7 +663,12 @@ NevaStatus scheduler_wait_child(NevaThread* parent, uint32_t child_selector,
     }
 
     NevaStatus status;
-    if (oldest_report && oldest_report->resources_released) {
+    if (parent->state >= THREAD_DYING) {
+        // Match event waits: never return to EL0 after a remote terminal
+        // transition wins the wait-entry race.
+        status = NEVA_STATUS_CANCELLED;
+        *blocked_out = 1;
+    } else if (oldest_report && oldest_report->resources_released) {
         consume_child_report_locked(parent, oldest_report, 1);
         if (oldest_report->lifecycle_refs == 0
             && !thread_handed_off_locked(oldest_report)) {
@@ -817,6 +846,18 @@ static int thread_handed_off_locked(const NevaThread* thread) {
     return 0;
 }
 
+// Return the CPU that still owns the thread's live exception stack. Thread
+// state and CpuLocal ownership normally move together under g_sched_lock, but
+// protocol wakeups can race the final syscall-to-scheduler handoff. Remote
+// termination must use the ownership record as the authority: a stale RUNNING
+// state with no owning CPU has nobody that can observe THREAD_DYING.
+static uint32_t thread_owner_cpu_locked(const NevaThread* thread) {
+    for (uint32_t cpu = 0; cpu < g_cpu_count; cpu++) {
+        if (g_cpu_locals[cpu].current_thread == thread) return cpu;
+    }
+    return THREAD_CPU_NONE;
+}
+
 static int release_thread_resources(NevaThread* thread) {
     if (!thread || thread->resources_released) return 0;
 
@@ -929,9 +970,11 @@ int scheduler_request_kill(uint32_t pid, int exit_code) {
     for (int i = 0; i < thread_count; i++) {
         NevaThread* target = threads[i];
         if (!target || target->id != pid || target->state >= THREAD_DYING) continue;
-        if (target->state == THREAD_RUNNING) {
+        uint32_t owner_cpu = thread_owner_cpu_locked(target);
+        if (target->state == THREAD_RUNNING && owner_cpu != THREAD_CPU_NONE) {
             target->state = THREAD_DYING;
             target->exit_code = exit_code;
+            target->running_cpu = owner_cpu;
         } else {
             stop_thread_locked(target, exit_code);
         }

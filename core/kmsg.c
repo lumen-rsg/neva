@@ -2,6 +2,9 @@
 #include "spinlock.h"
 #include "console.h"
 #include "cpulocal.h"
+#ifndef NEVA_HOST_TEST
+#include "panic.h"
+#endif
 #include <stddef.h>
 
 // Log levels (must match debug.h LogLevel values)
@@ -207,6 +210,13 @@ void kmsg_write(int level, const char* msg) {
     // and the console. Keeping console output inside the record lock prevents
     // one CPU's prefix/body from being spliced into another CPU's record.
     uint64_t flags = spinlock_acquire_irqsave(&g_kmsg.lock);
+#ifndef NEVA_HOST_TEST
+    for (uint32_t cpu = 0; cpu < MAX_CPUS; cpu++) {
+        if (g_kmsg.cpu[cpu].head >= KMSG_CPU_RING_SIZE) {
+            panic_now("kmsg-cpu-ring-corrupt");
+        }
+    }
+#endif
     ring_write(record, record_len);
     cpu_ring_write(&g_kmsg.cpu[cpu_id], record, record_len);
     if (g_console) console_print(g_console, record);

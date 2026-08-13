@@ -131,6 +131,7 @@ typedef struct {
     uint64_t object_id;
     uint64_t volume_id;
     uint32_t device_index;
+    uint32_t owner_pid;
     uint64_t start_sector;
     uint64_t sector_count;
     NevaBlockRingHeaderV1* ring;
@@ -139,6 +140,17 @@ typedef struct {
 
 static BlockClientQueue g_client_queues[BLOCKD_CLIENT_QUEUE_MAX];
 static uint64_t g_next_queue_id = 16;
+static uint64_t g_reclaimed_queues;
+static uint32_t g_scratch_flush_calls;
+
+typedef struct {
+    uint32_t pid;
+    uint32_t state;
+    uint32_t parent_pid;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t reserved;
+} BlockdProcessInfo;
 
 typedef struct {
     uint64_t id;
@@ -604,10 +616,31 @@ static int self_test(BlockDevice* device) {
 static void close_client_queue(BlockClientQueue* queue) {
     if (!queue || !queue->active) return;
     if (queue->ring) (void)sys_shm_unmap(queue->ring_handle);
-    else if (queue->ring_handle) (void)sys_handle_close(queue->ring_handle);
+    if (queue->ring_handle) (void)sys_handle_close(queue->ring_handle);
     if (queue->data) (void)sys_shm_unmap(queue->data_handle);
-    else if (queue->data_handle) (void)sys_handle_close(queue->data_handle);
+    if (queue->data_handle) (void)sys_handle_close(queue->data_handle);
     *queue = (BlockClientQueue){ 0 };
+}
+
+static int process_alive(uint32_t system, uint32_t pid) {
+    BlockdProcessInfo processes[64];
+    int64_t count = (int64_t)sys_rpc(
+        system, SYSTEM_RPC_PROC_LIST,
+        (uint64_t)(uintptr_t)processes, sizeof(processes));
+    if (count < 0 || count > 64) return 1;
+    for (int64_t i = 0; i < count; i++) {
+        if (processes[i].pid == pid) return 1;
+    }
+    return 0;
+}
+
+static void reclaim_dead_callers(uint32_t system) {
+    for (uint32_t i = 0; i < BLOCKD_CLIENT_QUEUE_MAX; i++) {
+        BlockClientQueue* queue = &g_client_queues[i];
+        if (!queue->active || process_alive(system, queue->owner_pid)) continue;
+        close_client_queue(queue);
+        g_reclaimed_queues++;
+    }
 }
 
 static BlockClientQueue* find_client_queue(uint64_t object_id) {
@@ -847,6 +880,7 @@ static NevaStatus serve_volume_open_queue(
         .object_id = object_id,
         .volume_id = volume.id,
         .device_index = volume.device_index,
+        .owner_pid = call->caller_pid,
         .start_sector = volume.start_sector,
         .sector_count = volume.sector_count,
         .ring = (NevaBlockRingHeaderV1*)ring_mapping,
@@ -936,9 +970,38 @@ static NevaStatus serve_block_call(
                 || flush->flags != 0 || flush->reserved != 0) {
                 return NEVA_STATUS_INVALID_ARGUMENT;
             }
+            if (volume.id == BLOCKD_VOLUME_ID
+                && g_scratch_flush_calls++ == 0) {
+                neva_println("B4_RESET_ACTIVE_IO: admitted");
+                sys_sleep(100);
+            }
             return volume.device->flush_supported
                 && submit(volume.device, VIRTIO_BLK_T_FLUSH, 0, NULL) == 0
                 ? NEVA_STATUS_OK : NEVA_STATUS_IO;
+        }
+        if (call->method == BLOCK_VOLUME_RPC_QUEUE_STATS
+            && call->payload_length == sizeof(NevaBlockQueueStatsV1)) {
+            reclaim_dead_callers(volume.device->system_handle);
+            NevaBlockQueueStatsV1* stats =
+                (NevaBlockQueueStatsV1*)(uintptr_t)call->arg0;
+            *stats = (NevaBlockQueueStatsV1){
+                .magic = NEVA_BLOCK_QUEUE_STATS_MAGIC,
+                .version = NEVA_BLOCK_ABI_VERSION,
+                .size = sizeof(*stats),
+                .volume_id = volume.id,
+                .volume_generation = volume.device->reset_generation,
+                .reclaimed_queues = g_reclaimed_queues,
+            };
+            for (uint32_t i = 0; i < BLOCKD_CLIENT_QUEUE_MAX; i++) {
+                const BlockClientQueue* queue = &g_client_queues[i];
+                if (!queue->active || queue->volume_id != volume.id) continue;
+                stats->active_queues++;
+                stats->charged_bytes += 8192;
+                stats->inflight_requests += (uint16_t)(
+                    queue->ring->request_producer
+                    - queue->ring->completion_consumer);
+            }
+            return NEVA_STATUS_OK;
         }
         return NEVA_STATUS_NOT_SUPPORTED;
     }

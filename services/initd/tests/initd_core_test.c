@@ -103,8 +103,8 @@ static int test_manifest_and_transaction(size_t size) {
     failed += expect(init_manifest_parse(g_bytes, size, &g_manifest)
                          == INIT_STATUS_OK,
                      "compiled manifest parses");
-    failed += expect(g_manifest.unit_count == 18 && g_manifest.edge_count == 82
-                         && g_manifest.capability_count == 21
+    failed += expect(g_manifest.unit_count == 19 && g_manifest.edge_count == 83
+                         && g_manifest.capability_count == 22
                          && g_manifest.fs_rule_count == 4,
                      "manifest record counts");
 
@@ -122,6 +122,8 @@ static int test_manifest_and_transaction(size_t size) {
     int vfsd = init_manifest_find_unit(&g_manifest, "vfsd.service");
     int vfs_client = init_manifest_find_unit(
         &g_manifest, "vfs-client.service");
+    int vm_failure = init_manifest_find_unit(
+        &g_manifest, "vm-failure.service");
     int provision = init_manifest_find_unit(&g_manifest, "provision.service");
     int named = init_manifest_find_unit(&g_manifest, "named.service");
     int root_mount = init_manifest_find_unit(&g_manifest, "root.mount");
@@ -134,6 +136,7 @@ static int test_manifest_and_transaction(size_t size) {
                          && auth_endpoint >= 0 && auth >= 0 && blockd >= 0
                          && block_client >= 0 && fat32fs >= 0 && ext4fs >= 0
                          && nevfsfs >= 0 && vfsd >= 0 && vfs_client >= 0
+                         && vm_failure >= 0
                          && provision >= 0 && root_mount >= 0
                          && shell >= 0 && named >= 0 && tcpip_endpoint >= 0
                          && tcpip >= 0 && target >= 0,

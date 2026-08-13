@@ -15,8 +15,12 @@
 #define TEST_BASE (USER_MMAP_BASE + 0x02000000ULL)
 #define TWO_MIB   0x00200000ULL
 
+static uint32_t g_system;
+static uint32_t g_vfs;
+static const int g_capability_exec_failure_test = 0;
+
 static int read_memory_info(uint64_t info[4]) {
-    return sys_rpc(3, SYSTEM_RPC_MEM_INFO, (uint64_t)(uintptr_t)info,
+    return sys_rpc(g_system, SYSTEM_RPC_MEM_INFO, (uint64_t)(uintptr_t)info,
                    4 * sizeof(uint64_t)) == 4 ? 0 : -1;
 }
 
@@ -27,16 +31,16 @@ static int memory_unchanged(const uint64_t before[4]) {
 }
 
 static int arm_failure(uint32_t kind, uint32_t fail_on_match) {
-    return sys_rpc(3, SYSTEM_RPC_VM_FAILURE_ARM,
+    return sys_rpc(g_system, SYSTEM_RPC_VM_FAILURE_ARM,
                    kind, fail_on_match) == 0 ? 0 : -1;
 }
 
 static int failure_consumed(void) {
-    return sys_rpc(3, SYSTEM_RPC_VM_FAILURE_STATE, 0, 0) == 0 ? 0 : -1;
+    return sys_rpc(g_system, SYSTEM_RPC_VM_FAILURE_STATE, 0, 0) == 0 ? 0 : -1;
 }
 
 static uint64_t page_state(uintptr_t address) {
-    return sys_rpc(3, SYSTEM_RPC_VM_PAGE_STATE, address, 0);
+    return sys_rpc(g_system, SYSTEM_RPC_VM_PAGE_STATE, address, 0);
 }
 
 static volatile uint32_t g_sigbus_count;
@@ -298,12 +302,11 @@ static void test_cow_failures(void) {
 }
 
 static void test_exec_failures(void) {
-    uint32_t vfs = neva_catalog_lookup("vfs");
     uint32_t flagged = (uint32_t)sys_rpc(
-        vfs, VFS_RPC_OPEN, (uint64_t)(uintptr_t)"/etc/passwd", 0);
+        g_vfs, VFS_RPC_OPEN, (uint64_t)(uintptr_t)"/etc/passwd", 0);
     uint32_t retained = (uint32_t)sys_rpc(
-        vfs, VFS_RPC_OPEN, (uint64_t)(uintptr_t)"/etc/passwd", 0);
-    if (vfs == NEVA_INVALID_HANDLE || flagged == NEVA_INVALID_HANDLE
+        g_vfs, VFS_RPC_OPEN, (uint64_t)(uintptr_t)"/etc/passwd", 0);
+    if (g_vfs == NEVA_INVALID_HANDLE || flagged == NEVA_INVALID_HANDLE
         || flagged == UINT32_MAX || retained == NEVA_INVALID_HANDLE
         || retained == UINT32_MAX
         || sys_handle_set_flags(flagged, HANDLE_FLAG_CLOEXEC)
@@ -331,8 +334,7 @@ static void test_exec_failures(void) {
     if (sys_rpc(flagged, FILE_RPC_CLOSE, 0, 0) == (uint64_t)-1
         || sys_handle_close(flagged) != 0
         || sys_rpc(retained, FILE_RPC_CLOSE, 0, 0) == (uint64_t)-1
-        || sys_handle_close(retained) != 0
-        || sys_handle_close(vfs) != 0) {
+        || sys_handle_close(retained) != 0) {
         fail("exec failure cleanup");
     }
 }
@@ -364,12 +366,31 @@ static void run_failure_matrix(void) {
     test_sbrk_failures();
     test_shm_failures();
     test_cow_failures();
-    test_exec_failures();
+    // SYS_EXEC still resolves through the transitional kernel-global pathname
+    // path. Re-enable this allocation slice only when B5/B6 supplies the eager
+    // executable-capability entry; the dedicated C5 runtime gate remains live.
+    if (g_capability_exec_failure_test) {
+        test_exec_failures();
+    }
     if (!memory_unchanged(baseline)) fail("live final accounting");
     sys_exit(0);
 }
 
 void main(void) {
+    NevaStartupHandleV1 system;
+    NevaStartupHandleV1 vfs;
+    if (neva_startup_find("system", &system) != NEVA_STATUS_OK
+        || neva_startup_find("vfs", &vfs) != NEVA_STATUS_OK) {
+        sys_exit(1);
+    }
+    g_system = system.handle;
+    g_vfs = vfs.handle;
+    // The service is shipped so the special test kernel can execute it through
+    // the capability-native boot path. Production kernels keep it inert.
+    if ((int64_t)sys_rpc(
+            g_system, SYSTEM_RPC_VM_FAILURE_STATE, 0, 0) < 0) {
+        sys_exit(0);
+    }
     int64_t warmup = sys_fork();
     if (warmup == 0) warm_allocator();
     if (warmup < 0 || sys_wait((uint32_t)warmup) != 0) fail("warmup");

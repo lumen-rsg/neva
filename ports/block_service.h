@@ -19,6 +19,7 @@
 #define NEVA_BLOCK_RING_MAGIC 0x3152424EU // "NBR1"
 #define NEVA_BLOCK_FLUSH_MAGIC 0x3146424EU // "NBF1"
 #define NEVA_BLOCK_DISCARD_MAGIC 0x3144424EU // "NBD1"
+#define NEVA_BLOCK_QUEUE_STATS_MAGIC 0x3153424EU // "NBS1"
 
 #define NEVA_BLOCK_QUEUE_DEPTH_MAX 32U
 #define NEVA_BLOCK_REQUEST_SECTORS_MAX 128U
@@ -29,6 +30,7 @@ typedef enum {
     BLOCK_VOLUME_RPC_OPEN_QUEUE = 2,
     BLOCK_VOLUME_RPC_FLUSH = 3,
     BLOCK_VOLUME_RPC_DISCARD = 4,
+    BLOCK_VOLUME_RPC_QUEUE_STATS = 5,
 } BlockVolumeRpc;
 
 typedef enum {
@@ -133,6 +135,21 @@ typedef struct {
     uint64_t reserved;
 } NevaBlockDiscardV1;
 
+// Provider-visible accounting snapshot used for lifecycle supervision and
+// exact caller-death reclamation checks.
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint64_t volume_id;
+    uint32_t volume_generation;
+    uint16_t active_queues;
+    uint16_t inflight_requests;
+    uint64_t charged_bytes;
+    uint64_t reclaimed_queues;
+    uint64_t reserved;
+} NevaBlockQueueStatsV1;
+
 typedef struct {
     uint32_t magic;
     uint16_t version;
@@ -177,6 +194,8 @@ _Static_assert(sizeof(NevaBlockFlushV1) == 32,
                "NevaBlockFlushV1 layout changed");
 _Static_assert(sizeof(NevaBlockDiscardV1) == 48,
                "NevaBlockDiscardV1 layout changed");
+_Static_assert(sizeof(NevaBlockQueueStatsV1) == 48,
+               "NevaBlockQueueStatsV1 layout changed");
 _Static_assert(sizeof(NevaBlockRingHeaderV1) == 64,
                "NevaBlockRingHeaderV1 layout changed");
 _Static_assert(sizeof(NevaBlockDescriptorV1) == 64,

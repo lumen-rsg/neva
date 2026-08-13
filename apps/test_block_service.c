@@ -153,6 +153,12 @@ void main(void) {
         observed[i] = 0;
     }
     uint64_t sector = volume_info.sector_count - 1U;
+    NevaBlockFlushV1 flush = {
+        .magic = NEVA_BLOCK_FLUSH_MAGIC,
+        .version = NEVA_BLOCK_ABI_VERSION,
+        .size = sizeof(flush),
+        .expected_volume_generation = volume_info.generation,
+    };
     if (submit_invalid(queue, ring, 0, 0) < 0
         || submit_invalid(queue, ring, 0xB4U, volume_info.sector_count) < 0) {
         neva_println("B4_BLOCK_SERVICE: FAIL validation");
@@ -161,28 +167,48 @@ void main(void) {
     neva_println("B4_BLOCK_VALIDATION: fail-closed PASS");
     if (submit(queue, ring, data, NEVA_BLOCK_OP_READ, sector, original) < 0
         || submit(queue, ring, data, NEVA_BLOCK_OP_WRITE, sector, pattern) < 0
+        || sys_service_call(
+               volume, BLOCK_VOLUME_RPC_FLUSH,
+               (uint64_t)(uintptr_t)&flush, 0, 0, sizeof(flush),
+               NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_OK
         || submit(queue, ring, data, NEVA_BLOCK_OP_READ, sector, observed) < 0
         || memcmp(pattern, observed, sizeof(pattern)) != 0
-        || submit(queue, ring, data, NEVA_BLOCK_OP_WRITE, sector, original) < 0) {
+        || submit(queue, ring, data, NEVA_BLOCK_OP_WRITE, sector, original) < 0
+        || sys_service_call(
+               volume, BLOCK_VOLUME_RPC_FLUSH,
+               (uint64_t)(uintptr_t)&flush, 0, 0, sizeof(flush),
+               NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_OK) {
         neva_println("B4_BLOCK_SERVICE: FAIL I/O");
         sys_exit(1);
     }
-    NevaBlockFlushV1 flush = {
-        .magic = NEVA_BLOCK_FLUSH_MAGIC,
-        .version = NEVA_BLOCK_ABI_VERSION,
-        .size = sizeof(flush),
-        .expected_volume_generation = volume_info.generation,
-    };
-    if (sys_service_call(
-            volume, BLOCK_VOLUME_RPC_FLUSH,
-            (uint64_t)(uintptr_t)&flush, 0, 0, sizeof(flush),
-            NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_OK
-        || sys_service_call(queue, BLOCK_QUEUE_RPC_CLOSE, 0, 0, 0, 0,
+    neva_println("B4_DURABLE_ORDER: write/flush/restore/flush PASS");
+    if (sys_service_call(queue, BLOCK_QUEUE_RPC_CLOSE, 0, 0, 0, 0,
                             NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_OK) {
         neva_println("B4_BLOCK_SERVICE: FAIL flush/close");
         sys_exit(1);
     }
     (void)sys_handle_close(queue);
+
+    // Publish one final queue and exit without CLOSE. Blockd must discover the
+    // dead authenticated caller and reclaim both mapped regions and charges.
+    ring_transfer = sys_handle_dup(
+        ring_handle, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
+                         | HANDLE_RIGHT_TRANSFER);
+    data_transfer = sys_handle_dup(
+        data_handle, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
+                         | HANDLE_RIGHT_TRANSFER);
+    open.request_ring_handle = ring_transfer;
+    open.data_region_handle = data_transfer;
+    opened = sys_service_call_pair(
+        volume, BLOCK_VOLUME_RPC_OPEN_QUEUE,
+        (uint64_t)(uintptr_t)&open, 0, ring_transfer, data_transfer,
+        sizeof(open), NEVA_DEADLINE_INFINITE);
+    if (!ring_transfer || !data_transfer || opened.status != NEVA_STATUS_OK
+        || !opened.handle) {
+        neva_println("B4_BLOCK_SERVICE: FAIL orphan queue");
+        sys_exit(1);
+    }
+    neva_println("B4_CALLER_QUEUE_ORPHANED: PASS");
     (void)sys_shm_unmap(ring_handle);
     (void)sys_shm_unmap(data_handle);
     neva_println("B4_BLOCK_SERVICE: volume/queue PASS");

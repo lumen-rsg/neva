@@ -16,6 +16,7 @@
 #define NEVA_DEVICE_CATALOG_OPEN_MAGIC 0x314F444EU // "NDO1"
 #define NEVA_DEVICE_RESOURCE_OPEN_MAGIC 0x3152444EU // "NDR1"
 #define NEVA_DEVICE_RESET_MAGIC 0x3158444EU // "NDX1"
+#define NEVA_DEVICE_REMOVE_MAGIC 0x314D524EU // "NRM1"
 #define NEVA_IRQ_INFO_MAGIC 0x3149514EU // "NQI1"
 #define NEVA_IRQ_BIND_MAGIC 0x3142514EU // "NQB1"
 #define NEVA_IRQ_COMPLETE_MAGIC 0x3143514EU // "NQC1"
@@ -47,6 +48,7 @@ typedef enum {
     DEVICE_RPC_OPEN_MMIO = 3,
     DEVICE_RPC_OPEN_DMA_DOMAIN = 4,
     DEVICE_RPC_RESET = 5,
+    DEVICE_RPC_REMOVE = 6,
 } DeviceRpc;
 
 typedef enum {
@@ -208,6 +210,20 @@ typedef struct {
     uint64_t reserved[2];
 } NevaDeviceResetV1;
 
+// Permanently withdraws one discovered device from this boot's catalog. The
+// platform object is not reusable until a future hotplug publication creates a
+// new identity and generation.
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t expected_reset_generation;
+    uint32_t expected_catalog_generation;
+    uint32_t flags;
+    uint32_t reserved0;
+    uint64_t reserved1;
+} NevaDeviceRemoveV1;
+
 typedef struct {
     uint32_t magic;
     uint16_t version;
@@ -345,6 +361,8 @@ _Static_assert(sizeof(NevaDeviceResourceOpenV1) == 32,
                "NevaDeviceResourceOpenV1 layout changed");
 _Static_assert(sizeof(NevaDeviceResetV1) == 32,
                "NevaDeviceResetV1 layout changed");
+_Static_assert(sizeof(NevaDeviceRemoveV1) == 32,
+               "NevaDeviceRemoveV1 layout changed");
 _Static_assert(sizeof(NevaIrqInfoV1) == 32,
                "NevaIrqInfoV1 layout changed");
 _Static_assert(sizeof(NevaIrqBindV1) == 32,

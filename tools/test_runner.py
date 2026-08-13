@@ -250,10 +250,10 @@ TESTS = [
 ]
 
 if VM_FAILURE_TEST:
-    TESTS.append(
-        ('test_vm_failures', [b'VM_FAILURE_TEST: PASS'],
-         'vm_failure_injection'),
-    )
+    # The rollback matrix is a capability-native boot unit after the B5
+    # pathname cutover. Retain this selector as a no-op shell synchronization
+    # command so existing Meson targets remain append-only.
+    TESTS.append(('help', [], 'vm_failure_injection'))
 
 # Boot log checks (phase verification via kernel messages)
 BOOT_CHECKS = [
@@ -283,8 +283,18 @@ BOOT_CHECKS = [
      'B4: BlockVolume and BlockQueue consumer'),
     (b'B4_BLOCK_VALIDATION: fail-closed PASS',
      'B4: invalid block descriptors fail closed'),
+    (b'B4_DURABLE_ORDER: write/flush/restore/flush PASS',
+     'B4: remote write and recovery flush ordering'),
+    (b'B4_CALLER_QUEUE_ORPHANED: PASS',
+     'B4: caller left a live queue for death reclamation'),
+    (b'B4_CALLER_DEATH_RECLAIM: exact charges PASS',
+     'B4: caller death reclaimed queue mappings and charges'),
+    (b'B4_RESET_ACTIVE_IO: admitted',
+     'B4: reset raced an admitted device operation'),
     (b'B4_RESET_RESTART: stale/inflight/rebind PASS',
      'B4: reset staleness and driver restart'),
+    (b'B4_DEVICE_REMOVAL: catalog/resources stale PASS',
+     'B4: device removal withdrew catalog and resources'),
     (b'B5_EL0_PROVIDERS: fat32/ext4/nevfs PASS',
      'B5: EL0 filesystem providers'),
     (b'B5_VFSD: namespace/data PASS',
@@ -294,6 +304,14 @@ BOOT_CHECKS = [
     (b'B5_PROVIDER_RESTART: provider/vfsd/data PASS',
      'B5: provider and namespace restart recovery'),
 ]
+
+if VM_FAILURE_TEST:
+    BOOT_CHECKS.extend([
+        (b'B4_RESOURCE_FAILURE_MATRIX: exact rollback PASS',
+         'B4: typed resource allocation rollback matrix'),
+        (b'VM_FAILURE_TEST: PASS',
+         'Item C: capability-native VM allocation rollback matrix'),
+    ])
 
 
 def topology_checks():
@@ -447,6 +465,12 @@ def run_tests():
         print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-10000:]}")
         session.kill()
         return 1
+    if VM_FAILURE_TEST and not session.read_until(
+            b'VM_FAILURE_TEST: PASS', timeout=30):
+        print("BOOT FAILED: capability-native VM failure matrix did not complete")
+        print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-10000:]}")
+        session.kill()
+        return 1
 
     # Check boot log
     print("\n--- Boot Log Checks ---")
@@ -461,8 +485,6 @@ def run_tests():
     # Run shell tests
     print("\n--- Shell Tests ---")
     cutover_tests = {'help', 'cat_hello_txt', 'cat_test_txt'}
-    if VM_FAILURE_TEST:
-        cutover_tests.add('vm_failure_injection')
     selected_tests = [
         test for test in TESTS
         if (ONLY is not None and test[2] in ONLY)

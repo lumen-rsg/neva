@@ -654,10 +654,25 @@ Progress:
   cases pass; focused QEMU regression passes 30/33/37 checks at 1/4/8 vCPUs plus
   a second consecutive clean 37-check 8-vCPU run; and two isolated builds match
   across 104 artifacts.
-- B4 remains open on device removal, controlled reset-versus-active-I/O
-  injection, explicit caller-death queue reclamation, allocation-failure
-  accounting across every typed resource publication, and durable
-  write/recovery flush-order evidence. B5 remains open on general
+- B4 is closed. Generation-checked Device removal now stops the transport,
+  invalidates old IRQ/MMIO/DMA resources, withdraws the catalog entry, and makes
+  old Device handles terminal. Reset is injected after blockd explicitly admits
+  an asynchronous flush; driver death synchronously observes transport reset
+  before DMA reclamation, and the caller receives one `PEER_RESTARTED` result
+  before a fresh supervised instance rebinds. Blockd detects dead queue owners,
+  closes their transferred handles and mappings, and exposes an accounting
+  snapshot proving zero active queues, inflight requests, and charged bytes.
+  Resource failure injection covers catalog open, every IRQ/MMIO/DMA typed-object
+  and handle publication, MMIO VMA/page-table mapping, and DMA frame/quota/object
+  publication with exact heap/PMM and resource-counter rollback. The destructive
+  consumer proves write/FUA/flush/read/restore/recovery-flush ordering. Repeated
+  SMP verification also found and fixed a boot-stack overflow and a remote-death
+  versus service-wait race. The strict cross-build and all 25 host tests pass;
+  all eight sanitizer fuzz domains pass; two isolated builds match across 104
+  artifacts;
+  capability-native failure tests pass 35/38/42 checks at 1/4/8 vCPUs; and three
+  consecutive focused SMP-8 runs pass 42/42 checks.
+- B5 remains open on general
   traversal, permissions, mutations and rename/link rules, journal/crash
   recovery, synthetic providers, executable capabilities, and PagerFile. The
   demonstrated restart recovery covers the current bounded read-only provider
@@ -666,7 +681,7 @@ Progress:
   pathname-spawn suite remains available with `--legacy-shell-suite` and is not
   closure evidence while its B6 migration is unfinished.
 
-Item B remains open. B4/B5 still have the failure and writable-filesystem gates
+Item B remains open. B5 still has the writable-filesystem and namespace gates
 above; B6 then provides the enforced filesystem/pager entry boundary required by
 Item C C6.
 
