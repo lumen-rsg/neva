@@ -15,12 +15,13 @@
 #include "spinlock.h"
 #include "event.h"
 #include "service.h"
+#include "device_abi.h"
 #ifndef NEVA_HOST_TEST
 #include "service_runtime.h"
 #endif
 
 #define MAX_HANDLES 1024
-#define PROCESS_HANDLE_SLOT_BITS 5U
+#define PROCESS_HANDLE_SLOT_BITS 6U
 #define PROCESS_HANDLE_SLOT_MASK ((1U << PROCESS_HANDLE_SLOT_BITS) - 1U)
 #define PROCESS_HANDLE_GENERATION_MASK (UINT32_MAX >> PROCESS_HANDLE_SLOT_BITS)
 
@@ -153,6 +154,12 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
         return method == SERVICE_PORT_RPC_QUERY ? HANDLE_RIGHT_INSPECT
                                                 : HANDLE_RIGHT_ADMIN;
     case NEVA_OBJECT_REMOTE_OBJECT:
+    case NEVA_OBJECT_NAMESPACE_VIEW:
+    case NEVA_OBJECT_DIRECTORY:
+    case NEVA_OBJECT_REMOTE_FILE:
+    case NEVA_OBJECT_FILE_DESCRIPTION:
+    case NEVA_OBJECT_MOUNT_PROVIDER:
+    case NEVA_OBJECT_PAGER_FILE:
         return HANDLE_RIGHT_INSPECT;
     case NEVA_OBJECT_SERVICE_BINDING:
         return method == SERVICE_BINDING_RPC_QUERY ? HANDLE_RIGHT_INSPECT
@@ -170,6 +177,26 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
         default:
             return 0;
         }
+    case NEVA_OBJECT_DEVICE_CATALOG:
+        if (method == DEVICE_CATALOG_RPC_QUERY) return HANDLE_RIGHT_INSPECT;
+        if (method == DEVICE_CATALOG_RPC_LIST) return HANDLE_RIGHT_ENUMERATE;
+        return HANDLE_RIGHT_ADMIN;
+    case NEVA_OBJECT_DEVICE:
+        return method == DEVICE_RPC_QUERY ? HANDLE_RIGHT_INSPECT
+                                           : HANDLE_RIGHT_ADMIN;
+    case NEVA_OBJECT_IRQ:
+        return method == IRQ_RPC_QUERY ? HANDLE_RIGHT_INSPECT
+                                       : HANDLE_RIGHT_WRITE;
+    case NEVA_OBJECT_MMIO_REGION:
+        if (method == MMIO_RPC_QUERY) return HANDLE_RIGHT_INSPECT;
+        return method == MMIO_RPC_MAP ? HANDLE_RIGHT_READ : HANDLE_RIGHT_WRITE;
+    case NEVA_OBJECT_DMA_DOMAIN:
+        return method == DMA_DOMAIN_RPC_QUERY ? HANDLE_RIGHT_INSPECT
+                                               : HANDLE_RIGHT_ADMIN;
+    case NEVA_OBJECT_DMA_BUFFER:
+        if (method == DMA_BUFFER_RPC_QUERY) return HANDLE_RIGHT_INSPECT;
+        if (method == DMA_BUFFER_RPC_SYNC_FOR_CPU) return HANDLE_RIGHT_READ;
+        return HANDLE_RIGHT_WRITE;
     case NEVA_OBJECT_UNKNOWN:
     case NEVA_OBJECT_SHM:
     case NEVA_OBJECT_DRIVER:
@@ -335,7 +362,7 @@ void handle_replace(neva_handle_t handle, NevaObject* obj) {
 
 int handle_table_init(NevaThread* t) {
     if (!t) return -1;
-    // Allocate handle table: slot 0 = invalid, slots 1..31 available
+    // Allocate handle table: slot 0 is invalid; slots 1..63 are available.
     HandleEntry* handles = (HandleEntry*)kmalloc(
         PROCESS_MAX_HANDLES * sizeof(HandleEntry));
     if (!handles) return -1;

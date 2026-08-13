@@ -495,6 +495,53 @@ void main(void) {
     if (!wait_process_exit(server)) sys_exit(1);
     neva_println("B1_SERVICE_PORT: QUEUE PASS");
 
+    int64_t first_event_result = sys_event_create(0, 1);
+    int64_t second_event_result = sys_event_create(0, 1);
+    if (first_event_result <= 0 || first_event_result > UINT32_MAX
+        || second_event_result <= 0 || second_event_result > UINT32_MAX) {
+        neva_println("B4_SERVICE_TRANSFER: FAIL event setup");
+        sys_exit(1);
+    }
+    uint32_t first_event = (uint32_t)first_event_result;
+    uint32_t second_event = (uint32_t)second_event_result;
+    if (sys_service_call_pair(remote, 1, 0, 0, first_event,
+                              NEVA_INVALID_HANDLE, 0,
+                              NEVA_DEADLINE_INFINITE).status
+            != NEVA_STATUS_INVALID_ARGUMENT
+        || sys_event_signal(first_event, 1) != NEVA_STATUS_OK) {
+        neva_println("B4_SERVICE_TRANSFER: FAIL atomic reject");
+        sys_exit(1);
+    }
+    server = capability_spawn(
+        factory, service_domain, bootstrap_vfs, console, system,
+        "test_b1_server", 0xB106U, port, "port", port_rights);
+    struct {
+        uint32_t magic;
+        uint16_t version;
+        uint16_t size;
+        uint32_t first_handle;
+        uint32_t second_handle;
+    } pair = {
+        .magic = 0x3152504EU,
+        .version = NEVA_SERVICE_ABI_VERSION,
+        .size = sizeof(pair),
+        .first_handle = first_event,
+        .second_handle = second_event,
+    };
+    NevaServiceResult pair_result = sys_service_call_pair(
+        remote, 1, (uint64_t)(uintptr_t)&pair, 22, first_event, second_event,
+        sizeof(pair),
+        NEVA_DEADLINE_INFINITE);
+    if (!server || pair_result.status != NEVA_STATUS_OK
+        || pair_result.value != 42
+        || sys_event_signal(first_event, 1) != NEVA_STATUS_BAD_HANDLE
+        || sys_event_signal(second_event, 1) != NEVA_STATUS_BAD_HANDLE
+        || !wait_process_exit(server)) {
+        neva_println("B4_SERVICE_TRANSFER: FAIL move/borrow");
+        sys_exit(1);
+    }
+    neva_println("B4_SERVICE_TRANSFER: PASS");
+
     NevaDomainLimitsV1 lifecycle_limits = limits;
     lifecycle_limits.max_processes = 1;
     lifecycle_limits.max_handles = 7;

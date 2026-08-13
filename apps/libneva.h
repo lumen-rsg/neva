@@ -240,6 +240,32 @@ static inline NevaServiceResult sys_service_call(
     };
 }
 
+// Pair transfer is the append-only v1 extension used by methods whose frozen
+// request owns two distinct capabilities (for example a block ring and data
+// region). Admission moves both handles or neither handle.
+static inline NevaServiceResult sys_service_call_pair(
+    uint32_t remote, uint32_t method, uint64_t arg0, uint64_t arg1,
+    uint32_t transfer_handle, uint32_t second_transfer_handle,
+    uint32_t payload_length, uint64_t deadline) {
+    register uint64_t x0 __asm__("x0") = remote;
+    register uint64_t x1 __asm__("x1") = method;
+    register uint64_t x2 __asm__("x2") = arg0;
+    register uint64_t x3 __asm__("x3") = arg1;
+    register uint64_t x4 __asm__("x4") = transfer_handle;
+    register uint64_t x5 __asm__("x5") = payload_length;
+    register uint64_t x6 __asm__("x6") = deadline;
+    register uint64_t x7 __asm__("x7") = second_transfer_handle;
+    register uint64_t x8 __asm__("x8") = SYS_SERVICE_CALL_PAIR;
+    __asm__ volatile("svc #0" : "+r"(x0), "+r"(x1)
+        : "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x6), "r"(x7),
+          "r"(x8) : "memory");
+    return (NevaServiceResult){
+        .status = (NevaStatus)(int64_t)x0,
+        .value = x0,
+        .handle = (uint32_t)x1,
+    };
+}
+
 static inline int64_t sys_service_async_call(
     uint32_t remote, uint32_t method, uint64_t arg0, uint64_t arg1,
     uint32_t transfer_handle, uint32_t payload_length, uint64_t deadline) {
@@ -257,6 +283,25 @@ static inline int64_t sys_service_async_call(
     return (int64_t)x0;
 }
 
+static inline int64_t sys_service_async_pair(
+    uint32_t remote, uint32_t method, uint64_t arg0, uint64_t arg1,
+    uint32_t transfer_handle, uint32_t second_transfer_handle,
+    uint32_t payload_length, uint64_t deadline) {
+    register uint64_t x0 __asm__("x0") = remote;
+    register uint64_t x1 __asm__("x1") = method;
+    register uint64_t x2 __asm__("x2") = arg0;
+    register uint64_t x3 __asm__("x3") = arg1;
+    register uint64_t x4 __asm__("x4") = transfer_handle;
+    register uint64_t x5 __asm__("x5") = payload_length;
+    register uint64_t x6 __asm__("x6") = deadline;
+    register uint64_t x7 __asm__("x7") = second_transfer_handle;
+    register uint64_t x8 __asm__("x8") = SYS_SERVICE_ASYNC_PAIR;
+    __asm__ volatile("svc #0" : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x6),
+          "r"(x7), "r"(x8) : "memory");
+    return (int64_t)x0;
+}
+
 typedef struct {
     NevaStatus status;
     uint64_t invocation;
@@ -265,7 +310,11 @@ typedef struct {
     uint64_t arg1;
     uint32_t payload_length;
     uint32_t handle;
+    uint32_t second_handle;
     uint32_t caller_pid;
+    uint32_t object_type;
+    uint64_t interface_id;
+    uint64_t object_id;
 } NevaServiceInvocation;
 
 static inline NevaServiceInvocation sys_service_recv(uint32_t binding,
@@ -280,10 +329,14 @@ static inline NevaServiceInvocation sys_service_recv(uint32_t binding,
         register uint64_t x6 __asm__("x6") = 0;
         register uint64_t x7 __asm__("x7") = 0;
         register uint64_t x8 __asm__("x8") = SYS_SERVICE_RECV;
+        register uint64_t x9 __asm__("x9") = 0;
+        register uint64_t x10 __asm__("x10") = 0;
+        register uint64_t x11 __asm__("x11") = 0;
         __asm__ volatile("svc #0"
             : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4),
-              "+r"(x5), "+r"(x6), "+r"(x7)
-            : "r"(x8) : "memory");
+              "+r"(x5), "+r"(x6), "+r"(x7), "+r"(x8), "+r"(x9),
+              "+r"(x10), "+r"(x11)
+            : : "memory");
         if ((NevaStatus)(int64_t)x0 == NEVA_STATUS_OK && x1 == 0) continue;
         return (NevaServiceInvocation){
             .status = (NevaStatus)(int64_t)x0,
@@ -293,7 +346,11 @@ static inline NevaServiceInvocation sys_service_recv(uint32_t binding,
             .arg1 = x4,
             .payload_length = (uint32_t)x5,
             .handle = (uint32_t)x6,
+            .second_handle = (uint32_t)x8,
             .caller_pid = (uint32_t)x7,
+            .object_type = (uint32_t)x11,
+            .interface_id = x9,
+            .object_id = x10,
         };
     }
 }

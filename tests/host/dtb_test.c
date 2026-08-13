@@ -63,13 +63,14 @@ static void append_string_property(Buffer* structure, uint32_t name_offset,
 
 static size_t build_dtb(uint8_t* blob, int duplicate_cpu, int include_psci_method) {
     static const char strings[] =
-        "method\0#address-cells\0reg\0enable-method\0device_type\0";
+        "method\0#address-cells\0reg\0enable-method\0device_type\0interrupts\0";
     enum {
         NAME_METHOD = 0,
         NAME_ADDRESS_CELLS = 7,
         NAME_REG = 22,
         NAME_ENABLE_METHOD = 26,
         NAME_DEVICE_TYPE = 40,
+        NAME_INTERRUPTS = 52,
     };
 
     Buffer structure = {0};
@@ -78,6 +79,18 @@ static size_t build_dtb(uint8_t* blob, int duplicate_cpu, int include_psci_metho
     if (include_psci_method) {
         append_string_property(&structure, NAME_METHOD, "hvc");
     }
+    append_u32(&structure, FDT_END_NODE);
+
+    append_node(&structure, "virtio_mmio@a000000");
+    uint8_t virtio_reg[16] = {0};
+    put_be32(virtio_reg + 4, 0x0A000000U);
+    put_be32(virtio_reg + 12, 0x200U);
+    append_property(&structure, NAME_REG, virtio_reg, sizeof(virtio_reg));
+    uint8_t virtio_interrupt[12] = {0};
+    put_be32(virtio_interrupt + 4, 16U);
+    put_be32(virtio_interrupt + 8, 1U);
+    append_property(&structure, NAME_INTERRUPTS, virtio_interrupt,
+                    sizeof(virtio_interrupt));
     append_u32(&structure, FDT_END_NODE);
 
     append_node(&structure, "cpus");
@@ -143,6 +156,10 @@ int main(void) {
     failures += expect(info.cpu_mpidr[3] == 3
                        && info.cpu_enable_method[3] == DTB_CPU_ENABLE_PSCI,
                        "did not preserve CPU affinity and enable method");
+    failures += expect(info.virtio_mmio_base == 0x0A000000U
+                       && info.virtio_mmio_count == 1
+                       && info.virtio_spi_base == 48U,
+                       "did not decode the GIC SPI number cell");
 
     build_dtb(blob, 1, 1);
     failures += expect(dtb_parse((uintptr_t)blob, &info) < 0,

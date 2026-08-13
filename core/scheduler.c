@@ -15,6 +15,7 @@
 #include "gic.h"
 #include "event.h"
 #include "service_runtime.h"
+#include "device_resource.h"
 
 #include <stdint.h>
 
@@ -823,6 +824,7 @@ static int release_thread_resources(NevaThread* thread) {
     // exists. Neither path depends on a live capability handle.
     ns_unregister_owner(thread->id);
     shm_unmap_all(thread);
+    device_resource_unmap_all(thread);
     ipc_buffer_cleanup_thread(thread);
     process_handle_release_all(thread);
 

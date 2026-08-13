@@ -671,6 +671,7 @@ def main():
     write_path('etc/passwd', passwd_content, mode=0o644, uid=0, gid=0)
     write_path('etc/shadow', shadow_content, mode=0o600, uid=0, gid=0)
     write_path('etc/group', group_content, mode=0o644, uid=0, gid=0)
+    write_path('test.txt', b'Hello from Neva!\n', mode=0o644, uid=0, gid=0)
 
     # Also create /home and /root directories
     ensure_dir('home')

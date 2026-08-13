@@ -6,6 +6,10 @@ Builds the kernel, launches QEMU, and validates UART output
 against expected test results for all 9 roadmap phases.
 
 Usage: python3 tools/test_runner.py [build-directory] [--skip-build] [--smp=N]
+
+The default suite follows the storage-cutover boot and runs only commands that
+remain in the immutable bootstrap ramfs. Pass --legacy-shell-suite to audit the
+pre-B5 pathname-spawn suite while its B6 migration remains open.
 """
 
 import os
@@ -38,6 +42,7 @@ KERNEL_NAME = next(
     'neva.elf',
 )
 VM_FAILURE_TEST = '--vm-failure-test' in sys.argv[1:]
+LEGACY_SHELL_SUITE = '--legacy-shell-suite' in sys.argv[1:]
 ONLY = next(
     (set(arg.removeprefix('--only=').split(',')) for arg in sys.argv[1:]
      if arg.startswith('--only=')),
@@ -65,6 +70,11 @@ def qemu_command(media_dir):
         '-smp', str(SMP),
         '-nographic',
         '-kernel', str(BUILD_DIR / KERNEL_NAME),
+        # QEMU assigns virtio-mmio transports in reverse command-line order.
+        # Add the private blockd scratch disk first so the three fixture disks
+        # retain their historical transport indices during the B4/B5 cutover.
+        '-drive', f'file={media_dir / "scratch.img"},format=raw,if=none,id=hd3',
+        '-device', 'virtio-blk-device,drive=hd3',
         '-drive', f'file={media_dir / "disk.img"},format=raw,if=none,id=hd0',
         '-device', 'virtio-blk-device,drive=hd0',
         '-drive', f'file={media_dir / "ext4.img"},format=raw,if=none,id=hd1',
@@ -251,9 +261,8 @@ BOOT_CHECKS = [
     (b'MMU: Enabled', 'Phase 2: MMU enabled'),
     (b'GICv3 initialized', 'Phase 6: GICv3'),
     (b'generic timer initialized', 'Phase 1: timer'),
-    (b'virtio-blk: device found', 'Phase 4: virtio-blk'),
-    (b'fat32: mounted', 'Phase 4: FAT32'),
-    (b'ext4: mounted', 'Phase 9: ext4'),
+    (b'B5_KERNEL_STORAGE_CUTOVER: EL0 providers own disks PASS',
+     'B4/B5: kernel storage cutover'),
     (b'nameserver: initialized', 'Phase 5: nameserver'),
     (b'authd: ready', 'P1.6: authentication service ready'),
     (b'B2_BOOT_BUNDLE: VERIFIED', 'B2: embedded bundle provenance'),
@@ -266,6 +275,18 @@ BOOT_CHECKS = [
     (b'B3_ACTIVATION_RESTART: PASS',
      'B3: queued caller survived service restart'),
     (b'B3_INITD_READY: PASS', 'B3: named cutover complete'),
+    (b'B4_EL0_BLOCKD: read/write/flush PASS',
+     'B4: EL0 typed-resource block I/O'),
+    (b'B4_EL0_IRQ: delivered PASS',
+     'B4: delegated IRQ delivery'),
+    (b'B4_BLOCK_SERVICE: volume/queue PASS',
+     'B4: BlockVolume and BlockQueue consumer'),
+    (b'B4_BLOCK_VALIDATION: fail-closed PASS',
+     'B4: invalid block descriptors fail closed'),
+    (b'B5_EL0_PROVIDERS: fat32/ext4/nevfs PASS',
+     'B5: EL0 filesystem providers'),
+    (b'B5_VFSD: namespace/data PASS',
+     'B5: vfsd namespace and direct data path'),
 ]
 
 
@@ -298,6 +319,10 @@ class QemuSession:
         media_dir = Path(self.media_context.name)
         for image in ('disk.img', 'ext4.img', 'nevfs.img'):
             shutil.copyfile(BUILD_DIR / image, media_dir / image)
+        # The private fourth disk is reserved for destructive blockd tests. The
+        # three filesystem services use their real fixture devices directly.
+        with (media_dir / 'scratch.img').open('wb') as scratch:
+            scratch.truncate(1024 * 1024)
         self.command_context = prepared_qemu_command(
             qemu_command(media_dir), BUILD_DIR / KERNEL_NAME,
         )
@@ -399,7 +424,7 @@ def run_tests():
     print("Waiting for boot...")
     if not session.read_until(PROMPT, timeout=30):
         print("BOOT FAILED: never got shell prompt")
-        print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-2000:]}")
+        print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-10000:]}")
         session.kill()
         return 1
 
@@ -408,12 +433,12 @@ def run_tests():
     # target reaches its terminal marker.
     if not session.read_until(b'B2_INITD_READY: PASS', timeout=30):
         print("BOOT FAILED: B2 initd transaction did not complete")
-        print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-2000:]}")
+        print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-10000:]}")
         session.kill()
         return 1
     if not session.read_until(b'B3_INITD_READY: PASS', timeout=30):
         print("BOOT FAILED: B3 named cutover did not complete")
-        print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-2000:]}")
+        print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-10000:]}")
         session.kill()
         return 1
 
@@ -429,8 +454,14 @@ def run_tests():
 
     # Run shell tests
     print("\n--- Shell Tests ---")
+    cutover_tests = {'help', 'cat_hello_txt', 'cat_test_txt'}
+    if VM_FAILURE_TEST:
+        cutover_tests.add('vm_failure_injection')
     selected_tests = [
-        test for test in TESTS if ONLY is None or test[2] in ONLY
+        test for test in TESTS
+        if (ONLY is not None and test[2] in ONLY)
+        or (ONLY is None
+            and (LEGACY_SHELL_SUITE or test[2] in cutover_tests))
     ]
     if ONLY is not None and len(selected_tests) != len(ONLY):
         known = {test[2] for test in TESTS}

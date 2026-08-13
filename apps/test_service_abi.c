@@ -9,11 +9,12 @@ static int64_t invoke_service_syscall(uint64_t number, uint64_t argument1,
     register uint64_t x4 __asm__("x4") = 0;
     register uint64_t x5 __asm__("x5") = 0;
     register uint64_t x6 __asm__("x6") = deadline;
+    register uint64_t x7 __asm__("x7") = 1;
     register uint64_t x8 __asm__("x8") = number;
     __asm__ volatile("svc #0"
                      : "+r"(x0)
                      : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5),
-                       "r"(x6), "r"(x8)
+                       "r"(x6), "r"(x7), "r"(x8)
                      : "memory");
     return (int64_t)x0;
 }
@@ -26,6 +27,12 @@ void main(void) {
         || invoke_service_syscall(SYS_SERVICE_REPLY, 1, 0)
                != NEVA_STATUS_BAD_HANDLE
         || invoke_service_syscall(SYS_SERVICE_ASYNC_CALL, 1,
+                                  NEVA_DEADLINE_INFINITE)
+               != NEVA_STATUS_BAD_HANDLE
+        || invoke_service_syscall(SYS_SERVICE_CALL_PAIR, 1,
+                                  NEVA_DEADLINE_INFINITE)
+               != NEVA_STATUS_BAD_HANDLE
+        || invoke_service_syscall(SYS_SERVICE_ASYNC_PAIR, 1,
                                   NEVA_DEADLINE_INFINITE)
                != NEVA_STATUS_BAD_HANDLE) {
         neva_println("SERVICE_RUNTIME_TEST: FAIL typed handles");

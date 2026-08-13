@@ -1,6 +1,8 @@
 #include "capability_backend.h"
 
 #include "libneva.h"
+#include "block_service.h"
+#include "filesystem_service.h"
 #include "named.h"
 
 #define INITD_CONTROL_READY 1U
@@ -13,6 +15,13 @@ static int unit_executable_is(const InitManifest* manifest, uint16_t unit,
         && manifest->units[unit].kind == INIT_UNIT_SERVICE
         && init_manifest_string_equals(
                manifest, manifest->units[unit].executable, expected);
+}
+
+static int unit_name_is(const InitManifest* manifest, uint16_t unit,
+                        const char* expected) {
+    return unit < manifest->unit_count
+        && init_manifest_string_equals(
+               manifest, manifest->units[unit].name, expected);
 }
 
 static uint32_t startup_handle(const char* name, uint32_t type) {
@@ -31,7 +40,9 @@ static uint32_t create_domain(uint32_t factory, uint32_t flags) {
         .size = sizeof(limits),
         .flags = flags,
         .max_processes = 1,
-        .max_handles = 31,
+        // Slot zero is invalid; the process table exposes 63 usable tokens.
+        // Driver domains need room for one typed resource set per device.
+        .max_handles = 63,
         .max_reserved_pages = VM_LIMIT_RESERVED_PAGES,
         .max_committed_private_pages = VM_LIMIT_COMMITTED_PRIVATE_PAGES,
         .max_resident_pages = VM_LIMIT_RESIDENT_PAGES,
@@ -88,6 +99,26 @@ static uint32_t mint_remote(uint32_t port, uint64_t interface_id,
                                               : NEVA_INVALID_HANDLE;
 }
 
+static uint32_t mint_remote_v2(uint32_t port, uint32_t object_type,
+                               uint64_t interface_id, uint64_t object_id,
+                               uint32_t methods, uint32_t flags) {
+    NevaRemoteMintV2 mint = {
+        .magic = NEVA_REMOTE_MINT_MAGIC,
+        .version = NEVA_SERVICE_ABI_VERSION,
+        .size = sizeof(mint),
+        .rights = methods,
+        .flags = flags,
+        .object_type = object_type,
+        .interface_id = interface_id,
+        .object_id = object_id,
+    };
+    int64_t result = (int64_t)sys_rpc(
+        port, SERVICE_PORT_RPC_MINT_REMOTE_V2,
+        (uint64_t)(uintptr_t)&mint, sizeof(mint));
+    return result > 0 && result <= UINT32_MAX ? (uint32_t)result
+                                              : NEVA_INVALID_HANDLE;
+}
+
 static InitStatus prepare_control(InitCapabilityBackend* context) {
     uint64_t interface_id = INITD_CONTROL_INTERFACE;
     context->control_port = create_port(
@@ -131,11 +162,13 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
     context->framebuffer = startup_handle("fb0", 0);
     context->input = startup_handle("input0", 0);
     context->net = startup_handle("net0", 0);
+    context->devices = startup_handle(
+        "devices", NEVA_OBJECT_TYPE_DEVICE_CATALOG);
     context->init_domain = startup_handle(
         "domain", NEVA_OBJECT_TYPE_SERVICE_DOMAIN);
     if (!context->factory || !context->bundle || !context->console
         || !context->system || !context->vfs || !context->credential
-        || !context->init_domain) {
+        || !context->devices || !context->init_domain) {
         return INIT_STATUS_BACKEND;
     }
     context->virtual_cookie = 0x80000000U;
@@ -165,25 +198,82 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
     for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
         if (unit_executable_is(manifest, unit, "authd")
             || unit_executable_is(manifest, unit, "compositord")
-            || unit_executable_is(manifest, unit, "tcpipd")) {
-            uint64_t interface_id = NEVA_ACTIVATION_INTERFACE_BASE + unit + 1U;
+            || unit_executable_is(manifest, unit, "tcpipd")
+            || unit_executable_is(manifest, unit, "blockd")
+            || unit_executable_is(manifest, unit, "fsd")
+            || unit_executable_is(manifest, unit, "vfsd")) {
+            int is_blockd = unit_executable_is(manifest, unit, "blockd");
+            int is_fsd = unit_executable_is(manifest, unit, "fsd");
+            int is_vfsd = unit_executable_is(manifest, unit, "vfsd");
+            uint64_t interface_id = is_blockd ? NEVA_BLOCK_VOLUME_INTERFACE_ID
+                : is_fsd ? NEVA_MOUNT_PROVIDER_INTERFACE_ID
+                : is_vfsd ? NEVA_NAMESPACE_INTERFACE_ID
+                : NEVA_ACTIVATION_INTERFACE_BASE + unit + 1U;
             context->activation_port[unit] = create_port(
                 context->factory, interface_id,
                 NEVA_SERVICE_PORT_FLAG_ACTIVATABLE, 8, 8);
-            context->activation_remote[unit] = mint_remote(
-                context->activation_port[unit], interface_id,
-                neva_named_method_mask(SERVICE_ACTIVATION_RPC_RESOLVE),
-                NEVA_REMOTE_FLAG_ALLOW_ASYNC);
+            context->activation_remote[unit] = (is_blockd || is_fsd || is_vfsd)
+                ? mint_remote_v2(
+                      context->activation_port[unit],
+                      is_fsd ? NEVA_OBJECT_TYPE_MOUNT_PROVIDER
+                             : is_vfsd ? NEVA_OBJECT_TYPE_NAMESPACE_VIEW
+                                       : NEVA_OBJECT_TYPE_REMOTE_OBJECT,
+                      interface_id, 1,
+                      is_blockd
+                          ? (1U << (BLOCK_VOLUME_RPC_QUERY - 1U))
+                                | (1U << (BLOCK_VOLUME_RPC_OPEN_QUEUE - 1U))
+                                | (1U << (BLOCK_VOLUME_RPC_FLUSH - 1U))
+                                | (1U << (BLOCK_VOLUME_RPC_DISCARD - 1U))
+                          : is_fsd
+                          ? (1U << (MOUNT_PROVIDER_RPC_QUERY - 1U))
+                                | (1U << (MOUNT_PROVIDER_RPC_OPEN_ROOT - 1U))
+                                | (1U << (MOUNT_PROVIDER_RPC_HEALTH - 1U))
+                                | (1U << (MOUNT_PROVIDER_RPC_FLUSH - 1U))
+                          : (1U << (NAMESPACE_RPC_QUERY - 1U))
+                                | (1U << (NAMESPACE_RPC_RESOLVE - 1U)),
+                      NEVA_REMOTE_FLAG_ALLOW_ASYNC)
+                : mint_remote(
+                      context->activation_port[unit], interface_id,
+                      neva_named_method_mask(SERVICE_ACTIVATION_RPC_RESOLVE),
+                      NEVA_REMOTE_FLAG_ALLOW_ASYNC);
             if (!context->activation_port[unit]
                 || !context->activation_remote[unit]) {
                 return INIT_STATUS_BACKEND;
             }
+            if (is_blockd) {
+                context->block_volume[0] = context->activation_remote[unit];
+                for (uint32_t volume = 1; volume < 4; volume++) {
+                    context->block_volume[volume] = mint_remote_v2(
+                        context->activation_port[unit],
+                        NEVA_OBJECT_TYPE_REMOTE_OBJECT, interface_id,
+                        volume + 1U,
+                        (1U << (BLOCK_VOLUME_RPC_QUERY - 1U))
+                            | (1U << (BLOCK_VOLUME_RPC_OPEN_QUEUE - 1U))
+                            | (1U << (BLOCK_VOLUME_RPC_FLUSH - 1U))
+                            | (1U << (BLOCK_VOLUME_RPC_DISCARD - 1U)),
+                        NEVA_REMOTE_FLAG_ALLOW_ASYNC);
+                    if (!context->block_volume[volume]) {
+                        return INIT_STATUS_BACKEND;
+                    }
+                }
+            }
         }
     }
+    // The administrator catalog view is a port-side policy surface; no normal
+    // unit receives its client remote. Drop that unused client capability while
+    // retaining the stable port delegated to named.
+    (void)sys_handle_close(
+        context->catalog_remote[NEVA_NAMED_VIEW_ADMIN - 1U]);
+    context->catalog_remote[NEVA_NAMED_VIEW_ADMIN - 1U] = 0;
     InitStatus status = prepare_control(context);
     if (status == INIT_STATUS_OK) {
         (void)sys_handle_close(context->control_port);
         context->control_port = 0;
+        // The control binding retains the init domain reference. Keeping the
+        // bootstrap handle as well consumes a scarce per-process slot without
+        // contributing authority needed after initialization.
+        (void)sys_handle_close(context->init_domain);
+        context->init_domain = 0;
     }
     return status;
 }
@@ -215,6 +305,59 @@ static int provider_handle(InitCapabilityBackend* context,
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "bootstrap.net0")) {
         *handle = context->net;
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "bootstrap.devices")) {
+        *handle = context->devices;
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "blockd.volume")) {
+        *handle = NEVA_INVALID_HANDLE;
+        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
+            if (unit_executable_is(manifest, unit, "blockd")) {
+                *handle = context->activation_remote[unit];
+                break;
+            }
+        }
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "blockd.fat32")) {
+        *handle = context->block_volume[1];
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "blockd.ext4")) {
+        *handle = context->block_volume[2];
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "blockd.nevfs")) {
+        *handle = context->block_volume[3];
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "fsd.fat32")) {
+        *handle = NEVA_INVALID_HANDLE;
+        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
+            if (unit_name_is(manifest, unit, "fat32fs.service")) {
+                *handle = context->activation_remote[unit];
+            }
+        }
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "fsd.ext4")) {
+        *handle = NEVA_INVALID_HANDLE;
+        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
+            if (unit_name_is(manifest, unit, "ext4fs.service")) {
+                *handle = context->activation_remote[unit];
+            }
+        }
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "fsd.nevfs")) {
+        *handle = NEVA_INVALID_HANDLE;
+        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
+            if (unit_name_is(manifest, unit, "nevfsfs.service")) {
+                *handle = context->activation_remote[unit];
+            }
+        }
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "vfsd.namespace")) {
+        *handle = NEVA_INVALID_HANDLE;
+        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
+            if (unit_name_is(manifest, unit, "vfsd.service")) {
+                *handle = context->activation_remote[unit];
+            }
+        }
     } else {
         return -1;
     }
@@ -269,12 +412,18 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
     int64_t executable = (int64_t)sys_rpc(
         context->bundle, BOOT_BUNDLE_RPC_OPEN_EXECUTABLE,
         (uint64_t)(uintptr_t)executable_name, definition->executable.length);
-    if (executable <= 0 || executable > UINT32_MAX) return INIT_STATUS_BACKEND;
+    if (executable <= 0 || executable > UINT32_MAX) {
+        neva_print("initd: executable open failed unit=");
+        neva_println(executable_name);
+        return INIT_STATUS_BACKEND;
+    }
 
     uint32_t flags = (definition->flags & INITD_UNIT_FLAG_CRITICAL)
         ? NEVA_DOMAIN_FLAG_CRITICAL : 0;
     uint32_t domain = create_domain(context->factory, flags);
     if (!domain) {
+        neva_print("initd: domain create failed unit=");
+        neva_println(executable_name);
         (void)sys_handle_close((uint32_t)executable);
         return INIT_STATUS_BACKEND;
     }
@@ -424,6 +573,11 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
     int64_t process = sys_factory_spawn(context->factory, blob, spec->total_size);
     (void)sys_handle_close((uint32_t)executable);
     if (process <= 0 || process > UINT32_MAX) {
+        neva_print("initd: spawn failed unit=");
+        neva_print(executable_name);
+        neva_print(" status=");
+        neva_print_int((uint64_t)process);
+        neva_putc('\n');
         (void)sys_handle_close(domain);
         return INIT_STATUS_BACKEND;
     }
@@ -454,6 +608,8 @@ spawned_fail:
     return INIT_STATUS_BACKEND;
 
 fail:
+    neva_print("initd: binding failed unit=");
+    neva_println(executable_name);
     (void)sys_handle_close((uint32_t)executable);
     (void)sys_handle_close(domain);
     return INIT_STATUS_BACKEND;

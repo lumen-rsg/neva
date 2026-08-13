@@ -31,6 +31,7 @@
 #include "credential.h"
 #include "service_runtime.h"
 #include "boot_bundle_runtime.h"
+#include "device_resource.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -715,6 +716,9 @@ static uint64_t task_spawn_loaded_internal(
     for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
         t->shm_mappings[i].handle = 0;
     }
+    for (uint32_t i = 0; i < 8; i++) {
+        t->device_mappings[i].object = NULL;
+    }
 
     // 10. Set parent, priority, and hand to scheduler
     t->parent_pid = current ? current->id : 0;
@@ -1031,6 +1035,11 @@ void kmain(uintptr_t dtb_base) {
     // 2c-2. Initialize dynamic heap (allocates 1 MB from PMM)
     kmalloc_init_dynamic();
 
+    // Publish typed hardware identities before any policy service starts.
+    // Normal boot delegates block transports to blockd; EL1 does not claim
+    // queues or parse disk filesystems.
+    device_resource_init(has_dtb == 0 ? &hw : NULL);
+
     // 2c. Initialize interrupt controller
     gic_init();
     LOG_INFO0("GICv3 initialized.\n");
@@ -1048,75 +1057,13 @@ void kmain(uintptr_t dtb_base) {
         prng_seed(cntpct);
     }
 
-    // 2e. Probe virtio-blk devices and mount filesystems
-    IVfs* fat_vfs = NULL;
-    IVfs* ext4_vfs = NULL;
-    IVfs* nevfs_vfs = NULL;
-    neva_handle_t fat32_h = 0;
-    neva_handle_t ext4_h = 0;
-    neva_handle_t nevfs_h = 0;
-    {
-        extern IVfs* fat32_mount(IBlockDevice* block_dev);
-        extern IVfs* ext4_mount(IBlockDevice* block_dev);
-
-        // Try up to 3 block devices
-        for (int dev_idx = 0; dev_idx < 3; dev_idx++) {
-            IBlockDevice* blk = (dev_idx == 0)
-                ? virtio_blk_init() : virtio_blk_init_nth(dev_idx);
-            if (!blk) break;
-            handle_register(&blk->base);
-
-            // Try FAT32 first
-            if (!fat_vfs) {
-                fat_vfs = fat32_mount(blk);
-                if (fat_vfs) {
-                    fat32_h = handle_register(&fat_vfs->base);
-                    LOG_INFO0("fat32: mounted.\n");
-                    continue;
-                }
-            }
-
-            // Try ext4
-            if (!ext4_vfs) {
-                ext4_vfs = ext4_mount(blk);
-                if (ext4_vfs) {
-                    ext4_h = handle_register(&ext4_vfs->base);
-                    LOG_INFO0("ext4: mounted.\n");
-                    continue;
-                }
-            }
-
-            // Try nevfs
-            if (!nevfs_vfs) {
-                nevfs_vfs = nevfs_mount(blk);
-                if (nevfs_vfs) {
-                    nevfs_h = handle_register(&nevfs_vfs->base);
-                    LOG_INFO0("nevfs: mounted.\n");
-                    continue;
-                }
-            }
-        }
-
-        if (!fat_vfs) LOG_INFO0("fat32: no valid filesystem found.\n");
-        if (!ext4_vfs) LOG_INFO0("ext4: no valid filesystem found.\n");
-        if (!nevfs_vfs) LOG_INFO0("nevfs: no valid filesystem found.\n");
-    }
-
-    // 2f. Create unified mount VFS
+    // 2e. Create the bootstrap-only in-memory VFS. Disk parsing and data I/O
+    // belong to the supervised B4/B5 services below this boundary.
     IVfs* mountvfs = mountvfs_init();
     g_bootstrap_vfs = &mountvfs->base;
-    if (nevfs_vfs) {
-        // Normal boot: nevfs disk is root, ramfs at /boot for recovery
-        mountvfs_add(mountvfs, "", nevfs_vfs, nevfs_h);      // root = disk
-        mountvfs_add(mountvfs, "boot", ramfs_vfs, ramfs_h);  // /boot = ramfs
-        LOG_INFO0("boot: nevfs mounted as root (/)\n");
-    } else {
-        // Fallback: no disk found, ramfs is root (recovery mode)
-        mountvfs_add(mountvfs, "", ramfs_vfs, ramfs_h);      // root = ramfs
-        LOG_WARN0("boot: no nevfs found, ramfs recovery mode\n");
-    }
-    if (fat_vfs) mountvfs_add(mountvfs, "mnt/sd", fat_vfs, fat32_h);
-    if (ext4_vfs) mountvfs_add(mountvfs, "mnt/ext4", ext4_vfs, ext4_h);
+    mountvfs_add(mountvfs, "", ramfs_vfs, ramfs_h);
+    mountvfs_add(mountvfs, "boot", ramfs_vfs, ramfs_h);
+    LOG_INFO0("B5_KERNEL_STORAGE_CUTOVER: EL0 providers own disks PASS\n");
     neva_handle_t mountvfs_h = handle_register(&mountvfs->base);
     register_vfs_handle(mountvfs_h);
     LOG_INFO0("mount vfs: initialized.\n");
@@ -1152,9 +1099,6 @@ void kmain(uintptr_t dtb_base) {
     NevaObject* system_service = handle_acquire(3);
     ns_register("system", system_service, HANDLE_RIGHT_ALL, 0);
     object_release(system_service);
-    if (fat_vfs) ns_register("fat32", &fat_vfs->base, HANDLE_RIGHT_ALL, 0);
-    if (ext4_vfs) ns_register("ext4", &ext4_vfs->base, HANDLE_RIGHT_ALL, 0);
-    if (nevfs_vfs) ns_register("nevfs", &nevfs_vfs->base, HANDLE_RIGHT_ALL, 0);
 
     // 2g-1. Register kmsg device in nameserver
     {

@@ -310,8 +310,12 @@ int dtb_parse_sized(uintptr_t dtb_base, size_t available, DtbInfo* info) {
                     info->virtio_mmio_count++;
                 } else if (string_equals(property_name, property_name_length,
                                          "interrupts")) {
-                    if (property_length >= 4 && info->virtio_spi_base == 0) {
-                        info->virtio_spi_base = be32(data) + 32;
+                    // GIC interrupt specifiers are <type, number, flags>.
+                    // The first cell is zero for an SPI; the SPI-relative
+                    // number is the second cell and architectural INTIDs add 32.
+                    if (property_length >= 12 && be32(data) == 0
+                        && info->virtio_spi_base == 0) {
+                        info->virtio_spi_base = be32(data + 4) + 32;
                     }
                 }
             } else if (node_name_matches(node, "memory")

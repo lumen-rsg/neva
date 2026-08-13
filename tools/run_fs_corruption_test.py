@@ -12,7 +12,7 @@ import tempfile
 import time
 
 
-def qemu_command(args, disk, ext4, nevfs):
+def qemu_command(args, scratch, disk, ext4, nevfs):
     return [
         'qemu-system-aarch64',
         '-M', 'virt,gic-version=3',
@@ -20,6 +20,8 @@ def qemu_command(args, disk, ext4, nevfs):
         '-smp', '1',
         '-nographic',
         '-kernel', str(args.kernel),
+        '-drive', f'file={scratch},format=raw,if=none,id=hd3',
+        '-device', 'virtio-blk-device,drive=hd3',
         '-drive', f'file={disk},format=raw,if=none,id=hd0',
         '-device', 'virtio-blk-device,drive=hd0',
         '-drive', f'file={ext4},format=raw,if=none,id=hd1',
@@ -29,9 +31,9 @@ def qemu_command(args, disk, ext4, nevfs):
     ]
 
 
-def boot_until(args, disk, ext4, nevfs, marker):
+def boot_until(args, scratch, disk, ext4, nevfs, marker):
     process = subprocess.Popen(
-        qemu_command(args, disk, ext4, nevfs),
+        qemu_command(args, scratch, disk, ext4, nevfs),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -73,17 +75,20 @@ def main():
     cases = [
         ('fat32-oversized-geometry', 'disk', 32,
          lambda value: value + 0x100000,
-         b'fat32: no valid filesystem found.'),
+         b'B5_FSD: FAIL parse kind=1'),
         ('ext4-unsupported-incompat', 'ext4', 1024 + 96,
          lambda value: value | 0x80,
-         b'ext4: no valid filesystem found.'),
+         b'B5_FSD: FAIL parse kind=2'),
         ('nevfs-free-count-mismatch', 'nevfs', 4096 + 20,
          lambda value: value + 1,
-         b'nevfs: no valid filesystem found.'),
+         b'B5_FSD: FAIL parse kind=3'),
     ]
 
     with tempfile.TemporaryDirectory(prefix='neva-fs-corrupt-') as temp_name:
         temp = Path(temp_name)
+        scratch = temp / 'scratch.img'
+        with scratch.open('wb') as image:
+            image.truncate(1024 * 1024)
         for name, target, offset, transform, marker in cases:
             images = {
                 'disk': temp / f'{name}-fat.img',
@@ -95,7 +100,8 @@ def main():
             shutil.copyfile(args.nevfs, images['nevfs'])
             patch_u32(images[target], offset, transform)
             passed, output = boot_until(
-                args, images['disk'], images['ext4'], images['nevfs'], marker)
+                args, scratch, images['disk'], images['ext4'], images['nevfs'],
+                marker)
             if not passed:
                 print(f'{name}: FAIL')
                 print(output.decode('utf-8', errors='replace')[-3000:])

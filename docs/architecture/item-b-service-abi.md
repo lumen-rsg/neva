@@ -66,6 +66,9 @@ storage or a PID.
 | 52 | `SYS_SERVICE_REPLY` | complete one received invocation |
 | 53 | `SYS_SERVICE_ASYNC_CALL` | submit a nonblocking remote call |
 | 54 | `SYS_SERVICE_WAIT` | collect one asynchronous completion |
+| 55 | `SYS_HANDLE_DUP` | duplicate and attenuate a process-local capability |
+| 56 | `SYS_SERVICE_CALL_PAIR` | synchronous call transferring two capabilities |
+| 57 | `SYS_SERVICE_ASYNC_PAIR` | nonblocking call transferring two capabilities |
 
 The legacy endpoint syscalls retain their existing values and behavior. New
 service objects never silently fall back to raw PID endpoints.
@@ -341,6 +344,15 @@ in user-provided generation fields.
 | `x5` | payload length, zero for scalar-only calls |
 | `x6` | absolute monotonic deadline |
 
+`SYS_SERVICE_CALL_PAIR` and `SYS_SERVICE_ASYNC_PAIR` are the append-only v1
+extension for a frozen method that owns two capabilities. They use the same
+register layout and place a required, distinct second transferred handle in
+`x7`. A pair is admitted atomically: both handles require `TRANSFER`, both object
+references and all call charges are pinned before queue publication, and either
+both caller handles move or neither moves. Supplying zero, an out-of-range token,
+or the same token twice returns `INVALID_ARGUMENT` or `BAD_HANDLE` without
+consuming either handle.
+
 Payload length is at most 4,096 bytes. The kernel copies or pins the complete
 payload before admission and never exposes the caller's raw pointer to the server.
 The transferred handle requires `TRANSFER`; ownership changes only when the call
@@ -349,10 +361,11 @@ reply handle in `x1`. Async call returns a slot 0 through 3.
 
 `SYS_SERVICE_RECV` uses `x0=binding`, `x1=absolute deadline`. It returns status in
 `x0`, invocation ID in `x1`, method in `x2`, scalar/payload metadata in `x3-x5`,
-and an optional borrowed handle in `x6`. Invocation IDs are binding-generation
-qualified and cannot alias after wrap or rebind. `x7` returns the immutable
-caller PID as authenticated routing metadata; it does not grant process
-authority.
+and optional borrowed handles in `x6` and `x8`. A one-handle call returns zero in
+`x8`. Invocation IDs are binding-generation qualified and cannot alias after wrap
+or rebind. `x7` returns the immutable caller PID as authenticated routing
+metadata; it does not grant process authority. Both borrows end together on
+reply, timeout, cancellation, caller death, server death, or binding retirement.
 
 `SYS_SERVICE_REPLY` uses `x0=binding`, `x1=invocation ID`, `x2=result`, and
 `x3=optional reply handle`. Exactly one reply commits. Wrong binding, generation,

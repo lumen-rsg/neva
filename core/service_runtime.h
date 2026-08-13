@@ -22,7 +22,8 @@ void service_domain_release_handles(NevaThread* thread, uint32_t count);
 
 // Stable-port syscalls. A return value of one means the caller was blocked and
 // the trap handler must switch; zero means frame->x[0...] already holds output.
-int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous);
+int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
+                         int paired_transfer);
 int service_syscall_recv(TrapFrame* frame, NevaThread* server);
 int service_syscall_reply(TrapFrame* frame, NevaThread* server);
 int service_syscall_wait(TrapFrame* frame, NevaThread* caller);

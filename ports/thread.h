@@ -149,6 +149,15 @@ typedef struct NevaThread {
     // Shared memory mapping tracking
     ShmMapping shm_mappings[SHM_MAX_MAPPINGS]; // Active SHM mappings
 
+    // Typed MMIO/DMA views. The object reference in each live slot owns the
+    // physical resource until explicit unmap, exec, or process teardown.
+    struct {
+        NevaObject* object;
+        uintptr_t vaddr;
+        uint32_t page_count;
+        uint64_t owner_id;
+    } device_mappings[8];
+
     // Scheduler-owned lifecycle metadata. Access only through scheduler APIs
     // or while holding the scheduler lock.
     uint32_t running_cpu;
@@ -163,7 +172,7 @@ typedef struct NevaThread {
     struct NevaServiceDomain* service_domain;
     void* service_binding;
     uint64_t service_invocation_id;
-    neva_handle_t service_borrowed_handle;
+    neva_handle_t service_borrowed_handles[NEVA_SERVICE_TRANSFER_MAX];
 } NevaThread;
 
 // Scheduler Contract

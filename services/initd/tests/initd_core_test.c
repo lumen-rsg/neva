@@ -103,8 +103,8 @@ static int test_manifest_and_transaction(size_t size) {
     failed += expect(init_manifest_parse(g_bytes, size, &g_manifest)
                          == INIT_STATUS_OK,
                      "compiled manifest parses");
-    failed += expect(g_manifest.unit_count == 11 && g_manifest.edge_count == 46
-                         && g_manifest.capability_count == 12
+    failed += expect(g_manifest.unit_count == 18 && g_manifest.edge_count == 82
+                         && g_manifest.capability_count == 21
                          && g_manifest.fs_rule_count == 4,
                      "manifest record counts");
 
@@ -113,6 +113,15 @@ static int test_manifest_and_transaction(size_t size) {
         &g_manifest, "compositor.endpoint");
     int auth_endpoint = init_manifest_find_unit(&g_manifest, "auth.endpoint");
     int auth = init_manifest_find_unit(&g_manifest, "auth.service");
+    int blockd = init_manifest_find_unit(&g_manifest, "blockd.service");
+    int block_client = init_manifest_find_unit(
+        &g_manifest, "block-client.service");
+    int fat32fs = init_manifest_find_unit(&g_manifest, "fat32fs.service");
+    int ext4fs = init_manifest_find_unit(&g_manifest, "ext4fs.service");
+    int nevfsfs = init_manifest_find_unit(&g_manifest, "nevfsfs.service");
+    int vfsd = init_manifest_find_unit(&g_manifest, "vfsd.service");
+    int vfs_client = init_manifest_find_unit(
+        &g_manifest, "vfs-client.service");
     int provision = init_manifest_find_unit(&g_manifest, "provision.service");
     int named = init_manifest_find_unit(&g_manifest, "named.service");
     int root_mount = init_manifest_find_unit(&g_manifest, "root.mount");
@@ -122,7 +131,9 @@ static int test_manifest_and_transaction(size_t size) {
     int tcpip = init_manifest_find_unit(&g_manifest, "tcpip.service");
     int target = init_manifest_find_unit(&g_manifest, "default.target");
     failed += expect(compositor >= 0 && compositor_endpoint >= 0
-                         && auth_endpoint >= 0 && auth >= 0
+                         && auth_endpoint >= 0 && auth >= 0 && blockd >= 0
+                         && block_client >= 0 && fat32fs >= 0 && ext4fs >= 0
+                         && nevfsfs >= 0 && vfsd >= 0 && vfs_client >= 0
                          && provision >= 0 && root_mount >= 0
                          && shell >= 0 && named >= 0 && tcpip_endpoint >= 0
                          && tcpip >= 0 && target >= 0,
@@ -137,7 +148,7 @@ static int test_manifest_and_transaction(size_t size) {
                          &g_manifest, "default.target", &transaction)
                          == INIT_STATUS_OK,
                      "default transaction plans");
-    failed += expect(transaction.job_count == 11,
+    failed += expect(transaction.job_count == 18,
                      "transaction order is deterministic");
     failed += expect(transaction_level(&transaction, auth_endpoint) == 0
                          && transaction_level(&transaction,
@@ -145,12 +156,19 @@ static int test_manifest_and_transaction(size_t size) {
                          && transaction_level(&transaction, tcpip_endpoint) == 0
                          && transaction_level(&transaction, root_mount) == 0
                          && transaction_level(&transaction, provision) == 1
+                         && transaction_level(&transaction, blockd) == 3
+                         && transaction_level(&transaction, block_client) == 4
+                         && transaction_level(&transaction, fat32fs) == 4
+                         && transaction_level(&transaction, ext4fs) == 4
+                         && transaction_level(&transaction, nevfsfs) == 4
+                         && transaction_level(&transaction, vfsd) == 5
+                         && transaction_level(&transaction, vfs_client) == 6
                          && transaction_level(&transaction, named) == 1
                          && transaction_level(&transaction, auth) == 2
                          && transaction_level(&transaction, compositor) == 2
                          && transaction_level(&transaction, tcpip) == 2
                          && transaction_level(&transaction, shell) == 3
-                         && transaction_level(&transaction, target) == 4,
+                         && transaction_level(&transaction, target) == 7,
                      "transaction readiness levels");
 
     for (size_t index = 0; index < size; index++) g_corrupt[index] = g_bytes[index];
@@ -198,6 +216,15 @@ static int test_supervisor(void) {
     int failed = 0;
     int compositor = init_manifest_find_unit(&g_manifest, "compositor.service");
     int auth = init_manifest_find_unit(&g_manifest, "auth.service");
+    int blockd = init_manifest_find_unit(&g_manifest, "blockd.service");
+    int block_client = init_manifest_find_unit(
+        &g_manifest, "block-client.service");
+    int fat32fs = init_manifest_find_unit(&g_manifest, "fat32fs.service");
+    int ext4fs = init_manifest_find_unit(&g_manifest, "ext4fs.service");
+    int nevfsfs = init_manifest_find_unit(&g_manifest, "nevfsfs.service");
+    int vfsd = init_manifest_find_unit(&g_manifest, "vfsd.service");
+    int vfs_client = init_manifest_find_unit(
+        &g_manifest, "vfs-client.service");
     int provision = init_manifest_find_unit(&g_manifest, "provision.service");
     int named = init_manifest_find_unit(&g_manifest, "named.service");
     int tcpip = init_manifest_find_unit(&g_manifest, "tcpip.service");
@@ -222,6 +249,7 @@ static int test_supervisor(void) {
     failed += expect(supervisor.units[named].state == INIT_STATE_STARTING
                          && supervisor.units[compositor].state == INIT_STATE_QUEUED
                          && supervisor.units[provision].state == INIT_STATE_STARTING
+                         && supervisor.units[blockd].state == INIT_STATE_QUEUED
                          && supervisor.units[auth].state == INIT_STATE_QUEUED
                          && supervisor.units[shell].state == INIT_STATE_QUEUED
                          && supervisor.units[target].state == INIT_STATE_QUEUED
@@ -246,6 +274,10 @@ static int test_supervisor(void) {
                          && supervisor.units[auth].state == INIT_STATE_STARTING,
                      "provision readiness advances auth");
 
+    failed += expect(supervisor.units[block_client].state == INIT_STATE_QUEUED
+                         && fake.start_calls[block_client] == 0,
+                     "block client also waits for authenticated services");
+
     uint32_t first_generation = supervisor.units[compositor].generation;
     failed += expect(init_supervisor_notify_ready(
                          &supervisor, (uint16_t)compositor,
@@ -266,9 +298,49 @@ static int test_supervisor(void) {
     failed += expect(init_supervisor_notify_ready(
                          &supervisor, (uint16_t)auth,
                          auth_generation, 12) == INIT_STATUS_OK
+                         && supervisor.units[blockd].state
+                                == INIT_STATE_STARTING
+                         && supervisor.units[target].state == INIT_STATE_QUEUED,
+                     "auth readiness advances the block stack");
+    uint32_t blockd_generation = supervisor.units[blockd].generation;
+    failed += expect(init_supervisor_notify_ready(
+                         &supervisor, (uint16_t)blockd,
+                         blockd_generation, 13) == INIT_STATUS_OK
+                         && supervisor.units[block_client].state
+                                == INIT_STATE_READY
+                         && fake.start_calls[block_client] == 1
+                         && supervisor.units[fat32fs].state
+                                == INIT_STATE_STARTING
+                         && supervisor.units[ext4fs].state
+                                == INIT_STATE_STARTING
+                         && supervisor.units[nevfsfs].state
+                                == INIT_STATE_STARTING
+                         && supervisor.units[target].state == INIT_STATE_QUEUED,
+                     "blockd readiness advances filesystem providers");
+    failed += expect(init_supervisor_notify_ready(
+                         &supervisor, (uint16_t)fat32fs,
+                         supervisor.units[fat32fs].generation, 14)
+                             == INIT_STATUS_OK
+                         && init_supervisor_notify_ready(
+                                &supervisor, (uint16_t)ext4fs,
+                                supervisor.units[ext4fs].generation, 14)
+                                == INIT_STATUS_OK
+                         && init_supervisor_notify_ready(
+                                &supervisor, (uint16_t)nevfsfs,
+                                supervisor.units[nevfsfs].generation, 14)
+                                == INIT_STATUS_OK
+                         && supervisor.units[vfsd].state
+                                == INIT_STATE_STARTING,
+                     "provider readiness advances vfsd");
+    failed += expect(init_supervisor_notify_ready(
+                         &supervisor, (uint16_t)vfsd,
+                         supervisor.units[vfsd].generation, 15)
+                             == INIT_STATUS_OK
+                         && supervisor.units[vfs_client].state
+                                == INIT_STATE_READY
                          && supervisor.units[target].state == INIT_STATE_READY
                          && !supervisor.transaction_active,
-                     "auth readiness completes default target");
+                     "vfsd readiness completes default target");
 
     failed += expect(init_supervisor_notify_watchdog(
                          &supervisor, (uint16_t)compositor,
@@ -347,10 +419,17 @@ static int test_supervisor(void) {
                          "expected shutdown signal is accepted as success");
     }
     failed += expect(!supervisor.shutdown_active
-                         && fake.stop_order_count == shutdown_stop_base + 6U
+                         && fake.stop_order_count == shutdown_stop_base + 13U
                          && fake.stop_calls[shell] > 0
                          && fake.stop_calls[auth] > 0
                          && fake.stop_calls[provision] > 0
+                         && fake.stop_calls[blockd] > 0
+                         && fake.stop_calls[block_client] > 0
+                         && fake.stop_calls[fat32fs] > 0
+                         && fake.stop_calls[ext4fs] > 0
+                         && fake.stop_calls[nevfsfs] > 0
+                         && fake.stop_calls[vfsd] > 0
+                         && fake.stop_calls[vfs_client] > 0
                          && fake.stop_calls[compositor] > 0
                          && fake.stop_calls[named] > 0
                          && fake.stop_calls[tcpip] > 0,

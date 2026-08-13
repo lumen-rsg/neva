@@ -64,7 +64,7 @@ static int verify_bundle_object(void) {
         (uint64_t)(uintptr_t)&info, sizeof(info));
     if (status != NEVA_STATUS_OK || info.magic != NEVA_BOOT_INFO_MAGIC
         || info.version != NEVA_SERVICE_ABI_VERSION || info.size != sizeof(info)
-        || info.flags != 0 || info.artifact_count != 9 || info.bundle_id == 0
+        || info.flags != 0 || info.artifact_count != 14 || info.bundle_id == 0
         || info.rollback_index != 0) {
         return -1;
     }

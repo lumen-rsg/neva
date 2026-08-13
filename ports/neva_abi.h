@@ -86,6 +86,10 @@ typedef enum {
 #define SYS_SERVICE_ASYNC_CALL    53
 #define SYS_SERVICE_WAIT          54
 #define SYS_HANDLE_DUP            55
+#define SYS_SERVICE_CALL_PAIR     56
+#define SYS_SERVICE_ASYNC_PAIR    57
+
+#define NEVA_SERVICE_TRANSFER_MAX 2U
 
 #define NEVA_INVALID_HANDLE 0U
 
@@ -213,6 +217,8 @@ _Static_assert(SYS_MMAP == 42 && SYS_HANDLE_SET_FLAGS == 49,
 _Static_assert(SYS_SERVICE_CALL == 50 && SYS_SERVICE_WAIT == 54,
                "Item B syscall allocation changed");
 _Static_assert(SYS_HANDLE_DUP == 55, "Item B3 syscall allocation changed");
+_Static_assert(SYS_SERVICE_CALL_PAIR == 56 && SYS_SERVICE_ASYNC_PAIR == 57,
+               "Item B4 paired-transfer syscall allocation changed");
 _Static_assert(NEVA_STATUS_FAULT == -18 && NEVA_STATUS_LIMIT_REACHED == -22,
                "NevaStatus allocation changed");
 _Static_assert(HANDLE_FLAGS_MASK == 1U, "handle flags allocation changed");

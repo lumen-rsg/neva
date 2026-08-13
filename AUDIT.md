@@ -620,9 +620,35 @@ Progress:
   recovery reach their sealed markers; canonical full QEMU regression passes
   66/69/73 checks at 1/4/8 vCPUs plus a second consecutive clean 73-check
   8-vCPU run; and two isolated builds match across 99 artifacts.
+- B4/B5 joint runtime progress landed on 2026-08-13. Production now constructs
+  typed DeviceCatalog/Device/IRQ/MMIO/DMA objects and delegates all QEMU block
+  transports to supervised EL0 `blockd`; EL1 no longer claims a VirtIO block
+  queue or parses FAT32, ext4, or NevFS media during normal boot. Blockd uses
+  event-delivered IRQs and kernel-allocated no-IOMMU DMA memory, publishes stable
+  BlockVolume identities and bounded shared-memory queues, validates immutable
+  rings plus descriptor identities/ranges, and demonstrates destructive private
+  read/write/FUA/flush with restoration. FAT32, ext4, and NevFS providers read
+  their actual devices through blockd, publish typed MountProvider/Directory/File
+  capabilities, and vfsd resolves a typed three-mount namespace while remaining
+  outside the client/provider data path. Corrupt FAT32 geometry, unsupported ext4
+  incompatibility bits, and inconsistent NevFS free counts fail before readiness.
+  The strict build and all 25 host tests pass; all eight sanitizer fuzz domains
+  pass; two isolated builds match across 104 artifacts; the focused
+  current-boundary QEMU gate passes 27/30/34 checks at 1/4/8 vCPUs plus a second
+  clean 34-check 8-vCPU run; and the three EL0 corruption cases pass. This is
+  durable implementation evidence, but it does not close B4 or B5.
+- B4 remains open on reset/removal and driver/caller-death race injection, exact
+  allocation-failure accounting across typed resource publication, and explicit
+  durable recovery/flush-order evidence. B5 remains open on general traversal,
+  permissions, mutations and rename/link rules, journal/restart recovery,
+  synthetic providers, executable capabilities, and PagerFile. The default QEMU
+  suite now runs only immutable bootstrap commands after disk cutover; the old
+  pathname-spawn suite remains available with `--legacy-shell-suite` and is not
+  closure evidence while its B6 migration is unfinished.
 
-Item B remains open. Its B6 acceptance gate provides the EL0 filesystem/pager
-entry boundary required by Item C C6.
+Item B remains open. B4/B5 still have the failure and writable-filesystem gates
+above; B6 then provides the enforced filesystem/pager entry boundary required by
+Item C C6.
 
 ### [ ] C. Complete virtual memory and process primitives
 

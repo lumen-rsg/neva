@@ -11,7 +11,7 @@
 typedef uint32_t neva_handle_t;
 
 // Per-process handle table size
-#define PROCESS_MAX_HANDLES 32
+#define PROCESS_MAX_HANDLES 64
 
 // Per-process handle table entry
 typedef struct {

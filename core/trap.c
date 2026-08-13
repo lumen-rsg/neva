@@ -27,6 +27,7 @@
 #include "vm_fault.h"
 #include "event.h"
 #include "service_runtime.h"
+#include "device_resource.h"
 
 #define SYSCALL_BINARY_NAME_MAX 64
 #define SYSCALL_SERVICE_NAME_MAX 32
@@ -983,6 +984,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 // address space is still active, then switch TTBR0 before
                 // reclaiming any of its page-table pages.
                 shm_unmap_all(current);
+                device_resource_unmap_all(current);
                 ipc_buffer_cleanup_thread(current);
 
                 current->brk_floor = elf_result.brk_base;
@@ -1766,13 +1768,23 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         }
 
         case SYS_SERVICE_CALL:
-            if (service_syscall_call(frame, scheduler_current_thread(), 0)) {
+            if (service_syscall_call(frame, scheduler_current_thread(), 0, 0)) {
                 return scheduler_switch((uint64_t)frame);
             }
             break;
 
         case SYS_SERVICE_ASYNC_CALL:
-            (void)service_syscall_call(frame, scheduler_current_thread(), 1);
+            (void)service_syscall_call(frame, scheduler_current_thread(), 1, 0);
+            break;
+
+        case SYS_SERVICE_CALL_PAIR:
+            if (service_syscall_call(frame, scheduler_current_thread(), 0, 1)) {
+                return scheduler_switch((uint64_t)frame);
+            }
+            break;
+
+        case SYS_SERVICE_ASYNC_PAIR:
+            (void)service_syscall_call(frame, scheduler_current_thread(), 1, 1);
             break;
 
         case SYS_SERVICE_RECV:
@@ -1809,6 +1821,11 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             int translation_access_or_permission = (fault_status >= 0x04U
                                                      && fault_status <= 0x0FU);
             if (translation_access_or_permission) {
+                if (exception_class == 0x24
+                    && device_resource_handle_mmio_fault(
+                        current, frame, (uintptr_t)far, esr)) {
+                    return (uint64_t)frame;
+                }
                 VmAccessType access = exception_class == 0x20
                     ? VM_ACCESS_EXECUTE
                     : ((esr & (1ULL << 6)) != 0

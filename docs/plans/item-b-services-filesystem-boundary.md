@@ -897,18 +897,31 @@ isolated builds match across 99 artifacts.
 
 ### B4: IRQ/MMIO/DMA delegation and EL0 block driver
 
-Contract progress: `docs/architecture/item-b-device-block-abi.md` and the shared
+Status: runtime path implemented 2026-08-13; acceptance gate open.
+
+`core/device_resource.c` now constructs the typed catalog and Device/IRQ/MMIO/DMA
+objects. Supervised `blockd` owns the real QEMU transports, requires delegated
+event IRQ completion, uses kernel-allocated no-IOMMU DMA memory, and exports
+bounded BlockVolume/BlockQueue objects. Normal boot no longer probes VirtIO block
+queues in EL1. The real FAT32/ext4/NevFS provider reads and a destructive private
+read/write/FUA/flush consumer traverse this path; invalid IDs and ranges complete
+`INVALID` without device I/O.
+
+The contract in `docs/architecture/item-b-device-block-abi.md` and the shared
 `ports/device_abi.h` / `ports/block_service.h` headers freeze object/interface
 allocations, exact records, resource ceilings, IRQ generations, MMIO mapping,
 no-IOMMU bounce-buffer behavior, DMA ownership, block-ring memory ordering,
 flush/barrier semantics, reset/restart handling, rollback, and failure gates.
-No production object or EL0 block path exists yet; this is not B4 closure.
 
 Contract evidence on 2026-08-11: the strict cross-build and all 22 host tests
 pass, including exact ABI layout assertions; all five sanitizer fuzz domains
 pass; QEMU regression passes 57/60/64 checks at 1/4/8 vCPUs; and two isolated
 builds match across 92 shipped artifacts. These runs establish contract stability
 and regression safety, not resource-object or EL0 block-driver behavior.
+
+Remaining closure work is the reset/removal and driver/caller-death race matrix,
+allocation-failure accounting for every resource publication, and explicit
+durable recovery/flush ordering. Those omissions keep B4 open.
 
 1. Implement the typed hardware-resource objects and a read-only device catalog
    from validated DTB/platform discovery.
@@ -927,6 +940,16 @@ I/O, driver death, caller death, and device removal fail closed. Real read/write
 flush transactions pass through the EL0 driver on 1/4/8-vCPU QEMU runs.
 
 ### B5: EL0 filesystem providers and vfsd
+
+Status: read-only provider and namespace slice implemented 2026-08-13;
+acceptance gate open. FAT32, ext4, and NevFS services validate real media through
+blockd, publish typed stable identities, and serve `test.txt` through a direct
+client/provider shared-memory path. Vfsd publishes a typed three-mount namespace,
+and the corruption runner now rejects malformed media before readiness.
+
+General traversal, permission enforcement, mutation/rename/link, journal and
+restart recovery, synthetic providers, eager executable capabilities, and the
+PagerFile entry remain required before B5 can close.
 
 1. Define one filesystem-service process per mounted volume and port the existing
    bounded format validation, permissions, mutation serialization, journaling, and

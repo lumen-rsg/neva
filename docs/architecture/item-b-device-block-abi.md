@@ -1,7 +1,7 @@
 # Item B Device and Block Service ABI
 
 Status: device-resource and block-transport ABI v1 frozen 2026-08-11;
-production objects and EL0 block driver not implemented
+production EL0 read/write/flush path implemented 2026-08-13; B4 failure gate open
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
 
@@ -16,11 +16,20 @@ delegated device and its IRQ, MMIO, and DMA resources to a bounded EL0 block
 service protocol. It defines authority, layouts, limits, state transitions,
 ordering, ownership, rollback, and terminal failure behavior before migration.
 
-The existing `IDriver`, `IBlockDevice`, virtio-blk adapter, and kernel VFS users
-remain transitional. No new object type allocated here is constructed or
-published yet. `BlockVolume` and `BlockQueue` are EL0 service interfaces carried
-by the `RemoteObject` mechanism frozen in `item-b-service-abi.md`; they are not
-new kernel object types. ABI tests prove numeric/layout stability only.
+Production constructs the typed catalog and Device/IRQ/MMIO/DMA objects and
+delegates the block-device catalog only to supervised `blockd`. Blockd owns the
+four QEMU block transports, uses event-backed IRQ delivery and kernel-allocated
+no-IOMMU DMA buffers, and publishes four stable `BlockVolume` identities plus
+ephemeral shared-memory `BlockQueue` objects. The filesystem volumes refer to
+the actual FAT32, ext4, and NevFS devices; the fourth device is isolated scratch
+media for destructive read/write/flush tests. EL1 no longer probes a VirtIO
+block queue or parses a disk filesystem during normal boot.
+
+`BlockVolume` and `BlockQueue` remain EL0 service interfaces carried by the
+remote-object mechanism frozen in `item-b-service-abi.md`; they are not new
+kernel object types. B4 is not yet closed: reset/removal and server-death races,
+complete allocation-failure accounting, and durable recovery/flush-order tests
+still need direct fault-injection evidence.
 
 Filesystem, namespace, mount-provider, file, directory, boot-bundle binary,
 signature, and pager/VM-object protocols remain separate B0 work.
@@ -217,6 +226,14 @@ The client supplies two transferable shared-memory capabilities:
 
 - a request ring of exactly one 4 KiB page; and
 - a data region no larger than 256 KiB.
+
+`OPEN_QUEUE` uses `SYS_SERVICE_CALL_PAIR`: the request-ring capability is `x4`
+and the data-region capability is `x7`. The numeric handle fields in
+`NevaBlockQueueOpenV1` identify the same caller-local capabilities and must match
+those registers before admission; blockd consumes the kernel-authenticated
+borrowed handles returned by `SYS_SERVICE_RECV` in `x6` and `x8`, never the
+caller-local token values. This binding prevents payload substitution and makes
+the two-capability move atomic.
 
 Both must be private to the client/server pair or sealed against new writable
 mappings before queue publication. The ring is writable by both endpoints. The

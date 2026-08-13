@@ -84,6 +84,16 @@ void main(void) {
             neva_println("B1_SERVER: CRASH");
             sys_exit(77);
         }
+        if (startup->unit_id == 0xB106U
+            && (invocation.handle == NEVA_INVALID_HANDLE
+                || invocation.second_handle == NEVA_INVALID_HANDLE
+                || invocation.handle == invocation.second_handle
+                || sys_event_signal(invocation.handle, 1) != NEVA_STATUS_OK
+                || sys_event_signal(invocation.second_handle, 1)
+                       != NEVA_STATUS_OK)) {
+            neva_println("B1_SERVER: FAIL paired transfer");
+            sys_exit(1);
+        }
         if (sys_service_reply(binding, invocation.invocation,
                               invocation.arg0 + invocation.arg1, 0)
             != NEVA_STATUS_OK) {
@@ -97,6 +107,9 @@ void main(void) {
             sys_exit(1);
         }
         neva_println("B1_SERVER: REPLY");
+        if (startup->unit_id == 0xB106U) {
+            neva_println("B1_SERVER: PAIRED TRANSFER PASS");
+        }
         reply_index++;
     }
     if (startup->unit_id == 0xB104U) neva_println("B1_SERVER: STALE PASS");

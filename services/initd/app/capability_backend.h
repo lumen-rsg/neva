@@ -15,6 +15,7 @@ typedef struct {
     uint32_t framebuffer;
     uint32_t input;
     uint32_t net;
+    uint32_t devices;
     uint32_t init_domain;
     uint32_t process[INITD_MAX_UNITS];
     uint32_t process_pid[INITD_MAX_UNITS];
@@ -26,6 +27,7 @@ typedef struct {
     uint32_t catalog_remote[3];
     uint32_t activation_port[INITD_MAX_UNITS];
     uint32_t activation_remote[INITD_MAX_UNITS];
+    uint32_t block_volume[4];
     uint32_t rescue_process;
     uint32_t rescue_domain;
     uint32_t virtual_cookie;

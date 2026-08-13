@@ -23,6 +23,7 @@
 #define GICD_IPRIORITYR(n) ((volatile uint8_t*)(GICD_BASE + 0x0400 + (n)))
 #define GICD_ITARGETSR(n)  ((volatile uint32_t*)(GICD_BASE + 0x0800 + ((n) / 4) * 4))
 #define GICD_IROUTER(n)    ((volatile uint64_t*)(GICD_BASE + 0x6000 + (uint64_t)(n) * 8))
+#define GICD_ICFGR(n)      ((volatile uint32_t*)(GICD_BASE + 0x0C00 + (n) * 4))
 
 // Non-secure physical timer PPI
 #define TIMER_PPI_ID    30
@@ -117,6 +118,14 @@ void gic_enable_spi(uint32_t spi_id, uint8_t priority) {
     uint32_t reg_idx = spi_id / 32;
     uint32_t bit = spi_id % 32;
 
+    // QEMU virt describes virtio-mmio SPIs as edge-triggered, active-high.
+    // Program the trigger before enabling so a short assertion cannot be lost
+    // behind the distributor's reset-default level configuration.
+    uint32_t config_index = spi_id / 16U;
+    uint32_t config_shift = (spi_id % 16U) * 2U;
+    volatile uint32_t* config = GICD_ICFGR(config_index);
+    *config = (*config & ~(3U << config_shift)) | (2U << config_shift);
+
     // Assign to Group 1 (non-secure)
     volatile uint32_t* group_reg = (volatile uint32_t*)(GICD_BASE + 0x0080 + reg_idx * 4);
     *group_reg |= (1U << bit);
@@ -128,7 +137,9 @@ void gic_enable_spi(uint32_t spi_id, uint8_t priority) {
         volatile uint32_t* tgt = GICD_ITARGETSR(spi_id);
         *tgt = (*tgt & ~(0xFFU << shift)) | (0x01U << shift);  // bit0 = CPU 0
     }
-    *GICD_IROUTER(spi_id) = 0;  // affinity 0.0.0.0 = CPU 0 (only if ARE=1)
+    // Route to any participating PE. This avoids baking CPU 0's physical
+    // affinity into delegated-device policy and remains valid on UP systems.
+    *GICD_IROUTER(spi_id) = 1ULL << 31;
 
     // Set priority
     *GICD_IPRIORITYR(spi_id) = priority;
@@ -139,4 +150,14 @@ void gic_enable_spi(uint32_t spi_id, uint8_t priority) {
 
     // Enable
     *GICD_ISENABLER(reg_idx) = (1U << bit);
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void gic_disable_spi(uint32_t spi_id) {
+    uint32_t reg_idx = spi_id / 32U;
+    uint32_t bit = spi_id % 32U;
+    volatile uint32_t* disable =
+        (volatile uint32_t*)(GICD_BASE + 0x0180 + reg_idx * 4U);
+    *disable = 1U << bit;
+    __asm__ volatile("dsb sy" ::: "memory");
 }

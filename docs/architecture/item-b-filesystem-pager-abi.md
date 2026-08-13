@@ -1,7 +1,7 @@
 # Item B Filesystem, Namespace, and Pager-Entry ABI
 
 Status: B0 ABI v1 frozen and B0 gate closed 2026-08-11; production EL0
-implementation not started
+read-only provider/namespace slice implemented 2026-08-13; B5 gate open
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
 
@@ -16,11 +16,22 @@ B5/B6 and the pager entry needed to start Item C C6. It fixes object and interfa
 identities, bounds, path semantics, rights, authenticated-subject rules,
 generation behavior, ownership, cancellation, restart, and terminal outcomes.
 
-The allocations are contract evidence only. The normal kernel still uses
-`mountvfs`, EL1 filesystem implementations, implicit VFS handles, and path-based
-spawn. No object allocated below is constructed by the production kernel yet.
-Those paths remain transitional until the B5/B6 gates pass and must not be cited
-as filesystem-isolation or pager evidence.
+Supervised FAT32, ext4, and NevFS processes now validate their real media through
+EL0 `BlockVolume`/`BlockQueue` calls and publish typed `MountProvider`,
+`Directory`, and `RemoteFile` capabilities. Vfsd validates all three providers,
+publishes a typed `NamespaceView`, resolves the bounded fixture paths, and stays
+out of the shared-memory data transfer between the client and provider. Corrupt
+FAT32 geometry, unsupported ext4 incompatibility bits, and inconsistent NevFS
+free counts fail before provider readiness. EL1 no longer parses disk formats in
+normal boot.
+
+This is deliberately not B5 closure. The current providers expose one bounded
+read-only file per fixture and vfsd exposes a fixed three-mount graph. General
+traversal, permissions, mutation serialization, rename/link rules, journaling,
+crash recovery, synthetic providers, provider-death recovery, executable
+capabilities, and PagerFile remain open. The bootstrap ramfs, implicit VFS
+handles, and legacy pathname spawn remain the B6 compatibility boundary and
+must not be cited as filesystem isolation.
 
 The C6 `VmObject`, frame-grant, fault-cookie, dirty, and invalidation protocol is
 deliberately not allocated here. `PagerFile` proves that an authorized, stable

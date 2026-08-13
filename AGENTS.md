@@ -82,7 +82,7 @@ apps/        User-space applications (built as ELF binaries, embedded into ramfs
 > **Note:** The shell runs at EL0 as the init process (first user-space program,
 > spawned by the kernel from ramfs). All user processes run at EL0 with per-process
 > address spaces and W^X enforcement (`PTE_USER_RX` for code, `PTE_USER_RW` for data).
-> Each user process has its own TTBR0 page table, 32-slot handle table, and signal state.
+> Each user process has its own TTBR0 page table, 64-slot handle table, and signal state.
 > The kernel spawns "init" from ramfs at boot via `task_spawn_ext("init", NULL, 0)`.
 > Kernel `.text` and `.rodata` are mapped read-only after boot. Stack canaries enabled
 > for both kernel and user code. Process heap growth is bounded by `brk_limit`.
@@ -143,7 +143,7 @@ Every kernel object follows this pattern:
 ### Handle Table
 
 Handles are opaque `uint32_t` capability tokens. The kernel maps them to `NevaObject*`
-via per-process tables (32 slots each) with associated capability rights. Kernel threads
+via per-process tables (64 slots each) with associated capability rights. Kernel threads
 use a global table (1024 slots, no rights tracking). Slot 0 is always invalid.
 Userspace never sees pointers — only handle numbers.
 

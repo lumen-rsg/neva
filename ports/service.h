@@ -65,6 +65,7 @@ typedef enum {
     SERVICE_PORT_RPC_MINT_REMOTE = 1,
     SERVICE_PORT_RPC_BIND = 2,
     SERVICE_PORT_RPC_QUERY = 3,
+    SERVICE_PORT_RPC_MINT_REMOTE_V2 = 4,
 } ServicePortRpc;
 
 typedef enum {
@@ -274,6 +275,22 @@ typedef struct {
     uint64_t reserved;
 } NevaRemoteMintV1;
 
+// V2 is an append-only mint operation for provider-owned child objects. The
+// kernel authenticates both fields into every delivered invocation; object_id
+// is opaque to the kernel and never grants access on its own.
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t rights;
+    uint32_t flags;
+    uint32_t object_type;
+    uint32_t reserved0;
+    uint64_t interface_id;
+    uint64_t object_id;
+    uint64_t reserved1;
+} NevaRemoteMintV2;
+
 typedef struct {
     uint32_t magic;
     uint16_t version;
@@ -297,6 +314,19 @@ typedef struct {
     uint32_t reserved;
     uint64_t interface_id;
 } NevaRemoteObjectInfoV1;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t generation;
+    uint32_t rights;
+    uint32_t flags;
+    uint32_t object_type;
+    uint64_t interface_id;
+    uint64_t object_id;
+    uint64_t reserved;
+} NevaRemoteObjectInfoV2;
 
 typedef struct {
     uint32_t magic;
@@ -351,10 +381,14 @@ _Static_assert(sizeof(NevaServicePortBindV1) == 32,
                "NevaServicePortBindV1 layout changed");
 _Static_assert(sizeof(NevaRemoteMintV1) == 32,
                "NevaRemoteMintV1 layout changed");
+_Static_assert(sizeof(NevaRemoteMintV2) == 48,
+               "NevaRemoteMintV2 layout changed");
 _Static_assert(sizeof(NevaServicePortInfoV1) == 32,
                "NevaServicePortInfoV1 layout changed");
 _Static_assert(sizeof(NevaRemoteObjectInfoV1) == 32,
                "NevaRemoteObjectInfoV1 layout changed");
+_Static_assert(sizeof(NevaRemoteObjectInfoV2) == 48,
+               "NevaRemoteObjectInfoV2 layout changed");
 _Static_assert(sizeof(NevaServiceBindingInfoV1) == 32,
                "NevaServiceBindingInfoV1 layout changed");
 _Static_assert(sizeof(NevaBootBundleInfoV1) == 64,
