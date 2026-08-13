@@ -114,7 +114,8 @@ static uint64_t bundle_open(BootBundleObject* bundle,
     file->offset = 0;
     uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC;
     if (kind == NEVA_BOOT_ARTIFACT_EXECUTABLE) {
-        rights |= HANDLE_RIGHT_EXECUTE | HANDLE_RIGHT_EXECUTE_MAP;
+        rights |= HANDLE_RIGHT_EXECUTE | HANDLE_RIGHT_EXECUTE_MAP
+            | HANDLE_RIGHT_TRANSFER;
     }
     neva_handle_t handle = process_handle_register(
         message->caller, &file->interface.base, rights);

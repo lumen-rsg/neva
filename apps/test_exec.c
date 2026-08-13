@@ -26,6 +26,12 @@ static size_t append_uint(char* buffer, size_t offset, uint32_t value) {
     return offset;
 }
 
+static uint32_t open_executable(uint32_t vfs, const char* path) {
+    uint64_t result = sys_rpc(
+        vfs, VFS_RPC_OPEN_EXEC, (uint64_t)(uintptr_t)path, 0);
+    return result > 0 && result <= UINT32_MAX ? (uint32_t)result : 0;
+}
+
 void main(void) {
     uint32_t pid_before = sys_getpid();
     uint64_t before[4];
@@ -40,7 +46,6 @@ void main(void) {
     if (readable == 0 || readable == (uint32_t)-1) {
         fail("non-executable fixture is not readable");
     }
-    if (sys_handle_close(readable) < 0) fail("fixture close");
     if (sys_rpc(vfs, VFS_RPC_OPEN_EXEC,
                 (uint64_t)(uintptr_t)"/bin/noexec-test", 0) != (uint64_t)-1) {
         fail("executable-open bypassed mode");
@@ -49,17 +54,21 @@ void main(void) {
     if (sys_spawn("/bin/noexec-test") != (uint64_t)-1) {
         fail("non-executable spawn unexpectedly succeeded");
     }
-    if (sys_exec("/bin/noexec-test", NULL, 0) != -1) {
-        fail("non-executable exec unexpectedly succeeded");
+    if (sys_exec_handle(readable, NULL, 0) != -1) {
+        fail("read-only capability executed");
     }
+    if (sys_handle_close(readable) < 0) fail("fixture close");
     if (sys_getpid() != pid_before) fail("PID changed after denied exec");
     neva_println("EXEC_PERMISSION_TEST: PASS");
 
-    // /hello.c is readable from NevFS but is not an ELF image. Preparation
-    // must fail without publishing its address space or disturbing this one.
-    if (sys_exec("/hello.c", NULL, 0) != -1) {
+    // The fixture has execute mode and therefore yields an execute-authorized
+    // capability, but its contents are not ELF. Preparation must fail without
+    // publishing its address space or disturbing this one.
+    uint32_t invalid_elf = open_executable(vfs, "/bin/invalid-elf");
+    if (!invalid_elf || sys_exec_handle(invalid_elf, NULL, 0) != -1) {
         fail("non-ELF exec unexpectedly succeeded");
     }
+    if (sys_handle_close(invalid_elf) < 0) fail("invalid ELF close");
     if (sys_getpid() != pid_before) fail("PID changed after failed exec");
     if (read_memory_info(after) < 0) fail("meminfo after");
     if (before[0] != after[0] || before[2] != after[2]) {
@@ -83,13 +92,15 @@ void main(void) {
         fail("handle flag ABI");
     }
 
-    if (sys_exec("/hello.c", NULL, 0) != -1
+    invalid_elf = open_executable(vfs, "/bin/invalid-elf");
+    if (!invalid_elf || sys_exec_handle(invalid_elf, NULL, 0) != -1
         || sys_handle_get_flags(flagged) != HANDLE_FLAG_CLOEXEC
         || sys_handle_get_flags(retained) != 0
         || sys_rpc(flagged, FILE_RPC_SIZE, 0, 0) == (uint64_t)-1
         || sys_rpc(retained, FILE_RPC_SIZE, 0, 0) == (uint64_t)-1) {
         fail("failed exec changed handles");
     }
+    if (sys_handle_close(invalid_elf) < 0) fail("second invalid ELF close");
 
     int64_t child = sys_fork();
     if (child == 0) {
@@ -117,7 +128,11 @@ void main(void) {
     length = append_uint(arguments, length, retained);
     arguments[length] = '\0';
 
-    if (sys_exec("test_cloexec_helper", arguments, length) == -1) {
+    uint32_t replacement = open_executable(vfs, "/bin/test_cloexec_helper");
+    if (!replacement
+        || sys_handle_set_flags(replacement, HANDLE_FLAG_CLOEXEC)
+            != NEVA_STATUS_OK
+        || sys_exec_handle(replacement, arguments, length) == -1) {
         fail("valid exec rejected");
     }
 

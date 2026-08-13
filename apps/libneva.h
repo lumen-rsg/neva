@@ -1035,15 +1035,57 @@ static inline int64_t sys_fork(void) {
     return (int64_t)x0;
 }
 
-// Replace current process image with a new binary.
-// Returns -1 on error (does not return on success).
-static inline int sys_exec(const char* name, const char* argv_buf, size_t argv_len) {
-    register uint64_t x0 __asm__("x0") = (uint64_t)name;
+// Replace the current image from an execute-authorized file capability.
+// Returns -1 on error and does not return on success. Path resolution, when
+// needed by a compatibility caller, happens in EL0 before this syscall.
+static inline int sys_exec_handle(uint32_t executable, const char* argv_buf,
+                                  size_t argv_len) {
+    register uint64_t x0 __asm__("x0") = executable;
     register uint64_t x1 __asm__("x1") = (uint64_t)argv_buf;
     register uint64_t x2 __asm__("x2") = (uint64_t)argv_len;
     register uint64_t x8 __asm__("x8") = SYS_EXEC;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
     return (int)x0;
+}
+
+// Transitional EL0 path resolver for legacy applications. The kernel exec
+// path sees only the returned executable capability and never searches a VFS.
+static inline int neva_exec_path_compat(const char* name,
+                                        const char* argv_buf,
+                                        size_t argv_len) {
+    if (!name) return -1;
+    uint32_t vfs = neva_catalog_lookup("vfs");
+    if (vfs == NEVA_INVALID_HANDLE) return -1;
+    uint64_t opened = 0;
+    size_t length = 0;
+    while (name[length] != '\0' && length < 60U) length++;
+    if (name[0] != '/' && length > 0 && length < 60U
+        && name[length] == '\0') {
+        char prefixed[68] = "/bin/";
+        for (size_t index = 0; index <= length; index++) {
+            prefixed[5U + index] = name[index];
+        }
+        opened = sys_rpc(
+            vfs, VFS_RPC_OPEN_EXEC, (uint64_t)(uintptr_t)prefixed, 0);
+    }
+    if (opened == 0 || opened > UINT32_MAX) {
+        opened = sys_rpc(
+            vfs, VFS_RPC_OPEN_EXEC, (uint64_t)(uintptr_t)name, 0);
+    }
+    (void)sys_handle_close(vfs);
+    uint32_t executable = opened > 0 && opened <= UINT32_MAX
+        ? (uint32_t)opened : NEVA_INVALID_HANDLE;
+    if (executable == NEVA_INVALID_HANDLE || executable == UINT32_MAX) {
+        return -1;
+    }
+    if (sys_handle_set_flags(executable, HANDLE_FLAG_CLOEXEC)
+        != NEVA_STATUS_OK) {
+        (void)sys_handle_close(executable);
+        return -1;
+    }
+    int result = sys_exec_handle(executable, argv_buf, argv_len);
+    (void)sys_handle_close(executable);
+    return result;
 }
 
 // ============================================================================

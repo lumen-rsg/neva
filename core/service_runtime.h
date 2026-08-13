@@ -12,6 +12,8 @@ int service_runtime_is_bootstrap_init(const NevaThread* thread);
 int service_bootstrap_init_process(NevaThread* thread,
                                    NevaObject* boot_bundle,
                                    NevaObject* bootstrap_vfs);
+NevaStatus service_read_executable(NevaObject* object, void** output,
+                                   uint32_t* output_size);
 
 // Scheduler lifecycle hooks. They never retain a scheduler pointer after the
 // resource-release hook drops the kernel's Process reference.

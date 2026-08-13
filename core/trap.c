@@ -935,32 +935,48 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 break;
         }
 
-        case SYS_EXEC: { // EXEC(name_ptr, argv_buf, argv_len)
+        case SYS_EXEC: { // EXEC(executable_handle, argv_buf, argv_len)
                 NevaThread* current = scheduler_current_thread();
                 if (!current || !current->address_space) {
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
 
-                // Copy all user input before destroying the current mappings.
-                char name_buf[SYSCALL_BINARY_NAME_MAX];
+                // Pin the caller-selected executable capability and copy all
+                // user input before preparing replacement mappings. EL1 never
+                // performs pathname lookup on this path.
+                if (frame->x[0] == 0 || frame->x[0] > UINT32_MAX) {
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
+                neva_handle_t executable_handle = (neva_handle_t)frame->x[0];
+                NevaObject* executable = process_handle_acquire_typed(
+                    current, executable_handle,
+                    HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_EXECUTE
+                        | HANDLE_RIGHT_EXECUTE_MAP,
+                    NEVA_OBJECT_FILE, NULL);
+                if (!executable) {
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
                 size_t argv_len = (size_t)frame->x[2];
                 char argv_buf[SYSCALL_ARGV_MAX];
-                if (copy_syscall_string(current, (uintptr_t)frame->x[0], name_buf,
-                                        sizeof(name_buf)) < 0
-                    || copy_syscall_argv(current, (uintptr_t)frame->x[1], argv_len,
+                if (copy_syscall_argv(current, (uintptr_t)frame->x[1], argv_len,
                                          argv_buf, sizeof(argv_buf)) < 0) {
+                    object_release(executable);
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
 
-                // Open binary and read into kernel memory
                 void* code_mem = NULL;
                 uint32_t file_size = 0;
-                if (vfs_open_executable(name_buf, &code_mem, &file_size) != 0) {
+                if (service_read_executable(
+                        executable, &code_mem, &file_size) != NEVA_STATUS_OK) {
+                    object_release(executable);
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
+                object_release(executable);
 
                 // Prepare the complete replacement in an unpublished address
                 // space. Until this succeeds, the running image is untouched.

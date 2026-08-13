@@ -56,7 +56,7 @@ void main(void) {
 
         neva_print("login: welcome, ");
         neva_println(username);
-        sys_exec("shell", NULL, 0);
+        neva_exec_path_compat("shell", NULL, 0);
         neva_println("login: failed to exec shell");
     }
 }

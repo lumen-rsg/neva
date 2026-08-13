@@ -131,7 +131,7 @@ void main(void) {
 
     child = sys_fork();
     if (child == 0) {
-        if (sys_exec("true", NULL, 0) == -1) sys_exit(4);
+        if (neva_exec_path_compat("true", NULL, 0) == -1) sys_exit(4);
         sys_exit(4);
     }
     if (child < 0 || sys_wait((uint32_t)child) != 0) fail("child exec");

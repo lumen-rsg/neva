@@ -17,7 +17,7 @@
 
 static uint32_t g_system;
 static uint32_t g_vfs;
-static const int g_capability_exec_failure_test = 0;
+static uint32_t g_executable;
 
 static int read_memory_info(uint64_t info[4]) {
     return sys_rpc(g_system, SYSTEM_RPC_MEM_INFO, (uint64_t)(uintptr_t)info,
@@ -320,21 +320,50 @@ static void test_exec_failures(void) {
     };
     for (size_t i = 0; i < sizeof(failure_kinds) / sizeof(failure_kinds[0]);
          i++) {
-        if (arm_failure(failure_kinds[i], 1) < 0
-            || sys_exec("true", NULL, 0) != -1
-            || failure_consumed() < 0
-            || sys_handle_get_flags(flagged) != HANDLE_FLAG_CLOEXEC
-            || sys_handle_get_flags(retained) != 0
-            || sys_rpc(flagged, FILE_RPC_SIZE, 0, 0) == (uint64_t)-1
-            || sys_rpc(retained, FILE_RPC_SIZE, 0, 0) == (uint64_t)-1) {
+        uint32_t executable = g_executable;
+        int armed = executable && executable != UINT32_MAX
+            ? arm_failure(failure_kinds[i], 1) : -1;
+        int exec_status = armed == 0
+            ? sys_exec_handle(executable, NULL, 0) : 0;
+        int consumed = failure_consumed();
+        int flagged_flags = sys_handle_get_flags(flagged);
+        int retained_flags = sys_handle_get_flags(retained);
+        uint64_t flagged_size = sys_rpc(flagged, FILE_RPC_SIZE, 0, 0);
+        uint64_t retained_size = sys_rpc(retained, FILE_RPC_SIZE, 0, 0);
+        if (!executable || executable == UINT32_MAX || armed < 0
+            || exec_status != -1 || consumed < 0
+            || flagged_flags != HANDLE_FLAG_CLOEXEC || retained_flags != 0
+            || flagged_size == (uint64_t)-1
+            || retained_size == (uint64_t)-1) {
+            neva_print("VM_EXEC_DIAG kind=");
+            neva_print_int(failure_kinds[i]);
+            neva_print(" executable=");
+            neva_print_int(executable);
+            neva_print(" armed=");
+            neva_print_int((uint64_t)(int64_t)armed);
+            neva_print(" exec=");
+            neva_print_int((uint64_t)(int64_t)exec_status);
+            neva_print(" consumed=");
+            neva_print_int((uint64_t)(int64_t)consumed);
+            neva_print(" flags=");
+            neva_print_int((uint64_t)(int64_t)flagged_flags);
+            neva_putc('/');
+            neva_print_int((uint64_t)(int64_t)retained_flags);
+            neva_print(" sizes=");
+            neva_print_int(flagged_size);
+            neva_putc('/');
+            neva_print_int(retained_size);
+            neva_putc('\n');
             fail("exec preparation preserves handles");
         }
     }
 
-    if (sys_rpc(flagged, FILE_RPC_CLOSE, 0, 0) == (uint64_t)-1
-        || sys_handle_close(flagged) != 0
-        || sys_rpc(retained, FILE_RPC_CLOSE, 0, 0) == (uint64_t)-1
-        || sys_handle_close(retained) != 0) {
+    neva_println("B6_EXEC_CAPABILITY: rollback PASS");
+
+    // Capability release is the lifecycle boundary. FILE_RPC_CLOSE is a
+    // compatibility method and is not uniformly implemented by every file
+    // object behind the bootstrap mount view.
+    if (sys_handle_close(flagged) != 0 || sys_handle_close(retained) != 0) {
         fail("exec failure cleanup");
     }
 }
@@ -354,6 +383,40 @@ static void warm_allocator(void) {
     sys_exit(0);
 }
 
+static void test_capability_exec_success(void) {
+    int64_t child = sys_fork();
+    if (child == 0) {
+        static const char arguments[] = "test_vm_failures exec-helper";
+        if (sys_handle_set_flags(g_executable, HANDLE_FLAG_CLOEXEC)
+                != NEVA_STATUS_OK
+            || sys_exec_handle(
+                   g_executable, arguments, sizeof(arguments) - 1U) == -1) {
+            sys_exit(2);
+        }
+        sys_exit(2);
+    }
+    if (child < 0 || sys_wait((uint32_t)child) != 0) {
+        fail("capability exec commit");
+    }
+}
+
+static void test_capability_exec_validation(void) {
+    uint32_t attenuated = sys_handle_dup(
+        g_executable, HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC);
+    int zero = sys_exec_handle(0, NULL, 0);
+    int wide = sys_exec_handle(UINT32_MAX, NULL, 0);
+    int family = sys_exec_handle(g_vfs, NULL, 0);
+    int rights = sys_exec_handle(attenuated, NULL, 0);
+    int argv = sys_exec_handle(
+        g_executable, (const char*)0x30000000ULL, 1);
+    if (!attenuated || attenuated == UINT32_MAX
+        || zero != -1 || wide != -1 || family != -1 || rights != -1
+        || argv != -1 || sys_handle_close(attenuated) != 0) {
+        fail("capability exec validation");
+    }
+    neva_println("B6_EXEC_CAPABILITY: validation PASS");
+}
+
 static void run_failure_matrix(void) {
     // Materialize this writable-image page before any exact PMM baselines. The
     // failure matrix itself is a fork child, so its first write is a COW fault.
@@ -366,31 +429,35 @@ static void run_failure_matrix(void) {
     test_sbrk_failures();
     test_shm_failures();
     test_cow_failures();
-    // SYS_EXEC still resolves through the transitional kernel-global pathname
-    // path. Re-enable this allocation slice only when B5/B6 supplies the eager
-    // executable-capability entry; the dedicated C5 runtime gate remains live.
-    if (g_capability_exec_failure_test) {
-        test_exec_failures();
-    }
+    test_exec_failures();
     if (!memory_unchanged(baseline)) fail("live final accounting");
     sys_exit(0);
 }
 
-void main(void) {
+void main(int argc, char* argv[]) {
+    if (argc == 2 && strcmp(argv[1], "exec-helper") == 0) {
+        neva_println("B6_EXEC_CAPABILITY: commit PASS");
+        sys_exit(0);
+    }
     NevaStartupHandleV1 system;
     NevaStartupHandleV1 vfs;
+    NevaStartupHandleV1 executable;
     if (neva_startup_find("system", &system) != NEVA_STATUS_OK
-        || neva_startup_find("vfs", &vfs) != NEVA_STATUS_OK) {
+        || neva_startup_find("vfs", &vfs) != NEVA_STATUS_OK
+        || neva_startup_find("exec", &executable) != NEVA_STATUS_OK) {
         sys_exit(1);
     }
     g_system = system.handle;
     g_vfs = vfs.handle;
+    g_executable = executable.handle;
     // The service is shipped so the special test kernel can execute it through
     // the capability-native boot path. Production kernels keep it inert.
     if ((int64_t)sys_rpc(
             g_system, SYSTEM_RPC_VM_FAILURE_STATE, 0, 0) < 0) {
         sys_exit(0);
     }
+    test_capability_exec_validation();
+    test_capability_exec_success();
     int64_t warmup = sys_fork();
     if (warmup == 0) warm_allocator();
     if (warmup < 0 || sys_wait((uint32_t)warmup) != 0) fail("warmup");

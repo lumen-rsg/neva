@@ -43,6 +43,6 @@ void main(int argc, char* argv[]) {
     }
 
     neva_println("");
-    sys_exec("shell", NULL, 0);
+    neva_exec_path_compat("shell", NULL, 0);
     neva_println("su: failed to exec shell");
 }

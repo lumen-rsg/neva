@@ -323,6 +323,12 @@ if VM_FAILURE_TEST:
     BOOT_CHECKS.extend([
         (b'B4_RESOURCE_FAILURE_MATRIX: exact rollback PASS',
          'B4: typed resource allocation rollback matrix'),
+        (b'B6_EXEC_CAPABILITY: validation PASS',
+         'B6: executable token, type, rights, and argv checks fail closed'),
+        (b'B6_EXEC_CAPABILITY: commit PASS',
+         'B6: capability-only exec committed without pathname lookup'),
+        (b'B6_EXEC_CAPABILITY: rollback PASS',
+         'B6: capability-only exec rollback preserves the running image'),
         (b'VM_FAILURE_TEST: PASS',
          'Item C: capability-native VM allocation rollback matrix'),
     ])

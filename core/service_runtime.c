@@ -619,8 +619,8 @@ static NevaStatus map_startup_page(
     return status;
 }
 
-static NevaStatus read_executable(NevaObject* object, void** output,
-                                  uint32_t* output_size) {
+NevaStatus service_read_executable(NevaObject* object, void** output,
+                                   uint32_t* output_size) {
     if (!object || object->type != NEVA_OBJECT_FILE || !output || !output_size
         || !object->vtable || !object->vtable->rpc) {
         return NEVA_STATUS_INVALID_ARGUMENT;
@@ -744,7 +744,7 @@ static NevaStatus factory_spawn(NevaProcessFactory* factory,
 
     void* image = NULL;
     uint32_t image_size = 0;
-    status = read_executable(executable, &image, &image_size);
+    status = service_read_executable(executable, &image, &image_size);
     if (status != NEVA_STATUS_OK) goto release_pins;
     if (scheduler_reserve_thread() < 0) {
         kfree(image);

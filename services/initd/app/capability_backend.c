@@ -540,6 +540,14 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
                != INIT_STATUS_OK) {
         goto fail;
     }
+    if (unit_name_is(manifest, unit, "vm-failure.service")
+        && append_binding(
+               blob, &binding_count, &name_cursor, (uint32_t)executable,
+               HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_EXECUTE
+                   | HANDLE_RIGHT_EXECUTE_MAP,
+               NEVA_SPAWN_TRANSFER_COPY, "exec", 4) != INIT_STATUS_OK) {
+        goto fail;
+    }
     for (uint16_t index = 0; index < manifest->capability_count; index++) {
         const InitCapability* capability = &manifest->capabilities[index];
         if (capability->unit != unit) continue;

@@ -1,7 +1,8 @@
 # Item B Filesystem, Namespace, and Pager-Entry ABI
 
 Status: B0 ABI v1 frozen and B0 gate closed 2026-08-11; production EL0
-filesystem/provider boundary implemented and B5 gate closed 2026-08-14
+filesystem/provider boundary implemented and B5 gate closed 2026-08-14; B6
+capability-only eager-exec substep implemented 2026-08-14
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
 
@@ -39,8 +40,11 @@ mint sparse read-only method ceilings; an attempted write is rejected before
 provider delivery. An executable NevFS file mints a stable `PagerFile`; creating
 the C6 VM object remains explicitly `NOT_SUPPORTED`. The bootstrap ramfs,
 implicit VFS handles, legacy pathname spawn, per-service namespace derivation,
-and kernel eager load from the new capability remain the B6 compatibility and
-enforcement boundary and must not be cited as completed filesystem isolation.
+and kernel eager load from a remote filesystem capability remain the B6
+compatibility and enforcement boundary and must not be cited as completed
+filesystem isolation. `SYS_EXEC` itself is now capability-only: EL1 accepts a
+typed execute-authorized file and performs no pathname lookup. The temporary
+EL0 compatibility helper resolves legacy names before invoking it.
 
 The C6 `VmObject`, frame-grant, fault-cookie, dirty, and invalidation protocol is
 deliberately not allocated here. `PagerFile` proves that an authorized, stable
@@ -159,6 +163,25 @@ does not imply method 9 authority.
 A `FileDescription` is generation-specific and becomes `PEER_CLOSED` after
 provider death. It is never rebound to a replacement service. A `RemoteFile` may
 be reconstructed only under the mount-provider restart rules below.
+
+### Eager exec syscall boundary
+
+`SYS_EXEC` register `x0` is an opaque executable handle, not a user pointer or
+pathname. EL1 pins a typed `File` carrying `READ | RPC | EXECUTE | EXECUTE_MAP`,
+copies the argument buffer, eagerly reads that already-selected object, and
+prepares the entire replacement address space before its existing atomic commit.
+An invalid token, wrong object family, attenuated right, unreadable argument
+buffer, malformed ELF, or allocation failure leaves the running image and its
+close-on-exec set unchanged. Successful commit applies close-on-exec normally.
+
+Legacy applications may call the temporary `neva_exec_path_compat` EL0 helper.
+It obtains the public compatibility VFS through named, requests an executable
+file capability, closes the VFS handle, marks the temporary executable handle
+close-on-exec, and then invokes `SYS_EXEC`. This helper is migration scaffolding
+and conveys no pathname into EL1. The current eager reader accepts the local
+typed `File` family used by BootBundle and the
+compatibility VFS; accepting a real remote `RemoteFile`/`PagerFile` without an
+EL1 VFS call remains part of the unfinished B6 gate.
 
 ### MountProvider and PagerFile
 
@@ -376,8 +399,10 @@ sparse read-only method ceilings, synthetic files, executable/PagerFile identity
 successful writable mutations, conflict rollback before commit, flush-ordered
 journal commits, committed-record replay after provider death, queue reopen, and
 provider/vfsd restart recovery through the original stable capabilities at
-1/4/8 vCPUs. Exact failure injection for the later per-service namespace-view and
-eager executable-load transactions belongs to B6.
+1/4/8 vCPUs. The first B6 slice additionally injects eager executable-load
+preparation failure and proves both commit and rollback through a preopened
+BootBundle file capability. Exact failure injection for the later per-service
+namespace view and remote filesystem/pager handoff remains B6 work.
 
 ## B0 performance baseline contract
 

@@ -698,8 +698,28 @@ Progress:
   pathname-spawn suite remains available with `--legacy-shell-suite` and is not
   closure evidence while its B6 migration is unfinished.
 
-Item B remains open. B6 next provides per-service namespace construction and the
-enforced eager executable-capability boundary required before Item C C6.
+- B6 is in progress. `SYS_EXEC` now consumes a typed file capability carrying
+  `READ | RPC | EXECUTE | EXECUTE_MAP`; it no longer copies a pathname or asks
+  any EL1 VFS to select an image. The transitional legacy helper resolves
+  `/bin/<name>` or an explicit path in EL0, closes the VFS handle, and invokes
+  the capability-only syscall. The capability-native VM-failure unit receives
+  its own executable as an explicit startup binding. Its runtime gate proves a
+  successful commit and injected page-table/metadata rollback while preserving
+  the running image and close-on-exec state. The active gate rejects invalid
+  tokens, wrong/attenuated file capabilities, and bad argument buffers; the
+  migrated legacy exec test also carries the executable-mode non-ELF case. This
+  is only the eager-exec substep: per-service immutable namespace views, removal
+  of implicit bootstrap handles, and the real remote-file/PagerFile handoff
+  remain open. The strict
+  build and all 25 host tests pass; all eight sanitizer fuzz domains pass; two
+  isolated builds match across 104 artifacts; canonical QEMU regression passes
+  42/45/49 checks at 1/4/8 vCPUs; and the capability-native allocation-failure
+  kernel passes 45/48/52 checks, including three consecutive clean 52/52 SMP-8
+  runs. Bundle-corruption, initd-death recovery, and all three hostile-media
+  cases also remain clean.
+
+Item B remains open. B6 next continues with empty per-service namespace views
+and a remote filesystem executable handoff without any EL1 VFS call.
 
 ### [ ] C. Complete virtual memory and process primitives
 

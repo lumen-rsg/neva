@@ -18,6 +18,17 @@ static const char g_unterminated_name[64] = {
     'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x',
 };
 
+static int invoke_exec_raw(uint64_t executable, const char* argv,
+                           size_t argv_len) {
+    register uint64_t x0 __asm__("x0") = executable;
+    register uint64_t x1 __asm__("x1") = (uint64_t)(uintptr_t)argv;
+    register uint64_t x2 __asm__("x2") = argv_len;
+    register uint64_t x8 __asm__("x8") = SYS_EXEC;
+    __asm__ volatile("svc #0" : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    return (int)x0;
+}
+
 static void valid_signal_handler(int sig) {
     (void)sig;
 }
@@ -145,11 +156,18 @@ void main(void) {
         failed++;
     }
 
-    if (sys_exec(unmapped, NULL, 0) != -1
-        || sys_exec("ps", unmapped, 1) != -1) {
+    uint32_t exec_vfs = neva_catalog_lookup("vfs");
+    uint32_t executable = exec_vfs ? (uint32_t)sys_rpc(
+        exec_vfs, VFS_RPC_OPEN_EXEC, (uint64_t)(uintptr_t)"/bin/true", 0) : 0;
+    if (invoke_exec_raw((uint64_t)(uintptr_t)unmapped, NULL, 0) != -1
+        || invoke_exec_raw((uint64_t)(uintptr_t)kernel, NULL, 0) != -1
+        || !executable || executable == UINT32_MAX
+        || invoke_exec_raw(executable, unmapped, 1) != -1) {
         neva_println("USER_ACCESS_TEST: FAIL EXEC input accepted");
         failed++;
     }
+    if (executable && executable != UINT32_MAX) sys_handle_close(executable);
+    if (exec_vfs) sys_handle_close(exec_vfs);
 
     if (sys_ns_lookup(unmapped) != 0
         || sys_ns_lookup(kernel) != 0

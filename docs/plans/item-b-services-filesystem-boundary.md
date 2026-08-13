@@ -985,6 +985,19 @@ or path resolution.
 
 ### B6: Enforce per-service filesystem boundaries
 
+Status: in progress 2026-08-14. The first bounded substep changes `SYS_EXEC`
+from a pathname ABI to a typed execute-authorized `File` capability. EL1 pins
+and eagerly reads only that selected object; legacy name resolution is now an
+EL0 compatibility helper. The capability-native allocation test receives its
+executable as an explicit startup binding and proves successful commit plus
+transactional rollback under page-table and metadata failures. This substep does
+not close B6: empty/default namespace views, removal of implicit bootstrap
+handles, remote `RemoteFile`/`PagerFile` eager handoff, and the hostile-view
+matrix below remain open. Its closing evidence is the strict build, 25 host
+tests, eight fuzz domains, reproducibility across 104 artifacts, canonical
+42/45/49 QEMU checks at 1/4/8 vCPUs, and capability-native 45/48/52 allocation
+checks with three consecutive clean SMP-8 runs.
+
 1. Change spawn defaults to an empty filesystem view and migrate every system
    unit to explicit read-only, read-write, state, runtime, temporary, device, and
    preopened-file grants.
