@@ -1992,6 +1992,18 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     ? VM_ACCESS_EXECUTE
                     : ((esr & (1ULL << 6)) != 0
                         ? VM_ACCESS_WRITE : VM_ACCESS_READ);
+                int pager_blocked = 0;
+                NevaStatus pager_status = vm_fault_admit_pager(
+                    current, (uintptr_t)far, access, &pager_blocked);
+                if (pager_status == NEVA_STATUS_OK) {
+                    return pager_blocked
+                        ? scheduler_switch((uint64_t)frame)
+                        : (uint64_t)frame;
+                }
+                if (pager_status != NEVA_STATUS_NOT_FOUND
+                    && pager_status != NEVA_STATUS_ACCESS_DENIED) {
+                    fault_signal = SIGBUS;
+                }
                 VmFaultResult fault_result = vm_fault_resolve(
                     current->address_space, (uintptr_t)far, access);
                 if (fault_result == VM_FAULT_RESOLVED) {

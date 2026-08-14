@@ -73,7 +73,9 @@ exact grant and drains all cookie waiters. Syscalls 61 and 63-65 remain at the
 explicit boundary until supply and cache commit are connected. C6j adds the
 common EL0-return signal checkpoint required before production pager waits can
 resume. C6k publishes typed pager-backed VMAs with durable mapping-level VMO
-ownership; it does not yet admit their faults into the pager request path.
+ownership. C6l admits a missing page from one of those VMAs into the established
+request, scheduler, service-delivery, and terminal-failure path. Successful
+supply and cache residency remain unsupported.
 
 The register ABI is:
 
@@ -210,11 +212,14 @@ C6h makes request publication a separate one-shot transition. EL1 queues the
 exact `NevaPagerFaultV1` on the Pager's retained port only while its snapshotted
 generation is current. The call uses the fixed `NEVA_PAGER_INTERFACE_ID`
 (`"NEVAPAGE"`) and transfers the exact FrameGrant with read, write, and RPC
-rights but no transfer right. Receive creates a receiver-local handle, writes
-that opaque token into `frame_handle`, and atomically publishes the server
-invocation and received-handle ownership under the port lock. A racing
-cancellation therefore either owns the complete dispatched call or observes no
-published invocation; it cannot strand a mapping or capability.
+rights plus the inspect right required by `QUERY`, but no transfer right.
+Receive creates a receiver-local handle, writes that opaque token into
+`frame_handle`, and atomically publishes the server invocation and
+received-handle ownership under the port lock. A racing cancellation therefore
+either owns the complete dispatched call or observes no published invocation;
+it cannot strand a mapping or capability. A non-OK service reply is a failed
+delivery, not an acknowledgement, and terminalizes the request so a malformed
+pager response cannot strand a waiter.
 
 The FrameGrant is durable service state, not an ordinary borrowed call handle.
 A successful service reply acknowledges only that the pager accepted delivery;
@@ -261,6 +266,27 @@ handle before fork, discards the inherited child VMA through exec, and unmaps
 the parent VMA without touching it. C6k deliberately leaves `VM_AREA_VM_OBJECT`
 faults outside lazy-anonymous resolution, so an early access fails as an invalid
 mapping instead of publishing a request until C6l connects fault admission.
+
+C6l connects direct lower-EL faults on `VM_AREA_VM_OBJECT` to the existing pager
+transaction. EL1 pins the address space and mapping-level backing, snapshots the
+exact object, generation-qualified page index, protection, and access, then
+drops the VM lock before reserving the request. It reacquires the VM lock to
+revalidate that the same VMA/backing/object/page is still missing before linking
+the waiter and installing `BLOCK_REASON_PAGER`. The waiter is visible before
+the one-shot service publication; delivery then occurs with no VM, scheduler,
+Pager, capability, or PMM lock held. Admission failure cancels a newly created
+request and restores every snapshot, address-space, scheduler, frame, and
+in-flight owner.
+
+The production NevFS pager validates the delivered `NevaPagerFaultV1` and its
+queryable nontransferable FrameGrant, then completes the cookie with `IO` while
+successful supply remains unavailable. That completion cancels the dispatched
+delivery, revokes the exact grant, wakes the faulting thread, and reaches the
+common EL0-return checkpoint as synchronous `SIGBUS`; the handler resumes after
+the failed instruction. A failed service reply is also a terminal delivery
+failure. Direct self-recursion by the Pager's own service domain is rejected
+before request creation and increments the bounded recursion-reject counter.
+Dependency-chain recursion remains later C6 work.
 
 The fault record carries the exact pager/object generations, access kind, page
 index, cookie, and transferred frame-grant handle. The grant is bound to that
@@ -343,7 +369,7 @@ released exactly once on every success, cancellation, death, and OOM path.
 ## Acceptance
 
 C6 is complete only when the production behavior and verification gate in the
-Item C plan pass. The C6a-C6k foundation proves only ABI layout, typed
+Item C plan pass. The C6a-C6l foundation proves only ABI layout, typed
 VMO/Pager/FrameGrant lifecycle, immutable query fields, active service-domain
 binding, nontransferable Pager authority, provider-derived stable VMO
 identity/protection, zeroed grant-frame ownership, one quota-bounded wired pager
@@ -355,6 +381,8 @@ receiver-local grant ownership, binding-death cancellation, terminal grant
 revocation and waiter draining, ADMIN-authorized one-shot failure completion,
 single-checkpoint synchronous signal delivery before EL0 return, typed
 pager-backed VMA publication with mapping-owned references, invalid-input
-rejection, and clean tested teardown. It is not evidence for production VMA
-fault admission, trap-path blocking, supply commit, page-cache coherence,
-filesystem I/O, or demand paging.
+rejection, production VMA fault admission and trap-path blocking, validated
+FrameGrant delivery, terminal service-reply propagation, synchronous
+failure-to-signal handoff, and clean tested teardown. It is not evidence for
+successful supply commit, page-cache residency or coherence, filesystem page
+I/O, dependency-chain recursion detection, or executable demand paging.

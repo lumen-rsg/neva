@@ -621,6 +621,42 @@ NevaStatus pager_request_waiter_enqueue_blocked(
                           access, 1, waiter_out);
 }
 
+NevaStatus pager_request_admit_blocked(
+        PagerRequestSnapshot* snapshot, NevaThread* thread,
+        AddressSpace* address_space, uintptr_t virtual_page,
+        PagerAccess access, int* blocked_out) {
+    if (!snapshot || !snapshot->pager || !snapshot->request
+        || !snapshot->grant || snapshot->cookie == 0 || !thread
+        || !address_space || !blocked_out || *blocked_out) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+
+    PagerRequestWaiter* waiter = NULL;
+    NevaStatus status = pager_request_waiter_enqueue_blocked(
+        snapshot, thread, address_space, virtual_page, access, &waiter);
+    if (status != NEVA_STATUS_OK) {
+        if (snapshot->created) {
+            (void)pager_request_complete_failure(
+                snapshot->pager, snapshot->cookie,
+                NEVA_STATUS_CANCELLED, NULL);
+        }
+        pager_request_snapshot_release(snapshot);
+        return status;
+    }
+
+    NevaStatus delivery_status = snapshot->created
+        ? pager_request_publish(snapshot) : NEVA_STATUS_OK;
+    int must_switch = scheduler_commit_current_block(thread);
+    if (delivery_status != NEVA_STATUS_OK && must_switch) {
+        scheduler_cancel_current_block(thread);
+        pager_request_snapshot_release(snapshot);
+        return delivery_status;
+    }
+    pager_request_snapshot_release(snapshot);
+    *blocked_out = must_switch;
+    return NEVA_STATUS_OK;
+}
+
 static NevaStatus waiter_cancel(PagerRequestWaiter* waiter,
                                 NevaThread* mapped_thread) {
     if (!waiter || !waiter->pager || !waiter->request) {

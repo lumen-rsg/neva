@@ -18,6 +18,7 @@ typedef struct PagerObject {
     uint64_t cache_limit_pages;
     uint64_t resident_pages;
     uint64_t in_flight_requests;
+    uint64_t recursion_rejects;
     struct PagerRequestRecord* requests;
     uint32_t service_port_generation;
 } PagerObject;

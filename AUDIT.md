@@ -1138,6 +1138,27 @@ Progress:
   clean 70-check SMP-8 runs. Production fault admission, supply/cache residency,
   executable demand paging, and the EL0 page cache remain open. Syscalls 61 and
   63-65 still return `NOT_SUPPORTED`.
+- C6l admits a production missing-page fault from that object-backed VMA into
+  the established pager transaction. The trap path pins the address space and
+  mapping owner, snapshots and revalidates the exact VMA/object/page/access,
+  links a scheduler-owned waiter before one-shot delivery, and holds no VM or
+  Pager lock while blocking or invoking the service. The delivered FrameGrant
+  includes exactly the inspect authority needed for its immutable query and no
+  transfer authority. NevFS validates the fault/grant tuple and calls
+  `PAGER_FAIL(IO)`; delivery rejection is itself terminal, so an invalid pager
+  reply cannot strand the waiter. Completion revokes the grant, restores every
+  request/frame/address-space/scheduler owner, and resumes the fault frame
+  through exactly one synchronous `SIGBUS` handler before the existing
+  fork/exec/unmap lifecycle continues. Same-domain pager recursion is rejected
+  before request creation. Focused host coverage exercises scheduler-admission
+  rollback, synchronous delivery failure, explicit terminal completion, and
+  exact ownership baselines for twenty consecutive executions. The
+  warning-clean build, all 30 host suites, and all eight sanitizer-backed fuzz
+  domains pass. Canonical clean-media QEMU regression passes 63/66/70 checks at
+  1/4/8 vCPUs, including two consecutive clean 70-check SMP-8 runs. Successful
+  supply/cache residency, filesystem page-in, dependency-chain recursion,
+  executable demand paging, and the EL0 page cache remain open. Syscalls 61 and
+  63-65 still return `NOT_SUPPORTED`.
 
 ## Observed verification baseline
 
@@ -1156,7 +1177,7 @@ Progress:
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
   close-on-exec commit/rollback behavior, C6 typed pager lifecycle, VMA
   ownership, and return-handoff behavior, the Item B baseline, and SMP stress.
-  Two consecutive full 8-vCPU runs pass on the C6k implementation; the earlier
+  Two consecutive full 8-vCPU runs pass on the C6l implementation; the earlier
   C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
   passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.

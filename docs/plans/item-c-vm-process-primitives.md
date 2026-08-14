@@ -1,7 +1,7 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C5 closed and C6a-C6k implemented as of
-2026-08-14; C0-C5 foundation contracts frozen v1 on 2026-08-09 and C6
+Status: implementation active; C0-C5 closed and C6a-C6l implemented as of
+2026-08-15; C0-C5 foundation contracts frozen v1 on 2026-08-09 and C6
 pager/VMO contracts frozen v1 on 2026-08-14
 
 Audit source: `AUDIT.md`, architectural roadmap Item C
@@ -703,9 +703,28 @@ suites, and all eight sanitizer-backed fuzz domains pass. Canonical clean-media
 QEMU regression passes 63/66/70 checks at 1/4/8 vCPUs, including two
 consecutive clean 70-check SMP-8 runs.
 
-Production trap-path fault admission, successful supply/cache residency,
-executable demand paging, and the EL0 page cache remain C6 work. Syscalls 61 and
-63-65 remain transactionally `NOT_SUPPORTED`.
+C6l makes those missing-page faults live through the terminal half of the pager
+protocol. The lower-EL trap path pins and snapshots the exact VMA backing,
+object, page index, access, and address space, drops the VM lock, creates or
+coalesces the request, revalidates the unchanged missing mapping, then links the
+waiter before one-shot delivery. The scheduler either switches the blocked
+fault or observes a concurrent terminal wake and returns through the synchronous
+signal checkpoint. The service receives a queryable, rights-attenuated,
+nontransferable FrameGrant; NevFS validates the record/grant tuple and uses
+`PAGER_FAIL(IO)` because successful supply is not implemented yet. Invalid
+service replies terminalize delivery instead of acknowledging and stranding the
+waiter. The production EL0 probe closes the VMO handle, faults the retained VMA,
+observes exactly one synchronous `SIGBUS`, and then proves fork/exec/unmap
+lifecycle remains intact. Direct same-domain pager recursion fails before
+request creation; dependency-chain recursion remains open. The focused pager
+lifecycle suite passes twenty consecutive executions; the warning-clean build,
+all 30 host suites, and all eight sanitizer-backed fuzz domains pass. Canonical
+clean-media QEMU regression passes 63/66/70 checks at 1/4/8 vCPUs, including
+two consecutive clean 70-check SMP-8 runs.
+
+Successful `PAGER_SUPPLY`, cache residency, filesystem page-in, executable
+demand paging, dependency-chain recursion detection, and the EL0 page cache
+remain C6 work. Syscalls 61 and 63-65 remain transactionally `NOT_SUPPORTED`.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

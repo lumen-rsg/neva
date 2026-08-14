@@ -1,5 +1,11 @@
 #include "libneva.h"
 
+static volatile uint32_t g_pager_sigbus_count;
+
+static void pager_sigbus_handler(int signal) {
+    if (signal == SIGBUS) g_pager_sigbus_count++;
+}
+
 #include "filesystem_service.h"
 
 #define TEST_SHM_BYTES 4096U
@@ -307,6 +313,14 @@ static int test_pager(uint32_t namespace_handle) {
         : NEVA_STATUS_BAD_HANDLE;
     NevaStatus vmo_close = vmo.handle && vmo_map >= 0
         ? sys_handle_close(vmo.handle) : NEVA_STATUS_BAD_HANDLE;
+    sighandler_t prior_sigbus = sys_sigaction(SIGBUS, pager_sigbus_handler);
+    g_pager_sigbus_count = 0;
+    if (vmo_map >= 0 && vmo_close == NEVA_STATUS_OK) {
+        volatile uint8_t byte = *(volatile uint8_t*)(uintptr_t)vmo_map;
+        (void)byte;
+    }
+    int pager_fault_failed = g_pager_sigbus_count == 1;
+    (void)sys_sigaction(SIGBUS, prior_sigbus);
     NevaServiceResult snapshot = opened.handle ? sys_service_call(
         opened.handle, PAGER_FILE_RPC_CREATE_EXECUTABLE_SNAPSHOT,
         0, 0, 0, 0, NEVA_DEADLINE_INFINITE)
@@ -350,6 +364,7 @@ static int test_pager(uint32_t namespace_handle) {
             && vmo_map >= (int64_t)USER_MMAP_BASE
             && vmo_map < (int64_t)USER_MMAP_TOP
             && vmo_close == NEVA_STATUS_OK
+            && pager_fault_failed
             && vmo_unmap == NEVA_STATUS_OK
             && snapshot.status == NEVA_STATUS_OK && child_status == 0
         ? 0 : -1;
@@ -548,7 +563,7 @@ void main(void) {
         sys_exit(1);
     }
     neva_println("B5_PAGER: executable capability/PagerFile PASS");
-    neva_println("C6_PAGER_VMO: object mmap/close/fork/exec/unmap PASS");
+    neva_println("C6_PAGER_VMO: fault delivery/fail/signal/lifecycle PASS");
     neva_println("B6_REMOTE_EXEC: PagerFile snapshot to SYS_EXEC PASS");
     if (test_unit_boundaries() < 0) {
         neva_println("B6_UNIT_BOUNDARIES: FAIL");

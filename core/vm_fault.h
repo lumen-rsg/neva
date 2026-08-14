@@ -2,6 +2,8 @@
 
 #include "mmu.h"
 
+struct NevaThread;
+
 typedef enum {
     VM_ACCESS_READ = 1,
     VM_ACCESS_WRITE,
@@ -17,6 +19,10 @@ typedef enum {
 
 VmFaultResult vm_fault_resolve(AddressSpace* as, uintptr_t address,
                                VmAccessType access);
+NevaStatus vm_fault_admit_pager(struct NevaThread* thread,
+                                uintptr_t address,
+                                VmAccessType access,
+                                int* blocked_out);
 
 // Validates the complete range against authoritative VMAs before resolving
 // any lazy page. This is the user-copy boundary's fail-before-side-effects

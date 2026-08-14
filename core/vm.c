@@ -40,7 +40,7 @@ static VmAreaBacking* vm_area_backing(const VmArea* area) {
         ? (VmAreaBacking*)area->accounting : NULL;
 }
 
-static void vm_area_backing_release(VmAreaBacking* backing) {
+void vm_area_backing_release(VmAreaBacking* backing) {
     if (!backing) return;
     uint64_t irq_state = spinlock_acquire_irqsave(&backing->lock);
     int defer = 0;

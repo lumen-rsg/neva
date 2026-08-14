@@ -1852,7 +1852,8 @@ NevaStatus service_port_enqueue_pager_fault(
             .object_id = fault->pager_id,
             .transfer_objects = { object_acquire(frame_grant), NULL },
             .transfer_rights = {
-                HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
+                HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+                    | HANDLE_RIGHT_INSPECT,
                 0,
             },
             .payload_paddr = payload,
@@ -2983,7 +2984,10 @@ int service_syscall_reply(TrapFrame* frame, NevaThread* server) {
         return 0;
     }
     if (completed.pager_delivery) {
-        notify_kernel_completion(&completed, NEVA_STATUS_OK, server);
+        NevaStatus completion_status = (int64_t)reply_result <= 0
+            ? (NevaStatus)(int64_t)reply_result
+            : NEVA_STATUS_INVALID_ARGUMENT;
+        notify_kernel_completion(&completed, completion_status, server);
         release_call_resources(port, &completed);
         object_release(&port->base);
     } else if (!completed.asynchronous) {

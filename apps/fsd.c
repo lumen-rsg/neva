@@ -1528,6 +1528,41 @@ static NevaStatus serve_pager(FsdState* state, uint32_t port,
     return NEVA_STATUS_NOT_SUPPORTED;
 }
 
+static NevaStatus serve_page_fault(FsdState* state,
+                                   const NevaServiceInvocation* call) {
+    if (!state || !call || state->pager == NEVA_INVALID_HANDLE
+        || call->method != PAGER_REQUEST_PAGE_IN
+        || call->payload_length != sizeof(NevaPagerFaultV1)
+        || call->handle == NEVA_INVALID_HANDLE) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    const NevaPagerFaultV1* fault =
+        (const NevaPagerFaultV1*)(uintptr_t)call->arg0;
+    NevaFrameGrantInfoV1 grant = { 0 };
+    if (!fault || fault->magic != NEVA_PAGER_FAULT_MAGIC
+        || fault->version != NEVA_PAGER_ABI_VERSION
+        || fault->size != sizeof(*fault)
+        || fault->request != PAGER_REQUEST_PAGE_IN
+        || fault->access != PAGER_ACCESS_READ
+        || fault->fault_cookie == 0 || fault->object_id == 0
+        || fault->object_generation == 0 || fault->frame_handle != call->handle
+        || fault->reserved0 != 0
+        || (NevaStatus)(int64_t)sys_rpc(
+               call->handle, FRAME_GRANT_RPC_QUERY,
+               (uint64_t)(uintptr_t)&grant, sizeof(grant)) != NEVA_STATUS_OK
+        || grant.magic != NEVA_FRAME_GRANT_MAGIC
+        || grant.fault_cookie != fault->fault_cookie
+        || grant.object_id != fault->object_id
+        || grant.page_index != fault->page_index) {
+        (void)sys_handle_close(call->handle);
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    NevaStatus status = sys_pager_fail(
+        state->pager, fault->fault_cookie, NEVA_STATUS_IO);
+    (void)sys_handle_close(call->handle);
+    return status;
+}
+
 void main(int argc, char* argv[]) {
     static FsdState state = {
         .health_generation = 1,
@@ -1618,6 +1653,8 @@ void main(int argc, char* argv[]) {
             status = serve_file(&state, port, &call, &reply_handle);
         } else if (call.interface_id == NEVA_PAGER_FILE_INTERFACE_ID) {
             status = serve_pager(&state, port, &call, &reply_handle);
+        } else if (call.interface_id == NEVA_PAGER_INTERFACE_ID) {
+            status = serve_page_fault(&state, &call);
         } else {
             status = NEVA_STATUS_BAD_HANDLE;
         }

@@ -98,6 +98,16 @@ NevaStatus pager_request_waiter_enqueue_blocked(
     uintptr_t virtual_page,
     PagerAccess access,
     PagerRequestWaiter** waiter_out);
+// Consumes the snapshot. On success, blocked_out tells the trap boundary
+// whether it must switch; a concurrent terminal wake instead returns ready
+// with its synchronous signal pending.
+NevaStatus pager_request_admit_blocked(
+    PagerRequestSnapshot* snapshot,
+    struct NevaThread* thread,
+    struct AddressSpace* address_space,
+    uintptr_t virtual_page,
+    PagerAccess access,
+    int* blocked_out);
 NevaStatus pager_request_waiter_pin(PagerRequestWaiter* waiter);
 void pager_request_waiter_unpin(PagerRequestWaiter* waiter);
 NevaStatus pager_request_waiter_take(struct PagerObject* pager,

@@ -158,6 +158,28 @@ NevaStatus scheduler_pager_wait_complete(PagerRequestWaiter* waiter,
     return status;
 }
 
+int scheduler_commit_current_block(NevaThread* thread) {
+    pthread_mutex_lock(&fake_scheduler_lock);
+    int must_switch = thread && thread->state == THREAD_BLOCKED;
+    if (thread && !must_switch && thread->state == THREAD_READY) {
+        thread->state = THREAD_RUNNING;
+    }
+    pthread_mutex_unlock(&fake_scheduler_lock);
+    return must_switch;
+}
+
+void scheduler_cancel_current_block(NevaThread* thread) {
+    pthread_mutex_lock(&fake_scheduler_lock);
+    PagerRequestWaiter* waiter = pager_wait_state_cancel(thread, 0);
+    if (thread && thread->state == THREAD_BLOCKED) {
+        thread->state = THREAD_RUNNING;
+    }
+    pthread_mutex_unlock(&fake_scheduler_lock);
+    if (waiter) {
+        (void)pager_request_waiter_finish_scheduler_cancel(waiter, NULL);
+    }
+}
+
 typedef struct {
     PagerRequestWaiter* waiter;
     NevaThread* thread;
@@ -975,22 +997,40 @@ int main(void) {
                          "completion and cancellation race releases one owner");
     }
 
-    PagerRequestSnapshot delivery_failure = { 0 };
-    PagerRequestWaiter* delivery_failure_waiter = NULL;
+    PagerRequestSnapshot admission_rollback = { 0 };
+    int admission_rollback_blocked = 0;
     failed += expect(pager_request_begin(
                          pager, object, 1, PAGER_ACCESS_READ,
-                         &delivery_failure) == NEVA_STATUS_OK
-                     && pager_request_waiter_enqueue_blocked(
-                            &delivery_failure, &first_fault_thread,
-                            &first_fault_space, USER_MMAP_BASE,
-                            PAGER_ACCESS_READ, &delivery_failure_waiter)
-                            == NEVA_STATUS_OK,
-                     "delivery failure request owns one blocked waiter");
+                         &admission_rollback) == NEVA_STATUS_OK,
+                     "admission rollback request prepared");
+    fail_next_scheduler_pin = 1;
+    failed += expect(pager_request_admit_blocked(
+                         &admission_rollback, &first_fault_thread,
+                         &first_fault_space, USER_MMAP_BASE,
+                         PAGER_ACCESS_READ, &admission_rollback_blocked)
+                         == NEVA_STATUS_CANCELLED
+                     && admission_rollback_blocked == 0
+                     && pager->requests == NULL
+                     && pager->in_flight_requests == 0
+                     && first_fault_space.vm.lifetime_state == 1
+                     && scheduler_pins == 0 && !fake_frame_allocated,
+                     "failed scheduler admission restores every owner");
+
+    PagerRequestSnapshot delivery_failure = { 0 };
+    int delivery_failure_blocked = 0;
+    failed += expect(pager_request_begin(
+                         pager, object, 1, PAGER_ACCESS_READ,
+                         &delivery_failure) == NEVA_STATUS_OK,
+                     "delivery failure request prepared");
     fail_next_pager_delivery = NEVA_STATUS_PEER_CLOSED;
-    failed += expect(pager_request_publish(&delivery_failure)
-                         == NEVA_STATUS_PEER_CLOSED
+    failed += expect(pager_request_admit_blocked(
+                         &delivery_failure, &first_fault_thread,
+                         &first_fault_space, USER_MMAP_BASE,
+                         PAGER_ACCESS_READ, &delivery_failure_blocked)
+                         == NEVA_STATUS_OK
+                     && delivery_failure_blocked == 0
                      && !pager_delivery_queued
-                     && first_fault_thread.state == THREAD_READY
+                     && first_fault_thread.state == THREAD_RUNNING
                      && first_fault_thread.wait.reason == BLOCK_REASON_NONE
                      && (first_fault_thread.signals.pending & (1U << SIGBUS))
                      && (first_fault_thread.signals.synchronous
@@ -999,29 +1039,29 @@ int main(void) {
                      && scheduler_pins == 0
                      && pager->in_flight_requests == 0
                      && !fake_frame_allocated,
-                     "delivery failure terminalizes and wakes exactly once");
-    pager_request_snapshot_release(&delivery_failure);
+                     "delivery failure reaches synchronous return checkpoint");
     failed += expect(pager->requests == NULL,
-                     "delivery failure snapshot releases terminal metadata");
+                     "delivery failure releases terminal metadata");
 
     first_fault_thread.signals.pending = 0;
     first_fault_thread.signals.synchronous = 0;
     PagerRequestSnapshot explicit_failure = { 0 };
-    PagerRequestWaiter* explicit_failure_waiter = NULL;
+    int explicit_failure_blocked = 0;
     failed += expect(pager_request_begin(
                          pager, object, 1, PAGER_ACCESS_READ,
-                         &explicit_failure) == NEVA_STATUS_OK
-                     && pager_request_waiter_enqueue_blocked(
-                            &explicit_failure, &first_fault_thread,
-                            &first_fault_space, USER_MMAP_BASE,
-                            PAGER_ACCESS_READ, &explicit_failure_waiter)
-                            == NEVA_STATUS_OK
-                     && pager_request_publish(&explicit_failure)
-                            == NEVA_STATUS_OK,
-                     "explicit failure request reaches the pager");
+                         &explicit_failure) == NEVA_STATUS_OK,
+                     "explicit failure request prepared");
+    uint64_t explicit_failure_cookie = explicit_failure.cookie;
+    failed += expect(pager_request_admit_blocked(
+                         &explicit_failure, &first_fault_thread,
+                         &first_fault_space, USER_MMAP_BASE,
+                         PAGER_ACCESS_READ, &explicit_failure_blocked)
+                         == NEVA_STATUS_OK
+                     && explicit_failure_blocked == 1,
+                     "explicit failure admission blocks after publication");
     complete_pager_delivery(NEVA_STATUS_OK, &pager_thread);
     failed += expect(pager_request_complete_failure(
-                         pager, explicit_failure.cookie,
+                         pager, explicit_failure_cookie,
                          NEVA_STATUS_ACCESS_DENIED, &pager_thread)
                          == NEVA_STATUS_INVALID_ARGUMENT
                      && first_fault_thread.state == THREAD_BLOCKED
@@ -1029,7 +1069,6 @@ int main(void) {
                      && pager->in_flight_requests == 1
                      && fake_frame_allocated && scheduler_pins == 1,
                      "invalid explicit failure preserves the active request");
-    uint64_t explicit_failure_cookie = explicit_failure.cookie;
     status = pager_request_complete_failure(
         pager, explicit_failure_cookie, NEVA_STATUS_IO, &pager_thread);
     failed += expect(status == NEVA_STATUS_OK
@@ -1047,7 +1086,6 @@ int main(void) {
                             NEVA_STATUS_IO, &pager_thread)
                             == NEVA_STATUS_STALE,
                      "explicit failure drains waiters and consumes one cookie");
-    pager_request_snapshot_release(&explicit_failure);
     failed += expect(pager->requests == NULL,
                      "explicit failure releases terminal request metadata");
 

@@ -1,8 +1,12 @@
 #include "vm_fault.h"
 
+#include "pager_object.h"
+#include "pager_request.h"
 #include "pmm.h"
+#include "thread.h"
 #include "vm.h"
 #include "vm_failure.h"
+#include "vm_object.h"
 
 static uintptr_t page_floor(uintptr_t address) {
     return address & ~((uintptr_t)USER_PAGE_SIZE - 1);
@@ -47,6 +51,120 @@ static int area_is_lazy_private(const VmArea* area) {
 static uint64_t pte_flags_for_area(const VmArea* area) {
     return (area->prot & VM_PROT_WRITE) != 0
         ? PTE_USER_PRIVATE_RW : PTE_USER_PRIVATE_RO;
+}
+
+static PagerAccess pager_access_from_vm(VmAccessType access) {
+    if (access == VM_ACCESS_WRITE) return PAGER_ACCESS_WRITE;
+    if (access == VM_ACCESS_EXECUTE) return PAGER_ACCESS_EXECUTE;
+    return PAGER_ACCESS_READ;
+}
+
+static int pager_area_matches(const VmArea* area, uintptr_t virtual_page,
+                              VmAreaBacking* backing, VmObject* object,
+                              uint64_t page_index, VmAccessType access) {
+    if (!area || area->kind != VM_AREA_VM_OBJECT
+        || area->accounting != backing || area->object != object
+        || !area_allows(area, access) || virtual_page < area->start
+        || virtual_page >= area->end) {
+        return 0;
+    }
+    uint64_t delta = virtual_page - area->start;
+    return delta <= UINT64_MAX - area->backing_offset
+        && (area->backing_offset + delta) / USER_PAGE_SIZE == page_index;
+}
+
+NevaStatus vm_fault_admit_pager(NevaThread* thread, uintptr_t address,
+                                VmAccessType access, int* blocked_out) {
+    if (!thread || !thread->address_space || !blocked_out || *blocked_out
+        || (access != VM_ACCESS_READ && access != VM_ACCESS_WRITE
+            && access != VM_ACCESS_EXECUTE)) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+
+    AddressSpace* as = thread->address_space;
+    NevaStatus status = vm_address_pin(&as->vm);
+    if (status != NEVA_STATUS_OK) return status;
+
+    uintptr_t virtual_page = page_floor(address);
+    VmAreaBacking* backing = NULL;
+    VmObject* object = NULL;
+    uint64_t page_index = 0;
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    const VmArea* area = vm_area_find(&as->vm.areas, address);
+    if (!area || area->kind != VM_AREA_VM_OBJECT) {
+        status = NEVA_STATUS_NOT_FOUND;
+        goto unlock;
+    }
+    if (!area_allows(area, access)) {
+        status = NEVA_STATUS_ACCESS_DENIED;
+        goto unlock;
+    }
+    if (mmu_get_physical(as, virtual_page) != 0
+        || vm_retained_find(&as->vm, virtual_page) != 0) {
+        status = NEVA_STATUS_BAD_STATE;
+        goto unlock;
+    }
+    backing = (VmAreaBacking*)area->accounting;
+    status = vm_area_backing_acquire(backing);
+    if (status != NEVA_STATUS_OK) goto unlock;
+    object = (VmObject*)area->object;
+    uint64_t delta = virtual_page - area->start;
+    if (delta > UINT64_MAX - area->backing_offset) {
+        status = NEVA_STATUS_OVERFLOW;
+        goto unlock;
+    }
+    page_index = (area->backing_offset + delta) / USER_PAGE_SIZE;
+
+unlock:
+    vm_address_unlock(&as->vm, irq_state);
+    if (status != NEVA_STATUS_OK) goto out;
+
+    PagerObject* pager = object->pager;
+    if (!pager || pager->service_domain == (NevaObject*)thread->service_domain) {
+        if (pager) {
+            uint64_t pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
+            if (pager->recursion_rejects != UINT64_MAX) {
+                pager->recursion_rejects++;
+            }
+            spinlock_release(&pager->lock);
+            spinlock_irq_restore(pager_irq_state);
+        }
+        status = NEVA_STATUS_BAD_STATE;
+        goto out;
+    }
+
+    PagerAccess pager_access = pager_access_from_vm(access);
+    PagerRequestSnapshot snapshot = { 0 };
+    status = pager_request_begin(
+        pager, object, page_index, pager_access, &snapshot);
+    if (status != NEVA_STATUS_OK) goto out;
+
+    irq_state = vm_address_lock(&as->vm);
+    area = vm_area_find(&as->vm.areas, address);
+    int still_valid = pager_area_matches(
+        area, virtual_page, backing, object, page_index, access)
+        && mmu_get_physical(as, virtual_page) == 0
+        && vm_retained_find(&as->vm, virtual_page) == 0;
+    vm_address_unlock(&as->vm, irq_state);
+    if (!still_valid) {
+        if (snapshot.created) {
+            (void)pager_request_complete_failure(
+                snapshot.pager, snapshot.cookie,
+                NEVA_STATUS_CANCELLED, NULL);
+        }
+        pager_request_snapshot_release(&snapshot);
+        status = NEVA_STATUS_STALE;
+        goto out;
+    }
+
+    status = pager_request_admit_blocked(
+        &snapshot, thread, as, virtual_page, pager_access, blocked_out);
+
+out:
+    vm_area_backing_release(backing);
+    vm_address_unpin(&as->vm);
+    vm_area_backing_reap_deferred();
+    return status;
 }
 
 VmFaultResult vm_fault_resolve(AddressSpace* as, uintptr_t address,

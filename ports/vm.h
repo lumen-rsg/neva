@@ -185,6 +185,7 @@ size_t vm_retained_pool_available(void);
 void vm_area_backing_init(VmAreaBacking* backing, void* object,
                           VmAreaBackingDestroy destroy);
 NevaStatus vm_area_backing_acquire(VmAreaBacking* backing);
+void vm_area_backing_release(VmAreaBacking* backing);
 void vm_area_backing_discard(VmAreaBacking* backing);
 void vm_area_backing_reap_deferred(void);
 uint64_t vm_area_backing_reference_count(VmAreaBacking* backing);
