@@ -839,10 +839,22 @@ sanitizer-backed fuzz domains pass. Canonical clean-media QEMU regression passes
 69/72/76 checks at 1/4/8 vCPUs, including two consecutive clean 76-check SMP-8
 runs.
 
-Multi-page `MSYNC`, invalidate-after-sync, dependency-chain recursion detection,
-executed-instruction demand paging, and deterministic EL0 victim selection
-remain C6 work. Syscall 63 implements clean discard and aligned shrink truncate;
-syscalls 64-65 implement the bounded C6q/C6r one-page writeback boundary.
+C6s implements synchronous `MSYNC` batches of two through eight pages within one
+shared writable VMA and pager-backed VMO. It preallocates and revalidates the
+whole range before atomically publishing new per-page writeback records, joins
+already-active pages without duplicate delivery, and waits on one retained
+aggregate event. A page-level failure makes the range result `IO`; timeout
+removes only the caller. The production NevFS journal now carries a real
+two-page file: both distinct dirty pages survive invalid-range rollback, bounded
+batch timeout plus join, clean discard/refill, and provider/vfsd restart. The
+warning-clean build, all 30 host suites, and all eight sanitizer-backed fuzz
+domains pass. Canonical clean-media QEMU regression passes 70/73/77 checks at
+1/4/8 vCPUs, including two consecutive clean 77-check SMP-8 runs.
+
+Asynchronous multi-page `MSYNC`, invalidate-after-sync, dependency-chain
+recursion detection, executed-instruction demand paging, and deterministic EL0
+victim selection remain C6 work. Syscall 63 implements clean discard and aligned
+shrink truncate; syscalls 64-65 implement the bounded C6q-C6s writeback boundary.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

@@ -332,6 +332,8 @@ BOOT_CHECKS = [
      'C6r: failed writeback remained dirty and observable'),
     (b'C6_SYNC_WRITEBACK: deadline/error/durable refill PASS',
      'C6r: synchronous writeback honored deadline and terminal result'),
+    (b'C6_BATCH_WRITEBACK: two-page atomic admission/refill PASS',
+     'C6s: multi-page sync admitted and durably refilled the full range'),
     (b'B5_MUTATION: create/write/rename/link/unlink PASS',
      'B5: writable provider mutation transaction'),
     (b'B5_MUTATION_FAILURE: conflict rollback PASS',

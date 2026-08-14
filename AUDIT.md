@@ -1295,6 +1295,25 @@ Progress:
   Multi-page batching, invalidate-after-sync, dependency recursion,
   executed-instruction paging, and deterministic EL0 victim selection remain
   open.
+- C6s implements synchronous `MSYNC` batches of two through eight pages within
+  one shared writable VMA and pager-backed VMO. EL1 preallocates every new
+  record, FrameGrant, delivery context, and completion object, then revalidates
+  the full range and every shared alias before atomically publishing the batch
+  under the VMO-to-Pager lock order. Clean pages are no-ops; already-active pages
+  join without duplicate provider delivery. One retained aggregate event
+  completes only after every page reaches its exact terminal result, reports
+  `IO` if any page fails, and preserves all admitted transactions after caller
+  timeout. Invalid ranges fail before dirty-state mutation. The NevFS journal
+  now persists a genuine two-page mutable file: the production probe dirties
+  both pages, proves a three-page VMA overrun leaves both charges intact,
+  times out without cancelling a delayed second-page transaction, joins the
+  live batch, then reproduces `M0` and page-one `M1` after clean discard/refill
+  and after provider plus vfsd restart. The warning-clean
+  build, all 30 host suites, and all eight sanitizer-backed fuzz domains pass.
+  Canonical clean-media QEMU regression passes 70/73/77 checks at 1/4/8 vCPUs,
+  including two consecutive clean 77-check SMP-8 runs. Asynchronous multi-page
+  ranges, invalidate-after-sync, dependency recursion, executed-instruction
+  paging, and deterministic EL0 victim selection remain open.
 
 ## Observed verification baseline
 
@@ -1307,13 +1326,13 @@ Progress:
 - All 30 host suites pass. Sanitizer-backed libFuzzer harnesses eight domains for
   5,000 ELF, DTB, filesystem, init-manifest, boot-bundle, filesystem-service,
   service-format, and network-protocol inputs without a finding.
-- Full QEMU runs pass 69 checks at 1 vCPU, 72 at 4 vCPUs, and 76 at 8 vCPUs,
+- Full QEMU runs pass 70 checks at 1 vCPU, 73 at 4 vCPUs, and 77 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
   hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
   close-on-exec commit/rollback behavior, C6 typed pager lifecycle, VMA
   ownership, and return-handoff behavior, the Item B baseline, and SMP stress.
-  Two consecutive full 8-vCPU runs pass on the C6r implementation. The earlier
+  Two consecutive full 8-vCPU runs pass on the C6s implementation. The earlier
   C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
   passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.

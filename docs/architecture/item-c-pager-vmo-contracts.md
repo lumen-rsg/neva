@@ -84,7 +84,8 @@ invalidation arrives in C6o. C6p adds the first shared-write dirty transition.
 C6q implements one-page asynchronous writeback and exact-generation clean
 completion; synchronous deadlines, multi-page ranges, and invalidate-after-sync
 remain unsupported. C6r adds one-page synchronous waiting with absolute
-deadlines and exact terminal error observation.
+deadlines and exact terminal error observation. C6s batches bounded synchronous
+ranges.
 
 The register ABI is:
 
@@ -406,6 +407,19 @@ private monotonic attempt ID is not part of the EL0 ABI and gives the delivery
 callback the same protection. Clean and absent pages still complete immediately
 without checking an already-expired deadline because no wait is required.
 
+C6s accepts a synchronous range of two through eight pages when the complete
+range belongs to one shared writable VMA and one pager-backed VMO. EL1 validates
+every page, allocates every new record, FrameGrant, delivery context, and
+completion object, and validates every alias before publishing any page. Under
+the common VMO-to-Pager lock order it then write-protects and publishes all new
+dirty generations together. Clean pages are no-ops, and pages already in an
+active writeback attach to the batch without a duplicate provider request. A
+single retained aggregate event completes only after every attached page reaches
+its exact terminal result; any page failure yields `IO`, while deadline expiry
+unlinks only the range waiter and leaves every admitted transaction live. Invalid
+alignment, overflow, range size, VMA boundary, protection, or backing identity
+fails before mutation. Asynchronous multi-page ranges remain unsupported.
+
 Invalidation is page-aligned and generation-qualified. Clean unused pages may be
 discarded. Truncate first advances object generation and size, cancels requests
 beyond EOF, removes affected PTEs with ASID-qualified invalidation, and then
@@ -482,6 +496,17 @@ writeback persists `S6`, which survives clean discard, block-backed refill,
 provider restart, and vfsd restart. Multi-page batching, invalidate-after-sync,
 dependency recursion, execution-backed demand paging, and deterministic EL0
 victim selection remain open.
+
+C6s expands the NevFS mutable-file journal to a genuine two-page payload in the
+filesystem's reserved journal region. The production probe dirties both distinct
+resident pages, proves a three-page VMA overrun is rejected while both dirty
+charges remain, times out without cancelling a delayed second-page completion,
+then joins the exact two-page range and observes one aggregate success only after
+both generation-qualified provider transactions complete.
+Both `M0` and page-one `M1` survive clean discard, pager refill, provider restart,
+and vfsd restart. Bounded synchronous batching is therefore implemented;
+asynchronous multi-page ranges, invalidate-after-sync, dependency recursion,
+execution-backed demand paging, and deterministic EL0 victim selection remain.
 
 ## Transactions, locks, and accounting
 

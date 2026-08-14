@@ -12,11 +12,14 @@
 #define FSD_PAGER_OBJECT_OFFSET 0x300ULL
 #define FSD_NODE_MAX 16U
 #define FSD_OVERLAY_NODE 6U
-#define FSD_OVERLAY_DATA_MAX 256U
+#define FSD_OVERLAY_PAGE_COUNT 2U
+#define FSD_OVERLAY_DATA_MAX (FSD_OVERLAY_PAGE_COUNT * USER_PAGE_SIZE)
 #define FSD_PAGER_BINDING_MAX 8U
 #define FSD_JOURNAL_HEADER_SECTOR 24ULL
 #define FSD_JOURNAL_PAYLOAD_SECTOR 25ULL
-#define FSD_JOURNAL_HOME_SECTOR 26ULL
+#define FSD_OVERLAY_SECTORS 17U
+#define FSD_JOURNAL_HOME_SECTOR \
+    (FSD_JOURNAL_PAYLOAD_SECTOR + FSD_OVERLAY_SECTORS)
 #define FSD_JOURNAL_MAGIC 0x314A3542U // "B5J1"
 #define FSD_OVERLAY_MAGIC 0x31573542U // "B5W1"
 
@@ -52,7 +55,7 @@ typedef struct {
     char primary[32];
     char link[32];
     uint8_t data[FSD_OVERLAY_DATA_MAX];
-    uint8_t reserved[172];
+    uint8_t reserved[428];
 } FsdOverlay;
 
 typedef struct {
@@ -66,13 +69,14 @@ typedef struct {
 typedef struct {
     uint64_t object_id;
     uint64_t object_generation;
-    uint64_t dirty_generation;
+    uint64_t dirty_generation[FSD_OVERLAY_PAGE_COUNT];
     uint32_t node;
     uint8_t writeback_error_injected;
     uint8_t writeback_delay_injected;
 } FsdPagerBinding;
 
-_Static_assert(sizeof(FsdOverlay) == 512, "FsdOverlay layout changed");
+_Static_assert(sizeof(FsdOverlay) == FSD_OVERLAY_SECTORS * 512U,
+               "FsdOverlay layout changed");
 _Static_assert(sizeof(FsdJournalHeader) == 512,
                "FsdJournalHeader layout changed");
 
@@ -95,6 +99,8 @@ typedef struct {
     uint32_t directory_generation;
     FsdNode nodes[FSD_NODE_MAX];
     FsdOverlay overlay;
+    FsdOverlay journal_payload;
+    FsdOverlay journal_home;
     FsdPagerBinding pager_bindings[FSD_PAGER_BINDING_MAX];
     uint8_t executable[FSD_EXECUTABLE_MAX];
 } FsdState;
@@ -274,6 +280,25 @@ static int block_write(FsdState* state, uint64_t sector,
                        uint32_t sector_count, uint8_t* input) {
     return block_transfer(state, NEVA_BLOCK_OP_WRITE, sector, sector_count,
                           input, NEVA_BLOCK_REQUEST_FLAG_FUA);
+}
+
+static int block_extent(FsdState* state, uint8_t opcode, uint64_t sector,
+                        uint32_t sector_count, uint8_t* bytes) {
+    uint32_t transferred = 0;
+    while (transferred < sector_count) {
+        uint32_t chunk = sector_count - transferred;
+        if (chunk > 8U) chunk = 8U;
+        int result = opcode == NEVA_BLOCK_OP_WRITE
+            ? block_write(
+                  state, sector + transferred, chunk,
+                  bytes + transferred * 512U)
+            : block_submit(
+                  state, sector + transferred, chunk,
+                  bytes + transferred * 512U);
+        if (result < 0) return -1;
+        transferred += chunk;
+    }
+    return 0;
 }
 
 static int open_block_queue(FsdState* state) {
@@ -815,8 +840,10 @@ static int journal_stage(FsdState* state) {
     header.generation = state->overlay.generation;
     header.payload_checksum = state->overlay.checksum;
     header.header_checksum = journal_header_checksum(&header);
-    return block_write(state, FSD_JOURNAL_PAYLOAD_SECTOR, 1,
-                       (uint8_t*)&state->overlay) < 0
+    return block_extent(
+               state, NEVA_BLOCK_OP_WRITE, FSD_JOURNAL_PAYLOAD_SECTOR,
+               FSD_OVERLAY_SECTORS,
+               (uint8_t*)&state->overlay) < 0
             || journal_flush(state) < 0
             || block_write(state, FSD_JOURNAL_HEADER_SECTOR, 1,
                            (uint8_t*)&header) < 0
@@ -826,8 +853,10 @@ static int journal_stage(FsdState* state) {
 
 static int journal_finish(FsdState* state) {
     FsdJournalHeader clear = { 0 };
-    return block_write(state, FSD_JOURNAL_HOME_SECTOR, 1,
-                       (uint8_t*)&state->overlay) < 0
+    return block_extent(
+               state, NEVA_BLOCK_OP_WRITE, FSD_JOURNAL_HOME_SECTOR,
+               FSD_OVERLAY_SECTORS,
+               (uint8_t*)&state->overlay) < 0
             || journal_flush(state) < 0
             || block_write(state, FSD_JOURNAL_HEADER_SECTOR, 1,
                            (uint8_t*)&clear) < 0
@@ -841,27 +870,31 @@ static int journal_commit(FsdState* state) {
 
 static int journal_load(FsdState* state) {
     FsdJournalHeader header;
-    FsdOverlay payload;
-    FsdOverlay home;
     if (block_submit(state, FSD_JOURNAL_HEADER_SECTOR, 1,
                      (uint8_t*)&header) < 0
-        || block_submit(state, FSD_JOURNAL_HOME_SECTOR, 1,
-                        (uint8_t*)&home) < 0) return -1;
-    if (home.magic == FSD_OVERLAY_MAGIC
-        && home.checksum == overlay_checksum(&home)) {
-        state->overlay = home;
+        || block_extent(
+               state, NEVA_BLOCK_OP_READ, FSD_JOURNAL_HOME_SECTOR,
+               FSD_OVERLAY_SECTORS,
+               (uint8_t*)&state->journal_home) < 0) return -1;
+    if (state->journal_home.magic == FSD_OVERLAY_MAGIC
+        && state->journal_home.checksum
+               == overlay_checksum(&state->journal_home)) {
+        state->overlay = state->journal_home;
     }
     if (header.magic != FSD_JOURNAL_MAGIC) return 0;
     if (header.header_checksum != journal_header_checksum(&header)
-        || block_submit(state, FSD_JOURNAL_PAYLOAD_SECTOR, 1,
-                        (uint8_t*)&payload) < 0
-        || payload.magic != FSD_OVERLAY_MAGIC
-        || payload.generation != header.generation
-        || payload.checksum != header.payload_checksum
-        || payload.checksum != overlay_checksum(&payload)) {
+        || block_extent(
+               state, NEVA_BLOCK_OP_READ, FSD_JOURNAL_PAYLOAD_SECTOR,
+               FSD_OVERLAY_SECTORS,
+               (uint8_t*)&state->journal_payload) < 0
+        || state->journal_payload.magic != FSD_OVERLAY_MAGIC
+        || state->journal_payload.generation != header.generation
+        || state->journal_payload.checksum != header.payload_checksum
+        || state->journal_payload.checksum
+               != overlay_checksum(&state->journal_payload)) {
         return -1;
     }
-    state->overlay = payload;
+    state->overlay = state->journal_payload;
     if (journal_finish(state) < 0) return -1;
     neva_println("B5_JOURNAL_RECOVERY: committed replay PASS");
     return 0;
@@ -1638,24 +1671,35 @@ static NevaStatus serve_page_fault(FsdState* state,
             || fault->frame_handle != 0
             || call->handle != NEVA_INVALID_HANDLE
             || binding->node != FSD_OVERLAY_NODE
-            || fault->page_index != 0
-            || binding->dirty_generation != 0) {
+            || fault->page_index >= FSD_OVERLAY_PAGE_COUNT
+            || binding->dirty_generation[fault->page_index] != 0) {
             return NEVA_STATUS_BAD_STATE;
         }
-        binding->dirty_generation = fault->fault_cookie;
+        binding->dirty_generation[fault->page_index] = fault->fault_cookie;
         neva_println("C6_DIRTY_NOTIFY: generation-qualified PASS");
         return NEVA_STATUS_OK;
     }
 
     if (fault->request == PAGER_REQUEST_WRITEBACK) {
         NevaFrameGrantInfoV1 grant = { 0 };
+        uint64_t file_offset = 0;
+        uint64_t valid_bytes = 0;
+        if (fault->page_index <= UINT64_MAX / USER_PAGE_SIZE) {
+            file_offset = fault->page_index * USER_PAGE_SIZE;
+            valid_bytes = file_offset < state->overlay.data_length
+                ? state->overlay.data_length - file_offset : 0;
+        }
+        if (valid_bytes > USER_PAGE_SIZE) valid_bytes = USER_PAGE_SIZE;
         if (fault->access != PAGER_ACCESS_WRITE
             || fault->object_generation != binding->object_generation
             || call->handle == NEVA_INVALID_HANDLE
             || fault->frame_handle != call->handle
             || binding->node != FSD_OVERLAY_NODE
-            || fault->page_index != 0
-            || binding->dirty_generation != fault->fault_cookie
+            || fault->page_index > UINT64_MAX / USER_PAGE_SIZE
+            || valid_bytes == 0
+            || fault->page_index >= FSD_OVERLAY_PAGE_COUNT
+            || binding->dirty_generation[fault->page_index]
+                   != fault->fault_cookie
             || (NevaStatus)(int64_t)sys_rpc(
                    call->handle, FRAME_GRANT_RPC_QUERY,
                    (uint64_t)(uintptr_t)&grant, sizeof(grant))
@@ -1673,16 +1717,20 @@ static NevaStatus serve_page_fault(FsdState* state,
         NevaStatus durable = NEVA_STATUS_IO;
         if (mapping >= (int64_t)USER_MMAP_BASE
             && mapping < (int64_t)USER_MMAP_TOP) {
-            memcpy(state->overlay.data, (const void*)(uintptr_t)mapping,
-                   state->overlay.data_length);
-            if (state->overlay.data_length >= 2
-                && state->overlay.data[0] == 'T'
-                && state->overlay.data[1] == '6'
+            memcpy(state->overlay.data + file_offset,
+                   (const void*)(uintptr_t)mapping, valid_bytes);
+            if (valid_bytes >= 2
+                && ((fault->page_index == 0
+                     && state->overlay.data[file_offset] == 'T'
+                     && state->overlay.data[file_offset + 1U] == '6')
+                    || (fault->page_index == 1
+                        && state->overlay.data[file_offset] == 'M'
+                        && state->overlay.data[file_offset + 1U] == '1'))
                 && !binding->writeback_delay_injected) {
                 binding->writeback_delay_injected = 1;
                 sys_sleep(20);
             }
-            if (state->overlay.data_length >= 2
+            if (fault->page_index == 0 && valid_bytes >= 2
                 && state->overlay.data[0] == 'E'
                 && state->overlay.data[1] == '6'
                 && !binding->writeback_error_injected) {
@@ -1702,7 +1750,7 @@ static NevaStatus serve_page_fault(FsdState* state,
         (void)sys_handle_close(call->handle);
         if (status == NEVA_STATUS_OK && duplicate == NEVA_STATUS_STALE) {
             if (durable == NEVA_STATUS_OK) {
-                binding->dirty_generation = 0;
+                binding->dirty_generation[fault->page_index] = 0;
                 neva_println("C6_WRITEBACK: durable exact-generation PASS");
                 return NEVA_STATUS_OK;
             }
@@ -1714,7 +1762,8 @@ static NevaStatus serve_page_fault(FsdState* state,
 
     if (fault->object_generation > binding->object_generation) {
         binding->object_generation = fault->object_generation;
-        binding->dirty_generation = 0;
+        memset(binding->dirty_generation, 0,
+               sizeof(binding->dirty_generation));
     }
 
     NevaFrameGrantInfoV1 grant = { 0 };

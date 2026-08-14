@@ -74,6 +74,7 @@ typedef enum {
 } NevaMsyncFlags;
 
 #define NEVA_MSYNC_FLAGS_MASK (NEVA_MSYNC_ASYNC | NEVA_MSYNC_INVALIDATE)
+#define NEVA_MSYNC_MAX_PAGES 8U
 
 typedef struct {
     uint32_t magic;

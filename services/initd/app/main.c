@@ -219,9 +219,9 @@ static int terminate_and_restart(int unit) {
     return wait_unit_restarted(unit, generation, now_ms() + 10000U);
 }
 
-static int read_namespace_handle_path(uint32_t namespace_handle,
-                                      const char* path,
-                                      const char* expected) {
+static int read_namespace_handle_path_at(uint32_t namespace_handle,
+                                         const char* path, uint64_t offset,
+                                         const char* expected) {
     if (!namespace_handle) return -1;
     size_t path_length = strlen(path);
     size_t expected_length = strlen(expected);
@@ -257,6 +257,7 @@ static int read_namespace_handle_path(uint32_t namespace_handle,
         .version = NEVA_FILESYSTEM_ABI_VERSION,
         .size = sizeof(io),
         .data_region_handle = transfer,
+        .offset = offset,
         .data_length = (uint32_t)expected_length,
         .expected_change_generation = 1,
     };
@@ -276,12 +277,20 @@ static int read_namespace_handle_path(uint32_t namespace_handle,
         && info.magic == NEVA_FILE_INFO_MAGIC
         && info.version == NEVA_FILESYSTEM_ABI_VERSION
         && info.size == sizeof(info)
-        && info.byte_size >= expected_length
+        && offset <= info.byte_size
+        && expected_length <= info.byte_size - offset
         && memcmp(mapping, expected, expected_length) == 0;
     (void)sys_handle_close(opened.handle);
     if (mapping && mapping != (void*)-1) (void)sys_shm_unmap(shm);
     else if (shm) (void)sys_handle_close(shm);
     return valid ? 0 : -1;
+}
+
+static int read_namespace_handle_path(uint32_t namespace_handle,
+                                      const char* path,
+                                      const char* expected) {
+    return read_namespace_handle_path_at(
+        namespace_handle, path, 0, expected);
 }
 
 static NevaStatus namespace_resolve_status(uint32_t namespace_handle,
@@ -315,6 +324,13 @@ static int read_namespace_path(const char* path, const char* expected) {
     int vfsd = init_manifest_find_unit(&g_manifest, "vfsd.service");
     return vfsd < 0 ? -1 : read_namespace_handle_path(
         g_backend.activation_remote[vfsd], path, expected);
+}
+
+static int read_namespace_path_at(const char* path, uint64_t offset,
+                                  const char* expected) {
+    int vfsd = init_manifest_find_unit(&g_manifest, "vfsd.service");
+    return vfsd < 0 ? -1 : read_namespace_handle_path_at(
+        g_backend.activation_remote[vfsd], path, offset, expected);
 }
 
 static int verify_empty_namespace_restart(void) {
@@ -870,12 +886,16 @@ static int verify_filesystem_restarts(void) {
     }
     if (terminate_and_restart(provider) < 0
         || read_namespace_path("nevfs/test.txt", "Hello from Neva!") < 0
-        || read_namespace_path("nevfs/state.link", "S6 durable state\n") < 0) {
+        || read_namespace_path("nevfs/state.link", "M0 durable state\n") < 0
+        || read_namespace_path_at(
+               "nevfs/state.link", USER_PAGE_SIZE, "M1") < 0) {
         return -2;
     }
     if (terminate_and_restart(vfsd) < 0
         || read_namespace_path("nevfs/test.txt", "Hello from Neva!") < 0
-        || read_namespace_path("nevfs/state.link", "S6 durable state\n") < 0) {
+        || read_namespace_path("nevfs/state.link", "M0 durable state\n") < 0
+        || read_namespace_path_at(
+               "nevfs/state.link", USER_PAGE_SIZE, "M1") < 0) {
         return -3;
     }
     return 0;

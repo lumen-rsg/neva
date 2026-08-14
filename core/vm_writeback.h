@@ -9,6 +9,7 @@ struct FrameGrant;
 struct NevaEvent;
 struct NevaThread;
 struct PagerObject;
+struct PagerWritebackBatchMember;
 struct VmObject;
 
 typedef enum {
@@ -26,6 +27,7 @@ typedef struct PagerWritebackRecord {
     uint64_t dirty_generation;
     uint64_t attempt_id;
     PagerWritebackState state;
+    struct PagerWritebackBatchMember* batch_waiters;
     struct PagerWritebackRecord* next;
 } PagerWritebackRecord;
 
