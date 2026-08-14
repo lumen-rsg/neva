@@ -4,6 +4,7 @@
 
 #include "handle.h"
 #include "pager_object.h"
+#include "pager_request.h"
 #include "pmm.h"
 #include "user_access.h"
 #include "vm.h"
@@ -178,6 +179,97 @@ NevaStatus vm_object_resident_commit_owned(VmObject* object,
     spinlock_irq_restore(pager_irq_state);
     spinlock_release(&object->lock);
     spinlock_irq_restore(object_irq_state);
+    return status;
+}
+
+NevaStatus vm_object_invalidate_clean(VmObject* object, uint64_t offset,
+                                      uint64_t length,
+                                      uint64_t expected_generation,
+                                      uint64_t* evicted_pages_out) {
+    if (!object || !object->pager || !evicted_pages_out
+        || *evicted_pages_out != 0 || length == 0
+        || (offset & (USER_PAGE_SIZE - 1U)) != 0
+        || (length & (USER_PAGE_SIZE - 1U)) != 0
+        || offset > UINT64_MAX - length) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint64_t end = offset + length;
+    uint64_t first_page = offset / USER_PAGE_SIZE;
+    uint64_t end_page = end / USER_PAGE_SIZE;
+    uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
+    uint64_t pager_irq_state = spinlock_acquire_irqsave(
+        &object->pager->lock);
+    NevaStatus status = NEVA_STATUS_OK;
+    if (expected_generation == 0
+        || expected_generation != object->generation) {
+        status = NEVA_STATUS_STALE;
+    } else if (end > object->size_bytes) {
+        status = NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (status == NEVA_STATUS_OK) {
+        for (PagerRequestRecord* request = object->pager->requests;
+             request; request = request->next) {
+            if (request->object == object
+                && request->page_index >= first_page
+                && request->page_index < end_page) {
+                status = NEVA_STATUS_BUSY;
+                break;
+            }
+        }
+    }
+    uint64_t evicted_pages = 0;
+    if (status == NEVA_STATUS_OK) {
+        for (VmObjectResidentPage* page = object->resident;
+             page; page = page->next) {
+            if (page->object_generation != expected_generation
+                || page->page_index < first_page
+                || page->page_index >= end_page) {
+                continue;
+            }
+            if (pmm_frame_refcount(page->physical_address) != 1
+                || pmm_frame_pincount(page->physical_address) != 0) {
+                status = NEVA_STATUS_BUSY;
+                break;
+            }
+            evicted_pages++;
+        }
+    }
+    if (status == NEVA_STATUS_OK
+        && (object->resident_pages < evicted_pages
+            || object->pager->resident_pages < evicted_pages)) {
+        status = NEVA_STATUS_BAD_STATE;
+    }
+
+    VmObjectResidentPage* evicted = NULL;
+    if (status == NEVA_STATUS_OK) {
+        VmObjectResidentPage** link = &object->resident;
+        while (*link) {
+            VmObjectResidentPage* page = *link;
+            if (page->object_generation == expected_generation
+                && page->page_index >= first_page
+                && page->page_index < end_page) {
+                *link = page->next;
+                page->next = evicted;
+                evicted = page;
+            } else {
+                link = &page->next;
+            }
+        }
+        object->resident_pages -= evicted_pages;
+        object->pager->resident_pages -= evicted_pages;
+    }
+    spinlock_release(&object->pager->lock);
+    spinlock_irq_restore(pager_irq_state);
+    spinlock_release(&object->lock);
+    spinlock_irq_restore(object_irq_state);
+
+    while (evicted) {
+        VmObjectResidentPage* next = evicted->next;
+        (void)pmm_frame_release(evicted->physical_address);
+        kfree(evicted);
+        evicted = next;
+    }
+    if (status == NEVA_STATUS_OK) *evicted_pages_out = evicted_pages;
     return status;
 }
 

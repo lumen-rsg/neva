@@ -1,6 +1,6 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C5 closed and C6a-C6m implemented as of
+Status: implementation active; C0-C5 closed and C6a-C6n implemented as of
 2026-08-15; C0-C5 foundation contracts frozen v1 on 2026-08-09 and C6
 pager/VMO contracts frozen v1 on 2026-08-14
 
@@ -743,10 +743,35 @@ eight sanitizer-backed fuzz domains pass. Canonical clean-media QEMU regression
 passes 63/66/70 checks at 1/4/8 vCPUs, including two consecutive clean 70-check
 SMP-8 runs.
 
-Cache eviction/invalidation, dirty/writeback coherence, dependency-chain
-recursion detection, and demand paging an executed instruction stream remain C6
-work. The present block-backed NevFS supply is not yet a policy-bearing EL0 page
-cache. Syscalls 63-65 remain transactionally `NOT_SUPPORTED`.
+At the C6m boundary, cache eviction/invalidation, dirty/writeback coherence,
+dependency-chain recursion detection, and demand paging an executed instruction
+stream remained C6 work. The block-backed NevFS supply was not yet a
+policy-bearing EL0 page cache, and syscalls 63-65 remained transactionally
+`NOT_SUPPORTED`; C6n advances the clean invalidation portion below.
+
+C6n implements generation-qualified clean-unused invalidation through the
+`VMO_INVALIDATE` syscall's `PAGER_INVALIDATE_DISCARD_CLEAN` mode. The operation
+requires an explicit VMO `ADMIN` capability, a nonempty page-aligned range, zero
+`new_size`, and the exact current generation. It rejects the whole transaction
+with `BUSY` if any selected page has a PTE/reference, PMM pin, or live pager
+request. Commit detaches every selected residency record and decrements the
+VMO/Pager charges under their ordered locks, then releases frames and metadata
+outside the locks; stale, malformed, busy, and already-empty cases preserve
+exact baselines. The production probe retains a rights-bounded administrative
+duplicate after closing the originating VMO handle, proves invalidation is busy
+while either mapping exists, unmaps both, discards the clean page, observes zero
+resident pages, and verifies the next mapping performs a fresh NevFS/blockd
+refill with identical ELF bytes before the existing lifecycle teardown. Focused
+coverage also proves pinned-frame refusal and idempotent empty-range discard.
+The focused pager lifecycle suite passes twenty consecutive executions; the
+warning-clean build, all 30 host suites, and all eight sanitizer-backed fuzz
+domains pass. Canonical clean-media QEMU regression passes 63/66/70 checks at
+1/4/8 vCPUs, including two consecutive clean 70-check SMP-8 runs.
+
+Truncate invalidation, dirty/writeback coherence, dependency-chain recursion
+detection, executed-instruction demand paging, and deterministic EL0 victim
+selection remain C6 work. Syscall 63 rejects its unsupported truncate mode;
+syscalls 64-65 remain transactionally `NOT_SUPPORTED`.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

@@ -78,7 +78,9 @@ request, scheduler, service-delivery, and terminal-failure path. Successful
 supply and cache residency remain unsupported. C6m implements syscall 61,
 transfers the exact grant frame into one bounded kernel residency record, maps
 all still-valid waiters read-only, and services later missing mappings from that
-record without a second EL0 request. Syscalls 63-65 remain unsupported.
+record without a second EL0 request. C6n implements the
+`VMO_INVALIDATE(DISCARD_CLEAN)` suboperation for unused resident pages. Truncate
+invalidation and syscalls 64-65 remain unsupported.
 
 The register ABI is:
 
@@ -361,6 +363,18 @@ beyond EOF, removes affected PTEs with ASID-qualified invalidation, and then
 wakes faults. A partial final page is zeroed past EOF. Dirty-page discard is
 rejected as `BUSY` unless the completed writeback generation matches.
 
+C6n implements only the clean-unused discard boundary. The syscall requires an
+exact typed VMO capability with `ADMIN`, a page-aligned nonempty range, zero
+`new_size`, the current VMO generation, and exactly
+`PAGER_INVALIDATE_DISCARD_CLEAN`. Under the VMO-to-Pager lock order, EL1 first
+rejects any request in the range, then requires every selected frame to have
+exactly its cache-owner reference and zero pins. Any live PTE, cache-hit pin,
+request, grant, or malformed/stale input leaves the entire range and both
+residency counters unchanged. Commit detaches all selected records and updates
+the VMO/Pager charges atomically, then releases frames and metadata after both
+locks are dropped. An already-empty range succeeds with zero mutation. Truncate
+and dirty-page invalidation remain unsupported.
+
 ## Transactions, locks, and accounting
 
 Fault publication, supply, invalidation, and truncate are prepare/commit
@@ -384,7 +398,7 @@ released exactly once on every success, cancellation, death, and OOM path.
 ## Acceptance
 
 C6 is complete only when the production behavior and verification gate in the
-Item C plan pass. The C6a-C6m foundation proves only ABI layout, typed
+Item C plan pass. The C6a-C6n foundation proves only ABI layout, typed
 VMO/Pager/FrameGrant lifecycle, immutable query fields, active service-domain
 binding, nontransferable Pager authority, provider-derived stable VMO
 identity/protection, zeroed grant-frame ownership, one quota-bounded wired pager
@@ -399,7 +413,10 @@ pager-backed VMA publication with mapping-owned references, invalid-input
 rejection, production VMA fault admission and trap-path blocking, validated
 FrameGrant delivery, terminal service-reply propagation, synchronous
 failure-to-signal handoff, and clean tested teardown. It is not evidence for
-dirty/writeback coherence, cache eviction or invalidation, dependency-chain
-recursion detection, or demand paging an executed instruction stream. The C6m
+dirty/writeback coherence, truncate invalidation, dependency-chain recursion
+detection, or demand paging an executed instruction stream. The C6m
 NevFS probe does prove one block-backed clean-page supply and a later kernel
-residency hit; it is not evidence for a policy-bearing EL0 page cache.
+residency hit. C6n additionally proves generation-qualified unused-page discard,
+mapped/pinned/request-busy rejection, exact frame/counter release, and refill;
+it is not evidence for truncate, dirty/writeback coherence, or a policy-bearing
+EL0 page cache.

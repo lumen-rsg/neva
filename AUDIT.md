@@ -1182,6 +1182,27 @@ Progress:
   coherence, dependency-chain recursion, executed-instruction demand paging,
   and the policy-bearing EL0 page cache remain open. Syscalls 63-65 still return
   `NOT_SUPPORTED`.
+- C6n implements generation-qualified clean-unused invalidation through
+  `VMO_INVALIDATE(PAGER_INVALIDATE_DISCARD_CLEAN)`. The syscall requires an
+  explicit typed VMO capability with `ADMIN`, a nonempty page-aligned range,
+  zero `new_size`, and the exact current generation. Under the VMO-to-Pager
+  lock order, it rejects the whole transaction with `BUSY` if a selected page
+  has a live request, PTE/reference, or PMM pin. Commit atomically detaches all
+  selected residency records and decrements the VMO/Pager charges, then releases
+  their frames and metadata outside both locks; stale, malformed, busy, pinned,
+  and already-empty cases preserve exact baselines. The production probe keeps
+  a rights-bounded administrative duplicate after closing the originating VMO
+  handle, proves mapped invalidation is busy, unmaps both supplied/cache-hit
+  mappings, discards the page, observes zero residency, and reads identical ELF
+  bytes through a fresh NevFS/blockd refill before final unmap. Focused coverage
+  also proves pinned-frame rejection and idempotent empty-range discard for
+  twenty consecutive executions. The warning-clean build, all 30 host suites,
+  and all eight sanitizer-backed fuzz domains pass. Canonical clean-media QEMU
+  regression passes 63/66/70 checks at 1/4/8 vCPUs, including two consecutive
+  clean 70-check SMP-8 runs. Truncate invalidation, dirty/writeback coherence,
+  dependency-chain recursion, executed-instruction demand paging, and
+  deterministic EL0 victim selection remain open. Syscall 63 rejects truncate;
+  syscalls 64-65 still return `NOT_SUPPORTED`.
 
 ## Observed verification baseline
 
@@ -1200,7 +1221,7 @@ Progress:
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
   close-on-exec commit/rollback behavior, C6 typed pager lifecycle, VMA
   ownership, and return-handoff behavior, the Item B baseline, and SMP stress.
-  Two consecutive full 8-vCPU runs pass on the C6m implementation; the earlier
+  Two consecutive full 8-vCPU runs pass on the C6n implementation; the earlier
   C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
   passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.

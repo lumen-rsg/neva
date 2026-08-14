@@ -667,6 +667,22 @@ static inline NevaStatus sys_pager_supply(uint32_t pager,
     return (NevaStatus)(int64_t)x0;
 }
 
+static inline NevaStatus sys_vmo_invalidate(
+        uint32_t vmo, uint64_t offset, uint64_t length,
+        uint64_t new_size, uint64_t expected_generation, uint32_t flags) {
+    register uint64_t x0 __asm__("x0") = vmo;
+    register uint64_t x1 __asm__("x1") = offset;
+    register uint64_t x2 __asm__("x2") = length;
+    register uint64_t x3 __asm__("x3") = new_size;
+    register uint64_t x4 __asm__("x4") = expected_generation;
+    register uint64_t x5 __asm__("x5") = flags;
+    register uint64_t x8 __asm__("x8") = SYS_VMO_INVALIDATE;
+    __asm__ volatile("svc #0" : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
+        : "memory");
+    return (NevaStatus)(int64_t)x0;
+}
+
 // Shared Memory: Create a shared memory region of the given size.
 // Returns a handle (or 0 on failure) that can be transferred via IPC.
 static inline uint32_t sys_shm_create(size_t size) {

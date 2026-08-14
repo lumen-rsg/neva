@@ -267,6 +267,16 @@ int pmm_frame_release(uintptr_t physical) {
     return 0;
 }
 
+uint32_t pmm_frame_refcount(uintptr_t physical) {
+    return fake_frame_allocated && physical == (uintptr_t)fake_frame
+        ? fake_frame_references : 0;
+}
+
+uint32_t pmm_frame_pincount(uintptr_t physical) {
+    return fake_frame_allocated && physical == (uintptr_t)fake_frame
+        ? fake_frame_pins : 0;
+}
+
 int pmm_frame_pin(uintptr_t physical) {
     if (!fake_frame_allocated || physical != (uintptr_t)fake_frame) return -1;
     fake_frame_pins++;
@@ -1206,6 +1216,24 @@ int main(void) {
                      && pager->requests == NULL && scheduler_pins == 0,
                      "successful supply publishes cache owner and wakes cleanly");
     if (cached_physical != 0) (void)pmm_frame_release(cached_physical);
+    uint64_t evicted_pages = 0;
+    failed += expect(vm_object_invalidate_clean(
+                         object, USER_PAGE_SIZE, USER_PAGE_SIZE,
+                         object->generation + 1U, &evicted_pages)
+                         == NEVA_STATUS_STALE
+                     && vm_object_invalidate_clean(
+                            object, USER_PAGE_SIZE + 1U, USER_PAGE_SIZE,
+                            object->generation, &evicted_pages)
+                            == NEVA_STATUS_INVALID_ARGUMENT
+                     && vm_object_invalidate_clean(
+                            object, USER_PAGE_SIZE, USER_PAGE_SIZE,
+                            object->generation, &evicted_pages)
+                            == NEVA_STATUS_BUSY
+                     && evicted_pages == 0
+                     && object->resident_pages == 1
+                     && pager->resident_pages == 1
+                     && fake_frame_references == 2,
+                     "stale, malformed, and mapped invalidation preserve cache");
     failed += expect(mmu_unmap_page(
                          &first_fault_space, USER_MMAP_BASE)
                          == (uintptr_t)fake_frame
@@ -1215,6 +1243,52 @@ int main(void) {
                             == NEVA_STATUS_OK
                      && fake_frame_references == 1,
                      "resident mapping teardown preserves only cache owner");
+    fake_frame_pins = 1;
+    failed += expect(vm_object_invalidate_clean(
+                         object, USER_PAGE_SIZE, USER_PAGE_SIZE,
+                         object->generation, &evicted_pages)
+                         == NEVA_STATUS_BUSY
+                     && object->resident_pages == 1
+                     && pager->resident_pages == 1
+                     && fake_frame_allocated,
+                     "pinned clean frame remains non-evictable");
+    fake_frame_pins = 0;
+    failed += expect(vm_object_invalidate_clean(
+                         object, USER_PAGE_SIZE, USER_PAGE_SIZE,
+                         object->generation, &evicted_pages)
+                         == NEVA_STATUS_OK
+                     && evicted_pages == 1
+                     && object->resident_pages == 0
+                     && pager->resident_pages == 0
+                     && !fake_frame_allocated,
+                     "unused clean invalidation releases frame and charges");
+    evicted_pages = 0;
+    failed += expect(vm_object_invalidate_clean(
+                         object, USER_PAGE_SIZE, USER_PAGE_SIZE,
+                         object->generation, &evicted_pages)
+                         == NEVA_STATUS_OK
+                     && evicted_pages == 0,
+                     "clean invalidation is idempotent after eviction");
+    PagerRequestSnapshot invalidation_request = { 0 };
+    failed += expect(pager_request_begin(
+                         pager, object, 1, PAGER_ACCESS_READ,
+                         &invalidation_request) == NEVA_STATUS_OK
+                     && vm_object_invalidate_clean(
+                            object, USER_PAGE_SIZE, USER_PAGE_SIZE,
+                            object->generation, &evicted_pages)
+                            == NEVA_STATUS_BUSY
+                     && evicted_pages == 0
+                     && pager->in_flight_requests == 1
+                     && fake_frame_allocated,
+                     "live pager request excludes clean invalidation");
+    failed += expect(pager_request_complete_failure(
+                         pager, invalidation_request.cookie,
+                         NEVA_STATUS_CANCELLED, NULL) == NEVA_STATUS_OK,
+                     "invalidation exclusion request tears down cleanly");
+    pager_request_snapshot_release(&invalidation_request);
+    failed += expect(pager->in_flight_requests == 0
+                     && pager->requests == NULL && !fake_frame_allocated,
+                     "request exclusion restores the eviction baseline");
 
     object_release(&object->base);
     failed += expect(!fake_frame_allocated

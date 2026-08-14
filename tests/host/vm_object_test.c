@@ -8,6 +8,15 @@ int pmm_frame_release(uintptr_t physical_address) {
     return physical_address != 0 ? 0 : -1;
 }
 
+uint32_t pmm_frame_refcount(uintptr_t physical_address) {
+    return physical_address != 0 ? 1U : 0U;
+}
+
+uint32_t pmm_frame_pincount(uintptr_t physical_address) {
+    (void)physical_address;
+    return 0;
+}
+
 #include <stdio.h>
 #include <stdlib.h>
 

@@ -54,3 +54,7 @@ NevaStatus vm_object_resident_acquire(VmObject* object, uint64_t page_index,
 // On success, the VMO owns both page metadata and the caller's frame owner.
 NevaStatus vm_object_resident_commit_owned(VmObject* object,
                                            VmObjectResidentPage* page);
+NevaStatus vm_object_invalidate_clean(VmObject* object, uint64_t offset,
+                                      uint64_t length,
+                                      uint64_t expected_generation,
+                                      uint64_t* evicted_pages_out);
