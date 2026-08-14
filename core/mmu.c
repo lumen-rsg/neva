@@ -211,7 +211,8 @@ static uint64_t* walk_table(uint64_t* pgd, uintptr_t vaddr, int alloc) {
 
 static int mapping_frame_acquire(uintptr_t paddr, uint64_t flags) {
     uint64_t backing = flags & PTE_BACKING_MASK;
-    if (backing == PTE_BACKING_SHM || backing == PTE_BACKING_IPC) {
+    if (backing == PTE_BACKING_SHM || backing == PTE_BACKING_IPC
+        || backing == PTE_BACKING_VM_OBJECT) {
         return pmm_frame_acquire(paddr);
     }
     return 0;
@@ -221,7 +222,8 @@ static void mapping_frame_release(uintptr_t paddr, uint64_t flags) {
     uint64_t backing = flags & PTE_BACKING_MASK;
     if (backing == PTE_BACKING_PRIVATE) {
         (void)pmm_frame_mapping_release(paddr);
-    } else if (backing == PTE_BACKING_SHM || backing == PTE_BACKING_IPC) {
+    } else if (backing == PTE_BACKING_SHM || backing == PTE_BACKING_IPC
+               || backing == PTE_BACKING_VM_OBJECT) {
         (void)pmm_frame_release(paddr);
     }
 }
@@ -259,6 +261,7 @@ static int user_mapping_matches_area(const AddressSpace* as, uintptr_t vaddr,
     if (area->kind == VM_AREA_SHM) return backing == PTE_BACKING_SHM;
     if (area->kind == VM_AREA_IPC_WINDOW) return backing == PTE_BACKING_IPC;
     if (area->kind == VM_AREA_DEVICE) return backing == PTE_BACKING_DEVICE;
+    if (area->kind == VM_AREA_PAGER) return backing == PTE_BACKING_VM_OBJECT;
     return backing == PTE_BACKING_PRIVATE;
 }
 

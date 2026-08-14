@@ -37,6 +37,11 @@ static int area_counts_shared(VmAreaKind kind) {
     return kind == VM_AREA_SHM;
 }
 
+static int area_counts_pinned(const VmAreaSpec* spec) {
+    return spec->kind == VM_AREA_PAGER
+        && (spec->attributes & VM_AREA_LOCKED) != 0;
+}
+
 static NevaStatus parent_charge(VmQuota* quota, const VmQuota* delta) {
     if (!quota->parent_charge) return NEVA_STATUS_OK;
     return quota->parent_charge(quota->parent_context, delta);
@@ -122,18 +127,22 @@ NevaStatus vm_quota_area_charge(VmQuota* quota, const VmAreaSpec* spec) {
     uint64_t reserved = area_counts_reserved(spec->kind) ? pages : 0;
     uint64_t committed = area_counts_commit(spec) ? pages : 0;
     uint64_t shared = area_counts_shared(spec->kind) ? pages : 0;
+    uint64_t pinned = area_counts_pinned(spec) ? pages : 0;
     if (add_overflows(quota->reserved_pages, reserved,
                       VM_LIMIT_RESERVED_PAGES)
         || add_overflows(quota->committed_private_pages, committed,
                          VM_LIMIT_COMMITTED_PRIVATE_PAGES)
         || add_overflows(quota->shared_mapped_pages, shared,
-                         VM_LIMIT_SHARED_MAPPED_PAGES)) {
+                         VM_LIMIT_SHARED_MAPPED_PAGES)
+        || add_overflows(quota->pinned_pages, pinned,
+                         VM_LIMIT_PINNED_PAGES)) {
         return NEVA_STATUS_QUOTA_EXCEEDED;
     }
     VmQuota delta = {
         .reserved_pages = reserved,
         .committed_private_pages = committed,
         .shared_mapped_pages = shared,
+        .pinned_pages = pinned,
     };
     NevaStatus status = parent_charge(quota, &delta);
     if (status != NEVA_STATUS_OK) return status;
@@ -147,6 +156,7 @@ NevaStatus vm_quota_area_charge(VmQuota* quota, const VmAreaSpec* spec) {
     quota->committed_private_pages += committed;
     quota->lazy_committed_pages += committed;
     quota->shared_mapped_pages += shared;
+    quota->pinned_pages += pinned;
     return NEVA_STATUS_OK;
 }
 
@@ -161,26 +171,31 @@ void vm_quota_area_release(VmQuota* quota, const VmArea* area,
         .end = end,
         .max_prot = area->max_prot,
         .map_flags = area->map_flags,
+        .attributes = area->attributes,
         .kind = area->kind,
     };
     uint64_t pages = area_pages(start, end);
     uint64_t reserved = area_counts_reserved(area->kind) ? pages : 0;
     uint64_t committed = area_counts_commit(&spec) ? pages : 0;
     uint64_t shared = area_counts_shared(area->kind) ? pages : 0;
+    uint64_t pinned = area_counts_pinned(&spec) ? pages : 0;
     if (reserved > quota->reserved_pages
         || committed > quota->committed_private_pages
         || committed > quota->lazy_committed_pages
-        || shared > quota->shared_mapped_pages) {
+        || shared > quota->shared_mapped_pages
+        || pinned > quota->pinned_pages) {
         return;
     }
     quota->reserved_pages -= reserved;
     quota->committed_private_pages -= committed;
     quota->lazy_committed_pages -= committed;
     quota->shared_mapped_pages -= shared;
+    quota->pinned_pages -= pinned;
     VmQuota delta = {
         .reserved_pages = reserved,
         .committed_private_pages = committed,
         .shared_mapped_pages = shared,
+        .pinned_pages = pinned,
     };
     parent_release(quota, &delta);
     release_global_commit(committed);

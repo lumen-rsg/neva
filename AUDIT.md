@@ -984,6 +984,22 @@ Progress:
   syscalls 61-65 still return `NOT_SUPPORTED`. The warning-clean build and all
   28 host tests pass. Canonical QEMU regression passes 63/66/70 checks at
   1/4/8 vCPUs plus a second consecutive clean 70-check SMP-8 run.
+- C6d implements the internal typed `FrameGrant` lifecycle needed before a
+  pager fault cookie can be exposed to EL0. Each grant binds an exact
+  Pager/VMO/generation/page/cookie tuple, owns one zeroed private frame, retains
+  both authority objects, and charges one in-flight Pager request. Its typed
+  query exposes immutable identity; map creates one wired, non-executable,
+  non-inheritable reserved pager VMA per service thread and charges pinned-page
+  quota. Explicit unmap, exec, process teardown, quota rejection, metadata,
+  frame, and page-table failure paths restore exact VMA/quota, PMM reference and
+  pin, object-reference, and Pager-counter baselines. Host tests also prove
+  ordinary `munmap` cannot remove the reserved grant view. No grant or cookie is
+  yet published to EL0: object-backed file mapping, request delivery,
+  coalescing/cancellation, grant transfer/consumption, pager-death propagation,
+  and the EL0 page cache remain open; syscalls 61-65 still return
+  `NOT_SUPPORTED`. The warning-clean build and all 29 host tests pass. Canonical
+  QEMU regression remains 63/66/70 checks at 1/4/8 vCPUs plus a second
+  consecutive clean 70-check SMP-8 run.
 
 ## Observed verification baseline
 

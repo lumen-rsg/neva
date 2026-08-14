@@ -1,6 +1,6 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C5 closed and C6a-C6c implemented as of
+Status: implementation active; C0-C5 closed and C6a-C6d implemented as of
 2026-08-14; C0-C5 foundation contracts frozen v1 on 2026-08-09 and C6
 pager/VMO contracts frozen v1 on 2026-08-14
 
@@ -575,9 +575,22 @@ that object-backed `mmap` is still explicitly unsupported. The warning-clean
 build and all 28 host tests pass. Canonical 1/4/8-vCPU QEMU suites pass 63/66/70
 checks, including two consecutive clean 70-check SMP-8 runs.
 
-Frame grants, object-backed mapping, request delivery/coalescing and cancellation,
-pager-death propagation, wired bootstrap mappings, and the EL0 page cache remain
-C6 work. Syscalls 61-65 remain transactionally `NOT_SUPPORTED`.
+C6d implements the internal typed `FrameGrant` lifecycle required before fault
+cookies can be published. Creation binds one unique grant to the exact Pager,
+VMO identity/generation, page index, and nonzero future cookie; allocates and
+zeroes one kernel-owned frame; retains both authority objects; and charges one
+in-flight request until last release. `QUERY` exposes only immutable identity.
+`MAP` creates at most one wired, read/write, non-executable, non-inheritable,
+reserved pager mapping per service thread, charged to pinned-page quota;
+ordinary `munmap` and `mprotect` cannot alter it. `UNMAP`, exec, process teardown,
+quota rejection, metadata/frame/page-table OOM, and last release restore exact
+VMA, quota, PMM reference/pin, object-reference, and Pager counter baselines.
+All 29 host tests pass. The production QEMU totals remain 63/66/70 because no
+fault request or grant is yet published to EL0.
+
+Object-backed file mapping, request delivery/coalescing and cancellation,
+pager-death propagation, grant transfer/consumption, and the EL0 page cache
+remain C6 work. Syscalls 61-65 remain transactionally `NOT_SUPPORTED`.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

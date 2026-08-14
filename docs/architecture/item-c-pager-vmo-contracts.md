@@ -58,8 +58,10 @@ enqueue a request, change a generation, or fall back to eager I/O. C6a implement
 syscall 58 and `VmObject.QUERY`; C6b implements syscall 59 and `Pager.QUERY` with
 an immutable service-domain, service-port, and port-generation binding. Syscall
 60 is implemented by C6c with `NEVA_PAGER_VMO_CREATE_MAGIC` (`"VMC1"`) as the
-create-record discriminator. Syscalls 61-65 remain at the explicit boundary
-until the pager request state machine is present.
+create-record discriminator. C6d implements the internal typed `FrameGrant`
+lifecycle and wired bootstrap mapping, but does not publish grants or cookies to
+EL0. Syscalls 61-65 remain at the explicit boundary until the pager request
+state machine is present.
 
 The register ABI is:
 
@@ -86,6 +88,9 @@ reject nonzero upper bits. Fault request values are `PAGE_IN=1`, `DIRTY=2`, and
 `NevaVmObjectInfoV1`. `Pager.QUERY=1` has the same authority rule and writes one
 exact `NevaPagerInfoV1`. `FrameGrant.QUERY=1` requires `RPC | INSPECT`, `MAP=2`
 requires `RPC | WRITE`, and `UNMAP=3` requires `RPC | ADMIN`.
+`FrameGrant.QUERY` uses `(record_ptr, record_size, reserved=0)`; `MAP` and
+`UNMAP` require all three message arguments to be zero. `MAP` returns the wired
+user address, while `UNMAP` returns a status.
 
 Unknown methods return `NOT_SUPPORTED`. Wrong record sizes, nonzero reserved
 fields, unknown flags, overflow, or misalignment return `INVALID_ARGUMENT`
@@ -225,9 +230,10 @@ released exactly once on every success, cancellation, death, and OOM path.
 ## Acceptance
 
 C6 is complete only when the production behavior and verification gate in the
-Item C plan pass. The C6a-C6c foundation proves only ABI layout, typed VMO/Pager
-lifecycle, immutable query fields, active service-domain binding, nontransferable
-Pager authority, provider-derived stable VMO identity/protection, invalid-input
-rejection, explicit object-backed `mmap` refusal, and clean handle teardown. It
-is not evidence for pager delivery, frame grants, page-cache coherence,
-filesystem I/O, cancellation, or demand paging.
+Item C plan pass. The C6a-C6d foundation proves only ABI layout, typed
+VMO/Pager/FrameGrant lifecycle, immutable query fields, active service-domain
+binding, nontransferable Pager authority, provider-derived stable VMO
+identity/protection, zeroed grant-frame ownership, one quota-bounded wired pager
+mapping, invalid-input rejection, explicit object-backed `mmap` refusal, and
+clean teardown. It is not evidence for pager request delivery, cookie
+coalescing/cancellation, page-cache coherence, filesystem I/O, or demand paging.

@@ -140,6 +140,24 @@ pager_object_test = executable(
 )
 test('pager-object', pager_object_test, suite: 'host')
 
+frame_grant_test = executable(
+    'frame_grant_test',
+    files(
+        '../../core/frame_grant.c',
+        '../../core/pager_object.c',
+        '../../core/vm_object.c',
+        '../../core/vm.c',
+        '../../core/vm_quota.c',
+        '../../core/spinlock.c',
+        'frame_grant_test.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST'],
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('frame-grant', frame_grant_test, suite: 'host')
+
 user_access_test = executable(
     'user_access_test',
     files(

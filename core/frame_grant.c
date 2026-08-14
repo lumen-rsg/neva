@@ -1,0 +1,351 @@
+#include "frame_grant.h"
+
+#include <stddef.h>
+
+#include "handle.h"
+#include "mmu.h"
+#include "pager_object.h"
+#include "pmm.h"
+#include "thread.h"
+#include "user_access.h"
+#include "vm.h"
+#include "vm_object.h"
+
+extern void* kmalloc(size_t size);
+extern void kfree(void* pointer);
+
+static SpinLock g_frame_grant_identity_lock = { 0 };
+static uint64_t g_next_frame_grant_id = 1;
+
+static void zero_frame(uintptr_t physical_address) {
+    uint64_t* words = (uint64_t*)physical_address;
+    for (size_t index = 0; index < USER_PAGE_SIZE / sizeof(uint64_t); index++) {
+        words[index] = 0;
+    }
+}
+
+static void frame_grant_destroy(NevaObject* base) {
+    FrameGrant* grant = (FrameGrant*)base;
+    if (grant->physical_address != 0) {
+        (void)pmm_frame_release(grant->physical_address);
+    }
+    if (grant->request_counted && grant->pager) {
+        uint64_t irq_state = spinlock_acquire_irqsave(&grant->pager->lock);
+        if (grant->pager->in_flight_requests > 0) {
+            grant->pager->in_flight_requests--;
+        }
+        spinlock_release(&grant->pager->lock);
+        spinlock_irq_restore(irq_state);
+    }
+    object_release(grant->vm_object ? &grant->vm_object->base : NULL);
+    object_release(grant->pager ? &grant->pager->base : NULL);
+    kfree(grant);
+}
+
+void frame_grant_get_info(FrameGrant* grant, NevaFrameGrantInfoV1* info) {
+    if (!grant || !info) return;
+    uint64_t irq_state = spinlock_acquire_irqsave(&grant->lock);
+    *info = (NevaFrameGrantInfoV1){
+        .magic = NEVA_FRAME_GRANT_MAGIC,
+        .version = NEVA_PAGER_ABI_VERSION,
+        .size = sizeof(*info),
+        .frame_id = grant->frame_id,
+        .fault_cookie = grant->fault_cookie,
+        .object_id = grant->vm_object->object_id,
+        .page_index = grant->page_index,
+    };
+    spinlock_release(&grant->lock);
+    spinlock_irq_restore(irq_state);
+}
+
+static uint64_t frame_grant_rpc(NevaObject* base,
+                                const NevaMessage* message) {
+    if (!base || !message || !message->caller) {
+        return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    FrameGrant* grant = (FrameGrant*)base;
+    if (message->method == FRAME_GRANT_RPC_QUERY) {
+        if (message->arg1 != sizeof(NevaFrameGrantInfoV1)
+            || message->arg2 != 0) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        NevaFrameGrantInfoV1 info;
+        frame_grant_get_info(grant, &info);
+        return copy_to_rpc(message, (uintptr_t)message->arg0,
+                           &info, sizeof(info)) == 0
+            ? NEVA_STATUS_OK : (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+    }
+    if (message->arg0 != 0 || message->arg1 != 0 || message->arg2 != 0) {
+        return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (message->method == FRAME_GRANT_RPC_MAP) {
+        return (uint64_t)frame_grant_map(grant, message->caller);
+    }
+    if (message->method == FRAME_GRANT_RPC_UNMAP) {
+        return (uint64_t)(int64_t)frame_grant_unmap(
+            grant, message->caller);
+    }
+    return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+}
+
+static const INevaObjectVTable frame_grant_vtable = {
+    .destroy = frame_grant_destroy,
+    .get_type = NULL,
+    .rpc = frame_grant_rpc,
+};
+
+FrameGrant* frame_grant_create(PagerObject* pager, VmObject* object,
+                               uint64_t fault_cookie,
+                               uint64_t object_generation,
+                               uint64_t page_index,
+                               NevaStatus* status_out) {
+    NevaStatus status = NEVA_STATUS_INVALID_ARGUMENT;
+    if (!pager || !object || fault_cookie == 0 || object_generation == 0
+        || page_index >= object->size_bytes / USER_PAGE_SIZE) {
+        if (status_out) *status_out = status;
+        return NULL;
+    }
+    if (object->pager != pager
+        || (object->flags & VM_OBJECT_FLAG_PAGER_BACKED) == 0
+        || object->pager_id != pager->pager_id) {
+        if (status_out) *status_out = NEVA_STATUS_BAD_HANDLE;
+        return NULL;
+    }
+    if (object->pager_generation != pager->generation
+        || object_generation != object->generation) {
+        if (status_out) *status_out = NEVA_STATUS_STALE;
+        return NULL;
+    }
+
+    FrameGrant* grant = (FrameGrant*)kmalloc(sizeof(FrameGrant));
+    if (!grant) {
+        if (status_out) *status_out = NEVA_STATUS_NO_MEMORY;
+        return NULL;
+    }
+    uintptr_t physical_address = pmm_alloc_user_page();
+    if (physical_address == 0) {
+        kfree(grant);
+        if (status_out) *status_out = NEVA_STATUS_NO_MEMORY;
+        return NULL;
+    }
+    zero_frame(physical_address);
+
+    PagerObject* retained_pager = (PagerObject*)object_acquire(&pager->base);
+    VmObject* retained_object = (VmObject*)object_acquire(&object->base);
+    uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
+    uint64_t pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
+    if (object->pager != pager || object->pager_id != pager->pager_id) {
+        status = NEVA_STATUS_BAD_HANDLE;
+    } else if (object_generation != object->generation
+               || page_index >= object->size_bytes / USER_PAGE_SIZE
+               || pager->generation != object->pager_generation) {
+        status = NEVA_STATUS_STALE;
+    } else if (pager->in_flight_requests == UINT64_MAX) {
+        status = NEVA_STATUS_LIMIT_REACHED;
+    } else {
+        pager->in_flight_requests++;
+        status = NEVA_STATUS_OK;
+    }
+    spinlock_release(&pager->lock);
+    spinlock_irq_restore(pager_irq_state);
+    spinlock_release(&object->lock);
+    spinlock_irq_restore(object_irq_state);
+    if (status != NEVA_STATUS_OK) {
+        object_release(&retained_object->base);
+        object_release(&retained_pager->base);
+        (void)pmm_frame_release(physical_address);
+        kfree(grant);
+        if (status_out) *status_out = status;
+        return NULL;
+    }
+
+    uint64_t identity_irq_state = spinlock_acquire_irqsave(
+        &g_frame_grant_identity_lock);
+    uint64_t frame_id = g_next_frame_grant_id;
+    if (g_next_frame_grant_id != 0) g_next_frame_grant_id++;
+    spinlock_release(&g_frame_grant_identity_lock);
+    spinlock_irq_restore(identity_irq_state);
+    if (frame_id == 0) {
+        pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
+        pager->in_flight_requests--;
+        spinlock_release(&pager->lock);
+        spinlock_irq_restore(pager_irq_state);
+        object_release(&retained_object->base);
+        object_release(&retained_pager->base);
+        (void)pmm_frame_release(physical_address);
+        kfree(grant);
+        if (status_out) *status_out = NEVA_STATUS_LIMIT_REACHED;
+        return NULL;
+    }
+
+    object_init_typed(&grant->base, &frame_grant_vtable,
+                      NEVA_OBJECT_FRAME_GRANT);
+    grant->pager = retained_pager;
+    grant->vm_object = retained_object;
+    grant->physical_address = physical_address;
+    grant->frame_id = frame_id;
+    grant->fault_cookie = fault_cookie;
+    grant->object_generation = object_generation;
+    grant->page_index = page_index;
+    grant->request_counted = 1;
+    if (status_out) *status_out = NEVA_STATUS_OK;
+    return grant;
+}
+
+int64_t frame_grant_map(FrameGrant* grant, NevaThread* thread) {
+    if (!grant || !thread || !thread->address_space) {
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+    NevaObject* mapping_reference = object_acquire(&grant->base);
+    AddressSpace* address_space = thread->address_space;
+    NevaStatus status = vm_address_pin(&address_space->vm);
+    if (status != NEVA_STATUS_OK) {
+        object_release(mapping_reference);
+        return status;
+    }
+    uint64_t grant_irq_state = spinlock_acquire_irqsave(&grant->lock);
+    if (grant->mapped_process_id != 0
+        || thread->pager_grant_mapping.object != NULL) {
+        spinlock_release(&grant->lock);
+        spinlock_irq_restore(grant_irq_state);
+        vm_address_unpin(&address_space->vm);
+        object_release(mapping_reference);
+        return NEVA_STATUS_BUSY;
+    }
+
+    uint64_t vm_irq_state = vm_address_lock(&address_space->vm);
+    uintptr_t address = 0;
+    status = vm_area_select_free_range(
+        &address_space->vm.areas, USER_MMAP_BASE, USER_MMAP_TOP,
+        USER_PAGE_SIZE, VM_SEARCH_BOTTOM_UP, &address);
+    if (status != NEVA_STATUS_OK) goto out;
+
+    VmAreaSpec area = {
+        .start = address,
+        .end = address + USER_PAGE_SIZE,
+        .prot = VM_PROT_READ | VM_PROT_WRITE,
+        .max_prot = VM_PROT_READ | VM_PROT_WRITE,
+        .map_flags = VM_MAP_SHARED | VM_MAP_DONTFORK,
+        .attributes = VM_AREA_LOCKED | VM_AREA_RESERVED,
+        .kind = VM_AREA_PAGER,
+        .object = mapping_reference,
+        .owner_id = grant->frame_id,
+    };
+    status = vm_area_insert(&address_space->vm.areas, &area);
+    if (status != NEVA_STATUS_OK) goto out;
+
+    VmAreaRemoval rollback = { 0 };
+    status = vm_area_remove_owned_prepare(
+        &address_space->vm.areas, address, address + USER_PAGE_SIZE,
+        VM_AREA_PAGER, grant->frame_id, &rollback);
+    if (status != NEVA_STATUS_OK) {
+        (void)vm_area_remove_owned(
+            &address_space->vm.areas, address, address + USER_PAGE_SIZE,
+            VM_AREA_PAGER, grant->frame_id);
+        goto out;
+    }
+    if (pmm_frame_pin(grant->physical_address) < 0) {
+        vm_area_remove_commit(&rollback);
+        status = NEVA_STATUS_BAD_STATE;
+        goto out;
+    }
+    if (mmu_map_page(address_space, address, grant->physical_address,
+                     PTE_USER_VM_OBJECT_RW) < 0) {
+        (void)pmm_frame_unpin(grant->physical_address);
+        vm_area_remove_commit(&rollback);
+        mmu_prune_empty_user_tables(
+            address_space, address, address + USER_PAGE_SIZE);
+        status = NEVA_STATUS_NO_MEMORY;
+        goto out;
+    }
+    vm_area_remove_cancel(&rollback);
+    grant->mapped_address = address;
+    grant->mapped_process_id = thread->id;
+    thread->pager_grant_mapping.object = mapping_reference;
+    thread->pager_grant_mapping.vaddr = address;
+    thread->pager_grant_mapping.owner_id = grant->frame_id;
+
+out:
+    vm_address_unlock(&address_space->vm, vm_irq_state);
+    spinlock_release(&grant->lock);
+    spinlock_irq_restore(grant_irq_state);
+    vm_address_unpin(&address_space->vm);
+    if (status != NEVA_STATUS_OK) object_release(mapping_reference);
+    return status == NEVA_STATUS_OK ? (int64_t)address : status;
+}
+
+NevaStatus frame_grant_unmap(FrameGrant* grant, NevaThread* thread) {
+    if (!grant || !thread || !thread->address_space) {
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+    AddressSpace* address_space = thread->address_space;
+    NevaStatus status = vm_address_pin(&address_space->vm);
+    if (status != NEVA_STATUS_OK) return status;
+    uint64_t grant_irq_state = spinlock_acquire_irqsave(&grant->lock);
+    if (grant->mapped_process_id == 0) {
+        spinlock_release(&grant->lock);
+        spinlock_irq_restore(grant_irq_state);
+        vm_address_unpin(&address_space->vm);
+        return NEVA_STATUS_NOT_FOUND;
+    }
+    if (grant->mapped_process_id != thread->id
+        || thread->pager_grant_mapping.object != &grant->base
+        || thread->pager_grant_mapping.vaddr != grant->mapped_address
+        || thread->pager_grant_mapping.owner_id != grant->frame_id) {
+        spinlock_release(&grant->lock);
+        spinlock_irq_restore(grant_irq_state);
+        vm_address_unpin(&address_space->vm);
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+
+    uint64_t vm_irq_state = vm_address_lock(&address_space->vm);
+    uintptr_t address = grant->mapped_address;
+    int mapping_removed = 0;
+    const VmArea* area = vm_area_find(&address_space->vm.areas, address);
+    if (!area || area->start != address
+        || area->end != address + USER_PAGE_SIZE
+        || area->kind != VM_AREA_PAGER || area->object != &grant->base
+        || area->owner_id != grant->frame_id) {
+        status = NEVA_STATUS_STALE;
+        goto out;
+    }
+
+    VmAreaRemoval removal = { 0 };
+    status = vm_area_remove_owned_prepare(
+        &address_space->vm.areas, address, address + USER_PAGE_SIZE,
+        VM_AREA_PAGER, grant->frame_id, &removal);
+    if (status != NEVA_STATUS_OK) goto out;
+    if (mmu_unmap_page(address_space, address) != grant->physical_address) {
+        vm_area_remove_cancel(&removal);
+        status = NEVA_STATUS_BAD_STATE;
+        goto out;
+    }
+    vm_area_remove_commit(&removal);
+    mmu_prune_empty_user_tables(
+        address_space, address, address + USER_PAGE_SIZE);
+    if (pmm_frame_unpin(grant->physical_address) < 0) {
+        status = NEVA_STATUS_BAD_STATE;
+    }
+    grant->mapped_address = 0;
+    grant->mapped_process_id = 0;
+    thread->pager_grant_mapping.object = NULL;
+    thread->pager_grant_mapping.vaddr = 0;
+    thread->pager_grant_mapping.owner_id = 0;
+    mapping_removed = 1;
+
+out:
+    vm_address_unlock(&address_space->vm, vm_irq_state);
+    spinlock_release(&grant->lock);
+    spinlock_irq_restore(grant_irq_state);
+    vm_address_unpin(&address_space->vm);
+    if (mapping_removed) object_release(&grant->base);
+    return status;
+}
+
+void frame_grant_unmap_all(NevaThread* thread) {
+    if (!thread || !thread->pager_grant_mapping.object) return;
+    NevaObject* object = thread->pager_grant_mapping.object;
+    if (object->type == NEVA_OBJECT_FRAME_GRANT) {
+        (void)frame_grant_unmap((FrameGrant*)object, thread);
+    }
+}

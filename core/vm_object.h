@@ -8,7 +8,7 @@
 
 struct PagerObject;
 
-typedef struct {
+typedef struct VmObject {
     NevaObject base;
     SpinLock lock;
     uint64_t object_id;

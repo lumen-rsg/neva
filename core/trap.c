@@ -29,6 +29,7 @@
 #include "device_resource.h"
 #include "vm_object.h"
 #include "pager_object.h"
+#include "frame_grant.h"
 
 #define SYSCALL_SERVICE_NAME_MAX 32
 #define SYSCALL_ARGV_MAX 128
@@ -999,6 +1000,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 // address space is still active, then switch TTBR0 before
                 // reclaiming any of its page-table pages.
                 shm_unmap_all(current);
+                frame_grant_unmap_all(current);
                 device_resource_unmap_all(current);
                 ipc_buffer_cleanup_thread(current);
 

@@ -151,6 +151,14 @@ typedef struct NevaThread {
     // Shared memory mapping tracking
     ShmMapping shm_mappings[SHM_MAX_MAPPINGS]; // Active SHM mappings
 
+    // At most one fault frame is wired into a pager thread at a time. The
+    // retained object reference survives closure of the transferred handle.
+    struct {
+        NevaObject* object;
+        uintptr_t vaddr;
+        uint64_t owner_id;
+    } pager_grant_mapping;
+
     // Typed MMIO/DMA views. The object reference in each live slot owns the
     // physical resource until explicit unmap, exec, or process teardown.
     struct {

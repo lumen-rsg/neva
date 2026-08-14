@@ -11,6 +11,7 @@
 #include "timekeeping.h"
 #include "ipc_buffer.h"
 #include "shm.h"
+#include "frame_grant.h"
 #include "gic.h"
 #include "event.h"
 #include "service_runtime.h"
@@ -864,6 +865,7 @@ static int release_thread_resources(NevaThread* thread) {
     // exists. Neither path depends on a live capability handle.
     service_bootstrap_catalog_release_owner(thread->id);
     shm_unmap_all(thread);
+    frame_grant_unmap_all(thread);
     device_resource_unmap_all(thread);
     ipc_buffer_cleanup_thread(thread);
     process_handle_release_all(thread);
