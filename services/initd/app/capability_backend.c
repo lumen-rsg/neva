@@ -274,18 +274,27 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
     for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
         const InitUnit* definition = &manifest->units[unit];
         if (definition->kind != INIT_UNIT_SERVICE
-            || definition->root_mode != INIT_ROOT_EMPTY
             || unit_executable_is(manifest, unit, "named")) {
             continue;
         }
-        context->empty_namespace[unit] = mint_remote_v2(
+        uint64_t object_id;
+        uint32_t* destination;
+        if (definition->root_mode == INIT_ROOT_EMPTY) {
+            object_id = NEVA_NAMESPACE_EMPTY_VIEW_BASE + unit + 1U;
+            destination = &context->empty_namespace[unit];
+        } else if (definition->root_mode == INIT_ROOT_SYSTEM_RO) {
+            object_id = NEVA_NAMESPACE_SYSTEM_RO_VIEW_BASE + unit + 1U;
+            destination = &context->system_ro_namespace[unit];
+        } else {
+            continue;
+        }
+        *destination = mint_remote_v2(
             namespace_port, NEVA_OBJECT_TYPE_NAMESPACE_VIEW,
-            NEVA_NAMESPACE_INTERFACE_ID,
-            NEVA_NAMESPACE_EMPTY_VIEW_BASE + unit + 1U,
+            NEVA_NAMESPACE_INTERFACE_ID, object_id,
             (1U << (NAMESPACE_RPC_QUERY - 1U))
                 | (1U << (NAMESPACE_RPC_RESOLVE - 1U)),
             NEVA_REMOTE_FLAG_ALLOW_ASYNC);
-        if (!context->empty_namespace[unit]) return INIT_STATUS_BACKEND;
+        if (!*destination) return INIT_STATUS_BACKEND;
     }
     // The administrator catalog view is a port-side policy surface; no normal
     // unit receives its client remote. Drop that unused client capability while
@@ -564,10 +573,12 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
                != INIT_STATUS_OK) {
         goto fail;
     }
-    if (context->empty_namespace[unit]
+    uint32_t filesystem_root = context->empty_namespace[unit]
+        ? context->empty_namespace[unit] : context->system_ro_namespace[unit];
+    if (filesystem_root
         && append_binding(
                blob, &binding_count, &name_cursor,
-               context->empty_namespace[unit],
+               filesystem_root,
                HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT,
                NEVA_SPAWN_TRANSFER_COPY, "fs.root", 7) != INIT_STATUS_OK) {
         goto fail;

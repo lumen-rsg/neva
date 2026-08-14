@@ -1014,6 +1014,23 @@ bootstrap-catalog exception; `system-ro`, rule-derived views, implicit console/
 system/catalog removal, authd's account-only view, and remote filesystem exec are
 not established by this substep.
 
+The third bounded substep implements stateless per-unit `Root=system-ro` views.
+Initd assigns identities from a disjoint bounded range and supplies the sealed,
+nontransferable capability as `fs.root` to authd, provisiond, shell, and the
+filesystem consumer. Vfsd reconstructs each view from its identity, presents
+the NevFS system provider directly at `/`, and permits only lookup, enumeration,
+read-data, metadata-read, and execute-map rights. The hostile consumer reads
+`/test.txt`, resolves executable `/bin/true`, cannot see the full namespace's
+NevFS/FAT32/dev/proc presentation names, rejects `..`, cannot request write or
+invoke mutation/mount methods, and preserves both access and denial through a
+vfsd restart. The strict build and all 25 host tests pass; all eight fuzz domains
+pass; canonical QEMU regression passes 45/48/52 checks at 1/4/8 vCPUs plus a
+second clean SMP-8 run; allocation-failure kernels pass 48/51/55 checks;
+corruption and recovery gates pass; and two isolated builds match across 104
+artifacts. The current read-only view still shares the transitional writable
+NevFS provider, while manifest-rule derivation, implicit bootstrap-handle
+removal, authd's account-only cutover, and remote filesystem exec remain open.
+
 1. Change spawn defaults to an empty filesystem view and migrate every system
    unit to explicit read-only, read-write, state, runtime, temporary, device, and
    preopened-file grants.

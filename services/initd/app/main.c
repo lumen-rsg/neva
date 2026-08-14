@@ -218,9 +218,10 @@ static int terminate_and_restart(int unit) {
     return wait_unit_restarted(unit, generation, now_ms() + 10000U);
 }
 
-static int read_namespace_path(const char* path, const char* expected) {
-    int vfsd = init_manifest_find_unit(&g_manifest, "vfsd.service");
-    if (vfsd < 0 || !g_backend.activation_remote[vfsd]) return -1;
+static int read_namespace_handle_path(uint32_t namespace_handle,
+                                      const char* path,
+                                      const char* expected) {
+    if (!namespace_handle) return -1;
     size_t path_length = strlen(path);
     size_t expected_length = strlen(expected);
     if (path_length > 32 || expected_length > 64) return -1;
@@ -239,7 +240,7 @@ static int read_namespace_path(const char* path, const char* expected) {
     };
     memcpy(payload + sizeof(*resolve), path, path_length);
     NevaServiceResult opened = sys_service_call(
-        g_backend.activation_remote[vfsd], NAMESPACE_RPC_RESOLVE,
+        namespace_handle, NAMESPACE_RPC_RESOLVE,
         (uint64_t)(uintptr_t)payload, 0, 0,
         (uint32_t)(sizeof(*resolve) + path_length),
         NEVA_DEADLINE_INFINITE);
@@ -282,8 +283,14 @@ static int read_namespace_path(const char* path, const char* expected) {
     return valid ? 0 : -1;
 }
 
+static int read_namespace_path(const char* path, const char* expected) {
+    int vfsd = init_manifest_find_unit(&g_manifest, "vfsd.service");
+    return vfsd < 0 ? -1 : read_namespace_handle_path(
+        g_backend.activation_remote[vfsd], path, expected);
+}
+
 static int verify_empty_namespace_restart(void) {
-    int client = init_manifest_find_unit(&g_manifest, "vfs-client.service");
+    int client = init_manifest_find_unit(&g_manifest, "block-client.service");
     if (client < 0 || !g_backend.empty_namespace[client]) return -1;
     uint32_t empty = g_backend.empty_namespace[client];
     NevaNamespaceInfoV1 info;
@@ -318,6 +325,48 @@ static int verify_empty_namespace_restart(void) {
             && sys_service_call(
                    empty, NAMESPACE_RPC_REPLACE_MOUNTS, 0, 0, 0, 0,
                    NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_ACCESS_DENIED
+        ? 0 : -1;
+}
+
+static int verify_system_ro_namespace_restart(void) {
+    int client = init_manifest_find_unit(&g_manifest, "vfs-client.service");
+    if (client < 0 || !g_backend.system_ro_namespace[client]) return -1;
+    uint32_t root = g_backend.system_ro_namespace[client];
+    uint32_t expected_rights = HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
+        | HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_EXECUTE_MAP
+        | HANDLE_RIGHT_METADATA_READ;
+    NevaNamespaceInfoV1 info;
+    if (sys_service_call(
+            root, NAMESPACE_RPC_QUERY, (uint64_t)(uintptr_t)&info,
+            0, 0, sizeof(info), NEVA_DEADLINE_INFINITE).status
+            != NEVA_STATUS_OK
+        || info.namespace_id != NEVA_NAMESPACE_SYSTEM_RO_VIEW_BASE
+                                    + (uint32_t)client + 1U
+        || info.generation != 1 || info.mount_count != 1
+        || info.grant_count != 0 || info.rights != expected_rights
+        || info.root_provider_id == 0 || info.root_object_id == 0
+        || read_namespace_handle_path(
+               root, "/test.txt", "Hello from Neva!") < 0) {
+        return -1;
+    }
+    static const char path[] = "/test.txt";
+    uint8_t payload[sizeof(NevaFsResolveV1) + sizeof(path) - 1U] = { 0 };
+    NevaFsResolveV1* resolve = (NevaFsResolveV1*)payload;
+    *resolve = (NevaFsResolveV1){
+        .magic = NEVA_RESOLVE_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(*resolve),
+        .path_offset = sizeof(*resolve),
+        .path_length = sizeof(path) - 1U,
+        .requested_rights = HANDLE_RIGHT_WRITE_DATA,
+        .expected_namespace_generation = 1,
+    };
+    memcpy(payload + sizeof(*resolve), path, sizeof(path) - 1U);
+    NevaServiceResult denied = sys_service_call(
+        root, NAMESPACE_RPC_RESOLVE, (uint64_t)(uintptr_t)payload,
+        0, 0, sizeof(payload), NEVA_DEADLINE_INFINITE);
+    if (denied.handle) (void)sys_handle_close(denied.handle);
+    return denied.status == NEVA_STATUS_ACCESS_DENIED && !denied.handle
         ? 0 : -1;
 }
 
@@ -832,6 +881,11 @@ void main(void) {
         sys_exit(1);
     }
     neva_println("B6_EMPTY_NAMESPACE_RESTART: stable deny PASS");
+    if (verify_system_ro_namespace_restart() < 0) {
+        neva_println("B6_SYSTEM_RO_NAMESPACE_RESTART: FAIL");
+        sys_exit(1);
+    }
+    neva_println("B6_SYSTEM_RO_NAMESPACE_RESTART: stable read-only PASS");
     if (run_vm_failure_service() < 0) {
         neva_println("VM_FAILURE_TEST: service transaction FAIL");
         sys_exit(1);

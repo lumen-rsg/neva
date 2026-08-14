@@ -8,12 +8,19 @@
 #define VFSD_COMPONENT_MAX 16U
 #define VFSD_SYNTH_DEV_NULL 0xD001ULL
 #define VFSD_SYNTH_PROC_SELF 0xE001ULL
+#define VFSD_SYSTEM_RO_RIGHTS \
+    (HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE | HANDLE_RIGHT_READ_DATA \
+     | HANDLE_RIGHT_EXECUTE_MAP | HANDLE_RIGHT_METADATA_READ)
+#define VFSD_SYSTEM_RO_REQUEST_RIGHTS \
+    (VFSD_SYSTEM_RO_RIGHTS | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER \
+     | HANDLE_RIGHT_INSPECT)
 
 typedef struct {
     const char* name;
     uint16_t name_length;
     uint32_t provider;
     uint64_t provider_id;
+    uint64_t root_object_id;
     uint8_t synthetic;
 } VfsMount;
 
@@ -29,6 +36,12 @@ static int empty_namespace_id(uint64_t object_id) {
     return object_id > NEVA_NAMESPACE_EMPTY_VIEW_BASE
         && object_id <= NEVA_NAMESPACE_EMPTY_VIEW_BASE
                             + NEVA_NAMESPACE_EMPTY_VIEW_COUNT;
+}
+
+static int system_ro_namespace_id(uint64_t object_id) {
+    return object_id > NEVA_NAMESPACE_SYSTEM_RO_VIEW_BASE
+        && object_id <= NEVA_NAMESPACE_SYSTEM_RO_VIEW_BASE
+                            + NEVA_NAMESPACE_SYSTEM_RO_VIEW_COUNT;
 }
 
 static int bytes_equal(const uint8_t* bytes, const char* text, size_t length) {
@@ -96,6 +109,7 @@ static int provider_probe(VfsMount* mount) {
         return -1;
     }
     mount->provider_id = remote.object_id;
+    mount->root_object_id = info.root_object_id;
     return 0;
 }
 
@@ -269,10 +283,67 @@ static NevaStatus resolve_path(const NevaFsResolveV1* request,
     return NEVA_STATUS_OK;
 }
 
+static NevaStatus resolve_system_ro(const NevaFsResolveV1* request,
+                                    uint32_t payload_length,
+                                    uint32_t* reply_handle) {
+    VfsComponent components[VFSD_COMPONENT_MAX];
+    uint32_t count = 0;
+    if (split_path(request, payload_length, components, &count) < 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if ((request->requested_rights & ~VFSD_SYSTEM_RO_REQUEST_RIGHTS) != 0) {
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+    VfsMount* system = &g_mounts[2];
+    NevaServiceResult opened = sys_service_call(
+        system->provider, MOUNT_PROVIDER_RPC_OPEN_ROOT,
+        0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+    if (opened.status != NEVA_STATUS_OK || !opened.handle) {
+        return opened.status;
+    }
+    uint32_t current = opened.handle;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t next = 0;
+        uint32_t rights = i + 1U < count
+            ? HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
+                | HANDLE_RIGHT_METADATA_READ
+            : request->requested_rights;
+        NevaStatus status = provider_lookup(
+            current, &components[i], rights, &next);
+        (void)sys_handle_close(current);
+        if (status != NEVA_STATUS_OK) return status;
+        current = next;
+        if (i + 1U < count) {
+            NevaRemoteObjectInfoV2 remote;
+            if ((NevaStatus)(int64_t)sys_rpc(
+                    current, REMOTE_OBJECT_RPC_QUERY,
+                    (uint64_t)(uintptr_t)&remote, sizeof(remote))
+                    != NEVA_STATUS_OK
+                || remote.object_type != NEVA_OBJECT_TYPE_DIRECTORY) {
+                (void)sys_handle_close(current);
+                return NEVA_STATUS_NOT_FOUND;
+            }
+        }
+    }
+    if ((request->resolve_flags & NEVA_RESOLVE_FLAG_DIRECTORY) != 0) {
+        NevaRemoteObjectInfoV2 remote;
+        if ((NevaStatus)(int64_t)sys_rpc(
+                current, REMOTE_OBJECT_RPC_QUERY,
+                (uint64_t)(uintptr_t)&remote, sizeof(remote)) != NEVA_STATUS_OK
+            || remote.object_type != NEVA_OBJECT_TYPE_DIRECTORY) {
+            (void)sys_handle_close(current);
+            return NEVA_STATUS_NOT_FOUND;
+        }
+    }
+    *reply_handle = current;
+    return NEVA_STATUS_OK;
+}
+
 static NevaStatus serve_namespace(const NevaServiceInvocation* call,
                                   uint32_t* reply_handle) {
     int empty = empty_namespace_id(call->object_id);
-    if (call->object_id != VFSD_NAMESPACE_ID && !empty) {
+    int system_ro = system_ro_namespace_id(call->object_id);
+    if (call->object_id != VFSD_NAMESPACE_ID && !empty && !system_ro) {
         return NEVA_STATUS_STALE;
     }
     if (call->method == NAMESPACE_RPC_QUERY
@@ -286,14 +357,14 @@ static NevaStatus serve_namespace(const NevaServiceInvocation* call,
             .namespace_id = call->object_id,
             .generation = 1,
             .mount_generation = 1,
-            .rights = empty ? 0
+            .rights = empty ? 0 : system_ro ? VFSD_SYSTEM_RO_RIGHTS
                 : HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
                     | HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_READ_DATA
                     | HANDLE_RIGHT_WRITE_DATA | HANDLE_RIGHT_CREATE
                     | HANDLE_RIGHT_REMOVE | HANDLE_RIGHT_RENAME_LINK,
-            .mount_count = empty ? 0 : VFSD_MOUNT_MAX,
+            .mount_count = empty ? 0 : system_ro ? 1 : VFSD_MOUNT_MAX,
             .root_provider_id = empty ? 0 : g_mounts[2].provider_id,
-            .root_object_id = empty ? 0 : g_mounts[2].provider_id + 0x100U,
+            .root_object_id = empty ? 0 : g_mounts[2].root_object_id,
         };
         return NEVA_STATUS_OK;
     }
@@ -307,6 +378,10 @@ static NevaStatus serve_namespace(const NevaServiceInvocation* call,
         return split_path((NevaFsResolveV1*)(uintptr_t)call->arg0,
                           call->payload_length, components, &component_count) < 0
             ? NEVA_STATUS_INVALID_ARGUMENT : NEVA_STATUS_NOT_FOUND;
+    }
+    if (system_ro) {
+        return resolve_system_ro((NevaFsResolveV1*)(uintptr_t)call->arg0,
+                                 call->payload_length, reply_handle);
     }
     return resolve_path((NevaFsResolveV1*)(uintptr_t)call->arg0,
                         call->payload_length, reply_handle);

@@ -22,6 +22,11 @@
 #define NEVA_NAMESPACE_EMPTY_VIEW_BASE 0x100000000ULL
 #define NEVA_NAMESPACE_EMPTY_VIEW_COUNT 64ULL
 
+// System-read-only views are also stateless and unit-specific. They expose the
+// system provider through an immutable view without writable or mount authority.
+#define NEVA_NAMESPACE_SYSTEM_RO_VIEW_BASE 0x100000100ULL
+#define NEVA_NAMESPACE_SYSTEM_RO_VIEW_COUNT 64ULL
+
 #define NEVA_NAMESPACE_INFO_MAGIC 0x314E534EU // "NSN1"
 #define NEVA_RESOLVE_MAGIC 0x3152534EU // "NSR1"
 #define NEVA_MUTATION_MAGIC 0x314D534EU // "NSM1"

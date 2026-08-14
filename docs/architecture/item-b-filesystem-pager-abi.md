@@ -2,7 +2,8 @@
 
 Status: B0 ABI v1 frozen and B0 gate closed 2026-08-11; production EL0
 filesystem/provider boundary implemented and B5 gate closed 2026-08-14; B6
-capability-only eager-exec substep implemented 2026-08-14
+capability-only eager-exec plus stateless empty/system-ro view substeps
+implemented 2026-08-14
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
 
@@ -39,12 +40,13 @@ surviving hard link through the original namespace capability. FAT32 and ext4
 mint sparse read-only method ceilings; an attempted write is rejected before
 provider delivery. An executable NevFS file mints a stable `PagerFile`; creating
 the C6 VM object remains explicitly `NOT_SUPPORTED`. The bootstrap ramfs,
-implicit VFS handles, legacy pathname spawn, per-service namespace derivation,
+implicit VFS handles, legacy pathname spawn, manifest-rule namespace derivation,
 and kernel eager load from a remote filesystem capability remain the B6
 compatibility and enforcement boundary and must not be cited as completed
-filesystem isolation. `SYS_EXEC` itself is now capability-only: EL1 accepts a
-typed execute-authorized file and performs no pathname lookup. The temporary
-EL0 compatibility helper resolves legacy names before invoking it.
+filesystem isolation. Stateless per-unit empty and read-only system-root views
+are implemented. `SYS_EXEC` itself is now capability-only: EL1 accepts a typed
+execute-authorized file and performs no pathname lookup. The temporary EL0
+compatibility helper resolves legacy names before invoking it.
 
 The C6 `VmObject`, frame-grant, fault-cookie, dirty, and invalidation protocol is
 deliberately not allocated here. `PagerFile` proves that an authorized, stable
@@ -312,8 +314,19 @@ The capability is named `fs.root`, is not transferable, exposes only `QUERY` and
 `RESOLVE`, and reports no mounts, grants, rights, or root identity. Vfsd derives
 the empty result entirely from the object identity, so service restart cannot
 accidentally republish a wider view from stale mutable state. Named remains a
-temporary bootstrap-catalog exception, and the `system-ro`, named-root, and
-manifest-rule derivation profiles remain part of the unfinished B6 gate.
+temporary bootstrap-catalog exception.
+
+The second profile assigns each supervised `Root=system-ro` process a unique
+identity in `NEVA_NAMESPACE_SYSTEM_RO_VIEW_BASE`. It exposes one system root
+through the NevFS provider, directly beneath `/` rather than through the full
+compatibility namespace's `nevfs` mount name. The view publishes only lookup,
+enumeration, read-data, metadata-read, and execute-map rights. Requests for
+write, create, remove, rename/link, metadata-write, device, proc, or mount
+authority fail at the view boundary. The remote exposes only `QUERY` and
+`RESOLVE`, is nontransferable, and reconstructs the same identity and ceiling
+after vfsd restart. The current provider is shared with the writable legacy
+root, so a separate immutable system-image provider, named-root and manifest-rule
+derivation, and removal of compatibility VFS grants remain unfinished B6 work.
 
 ## Mount, I/O, durability, and restart
 
@@ -410,11 +423,14 @@ journal commits, committed-record replay after provider death, queue reopen, and
 provider/vfsd restart recovery through the original stable capabilities at
 1/4/8 vCPUs. The first B6 slice additionally injects eager executable-load
 preparation failure and proves both commit and rollback through a preopened
-BootBundle file capability. The next B6 slice proves a nontransferable empty view
+BootBundle file capability. The empty-view slice proves a nontransferable root
 cannot resolve NevFS, dev, proc, or account paths, rejects traversal escape, lacks
-mutation/mount-administration methods, and preserves the same denial after vfsd
-restart. Exact failure injection for derived nonempty views and the remote
-filesystem/pager handoff remains B6 work.
+mutation and mount-administration methods, and preserves the same denial after
+vfsd restart. The system-ro slice resolves and reads the system provider root,
+obtains an execute-authorized file, denies the full compatibility mount names and
+write rights, rejects traversal, and preserves its identity/read-only ceiling
+after vfsd restart. Exact failure injection for manifest-derived nonempty views
+and the remote filesystem/pager handoff remains B6 work.
 
 ## B0 performance baseline contract
 

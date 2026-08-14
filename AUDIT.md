@@ -735,10 +735,28 @@ Progress:
   second consecutive clean 51-check SMP-8 run; and the allocation-failure
   kernel passes 47/50/54 checks. Bundle corruption, initd-death recovery, all
   three hostile-media cases, and reproducibility across 104 artifacts also pass.
+- The B6 system-root slice landed on 2026-08-14. Initd now assigns each
+  `Root=system-ro` process a unique, stable namespace identity and supplies only
+  its nontransferable `fs.root` capability. Vfsd reconstructs the view without
+  retained policy state, presents the NevFS system provider directly beneath
+  `/`, and limits it to lookup, enumeration, read, metadata-read, and execute-map
+  rights. The hostile consumer reads `/test.txt`, resolves executable
+  `/bin/true`, cannot see compatibility NevFS/FAT32/dev/proc presentation names,
+  rejects `..`, cannot request write authority, and cannot invoke mutation or
+  mount administration. The original capability preserves its identity, read
+  path, and write denial after vfsd restart. The strict build and all 25 host
+  tests pass; all eight sanitizer fuzz domains pass; canonical QEMU regression
+  passes 45/48/52 checks at 1/4/8 vCPUs plus a second clean 52-check SMP-8 run;
+  capability-native allocation-failure kernels pass 48/51/55 checks; bundle and
+  initd recovery plus all three hostile-media gates pass; and two isolated builds
+  match across 104 artifacts. The view still shares the transitional writable
+  NevFS provider, so manifest-rule derivation, a separately immutable system
+  image, implicit bootstrap-handle removal, authd's account-only cutover, and
+  remote filesystem/PagerFile exec remain open.
 
-Item B remains open. B6 next continues with immutable `system-ro` and explicit
-grant-derived views, followed by a remote filesystem executable handoff without
-any EL1 VFS call.
+Item B remains open. B6 next continues with explicit grant-derived views and
+implicit bootstrap-handle removal, followed by a remote filesystem executable
+handoff without any EL1 VFS call.
 
 ### [ ] C. Complete virtual memory and process primitives
 
