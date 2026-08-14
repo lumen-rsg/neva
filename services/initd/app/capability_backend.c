@@ -8,10 +8,6 @@
 #define INITD_CONTROL_READY 1U
 #define INITD_CONTROL_WATCHDOG 2U
 #define INITD_CONTROL_INTERFACE 0x494E495444435452ULL
-#define INITD_ACCOUNT_RO_RIGHTS \
-    (HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_LOOKUP \
-     | HANDLE_RIGHT_ENUMERATE | HANDLE_RIGHT_READ_DATA \
-     | HANDLE_RIGHT_EXECUTE_MAP | HANDLE_RIGHT_METADATA_READ)
 
 static int unit_executable_is(const InitManifest* manifest, uint16_t unit,
                               const char* expected) {
@@ -26,29 +22,6 @@ static int unit_name_is(const InitManifest* manifest, uint16_t unit,
     return unit < manifest->unit_count
         && init_manifest_string_equals(
                manifest, manifest->units[unit].name, expected);
-}
-
-static int unit_has_account_ro_rule(const InitManifest* manifest,
-                                    uint16_t unit) {
-    if (unit >= manifest->unit_count
-        || manifest->units[unit].root_mode != INIT_ROOT_EMPTY) {
-        return 0;
-    }
-    uint16_t count = 0;
-    for (uint16_t index = 0; index < manifest->fs_rule_count; index++) {
-        const InitFsRule* rule = &manifest->fs_rules[index];
-        if (rule->unit != unit) continue;
-        count++;
-        if (rule->kind != INIT_FS_READ_ONLY
-            || rule->flags
-                   != (INITD_FS_FLAG_BENEATH | INITD_FS_FLAG_NO_XDEV)
-            || rule->quota_bytes != 0 || rule->rights != INITD_ACCOUNT_RO_RIGHTS
-            || !init_manifest_string_equals(manifest, rule->source, "/etc")
-            || !init_manifest_string_equals(manifest, rule->target, "/etc")) {
-            return 0;
-        }
-    }
-    return count == 1;
 }
 
 static uint32_t startup_handle(const char* name, uint32_t type) {
@@ -300,31 +273,17 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
     if (!namespace_port) return INIT_STATUS_BACKEND;
     for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
         const InitUnit* definition = &manifest->units[unit];
-        if (definition->kind != INIT_UNIT_SERVICE
-            || unit_executable_is(manifest, unit, "named")) {
+        if (definition->kind != INIT_UNIT_SERVICE) {
             continue;
         }
-        uint64_t object_id;
-        uint32_t* destination;
-        if (unit_has_account_ro_rule(manifest, unit)) {
-            object_id = NEVA_NAMESPACE_ACCOUNT_RO_VIEW_BASE + unit + 1U;
-            destination = &context->account_ro_namespace[unit];
-        } else if (definition->root_mode == INIT_ROOT_EMPTY) {
-            object_id = NEVA_NAMESPACE_EMPTY_VIEW_BASE + unit + 1U;
-            destination = &context->empty_namespace[unit];
-        } else if (definition->root_mode == INIT_ROOT_SYSTEM_RO) {
-            object_id = NEVA_NAMESPACE_SYSTEM_RO_VIEW_BASE + unit + 1U;
-            destination = &context->system_ro_namespace[unit];
-        } else {
-            continue;
-        }
-        *destination = mint_remote_v2(
+        context->unit_namespace[unit] = mint_remote_v2(
             namespace_port, NEVA_OBJECT_TYPE_NAMESPACE_VIEW,
-            NEVA_NAMESPACE_INTERFACE_ID, object_id,
+            NEVA_NAMESPACE_INTERFACE_ID,
+            NEVA_NAMESPACE_UNIT_VIEW_BASE + unit + 1U,
             (1U << (NAMESPACE_RPC_QUERY - 1U))
                 | (1U << (NAMESPACE_RPC_RESOLVE - 1U)),
             NEVA_REMOTE_FLAG_ALLOW_ASYNC);
-        if (!*destination) return INIT_STATUS_BACKEND;
+        if (!context->unit_namespace[unit]) return INIT_STATUS_BACKEND;
     }
     // The administrator catalog view is a port-side policy surface; no normal
     // unit receives its client remote. Drop that unused client capability while
@@ -354,6 +313,12 @@ static int provider_handle(InitCapabilityBackend* context,
     if (init_manifest_string_equals(
             manifest, capability->provider, "bootstrap.vfs")) {
         *handle = context->vfs;
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "bootstrap.console")) {
+        *handle = context->console;
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "bootstrap.bundle")) {
+        *handle = context->bundle;
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "bootstrap.credential")) {
         *handle = context->credential;
@@ -523,25 +488,6 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
     uint32_t name_cursor = spec->bindings_offset
         + NEVA_SPAWN_MAX_HANDLES * sizeof(NevaSpawnHandleV1);
     uint16_t binding_count = 0;
-    uint32_t console_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
-        | HANDLE_RIGHT_RPC | (is_named ? HANDLE_RIGHT_TRANSFER : 0U);
-    if (append_binding(blob, &binding_count, &name_cursor, context->console,
-                       console_rights,
-                       NEVA_SPAWN_TRANSFER_COPY, "console", 7) != INIT_STATUS_OK
-        || append_binding(blob, &binding_count, &name_cursor, context->system,
-                          HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC,
-                          NEVA_SPAWN_TRANSFER_COPY, "system", 6)
-               != INIT_STATUS_OK) {
-        goto fail;
-    }
-    if (!is_named
-        && append_binding(
-               blob, &binding_count, &name_cursor,
-               context->catalog_remote[NEVA_NAMED_VIEW_SYSTEM - 1U],
-               HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
-               NEVA_SPAWN_TRANSFER_COPY, "catalog", 7) != INIT_STATUS_OK) {
-        goto fail;
-    }
     if (context->activation_port[unit] != NEVA_INVALID_HANDLE
         && append_binding(blob, &binding_count, &name_cursor,
                           context->activation_port[unit],
@@ -603,10 +549,7 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
                != INIT_STATUS_OK) {
         goto fail;
     }
-    uint32_t filesystem_root = context->account_ro_namespace[unit]
-        ? context->account_ro_namespace[unit]
-        : context->empty_namespace[unit] ? context->empty_namespace[unit]
-                                         : context->system_ro_namespace[unit];
+    uint32_t filesystem_root = context->unit_namespace[unit];
     if (filesystem_root
         && append_binding(
                blob, &binding_count, &name_cursor,

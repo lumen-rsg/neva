@@ -2,8 +2,7 @@
 
 Status: B0 ABI v1 frozen and B0 gate closed 2026-08-11; production EL0
 filesystem/provider boundary implemented and B5 gate closed 2026-08-14; B6
-capability-only eager-exec plus stateless empty/system-ro/account-view substeps
-implemented 2026-08-14
+per-unit namespace enforcement and remote eager-exec bridge closed 2026-08-14
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
 
@@ -39,14 +38,12 @@ commit record but before home installation, then requires replay and reads the
 surviving hard link through the original namespace capability. FAT32 and ext4
 mint sparse read-only method ceilings; an attempted write is rejected before
 provider delivery. An executable NevFS file mints a stable `PagerFile`; creating
-the C6 VM object remains explicitly `NOT_SUPPORTED`. The bootstrap ramfs,
-implicit VFS handles, legacy pathname spawn, general manifest-rule composition,
-and kernel eager load from a remote filesystem capability remain the B6
-compatibility and enforcement boundary and must not be cited as completed
-filesystem isolation. Stateless per-unit empty, read-only system-root, and
-account-only views are implemented. Authd's production account reads now use its
-account-only remote filesystem view instead of the compatibility VFS. `SYS_EXEC`
-itself is now capability-only: EL1 accepts a typed
+the C6 VM object remains explicitly `NOT_SUPPORTED`. B6 production services use
+manifest-derived per-unit views and receive no implicit VFS, system, console, or
+catalog grants. Authd's production account reads and provisiond's verification
+use their account-only remote views. `SYS_EXEC` is capability-only, and the B6
+PagerFile bridge seals provider-read bytes into an immutable executable `File`;
+EL1 accepts the typed
 execute-authorized file and performs no pathname lookup. The temporary EL0
 compatibility helper resolves legacy names before invoking it.
 
@@ -184,8 +181,12 @@ file capability, closes the VFS handle, marks the temporary executable handle
 close-on-exec, and then invokes `SYS_EXEC`. This helper is migration scaffolding
 and conveys no pathname into EL1. The current eager reader accepts the local
 typed `File` family used by BootBundle and the
-compatibility VFS; accepting a real remote `RemoteFile`/`PagerFile` without an
-EL1 VFS call remains part of the unfinished B6 gate.
+compatibility VFS. Production B6 consumers instead ask the remote file for its
+`PagerFile`, then request method 3, `CREATE_EXECUTABLE_SNAPSHOT`. The EL0 provider
+reads the already-selected stable file identity and, using its administrative
+service-port capability, seals those bytes into an immutable execute-authorized
+local `File`. `SYS_EXEC` consumes that snapshot without a pathname or EL1 VFS
+call. This eager bridge is bounded migration machinery, not a C6 page cache.
 
 ### MountProvider and PagerFile
 
@@ -199,6 +200,7 @@ EL1 VFS call remains part of the unfinished B6 gate.
 | provider 6 | prepare unmount | `ADMIN` |
 | pager 1 | query stable file/pager identity | `INSPECT` |
 | pager 2 | create C6 `VmObject` | `EXECUTE_MAP` and requested protection |
+| pager 3 | create immutable eager executable snapshot | `EXECUTE_MAP` |
 
 `CREATE_VM_OBJECT` returns `NOT_SUPPORTED` until C6 freezes and implements its
 versioned protocol. The failure is explicit; it never invokes the EL1 VFS or
@@ -310,39 +312,29 @@ Existing directory and file capabilities retain their original object identity
 after a view replacement. New name resolution uses the new graph. No replacement
 retargets an already-open capability.
 
-The implemented first view profile assigns supervised `Root=empty` services a
-unique object identity in the bounded `NEVA_NAMESPACE_EMPTY_VIEW_BASE` range.
-The capability is named `fs.root`, is not transferable, exposes only `QUERY` and
-`RESOLVE`, and reports no mounts, grants, rights, or root identity. Vfsd derives
-the empty result entirely from the object identity, so service restart cannot
-accidentally republish a wider view from stale mutable state. Named remains a
-temporary bootstrap-catalog exception.
+The earlier empty, system-ro, and account-only object-ID ranges remain reserved
+for ABI compatibility and focused regression evidence. Production views use
+`NEVA_NAMESPACE_UNIT_VIEW_BASE + unit_id`. Each capability is named `fs.root`,
+is nontransferable, and exposes only `QUERY` and `RESOLVE`.
 
-The second profile assigns each supervised `Root=system-ro` process a unique
-identity in `NEVA_NAMESPACE_SYSTEM_RO_VIEW_BASE`. It exposes one system root
-through the NevFS provider, directly beneath `/` rather than through the full
-compatibility namespace's `nevfs` mount name. The view publishes only lookup,
-enumeration, read-data, metadata-read, and execute-map rights. Requests for
-write, create, remove, rename/link, metadata-write, device, proc, or mount
-authority fail at the view boundary. The remote exposes only `QUERY` and
-`RESOLVE`, is nontransferable, and reconstructs the same identity and ceiling
-after vfsd restart. The current provider is shared with the writable legacy
-root, so a separate immutable system-image provider, named-root and manifest-rule
-derivation, and removal of compatibility VFS grants remain unfinished B6 work.
+Vfsd parses the same verified manifest artifact as initd and derives root
+fallback, all declared filesystem rules, and `PrivateTmp` from the bounded unit
+identity. Rule targets use longest component-prefix matching and map the suffix
+to the declared source beneath the NevFS provider. `Root=system-ro` supplies the
+read/metadata/execute fallback; `Root=empty` supplies none. Read-write, state,
+runtime, and temporary ceilings exclude execute-map. `ReadOnlyNoExec` is the
+append-only manifest kind used for account data. Query reports the rights union
+for diagnostics, while resolution enforces the selected path-specific ceiling.
 
-The third profile recognizes only the exact compiled `Root=empty` plus
-`ReadOnly=/etc` rule used by `auth.service`: one `BENEATH | NO_XDEV` read-only
-grant, no quota, and no other filesystem rule. Initd assigns a unique identity in
-`NEVA_NAMESPACE_ACCOUNT_RO_VIEW_BASE`, supplies the nontransferable capability
-as `fs.root`, and supplies no compatibility `vfs` binding. Vfsd reconstructs the
-view from that identity, presents only `/etc`, and further removes execute-map
-authority from the generic read-only rule. Authd reads `passwd` and `shadow`
-through `RemoteFile` shared-memory I/O; paths outside `/etc`, traversal escape,
-write, execute, directory mutation, and mount replacement fail at the view or
-remote-method boundary. The same identity, data path, and denials survive a
-vfsd restart. This is the only effective manifest-rule profile so far; arbitrary
-rules, `PrivateTmp`, state/runtime/write grants, separately immutable account
-storage, and ambient bootstrap-catalog removal remain unfinished B6 work.
+Private temporary state is bounded and indexed by unit, so identical `/tmp`
+paths in different views name different objects. Authd cannot resolve another
+unit's temporary file. Authd and provisiond receive account-only views and no
+compatibility VFS; shell and the hostile consumer receive system-ro roots plus
+only their declared state grants. Factory-spawned services and their fork
+descendants cannot recover the global catalog through `SYS_NS_LOOKUP`. Console,
+system, device, bundle, and compatibility capabilities exist only when named in
+the compiled unit manifest. These boundaries and denials reconstruct unchanged
+after vfsd restart.
 
 ## Mount, I/O, durability, and restart
 
@@ -449,8 +441,10 @@ after vfsd restart. The account-view slice proves actual passwd/shadow reads,
 denies sibling system and synthetic paths, traversal, write, execute, directory
 mutation, and mount replacement, then repeats the account read/write boundary
 after vfsd restart and completes an auth login request through that restarted
-path. Exact failure injection for general manifest-derived nonempty views and the
-remote filesystem/pager handoff remains B6 work.
+path. The closing gate additionally creates and removes state-grant data, proves
+cross-unit private-temp and ambient-catalog denial, verifies provisiond's
+account-only cutover, and executes a real remote PagerFile snapshot through
+capability-only `SYS_EXEC`.
 
 ## B0 performance baseline contract
 

@@ -18,7 +18,7 @@ StartLimitBurst=5
 StableReadyMs=30000
 
 [Capabilities]
-Require=fat32=fsd.fat32|write+rpc+inspect+transfer,ext4=fsd.ext4|write+rpc+inspect+transfer,nevfs=fsd.nevfs|write+rpc+inspect+transfer
+Require=console=bootstrap.console|write+rpc,bundle=bootstrap.bundle|read+rpc,fat32=fsd.fat32|write+rpc+inspect+transfer,ext4=fsd.ext4|write+rpc+inspect+transfer,nevfs=fsd.nevfs|write+rpc+inspect+transfer
 
 [Filesystem]
 Root=empty

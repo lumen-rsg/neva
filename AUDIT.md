@@ -698,7 +698,7 @@ Progress:
   pathname-spawn suite remains available with `--legacy-shell-suite` and is not
   closure evidence while its B6 migration is unfinished.
 
-- B6 is in progress. `SYS_EXEC` now consumes a typed file capability carrying
+- The first B6 slice changed `SYS_EXEC` to consume a typed file capability carrying
   `READ | RPC | EXECUTE | EXECUTE_MAP`; it no longer copies a pathname or asks
   any EL1 VFS to select an image. The transitional legacy helper resolves
   `/bin/<name>` or an explicit path in EL0, closes the VFS handle, and invokes
@@ -773,9 +773,40 @@ Progress:
   writable grants, separately immutable account storage, implicit bootstrap
   handle removal, and remote filesystem/PagerFile exec remain open.
 
-Item B remains open. B6 next continues with state/runtime/writable grant-derived
-views and implicit bootstrap-handle removal, followed by a remote filesystem
-executable handoff without any EL1 VFS call.
+- B6 closed on 2026-08-14. Initd now mints one nontransferable production
+  namespace identity per service from `NEVA_NAMESPACE_UNIT_VIEW_BASE`; vfsd
+  independently parses the verified `manifest.base` and derives empty/system-ro
+  roots, read-only/no-exec, writable, state, runtime, and per-unit private-temp
+  grants by longest presentation-prefix match. Writable grants never imply
+  execute-map. The hostile consumer creates/reads/removes state data, writes its
+  own private temp object, cannot execute writable data or acquire sibling paths,
+  and proves `SYS_NS_LOOKUP("named")` is denied. Authd cannot resolve that other
+  unit's temp object and retains only its no-exec account view plus explicitly
+  declared console, system, and private credential authority.
+  Initd no longer auto-injects console, system, or catalog handles: every retained
+  bootstrap capability is an explicit compiled-unit binding, factory-spawned
+  services and fork descendants cannot recover ambient catalog authority, and
+  migrated libneva/shell code resolves startup handles by name rather than fixed
+  slots. Provisiond verifies the account store through its writable `/etc` view;
+  shell canonical reads use its remote `fs.root`.
+  NevFS `PagerFile` method 3 now reads the already-selected executable in EL0 and
+  asks its administrative service port to seal an immutable eager snapshot. A
+  consumer executes the real `/bin/true` snapshot through capability-only
+  `SYS_EXEC`; method 2 remains the explicit C6 `NOT_SUPPORTED` boundary. No EL1
+  pathname or VFS lookup participates in that handoff.
+  The immutable startup-capability page is reconstructed explicitly across
+  fork and exec with refreshed process, generation, and nonce metadata, so
+  sandboxed descendants retain named discovery without ambient fallback. The
+  sealed init-death rescue path receives its own console-only startup page.
+  The strict build and all 25 host tests pass; all eight sanitizer fuzz domains
+  pass; canonical QEMU regression passes 51/54/58 checks at 1/4/8 vCPUs plus a
+  second consecutive clean 58-check SMP-8 run; allocation-failure kernels pass
+  54/57/61 checks plus a second consecutive clean 61-check SMP-8 run; corrupt
+  bundle and initd-death recovery reach their sealed markers; all three hostile-
+  media cases pass; and two isolated builds match across 104 artifacts.
+
+Item B remains open with B7 next. B6 is closed and unblocks C6; input/GPU/network
+service migration and the later B8/B9 process-policy/EL1-removal gates remain.
 
 ### [ ] C. Complete virtual memory and process primitives
 

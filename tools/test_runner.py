@@ -329,6 +329,12 @@ BOOT_CHECKS = [
      'B6: auth account view survives vfsd restart without widening'),
     (b'B6_AUTH_ACCOUNT_CONSUMER: remote login path PASS',
      'B6: auth login consumer reads through the account view after restart'),
+    (b'B6_UNIT_BOUNDARIES: manifest grants/private tmp/ambient deny PASS',
+     'B6: manifest grants, private tmp, and ambient lookup denial'),
+    (b'B6_REMOTE_EXEC: PagerFile snapshot to SYS_EXEC PASS',
+     'B6: remote executable reached capability-only exec without EL1 VFS'),
+    (b'B6_PROVISION_VIEW: remote account grant/no bootstrap VFS PASS',
+     'B6: provisioning uses only its manifest-derived account grant'),
 ]
 
 if VM_FAILURE_TEST:

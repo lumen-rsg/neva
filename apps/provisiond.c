@@ -1,7 +1,8 @@
-// One-shot first-boot provisioning unit. Its only writable authority is the
-// explicitly named bootstrap VFS capability supplied by initd.
+// One-shot account-store verifier. Its only filesystem authority is the
+// manifest-derived writable /etc view supplied by initd.
 
 #include "libneva.h"
+#include "filesystem_service.h"
 
 #define INITD_CONTROL_READY 1U
 
@@ -14,18 +15,32 @@ static uint32_t startup_handle(const char* name, uint32_t type) {
     return record.handle;
 }
 
-static void write_file(uint32_t vfs, const char* path, const char* content,
-                       uint32_t mode) {
-    uint32_t file = (uint32_t)sys_rpc(
-        vfs, VFS_RPC_CREATE, (uint64_t)(uintptr_t)path, mode);
-    if (file == 0 || file == UINT32_MAX
-        || sys_rpc(file, FILE_RPC_WRITE, (uint64_t)(uintptr_t)content,
-                   strlen(content)) == (uint64_t)-1) {
-        neva_println("provisiond: write failed");
-        sys_exit(1);
-    }
-    if (mode != 0) (void)sys_rpc(file, FILE_RPC_CHMOD, mode, 0);
-    (void)sys_handle_close(file);
+static int account_file_present(uint32_t root, const char* path) {
+    uint16_t length = (uint16_t)strlen(path);
+    uint8_t payload[sizeof(NevaFsResolveV1) + NEVA_FS_PATH_MAX] = { 0 };
+    NevaFsResolveV1* request = (NevaFsResolveV1*)payload;
+    *request = (NevaFsResolveV1){
+        .magic = NEVA_RESOLVE_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(*request),
+        .path_offset = sizeof(*request),
+        .path_length = length,
+        .requested_rights = HANDLE_RIGHT_METADATA_READ,
+        .expected_namespace_generation = 1,
+    };
+    memcpy(payload + sizeof(*request), path, length);
+    NevaServiceResult opened = sys_service_call(
+        root, NAMESPACE_RPC_RESOLVE, (uint64_t)(uintptr_t)payload,
+        0, 0, sizeof(*request) + length, NEVA_DEADLINE_INFINITE);
+    NevaRemoteFileInfoV1 info;
+    int valid = opened.status == NEVA_STATUS_OK && opened.handle
+        && sys_service_call(
+               opened.handle, REMOTE_FILE_RPC_QUERY,
+               (uint64_t)(uintptr_t)&info, 0, 0, sizeof(info),
+               NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_OK
+        && info.byte_size != 0;
+    if (opened.handle) (void)sys_handle_close(opened.handle);
+    return valid;
 }
 
 static void notify_ready(void) {
@@ -45,24 +60,13 @@ static void notify_ready(void) {
 }
 
 void main(void) {
-    uint32_t vfs = startup_handle("vfs", 0);
-    if (!vfs) sys_exit(1);
-    (void)sys_rpc(vfs, VFS_RPC_MKDIR, (uint64_t)(uintptr_t)"/etc", 0);
-    (void)sys_rpc(vfs, VFS_RPC_MKDIR, (uint64_t)(uintptr_t)"/home", 0);
-    (void)sys_rpc(vfs, VFS_RPC_MKDIR, (uint64_t)(uintptr_t)"/root", 0);
-
-    uint32_t existing = (uint32_t)sys_rpc(
-        vfs, VFS_RPC_OPEN, (uint64_t)(uintptr_t)"/etc/passwd", 0);
-    uint64_t existing_size = 0;
-    if (existing != NEVA_INVALID_HANDLE && existing != UINT32_MAX) {
-        existing_size = sys_rpc(existing, FILE_RPC_SIZE, 0, 0);
-        (void)sys_handle_close(existing);
-    }
-    if (existing_size == 0) {
-        write_file(vfs, "/etc/passwd", "root:x:0:0:root:/root:/bin/nsh\n", 0644);
-        write_file(vfs, "/etc/shadow", "root:!:0:0:99999:7:::\n", 0600);
-        write_file(vfs, "/etc/group", "root:x:0:\n", 0644);
-    }
+    uint32_t root = startup_handle("fs.root", NEVA_OBJECT_TYPE_NAMESPACE_VIEW);
+    NevaStartupHandleV1 forbidden;
+    if (!root || neva_startup_find("vfs", &forbidden) != NEVA_STATUS_NOT_FOUND
+        || !account_file_present(root, "/etc/passwd")
+        || !account_file_present(root, "/etc/shadow")
+        || !account_file_present(root, "/etc/group")) sys_exit(1);
+    neva_println("B6_PROVISION_VIEW: remote account grant/no bootstrap VFS PASS");
     neva_println("provisiond: complete");
     notify_ready();
     sys_exit(0);

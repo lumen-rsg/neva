@@ -227,6 +227,8 @@ static int verify_account_view(uint32_t root, char* passwd, size_t passwd_size,
     uint32_t expected_rights = HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
         | HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ;
     if (neva_startup_find("vfs", &forbidden) != NEVA_STATUS_NOT_FOUND
+        || neva_startup_find("catalog", &forbidden) != NEVA_STATUS_NOT_FOUND
+        || sys_ns_lookup("named") != NEVA_INVALID_HANDLE
         || neva_startup_find("fs.root", &record) != NEVA_STATUS_OK
         || record.handle != root
         || record.object_type != NEVA_OBJECT_TYPE_NAMESPACE_VIEW
@@ -235,16 +237,18 @@ static int verify_account_view(uint32_t root, char* passwd, size_t passwd_size,
                root, REMOTE_OBJECT_RPC_QUERY,
                (uint64_t)(uintptr_t)&remote, sizeof(remote)) != NEVA_STATUS_OK
         || remote.interface_id != NEVA_NAMESPACE_INTERFACE_ID
-        || remote.object_id <= NEVA_NAMESPACE_ACCOUNT_RO_VIEW_BASE
-        || remote.object_id > NEVA_NAMESPACE_ACCOUNT_RO_VIEW_BASE
-                                + NEVA_NAMESPACE_ACCOUNT_RO_VIEW_COUNT
+        || remote.object_id <= NEVA_NAMESPACE_UNIT_VIEW_BASE
+        || remote.object_id > NEVA_NAMESPACE_UNIT_VIEW_BASE
+                                + NEVA_NAMESPACE_UNIT_VIEW_COUNT
         || sys_service_call(
                root, NAMESPACE_RPC_QUERY, (uint64_t)(uintptr_t)&info,
                0, 0, sizeof(info), NEVA_DEADLINE_INFINITE).status
                != NEVA_STATUS_OK
         || info.namespace_id != remote.object_id || info.generation != 1
-        || info.mount_count != 1 || info.grant_count != 1
-        || info.rights != expected_rights || info.root_provider_id == 0
+        || info.mount_count != 2 || info.grant_count != 2
+        || (info.rights & expected_rights) != expected_rights
+        || (info.rights & HANDLE_RIGHT_EXECUTE_MAP) != 0
+        || info.root_provider_id == 0
         || info.root_object_id == 0
         || read_file(root, "/etc/passwd", passwd, passwd_size) < 7
         || strncmp(passwd, "root:x:", 7) != 0
@@ -254,7 +258,7 @@ static int verify_account_view(uint32_t root, char* passwd, size_t passwd_size,
     }
 
     static const char* denied_paths[] = {
-        "/test.txt", "/bin/true", "/dev/null", "/proc/self",
+        "/test.txt", "/bin/true", "/dev/null", "/proc/self", "/tmp/b6.tmp",
     };
     for (uint32_t index = 0;
          index < sizeof(denied_paths) / sizeof(denied_paths[0]); index++) {

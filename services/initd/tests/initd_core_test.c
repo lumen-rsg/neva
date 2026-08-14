@@ -104,7 +104,7 @@ static int test_manifest_and_transaction(size_t size) {
                          == INIT_STATUS_OK,
                      "compiled manifest parses");
     failed += expect(g_manifest.unit_count == 19 && g_manifest.edge_count == 83
-                         && g_manifest.capability_count == 21
+                         && g_manifest.capability_count == 40
                          && g_manifest.fs_rule_count == 4,
                      "manifest record counts");
 
@@ -158,20 +158,20 @@ static int test_manifest_and_transaction(size_t size) {
                                               compositor_endpoint) == 0
                          && transaction_level(&transaction, tcpip_endpoint) == 0
                          && transaction_level(&transaction, root_mount) == 0
-                         && transaction_level(&transaction, provision) == 1
+                         && transaction_level(&transaction, provision) == 4
                          && transaction_level(&transaction, blockd) == 1
-                         && transaction_level(&transaction, block_client) == 5
+                         && transaction_level(&transaction, block_client) == 6
                          && transaction_level(&transaction, fat32fs) == 2
                          && transaction_level(&transaction, ext4fs) == 2
                          && transaction_level(&transaction, nevfsfs) == 2
                          && transaction_level(&transaction, vfsd) == 3
-                         && transaction_level(&transaction, vfs_client) == 6
+                         && transaction_level(&transaction, vfs_client) == 7
                          && transaction_level(&transaction, named) == 1
-                         && transaction_level(&transaction, auth) == 4
+                         && transaction_level(&transaction, auth) == 5
                          && transaction_level(&transaction, compositor) == 2
                          && transaction_level(&transaction, tcpip) == 2
                          && transaction_level(&transaction, shell) == 3
-                         && transaction_level(&transaction, target) == 7,
+                         && transaction_level(&transaction, target) == 8,
                      "transaction readiness levels");
 
     for (size_t index = 0; index < size; index++) g_corrupt[index] = g_bytes[index];
@@ -251,14 +251,14 @@ static int test_supervisor(void) {
                      "default transaction starts");
     failed += expect(supervisor.units[named].state == INIT_STATE_STARTING
                          && supervisor.units[compositor].state == INIT_STATE_QUEUED
-                         && supervisor.units[provision].state == INIT_STATE_STARTING
+                         && supervisor.units[provision].state == INIT_STATE_QUEUED
                          && supervisor.units[blockd].state == INIT_STATE_STARTING
                          && supervisor.units[auth].state == INIT_STATE_QUEUED
                          && supervisor.units[shell].state == INIT_STATE_QUEUED
                          && supervisor.units[target].state == INIT_STATE_QUEUED
                          && fake.start_calls[compositor] == 0
                          && fake.start_calls[shell] == 0
-                         && fake.start_calls[provision] == 1,
+                         && fake.start_calls[provision] == 0,
                      "hard dependency waits for explicit readiness");
 
     uint32_t named_generation = supervisor.units[named].generation;
@@ -270,12 +270,9 @@ static int test_supervisor(void) {
                          && supervisor.units[tcpip].state == INIT_STATE_STARTING,
                      "named readiness advances activation services");
 
-    uint32_t provision_generation = supervisor.units[provision].generation;
-    failed += expect(init_supervisor_notify_ready(
-                         &supervisor, (uint16_t)provision,
-                         provision_generation, 5) == INIT_STATUS_OK
+    failed += expect(supervisor.units[provision].state == INIT_STATE_QUEUED
                          && supervisor.units[auth].state == INIT_STATE_QUEUED,
-                     "provision readiness still waits for account storage");
+                     "provision waits for the namespace service");
 
     failed += expect(supervisor.units[block_client].state == INIT_STATE_QUEUED
                          && fake.start_calls[block_client] == 0,
@@ -331,11 +328,19 @@ static int test_supervisor(void) {
                          &supervisor, (uint16_t)vfsd,
                          supervisor.units[vfsd].generation, 15)
                              == INIT_STATUS_OK
-                         && supervisor.units[auth].state == INIT_STATE_STARTING
+                         && supervisor.units[provision].state
+                                == INIT_STATE_STARTING
+                         && supervisor.units[auth].state == INIT_STATE_QUEUED
                          && supervisor.units[vfs_client].state
                                 == INIT_STATE_QUEUED
                          && supervisor.units[target].state == INIT_STATE_QUEUED,
-                     "vfsd readiness advances account service");
+                     "vfsd readiness advances account provisioning");
+    uint32_t provision_generation = supervisor.units[provision].generation;
+    failed += expect(init_supervisor_notify_ready(
+                         &supervisor, (uint16_t)provision,
+                         provision_generation, 15) == INIT_STATUS_OK
+                         && supervisor.units[auth].state == INIT_STATE_STARTING,
+                     "provision readiness advances account service");
     uint32_t auth_generation = supervisor.units[auth].generation;
     failed += expect(init_supervisor_notify_ready(
                          &supervisor, (uint16_t)auth,
@@ -449,7 +454,6 @@ static int test_rate_limit_and_rescue(void) {
     static InitManifest limited;
     limited = g_manifest;
     int compositor = init_manifest_find_unit(&limited, "compositor.service");
-    int provision = init_manifest_find_unit(&limited, "provision.service");
     int named = init_manifest_find_unit(&limited, "named.service");
     limited.units[compositor].start_limit_burst = 1;
     limited.units[compositor].restart_delay_ms = 1;
@@ -472,11 +476,7 @@ static int test_rate_limit_and_rescue(void) {
     failed += expect(init_supervisor_notify_ready(
                          &supervisor, (uint16_t)named,
                          supervisor.units[named].generation, 1)
-                         == INIT_STATUS_OK
-                         && init_supervisor_notify_ready(
-                                &supervisor, (uint16_t)provision,
-                                supervisor.units[provision].generation, 1)
-                                == INIT_STATUS_OK,
+                         == INIT_STATUS_OK,
                      "rate-limit dependencies advance");
     uint32_t generation = supervisor.units[compositor].generation;
     failed += expect(init_supervisor_notify_exit(
@@ -499,7 +499,6 @@ static int test_rate_limit_and_rescue(void) {
 static int test_shutdown_deadline(void) {
     int failed = 0;
     int compositor = init_manifest_find_unit(&g_manifest, "compositor.service");
-    int provision = init_manifest_find_unit(&g_manifest, "provision.service");
     int named = init_manifest_find_unit(&g_manifest, "named.service");
     int tcpip = init_manifest_find_unit(&g_manifest, "tcpip.service");
     FakeBackend fake = { 0 };
@@ -520,10 +519,6 @@ static int test_shutdown_deadline(void) {
     failed += expect(init_supervisor_notify_ready(
                          &supervisor, (uint16_t)named,
                          supervisor.units[named].generation, 1)
-                         == INIT_STATUS_OK
-                         && init_supervisor_notify_ready(
-                         &supervisor, (uint16_t)provision,
-                         supervisor.units[provision].generation, 1)
                          == INIT_STATUS_OK
                          && init_supervisor_notify_ready(
                                 &supervisor, (uint16_t)compositor,

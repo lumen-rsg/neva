@@ -18,7 +18,7 @@ StartLimitBurst=5
 StableReadyMs=30000
 
 [Capabilities]
-Require=vfs=bootstrap.vfs|read+write+rpc+transfer,kmsg=bootstrap.kmsg|read+rpc+transfer|optional,fb0=bootstrap.fb0|read+write+rpc+transfer|optional,input0=bootstrap.input0|read+rpc+transfer|optional,net0=bootstrap.net0|read+write+rpc+transfer|optional
+Require=console=bootstrap.console|read+write+rpc+transfer,system=bootstrap.system|read+rpc,vfs=bootstrap.vfs|read+write+rpc+transfer,fb0=bootstrap.fb0|read+write+rpc+transfer|optional,input0=bootstrap.input0|read+rpc+transfer|optional,net0=bootstrap.net0|read+write+rpc+transfer|optional
 
 [Filesystem]
 Root=empty

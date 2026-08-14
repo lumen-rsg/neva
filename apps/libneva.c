@@ -71,8 +71,18 @@ void* memmove(void* dest, const void* src, size_t n) {
 // I/O Convenience Wrappers
 // ============================================================================
 
+static uint32_t neva_console_handle(void) {
+    static uint32_t handle;
+    if (!handle) {
+        NevaStartupHandleV1 record;
+        handle = neva_startup_find("console", &record) == NEVA_STATUS_OK
+            ? record.handle : 1U;
+    }
+    return handle;
+}
+
 void neva_print(const char* s) {
-    sys_rpc(1, CONSOLE_RPC_PRINT, (uint64_t)s, 0);
+    sys_rpc(neva_console_handle(), CONSOLE_RPC_PRINT, (uint64_t)s, 0);
 }
 
 void neva_println(const char* s) {
@@ -81,11 +91,11 @@ void neva_println(const char* s) {
 }
 
 void neva_putc(char c) {
-    sys_rpc(1, CONSOLE_RPC_PUTC, (uint64_t)c, 0);
+    sys_rpc(neva_console_handle(), CONSOLE_RPC_PUTC, (uint64_t)c, 0);
 }
 
 char neva_getc(void) {
-    return (char)sys_rpc(1, CONSOLE_RPC_GETC, 0, 0);
+    return (char)sys_rpc(neva_console_handle(), CONSOLE_RPC_GETC, 0, 0);
 }
 
 // ============================================================================
@@ -93,28 +103,31 @@ char neva_getc(void) {
 // ============================================================================
 
 void neva_set_cursor(uint32_t row, uint32_t col) {
-    sys_rpc(1, CONSOLE_RPC_SET_CURSOR, (uint64_t)row, (uint64_t)col);
+    sys_rpc(neva_console_handle(), CONSOLE_RPC_SET_CURSOR,
+            (uint64_t)row, (uint64_t)col);
 }
 
 uint64_t neva_get_screen_size(void) {
-    return sys_rpc(1, CONSOLE_RPC_GET_SIZE, 0, 0);
+    return sys_rpc(neva_console_handle(), CONSOLE_RPC_GET_SIZE, 0, 0);
 }
 
 void neva_clear_screen(void) {
-    sys_rpc(1, CONSOLE_RPC_CLEAR, 0, 0);
+    sys_rpc(neva_console_handle(), CONSOLE_RPC_CLEAR, 0, 0);
 }
 
 void neva_clear_line(int mode) {
-    sys_rpc(1, CONSOLE_RPC_CLEAR_LINE, (uint64_t)mode, 0);
+    sys_rpc(neva_console_handle(), CONSOLE_RPC_CLEAR_LINE, (uint64_t)mode, 0);
 }
 
 void neva_put_at(char c, uint32_t row, uint32_t col) {
     uint64_t packed = ((uint64_t)row << 16) | (uint64_t)col;
-    sys_rpc(1, CONSOLE_RPC_PUT_AT, (uint64_t)(unsigned char)c, packed);
+    sys_rpc(neva_console_handle(), CONSOLE_RPC_PUT_AT,
+            (uint64_t)(unsigned char)c, packed);
 }
 
 void neva_show_cursor(int visible) {
-    sys_rpc(1, CONSOLE_RPC_SHOW_CURSOR, (uint64_t)visible, 0);
+    sys_rpc(neva_console_handle(), CONSOLE_RPC_SHOW_CURSOR,
+            (uint64_t)visible, 0);
 }
 
 // Read a line with echo and backspace support. Returns length (0 = empty).

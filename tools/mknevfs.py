@@ -673,10 +673,14 @@ def main():
     write_path('etc/group', group_content, mode=0o644, uid=0, gid=0)
     write_path('test.txt', b'Hello from Neva!\n', mode=0o644, uid=0, gid=0)
     write_path('bin/invalid-elf', b'not an ELF image\n', mode=0o755, uid=0, gid=0)
+    write_path('boot/etc/hello.txt', b'Hello from Neva!\n', mode=0o444,
+               uid=0, gid=0)
 
     # Also create /home and /root directories
     ensure_dir('home')
     ensure_dir('root')
+    ensure_dir('var/lib/shell')
+    ensure_dir('var/lib/vfs-client')
 
     print("Pre-seeded /etc/passwd, /etc/shadow, /etc/group")
     print("Created /home, /root directories")

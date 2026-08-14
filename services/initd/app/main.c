@@ -284,6 +284,33 @@ static int read_namespace_handle_path(uint32_t namespace_handle,
     return valid ? 0 : -1;
 }
 
+static NevaStatus namespace_resolve_status(uint32_t namespace_handle,
+                                           const char* path,
+                                           uint32_t rights) {
+    size_t path_length = strlen(path);
+    if (!namespace_handle || path_length == 0 || path_length > 32) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint8_t payload[sizeof(NevaFsResolveV1) + 32] = { 0 };
+    NevaFsResolveV1* resolve = (NevaFsResolveV1*)payload;
+    *resolve = (NevaFsResolveV1){
+        .magic = NEVA_RESOLVE_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(*resolve),
+        .path_offset = sizeof(*resolve),
+        .path_length = (uint16_t)path_length,
+        .requested_rights = rights,
+        .expected_namespace_generation = 1,
+    };
+    memcpy(payload + sizeof(*resolve), path, path_length);
+    NevaServiceResult result = sys_service_call(
+        namespace_handle, NAMESPACE_RPC_RESOLVE,
+        (uint64_t)(uintptr_t)payload, 0, 0,
+        sizeof(*resolve) + path_length, NEVA_DEADLINE_INFINITE);
+    if (result.handle) (void)sys_handle_close(result.handle);
+    return result.status;
+}
+
 static int read_namespace_path(const char* path, const char* expected) {
     int vfsd = init_manifest_find_unit(&g_manifest, "vfsd.service");
     return vfsd < 0 ? -1 : read_namespace_handle_path(
@@ -292,17 +319,19 @@ static int read_namespace_path(const char* path, const char* expected) {
 
 static int verify_empty_namespace_restart(void) {
     int client = init_manifest_find_unit(&g_manifest, "block-client.service");
-    if (client < 0 || !g_backend.empty_namespace[client]) return -1;
-    uint32_t empty = g_backend.empty_namespace[client];
+    if (client < 0 || !g_backend.unit_namespace[client]) return -1;
+    uint32_t empty = g_backend.unit_namespace[client];
     NevaNamespaceInfoV1 info;
     if (sys_service_call(
             empty, NAMESPACE_RPC_QUERY, (uint64_t)(uintptr_t)&info,
             0, 0, sizeof(info), NEVA_DEADLINE_INFINITE).status
             != NEVA_STATUS_OK
-        || info.namespace_id != NEVA_NAMESPACE_EMPTY_VIEW_BASE
+        || info.namespace_id != NEVA_NAMESPACE_UNIT_VIEW_BASE
                                     + (uint32_t)client + 1U
-        || info.generation != 1 || info.mount_count != 0
-        || info.grant_count != 0 || info.rights != 0) {
+        || info.generation != 1 || info.mount_count != 1
+        || info.grant_count != 1
+        || (info.rights & (HANDLE_RIGHT_CREATE | HANDLE_RIGHT_WRITE_DATA))
+               != (HANDLE_RIGHT_CREATE | HANDLE_RIGHT_WRITE_DATA)) {
         return -1;
     }
     static const char path[] = "nevfs/test.txt";
@@ -331,8 +360,8 @@ static int verify_empty_namespace_restart(void) {
 
 static int verify_system_ro_namespace_restart(void) {
     int client = init_manifest_find_unit(&g_manifest, "vfs-client.service");
-    if (client < 0 || !g_backend.system_ro_namespace[client]) return -1;
-    uint32_t root = g_backend.system_ro_namespace[client];
+    if (client < 0 || !g_backend.unit_namespace[client]) return -1;
+    uint32_t root = g_backend.unit_namespace[client];
     uint32_t expected_rights = HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
         | HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_EXECUTE_MAP
         | HANDLE_RIGHT_METADATA_READ;
@@ -341,10 +370,11 @@ static int verify_system_ro_namespace_restart(void) {
             root, NAMESPACE_RPC_QUERY, (uint64_t)(uintptr_t)&info,
             0, 0, sizeof(info), NEVA_DEADLINE_INFINITE).status
             != NEVA_STATUS_OK
-        || info.namespace_id != NEVA_NAMESPACE_SYSTEM_RO_VIEW_BASE
+        || info.namespace_id != NEVA_NAMESPACE_UNIT_VIEW_BASE
                                     + (uint32_t)client + 1U
-        || info.generation != 1 || info.mount_count != 1
-        || info.grant_count != 0 || info.rights != expected_rights
+        || info.generation != 1 || info.mount_count != 3
+        || info.grant_count != 2
+        || (info.rights & expected_rights) != expected_rights
         || info.root_provider_id == 0 || info.root_object_id == 0
         || read_namespace_handle_path(
                root, "/test.txt", "Hello from Neva!") < 0) {
@@ -373,8 +403,8 @@ static int verify_system_ro_namespace_restart(void) {
 
 static int verify_account_namespace_restart(void) {
     int auth = init_manifest_find_unit(&g_manifest, "auth.service");
-    if (auth < 0 || !g_backend.account_ro_namespace[auth]) return -1;
-    uint32_t root = g_backend.account_ro_namespace[auth];
+    if (auth < 0 || !g_backend.unit_namespace[auth]) return -1;
+    uint32_t root = g_backend.unit_namespace[auth];
     uint32_t expected_rights = HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
         | HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ;
     NevaNamespaceInfoV1 info;
@@ -382,10 +412,11 @@ static int verify_account_namespace_restart(void) {
             root, NAMESPACE_RPC_QUERY, (uint64_t)(uintptr_t)&info,
             0, 0, sizeof(info), NEVA_DEADLINE_INFINITE).status
             != NEVA_STATUS_OK
-        || info.namespace_id != NEVA_NAMESPACE_ACCOUNT_RO_VIEW_BASE
+        || info.namespace_id != NEVA_NAMESPACE_UNIT_VIEW_BASE
                                     + (uint32_t)auth + 1U
-        || info.generation != 1 || info.mount_count != 1
-        || info.grant_count != 1 || info.rights != expected_rights
+        || info.generation != 1 || info.mount_count != 2
+        || info.grant_count != 2
+        || (info.rights & expected_rights) != expected_rights
         || info.root_provider_id == 0 || info.root_object_id == 0
         || read_namespace_handle_path(root, "/etc/passwd", "root:x:") < 0) {
         return -1;
@@ -408,6 +439,9 @@ static int verify_account_namespace_restart(void) {
         0, 0, sizeof(payload), NEVA_DEADLINE_INFINITE);
     if (denied.handle) (void)sys_handle_close(denied.handle);
     return denied.status == NEVA_STATUS_ACCESS_DENIED && !denied.handle
+            && namespace_resolve_status(
+                   root, "/tmp/b6.tmp", HANDLE_RIGHT_READ_DATA)
+                   == NEVA_STATUS_NOT_FOUND
         ? 0 : -1;
 }
 

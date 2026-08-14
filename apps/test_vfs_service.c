@@ -286,6 +286,17 @@ static int test_pager(uint32_t namespace_handle) {
     NevaStatus deferred = opened.handle ? sys_service_call(
         opened.handle, PAGER_FILE_RPC_CREATE_VM_OBJECT,
         0, 0, 0, 0, NEVA_DEADLINE_INFINITE).status : NEVA_STATUS_BAD_HANDLE;
+    NevaServiceResult snapshot = opened.handle ? sys_service_call(
+        opened.handle, PAGER_FILE_RPC_CREATE_EXECUTABLE_SNAPSHOT,
+        0, 0, 0, 0, NEVA_DEADLINE_INFINITE)
+        : (NevaServiceResult){ .status = NEVA_STATUS_BAD_HANDLE };
+    int64_t child = snapshot.handle ? sys_fork() : -1;
+    if (child == 0) {
+        sys_exec_handle(snapshot.handle, NULL, 0);
+        sys_exit(127);
+    }
+    int child_status = child > 0 ? sys_wait((uint32_t)child) : -1;
+    if (snapshot.handle) (void)sys_handle_close(snapshot.handle);
     if (opened.handle) (void)sys_handle_close(opened.handle);
     if (file) (void)sys_handle_close(file);
     return status == NEVA_STATUS_OK && length == 4
@@ -297,6 +308,7 @@ static int test_pager(uint32_t namespace_handle) {
             && queried == NEVA_STATUS_OK
             && (pager_info.maximum_protection & NEVA_PAGER_FLAG_EXECUTE) != 0
             && deferred == NEVA_STATUS_NOT_SUPPORTED
+            && snapshot.status == NEVA_STATUS_OK && child_status == 0
         ? 0 : -1;
 }
 
@@ -350,16 +362,16 @@ static int test_system_ro_namespace(void) {
                root, REMOTE_OBJECT_RPC_QUERY,
                (uint64_t)(uintptr_t)&remote, sizeof(remote)) != NEVA_STATUS_OK
         || remote.interface_id != NEVA_NAMESPACE_INTERFACE_ID
-        || remote.object_id <= NEVA_NAMESPACE_SYSTEM_RO_VIEW_BASE
-        || remote.object_id > NEVA_NAMESPACE_SYSTEM_RO_VIEW_BASE
-                                + NEVA_NAMESPACE_SYSTEM_RO_VIEW_COUNT
+        || remote.object_id <= NEVA_NAMESPACE_UNIT_VIEW_BASE
+        || remote.object_id > NEVA_NAMESPACE_UNIT_VIEW_BASE
+                                + NEVA_NAMESPACE_UNIT_VIEW_COUNT
         || sys_service_call(
                root, NAMESPACE_RPC_QUERY, (uint64_t)(uintptr_t)&info,
                0, 0, sizeof(info), NEVA_DEADLINE_INFINITE).status
                != NEVA_STATUS_OK
         || info.namespace_id != remote.object_id || info.generation != 1
-        || info.mount_count != 1 || info.grant_count != 0
-        || info.rights != expected_rights
+        || info.mount_count != 3 || info.grant_count != 2
+        || (info.rights & expected_rights) != expected_rights
         || info.root_provider_id == 0 || info.root_object_id == 0
         || expect_path(root, "/test.txt", "Hello from Neva!") < 0) {
         return -1;
@@ -401,6 +413,54 @@ static int test_system_ro_namespace(void) {
                    root, NAMESPACE_RPC_REPLACE_MOUNTS, 0, 0, 0, 0,
                    NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_ACCESS_DENIED
         ? 0 : -1;
+}
+
+static int test_unit_boundaries(void) {
+    static const char value[] = "B6 isolated grant\n";
+    NevaStartupHandleV1 record;
+    NevaStartupHandleV1 forbidden;
+    uint32_t root = neva_startup_find("fs.root", &record) == NEVA_STATUS_OK
+        ? record.handle : 0;
+    if (!root || neva_startup_find("vfs", &forbidden) != NEVA_STATUS_NOT_FOUND
+        || neva_startup_find("system", &forbidden) != NEVA_STATUS_NOT_FOUND
+        || neva_startup_find("catalog", &forbidden) != NEVA_STATUS_NOT_FOUND
+        || sys_ns_lookup("named") != NEVA_INVALID_HANDLE) return -1;
+
+    NevaStatus status;
+    uint32_t temporary = resolve_path(
+        root, "/tmp", NEVA_RESOLVE_FLAG_DIRECTORY,
+        HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_CREATE | HANDLE_RIGHT_REMOVE,
+        &status);
+    if (!temporary || status != NEVA_STATUS_OK) return -1;
+    (void)directory_remove(temporary, "b6.tmp");
+    uint32_t temp_file = directory_create(temporary, "b6.tmp", &status);
+    int temporary_valid = temp_file && status == NEVA_STATUS_OK
+        && write_file(temp_file, value) == 0
+        && expect_path(root, "/tmp/b6.tmp", value) == 0;
+    if (temp_file) (void)sys_handle_close(temp_file);
+    (void)sys_handle_close(temporary);
+    if (!temporary_valid) return -1;
+
+    uint32_t state = resolve_path(
+        root, "/var/lib/vfs-client", NEVA_RESOLVE_FLAG_DIRECTORY,
+        HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_CREATE | HANDLE_RIGHT_REMOVE,
+        &status);
+    if (!state || status != NEVA_STATUS_OK) return -1;
+    (void)directory_remove(state, "grant.tmp");
+    uint32_t state_file = directory_create(state, "grant.tmp", &status);
+    int state_valid = state_file && status == NEVA_STATUS_OK
+        && write_file(state_file, value) == 0
+        && expect_path(root, "/var/lib/vfs-client/grant.tmp", value) == 0;
+    if (state_file) (void)sys_handle_close(state_file);
+    uint32_t executable = resolve_path(
+        root, "/var/lib/vfs-client/grant.tmp", 0,
+        HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_EXECUTE_MAP, &status);
+    if (executable) (void)sys_handle_close(executable);
+    state_valid = state_valid && !executable
+        && status == NEVA_STATUS_ACCESS_DENIED
+        && directory_remove(state, "grant.tmp") == NEVA_STATUS_OK;
+    (void)sys_handle_close(state);
+    return state_valid ? 0 : -1;
 }
 
 void main(void) {
@@ -445,6 +505,12 @@ void main(void) {
         sys_exit(1);
     }
     neva_println("B5_PAGER: executable capability/PagerFile PASS");
+    neva_println("B6_REMOTE_EXEC: PagerFile snapshot to SYS_EXEC PASS");
+    if (test_unit_boundaries() < 0) {
+        neva_println("B6_UNIT_BOUNDARIES: FAIL");
+        sys_exit(1);
+    }
+    neva_println("B6_UNIT_BOUNDARIES: manifest grants/private tmp/ambient deny PASS");
     if (test_mutation(namespace_handle) < 0) {
         neva_println("B5_MUTATION: FAIL");
         sys_exit(1);

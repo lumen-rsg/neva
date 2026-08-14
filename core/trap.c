@@ -676,8 +676,9 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             char name[SYSCALL_SERVICE_NAME_MAX];
             uint32_t rights = 0;
 
-            if (copy_syscall_string(current, (uintptr_t)frame->x[0], name,
-                                    sizeof(name)) < 0
+            if (current->capability_sandboxed
+                || copy_syscall_string(current, (uintptr_t)frame->x[0], name,
+                                       sizeof(name)) < 0
                 || !syscall_service_name_is_named(name)) {
                 frame->x[0] = NEVA_INVALID_HANDLE;
                 break;
@@ -858,6 +859,16 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 child->priority = parent->priority;
                 child->state = THREAD_READY;
 
+                if (process_copy_startup_info(
+                        child_as, parent->address_space, child->id,
+                        parent->capability_sandboxed) < 0) {
+                    destroy_process_address_space(child_as);
+                    kfree(child);
+                    kfree(child_kstack);
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
+
                 // Zero IPC state
                 child->ipc_peer = 0;
                 child->ipc_state = IPC_NONE;
@@ -911,6 +922,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 child->suid = parent->suid;
                 child->sgid = parent->sgid;
                 child->ngroups = parent->ngroups;
+                child->capability_sandboxed = parent->capability_sandboxed;
                 for (int gi = 0; gi < parent->ngroups && gi < 16; gi++)
                     child->groups[gi] = parent->groups[gi];
 
@@ -988,7 +1000,10 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     || elf_load(new_as, code_mem, file_size, 0, &elf_result) < 0
                     || process_setup_user_address_space(
                         new_as, argv_len > 0 ? argv_buf : NULL,
-                        argv_len, &actual_argc) < 0) {
+                        argv_len, &actual_argc) < 0
+                    || process_copy_startup_info(
+                        new_as, current->address_space, current->id,
+                        current->capability_sandboxed) < 0) {
                     kfree(code_mem);
                     destroy_process_address_space(new_as);
                     frame->x[0] = (uint64_t)-1;

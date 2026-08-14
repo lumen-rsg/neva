@@ -18,6 +18,7 @@
 #define NEVA_SERVICE_PORT_MAGIC 0x3154504EU // "NPT1"
 #define NEVA_SERVICE_BIND_MAGIC 0x3142504EU // "NPB1"
 #define NEVA_REMOTE_MINT_MAGIC 0x314D524EU // "NRM1"
+#define NEVA_EXECUTABLE_SNAPSHOT_MAGIC 0x3158454EU // "NEX1"
 #define NEVA_REMOTE_INFO_MAGIC 0x3149524EU // "NRI1"
 #define NEVA_BINDING_INFO_MAGIC 0x3149424EU // "NBI1"
 #define NEVA_BOOT_INFO_MAGIC 0x3155424EU // "NBU1"
@@ -66,6 +67,7 @@ typedef enum {
     SERVICE_PORT_RPC_BIND = 2,
     SERVICE_PORT_RPC_QUERY = 3,
     SERVICE_PORT_RPC_MINT_REMOTE_V2 = 4,
+    SERVICE_PORT_RPC_MINT_EXECUTABLE_SNAPSHOT = 5,
 } ServicePortRpc;
 
 typedef enum {
@@ -291,6 +293,23 @@ typedef struct {
     uint64_t reserved1;
 } NevaRemoteMintV2;
 
+// A provider holding the administrative service port may seal bytes into an
+// immutable eager-exec File. This is the B6 bridge; C6 replaces it with a
+// demand-paged VmObject without changing PagerFile identity.
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t flags;
+    uint32_t reserved0;
+    uint64_t data_address;
+    uint64_t byte_size;
+    uint64_t volume_id;
+    uint64_t object_id;
+    uint32_t object_generation;
+    uint32_t reserved1;
+} NevaExecutableSnapshotV1;
+
 typedef struct {
     uint32_t magic;
     uint16_t version;
@@ -383,6 +402,8 @@ _Static_assert(sizeof(NevaRemoteMintV1) == 32,
                "NevaRemoteMintV1 layout changed");
 _Static_assert(sizeof(NevaRemoteMintV2) == 48,
                "NevaRemoteMintV2 layout changed");
+_Static_assert(sizeof(NevaExecutableSnapshotV1) == 56,
+               "NevaExecutableSnapshotV1 layout changed");
 _Static_assert(sizeof(NevaServicePortInfoV1) == 32,
                "NevaServicePortInfoV1 layout changed");
 _Static_assert(sizeof(NevaRemoteObjectInfoV1) == 32,

@@ -14,6 +14,12 @@ int process_setup_user_address_space_vector(AddressSpace* as,
                                             size_t argument_length,
                                             uint16_t argument_count,
                                             int* out_argc);
+// Reconstruct immutable startup-capability metadata across fork/exec. A
+// sandboxed process requires this page; legacy processes may have none.
+int process_copy_startup_info(AddressSpace* destination,
+                              AddressSpace* source,
+                              uint32_t process_id,
+                              int required);
 
 struct NevaThread;
 NevaStatus process_construct_capability(const void* image, size_t image_size,

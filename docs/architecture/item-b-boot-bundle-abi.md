@@ -263,5 +263,6 @@ and service bootstrap, and has dedicated corrupt-content and init-death recovery
 boots. External input remains categorically unavailable: host validation covers
 wrong trust mode, unknown key callback, signature failure, and rollback rejection,
 but enabling an external boot source still requires a platform Ed25519 trusted-key
-store and protected rollback floor. Filesystem, namespace, mount-provider, and
-pager implementation remain B6 work.
+store and protected rollback floor. B5/B6 now consume the verified manifest and
+bundle through the EL0 filesystem, namespace, and eager PagerFile bridge; the C6
+VM-object pager remains separately deferred.

@@ -17,7 +17,7 @@ StartLimitBurst=5
 StableReadyMs=30000
 
 [Capabilities]
-Require=devices=bootstrap.devices|rpc+inspect+enumerate+admin+transfer
+Require=console=bootstrap.console|write+rpc,system=bootstrap.system|read+rpc,devices=bootstrap.devices|rpc+inspect+enumerate+admin+transfer
 
 [Filesystem]
 Root=empty

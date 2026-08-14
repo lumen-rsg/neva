@@ -128,7 +128,7 @@ static int valid_capability_kind(uint8_t kind) {
 }
 
 static int valid_fs_kind(uint8_t kind) {
-    return kind >= INIT_FS_READ_ONLY && kind <= INIT_FS_PROC;
+    return kind >= INIT_FS_READ_ONLY && kind <= INIT_FS_READ_ONLY_NOEXEC;
 }
 
 static InitStringRef decode_ref(const uint8_t* bytes) {

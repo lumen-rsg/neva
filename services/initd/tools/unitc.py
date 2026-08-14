@@ -56,6 +56,7 @@ FS_KINDS = {
     "Preopen": 5,
     "Device": 6,
     "Proc": 7,
+    "ReadOnlyNoExec": 8,
 }
 ROOT_MODES = {"empty": 0, "system-ro": 1, "named": 2}
 
@@ -92,8 +93,9 @@ FS_RO_RIGHTS = (
     | RIGHTS["enumerate"] | RIGHTS["read-data"]
     | RIGHTS["execute-map"] | RIGHTS["metadata-read"]
 )
+FS_RO_NOEXEC_RIGHTS = FS_RO_RIGHTS & ~RIGHTS["execute-map"]
 FS_RW_RIGHTS = (
-    FS_RO_RIGHTS | RIGHTS["write"] | RIGHTS["write-data"]
+    FS_RO_NOEXEC_RIGHTS | RIGHTS["write"] | RIGHTS["write-data"]
     | RIGHTS["create"] | RIGHTS["remove"] | RIGHTS["rename-link"]
     | RIGHTS["metadata-write"]
 )
@@ -300,6 +302,8 @@ def _parse_filesystem(section: configparser.SectionProxy) \
             source, target = _parse_fs_entry(item)
             flags = FS_FLAG_BENEATH | FS_FLAG_NO_XDEV
             rights = FS_RO_RIGHTS
+            if key == "ReadOnlyNoExec":
+                rights = FS_RO_NOEXEC_RIGHTS
             if key in {"ReadWrite", "StateDirectory", "RuntimeDirectory"}:
                 rights = FS_RW_RIGHTS
                 if any(_path_overlaps(target, other) for other in writable_targets):

@@ -19,7 +19,7 @@ StartLimitBurst=5
 StableReadyMs=30000
 
 [Capabilities]
-Require=volume=blockd.ext4|write+rpc+inspect+transfer
+Require=console=bootstrap.console|write+rpc,volume=blockd.ext4|write+rpc+inspect+transfer
 
 [Filesystem]
 Root=empty

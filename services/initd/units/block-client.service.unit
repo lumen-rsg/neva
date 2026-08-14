@@ -18,7 +18,7 @@ StartLimitBurst=1
 StableReadyMs=30000
 
 [Capabilities]
-Require=volume=blockd.volume|write+rpc+inspect+transfer
+Require=console=bootstrap.console|write+rpc,volume=blockd.volume|write+rpc+inspect+transfer
 
 [Filesystem]
 Root=empty

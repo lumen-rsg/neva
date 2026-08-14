@@ -1,6 +1,6 @@
 # Audit Item B: Isolated Services and Filesystem Boundary
 
-Status: implementation active as of 2026-08-14; B0-B5 are closed, B6 is next,
+Status: implementation active as of 2026-08-14; B0-B6 are closed, B7 is next,
 and Item B remains open through the later migration milestones
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
@@ -825,10 +825,10 @@ opens executables only through BootBundle, prepares one bounded control port wit
 kernel-authenticated caller identity before starting services, creates a bounded
 domain per service, and uses the B1 atomic spawn transaction for all named
 copy/move bindings. The credential root
-is moved once into `authd`; first-boot account setup runs in the separate
-`provision.service`. Namespace/path attenuation remains the B6 enforcement step;
-until then the compiled filesystem rules are validated policy and the explicitly
-delegated bootstrap VFS is the documented compatibility grant.
+is moved once into `authd`; account-store verification runs in the separate
+`provision.service`. B6 now enforces the compiled filesystem rules as sealed
+per-unit views. Any retained bootstrap capability is an explicit unit binding;
+none is an automatic spawn default.
 
 The production supervisor implements service, endpoint, mount, and target units;
 hard readiness ordering; generation-authenticated readiness/watchdog calls;
@@ -1049,6 +1049,39 @@ evidence is the strict build, 25 host tests, all eight sanitizer fuzz domains,
 canonical 48/51/55 QEMU checks at 1/4/8 vCPUs plus a second clean SMP-8 run,
 51/54/58 allocation-failure checks, recovery and hostile-media gates, and
 reproducibility across 104 artifacts.
+
+The closing substep replaces the profile-specific production views with one
+bounded per-unit identity range. Vfsd reads the same verified `manifest.base`
+artifact as initd and composes `Root=empty`, `Root=system-ro`, read-only,
+no-exec read-only, writable, state, runtime, and `PrivateTmp` grants with
+longest-presentation-prefix matching. Writable and temporary grants never imply
+execute-map authority. Each private temporary store is keyed by unit identity;
+the hostile consumer writes its own `/tmp` object while authd cannot resolve it.
+The consumer also creates, reads, and removes a file through its declared state
+directory and cannot execute it or write through a sibling unit's path.
+
+Initd no longer injects console, system, or catalog capabilities into supervised
+processes. Every retained bootstrap capability is named explicitly in the unit
+manifest, factory-spawned processes and their fork descendants cannot use ambient
+nameserver lookup, and libneva resolves migrated console/system capabilities by
+startup name rather than fixed slot. Provisiond and shell consume `fs.root`;
+the shell's canonical reads traverse the remote namespace. The NevFS provider
+opens a stable PagerFile for `/bin/true`, reads the selected file in EL0, and
+uses its administrative service-port authority to seal an immutable eager
+executable snapshot. The consumer forks and commits that capability through
+`SYS_EXEC`; EL1 never resolves a path or calls a VFS. `CREATE_VM_OBJECT` remains
+explicitly deferred to C6.
+
+Because migrated libraries no longer probe fixed slots, the kernel reconstructs
+the immutable `DONTFORK` startup-capability page across fork and capability exec,
+refreshing process, generation, and nonce fields before publication. The sealed
+rescue launch receives a console-only page. This keeps named discovery available
+through lifecycle transitions without restoring ambient nameserver authority.
+
+B6 is closed. Its runtime gate includes the hostile path/right matrix, manifest
+grant and private-temp isolation, ambient-catalog denial, account/provision
+views, provider/vfsd restart stability, and the remote PagerFile-to-exec bridge.
+The full strict verification evidence is recorded in `AUDIT.md`. B7 is next.
 
 1. Change spawn defaults to an empty filesystem view and migrate every system
    unit to explicit read-only, read-write, state, runtime, temporary, device, and

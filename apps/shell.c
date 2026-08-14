@@ -7,11 +7,104 @@
 //
 
 #include "libneva.h"
+#include "filesystem_service.h"
+
+static uint32_t shell_resolve(uint32_t root, const char* path,
+                              uint32_t flags, uint32_t rights) {
+    uint16_t length = (uint16_t)strlen(path);
+    if (!root || length == 0 || length > NEVA_FS_PATH_MAX) return 0;
+    uint8_t payload[sizeof(NevaFsResolveV1) + NEVA_FS_PATH_MAX] = { 0 };
+    NevaFsResolveV1* request = (NevaFsResolveV1*)payload;
+    *request = (NevaFsResolveV1){
+        .magic = NEVA_RESOLVE_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(*request),
+        .path_offset = sizeof(*request),
+        .path_length = length,
+        .resolve_flags = flags,
+        .requested_rights = rights,
+        .expected_namespace_generation = 1,
+    };
+    memcpy(payload + sizeof(*request), path, length);
+    NevaServiceResult result = sys_service_call(
+        root, NAMESPACE_RPC_RESOLVE, (uint64_t)(uintptr_t)payload,
+        0, 0, sizeof(*request) + length, NEVA_DEADLINE_INFINITE);
+    return result.status == NEVA_STATUS_OK ? result.handle : 0;
+}
+
+static int shell_cat(uint32_t root, const char* path) {
+    uint32_t file = shell_resolve(
+        root, path, 0, HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ);
+    uint32_t shm = file ? sys_shm_create(4096) : 0;
+    uint8_t* mapping = shm ? (uint8_t*)sys_shm_map(shm) : (void*)-1;
+    NevaRemoteFileInfoV1 info;
+    uint32_t count = 0;
+    if (file && shm && mapping != (void*)-1
+        && sys_service_call(
+               file, REMOTE_FILE_RPC_QUERY, (uint64_t)(uintptr_t)&info,
+               0, 0, sizeof(info), NEVA_DEADLINE_INFINITE).status
+               == NEVA_STATUS_OK) {
+        count = info.byte_size < 4095U ? (uint32_t)info.byte_size : 4095U;
+        NevaFileIoV1 io = {
+            .magic = NEVA_FILE_IO_MAGIC,
+            .version = NEVA_FILESYSTEM_ABI_VERSION,
+            .size = sizeof(io),
+            .data_region_handle = shm,
+            .data_length = count,
+        };
+        uint32_t transfer = sys_handle_dup(
+            shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
+        if (!transfer || sys_service_call(
+                file, REMOTE_FILE_RPC_READ_AT, (uint64_t)(uintptr_t)&io,
+                0, transfer, sizeof(io), NEVA_DEADLINE_INFINITE).status
+                != NEVA_STATUS_OK) count = 0;
+        if (transfer) (void)sys_handle_close(transfer);
+    }
+    if (count) {
+        mapping[count] = '\0';
+        neva_print((char*)mapping);
+        if (mapping[count - 1U] != '\n') neva_putc('\n');
+    }
+    if (mapping != (void*)-1) (void)sys_shm_unmap(shm);
+    else if (shm) (void)sys_handle_close(shm);
+    if (file) (void)sys_handle_close(file);
+    return count ? 0 : -1;
+}
+
+static int shell_exec(uint32_t root, const char* name,
+                      const char* arguments, size_t argument_length) {
+    char path[NEVA_FS_PATH_MAX + 1U] = "/bin/";
+    size_t length = strlen(name);
+    if (length == 0 || length > NEVA_FS_PATH_MAX - 5U) return -1;
+    memcpy(path + 5U, name, length + 1U);
+    uint32_t file = shell_resolve(
+        root, path, 0, HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_EXECUTE_MAP
+                         | HANDLE_RIGHT_METADATA_READ);
+    NevaServiceResult pager = file ? sys_service_call(
+        file, REMOTE_FILE_RPC_OPEN_PAGER, 0, 0, 0, 0,
+        NEVA_DEADLINE_INFINITE) : (NevaServiceResult){ 0 };
+    NevaServiceResult snapshot = pager.handle ? sys_service_call(
+        pager.handle, PAGER_FILE_RPC_CREATE_EXECUTABLE_SNAPSHOT,
+        0, 0, 0, 0, NEVA_DEADLINE_INFINITE) : (NevaServiceResult){ 0 };
+    int64_t child = snapshot.handle ? sys_fork() : -1;
+    if (child == 0) {
+        sys_exec_handle(snapshot.handle, arguments, argument_length);
+        sys_exit(127);
+    }
+    int result = child > 0 ? sys_wait((uint32_t)child) : -1;
+    if (snapshot.handle) (void)sys_handle_close(snapshot.handle);
+    if (pager.handle) (void)sys_handle_close(pager.handle);
+    if (file) (void)sys_handle_close(file);
+    return result;
+}
 
 void main(void) {
-    NevaStartupHandleV1 vfs_record;
-    uint32_t vfs_h = neva_startup_find("vfs", &vfs_record) == NEVA_STATUS_OK
-        ? vfs_record.handle : NEVA_INVALID_HANDLE;
+    NevaStartupHandleV1 root_record;
+    NevaStartupHandleV1 system_record;
+    uint32_t root = neva_startup_find("fs.root", &root_record) == NEVA_STATUS_OK
+        ? root_record.handle : NEVA_INVALID_HANDLE;
+    uint32_t system = neva_startup_find("system", &system_record)
+            == NEVA_STATUS_OK ? system_record.handle : NEVA_INVALID_HANDLE;
 
     neva_print("\n======================\n");
     neva_print("d8b   db .d8888. db   db\n");
@@ -52,89 +145,27 @@ void main(void) {
             neva_println("nsh: neva shell v1.0");
         }
         else if (strcmp(tokens[0], "ls") == 0) {
-            char lsbuf[512];
-            for (int i = 0; i < 512; i++) lsbuf[i] = 0;
-            if (ntokens == 1) {
-                // ls — list all files from all mounts
-                int n = (int)sys_rpc(vfs_h, VFS_RPC_LIST, (uint64_t)lsbuf, sizeof(lsbuf));
-                if (n > 0) neva_print(lsbuf);
-            } else {
-                // ls <path> — list a specific mount or directory
-                char path[64];
-                int j = 0;
-                if (tokens[1][0] != '/') {
-                    path[j++] = '/';
-                }
-                for (int i = 0; tokens[1][i] && j < 63; i++, j++) {
-                    path[j] = tokens[1][i];
-                }
-                path[j] = '\0';
-                int n = (int)sys_rpc5(vfs_h, VFS_RPC_LIST, (uint64_t)lsbuf, sizeof(lsbuf), (uint64_t)path);
-                if (n > 0) neva_print(lsbuf);
-                else neva_println("Not found.");
-            }
+            neva_println("ls: remote enumeration is not available yet");
         }
         else if (strcmp(tokens[0], "cat") == 0 && ntokens > 1) {
-            // Open file via unified VFS (handles both bare names and /mount/path)
-            uint32_t file_h = (uint32_t)sys_rpc(vfs_h, VFS_RPC_OPEN, (uint64_t)tokens[1], 0);
-            if (file_h > 0) {
-                char fb[128];
-                for (int i = 0; i < 128; i++) fb[i] = 0;
-                sys_rpc(file_h, FILE_RPC_READ, (uint64_t)fb, 0);
-                neva_println(fb);
-            } else {
-                neva_println("File not found.");
-            }
+            if (shell_cat(root, tokens[1]) < 0) neva_println("File not found.");
         }
         else if (strcmp(tokens[0], "exit") == 0) {
             neva_println("Goodbye.");
             sys_exit(0);
         }
         else if (strcmp(tokens[0], "chmod") == 0 && ntokens > 2) {
-            // chmod <mode> <path> — open file, call FILE_RPC_CHMOD
-            uint32_t file_h = (uint32_t)sys_rpc(vfs_h, VFS_RPC_OPEN, (uint64_t)tokens[2], 0);
-            if (file_h == 0) {
-                neva_println("File not found.");
-            } else {
-                // Parse mode (octal number)
-                uint16_t mode = 0;
-                for (int i = 0; tokens[1][i]; i++) {
-                    if (tokens[1][i] >= '0' && tokens[1][i] <= '7')
-                        mode = mode * 8 + (tokens[1][i] - '0');
-                }
-                uint64_t result = sys_rpc(file_h, FILE_RPC_CHMOD, (uint64_t)mode, 0);
-                if ((int64_t)result < 0) neva_println("Permission denied.");
-                else neva_println("Mode changed.");
-                sys_rpc(file_h, FILE_RPC_CLOSE, 0, 0);
-            }
+            neva_println("chmod: outside this shell's state grant");
         }
         else if (strcmp(tokens[0], "mkdir") == 0 && ntokens > 1) {
-            int64_t result = (int64_t)sys_rpc(vfs_h, VFS_RPC_MKDIR, (uint64_t)tokens[1], 0);
-            if (result < 0) neva_println("mkdir failed.");
-            else neva_println("Directory created.");
+            neva_println("mkdir: outside this shell's state grant");
         }
         else if (strcmp(tokens[0], "chown") == 0 && ntokens > 3) {
-            // chown <uid> <gid> <path>
-            uint32_t file_h = (uint32_t)sys_rpc(vfs_h, VFS_RPC_OPEN, (uint64_t)tokens[3], 0);
-            if (file_h == 0) {
-                neva_println("File not found.");
-            } else {
-                uint16_t new_uid = 0, new_gid = 0;
-                for (int i = 0; tokens[1][i]; i++)
-                    if (tokens[1][i] >= '0' && tokens[1][i] <= '9')
-                        new_uid = new_uid * 10 + (tokens[1][i] - '0');
-                for (int i = 0; tokens[2][i]; i++)
-                    if (tokens[2][i] >= '0' && tokens[2][i] <= '9')
-                        new_gid = new_gid * 10 + (tokens[2][i] - '0');
-                uint64_t result = sys_rpc(file_h, FILE_RPC_CHOWN, (uint64_t)new_uid, (uint64_t)new_gid);
-                if ((int64_t)result < 0) neva_println("Permission denied.");
-                else neva_println("Owner changed.");
-                sys_rpc(file_h, FILE_RPC_CLOSE, 0, 0);
-            }
+            neva_println("chown: outside this shell's state grant");
         }
         else if (strcmp(tokens[0], "kbdstat") == 0) {
             uint64_t info[SYSTEM_INPUT_STATS_WORDS] = { 0 };
-            uint64_t count = sys_rpc(3, SYSTEM_RPC_INPUT_STATS,
+            uint64_t count = sys_rpc(system, SYSTEM_RPC_INPUT_STATS,
                                      (uint64_t)info, 0);
             if (count != SYSTEM_INPUT_STATS_WORDS) {
                 neva_println("input statistics unavailable");
@@ -171,10 +202,7 @@ void main(void) {
             }
             argv_buf[pos] = '\0';
 
-            uint64_t pid = sys_spawn_argv(tokens[0], argv_buf, (size_t)pos);
-            if ((int64_t)pid > 0) {
-                sys_wait((uint32_t)pid);
-            } else {
+            if (shell_exec(root, tokens[0], argv_buf, (size_t)pos) < 0) {
                 neva_print("Unknown: ");
                 neva_println(tokens[0]);
             }

@@ -30,8 +30,10 @@
 #include "ipc_endpoint.h"
 #include "credential.h"
 #include "service_runtime.h"
+#include "service.h"
 #include "boot_bundle_runtime.h"
 #include "device_resource.h"
+#include "user_access.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -101,6 +103,121 @@ static int process_publish_area(AddressSpace* as, const VmAreaSpec* spec) {
     NevaStatus status = vm_area_insert(&as->vm.areas, spec);
     vm_address_unlock(&as->vm, irq_state);
     return status == NEVA_STATUS_OK ? 0 : -1;
+}
+
+int process_copy_startup_info(AddressSpace* destination, AddressSpace* source,
+                              uint32_t process_id, int required) {
+    if (!destination || !source || process_id == 0) return -1;
+
+    uintptr_t physical = pmm_alloc_user_page();
+    if (physical == 0) return -1;
+    uint8_t* page = (uint8_t*)physical;
+    if (copy_from_user(source, page, USER_STARTUP_INFO_BASE,
+                       USER_PAGE_SIZE) < 0) {
+        pmm_free_page(physical);
+        return required ? -1 : 0;
+    }
+
+    NevaStartupInfoV1* info = (NevaStartupInfoV1*)page;
+    if (info->magic != NEVA_STARTUP_INFO_MAGIC
+        || info->version != NEVA_SERVICE_ABI_VERSION
+        || info->header_size != sizeof(*info)
+        || info->total_size < sizeof(*info)
+        || info->total_size > USER_PAGE_SIZE
+        || info->handle_count > NEVA_STARTUP_MAX_HANDLES
+        || info->string_bytes > NEVA_STARTUP_MAX_STRING_BYTES
+        || info->handles_offset != sizeof(*info)
+        || info->strings_offset
+               != info->handles_offset
+                    + info->handle_count * sizeof(NevaStartupHandleV1)
+        || info->total_size != info->strings_offset + info->string_bytes
+        || info->generation == UINT32_MAX) {
+        pmm_free_page(physical);
+        return -1;
+    }
+    info->generation++;
+    info->process_id = process_id;
+    info->boot_nonce = prng_next();
+
+    VmAreaSpec spec = {
+        .start = USER_STARTUP_INFO_BASE,
+        .end = USER_STARTUP_INFO_BASE + USER_PAGE_SIZE,
+        .prot = VM_PROT_READ,
+        .max_prot = VM_PROT_READ,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_DONTFORK,
+        .attributes = VM_AREA_RESERVED,
+        .kind = VM_AREA_ANONYMOUS,
+        .owner_id = VM_OWNER_STARTUP_INFO,
+    };
+    if (process_publish_area(destination, &spec) < 0
+        || mmu_map_page(destination, USER_STARTUP_INFO_BASE, physical,
+                        PTE_USER_PRIVATE_RO) < 0) {
+        pmm_free_page(physical);
+        return -1;
+    }
+    return 0;
+}
+
+static int process_map_recovery_startup_info(NevaThread* thread,
+                                             neva_handle_t console) {
+    if (!thread || !thread->address_space || console == NEVA_INVALID_HANDLE) {
+        return -1;
+    }
+    uintptr_t physical = pmm_alloc_committed_page();
+    if (physical == 0) return -1;
+    uint8_t* page = (uint8_t*)physical;
+    for (size_t i = 0; i < MMU_PAGE_SIZE; i++) page[i] = 0;
+
+    const uint16_t handles_offset = sizeof(NevaStartupInfoV1);
+    const uint16_t strings_offset = handles_offset
+        + sizeof(NevaStartupHandleV1);
+    NevaStartupInfoV1* info = (NevaStartupInfoV1*)page;
+    *info = (NevaStartupInfoV1){
+        .magic = NEVA_STARTUP_INFO_MAGIC,
+        .version = NEVA_SERVICE_ABI_VERSION,
+        .header_size = sizeof(*info),
+        .total_size = strings_offset + 7U,
+        .generation = 1,
+        .process_id = thread->id,
+        .handles_offset = handles_offset,
+        .strings_offset = strings_offset,
+        .handle_count = 1,
+        .string_bytes = 7,
+        .flags = NEVA_STARTUP_FLAG_BOOTSTRAP,
+        .boot_nonce = prng_next(),
+        .unit_id = 0xB2DEADU,
+        .instance_generation = 1,
+    };
+    NevaStartupHandleV1* record =
+        (NevaStartupHandleV1*)(page + handles_offset);
+    *record = (NevaStartupHandleV1){
+        .handle = console,
+        .rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
+        .name_length = 7,
+        .object_type = NEVA_OBJECT_CONSOLE,
+    };
+    const char name[] = "console";
+    for (size_t i = 0; i < sizeof(name) - 1U; i++) {
+        page[strings_offset + i] = (uint8_t)name[i];
+    }
+
+    VmAreaSpec spec = {
+        .start = USER_STARTUP_INFO_BASE,
+        .end = USER_STARTUP_INFO_BASE + USER_PAGE_SIZE,
+        .prot = VM_PROT_READ,
+        .max_prot = VM_PROT_READ,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_DONTFORK,
+        .attributes = VM_AREA_RESERVED,
+        .kind = VM_AREA_ANONYMOUS,
+        .owner_id = VM_OWNER_STARTUP_INFO,
+    };
+    if (process_publish_area(thread->address_space, &spec) < 0
+        || mmu_map_page(thread->address_space, USER_STARTUP_INFO_BASE,
+                        physical, PTE_USER_PRIVATE_RO) < 0) {
+        pmm_free_page(physical);
+        return -1;
+    }
+    return 0;
 }
 
 /*
@@ -668,6 +785,10 @@ static uint64_t task_spawn_loaded_internal(
             HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);
         object_release(recovery_console);
         if (recovery_handle == NEVA_INVALID_HANDLE) {
+            destroy_unpublished_process(t, k_stack, as);
+            return (uint64_t)-1;
+        }
+        if (process_map_recovery_startup_info(t, recovery_handle) < 0) {
             destroy_unpublished_process(t, k_stack, as);
             return (uint64_t)-1;
         }

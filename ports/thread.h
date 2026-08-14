@@ -138,6 +138,7 @@ typedef struct NevaThread {
     uint16_t sgid;              // Saved GID (for restoring after setgid)
     uint16_t groups[16];        // Supplementary groups
     uint8_t  ngroups;           // Number of supplementary groups (max 16)
+    uint8_t capability_sandboxed; // No ambient nameserver acquisition.
 
     // Signal handling
     SignalState signals;         // Signal state (handlers, pending, saved frame)

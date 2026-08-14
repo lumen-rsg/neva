@@ -855,12 +855,15 @@ static inline uint32_t neva_catalog_lookup(const char* name) {
     if (length == 0 || length > NEVA_NAMED_NAME_MAX) {
         return NEVA_INVALID_HANDLE;
     }
-    uint32_t catalog = sys_ns_lookup("named");
+    NevaStartupHandleV1 record;
+    int startup_catalog = neva_startup_find("catalog", &record)
+        == NEVA_STATUS_OK;
+    uint32_t catalog = startup_catalog ? record.handle : sys_ns_lookup("named");
     if (catalog == NEVA_INVALID_HANDLE) return NEVA_INVALID_HANDLE;
     NevaServiceResult result = sys_service_call(
         catalog, NAMED_RPC_LOOKUP, (uint64_t)(uintptr_t)name, 0,
         NEVA_INVALID_HANDLE, (uint32_t)length + 1U, NEVA_DEADLINE_INFINITE);
-    (void)sys_handle_close(catalog);
+    if (!startup_catalog) (void)sys_handle_close(catalog);
     return result.status == NEVA_STATUS_OK ? result.handle
                                            : NEVA_INVALID_HANDLE;
 }

@@ -264,6 +264,14 @@ Every capability-native spawn maps one kernel-built page at
 nonexecutable, `DONTFORK`, replaced on exec, and excluded from user `mmap`,
 `munmap`, and `mprotect`.
 
+`DONTFORK` means generic VM cloning never propagates this authority metadata.
+The fork transaction instead reconstructs a private read-only page with the
+child PID, an incremented page generation, and a fresh nonce. Capability-native
+exec similarly reconstructs the page before publishing the replacement address
+space. A sandboxed fork or exec fails closed if its source page is absent or
+malformed. The sealed init-death rescue launch receives a separate startup page
+containing only its explicitly installed console capability.
+
 The 64-byte `NevaStartupInfoV1` header is followed by a canonical array of up to
 16 `NevaStartupHandleV1` records and a string table of at most 512 bytes. The
 complete structure fits in one page; gaps, duplicate names, unknown flags/rights,
@@ -426,4 +434,5 @@ This contract slice is implemented only when:
 - the audit records real capability-native init consumer evidence rather than ABI
   tests alone.
 
-This gate passed on 2026-08-11. B1 is closed; Item B remains open for B2-B6.
+This gate passed on 2026-08-11. B1 is closed; B2-B6 subsequently closed, and
+Item B remains open for B7-B9.

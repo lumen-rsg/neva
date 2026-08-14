@@ -18,9 +18,10 @@ StartLimitBurst=5
 StableReadyMs=30000
 
 [Capabilities]
+Require=console=bootstrap.console|write+rpc,system=bootstrap.system|read+rpc
 Credential=authority=bootstrap.credential|write|move
 
 [Filesystem]
 Root=empty
 PrivateTmp=yes
-ReadOnly=/etc
+ReadOnlyNoExec=/etc

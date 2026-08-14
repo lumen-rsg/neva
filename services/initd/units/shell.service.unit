@@ -17,7 +17,7 @@ StartLimitBurst=5
 StableReadyMs=30000
 
 [Capabilities]
-Require=vfs=bootstrap.vfs|read+write+rpc+transfer
+Require=console=bootstrap.console|read+write+rpc,system=bootstrap.system|read+rpc
 
 [Filesystem]
 Root=system-ro

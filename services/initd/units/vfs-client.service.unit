@@ -18,8 +18,9 @@ StartLimitBurst=1
 StableReadyMs=30000
 
 [Capabilities]
-Require=namespace=vfsd.namespace|write+rpc+inspect+transfer
+Require=console=bootstrap.console|write+rpc,namespace=vfsd.namespace|write+rpc+inspect+transfer
 
 [Filesystem]
 Root=system-ro
 PrivateTmp=yes
+StateDirectory=/var/lib/vfs-client

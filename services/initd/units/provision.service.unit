@@ -1,8 +1,8 @@
 [Unit]
 Name=provision.service
 Type=service
-Requires=root.mount
-After=root.mount
+Requires=vfsd.service
+After=vfsd.service
 CriticalAction=rescue
 
 [Service]
@@ -18,9 +18,9 @@ StartLimitBurst=3
 StableReadyMs=30000
 
 [Capabilities]
-Require=vfs=bootstrap.vfs|read+write+rpc+transfer
+Require=console=bootstrap.console|write+rpc
 
 [Filesystem]
-Root=system-ro
+Root=empty
 PrivateTmp=yes
 ReadWrite=/etc

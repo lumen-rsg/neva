@@ -19,9 +19,8 @@ StartLimitBurst=5
 StableReadyMs=30000
 
 [Capabilities]
-Require=fb0=bootstrap.fb0|read+write+rpc+transfer|optional,input0=bootstrap.input0|read+rpc+transfer|optional
+Require=console=bootstrap.console|write+rpc,system=bootstrap.system|read+rpc,fb0=bootstrap.fb0|read+write+rpc+transfer|optional,input0=bootstrap.input0|read+rpc+transfer|optional
 
 [Filesystem]
 Root=empty
 PrivateTmp=yes
-Device=/dev/fb0

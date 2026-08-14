@@ -1,7 +1,7 @@
 # Item B Init Foundation Contracts
 
-Status: init v1 accepted and capability-native B2 production cutover complete
-2026-08-11; filesystem namespace enforcement remains B6
+Status: init v1 accepted, capability-native B2 production cutover complete
+2026-08-11, and manifest-derived B6 namespace enforcement complete 2026-08-14
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
 
@@ -28,9 +28,8 @@ The following are normative v1 contracts:
 The production backend is `services/initd/app/capability_backend.c`. Transitional
 `apps/init.c`, `/etc/init.cfg`, and the PID/path backend are not in the boot path.
 Spawn, process/domain, stable-port, named-startup, BootBundle, credential move,
-and recovery-action behavior is capability-native. Filesystem namespace/provider
-protocols beyond the declarative manifest fields remain B6; until then those
-records are validated policy rather than claims of sealed path isolation.
+and recovery-action behavior is capability-native. Vfsd consumes the same
+verified manifest and enforces the filesystem records as sealed per-unit views.
 
 No unfrozen mechanism may change the observable v1 manifest or transaction
 semantics without a versioned contract amendment.
@@ -225,18 +224,20 @@ the only path ending in a slash, and empty, `.` and `..` components are invalid.
 The binary parser enforces this rule as well as `unitc`, so build-tool bypass does
 not weaken the boundary. Requested rights are nonzero known v1 rights.
 
-Kinds are read-only, read-write, state directory, runtime directory, preopened
-file, device, and proc view. Resolution flags are `NOFOLLOW`, `BENEATH`, and
-`NO_XDEV`. `unitc` rejects overlapping writable grants. The future namespace
-backend must resolve sources in its administrator view and pass only the resulting
-attenuated capabilities to the child.
+Kinds are read-only, no-exec read-only, read-write, state directory, runtime
+directory, preopened file, device, and proc view. Resolution flags are `NOFOLLOW`, `BENEATH`, and
+`NO_XDEV`. `unitc` rejects overlapping writable grants. Writable, state,
+runtime, and temporary grants do not imply execute-map authority. The namespace
+backend resolves sources through its provider authority and passes only the
+sealed result view to the child.
 
-Manifest parsing alone does not make a filesystem rule effective. B6 currently
-recognizes one exact sealed profile: `auth.service` has `Root=empty`, one
-`ReadOnly=/etc` rule with `BENEATH | NO_XDEV`, the compiler's fixed read-only
-rights, no quota, and no other filesystem rule. Any other rule remains validated
-policy data until its namespace-construction profile is implemented; it does not
-silently widen the child's root.
+Every service receives a nontransferable namespace identity from
+`NEVA_NAMESPACE_UNIT_VIEW_BASE`. Vfsd validates `manifest.base` independently,
+derives the unit by bounded object identity, applies longest-target-prefix rule
+selection, and maps only the declared source suffix. `Root=empty` has no fallback;
+`Root=system-ro` has a read/metadata/execute fallback; a matching rule or
+unit-private `/tmp` overrides that fallback. Unknown, malformed, traversal, and
+out-of-ceiling requests fail closed.
 
 ## Supervisor state contract
 

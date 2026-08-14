@@ -13,6 +13,7 @@ app_c_args = [
     '-I' + source_root / 'apps',
     '-I' + source_root / 'apps/libsilt',
     '-I' + source_root / 'ports',
+    '-I' + source_root / 'services/initd/include',
 ]
 app_asm_args = ['-march=armv8-a', '-ffreestanding']
 app_link_args = [
@@ -176,6 +177,20 @@ net_packet_object = custom_target(
     ],
 )
 
+vfsd_manifest_object = custom_target(
+    'vfsd-manifest-object',
+    input: '../services/initd/src/manifest.c',
+    output: 'vfsd_manifest.o',
+    depfile: 'vfsd_manifest.o.d',
+    command: [
+        cross_cc,
+    ] + app_c_args + [
+        '-I' + source_root / 'services/initd/include',
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+        '-c', '@INPUT@', '-o', '@OUTPUT@',
+    ],
+)
+
 app_targets = []
 app_target_by_name = {}
 foreach app_name : app_names
@@ -198,6 +213,9 @@ foreach app_name : app_names
     app_inputs = [crt0_object, libneva_object, app_object]
     if app_name == 'tcpipd'
         app_inputs += [net_packet_object]
+    endif
+    if app_name == 'vfsd'
+        app_inputs += [vfsd_manifest_object]
     endif
     app_target = custom_target(
         target_id,
