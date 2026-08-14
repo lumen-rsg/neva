@@ -998,6 +998,50 @@ int main(void) {
     failed += expect(pager->requests == NULL,
                      "delivery failure snapshot releases terminal metadata");
 
+    first_fault_thread.signals.pending = 0;
+    PagerRequestSnapshot explicit_failure = { 0 };
+    PagerRequestWaiter* explicit_failure_waiter = NULL;
+    failed += expect(pager_request_begin(
+                         pager, object, 1, PAGER_ACCESS_READ,
+                         &explicit_failure) == NEVA_STATUS_OK
+                     && pager_request_waiter_enqueue_blocked(
+                            &explicit_failure, &first_fault_thread,
+                            &first_fault_space, USER_MMAP_BASE,
+                            PAGER_ACCESS_READ, &explicit_failure_waiter)
+                            == NEVA_STATUS_OK
+                     && pager_request_publish(&explicit_failure)
+                            == NEVA_STATUS_OK,
+                     "explicit failure request reaches the pager");
+    complete_pager_delivery(NEVA_STATUS_OK, &pager_thread);
+    failed += expect(pager_request_complete_failure(
+                         pager, explicit_failure.cookie,
+                         NEVA_STATUS_ACCESS_DENIED, &pager_thread)
+                         == NEVA_STATUS_INVALID_ARGUMENT
+                     && first_fault_thread.state == THREAD_BLOCKED
+                     && first_fault_thread.wait.reason == BLOCK_REASON_PAGER
+                     && pager->in_flight_requests == 1
+                     && fake_frame_allocated && scheduler_pins == 1,
+                     "invalid explicit failure preserves the active request");
+    uint64_t explicit_failure_cookie = explicit_failure.cookie;
+    status = pager_request_complete_failure(
+        pager, explicit_failure_cookie, NEVA_STATUS_IO, &pager_thread);
+    failed += expect(status == NEVA_STATUS_OK
+                     && first_fault_thread.state == THREAD_READY
+                     && first_fault_thread.wait.reason == BLOCK_REASON_NONE
+                     && (first_fault_thread.signals.pending & (1U << SIGBUS))
+                     && first_fault_space.vm.lifetime_state == 1
+                     && scheduler_pins == 0
+                     && pager->in_flight_requests == 0
+                     && !fake_frame_allocated
+                     && pager_request_complete_failure(
+                            pager, explicit_failure_cookie,
+                            NEVA_STATUS_IO, &pager_thread)
+                            == NEVA_STATUS_STALE,
+                     "explicit failure drains waiters and consumes one cookie");
+    pager_request_snapshot_release(&explicit_failure);
+    failed += expect(pager->requests == NULL,
+                     "explicit failure releases terminal request metadata");
+
     object_release(&object->base);
     object_release(&pager->base);
     object_release(&port);

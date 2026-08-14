@@ -1081,6 +1081,24 @@ Progress:
   or call this delivery seam; object-backed `mmap`, supply/fail syscalls, cache
   residency, and the EL0 page cache remain open. Syscalls 61-65 still return
   `NOT_SUPPORTED`.
+- C6i implements the authorized terminal half of pager request completion.
+  `PAGER_FAIL` requires an exact typed Pager handle with `ADMIN`, rejects a
+  nonzero reserved register and statuses outside the frozen terminal set, and
+  consumes one live cookie. Commit cancels outstanding delivery, revokes the
+  exact grant or wired mapping, releases the in-flight charge, and drains every
+  FIFO waiter with the same terminal status and `SIGBUS`; invalid input leaves
+  the request active and repeated completion is `STALE`. The production FSD
+  startup probe exercises wrong-handle, zero-cookie, invalid-status, and stale
+  rejection through syscall 62, while focused host coverage proves successful
+  completion and exact thread, address-space, frame, request, and quota teardown.
+  The focused test passes twenty consecutive executions; the warning-clean
+  build, all 29 host suites, and all eight sanitizer-backed fuzz domains pass.
+  Canonical QEMU regression passes 63/66/70 checks at 1/4/8 vCPUs, including two
+  consecutive clean 70-check SMP-8 runs.
+  Object-backed `mmap`, explicit wake-to-signal delivery on a resumed fault
+  frame, production trap admission, supply/cache residency, executable demand
+  paging, and the EL0 page cache remain open. Syscalls 61 and 63-65 still return
+  `NOT_SUPPORTED`.
 
 ## Observed verification baseline
 

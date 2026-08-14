@@ -163,6 +163,17 @@ static int initialize_pager_administration(FsdState* state, uint32_t port) {
                    sizeof(invalid)) != NEVA_STATUS_FAULT)) {
         stage = 7;
     }
+    if (stage == 0
+        && (sys_pager_fail(port, 1, NEVA_STATUS_IO)
+                != NEVA_STATUS_BAD_HANDLE
+            || sys_pager_fail(pager, 0, NEVA_STATUS_IO)
+                != NEVA_STATUS_INVALID_ARGUMENT
+            || sys_pager_fail(pager, 1, NEVA_STATUS_ACCESS_DENIED)
+                != NEVA_STATUS_INVALID_ARGUMENT
+            || sys_pager_fail(pager, 1, NEVA_STATUS_IO)
+                != NEVA_STATUS_STALE)) {
+        stage = 8;
+    }
     if (stage != 0) {
         (void)sys_handle_close(pager);
         return stage;

@@ -67,8 +67,10 @@ adds race-safe terminal wake and cancellation. C6h adds one kernel-origin
 `NEVAPAGE` service delivery per request, a durable receiver-local FrameGrant
 handle, reply acknowledgement that is separate from cookie completion, and
 delivery cancellation on last-waiter or binding teardown. The trap fault path
-still cannot create that wait or invoke delivery, and syscalls 61-65 remain at
-the explicit boundary until supply commit is connected.
+still cannot create that wait or invoke delivery. C6i implements syscall 62 as
+an ADMIN-authorized, one-shot terminal-failure transaction that revokes the
+exact grant and drains all cookie waiters. Syscalls 61 and 63-65 remain at the
+explicit boundary until supply and cache commit are connected.
 
 The register ABI is:
 
@@ -218,8 +220,18 @@ no fault waiter is woken. Queue failure, stale generation, service unbind/death,
 or last-waiter cancellation removes the exact queued or dispatched call,
 revokes an exact mapped grant through the retained server thread when necessary,
 or marks it terminal for the dying-thread external-map reaper when no new owner
-pin is legal. It terminalizes the cookie and drains waiters with `SIGBUS`. C6h still has no
-production VMA/trap entry and implements no supply or fail syscall.
+pin is legal. It terminalizes the cookie and drains waiters with `SIGBUS`. C6h
+still has no production VMA/trap entry and implements no supply or fail syscall.
+
+C6i exposes that established failure transaction as syscall 62. The dispatcher
+requires an exact 32-bit typed Pager handle with `ADMIN`, rejects a nonzero
+reserved register, and accepts only the frozen terminal-status set. A successful
+call consumes one live cookie, cancels any outstanding delivery, revokes its
+grant or exact wired mapping, releases the in-flight charge, and drains every
+waiter with the same terminal status and `SIGBUS`. Invalid status and handle
+inputs do not mutate the request; repeated or unknown cookies return `STALE`.
+The syscall does not make pager-backed mappings reachable, so no production
+fault can block on this path until the VMA and fault-admission slices land.
 
 The fault record carries the exact pager/object generations, access kind, page
 index, cookie, and transferred frame-grant handle. The grant is bound to that
@@ -242,13 +254,13 @@ frame, wrong pager, stale generation, or an already terminal cookie returns
 with `SIGBUS`. A protection, guard, or invalid-address fault remains `SIGSEGV`
 and never reaches the pager.
 
-The C6e internal failure path validates the exact live cookie, transitions the
+The failure core validates the exact live cookie, transitions the
 request through `TERMINATING`, revokes any exact wired grant mapping and owned
 frame, decrements the request charge once, and makes subsequent cookie use
 `STALE`. Terminal request metadata remains alive until all internal snapshots
 are released. If mapped-thread validation prevents revocation, both the grant
-and request return to active state. No EL0 `PAGER_FAIL` syscall or waiter wakeup
-is implemented by this slice.
+and request return to active state. C6i connects that core and its complete FIFO
+waiter drain to the authorized EL0 `PAGER_FAIL` boundary.
 
 Unmap, exec, process death, object invalidation, pager death, timeout, and signal
 interruption unlink the affected waiter. The request is cancelled when its last
@@ -302,7 +314,7 @@ released exactly once on every success, cancellation, death, and OOM path.
 ## Acceptance
 
 C6 is complete only when the production behavior and verification gate in the
-Item C plan pass. The C6a-C6h foundation proves only ABI layout, typed
+Item C plan pass. The C6a-C6i foundation proves only ABI layout, typed
 VMO/Pager/FrameGrant lifecycle, immutable query fields, active service-domain
 binding, nontransferable Pager authority, provider-derived stable VMO
 identity/protection, zeroed grant-frame ownership, one quota-bounded wired pager
@@ -311,7 +323,7 @@ monotonic cookies, bounded FIFO waiter lifetime ownership, atomic scheduler
 block registration, race-safe terminal `SIGBUS` wake and cancellation, atomic
 last-waiter cancellation, one-shot reply-decoupled service delivery, durable
 receiver-local grant ownership, binding-death cancellation, terminal grant
-revocation and waiter draining, invalid-input rejection, explicit object-backed
-`mmap` refusal, and clean tested teardown. It is not evidence for production VMA
-fault validation, trap-path blocking, supply commit, page-cache coherence,
-filesystem I/O, or demand paging.
+revocation and waiter draining, ADMIN-authorized one-shot failure completion,
+invalid-input rejection, explicit object-backed `mmap` refusal, and clean tested
+teardown. It is not evidence for production VMA fault validation, trap-path
+blocking, supply commit, page-cache coherence, filesystem I/O, or demand paging.

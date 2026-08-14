@@ -376,9 +376,8 @@ static void pager_delivery_complete(void* opaque, NevaStatus status,
     spinlock_release(&pager->lock);
     spinlock_irq_restore(irq_state);
     if (fail) {
-        (void)pager_request_fail(
+        (void)pager_request_complete_failure(
             pager, context->cookie, delivery_terminal_status(status), server);
-        drain_terminal_waiters(pager, context->cookie);
     }
     object_release(&pager->base);
     kfree(context);
@@ -392,9 +391,8 @@ NevaStatus pager_request_publish(const PagerRequestSnapshot* snapshot) {
     PagerDeliveryContext* context = (PagerDeliveryContext*)kmalloc(
         sizeof(*context));
     if (!context) {
-        (void)pager_request_fail(snapshot->pager, snapshot->cookie,
-                                 NEVA_STATUS_NO_MEMORY, NULL);
-        drain_terminal_waiters(snapshot->pager, snapshot->cookie);
+        (void)pager_request_complete_failure(
+            snapshot->pager, snapshot->cookie, NEVA_STATUS_NO_MEMORY, NULL);
         return NEVA_STATUS_NO_MEMORY;
     }
     context->pager = (PagerObject*)object_acquire(&snapshot->pager->base);
@@ -515,6 +513,17 @@ NevaStatus pager_request_fail(PagerObject* pager, uint64_t cookie,
     spinlock_irq_restore(pager_irq_state);
     return finish_termination(
         pager, request, terminal_status, mapped_thread);
+}
+
+NevaStatus pager_request_complete_failure(
+        PagerObject* pager, uint64_t cookie,
+        NevaStatus terminal_status, NevaThread* mapped_thread) {
+    NevaStatus status = pager_request_fail(
+        pager, cookie, terminal_status, mapped_thread);
+    if (status == NEVA_STATUS_OK) {
+        drain_terminal_waiters(pager, cookie);
+    }
+    return status;
 }
 
 static NevaStatus waiter_enqueue(

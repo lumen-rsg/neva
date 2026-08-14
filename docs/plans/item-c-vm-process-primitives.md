@@ -1,6 +1,6 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C5 closed and C6a-C6h implemented as of
+Status: implementation active; C0-C5 closed and C6a-C6i implemented as of
 2026-08-14; C0-C5 foundation contracts frozen v1 on 2026-08-09 and C6
 pager/VMO contracts frozen v1 on 2026-08-14
 
@@ -658,9 +658,23 @@ eight sanitizer-backed fuzz domains pass. Canonical QEMU regression remains
 63/66/70 checks at 1/4/8 vCPUs, including two consecutive clean 70-check SMP-8
 runs.
 
-Object-backed file mapping, production trap-path fault admission, supply/fail
-consumption, cache residency, executable demand paging, and the EL0 page cache
-remain C6 work. Syscalls 61-65 remain transactionally `NOT_SUPPORTED`.
+C6i implements the authorized terminal half of request completion. Syscall 62
+requires a typed Pager handle with `ADMIN`, validates its reserved register and
+the frozen terminal-status set, consumes one live cookie, revokes its exact
+grant, releases the in-flight charge, and drains all FIFO waiters with `SIGBUS`.
+Invalid inputs preserve the active request and repeat completion is `STALE`.
+The real FSD startup probe verifies wrong-handle, zero-cookie, invalid-status,
+and unknown-cookie rejection through the production ABI; focused host coverage
+also proves successful one-shot completion and exact thread, address-space,
+frame, request, and quota release. The focused test passes twenty consecutive
+executions; the warning-clean build, all 29 host suites, and all eight
+sanitizer-backed fuzz domains pass. Canonical QEMU regression passes 63/66/70
+checks at 1/4/8 vCPUs, including two consecutive clean 70-check SMP-8 runs.
+
+Object-backed file mapping, explicit wake-to-signal delivery on the resumed
+fault frame, production trap-path fault admission, successful supply/cache
+residency, executable demand paging, and the EL0 page cache remain C6 work.
+Syscalls 61 and 63-65 remain transactionally `NOT_SUPPORTED`.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

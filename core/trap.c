@@ -30,6 +30,7 @@
 #include "vm_object.h"
 #include "pager_object.h"
 #include "frame_grant.h"
+#include "pager_request.h"
 
 #define SYSCALL_SERVICE_NAME_MAX 32
 #define SYSCALL_ARGV_MAX 128
@@ -1892,6 +1893,31 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 break;
             }
             frame->x[0] = handle;
+            break;
+        }
+
+        case SYS_PAGER_FAIL: {
+            if (frame->x[0] > UINT32_MAX) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+                break;
+            }
+            if (frame->x[3] != 0) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+                break;
+            }
+            NevaThread* current = scheduler_current_thread();
+            NevaObject* base = process_handle_acquire_typed(
+                current, (neva_handle_t)frame->x[0], HANDLE_RIGHT_ADMIN,
+                NEVA_OBJECT_PAGER, NULL);
+            if (!base) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+                break;
+            }
+            NevaStatus status = pager_request_complete_failure(
+                (PagerObject*)base, frame->x[1],
+                (NevaStatus)(int64_t)frame->x[2], current);
+            object_release(base);
+            frame->x[0] = (uint64_t)(int64_t)status;
             break;
         }
 
