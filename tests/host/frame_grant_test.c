@@ -1,11 +1,13 @@
 #include "frame_grant.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "mmu.h"
 #include "pager_object.h"
+#include "pager_request.h"
 #include "thread.h"
 #include "vm_object.h"
 
@@ -18,6 +20,10 @@ static int fail_next_frame;
 static int fail_next_map;
 static uintptr_t mapped_address;
 static uintptr_t mapped_physical;
+static pthread_mutex_t frame_barrier_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t frame_barrier_condition = PTHREAD_COND_INITIALIZER;
+static int block_next_frame;
+static int frame_allocation_waiting;
 
 void* kmalloc(size_t size) {
     if (fail_next_allocation) {
@@ -58,6 +64,17 @@ uintptr_t pmm_alloc_user_page(void) {
         fail_next_frame = 0;
         return 0;
     }
+    pthread_mutex_lock(&frame_barrier_lock);
+    if (block_next_frame) {
+        block_next_frame = 0;
+        frame_allocation_waiting = 1;
+        pthread_cond_broadcast(&frame_barrier_condition);
+        while (frame_allocation_waiting) {
+            pthread_cond_wait(&frame_barrier_condition,
+                              &frame_barrier_lock);
+        }
+    }
+    pthread_mutex_unlock(&frame_barrier_lock);
     if (fake_frame_allocated) return 0;
     fake_frame_allocated = 1;
     fake_frame_references = 1;
@@ -157,6 +174,21 @@ static int expect(int condition, const char* description) {
     return 1;
 }
 
+typedef struct {
+    PagerObject* pager;
+    VmObject* object;
+    PagerRequestSnapshot snapshot;
+    NevaStatus status;
+} RequestThreadContext;
+
+static void* begin_request_thread(void* context_pointer) {
+    RequestThreadContext* context = (RequestThreadContext*)context_pointer;
+    context->status = pager_request_begin(
+        context->pager, context->object, 0, PAGER_ACCESS_READ,
+        &context->snapshot);
+    return NULL;
+}
+
 int main(void) {
     int failed = 0;
     vm_area_pool_init();
@@ -167,7 +199,7 @@ int main(void) {
     object_init_typed(&domain, &fake_vtable, NEVA_OBJECT_SERVICE_DOMAIN);
     object_acquire(&port);
     object_acquire(&domain);
-    PagerObject* pager = pager_object_create(&port, &domain, 4, 16);
+    PagerObject* pager = pager_object_create(&port, &domain, 4, 1);
     failed += expect(pager != NULL, "Pager created");
     if (!pager) return 1;
     object_acquire(&pager->base);
@@ -240,8 +272,8 @@ int main(void) {
     failed += expect(zeroed, "grant frame zeroed before delegation");
     NevaPagerInfoV1 pager_info = { 0 };
     pager_object_get_info(pager, &pager_info);
-    failed += expect(pager_info.in_flight_requests == 1,
-                     "grant charges one in-flight request");
+    failed += expect(pager_info.in_flight_requests == 0,
+                     "unpublished grant does not charge a request");
 
     AddressSpace address_space = { 0 };
     vm_address_state_init(&address_space.vm);
@@ -359,7 +391,157 @@ int main(void) {
     pager_object_get_info(pager, &pager_info);
     failed += expect(!fake_frame_allocated
                      && pager_info.in_flight_requests == 0,
-                     "last grant release frees frame and request charge");
+                     "last grant release frees its frame");
+
+    RequestThreadContext creator = {
+        .pager = pager,
+        .object = object,
+        .status = NEVA_STATUS_BAD_STATE,
+    };
+    pthread_mutex_lock(&frame_barrier_lock);
+    block_next_frame = 1;
+    pthread_mutex_unlock(&frame_barrier_lock);
+    pthread_t creator_thread;
+    int thread_status = pthread_create(
+        &creator_thread, NULL, begin_request_thread, &creator);
+    failed += expect(thread_status == 0,
+                     "request creator thread started");
+    if (thread_status != 0) return 1;
+    pthread_mutex_lock(&frame_barrier_lock);
+    while (!frame_allocation_waiting) {
+        pthread_cond_wait(&frame_barrier_condition, &frame_barrier_lock);
+    }
+    pthread_mutex_unlock(&frame_barrier_lock);
+    PagerRequestSnapshot preparing_duplicate = { 0 };
+    failed += expect(pager_request_begin(
+                         pager, object, 0, PAGER_ACCESS_READ,
+                         &preparing_duplicate) == NEVA_STATUS_BUSY
+                     && !preparing_duplicate.grant
+                     && !fake_frame_allocated
+                     && pager->in_flight_requests == 1,
+                     "concurrent duplicate joins no second frame allocation");
+    pthread_mutex_lock(&frame_barrier_lock);
+    frame_allocation_waiting = 0;
+    pthread_cond_broadcast(&frame_barrier_condition);
+    pthread_mutex_unlock(&frame_barrier_lock);
+    failed += expect(pthread_join(creator_thread, NULL) == 0,
+                     "request creator thread joined");
+    PagerRequestSnapshot first = creator.snapshot;
+    status = creator.status;
+    pager_object_get_info(pager, &pager_info);
+    failed += expect(status == NEVA_STATUS_OK && first.created
+                     && first.cookie != 0 && first.grant
+                     && pager_info.in_flight_requests == 1
+                     && fake_frame_allocated && fake_frame_references == 1,
+                     "request publication owns one cookie and frame");
+
+    PagerRequestSnapshot duplicate = { 0 };
+    status = pager_request_begin(
+        pager, object, 0, PAGER_ACCESS_READ, &duplicate);
+    failed += expect(status == NEVA_STATUS_OK && !duplicate.created
+                     && duplicate.cookie == first.cookie
+                     && duplicate.grant == first.grant
+                     && duplicate.grant->frame_id == first.grant->frame_id
+                     && fake_frame_references == 1,
+                     "duplicate request coalesces without another frame");
+    first.request->snapshot_refs = UINT32_MAX;
+    PagerRequestSnapshot overflow = { 0 };
+    failed += expect(pager_request_begin(
+                         pager, object, 0, PAGER_ACCESS_READ, &overflow)
+                         == NEVA_STATUS_LIMIT_REACHED
+                     && !overflow.grant,
+                     "duplicate snapshot reference overflow fails closed");
+    first.request->snapshot_refs = 2;
+    PagerRequestSnapshot limited = { 0 };
+    failed += expect(pager_request_begin(
+                         pager, object, 1, PAGER_ACCESS_READ, &limited)
+                         == NEVA_STATUS_QUOTA_EXCEEDED
+                     && !limited.grant && fake_frame_references == 1,
+                     "request limit rejects a second key transactionally");
+    failed += expect(pager_request_begin(
+                         pager, object, 0, PAGER_ACCESS_EXECUTE, &limited)
+                         == NEVA_STATUS_ACCESS_DENIED
+                     && pager_request_begin(
+                            pager, object, 0, (PagerAccess)99, &limited)
+                            == NEVA_STATUS_INVALID_ARGUMENT,
+                     "request access is constrained by the VMO ceiling");
+    failed += expect(pager_request_fail(
+                         pager, first.cookie, NEVA_STATUS_ACCESS_DENIED,
+                         &pager_thread) == NEVA_STATUS_INVALID_ARGUMENT
+                     && pager_request_fail(
+                            pager, first.cookie + 1000, NEVA_STATUS_IO,
+                            &pager_thread) == NEVA_STATUS_STALE,
+                     "terminal status and cookie validation fail closed");
+
+    mapping = frame_grant_map(first.grant, &pager_thread);
+    failed += expect(mapping >= (int64_t)USER_MMAP_BASE
+                     && fake_frame_references == 2 && fake_frame_pins == 1,
+                     "active request grant maps for pager fill");
+    pager_thread.pager_grant_mapping.owner_id++;
+    failed += expect(pager_request_fail(
+                         pager, first.cookie, NEVA_STATUS_IO,
+                         &pager_thread) == NEVA_STATUS_ACCESS_DENIED
+                     && !frame_grant_is_terminal(first.grant),
+                     "failed mapped-record revoke restores active state");
+    pager_thread.pager_grant_mapping.owner_id--;
+    failed += expect(pager_request_fail(
+                         pager, first.cookie, NEVA_STATUS_IO,
+                         &wrong_thread) == NEVA_STATUS_ACCESS_DENIED,
+                     "wrong process cannot fail a mapped request");
+    pager_object_get_info(pager, &pager_info);
+    failed += expect(!frame_grant_is_terminal(first.grant)
+                     && pager_info.in_flight_requests == 1
+                     && fake_frame_references == 2 && fake_frame_pins == 1,
+                     "failed revoke preserves the active mapping and request");
+    status = pager_request_fail(
+        pager, first.cookie, NEVA_STATUS_IO, &pager_thread);
+    pager_object_get_info(pager, &pager_info);
+    failed += expect(status == NEVA_STATUS_OK
+                     && pager_info.in_flight_requests == 0
+                     && address_space.vm.areas.area_count == 0
+                     && address_space.vm.quota.pinned_pages == 0
+                     && address_space.vm.quota.resident_pages == 0
+                     && !fake_frame_allocated
+                     && frame_grant_map(first.grant, &pager_thread)
+                            == NEVA_STATUS_STALE,
+                     "terminal failure revokes mapping frame and request");
+    failed += expect(pager_request_fail(
+                         pager, first.cookie, NEVA_STATUS_IO,
+                         &pager_thread) == NEVA_STATUS_STALE,
+                     "terminal cookie cannot be reused");
+    pager_request_snapshot_release(&duplicate);
+    pager_request_snapshot_release(&first);
+
+    fail_next_allocation = 1;
+    PagerRequestSnapshot failed_request = { 0 };
+    failed += expect(pager_request_begin(
+                         pager, object, 1, PAGER_ACCESS_READ,
+                         &failed_request) == NEVA_STATUS_NO_MEMORY
+                     && pager->in_flight_requests == 0
+                     && !fake_frame_allocated,
+                     "request metadata OOM preserves every baseline");
+    fail_next_frame = 1;
+    failed += expect(pager_request_begin(
+                         pager, object, 1, PAGER_ACCESS_READ,
+                         &failed_request) == NEVA_STATUS_NO_MEMORY
+                     && pager->in_flight_requests == 0
+                     && pager->requests == NULL && !fake_frame_allocated,
+                     "request frame OOM rolls back its preparing key");
+
+    status = pager_request_begin(
+        pager, object, 1, PAGER_ACCESS_READ, &failed_request);
+    failed += expect(status == NEVA_STATUS_OK && failed_request.created,
+                     "request key is reusable after allocation rollback");
+    uint64_t cancelled_cookie = failed_request.cookie;
+    pager_request_snapshot_release(&failed_request);
+    failed += expect(pager_request_fail(
+                         pager, cancelled_cookie, NEVA_STATUS_CANCELLED,
+                         NULL) == NEVA_STATUS_OK
+                     && pager->requests == NULL
+                     && pager->in_flight_requests == 0
+                     && !fake_frame_allocated,
+                     "unmapped cancellation releases the request exactly once");
+
     object_release(&object->base);
     object_release(&pager->base);
     object_release(&port);

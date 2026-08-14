@@ -1,6 +1,6 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C5 closed and C6a-C6d implemented as of
+Status: implementation active; C0-C5 closed and C6a-C6e implemented as of
 2026-08-14; C0-C5 foundation contracts frozen v1 on 2026-08-09 and C6
 pager/VMO contracts frozen v1 on 2026-08-14
 
@@ -578,8 +578,9 @@ checks, including two consecutive clean 70-check SMP-8 runs.
 C6d implements the internal typed `FrameGrant` lifecycle required before fault
 cookies can be published. Creation binds one unique grant to the exact Pager,
 VMO identity/generation, page index, and nonzero future cookie; allocates and
-zeroes one kernel-owned frame; retains both authority objects; and charges one
-in-flight request until last release. `QUERY` exposes only immutable identity.
+zeroes one kernel-owned frame; and retains both authority objects. A raw,
+unpublished grant does not itself charge an in-flight request. `QUERY` exposes
+only immutable identity.
 `MAP` creates at most one wired, read/write, non-executable, non-inheritable,
 reserved pager mapping per service thread, charged to pinned-page quota;
 ordinary `munmap` and `mprotect` cannot alter it. `UNMAP`, exec, process teardown,
@@ -588,9 +589,27 @@ VMA, quota, PMM reference/pin, object-reference, and Pager counter baselines.
 All 29 host tests pass. The production QEMU totals remain 63/66/70 because no
 fault request or grant is yet published to EL0.
 
-Object-backed file mapping, request delivery/coalescing and cancellation,
-pager-death propagation, grant transfer/consumption, and the EL0 page cache
-remain C6 work. Syscalls 61-65 remain transactionally `NOT_SUPPORTED`.
+C6e implements the bounded internal pager-request state machine. A request
+reserves its exact VMO identity/generation/page key and Pager in-flight charge
+before allocating one grant, preventing a concurrent duplicate from allocating
+a second frame. Active duplicates receive snapshots of the same monotonic
+nonzero cookie and grant. Metadata/frame OOM and stale revalidation roll back the
+reservation exactly; request and snapshot bounds fail closed. The internal
+terminal-failure path accepts only the frozen error set, revokes an exact wired
+mapping and owned frame, releases the request charge once, rejects cookie reuse,
+and defers record destruction until all snapshots drain. Failed mapped-thread
+validation restores both request and grant to active state. Controlled pthread
+coverage repeats the concurrent `PREPARING` collision twenty times without a
+duplicate allocation. The warning-clean build, all 29 host suites, and all eight
+sanitizer-backed fuzz domains pass. Canonical QEMU regression passes 63/66/70
+checks at 1/4/8 vCPUs, including two consecutive clean 70-check SMP-8 runs; the
+totals are unchanged because fault waiters, service delivery, grant publication,
+and supply commit are not wired.
+
+Object-backed file mapping, fault-waiter delivery/blocking/cancellation,
+pager-death propagation, grant transfer/consumption, supply commit, and the EL0
+page cache remain C6 work. Syscalls 61-65 remain transactionally
+`NOT_SUPPORTED`.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

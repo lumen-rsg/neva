@@ -987,8 +987,8 @@ Progress:
 - C6d implements the internal typed `FrameGrant` lifecycle needed before a
   pager fault cookie can be exposed to EL0. Each grant binds an exact
   Pager/VMO/generation/page/cookie tuple, owns one zeroed private frame, retains
-  both authority objects, and charges one in-flight Pager request. Its typed
-  query exposes immutable identity; map creates one wired, non-executable,
+  both authority objects, and leaves request accounting to its owning request.
+  Its typed query exposes immutable identity; map creates one wired, non-executable,
   non-inheritable reserved pager VMA per service thread and charges pinned-page
   quota. Explicit unmap, exec, process teardown, quota rejection, metadata,
   frame, and page-table failure paths restore exact VMA/quota, PMM reference and
@@ -1000,6 +1000,25 @@ Progress:
   `NOT_SUPPORTED`. The warning-clean build and all 29 host tests pass. Canonical
   QEMU regression remains 63/66/70 checks at 1/4/8 vCPUs plus a second
   consecutive clean 70-check SMP-8 run.
+- C6e implements the bounded internal pager-request state machine. A
+  `PREPARING` record reserves the exact VMO identity/generation/page key and one
+  Pager in-flight charge before frame allocation, so a concurrent duplicate
+  returns `BUSY` without allocating a second frame. Active duplicates coalesce
+  onto the same monotonic nonzero cookie and `FrameGrant`; reference and request
+  bounds fail closed. Metadata/frame OOM and stale revalidation restore exact
+  request, frame, object-reference, and counter baselines. The internal terminal
+  failure path accepts only the frozen error set, revokes an exact wired mapping
+  and owned frame, decrements the request charge once, rejects cookie reuse, and
+  retains terminal metadata until all snapshots drain. Failed mapped-thread
+  validation restores the grant and request to active state. The focused host
+  test repeats a controlled concurrent collision twenty times. The warning-clean
+  build, all 29 host suites, and all eight sanitizer-backed fuzz domains pass.
+  Canonical QEMU regression passes 63/66/70 checks at 1/4/8 vCPUs, including two
+  consecutive clean 70-check SMP-8 runs. No fault waiter, service request,
+  grant, or cookie is published to EL0: object-backed mapping, waiter
+  blocking/cancellation, pager-death propagation, grant transfer and supply
+  consumption, and the EL0 page cache remain open; syscalls 61-65 still return
+  `NOT_SUPPORTED`.
 
 ## Observed verification baseline
 

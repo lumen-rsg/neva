@@ -60,8 +60,9 @@ an immutable service-domain, service-port, and port-generation binding. Syscall
 60 is implemented by C6c with `NEVA_PAGER_VMO_CREATE_MAGIC` (`"VMC1"`) as the
 create-record discriminator. C6d implements the internal typed `FrameGrant`
 lifecycle and wired bootstrap mapping, but does not publish grants or cookies to
-EL0. Syscalls 61-65 remain at the explicit boundary until the pager request
-state machine is present.
+EL0. C6e implements the internal request reservation, coalescing, cookie, and
+terminal-failure core. Syscalls 61-65 remain at the explicit boundary until
+fault waiters, service delivery, and supply commit are connected.
 
 The register ABI is:
 
@@ -157,6 +158,15 @@ monotonic nonzero cookie, allocates one zeroed private frame, wraps it in a
 faults join the request FIFO and do not allocate another frame or issue another
 read.
 
+C6e implements the pre-publication subset of that state machine. A `PREPARING`
+record reserves the key and in-flight quota before frame allocation, so a
+concurrent duplicate returns `BUSY` without allocating a second frame. Once the
+request is `ACTIVE`, internal snapshots coalesce on the same cookie and grant;
+snapshot-reference overflow fails closed. Allocation or revalidation failure
+removes the reservation and restores the exact request, frame, VMO, and Pager
+baselines. This is not yet the fault-waiter FIFO: blocking, waiter cancellation,
+service-port delivery, and EL0 grant publication remain later C6 work.
+
 The fault record carries the exact pager/object generations, access kind, page
 index, cookie, and transferred frame-grant handle. The grant is bound to that
 cookie, VMO, generation, and page index. `MAP` creates one wired, non-executable,
@@ -177,6 +187,14 @@ frame, wrong pager, stale generation, or an already terminal cookie returns
 `NO_MEMORY`. It consumes the live cookie, revokes the grant, and wakes waiters
 with `SIGBUS`. A protection, guard, or invalid-address fault remains `SIGSEGV`
 and never reaches the pager.
+
+The C6e internal failure path validates the exact live cookie, transitions the
+request through `TERMINATING`, revokes any exact wired grant mapping and owned
+frame, decrements the request charge once, and makes subsequent cookie use
+`STALE`. Terminal request metadata remains alive until all internal snapshots
+are released. If mapped-thread validation prevents revocation, both the grant
+and request return to active state. No EL0 `PAGER_FAIL` syscall or waiter wakeup
+is implemented by this slice.
 
 Unmap, exec, process death, object invalidation, pager death, timeout, and signal
 interruption unlink the affected waiter. The request is cancelled when its last
@@ -230,10 +248,13 @@ released exactly once on every success, cancellation, death, and OOM path.
 ## Acceptance
 
 C6 is complete only when the production behavior and verification gate in the
-Item C plan pass. The C6a-C6d foundation proves only ABI layout, typed
+Item C plan pass. The C6a-C6e foundation proves only ABI layout, typed
 VMO/Pager/FrameGrant lifecycle, immutable query fields, active service-domain
 binding, nontransferable Pager authority, provider-derived stable VMO
 identity/protection, zeroed grant-frame ownership, one quota-bounded wired pager
-mapping, invalid-input rejection, explicit object-backed `mmap` refusal, and
-clean teardown. It is not evidence for pager request delivery, cookie
-coalescing/cancellation, page-cache coherence, filesystem I/O, or demand paging.
+mapping, bounded internal request reservation and active-request coalescing,
+monotonic cookies, terminal grant revocation, invalid-input rejection, explicit
+object-backed `mmap` refusal, and clean tested teardown. It is not evidence for
+fault-waiter blocking or cancellation, pager request delivery, EL0 grant
+publication, supply commit, page-cache coherence, filesystem I/O, or demand
+paging.

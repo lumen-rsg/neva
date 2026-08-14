@@ -92,6 +92,7 @@ kernel_sources = files(
     'core/vm_object.c',
     'core/pager_object.c',
     'core/frame_grant.c',
+    'core/pager_request.c',
     'core/sys_vm.c',
     'core/user_access.c',
     'core/elf.c',

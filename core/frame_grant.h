@@ -22,7 +22,8 @@ typedef struct FrameGrant {
     uint64_t object_generation;
     uint64_t page_index;
     uint32_t mapped_process_id;
-    uint8_t request_counted;
+    int32_t terminal_status;
+    uint8_t terminal;
 } FrameGrant;
 
 FrameGrant* frame_grant_create(struct PagerObject* pager,
@@ -34,4 +35,8 @@ FrameGrant* frame_grant_create(struct PagerObject* pager,
 void frame_grant_get_info(FrameGrant* grant, NevaFrameGrantInfoV1* info);
 int64_t frame_grant_map(FrameGrant* grant, struct NevaThread* thread);
 NevaStatus frame_grant_unmap(FrameGrant* grant, struct NevaThread* thread);
+NevaStatus frame_grant_revoke(FrameGrant* grant,
+                              struct NevaThread* mapped_thread,
+                              NevaStatus terminal_status);
+int frame_grant_is_terminal(FrameGrant* grant);
 void frame_grant_unmap_all(struct NevaThread* thread);

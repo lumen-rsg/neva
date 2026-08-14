@@ -6,6 +6,8 @@
 #include "pager.h"
 #include "spinlock.h"
 
+struct PagerRequestRecord;
+
 typedef struct PagerObject {
     NevaObject base;
     SpinLock lock;
@@ -16,6 +18,7 @@ typedef struct PagerObject {
     uint64_t cache_limit_pages;
     uint64_t resident_pages;
     uint64_t in_flight_requests;
+    struct PagerRequestRecord* requests;
     uint32_t service_port_generation;
 } PagerObject;
 
