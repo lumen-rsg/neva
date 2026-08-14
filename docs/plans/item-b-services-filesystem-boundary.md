@@ -998,6 +998,22 @@ tests, eight fuzz domains, reproducibility across 104 artifacts, canonical
 42/45/49 QEMU checks at 1/4/8 vCPUs, and capability-native 45/48/52 allocation
 checks with three consecutive clean SMP-8 runs.
 
+The second bounded substep implements stateless immutable `Root=empty` views.
+Initd mints a unique stable namespace identity for each of the ten migrated
+empty-root service units and supplies it only as a named, nontransferable
+`fs.root` binding. Each remote permits query and resolve but reports zero mounts,
+grants, rights, and root identities; valid paths return `NOT_FOUND`, malformed
+escape paths fail validation, and mutation/mount-administration methods are not
+in the capability method ceiling. Vfsd reconstructs the bounded empty identity
+range without retained state, and the original capability preserves the same
+deny behavior after a supervised vfsd restart. The strict build, 25 host tests,
+eight fuzz domains, canonical 44/47/51 QEMU checks at 1/4/8 vCPUs plus a second
+clean SMP-8 run, 47/50/54 allocation-failure checks, corruption/recovery gates,
+and reproducibility across 104 artifacts pass. Named is still a documented
+bootstrap-catalog exception; `system-ro`, rule-derived views, implicit console/
+system/catalog removal, authd's account-only view, and remote filesystem exec are
+not established by this substep.
+
 1. Change spawn defaults to an empty filesystem view and migrate every system
    unit to explicit read-only, read-write, state, runtime, temporary, device, and
    preopened-file grants.

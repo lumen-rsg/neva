@@ -17,6 +17,11 @@
 #define NEVA_MOUNT_PROVIDER_INTERFACE_ID 0x4E4556414D4E5431ULL // "NEVAMNT1"
 #define NEVA_PAGER_FILE_INTERFACE_ID 0x4E45564150475231ULL // "NEVAPGR1"
 
+// Initd assigns one stateless immutable empty view identity per supervised unit.
+// Vfsd can reconstruct these views after a restart without retaining policy state.
+#define NEVA_NAMESPACE_EMPTY_VIEW_BASE 0x100000000ULL
+#define NEVA_NAMESPACE_EMPTY_VIEW_COUNT 64ULL
+
 #define NEVA_NAMESPACE_INFO_MAGIC 0x314E534EU // "NSN1"
 #define NEVA_RESOLVE_MAGIC 0x3152534EU // "NSR1"
 #define NEVA_MUTATION_MAGIC 0x314D534EU // "NSM1"

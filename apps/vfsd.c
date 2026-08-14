@@ -25,6 +25,12 @@ typedef struct {
 static VfsMount g_mounts[VFSD_MOUNT_MAX];
 static uint32_t g_activation;
 
+static int empty_namespace_id(uint64_t object_id) {
+    return object_id > NEVA_NAMESPACE_EMPTY_VIEW_BASE
+        && object_id <= NEVA_NAMESPACE_EMPTY_VIEW_BASE
+                            + NEVA_NAMESPACE_EMPTY_VIEW_COUNT;
+}
+
 static int bytes_equal(const uint8_t* bytes, const char* text, size_t length) {
     for (size_t i = 0; i < length; i++) {
         if (bytes[i] != (uint8_t)text[i]) return 0;
@@ -265,7 +271,10 @@ static NevaStatus resolve_path(const NevaFsResolveV1* request,
 
 static NevaStatus serve_namespace(const NevaServiceInvocation* call,
                                   uint32_t* reply_handle) {
-    if (call->object_id != VFSD_NAMESPACE_ID) return NEVA_STATUS_STALE;
+    int empty = empty_namespace_id(call->object_id);
+    if (call->object_id != VFSD_NAMESPACE_ID && !empty) {
+        return NEVA_STATUS_STALE;
+    }
     if (call->method == NAMESPACE_RPC_QUERY
         && call->payload_length == sizeof(NevaNamespaceInfoV1)) {
         NevaNamespaceInfoV1* info =
@@ -274,22 +283,30 @@ static NevaStatus serve_namespace(const NevaServiceInvocation* call,
             .magic = NEVA_NAMESPACE_INFO_MAGIC,
             .version = NEVA_FILESYSTEM_ABI_VERSION,
             .size = sizeof(*info),
-            .namespace_id = VFSD_NAMESPACE_ID,
+            .namespace_id = call->object_id,
             .generation = 1,
             .mount_generation = 1,
-            .rights = HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
-                | HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_READ_DATA
-                | HANDLE_RIGHT_WRITE_DATA | HANDLE_RIGHT_CREATE
-                | HANDLE_RIGHT_REMOVE | HANDLE_RIGHT_RENAME_LINK,
-            .mount_count = VFSD_MOUNT_MAX,
-            .root_provider_id = g_mounts[2].provider_id,
-            .root_object_id = g_mounts[2].provider_id + 0x100U,
+            .rights = empty ? 0
+                : HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
+                    | HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_READ_DATA
+                    | HANDLE_RIGHT_WRITE_DATA | HANDLE_RIGHT_CREATE
+                    | HANDLE_RIGHT_REMOVE | HANDLE_RIGHT_RENAME_LINK,
+            .mount_count = empty ? 0 : VFSD_MOUNT_MAX,
+            .root_provider_id = empty ? 0 : g_mounts[2].provider_id,
+            .root_object_id = empty ? 0 : g_mounts[2].provider_id + 0x100U,
         };
         return NEVA_STATUS_OK;
     }
     if (call->method != NAMESPACE_RPC_RESOLVE
         || call->payload_length < sizeof(NevaFsResolveV1)) {
         return NEVA_STATUS_NOT_SUPPORTED;
+    }
+    if (empty) {
+        VfsComponent components[VFSD_COMPONENT_MAX];
+        uint32_t component_count = 0;
+        return split_path((NevaFsResolveV1*)(uintptr_t)call->arg0,
+                          call->payload_length, components, &component_count) < 0
+            ? NEVA_STATUS_INVALID_ARGUMENT : NEVA_STATUS_NOT_FOUND;
     }
     return resolve_path((NevaFsResolveV1*)(uintptr_t)call->arg0,
                         call->payload_length, reply_handle);

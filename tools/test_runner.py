@@ -317,6 +317,10 @@ BOOT_CHECKS = [
      'B5: provider queue recovered after blockd restart'),
     (b'B5_PROVIDER_RESTART: provider/vfsd/data PASS',
      'B5: provider and namespace restart recovery'),
+    (b'B6_EMPTY_NAMESPACE: sealed view PASS',
+     'B6: Root=empty view denies path and administration authority'),
+    (b'B6_EMPTY_NAMESPACE_RESTART: stable deny PASS',
+     'B6: empty view identity and denial survive vfsd restart'),
 ]
 
 if VM_FAILURE_TEST:

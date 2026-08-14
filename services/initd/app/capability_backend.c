@@ -263,6 +263,30 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
             }
         }
     }
+    uint32_t namespace_port = NEVA_INVALID_HANDLE;
+    for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
+        if (unit_name_is(manifest, unit, "vfsd.service")) {
+            namespace_port = context->activation_port[unit];
+            break;
+        }
+    }
+    if (!namespace_port) return INIT_STATUS_BACKEND;
+    for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
+        const InitUnit* definition = &manifest->units[unit];
+        if (definition->kind != INIT_UNIT_SERVICE
+            || definition->root_mode != INIT_ROOT_EMPTY
+            || unit_executable_is(manifest, unit, "named")) {
+            continue;
+        }
+        context->empty_namespace[unit] = mint_remote_v2(
+            namespace_port, NEVA_OBJECT_TYPE_NAMESPACE_VIEW,
+            NEVA_NAMESPACE_INTERFACE_ID,
+            NEVA_NAMESPACE_EMPTY_VIEW_BASE + unit + 1U,
+            (1U << (NAMESPACE_RPC_QUERY - 1U))
+                | (1U << (NAMESPACE_RPC_RESOLVE - 1U)),
+            NEVA_REMOTE_FLAG_ALLOW_ASYNC);
+        if (!context->empty_namespace[unit]) return INIT_STATUS_BACKEND;
+    }
     // The administrator catalog view is a port-side policy surface; no normal
     // unit receives its client remote. Drop that unused client capability while
     // retaining the stable port delegated to named.
@@ -538,6 +562,14 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
                           HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
                           NEVA_SPAWN_TRANSFER_COPY, "control", 7)
                != INIT_STATUS_OK) {
+        goto fail;
+    }
+    if (context->empty_namespace[unit]
+        && append_binding(
+               blob, &binding_count, &name_cursor,
+               context->empty_namespace[unit],
+               HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT,
+               NEVA_SPAWN_TRANSFER_COPY, "fs.root", 7) != INIT_STATUS_OK) {
         goto fail;
     }
     if (unit_name_is(manifest, unit, "vm-failure.service")

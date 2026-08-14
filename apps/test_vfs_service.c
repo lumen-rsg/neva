@@ -335,6 +335,58 @@ static int test_mutation(uint32_t namespace_handle) {
         ? 0 : -1;
 }
 
+static int test_empty_namespace(void) {
+    NevaStartupHandleV1 record;
+    uint32_t empty = neva_startup_find("fs.root", &record) == NEVA_STATUS_OK
+        ? record.handle : 0;
+    NevaRemoteObjectInfoV2 remote;
+    NevaNamespaceInfoV1 info;
+    if (!empty || record.object_type != NEVA_OBJECT_TYPE_NAMESPACE_VIEW
+        || (record.rights & HANDLE_RIGHT_TRANSFER) != 0
+        || (NevaStatus)(int64_t)sys_rpc(
+               empty, REMOTE_OBJECT_RPC_QUERY,
+               (uint64_t)(uintptr_t)&remote, sizeof(remote)) != NEVA_STATUS_OK
+        || remote.interface_id != NEVA_NAMESPACE_INTERFACE_ID
+        || remote.object_id <= NEVA_NAMESPACE_EMPTY_VIEW_BASE
+        || remote.object_id > NEVA_NAMESPACE_EMPTY_VIEW_BASE
+                                + NEVA_NAMESPACE_EMPTY_VIEW_COUNT
+        || sys_service_call(
+               empty, NAMESPACE_RPC_QUERY, (uint64_t)(uintptr_t)&info,
+               0, 0, sizeof(info), NEVA_DEADLINE_INFINITE).status
+               != NEVA_STATUS_OK
+        || info.namespace_id != remote.object_id || info.generation != 1
+        || info.mount_count != 0 || info.grant_count != 0 || info.rights != 0
+        || info.root_provider_id != 0 || info.root_object_id != 0) {
+        return -1;
+    }
+
+    static const char* denied_paths[] = {
+        "nevfs/test.txt", "dev/null", "proc/self", "/etc/shadow",
+    };
+    for (uint32_t index = 0;
+         index < sizeof(denied_paths) / sizeof(denied_paths[0]); index++) {
+        NevaStatus status;
+        uint32_t leaked = resolve_path(
+            empty, denied_paths[index], 0,
+            HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ, &status);
+        if (leaked) (void)sys_handle_close(leaked);
+        if (leaked || status != NEVA_STATUS_NOT_FOUND) return -1;
+    }
+    NevaStatus status;
+    uint32_t escaped = resolve_path(
+        empty, "../nevfs/test.txt", NEVA_RESOLVE_FLAG_BENEATH,
+        HANDLE_RIGHT_READ_DATA, &status);
+    if (escaped) (void)sys_handle_close(escaped);
+    return !escaped && status == NEVA_STATUS_INVALID_ARGUMENT
+            && sys_service_call(
+                   empty, NAMESPACE_RPC_CREATE, 0, 0, 0, 0,
+                   NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_ACCESS_DENIED
+            && sys_service_call(
+                   empty, NAMESPACE_RPC_REPLACE_MOUNTS, 0, 0, 0, 0,
+                   NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_ACCESS_DENIED
+        ? 0 : -1;
+}
+
 void main(void) {
     NevaStartupHandleV1 record;
     uint32_t namespace_handle = neva_startup_find("namespace", &record)
@@ -383,6 +435,11 @@ void main(void) {
     }
     neva_println("B5_MUTATION: create/write/rename/link/unlink PASS");
     neva_println("B5_MUTATION_FAILURE: conflict rollback PASS");
+    if (test_empty_namespace() < 0) {
+        neva_println("B6_EMPTY_NAMESPACE: FAIL");
+        sys_exit(1);
+    }
+    neva_println("B6_EMPTY_NAMESPACE: sealed view PASS");
     neva_println("B5_VFSD: namespace/data PASS");
     sys_exit(0);
 }

@@ -717,9 +717,28 @@ Progress:
   kernel passes 45/48/52 checks, including three consecutive clean 52/52 SMP-8
   runs. Bundle-corruption, initd-death recovery, and all three hostile-media
   cases also remain clean.
+- The B6 empty-view slice landed on 2026-08-14. Initd now derives one unique,
+  immutable `Root=empty` namespace capability for each of the ten migrated
+  empty-root service units and publishes it as the named `fs.root` startup
+  binding. These views are nontransferable and expose only query and resolve;
+  they contain zero mounts, grants, rights, or root identities. Vfsd recognizes
+  their bounded object-ID range without retained policy state, so the same
+  stable capability reconstructs its empty denial boundary after vfsd restart.
+  The B5 consumer receives both its explicit full compatibility namespace and
+  its declared empty root, proving that the latter cannot resolve NevFS, dev,
+  proc, or account paths, rejects `..`, and cannot invoke mutation or mount
+  administration. Named remains an explicit bootstrap-catalog exception, and
+  `system-ro`/rule-derived views, implicit console/system/catalog removal, authd
+  account-only cutover, and real remote-file/PagerFile exec remain open. The
+  strict build and all 25 host tests pass; all eight sanitizer fuzz domains
+  pass; canonical QEMU regression passes 44/47/51 checks at 1/4/8 vCPUs plus a
+  second consecutive clean 51-check SMP-8 run; and the allocation-failure
+  kernel passes 47/50/54 checks. Bundle corruption, initd-death recovery, all
+  three hostile-media cases, and reproducibility across 104 artifacts also pass.
 
-Item B remains open. B6 next continues with empty per-service namespace views
-and a remote filesystem executable handoff without any EL1 VFS call.
+Item B remains open. B6 next continues with immutable `system-ro` and explicit
+grant-derived views, followed by a remote filesystem executable handoff without
+any EL1 VFS call.
 
 ### [ ] C. Complete virtual memory and process primitives
 

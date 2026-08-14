@@ -306,6 +306,15 @@ Existing directory and file capabilities retain their original object identity
 after a view replacement. New name resolution uses the new graph. No replacement
 retargets an already-open capability.
 
+The implemented first view profile assigns supervised `Root=empty` services a
+unique object identity in the bounded `NEVA_NAMESPACE_EMPTY_VIEW_BASE` range.
+The capability is named `fs.root`, is not transferable, exposes only `QUERY` and
+`RESOLVE`, and reports no mounts, grants, rights, or root identity. Vfsd derives
+the empty result entirely from the object identity, so service restart cannot
+accidentally republish a wider view from stale mutable state. Named remains a
+temporary bootstrap-catalog exception, and the `system-ro`, named-root, and
+manifest-rule derivation profiles remain part of the unfinished B6 gate.
+
 ## Mount, I/O, durability, and restart
 
 A provider publishes `READY` only after full superblock/geometry validation,
@@ -401,8 +410,11 @@ journal commits, committed-record replay after provider death, queue reopen, and
 provider/vfsd restart recovery through the original stable capabilities at
 1/4/8 vCPUs. The first B6 slice additionally injects eager executable-load
 preparation failure and proves both commit and rollback through a preopened
-BootBundle file capability. Exact failure injection for the later per-service
-namespace view and remote filesystem/pager handoff remains B6 work.
+BootBundle file capability. The next B6 slice proves a nontransferable empty view
+cannot resolve NevFS, dev, proc, or account paths, rejects traversal escape, lacks
+mutation/mount-administration methods, and preserves the same denial after vfsd
+restart. Exact failure injection for derived nonempty views and the remote
+filesystem/pager handoff remains B6 work.
 
 ## B0 performance baseline contract
 
