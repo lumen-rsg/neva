@@ -1970,9 +1970,14 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
                 break;
             }
-            if (frame->x[3] != 0
-                || frame->x[5] != PAGER_INVALIDATE_DISCARD_CLEAN) {
-                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+            if (frame->x[5] != PAGER_INVALIDATE_DISCARD_CLEAN
+                && frame->x[5] != PAGER_INVALIDATE_TRUNCATE) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+                break;
+            }
+            if (frame->x[5] == PAGER_INVALIDATE_DISCARD_CLEAN
+                && frame->x[3] != 0) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
                 break;
             }
             NevaObject* base = process_handle_acquire_typed(
@@ -1983,9 +1988,14 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 break;
             }
             uint64_t evicted_pages = 0;
-            NevaStatus status = vm_object_invalidate_clean(
-                (VmObject*)base, frame->x[1], frame->x[2], frame->x[4],
-                &evicted_pages);
+            NevaStatus status = frame->x[5]
+                    == PAGER_INVALIDATE_DISCARD_CLEAN
+                ? vm_object_invalidate_clean(
+                      (VmObject*)base, frame->x[1], frame->x[2], frame->x[4],
+                      &evicted_pages)
+                : vm_object_truncate(
+                      (VmObject*)base, frame->x[1], frame->x[2], frame->x[3],
+                      frame->x[4], &evicted_pages);
             object_release(base);
             frame->x[0] = (uint64_t)(int64_t)status;
             break;

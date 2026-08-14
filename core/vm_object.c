@@ -115,8 +115,10 @@ void vm_object_get_info(const VmObject* object, NevaVmObjectInfoV1* info) {
 }
 
 NevaStatus vm_object_resident_acquire(VmObject* object, uint64_t page_index,
-                                      uintptr_t* physical_address_out) {
-    if (!object || !physical_address_out || *physical_address_out != 0) {
+                                      uintptr_t* physical_address_out,
+                                      uint64_t* generation_out) {
+    if (!object || !physical_address_out || *physical_address_out != 0
+        || !generation_out || *generation_out != 0) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     uint64_t irq_state = spinlock_acquire_irqsave(&object->lock);
@@ -131,6 +133,7 @@ NevaStatus vm_object_resident_acquire(VmObject* object, uint64_t page_index,
             ? NEVA_STATUS_OK : NEVA_STATUS_BAD_STATE;
         if (status == NEVA_STATUS_OK) {
             *physical_address_out = page->physical_address;
+            *generation_out = object->generation;
         }
         break;
     }

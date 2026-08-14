@@ -80,7 +80,7 @@ transfers the exact grant frame into one bounded kernel residency record, maps
 all still-valid waiters read-only, and services later missing mappings from that
 record without a second EL0 request. C6n implements the
 `VMO_INVALIDATE(DISCARD_CLEAN)` suboperation for unused resident pages. Truncate
-invalidation and syscalls 64-65 remain unsupported.
+invalidation arrives in C6o; syscalls 64-65 remain unsupported.
 
 The register ABI is:
 
@@ -128,8 +128,9 @@ nonzero and at most `NEVA_VMO_MAX_SIZE` (16 GiB). All offset-plus-length checks
 use subtraction before addition. Anonymous objects accept `READ` or
 `READ | WRITE`, reject execute, and set `ANONYMOUS`; the caller may additionally
 request `RESIZABLE`. Pager-backed objects set `PAGER_BACKED`, may set
-`EXECUTABLE`, and derive `max_prot` from the `PagerFile` capability ceiling,
-mount/provider policy, the create request, and W^X.
+`EXECUTABLE` or `RESIZABLE`, and derive `max_prot` and resize authority from the
+`PagerFile` capability ceiling, mount/provider policy, the create request, and
+W^X.
 
 No later operation may widen `max_prot`. An executable object never permits a
 writable mapping. A stale stable-object generation returns `STALE`; it cannot be
@@ -373,7 +374,29 @@ request, grant, or malformed/stale input leaves the entire range and both
 residency counters unchanged. Commit detaches all selected records and updates
 the VMO/Pager charges atomically, then releases frames and metadata after both
 locks are dropped. An already-empty range succeeds with zero mutation. Truncate
-and dirty-page invalidation remain unsupported.
+and dirty-page invalidation remained unsupported at the C6n boundary.
+
+C6o implements aligned shrink-only truncate for a `RESIZABLE` pager VMO. The
+ADMIN-authorized call must name the exact current generation and the exact
+removed suffix: `offset == new_size`, `length == old_size - new_size`, and
+`0 < new_size < old_size`. Preparation lifecycle-pins every live address space,
+rejects a preparing or already-terminating request, inventories every suffix
+PTE, and requires each removed clean frame to have only its cache owner plus
+those inventoried mapping references and no PMM pin. Malformed, stale,
+unauthorized, busy, or corrupt preparation leaves size, generation, PTEs,
+requests, frames, and counters unchanged.
+
+Commit advances size and generation once under the VMO-to-Pager lock order.
+Clean prefix residency and active prefix requests are retagged to the new
+generation; suffix PTEs are removed with address-space-qualified TLB
+invalidation, suffix residency and Pager charges are detached atomically, and
+frames are released after the locks are dropped. Active suffix requests are
+claimed before commit, then their deliveries and FrameGrants are revoked and
+their waiters receive terminal `SIGBUS` only after the new EOF is published.
+The VMA itself remains, so a later access or `mmap` beyond the new EOF fails
+closed instead of silently widening the object. Page-aligned v1 sizes make the
+partial-final-page zeroing rule vacuous in this slice; growth and dirty-page
+truncate remain unsupported.
 
 ## Transactions, locks, and accounting
 
@@ -398,7 +421,7 @@ released exactly once on every success, cancellation, death, and OOM path.
 ## Acceptance
 
 C6 is complete only when the production behavior and verification gate in the
-Item C plan pass. The C6a-C6n foundation proves only ABI layout, typed
+Item C plan pass. The C6a-C6o foundation proves only ABI layout, typed
 VMO/Pager/FrameGrant lifecycle, immutable query fields, active service-domain
 binding, nontransferable Pager authority, provider-derived stable VMO
 identity/protection, zeroed grant-frame ownership, one quota-bounded wired pager
@@ -412,11 +435,14 @@ single-checkpoint synchronous signal delivery before EL0 return, typed
 pager-backed VMA publication with mapping-owned references, invalid-input
 rejection, production VMA fault admission and trap-path blocking, validated
 FrameGrant delivery, terminal service-reply propagation, synchronous
-failure-to-signal handoff, and clean tested teardown. It is not evidence for
-dirty/writeback coherence, truncate invalidation, dependency-chain recursion
-detection, or demand paging an executed instruction stream. The C6m
+failure-to-signal handoff, clean tested teardown, and transactional shrink
+invalidation. It is not evidence for dirty/writeback coherence,
+dependency-chain recursion detection, or demand paging an executed instruction
+stream. The C6m
 NevFS probe does prove one block-backed clean-page supply and a later kernel
 residency hit. C6n additionally proves generation-qualified unused-page discard,
 mapped/pinned/request-busy rejection, exact frame/counter release, and refill;
-it is not evidence for truncate, dirty/writeback coherence, or a policy-bearing
-EL0 page cache.
+it is not evidence for dirty/writeback coherence or a policy-bearing EL0 page
+cache. C6o additionally proves prefix preservation/retagging, mapped clean
+suffix removal, exact generation/size publication, beyond-EOF request draining,
+and post-truncate refill; it is not evidence for growth or dirty truncate.

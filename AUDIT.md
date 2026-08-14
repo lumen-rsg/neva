@@ -1201,8 +1201,31 @@ Progress:
   regression passes 63/66/70 checks at 1/4/8 vCPUs, including two consecutive
   clean 70-check SMP-8 runs. Truncate invalidation, dirty/writeback coherence,
   dependency-chain recursion, executed-instruction demand paging, and
-  deterministic EL0 victim selection remain open. Syscall 63 rejects truncate;
-  syscalls 64-65 still return `NOT_SUPPORTED`.
+  deterministic EL0 victim selection remained open at the C6n boundary.
+  Syscall 63 rejected truncate; syscalls 64-65 returned `NOT_SUPPORTED`.
+- C6o implements ADMIN-authorized, generation-qualified aligned shrink
+  truncate for `RESIZABLE` pager VMOs. The call must describe the exact removed
+  suffix. Preparation lifecycle-pins every live address space, inventories its
+  affected PTEs, requires clean suffix frames to have only their cache and
+  inventoried mapping references with no pins, and rejects stale, malformed,
+  unauthorized, preparing, or terminating state without mutation. Commit
+  retags surviving prefix residency and active prefix requests, removes suffix
+  PTEs with ASID-qualified invalidation, advances size and generation once,
+  detaches exact VMO/Pager charges, and releases frames outside the locks.
+  Beyond-EOF requests are claimed before commit, then their deliveries and
+  grants are revoked and their waiters receive terminal `SIGBUS` only after the
+  new EOF is visible. The production NevFS probe supplies the first and last
+  pages of the three-page `bin/true` VMO, truncates the mapped suffix, observes
+  one preserved prefix resident page at the next generation, rejects a new map
+  at EOF, and completes clean discard plus byte-identical block-backed refill.
+  Focused coverage additionally proves non-resizable/stale/malformed/pinned
+  rollback, mapped suffix release, suffix-request cancellation, and surviving-request
+  retagging for twenty consecutive executions. The warning-clean build, all 30
+  host suites, and all eight sanitizer-backed fuzz domains pass. Canonical
+  clean-media QEMU regression passes 63/66/70 checks at 1/4/8 vCPUs, including
+  two consecutive clean 70-check SMP-8 runs. Dirty/writeback coherence,
+  dependency recursion, executed-instruction paging, and deterministic EL0
+  victim selection remain open; syscalls 64-65 still return `NOT_SUPPORTED`.
 
 ## Observed verification baseline
 
@@ -1221,7 +1244,7 @@ Progress:
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
   close-on-exec commit/rollback behavior, C6 typed pager lifecycle, VMA
   ownership, and return-handoff behavior, the Item B baseline, and SMP stress.
-  Two consecutive full 8-vCPU runs pass on the C6n implementation; the earlier
+  Two consecutive full 8-vCPU runs pass on the C6o implementation. The earlier
   C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
   passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.

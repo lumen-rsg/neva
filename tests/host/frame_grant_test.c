@@ -39,6 +39,7 @@ static NevaPagerFaultV1 queued_pager_fault;
 static NevaObject* queued_pager_grant;
 static ServiceKernelCallCompletion queued_pager_completion;
 static void* queued_pager_context;
+static NevaThread* truncate_threads[NEVA_MAX_THREADS];
 
 void* kmalloc(size_t size) {
     if (fail_next_allocation) {
@@ -83,6 +84,14 @@ void scheduler_thread_release(NevaThread* thread) {
 NevaThread* scheduler_find_by_pid(uint32_t pid) {
     (void)pid;
     return NULL;
+}
+
+NevaThread* scheduler_get_thread(int index) {
+    if (index < 0 || index >= NEVA_MAX_THREADS || !truncate_threads[index]) {
+        return NULL;
+    }
+    return scheduler_thread_acquire(truncate_threads[index]) == NEVA_STATUS_OK
+        ? truncate_threads[index] : NULL;
 }
 
 NevaStatus service_port_enqueue_pager_fault(
@@ -1199,8 +1208,9 @@ int main(void) {
         if (fake_frame[index] != 0) tail_zero = 0;
     }
     uintptr_t cached_physical = 0;
+    uint64_t cached_generation = 0;
     NevaStatus cache_status = vm_object_resident_acquire(
-        object, 1, &cached_physical);
+        object, 1, &cached_physical, &cached_generation);
     failed += expect(status == NEVA_STATUS_OK
                      && first_fault_thread.state == THREAD_READY
                      && first_fault_thread.wait.reason == BLOCK_REASON_NONE
@@ -1213,6 +1223,7 @@ int main(void) {
                      && fake_frame_pins == 0 && tail_zero
                      && cache_status == NEVA_STATUS_OK
                      && cached_physical == (uintptr_t)fake_frame
+                     && cached_generation == object->generation
                      && pager->requests == NULL && scheduler_pins == 0,
                      "successful supply publishes cache owner and wakes cleanly");
     if (cached_physical != 0) (void)pmm_frame_release(cached_physical);
@@ -1290,10 +1301,213 @@ int main(void) {
                      && pager->requests == NULL && !fake_frame_allocated,
                      "request exclusion restores the eviction baseline");
 
+    evicted_pages = 0;
+    failed += expect(vm_object_truncate(
+                         object, USER_PAGE_SIZE, USER_PAGE_SIZE,
+                         USER_PAGE_SIZE, object->generation, &evicted_pages)
+                         == NEVA_STATUS_ACCESS_DENIED
+                     && object->generation == 1
+                     && object->size_bytes == 2 * USER_PAGE_SIZE,
+                     "non-resizable VMO rejects truncate without mutation");
+
     object_release(&object->base);
     failed += expect(!fake_frame_allocated
                      && pager->resident_pages == 0,
                      "last VMO release drops cache frame and Pager charge");
+
+    NevaPagerVmObjectCreateV1 truncate_create = request;
+    truncate_create.flags = VM_OBJECT_FLAG_RESIZABLE;
+    truncate_create.stable_object_id++;
+    truncate_create.size_bytes = 3 * USER_PAGE_SIZE;
+    VmObject* truncate_object = vm_object_create_pager(
+        pager, &truncate_create, &status);
+    failed += expect(truncate_object != NULL && status == NEVA_STATUS_OK,
+                     "resizable pager VMO created for truncate");
+    if (!truncate_object) return 1;
+    object_acquire(&truncate_object->base);
+
+    first_fault_thread.signals.pending = 0;
+    first_fault_thread.signals.synchronous = 0;
+    VmAreaBacking truncate_backing;
+    vm_area_backing_init(
+        &truncate_backing, truncate_object, fake_backing_destroy);
+    VmAreaSpec truncate_area = {
+        .start = USER_MMAP_BASE,
+        .end = USER_MMAP_BASE + USER_PAGE_SIZE,
+        .prot = VM_PROT_READ,
+        .max_prot = VM_PROT_READ,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
+        .kind = VM_AREA_VM_OBJECT,
+        .object = truncate_object,
+        .accounting = &truncate_backing,
+        .backing_offset = 2 * USER_PAGE_SIZE,
+    };
+    failed += expect(vm_area_insert(
+                         &first_fault_space.vm.areas, &truncate_area)
+                         == NEVA_STATUS_OK,
+                     "truncate target owns a mapped suffix VMA");
+
+    PagerRequestSnapshot truncate_supply = { 0 };
+    PagerRequestWaiter* truncate_supply_waiter = NULL;
+    failed += expect(pager_request_begin(
+                         pager, truncate_object, 2, PAGER_ACCESS_READ,
+                         &truncate_supply) == NEVA_STATUS_OK
+                     && pager_request_waiter_enqueue_blocked(
+                            &truncate_supply, &first_fault_thread,
+                            &first_fault_space, USER_MMAP_BASE,
+                            PAGER_ACCESS_READ, &truncate_supply_waiter)
+                            == NEVA_STATUS_OK
+                     && pager_request_publish(&truncate_supply)
+                            == NEVA_STATUS_OK,
+                     "truncate suffix reaches pager supply");
+    complete_pager_delivery(NEVA_STATUS_OK, &pager_thread);
+    mapping = frame_grant_map(truncate_supply.grant, &pager_thread);
+    status = mapping >= (int64_t)USER_MMAP_BASE
+        ? pager_request_complete_supply(
+              pager, truncate_supply.cookie, truncate_supply.grant,
+              USER_PAGE_SIZE, &pager_thread)
+        : NEVA_STATUS_BAD_STATE;
+    pager_request_snapshot_release(&truncate_supply);
+    failed += expect(status == NEVA_STATUS_OK
+                     && mapped_address == USER_MMAP_BASE
+                     && truncate_object->resident_pages == 1
+                     && pager->resident_pages == 1
+                     && fake_frame_references == 2,
+                     "truncate suffix is resident and mapped");
+
+    truncate_threads[0] = &first_fault_thread;
+    evicted_pages = 0;
+    failed += expect(vm_object_truncate(
+                         truncate_object, 2 * USER_PAGE_SIZE,
+                         USER_PAGE_SIZE, 2 * USER_PAGE_SIZE,
+                         truncate_object->generation + 1U, &evicted_pages)
+                         == NEVA_STATUS_STALE
+                     && vm_object_truncate(
+                            truncate_object, USER_PAGE_SIZE, USER_PAGE_SIZE,
+                            2 * USER_PAGE_SIZE,
+                            truncate_object->generation, &evicted_pages)
+                            == NEVA_STATUS_INVALID_ARGUMENT
+                     && mapped_address == USER_MMAP_BASE
+                     && truncate_object->generation == 1
+                     && truncate_object->resident_pages == 1,
+                     "stale and malformed truncate preserve the suffix");
+    fake_frame_pins = 1;
+    failed += expect(vm_object_truncate(
+                         truncate_object, 2 * USER_PAGE_SIZE,
+                         USER_PAGE_SIZE, 2 * USER_PAGE_SIZE,
+                         truncate_object->generation, &evicted_pages)
+                         == NEVA_STATUS_BUSY
+                     && mapped_address == USER_MMAP_BASE
+                     && truncate_object->generation == 1
+                     && truncate_object->resident_pages == 1
+                     && pager->resident_pages == 1,
+                     "pinned suffix makes the complete truncate busy");
+    fake_frame_pins = 0;
+    failed += expect(vm_object_truncate(
+                         truncate_object, 2 * USER_PAGE_SIZE,
+                         USER_PAGE_SIZE, 2 * USER_PAGE_SIZE,
+                         truncate_object->generation, &evicted_pages)
+                         == NEVA_STATUS_OK
+                     && evicted_pages == 1
+                     && truncate_object->generation == 2
+                     && truncate_object->size_bytes == 2 * USER_PAGE_SIZE
+                     && truncate_object->resident_pages == 0
+                     && pager->resident_pages == 0
+                     && mapped_address == 0 && !fake_frame_allocated,
+                     "truncate unmaps and evicts the exact removed suffix");
+
+    PagerRequestSnapshot truncate_request = { 0 };
+    PagerRequestWaiter* truncate_waiter = NULL;
+    failed += expect(pager_request_begin(
+                         pager, truncate_object, 1, PAGER_ACCESS_READ,
+                         &truncate_request) == NEVA_STATUS_OK
+                     && pager_request_waiter_enqueue_blocked(
+                            &truncate_request, &first_fault_thread,
+                            &first_fault_space, USER_MMAP_BASE,
+                            PAGER_ACCESS_READ, &truncate_waiter)
+                            == NEVA_STATUS_OK
+                     && pager_request_publish(&truncate_request)
+                            == NEVA_STATUS_OK,
+                     "beyond-EOF truncate request is active");
+    evicted_pages = 0;
+    failed += expect(vm_object_truncate(
+                         truncate_object, USER_PAGE_SIZE, USER_PAGE_SIZE,
+                         USER_PAGE_SIZE, truncate_object->generation,
+                         &evicted_pages) == NEVA_STATUS_OK
+                     && evicted_pages == 0
+                     && truncate_object->generation == 3
+                     && truncate_object->size_bytes == USER_PAGE_SIZE
+                     && pager->in_flight_requests == 0
+                     && first_fault_thread.state == THREAD_READY
+                     && first_fault_thread.wait.reason == BLOCK_REASON_NONE
+                     && (first_fault_thread.signals.pending & (1U << SIGBUS))
+                     && !fake_frame_allocated,
+                     "truncate terminally drains a removed-page request");
+    pager_request_snapshot_release(&truncate_request);
+    failed += expect(pager->requests == NULL && scheduler_pins == 0,
+                     "truncate request cancellation releases every owner");
+    truncate_threads[0] = NULL;
+    failed += expect(vm_area_remove(
+                         &first_fault_space.vm.areas, USER_MMAP_BASE,
+                         USER_MMAP_BASE + USER_PAGE_SIZE) == NEVA_STATUS_OK,
+                     "truncate test VMA tears down cleanly");
+    object_release(&truncate_object->base);
+    failed += expect(pager->resident_pages == 0 && !fake_frame_allocated,
+                     "truncate VMO destruction preserves cache baseline");
+
+    truncate_create.stable_object_id++;
+    truncate_create.size_bytes = 2 * USER_PAGE_SIZE;
+    VmObject* retained_request_object = vm_object_create_pager(
+        pager, &truncate_create, &status);
+    failed += expect(retained_request_object != NULL
+                     && status == NEVA_STATUS_OK,
+                     "prefix-request truncate VMO created");
+    if (!retained_request_object) return 1;
+    object_acquire(&retained_request_object->base);
+    first_fault_thread.signals.pending = 0;
+    first_fault_thread.signals.synchronous = 0;
+    PagerRequestSnapshot retained_request = { 0 };
+    PagerRequestWaiter* retained_waiter = NULL;
+    failed += expect(pager_request_begin(
+                         pager, retained_request_object, 0,
+                         PAGER_ACCESS_READ, &retained_request)
+                         == NEVA_STATUS_OK
+                     && pager_request_waiter_enqueue_blocked(
+                            &retained_request, &first_fault_thread,
+                            &first_fault_space, USER_MMAP_BASE,
+                            PAGER_ACCESS_READ, &retained_waiter)
+                            == NEVA_STATUS_OK
+                     && pager_request_publish(&retained_request)
+                            == NEVA_STATUS_OK,
+                     "surviving-prefix request is active before truncate");
+    truncate_threads[0] = &first_fault_thread;
+    evicted_pages = 0;
+    failed += expect(vm_object_truncate(
+                         retained_request_object, USER_PAGE_SIZE,
+                         USER_PAGE_SIZE, USER_PAGE_SIZE,
+                         retained_request_object->generation,
+                         &evicted_pages) == NEVA_STATUS_OK
+                     && retained_request_object->generation == 2
+                     && retained_request.request->state
+                            == PAGER_REQUEST_STATE_ACTIVE
+                     && retained_request.request->object_generation == 2
+                     && retained_request.grant->object_generation == 2
+                     && retained_waiter->object_generation == 2
+                     && pager->in_flight_requests == 1
+                     && first_fault_thread.state == THREAD_BLOCKED,
+                     "truncate retags a surviving-prefix request atomically");
+    truncate_threads[0] = NULL;
+    failed += expect(pager_request_complete_failure(
+                         pager, retained_request.cookie,
+                         NEVA_STATUS_IO, NULL) == NEVA_STATUS_OK,
+                     "retagged prefix request remains terminally completable");
+    pager_request_snapshot_release(&retained_request);
+    failed += expect(pager->requests == NULL
+                     && pager->in_flight_requests == 0
+                     && scheduler_pins == 0 && !fake_frame_allocated,
+                     "retagged request teardown restores every baseline");
+    object_release(&retained_request_object->base);
+
     object_release(&pager->base);
     object_release(&port);
     object_release(&domain);

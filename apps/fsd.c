@@ -1479,7 +1479,7 @@ static NevaStatus serve_pager(FsdState* state, uint32_t port,
             .magic = NEVA_PAGER_VMO_CREATE_MAGIC,
             .version = NEVA_PAGER_ABI_VERSION,
             .size = sizeof(request),
-            .flags = VM_OBJECT_FLAG_EXECUTABLE,
+            .flags = VM_OBJECT_FLAG_EXECUTABLE | VM_OBJECT_FLAG_RESIZABLE,
             .max_prot = VM_PROT_READ | VM_PROT_EXEC,
             .stable_filesystem_id = state->volume_id,
             .stable_object_id = state->provider_id

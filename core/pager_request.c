@@ -349,6 +349,11 @@ static NevaStatus delivery_terminal_status(NevaStatus status) {
     return NEVA_STATUS_IO;
 }
 
+static NevaStatus finish_termination(PagerObject* pager,
+                                     PagerRequestRecord* request,
+                                     NevaStatus terminal_status,
+                                     NevaThread* mapped_thread);
+
 static void drain_terminal_waiters(PagerObject* pager, uint64_t cookie) {
     for (;;) {
         PagerRequestWaiter* waiter = NULL;
@@ -358,6 +363,18 @@ static void drain_terminal_waiters(PagerObject* pager, uint64_t cookie) {
         }
         (void)pager_request_waiter_wake(waiter);
     }
+}
+
+NevaStatus pager_request_finish_truncate(
+        PagerObject* pager, PagerRequestRecord* request) {
+    if (!pager || !request || request->state != PAGER_REQUEST_STATE_TERMINATING) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint64_t cookie = request->cookie;
+    NevaStatus status = finish_termination(
+        pager, request, NEVA_STATUS_STALE, NULL);
+    if (status == NEVA_STATUS_OK) drain_terminal_waiters(pager, cookie);
+    return status;
 }
 
 static void pager_delivery_complete(void* opaque, NevaStatus status,

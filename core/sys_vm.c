@@ -18,6 +18,7 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
 
     VmObject* object = NULL;
     VmAreaBacking* backing = NULL;
+    uint64_t object_generation = 0;
     VmProt maximum_protection = VM_PROT_READ | VM_PROT_WRITE;
     if ((map_flags & VM_MAP_ANONYMOUS) == 0) {
         uint32_t rights = 0;
@@ -29,6 +30,7 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
 
         uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
         uint64_t object_size = object->size_bytes;
+        object_generation = object->generation;
         uint32_t object_flags = object->flags;
         maximum_protection = object->max_prot;
         spinlock_release(&object->lock);
@@ -73,8 +75,17 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
         return status;
     }
 
+    uint64_t object_irq_state = object
+        ? spinlock_acquire_irqsave(&object->lock) : 0;
     uint64_t irq_state = vm_address_lock(&as->vm);
     uintptr_t start = 0;
+    if (object
+        && (object->generation != object_generation
+            || offset > object->size_bytes
+            || rounded_length > object->size_bytes - offset)) {
+        status = NEVA_STATUS_STALE;
+        goto out;
+    }
     status = vm_mmap_select_range(&as->vm.areas, hint, rounded_length,
                                   map_flags, &start);
     if (status != NEVA_STATUS_OK) goto out;
@@ -96,11 +107,19 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
     if (status != NEVA_STATUS_OK) goto out;
 
     vm_address_unlock(&as->vm, irq_state);
+    if (object) {
+        spinlock_release(&object->lock);
+        spinlock_irq_restore(object_irq_state);
+    }
     vm_address_unpin(&as->vm);
     return (int64_t)start;
 
 out:
     vm_address_unlock(&as->vm, irq_state);
+    if (object) {
+        spinlock_release(&object->lock);
+        spinlock_irq_restore(object_irq_state);
+    }
     vm_address_unpin(&as->vm);
     vm_area_backing_discard(backing);
     return status;

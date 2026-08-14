@@ -88,6 +88,9 @@ NevaStatus pager_request_complete_supply(
     struct PagerObject* pager, uint64_t cookie,
     struct FrameGrant* supplied_grant, uint64_t valid_bytes,
     struct NevaThread* mapped_thread);
+// Completes a request already claimed as TERMINATING by VMO truncate.
+NevaStatus pager_request_finish_truncate(
+    struct PagerObject* pager, PagerRequestRecord* request);
 NevaStatus pager_request_waiter_enqueue(
     const PagerRequestSnapshot* snapshot,
     struct NevaThread* thread,

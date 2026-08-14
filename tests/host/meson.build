@@ -158,6 +158,7 @@ frame_grant_test = executable(
         '../../core/pager_wait.c',
         '../../core/pager_object.c',
         '../../core/vm_object.c',
+        '../../core/vm_object_truncate.c',
         '../../core/vm.c',
         '../../core/vm_quota.c',
         '../../core/spinlock.c',

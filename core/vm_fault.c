@@ -127,13 +127,17 @@ unlock:
     if (status != NEVA_STATUS_OK) goto out;
 
     uintptr_t cached_physical = 0;
+    uint64_t cached_generation = 0;
     status = vm_object_resident_acquire(
-        object, page_index, &cached_physical);
+        object, page_index, &cached_physical, &cached_generation);
     if (status == NEVA_STATUS_OK) {
+        uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
         irq_state = vm_address_lock(&as->vm);
         area = vm_area_find(&as->vm.areas, address);
         int still_valid = pager_area_matches(
             area, virtual_page, backing, object, page_index, access)
+            && object->generation == cached_generation
+            && page_index < object->size_bytes / USER_PAGE_SIZE
             && mmu_get_physical(as, virtual_page) == 0
             && vm_retained_find(&as->vm, virtual_page) == 0;
         if (!still_valid) {
@@ -149,6 +153,8 @@ unlock:
             status = NEVA_STATUS_NO_MEMORY;
         }
         vm_address_unlock(&as->vm, irq_state);
+        spinlock_release(&object->lock);
+        spinlock_irq_restore(object_irq_state);
         (void)pmm_frame_release(cached_physical);
         goto out;
     }

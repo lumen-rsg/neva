@@ -1,6 +1,6 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C5 closed and C6a-C6n implemented as of
+Status: implementation active; C0-C5 closed and C6a-C6o implemented as of
 2026-08-15; C0-C5 foundation contracts frozen v1 on 2026-08-09 and C6
 pager/VMO contracts frozen v1 on 2026-08-14
 
@@ -768,10 +768,30 @@ warning-clean build, all 30 host suites, and all eight sanitizer-backed fuzz
 domains pass. Canonical clean-media QEMU regression passes 63/66/70 checks at
 1/4/8 vCPUs, including two consecutive clean 70-check SMP-8 runs.
 
-Truncate invalidation, dirty/writeback coherence, dependency-chain recursion
-detection, executed-instruction demand paging, and deterministic EL0 victim
-selection remain C6 work. Syscall 63 rejects its unsupported truncate mode;
-syscalls 64-65 remain transactionally `NOT_SUPPORTED`.
+C6o implements ADMIN-authorized aligned shrink truncate for `RESIZABLE`
+pager-backed VMOs. The call names the exact old generation and removed suffix.
+Preparation lifecycle-pins live address spaces, inventories every affected PTE,
+requires clean suffix frames to have only their cache and inventoried mapping
+references, and rejects preparing/terminating requests without mutation. Commit
+retags prefix residency and active prefix requests, removes suffix PTEs with
+ASID-qualified invalidation, publishes the new size and generation once,
+detaches suffix cache charges, and only then revokes beyond-EOF grants and wakes
+their waiters with `SIGBUS`. The production probe supplies both the first and
+last pages of the three-page `bin/true` VMO, truncates the mapped last page,
+keeps the mapped prefix byte-identical, rejects a new mapping at the new EOF,
+then preserves the C6n clean-discard/refill lifecycle under the new generation.
+Focused coverage additionally proves non-resizable, stale, malformed, and
+pinned rollback, exact mapped-frame release, suffix-request cancellation, and
+atomic retagging of a surviving prefix request. The focused pager lifecycle suite
+passes twenty consecutive executions; the warning-clean build, all 30 host
+suites, and all eight sanitizer-backed fuzz domains pass. Canonical clean-media
+QEMU regression passes 63/66/70 checks at 1/4/8 vCPUs, including two consecutive
+clean 70-check SMP-8 runs.
+
+Dirty/writeback coherence, dependency-chain recursion detection,
+executed-instruction demand paging, and deterministic EL0 victim selection
+remain C6 work. Syscall 63 now implements clean discard and aligned shrink
+truncate; syscalls 64-65 remain transactionally `NOT_SUPPORTED`.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

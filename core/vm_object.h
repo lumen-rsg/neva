@@ -13,6 +13,7 @@ typedef struct VmObjectResidentPage {
     uintptr_t physical_address;
     uint64_t object_generation;
     uint64_t page_index;
+    uint32_t truncate_mappings;
     struct VmObjectResidentPage* next;
 } VmObjectResidentPage;
 
@@ -50,7 +51,8 @@ struct VmAreaBacking* vm_object_mapping_backing_create_owned(
     VmObject* object);
 void vm_object_get_info(const VmObject* object, NevaVmObjectInfoV1* info);
 NevaStatus vm_object_resident_acquire(VmObject* object, uint64_t page_index,
-                                      uintptr_t* physical_address_out);
+                                      uintptr_t* physical_address_out,
+                                      uint64_t* generation_out);
 // On success, the VMO owns both page metadata and the caller's frame owner.
 NevaStatus vm_object_resident_commit_owned(VmObject* object,
                                            VmObjectResidentPage* page);
@@ -58,3 +60,7 @@ NevaStatus vm_object_invalidate_clean(VmObject* object, uint64_t offset,
                                       uint64_t length,
                                       uint64_t expected_generation,
                                       uint64_t* evicted_pages_out);
+NevaStatus vm_object_truncate(VmObject* object, uint64_t offset,
+                              uint64_t length, uint64_t new_size,
+                              uint64_t expected_generation,
+                              uint64_t* evicted_pages_out);
