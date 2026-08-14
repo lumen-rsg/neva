@@ -1,6 +1,6 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C5 closed and C6a-C6e implemented as of
+Status: implementation active; C0-C5 closed and C6a-C6f implemented as of
 2026-08-14; C0-C5 foundation contracts frozen v1 on 2026-08-09 and C6
 pager/VMO contracts frozen v1 on 2026-08-14
 
@@ -605,6 +605,23 @@ sanitizer-backed fuzz domains pass. Canonical QEMU regression passes 63/66/70
 checks at 1/4/8 vCPUs, including two consecutive clean 70-check SMP-8 runs; the
 totals are unchanged because fault waiters, service delivery, grant publication,
 and supply commit are not wired.
+
+C6f implements bounded internal fault-waiter ownership on top of the C6e
+request state machine. Each FIFO waiter retains the exact scheduler thread and
+address space, snapshots its virtual page, access, VMO generation, and page
+index, and owns one request borrow until cancellation or terminal completion.
+Same-thread duplication, the 64-waiter bound, metadata OOM, closed address
+spaces, dying threads, and reference overflow fail without changing the FIFO or
+pin baselines. Terminal draining returns the frozen failure status in FIFO order
+and keeps request metadata alive through the final waiter. Last-waiter removal
+atomically claims and cancels the active request, preventing a new waiter from
+joining between unlink and cancellation. This remains an internal lifetime
+layer: it does not yet register a scheduler wait reason, block or wake a faulting
+thread, validate a live pager-backed VMA, or publish the request/grant to EL0.
+The focused concurrency and waiter-lifetime test passes twenty consecutive runs;
+the warning-clean build, all 29 host suites, and all eight sanitizer-backed fuzz
+domains pass. Canonical QEMU regression remains 63/66/70 checks at 1/4/8 vCPUs,
+including two consecutive clean 70-check SMP-8 runs.
 
 Object-backed file mapping, fault-waiter delivery/blocking/cancellation,
 pager-death propagation, grant transfer/consumption, supply commit, and the EL0

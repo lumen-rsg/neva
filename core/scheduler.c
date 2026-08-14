@@ -211,6 +211,27 @@ NevaThread* scheduler_find_by_pid(uint32_t pid) {
     return result;
 }
 
+NevaStatus scheduler_thread_acquire(NevaThread* thread) {
+    if (!thread) return NEVA_STATUS_INVALID_ARGUMENT;
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    NevaStatus status = NEVA_STATUS_NOT_FOUND;
+    for (int i = 0; i < thread_count; i++) {
+        if (threads[i] != thread) continue;
+        if (thread->state >= THREAD_DYING) {
+            status = NEVA_STATUS_CANCELLED;
+        } else if (thread->lifecycle_refs == UINT16_MAX) {
+            status = NEVA_STATUS_LIMIT_REACHED;
+        } else {
+            thread->lifecycle_refs++;
+            status = NEVA_STATUS_OK;
+        }
+        break;
+    }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+    return status;
+}
+
 void scheduler_thread_release(NevaThread* thread) {
     if (!thread) return;
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);

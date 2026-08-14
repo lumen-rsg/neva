@@ -1019,6 +1019,26 @@ Progress:
   blocking/cancellation, pager-death propagation, grant transfer and supply
   consumption, and the EL0 page cache remain open; syscalls 61-65 still return
   `NOT_SUPPORTED`.
+- C6f implements the internal fault-waiter lifetime layer beneath production
+  fault blocking and pager delivery. Each request owns a bounded 64-entry FIFO;
+  every admitted waiter retains the exact scheduler thread and address space and
+  snapshots its virtual page, access, VMO generation, and page index. Duplicate
+  admission by one thread, bound/reference exhaustion, metadata OOM, closed
+  address spaces, and dying threads fail without changing FIFO, lifecycle-pin,
+  address-space-pin, frame, or request baselines. Terminal failure drains the
+  exact frozen status in FIFO order and retains request metadata through the
+  final waiter. Removing the last active waiter claims and cancels the request
+  atomically, so no new waiter can enter between unlink and cookie termination.
+  Focused host coverage exercises FIFO order, exact pin release, terminal
+  ownership, bounds/OOM, and last-waiter cancellation, including twenty
+  consecutive runs. The warning-clean build, all 29 host suites, and all eight
+  sanitizer-backed fuzz domains pass. Canonical QEMU regression remains
+  63/66/70 checks at 1/4/8 vCPUs, including two consecutive clean 70-check
+  SMP-8 runs. This slice does not yet attach waiters to
+  `SchedulerWaitRecord`, block or wake a faulting thread, validate production
+  pager VMAs, or publish a request/grant to EL0; object-backed `mmap`, service
+  delivery, supply commit, pager-death propagation, and the EL0 page cache remain
+  open, and syscalls 61-65 still return `NOT_SUPPORTED`.
 
 ## Observed verification baseline
 

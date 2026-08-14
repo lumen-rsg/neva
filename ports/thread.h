@@ -200,9 +200,13 @@ NevaThread* scheduler_current_thread(void);
 uint32_t scheduler_alloc_pid(void);
 int scheduler_thread_count(void);
 
-// IPC helpers (used by trap handler)
+// Scheduler lifecycle helpers. Acquired references prevent the deferred reaper
+// from freeing a thread while another subsystem owns a stable pointer.
 NevaThread* scheduler_find_by_pid(uint32_t pid);
+NevaStatus scheduler_thread_acquire(NevaThread* thread);
 void scheduler_thread_release(NevaThread* thread);
+
+// IPC helpers (used by trap handler)
 void scheduler_unblock(NevaThread* t);
 void scheduler_block_thread(NevaThread* t, BlockReason reason);
 void scheduler_block_thread_until(NevaThread* t, BlockReason reason,

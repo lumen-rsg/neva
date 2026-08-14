@@ -61,8 +61,10 @@ an immutable service-domain, service-port, and port-generation binding. Syscall
 create-record discriminator. C6d implements the internal typed `FrameGrant`
 lifecycle and wired bootstrap mapping, but does not publish grants or cookies to
 EL0. C6e implements the internal request reservation, coalescing, cookie, and
-terminal-failure core. Syscalls 61-65 remain at the explicit boundary until
-fault waiters, service delivery, and supply commit are connected.
+terminal-failure core. C6f adds bounded FIFO waiter ownership and terminal
+draining without exposing it to the trap or scheduler block paths. Syscalls
+61-65 remain at the explicit boundary until service delivery and supply commit
+are connected.
 
 The register ABI is:
 
@@ -164,8 +166,21 @@ concurrent duplicate returns `BUSY` without allocating a second frame. Once the
 request is `ACTIVE`, internal snapshots coalesce on the same cookie and grant;
 snapshot-reference overflow fails closed. Allocation or revalidation failure
 removes the reservation and restores the exact request, frame, VMO, and Pager
-baselines. This is not yet the fault-waiter FIFO: blocking, waiter cancellation,
+baselines. C6e alone has no fault-waiter FIFO; scheduler blocking,
 service-port delivery, and EL0 grant publication remain later C6 work.
+
+C6f adds the internal waiter FIFO beneath that publication boundary. Each
+waiter holds one bounded request borrow, an exact scheduler lifecycle reference,
+and an address-space lifetime pin together with its virtual page, access, VMO
+generation, and page index. Duplicate admission by the same thread, the
+64-waiter bound, closed address spaces, dying threads, and metadata exhaustion
+fail before list mutation. Terminal draining preserves FIFO order and carries
+the exact terminal status; the final waiter releases terminal request metadata.
+Removing the final active waiter claims `TERMINATING` under the Pager lock and
+cancels the request in the same operation, so a new waiter cannot race between
+last-unlink and cookie cancellation. C6f does not yet attach these records to
+`SchedulerWaitRecord`, block a faulting thread, validate a production VMA, or
+publish a service call.
 
 The fault record carries the exact pager/object generations, access kind, page
 index, cookie, and transferred frame-grant handle. The grant is bound to that
@@ -248,13 +263,14 @@ released exactly once on every success, cancellation, death, and OOM path.
 ## Acceptance
 
 C6 is complete only when the production behavior and verification gate in the
-Item C plan pass. The C6a-C6e foundation proves only ABI layout, typed
+Item C plan pass. The C6a-C6f foundation proves only ABI layout, typed
 VMO/Pager/FrameGrant lifecycle, immutable query fields, active service-domain
 binding, nontransferable Pager authority, provider-derived stable VMO
 identity/protection, zeroed grant-frame ownership, one quota-bounded wired pager
 mapping, bounded internal request reservation and active-request coalescing,
-monotonic cookies, terminal grant revocation, invalid-input rejection, explicit
-object-backed `mmap` refusal, and clean tested teardown. It is not evidence for
-fault-waiter blocking or cancellation, pager request delivery, EL0 grant
-publication, supply commit, page-cache coherence, filesystem I/O, or demand
-paging.
+monotonic cookies, bounded FIFO waiter lifetime ownership, atomic last-waiter
+cancellation, terminal grant revocation and waiter draining, invalid-input
+rejection, explicit object-backed `mmap` refusal, and clean tested teardown. It
+is not evidence for scheduler blocking or wakeup, production VMA fault
+validation, pager request delivery, EL0 grant publication, supply commit,
+page-cache coherence, filesystem I/O, or demand paging.

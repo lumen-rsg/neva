@@ -24,6 +24,8 @@ static pthread_mutex_t frame_barrier_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t frame_barrier_condition = PTHREAD_COND_INITIALIZER;
 static int block_next_frame;
 static int frame_allocation_waiting;
+static uint32_t scheduler_pins;
+static int fail_next_scheduler_pin;
 
 void* kmalloc(size_t size) {
     if (fail_next_allocation) {
@@ -49,6 +51,20 @@ void object_release(NevaObject* object) {
         && object->vtable->destroy) {
         object->vtable->destroy(object);
     }
+}
+
+NevaStatus scheduler_thread_acquire(NevaThread* thread) {
+    if (!thread) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (fail_next_scheduler_pin) {
+        fail_next_scheduler_pin = 0;
+        return NEVA_STATUS_CANCELLED;
+    }
+    scheduler_pins++;
+    return NEVA_STATUS_OK;
+}
+
+void scheduler_thread_release(NevaThread* thread) {
+    if (thread && scheduler_pins > 0) scheduler_pins--;
 }
 
 int copy_to_rpc(const NevaMessage* message, uintptr_t destination,
@@ -436,6 +452,7 @@ int main(void) {
                      "request publication owns one cookie and frame");
 
     PagerRequestSnapshot duplicate = { 0 };
+    uint64_t request_cookie = first.cookie;
     status = pager_request_begin(
         pager, object, 0, PAGER_ACCESS_READ, &duplicate);
     failed += expect(status == NEVA_STATUS_OK && !duplicate.created
@@ -444,6 +461,93 @@ int main(void) {
                      && duplicate.grant->frame_id == first.grant->frame_id
                      && fake_frame_references == 1,
                      "duplicate request coalesces without another frame");
+
+    AddressSpace first_fault_space = { 0 };
+    AddressSpace second_fault_space = { 0 };
+    vm_address_state_init(&first_fault_space.vm);
+    vm_address_state_init(&second_fault_space.vm);
+    NevaThread first_fault_thread = {
+        .address_space = &first_fault_space,
+        .id = 51,
+    };
+    NevaThread second_fault_thread = {
+        .address_space = &second_fault_space,
+        .id = 52,
+    };
+    PagerRequestWaiter* first_waiter = NULL;
+    PagerRequestWaiter* second_waiter = NULL;
+    failed += expect(pager_request_waiter_enqueue(
+                         &first, &first_fault_thread, &first_fault_space,
+                         USER_MMAP_BASE, PAGER_ACCESS_READ, &first_waiter)
+                         == NEVA_STATUS_OK
+                     && pager_request_waiter_enqueue(
+                            &duplicate, &second_fault_thread,
+                            &second_fault_space, USER_MMAP_BASE,
+                            PAGER_ACCESS_READ, &second_waiter)
+                            == NEVA_STATUS_OK
+                     && first.request->waiter_count == 2
+                     && first.request->wait_head == first_waiter
+                     && first.request->wait_tail == second_waiter
+                     && first_fault_space.vm.lifetime_state == 2
+                     && second_fault_space.vm.lifetime_state == 2
+                     && scheduler_pins == 2,
+                     "fault waiters retain FIFO thread and address-space pins");
+    failed += expect(pager_request_waiter_complete(first_waiter)
+                         == NEVA_STATUS_BUSY
+                     && first.request->waiter_count == 2,
+                     "linked waiter cannot bypass terminal or cancellation");
+    PagerRequestWaiter* rejected_waiter = NULL;
+    failed += expect(pager_request_waiter_enqueue(
+                         &first, &first_fault_thread, &first_fault_space,
+                         USER_MMAP_BASE + USER_PAGE_SIZE,
+                         PAGER_ACCESS_READ, &rejected_waiter)
+                         == NEVA_STATUS_ALREADY_EXISTS
+                     && !rejected_waiter && scheduler_pins == 2
+                     && first_fault_space.vm.lifetime_state == 2,
+                     "one thread cannot join the same request twice");
+    AddressSpace closed_fault_space = { 0 };
+    vm_address_state_init(&closed_fault_space.vm);
+    closed_fault_space.vm.lifetime_state |= VM_ADDRESS_DESTROYING;
+    NevaThread closed_fault_thread = {
+        .address_space = &closed_fault_space,
+        .id = 53,
+    };
+    failed += expect(pager_request_waiter_enqueue(
+                         &first, &closed_fault_thread, &closed_fault_space,
+                         USER_MMAP_BASE + 2 * USER_PAGE_SIZE,
+                         PAGER_ACCESS_READ, &rejected_waiter)
+                         == NEVA_STATUS_NOT_FOUND
+                     && !rejected_waiter && scheduler_pins == 2,
+                     "closed address space rejects waiter pinning");
+    fail_next_scheduler_pin = 1;
+    failed += expect(pager_request_waiter_enqueue(
+                         &first, &pager_thread, &address_space,
+                         USER_MMAP_BASE + 2 * USER_PAGE_SIZE,
+                         PAGER_ACCESS_READ, &rejected_waiter)
+                         == NEVA_STATUS_CANCELLED
+                     && !rejected_waiter && scheduler_pins == 2
+                     && address_space.vm.lifetime_state == 1,
+                     "dying thread rejection rolls back address-space pin");
+    first.request->waiter_count = PAGER_REQUEST_MAX_WAITERS;
+    failed += expect(pager_request_waiter_enqueue(
+                         &first, &pager_thread, &address_space,
+                         USER_MMAP_BASE + 2 * USER_PAGE_SIZE,
+                         PAGER_ACCESS_READ, &rejected_waiter)
+                         == NEVA_STATUS_LIMIT_REACHED
+                     && !rejected_waiter && scheduler_pins == 2
+                     && address_space.vm.lifetime_state == 1,
+                     "waiter bound rejects admission without leaking pins");
+    first.request->waiter_count = 2;
+    fail_next_allocation = 1;
+    failed += expect(pager_request_waiter_enqueue(
+                         &first, &pager_thread, &address_space,
+                         USER_MMAP_BASE + 2 * USER_PAGE_SIZE,
+                         PAGER_ACCESS_READ, &rejected_waiter)
+                         == NEVA_STATUS_NO_MEMORY
+                     && !rejected_waiter && scheduler_pins == 2
+                     && first.request->waiter_count == 2,
+                     "waiter metadata OOM preserves the FIFO baseline");
+    uint32_t snapshot_ref_baseline = first.request->snapshot_refs;
     first.request->snapshot_refs = UINT32_MAX;
     PagerRequestSnapshot overflow = { 0 };
     failed += expect(pager_request_begin(
@@ -451,7 +555,7 @@ int main(void) {
                          == NEVA_STATUS_LIMIT_REACHED
                      && !overflow.grant,
                      "duplicate snapshot reference overflow fails closed");
-    first.request->snapshot_refs = 2;
+    first.request->snapshot_refs = snapshot_ref_baseline;
     PagerRequestSnapshot limited = { 0 };
     failed += expect(pager_request_begin(
                          pager, object, 1, PAGER_ACCESS_READ, &limited)
@@ -509,8 +613,44 @@ int main(void) {
                          pager, first.cookie, NEVA_STATUS_IO,
                          &pager_thread) == NEVA_STATUS_STALE,
                      "terminal cookie cannot be reused");
+    PagerRequestWaiter* completed_waiter = NULL;
+    failed += expect(pager_request_waiter_take(
+                         pager, first.cookie, &completed_waiter)
+                         == NEVA_STATUS_OK
+                     && completed_waiter == first_waiter
+                     && completed_waiter->completion_status == NEVA_STATUS_IO
+                     && first.request->waiter_count == 1,
+                     "terminal waiter drain preserves FIFO order");
+    failed += expect(pager_request_waiter_complete(completed_waiter)
+                         == NEVA_STATUS_OK,
+                     "completed waiter accepts one release");
+    completed_waiter = NULL;
+    failed += expect(first_fault_space.vm.lifetime_state == 1
+                     && second_fault_space.vm.lifetime_state == 2
+                     && scheduler_pins == 1,
+                     "first terminal waiter releases its exact pins");
     pager_request_snapshot_release(&duplicate);
     pager_request_snapshot_release(&first);
+    failed += expect(pager->requests != NULL,
+                     "terminal metadata remains owned by its final waiter");
+    failed += expect(pager_request_waiter_take(
+                         pager, request_cookie, &completed_waiter)
+                         == NEVA_STATUS_OK
+                     && completed_waiter == second_waiter
+                     && completed_waiter->completion_status == NEVA_STATUS_IO,
+                     "final terminal waiter drains after snapshots release");
+    failed += expect(pager_request_waiter_complete(completed_waiter)
+                         == NEVA_STATUS_OK,
+                     "final waiter completion succeeds");
+    completed_waiter = NULL;
+    failed += expect(pager->requests == NULL
+                     && first_fault_space.vm.lifetime_state == 1
+                     && second_fault_space.vm.lifetime_state == 1
+                     && scheduler_pins == 0
+                     && pager_request_waiter_take(
+                            pager, request_cookie, &completed_waiter)
+                            == NEVA_STATUS_STALE,
+                     "final waiter releases terminal metadata and every pin");
 
     fail_next_allocation = 1;
     PagerRequestSnapshot failed_request = { 0 };
@@ -533,14 +673,27 @@ int main(void) {
     failed += expect(status == NEVA_STATUS_OK && failed_request.created,
                      "request key is reusable after allocation rollback");
     uint64_t cancelled_cookie = failed_request.cookie;
+    PagerRequestWaiter* cancelled_waiter = NULL;
+    failed += expect(pager_request_waiter_enqueue(
+                         &failed_request, &first_fault_thread,
+                         &first_fault_space, USER_MMAP_BASE,
+                         PAGER_ACCESS_READ, &cancelled_waiter)
+                         == NEVA_STATUS_OK
+                     && scheduler_pins == 1
+                     && first_fault_space.vm.lifetime_state == 2,
+                     "cancellable waiter owns exact lifetime pins");
     pager_request_snapshot_release(&failed_request);
-    failed += expect(pager_request_fail(
-                         pager, cancelled_cookie, NEVA_STATUS_CANCELLED,
-                         NULL) == NEVA_STATUS_OK
+    failed += expect(pager_request_waiter_cancel(
+                         cancelled_waiter, NULL) == NEVA_STATUS_OK
+                     && scheduler_pins == 0
+                     && first_fault_space.vm.lifetime_state == 1
                      && pager->requests == NULL
                      && pager->in_flight_requests == 0
-                     && !fake_frame_allocated,
-                     "unmapped cancellation releases the request exactly once");
+                     && !fake_frame_allocated
+                     && pager_request_fail(
+                            pager, cancelled_cookie, NEVA_STATUS_CANCELLED,
+                            NULL) == NEVA_STATUS_STALE,
+                     "last waiter atomically cancels its request exactly once");
 
     object_release(&object->base);
     object_release(&pager->base);
