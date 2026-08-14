@@ -3,6 +3,7 @@
 #include "vfs.h"
 #include "event.h"
 #include "service.h"
+#include "vm_object.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -19,6 +20,17 @@ static atomic_int g_smp_ready;
 static atomic_int g_smp_continue;
 static atomic_int g_smp_rpc_count;
 static atomic_int g_smp_destroy_count;
+static void* g_expected_vm_object;
+static int g_vm_object_destroyed;
+
+int copy_to_rpc(const NevaMessage* message, uintptr_t destination,
+                const void* source, size_t size) {
+    (void)message;
+    (void)destination;
+    (void)source;
+    (void)size;
+    return -1;
+}
 
 void event_capability_removed(NevaEvent* event, uint32_t holder_pid) {
     (void)event;
@@ -44,6 +56,7 @@ void* kmalloc(size_t size) {
 }
 
 void kfree(void* pointer) {
+    if (pointer == g_expected_vm_object) g_vm_object_destroyed = 1;
     free(pointer);
 }
 
@@ -542,6 +555,23 @@ int main(void) {
     process_handle_release_all(&transfer_source);
     process_handle_release_all(&clone);
     handle_release(global_handle);
+
+    NevaThread vmo_owner = { 0 };
+    failed += expect(handle_table_init(&vmo_owner) == 0,
+                     "VMO owner handle table initializes");
+    VmObject* vmo = vm_object_create_anonymous(
+        USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE, 0);
+    g_expected_vm_object = vmo;
+    neva_handle_t vmo_handle = vmo ? process_handle_register(
+        &vmo_owner, &vmo->base,
+        HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+            | HANDLE_RIGHT_TRANSFER | HANDLE_RIGHT_INSPECT) : 0;
+    failed += expect(vmo_handle != NEVA_INVALID_HANDLE
+                     && process_handle_release(&vmo_owner, vmo_handle) == 0
+                     && g_vm_object_destroyed,
+                     "last VMO handle destroys the object");
+    g_expected_vm_object = NULL;
+    process_handle_release_all(&vmo_owner);
 
     NevaObject recycled_global;
     object_init(&recycled_global, &test_vtable);

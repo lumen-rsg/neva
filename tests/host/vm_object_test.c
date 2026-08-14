@@ -1,0 +1,79 @@
+#include "vm_object.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+
+void* kmalloc(size_t size) {
+    return calloc(1, size);
+}
+
+void kfree(void* pointer) {
+    free(pointer);
+}
+
+int copy_to_rpc(const NevaMessage* message, uintptr_t destination,
+                const void* source, size_t size) {
+    (void)message;
+    (void)destination;
+    (void)source;
+    (void)size;
+    return -1;
+}
+
+static int expect(int condition, const char* name) {
+    if (condition) return 0;
+    printf("FAIL: %s\n", name);
+    return 1;
+}
+
+int main(void) {
+    int failed = 0;
+    failed += expect(vm_object_validate_anonymous(
+        0, VM_PROT_READ, 0) == NEVA_STATUS_INVALID_ARGUMENT,
+        "zero size rejected");
+    failed += expect(vm_object_validate_anonymous(
+        USER_PAGE_SIZE - 1, VM_PROT_READ, 0)
+        == NEVA_STATUS_INVALID_ARGUMENT, "unaligned size rejected");
+    failed += expect(vm_object_validate_anonymous(
+        USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_EXEC, 0)
+        == NEVA_STATUS_ACCESS_DENIED, "anonymous execute rejected");
+    failed += expect(vm_object_validate_anonymous(
+        USER_PAGE_SIZE, VM_PROT_WRITE, 0)
+        == NEVA_STATUS_INVALID_ARGUMENT, "write without read rejected");
+    failed += expect(vm_object_validate_anonymous(
+        USER_PAGE_SIZE, VM_PROT_READ, VM_OBJECT_FLAG_PAGER_BACKED)
+        == NEVA_STATUS_INVALID_ARGUMENT, "pager flag rejected");
+
+    VmObject* first = vm_object_create_anonymous(
+        2 * USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+        VM_OBJECT_FLAG_RESIZABLE);
+    VmObject* second = vm_object_create_anonymous(
+        USER_PAGE_SIZE, VM_PROT_READ, 0);
+    failed += expect(first != NULL && second != NULL, "objects created");
+    if (first && second) {
+        NevaVmObjectInfoV1 info = { 0 };
+        vm_object_get_info(first, &info);
+        failed += expect(first->base.type == NEVA_OBJECT_VM_OBJECT,
+                         "typed object");
+        failed += expect(info.magic == NEVA_VM_OBJECT_INFO_MAGIC
+                         && info.version == NEVA_PAGER_ABI_VERSION
+                         && info.size == sizeof(info), "query header");
+        failed += expect(info.flags
+                         == (VM_OBJECT_FLAG_ANONYMOUS
+                             | VM_OBJECT_FLAG_RESIZABLE), "query flags");
+        failed += expect(info.max_prot == (VM_PROT_READ | VM_PROT_WRITE)
+                         && info.size_bytes == 2 * USER_PAGE_SIZE,
+                         "query bounds");
+        failed += expect(info.object_id != 0
+                         && second->object_id == info.object_id + 1,
+                         "stable unique identity");
+        failed += expect(info.generation == 1 && info.resident_pages == 0
+                         && info.pager_id == 0, "initial state");
+    }
+    if (first) first->base.vtable->destroy(&first->base);
+    if (second) second->base.vtable->destroy(&second->base);
+
+    if (failed != 0) return 1;
+    puts("vm_object_test: PASS");
+    return 0;
+}

@@ -1,0 +1,229 @@
+# Item C Pager and Memory-Object Contracts
+
+Status: frozen v1, 2026-08-14
+
+Applies to: milestone C6 in
+`docs/plans/item-c-vm-process-primitives.md`
+
+Dependencies: Item C foundation contract v1 and Item B filesystem/pager-entry
+ABI v1
+
+## Decision and boundary
+
+This document freezes the EL1 mechanism and EL0 pager wire contract for C6.
+Numeric values and observable behavior are append-only. Changes require a new
+contract version, an explicit migration note, updated compile-time ABI checks,
+and behavior tests in the same change.
+
+EL1 owns memory-object identity, mapping authorization, frame ownership, fault
+cookies, request coalescing, cancellation, page-table installation, dirty-state
+enforcement, and bounded accounting. The EL0 pager owns filesystem reads,
+stable-identity page-cache policy, read-ahead, eviction choice, writeback, and
+filesystem ordering. No page-fault path may open a pathname, parse filesystem
+metadata, or call a kernel VFS.
+
+The Item B `PagerFile` is the authority-bearing entry. Its stable filesystem,
+object, and generation values seed a pager-backed `VmObject`; a pathname never
+becomes VMO identity. The eager executable snapshot remains valid migration
+machinery and is not a page cache.
+
+## Canonical ABI
+
+`ports/neva_abi.h` owns syscall and object-type values. `ports/pager.h` owns the
+records, flags, method values, bounds, and layout assertions below. Kernel and
+userspace include those leaf headers directly; handwritten mirrors are not
+permitted.
+
+### Allocations
+
+| Value | Object type | Meaning |
+| ---: | --- | --- |
+| 35 | `VmObject` | Sparse page-indexed mapping identity. |
+| 36 | `Pager` | Nontransferable pager administration and request endpoint. |
+| 37 | `FrameGrant` | One kernel-owned frame delegated for one fault cookie. |
+
+| Syscall | Number | Contract |
+| --- | ---: | --- |
+| `VMO_CREATE_ANONYMOUS` | 58 | Create a sparse kernel-backed object. |
+| `PAGER_CREATE` | 59 | Bind a pager service port and cache quota. |
+| `VMO_CREATE_PAGER` | 60 | Create a file VMO under a pager authority. |
+| `PAGER_SUPPLY` | 61 | Consume a cookie and its exact frame grant successfully. |
+| `PAGER_FAIL` | 62 | Complete one cookie with an allowed terminal error. |
+| `VMO_INVALIDATE` | 63 | Invalidate or truncate an authorized object range. |
+| `MSYNC` | 64 | Request dirty writeback for a mapped range. |
+| `PAGER_MARK_CLEAN` | 65 | Complete writeback for one exact dirty generation. |
+
+Unimplemented calls return `NOT_SUPPORTED`. They must not partially allocate,
+enqueue a request, change a generation, or fall back to eager I/O. C6a implements
+only syscall 58 and `VmObject.QUERY`; this explicit boundary remains until the
+pager request state machine is present.
+
+The register ABI is:
+
+```text
+VMO_CREATE_ANONYMOUS(size, max_prot, flags, reserved) -> handle/status
+PAGER_CREATE(service_port, cache_pages, flags, reserved) -> handle/status
+VMO_CREATE_PAGER(pager, request_ptr, request_size) -> handle/status
+PAGER_SUPPLY(pager, cookie, frame_grant, valid_bytes) -> status
+PAGER_FAIL(pager, cookie, terminal_status) -> status
+VMO_INVALIDATE(vmo, offset, length, new_size, expected_generation, flags)
+    -> status
+MSYNC(address, length, flags, absolute_deadline_ns) -> status
+PAGER_MARK_CLEAN(pager, object_id, page_index, dirty_generation, status)
+    -> status
+```
+
+Every unused/reserved register is zero. Handles are 32-bit opaque tokens and
+reject nonzero upper bits. Fault request values are `PAGE_IN=1`, `DIRTY=2`, and
+`WRITEBACK=3`; access values are `READ=1`, `WRITE=2`, and `EXECUTE=3`.
+
+### Object methods
+
+`VmObject.QUERY=1` requires `RPC | INSPECT` and writes one exact
+`NevaVmObjectInfoV1`. `Pager.QUERY=1` has the same authority rule and writes one
+exact `NevaPagerInfoV1`. `FrameGrant.QUERY=1` requires `RPC | INSPECT`, `MAP=2`
+requires `RPC | WRITE`, and `UNMAP=3` requires `RPC | ADMIN`.
+
+Unknown methods return `NOT_SUPPORTED`. Wrong record sizes, nonzero reserved
+fields, unknown flags, overflow, or misalignment return `INVALID_ARGUMENT`
+before mutation. User-copy failure returns `FAULT` without publishing a handle
+or consuming a cookie.
+
+## VmObject identity and protection
+
+A VMO has an immutable nonzero 64-bit object ID, kind, maximum protection,
+pager identity, and initial stable backing identity. Its generation starts at
+one and advances only for an accepted truncate or backing-generation change.
+IDs are not handles and never authorize an operation.
+
+Sizes and offsets are byte values but must be 4 KiB aligned in v1. Size is
+nonzero and at most `NEVA_VMO_MAX_SIZE` (16 GiB). All offset-plus-length checks
+use subtraction before addition. Anonymous objects accept `READ` or
+`READ | WRITE`, reject execute, and set `ANONYMOUS`; the caller may additionally
+request `RESIZABLE`. Pager-backed objects set `PAGER_BACKED`, may set
+`EXECUTABLE`, and derive `max_prot` from the `PagerFile` capability ceiling,
+mount/provider policy, the create request, and W^X.
+
+No later operation may widen `max_prot`. An executable object never permits a
+writable mapping. A stale stable-object generation returns `STALE`; it cannot be
+silently rebound to different contents.
+
+`mmap` requires a typed VMO plus rights matching the requested protection. The
+mapping range must fit the current object size. `MAP_PRIVATE` writable mappings
+start from the shared clean frame and become ordinary private COW pages on first
+write. Read-only and private mappings are the first pager-backed stage.
+Writable `MAP_SHARED` remains `NOT_SUPPORTED` until dirty/writeback coherence is
+implemented.
+
+A VMA owns a strong VMO reference independently of its originating handle.
+Splits, fork, `mprotect`, partial unmap, exec, and exit preserve exact VMA and
+object references. Closing or revoking the handle cannot invalidate an existing
+mapping. VMO destruction begins only after the last handle, VMA, in-flight
+request, cache-frame, and writeback reference is gone.
+
+## Pager creation and recursion boundary
+
+`PAGER_CREATE` accepts one typed `ServicePort` with receive authority, a cache
+limit from one through `NEVA_PAGER_MAX_CACHE_PAGES`, and zero flags in v1. The
+returned `Pager` administration capability is nontransferable. The bound service
+domain and port generation are immutable. Port death advances the pager
+generation, fails every pending fault with `PEER_CLOSED`, revokes every frame
+grant, and leaves existing clean mapped frames valid until invalidated or
+unmapped. New misses fail closed until a newly authorized pager/VMO is created;
+objects never rebind by service name.
+
+Pager code, request records, receive stack, service-port queue, block-I/O control
+buffers, and frame-grant mapping metadata use locked, prefaulted mappings charged
+to the pager domain's pinned-page quota. A pager thread faulting on a VMO owned
+by its own pager, or a dependency chain returning to an active
+`(pager, object, page)` request, receives `SIGBUS`; EL1 emits no recursive
+request. The scheduler, capability, VM, PMM, and service-port locks are never
+held while waiting for pager work.
+
+## Fault request and frame grant
+
+The request key is `(VmObject identity, object generation, page index)`. At most
+one live request exists per key. EL1 pins the address space and VMA, creates a
+monotonic nonzero cookie, allocates one zeroed private frame, wraps it in a
+`FrameGrant`, and queues `NevaPagerFaultV1` with request `PAGE_IN`. Duplicate
+faults join the request FIFO and do not allocate another frame or issue another
+read.
+
+The fault record carries the exact pager/object generations, access kind, page
+index, cookie, and transferred frame-grant handle. The grant is bound to that
+cookie, VMO, generation, and page index. `MAP` creates one wired, non-executable,
+non-inheritable pager bootstrap mapping. It never returns a physical address.
+The pager may ask blockd to fill that mapping, then calls `PAGER_SUPPLY` with the
+same cookie and handle.
+
+Supply succeeds once. It validates the pager holder, cookie, frame identity,
+current VMO generation, valid-byte count, and every waiting VMA before installing
+PTEs. A short final page is zero-filled from valid bytes to the page boundary;
+any other short read is `IO`. Successful supply removes the grant mapping,
+consumes the handle, installs read-only `PTE_BACKING_VM_OBJECT` leaves, wakes all
+still-valid waiters, and publishes one cache residency reference. Reuse, a wrong
+frame, wrong pager, stale generation, or an already terminal cookie returns
+`STALE` or `BAD_HANDLE` without installing a PTE.
+
+`PAGER_FAIL` accepts only `IO`, `PEER_CLOSED`, `STALE`, `CANCELLED`, or
+`NO_MEMORY`. It consumes the live cookie, revokes the grant, and wakes waiters
+with `SIGBUS`. A protection, guard, or invalid-address fault remains `SIGSEGV`
+and never reaches the pager.
+
+Unmap, exec, process death, object invalidation, pager death, timeout, and signal
+interruption unlink the affected waiter. The request is cancelled when its last
+waiter disappears. Cancellation revokes the grant and makes the cookie terminal;
+a racing supply must revalidate and either commit completely or return `STALE`.
+No terminal path leaks a pin, frame, VMO, request, waiter, or quota charge.
+
+## Cache, dirty state, and invalidation
+
+The EL0 cache key is `(stable filesystem ID, stable object ID, object generation,
+page index)`. Paths, remote handles, service PIDs, and transient descriptions are
+not cache identity. EL1 accounts cache frames against the pager cache quota;
+the pager chooses deterministic clean victims and requests invalidation. A frame
+with PTE, request, grant, private-COW, or writeback references is not evictable.
+
+Shared writable support adds a dirty generation per page. The first write trap
+transitions clean to dirty once and emits `DIRTY`; further writes do not duplicate
+the notification. `MSYNC` snapshots dirty generations and emits `WRITEBACK`.
+`PAGER_MARK_CLEAN` succeeds only for the exact supplied generation after durable
+provider ordering. A concurrent write keeps the newer generation dirty. Async
+sync may return after queueing; synchronous sync waits to its absolute deadline.
+I/O failure remains observable on the mapping and causes later synchronous sync
+to return `IO`.
+
+Invalidation is page-aligned and generation-qualified. Clean unused pages may be
+discarded. Truncate first advances object generation and size, cancels requests
+beyond EOF, removes affected PTEs with ASID-qualified invalidation, and then
+wakes faults. A partial final page is zeroed past EOF. Dirty-page discard is
+rejected as `BUSY` unless the completed writeback generation matches.
+
+## Transactions, locks, and accounting
+
+Fault publication, supply, invalidation, and truncate are prepare/commit
+transactions. All allocations, VMA pins, frame grants, PTE-table reservations,
+and waiter records are prepared before publication. At commit, EL1 revalidates
+the address space, VMA interval/protection, VMO identity/generation, cookie, and
+frame. Failure restores the exact pre-operation PTEs, VMA references, frame
+references, counters, and generations.
+
+Lock order is capability identity, address-space lifetime pin, VMO/request lock,
+VM lock, and PMM/frame bookkeeping. Operations drop all of those locks before
+service delivery, blocking, user copy, or destruction. TLB changes use the
+foundation contract's break-before-make and ASID-qualified invalidation rules.
+
+The observable accounting set includes per-process shared-mapped and resident
+pages, pager pinned bootstrap pages, pager cache resident pages, in-flight
+requests, live frame grants, cache hits/misses/evictions, dirty pages, writeback
+failures, and recursion rejects. Each reference and counter is acquired and
+released exactly once on every success, cancellation, death, and OOM path.
+
+## Acceptance
+
+C6 is complete only when the production behavior and verification gate in the
+Item C plan pass. The contract/anonymous-object C6a slice proves only ABI layout,
+typed object lifecycle, immutable query fields, invalid-input rejection, explicit
+object-backed `mmap` refusal, and clean handle teardown. It is not evidence for
+pager delivery, page-cache coherence, filesystem I/O, cancellation, or demand
+paging.

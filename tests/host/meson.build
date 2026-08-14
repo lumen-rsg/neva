@@ -111,6 +111,20 @@ vm_quota_test = executable(
 )
 test('vm-quota', vm_quota_test, suite: 'host')
 
+vm_object_test = executable(
+    'vm_object_test',
+    files(
+        '../../core/vm_object.c',
+        '../../core/spinlock.c',
+        'vm_object_test.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST'],
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('vm-object', vm_object_test, suite: 'host')
+
 user_access_test = executable(
     'user_access_test',
     files(
@@ -130,6 +144,7 @@ handle_test = executable(
     files(
         '../../core/handle.c',
         '../../core/spinlock.c',
+        '../../core/vm_object.c',
         'handle_test.c',
     ),
     native: true,

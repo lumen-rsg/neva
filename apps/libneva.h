@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include "neva_abi.h"
 #include "named.h"
+#include "pager.h"
 #include "service.h"
 
 // ============================================================================
@@ -166,7 +167,7 @@ static inline NevaStatus neva_startup_find(const char* name,
             || record->name_offset > info->string_bytes
             || record->name_length > info->string_bytes - record->name_offset
             || record->object_type == 0
-            || record->object_type > NEVA_OBJECT_TYPE_PAGER_FILE) {
+            || record->object_type > NEVA_OBJECT_TYPE_FRAME_GRANT) {
             return NEVA_STATUS_BAD_STATE;
         }
         int match = record->name_length == wanted;
@@ -599,6 +600,19 @@ static inline NevaStatus sys_mprotect(void* address, size_t length,
     __asm__ volatile("svc #0" : "+r"(x0)
         : "r"(x1), "r"(x2), "r"(x8) : "memory");
     return (NevaStatus)(int64_t)x0;
+}
+
+static inline int64_t sys_vmo_create_anonymous(uint64_t size_bytes,
+                                                VmProt max_prot,
+                                                uint32_t flags) {
+    register uint64_t x0 __asm__("x0") = size_bytes;
+    register uint64_t x1 __asm__("x1") = (uint32_t)max_prot;
+    register uint64_t x2 __asm__("x2") = flags;
+    register uint64_t x3 __asm__("x3") = 0;
+    register uint64_t x8 __asm__("x8") = SYS_VMO_CREATE_ANONYMOUS;
+    __asm__ volatile("svc #0" : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory");
+    return (int64_t)x0;
 }
 
 // Shared Memory: Create a shared memory region of the given size.

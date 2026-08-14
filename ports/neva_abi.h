@@ -88,6 +88,14 @@ typedef enum {
 #define SYS_HANDLE_DUP            55
 #define SYS_SERVICE_CALL_PAIR     56
 #define SYS_SERVICE_ASYNC_PAIR    57
+#define SYS_VMO_CREATE_ANONYMOUS  58
+#define SYS_PAGER_CREATE          59
+#define SYS_VMO_CREATE_PAGER      60
+#define SYS_PAGER_SUPPLY          61
+#define SYS_PAGER_FAIL            62
+#define SYS_VMO_INVALIDATE        63
+#define SYS_MSYNC                 64
+#define SYS_PAGER_MARK_CLEAN      65
 
 #define NEVA_SERVICE_TRANSFER_MAX 2U
 
@@ -147,6 +155,9 @@ typedef enum {
 #define NEVA_OBJECT_TYPE_FILE_DESCRIPTION 32U
 #define NEVA_OBJECT_TYPE_MOUNT_PROVIDER 33U
 #define NEVA_OBJECT_TYPE_PAGER_FILE 34U
+#define NEVA_OBJECT_TYPE_VM_OBJECT 35U
+#define NEVA_OBJECT_TYPE_PAGER 36U
+#define NEVA_OBJECT_TYPE_FRAME_GRANT 37U
 
 #define USER_PAGE_SIZE           0x00001000ULL
 #define USER_CODE_BASE           0x00010000ULL
@@ -220,6 +231,9 @@ _Static_assert(SYS_SERVICE_CALL == 50 && SYS_SERVICE_WAIT == 54,
 _Static_assert(SYS_HANDLE_DUP == 55, "Item B3 syscall allocation changed");
 _Static_assert(SYS_SERVICE_CALL_PAIR == 56 && SYS_SERVICE_ASYNC_PAIR == 57,
                "Item B4 paired-transfer syscall allocation changed");
+_Static_assert(SYS_VMO_CREATE_ANONYMOUS == 58
+               && SYS_PAGER_MARK_CLEAN == 65,
+               "Item C6 syscall allocation changed");
 _Static_assert(NEVA_STATUS_FAULT == -18 && NEVA_STATUS_LIMIT_REACHED == -22,
                "NevaStatus allocation changed");
 _Static_assert(HANDLE_FLAGS_MASK == 1U, "handle flags allocation changed");
@@ -237,3 +251,6 @@ _Static_assert(NEVA_OBJECT_TYPE_DEVICE_CATALOG == 23U
 _Static_assert(NEVA_OBJECT_TYPE_NAMESPACE_VIEW == 29U
                && NEVA_OBJECT_TYPE_PAGER_FILE == 34U,
                "Item B filesystem object type allocation changed");
+_Static_assert(NEVA_OBJECT_TYPE_VM_OBJECT == 35U
+               && NEVA_OBJECT_TYPE_FRAME_GRANT == 37U,
+               "Item C6 object type allocation changed");

@@ -27,6 +27,7 @@
 #include "event.h"
 #include "service_runtime.h"
 #include "device_resource.h"
+#include "vm_object.h"
 
 #define SYSCALL_SERVICE_NAME_MAX 32
 #define SYSCALL_ARGV_MAX 128
@@ -1748,6 +1749,40 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             object_release(object);
             if (blocked) return scheduler_switch((uint64_t)frame);
             frame->x[0] = (uint64_t)(int64_t)status;
+            break;
+        }
+
+        case SYS_VMO_CREATE_ANONYMOUS: {
+            if (frame->x[1] > UINT32_MAX || frame->x[2] > UINT32_MAX
+                || frame->x[3] != 0) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+                break;
+            }
+            VmProt max_prot = (VmProt)frame->x[1];
+            uint32_t flags = (uint32_t)frame->x[2];
+            NevaStatus status = vm_object_validate_anonymous(
+                frame->x[0], max_prot, flags);
+            if (status != NEVA_STATUS_OK) {
+                frame->x[0] = (uint64_t)(int64_t)status;
+                break;
+            }
+            VmObject* object = vm_object_create_anonymous(
+                frame->x[0], max_prot, flags);
+            if (!object) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+                break;
+            }
+            uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC
+                | HANDLE_RIGHT_TRANSFER | HANDLE_RIGHT_INSPECT;
+            if ((max_prot & VM_PROT_WRITE) != 0) rights |= HANDLE_RIGHT_WRITE;
+            neva_handle_t handle = process_handle_register(
+                scheduler_current_thread(), &object->base, rights);
+            if (handle == NEVA_INVALID_HANDLE) {
+                object->base.vtable->destroy(&object->base);
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+                break;
+            }
+            frame->x[0] = handle;
             break;
         }
 

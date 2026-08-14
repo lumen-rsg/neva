@@ -947,6 +947,17 @@ Progress:
   run outside the capability lock, independently retained SHM mappings survive
   handle closure, and libsilt/TCC transient file handles default to close-on-exec.
   Item C remains open for C6 and later milestones.
+- C6a froze the versioned pager/VMO contract, allocating typed `VmObject`,
+  `Pager`, and `FrameGrant` identities plus the append-only syscall and wire
+  records needed by the fault protocol. The first production slice creates
+  anonymous `VmObject` capabilities with immutable identity, page-aligned
+  size, maximum protection, query rights, and deterministic last-handle
+  destruction. Object-backed `mmap` remains explicitly `NOT_SUPPORTED`; pager
+  delivery, fault coalescing/cancellation, frame grants, and the EL0 page cache
+  remain open C6 scope. The warning-clean build and all 27 host tests pass. The
+  production EL0 VMO probe passes in the canonical QEMU suites at 1/4/8 vCPUs
+  (61/64/68 total checks), including a second consecutive clean 68-check SMP-8
+  run.
 
 ## Observed verification baseline
 

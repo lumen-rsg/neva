@@ -16,6 +16,7 @@
 #include "event.h"
 #include "service.h"
 #include "device_abi.h"
+#include "pager.h"
 #ifndef NEVA_HOST_TEST
 #include "service_runtime.h"
 #endif
@@ -161,6 +162,14 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
     case NEVA_OBJECT_MOUNT_PROVIDER:
     case NEVA_OBJECT_PAGER_FILE:
         return HANDLE_RIGHT_INSPECT;
+    case NEVA_OBJECT_VM_OBJECT:
+        return method == VM_OBJECT_RPC_QUERY ? HANDLE_RIGHT_INSPECT : 0;
+    case NEVA_OBJECT_PAGER:
+        return method == PAGER_RPC_QUERY ? HANDLE_RIGHT_INSPECT : 0;
+    case NEVA_OBJECT_FRAME_GRANT:
+        if (method == FRAME_GRANT_RPC_QUERY) return HANDLE_RIGHT_INSPECT;
+        if (method == FRAME_GRANT_RPC_MAP) return HANDLE_RIGHT_WRITE;
+        return method == FRAME_GRANT_RPC_UNMAP ? HANDLE_RIGHT_ADMIN : 0;
     case NEVA_OBJECT_SERVICE_BINDING:
         return method == SERVICE_BINDING_RPC_QUERY ? HANDLE_RIGHT_INSPECT
                                                    : HANDLE_RIGHT_ADMIN;

@@ -10,6 +10,38 @@
 #include "filesystem_service.h"
 #include "named.h"
 
+static int shell_test_vmo_contract(void) {
+    int64_t result = sys_vmo_create_anonymous(
+        2 * USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+        VM_OBJECT_FLAG_RESIZABLE);
+    if (result <= 0 || result > UINT32_MAX) return -1;
+    uint32_t vmo = (uint32_t)result;
+    NevaVmObjectInfoV1 info = { 0 };
+    int valid = (NevaStatus)(int64_t)sys_rpc(
+            vmo, VM_OBJECT_RPC_QUERY, (uint64_t)(uintptr_t)&info,
+            sizeof(info)) == NEVA_STATUS_OK
+        && info.magic == NEVA_VM_OBJECT_INFO_MAGIC
+        && info.version == NEVA_PAGER_ABI_VERSION
+        && info.size == sizeof(info)
+        && info.flags
+               == (VM_OBJECT_FLAG_ANONYMOUS | VM_OBJECT_FLAG_RESIZABLE)
+        && info.max_prot == (VM_PROT_READ | VM_PROT_WRITE)
+        && info.object_id != 0 && info.generation == 1
+        && info.size_bytes == 2 * USER_PAGE_SIZE
+        && info.resident_pages == 0 && info.pager_id == 0
+        && sys_mmap_raw(NULL, USER_PAGE_SIZE, VM_PROT_READ,
+                        VM_MAP_SHARED | VM_MAP_INHERIT, vmo, 0)
+               == NEVA_STATUS_NOT_SUPPORTED
+        && sys_vmo_create_anonymous(
+               USER_PAGE_SIZE - 1, VM_PROT_READ, 0)
+               == NEVA_STATUS_INVALID_ARGUMENT
+        && sys_vmo_create_anonymous(
+               USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_EXEC, 0)
+               == NEVA_STATUS_ACCESS_DENIED;
+    int close_status = sys_handle_close(vmo);
+    return valid && close_status == 0 ? 0 : -1;
+}
+
 static int shell_check_user_catalog(void) {
     NevaStartupHandleV1 catalog_record;
     NevaStartupHandleV1 forbidden;
@@ -205,7 +237,7 @@ void main(void) {
 
         if (strcmp(tokens[0], "help") == 0) {
             neva_println("Built-ins: help, about, ls [path], cat <file>, chmod, mkdir, chown,");
-            neva_println("  kbdstat, exit");
+            neva_println("  kbdstat, vmo-test, exit");
             neva_println("External: cp, rm, mv, touch, ln, ps, meminfo, kmsg, uname, sleep,");
             neva_println("  hostname, id, whoami, passwd, su, adduser, echo, ...");
         }
@@ -256,6 +288,10 @@ void main(void) {
             neva_print(" failed=");
             neva_print_int(info[7]);
             neva_print("\n");
+        }
+        else if (strcmp(tokens[0], "vmo-test") == 0) {
+            neva_println(shell_test_vmo_contract() == 0
+                ? "C6_VMO_TEST: PASS" : "C6_VMO_TEST: FAIL");
         }
         else {
             // Fallback: try to spawn as external binary via /bin/<name>

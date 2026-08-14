@@ -35,6 +35,32 @@ static void run_mmap_checks(void) {
     const uint32_t flags = VM_MAP_PRIVATE | VM_MAP_ANONYMOUS
         | VM_MAP_INHERIT;
 
+    int64_t vmo_result = sys_vmo_create_anonymous(
+        2 * USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+        VM_OBJECT_FLAG_RESIZABLE);
+    if (vmo_result <= 0 || vmo_result > UINT32_MAX) fail("VMO create");
+    uint32_t vmo = (uint32_t)vmo_result;
+    NevaVmObjectInfoV1 vmo_info = { 0 };
+    if ((NevaStatus)(int64_t)sys_rpc(
+            vmo, VM_OBJECT_RPC_QUERY,
+            (uint64_t)(uintptr_t)&vmo_info, sizeof(vmo_info))
+            != NEVA_STATUS_OK
+        || vmo_info.magic != NEVA_VM_OBJECT_INFO_MAGIC
+        || vmo_info.version != NEVA_PAGER_ABI_VERSION
+        || vmo_info.size != sizeof(vmo_info)
+        || vmo_info.flags
+               != (VM_OBJECT_FLAG_ANONYMOUS | VM_OBJECT_FLAG_RESIZABLE)
+        || vmo_info.max_prot != (VM_PROT_READ | VM_PROT_WRITE)
+        || vmo_info.object_id == 0 || vmo_info.generation != 1
+        || vmo_info.size_bytes != 2 * USER_PAGE_SIZE
+        || vmo_info.resident_pages != 0 || vmo_info.pager_id != 0
+        || sys_mmap_raw(NULL, USER_PAGE_SIZE, VM_PROT_READ,
+                        VM_MAP_SHARED | VM_MAP_INHERIT, vmo, 0)
+            != NEVA_STATUS_NOT_SUPPORTED
+        || sys_handle_close(vmo) != 0) {
+        fail("VMO contract");
+    }
+
     if (sys_mmap_raw(NULL, 0, VM_PROT_READ, flags, 0, 0)
             != NEVA_STATUS_INVALID_ARGUMENT
         || sys_mmap_raw(NULL, USER_PAGE_SIZE, VM_PROT_WRITE, flags, 0, 0)

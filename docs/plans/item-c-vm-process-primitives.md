@@ -1,13 +1,16 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C5 closed and C6 next as of 2026-08-11;
-C0-C5 foundation contracts frozen v1 on 2026-08-09
+Status: implementation active; C0-C5 closed and C6a implemented as of 2026-08-14;
+C0-C5 foundation contracts frozen v1 on 2026-08-09 and C6 pager/VMO contracts
+frozen v1 on 2026-08-14
 
 Audit source: `AUDIT.md`, architectural roadmap Item C
 
 Architecture source: `docs/architecture/kernel-model.md`
 
 Frozen contract source: `docs/architecture/item-c-foundation-contracts.md`
+
+C6 contract source: `docs/architecture/item-c-pager-vmo-contracts.md`
 
 ## Goal
 
@@ -75,8 +78,9 @@ The plan is based on the current tree, not only on the audit sentence:
   syscall 6 blocks for exact or any children with no-hang, timeout, and signal
   interruption. Stopped/continued reports remain deliberately unsupported until
   the C7 job-control state machine exists.
-- `HandleEntry` stores rights and generation only. Fork clones every handle and
-  successful exec closes none.
+- `HandleEntry` stores rights, generation, and process-local close-on-exec flags.
+  Fork preserves flags, ordinary transfer clears them, and successful exec
+  atomically detaches flagged handles after replacement-image preparation.
 - A `NevaThread` is currently both the schedulable entity and the process. There
   is no process group, session, stopped state, controlling terminal, or stable
   process capability.
@@ -121,9 +125,10 @@ signals, and blocking events.
 The normative C0-C5 values and observable semantics are frozen in
 `docs/architecture/item-c-foundation-contracts.md`. This section is a roadmap
 summary; if it is less specific than the frozen contract, the frozen contract
-governs. Pager/VMO, process-manager/group, and TTY/PTY wire protocols remain
-explicitly unfrozen and require versioned amendments before milestones C6-C8
-begin production implementation.
+governs. The Pager/VMO wire protocol is frozen in
+`docs/architecture/item-c-pager-vmo-contracts.md`. Process-manager/group and
+TTY/PTY wire protocols remain explicitly unfrozen and require versioned
+amendments before milestones C7-C8 begin production implementation.
 
 ### 1. User virtual-address layout
 
@@ -541,11 +546,19 @@ Verification gate:
 
 ### Milestone C6: Pager-backed memory objects and page cache
 
-This milestone starts only after the B6 gate in
-`docs/plans/item-b-services-filesystem-boundary.md` provides an EL0
-filesystem/pager boundary, or against a deliberately temporary pager test
-service. It must not introduce a new dependency from the fault path to the
-transitional in-kernel VFS.
+C6a froze the versioned pager/VMO contract and allocated object types 35-37 and
+syscalls 58-65. The first production object is a typed anonymous
+`VmObject` with immutable identity, page-aligned size, maximum protection, and
+query ABI. EL0 coverage proves creation, query, explicit refusal of object-backed
+`mmap`, and last-handle destruction. Pager objects, frame grants, object-backed
+mapping, request delivery/coalescing, and the EL0 page cache remain C6 work. The
+warning-clean build, all 27 host tests, and canonical 1/4/8-vCPU QEMU suites pass
+with 61/64/68 checks; a second consecutive SMP-8 run also passes 68 checks.
+
+The Item B dependency is satisfied: the B5/B6 service boundary provides stable
+EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the
+production kernel. C6 must not reintroduce a fault-path dependency on paths or
+EL1 filesystem policy.
 
 Production work:
 

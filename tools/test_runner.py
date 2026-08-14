@@ -171,6 +171,10 @@ TESTS = [
     # and process-exit accounting.
     ('test_mmap', [b'MMAP_TEST: PASS'], 'anonymous_mmap'),
 
+    # C6a: typed anonymous VmObject creation/query, fail-closed object mmap,
+    # validation, and last-handle destruction from the production EL0 shell.
+    ('vmo-test', [b'C6_VMO_TEST: PASS'], 'pager_vmo_object'),
+
     # C1: transactional split/remap, holes, exact frame release, and
     # ASID-scoped stale-TLB removal after per-process CPU migration.
     ('test_munmap', MUNMAP_EXPECTED, 'transactional_munmap'),
@@ -539,7 +543,9 @@ def run_tests():
 
     # Run shell tests
     print("\n--- Shell Tests ---")
-    cutover_tests = {'help', 'cat_hello_txt', 'cat_test_txt'}
+    cutover_tests = {
+        'help', 'cat_hello_txt', 'cat_test_txt', 'pager_vmo_object',
+    }
     selected_tests = [
         test for test in TESTS
         if (ONLY is not None and test[2] in ONLY)

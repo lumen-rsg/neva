@@ -24,10 +24,12 @@ address boundary, or failure atomicity guarantee requires all of the following:
 Internal structure layout, helper names, and algorithms are not ABI. They may
 change if the observable rules and invariants below remain true.
 
-The pager/VMO wire protocol, process-manager/group protocol, and TTY/PTY wire
-protocol are not frozen by v1. Milestones C6, C7, and C8 may not begin production
-implementation until their protocol amendments are accepted. Their architectural
-ownership and acceptance criteria in the Item C plan are already binding.
+The pager/VMO wire protocol is frozen separately as v1 in
+`item-c-pager-vmo-contracts.md`. The process-manager/group and TTY/PTY wire
+protocols are not frozen by this document. Milestones C7 and C8 may not begin
+production implementation until their protocol amendments are accepted. Their
+architectural ownership and acceptance criteria in the Item C plan are already
+binding.
 
 ## Canonical ABI source
 

@@ -42,6 +42,9 @@ typedef enum {
     NEVA_OBJECT_FILE_DESCRIPTION = NEVA_OBJECT_TYPE_FILE_DESCRIPTION,
     NEVA_OBJECT_MOUNT_PROVIDER = NEVA_OBJECT_TYPE_MOUNT_PROVIDER,
     NEVA_OBJECT_PAGER_FILE = NEVA_OBJECT_TYPE_PAGER_FILE,
+    NEVA_OBJECT_VM_OBJECT = NEVA_OBJECT_TYPE_VM_OBJECT,
+    NEVA_OBJECT_PAGER = NEVA_OBJECT_TYPE_PAGER,
+    NEVA_OBJECT_FRAME_GRANT = NEVA_OBJECT_TYPE_FRAME_GRANT,
 } NevaObjectType;
 
 _Static_assert(NEVA_OBJECT_CREDENTIAL_AUTHORITY == 14,
@@ -55,6 +58,9 @@ _Static_assert(NEVA_OBJECT_DEVICE_CATALOG == 23
 _Static_assert(NEVA_OBJECT_NAMESPACE_VIEW == 29
                && NEVA_OBJECT_PAGER_FILE == 34,
                "Item B filesystem object type allocation changed");
+_Static_assert(NEVA_OBJECT_VM_OBJECT == 35
+               && NEVA_OBJECT_FRAME_GRANT == 37,
+               "Item C6 object type allocation changed");
 
 // 1. The universal Neva RPC Message
 typedef struct {
