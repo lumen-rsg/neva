@@ -1,7 +1,7 @@
 # Neva initd
 
-`services/initd` is the production capability-native service manager for Audit
-Item B. The transitional `apps/init.c` is no longer in the boot path.
+`services/initd` is Neva's capability-native service manager. The transitional
+`apps/init.c` is no longer in the boot path.
 
 The project owns:
 
