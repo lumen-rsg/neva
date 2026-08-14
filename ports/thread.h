@@ -17,6 +17,7 @@ typedef enum {
 } ThreadState;
 
 #define THREAD_CPU_NONE UINT32_MAX
+#define NEVA_MAX_THREADS 40
 
 // Thread priority levels
 typedef enum {

@@ -837,9 +837,37 @@ Progress:
   ring, reset, and measurement contract is
   `docs/architecture/item-b-device-services.md`.
 
-Item B remains open with B8 next. B6 remains the filesystem boundary that
-unblocks C6, B7 is closed, and the later B8/B9 process-policy/EL1-removal gates
-remain.
+- B8 closed on 2026-08-14. Initd now supervises an EL0 `sessiond` with a
+  manifest-derived namespace, one moved autologin proof, and a derived
+  ProcessFactory. Only bootstrap init may derive that factory; it rejects UID
+  zero, binds its first successful use to one non-root PID/UID, permits only one
+  non-critical session domain and one UID-specific catalog port in production,
+  and refuses spawn into initd's or another factory's domain. Domains and ports
+  retain their owning factory and release exact quota counters through common
+  teardown, including handle-publication rollback. The scheduler's shared bound
+  is now 40 slots so the persistent session manager is admitted without changing
+  unboundedly sized scans or tables.
+  Authd accepts autologin only through the typed activation port with the exact
+  proof identity and returns a one-shot token bound to sessiond's caller PID.
+  Sessiond applies UID 1000, creates the bounded user catalog, and spawns the
+  shell with console, read-only System, its namespace view, and that catalog
+  client only. Runtime probes reject pre-auth/root factory use, critical domains,
+  initd-owned domains, foreign/system catalog lookups, manager-authority leakage,
+  and `/etc/shadow` resolution while proving `/etc/passwd` remains visible.
+  Session teardown waits typed Process exit and ServiceDomain empty events and
+  uses no PID as administration authority. The distinct resource-domain versus
+  future C7 process-group/session contract is frozen in
+  `docs/architecture/item-b-session-policy.md`.
+  The strict build and all 25 host tests pass; all eight sanitizer fuzz domains,
+  all three hostile-media cases, bundle and initd recovery, the B7 device gate,
+  and reproducibility across 106 artifacts pass. Canonical QEMU regression passes
+  59/62/66 checks at 1/4/8 vCPUs plus a second consecutive clean 66-check SMP-8
+  run. Allocation-failure kernels pass 62/65/69 checks plus a second consecutive
+  clean 69-check SMP-8 run.
+
+Item B remains open with B9 next. B6 remains the filesystem boundary that
+unblocks C6, B7 and B8 are closed, and the final transitional EL1/compatibility
+removal gate remains.
 
 ### [ ] C. Complete virtual memory and process primitives
 

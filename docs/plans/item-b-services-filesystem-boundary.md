@@ -1,7 +1,7 @@
 # Audit Item B: Isolated Services and Filesystem Boundary
 
-Status: implementation active as of 2026-08-14; B0-B7 are closed, B8 is next,
-and Item B remains open through the later migration milestones
+Status: implementation active as of 2026-08-14; B0-B8 are closed, B9 is next,
+and Item B remains open through the final migration milestone
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
 
@@ -1133,7 +1133,7 @@ strict build, 25 host tests, eight sanitizer fuzz domains, recovery/media gates,
 and reproducibility across 105 artifacts pass. No supported physical ARM64
 VirtIO GPU/input/network profile exists in this repository, so the conditional
 hardware half of the gate is not applicable. The normative boundary and closing
-counter samples are in `docs/architecture/item-b-device-services.md`. B8 is next.
+counter samples are in `docs/architecture/item-b-device-services.md`.
 
 ### B8: Remaining process and session policy
 
@@ -1148,6 +1148,33 @@ counter samples are in `docs/architecture/item-b-device-services.md`. B8 is next
 Gate: user managers cannot affect other users or system units, service-domain and
 job-control teardown are race-free, and login/authentication secrets remain within
 their declared capabilities and filesystem views.
+
+B8 closed on 2026-08-14. Initd now supervises an EL0 `sessiond`, moves it one
+bootstrap-only autologin proof, and delegates a derived ProcessFactory that binds
+on first successful use to one non-root PID and UID. The factory rejects critical
+domains, foreign-factory domains, forked or replacement callers, and arbitrary
+service interfaces; its production ceiling permits one session domain, one
+UID-specific catalog port, eight processes, 128 handles, and explicit VM limits.
+Domains and ports retain their factory and release exact counters through their
+common destructors.
+
+Sessiond applies a caller-bound credential minted by authd, creates the bounded
+user catalog, and starts the shell with only console, read-only System, its
+manifest-derived namespace, and the catalog client. The child sees its own UID
+entry but cannot query foreign or system entries or obtain auth, proof, factory,
+executable-source, or manager Process authority. Its view resolves `/etc/passwd`
+but not `/etc/shadow`; password data remains confined to authd's account-only
+view. Exit and teardown use typed Process and ServiceDomain events/capabilities,
+never PID administration. The frozen distinction between resource domains and
+future C7 job-control membership is in
+`docs/architecture/item-b-session-policy.md`.
+
+The strict build and all 25 host tests pass; all eight sanitizer fuzz domains,
+three hostile-media cases, bundle and initd recovery, the B7 device regression,
+and reproducibility across 106 artifacts pass. Canonical QEMU regression passes
+59/62/66 checks at 1/4/8 vCPUs plus a second consecutive clean 66-check SMP-8
+run. Allocation-failure kernels pass 62/65/69 checks plus a second consecutive
+clean 69-check SMP-8 run. B9 is next.
 
 ### B9: Remove transitional EL1 services and close Item B
 

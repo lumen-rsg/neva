@@ -85,6 +85,7 @@ app_names = [
     'kmsg',
     'shell',
     'login',
+    'sessiond',
     'authd',
     'provisiond',
     'rescue',

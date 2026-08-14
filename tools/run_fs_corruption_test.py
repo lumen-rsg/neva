@@ -48,7 +48,12 @@ def boot_until(args, scratch, disk, ext4, nevfs, marker):
                 if not chunk:
                     break
                 output.extend(chunk)
-                if marker in output and b'# ' in output:
+                boot_settled = (
+                    b'B2_RESCUE_TARGET: ENTERED' in output
+                    or b'1000$ ' in output
+                    or b'# ' in output
+                )
+                if marker in output and boot_settled:
                     return True, bytes(output)
     finally:
         process.kill()

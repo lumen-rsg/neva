@@ -8,6 +8,54 @@
 
 #include "libneva.h"
 #include "filesystem_service.h"
+#include "named.h"
+
+static int shell_check_user_catalog(void) {
+    NevaStartupHandleV1 catalog_record;
+    NevaStartupHandleV1 forbidden;
+    NevaStatus catalog_status = neva_startup_find("catalog", &catalog_record);
+    if (neva_geteuid() != 1000 || catalog_status != NEVA_STATUS_OK
+        || catalog_record.object_type != NEVA_OBJECT_TYPE_REMOTE_OBJECT
+        || neva_startup_find("factory", &forbidden) != NEVA_STATUS_NOT_FOUND
+        || neva_startup_find("auth", &forbidden) != NEVA_STATUS_NOT_FOUND
+        || neva_startup_find("autologin", &forbidden) != NEVA_STATUS_NOT_FOUND
+        || neva_startup_find("session.exec", &forbidden)
+               != NEVA_STATUS_NOT_FOUND) {
+        neva_println("B8_USER_CATALOG: startup authority mismatch");
+        return -1;
+    }
+    NevaServiceResult count = sys_service_call(
+        catalog_record.handle, NAMED_RPC_COUNT, 0, 0, 0, 0,
+        NEVA_DEADLINE_INFINITE);
+    NevaServiceResult own_result = sys_service_call(
+        catalog_record.handle, NAMED_RPC_LOOKUP, 1000, 0, 0, 0,
+        NEVA_DEADLINE_INFINITE);
+    NevaServiceResult foreign_result = sys_service_call(
+        catalog_record.handle, NAMED_RPC_LOOKUP, 1001, 0, 0, 0,
+        NEVA_DEADLINE_INFINITE);
+    NevaServiceResult system_result = sys_service_call(
+        catalog_record.handle, NAMED_RPC_LOOKUP, 0, 0, 0, 0,
+        NEVA_DEADLINE_INFINITE);
+    if (own_result.handle) (void)sys_handle_close(own_result.handle);
+    int valid = count.status == 1 && own_result.status == NEVA_STATUS_OK
+        && own_result.handle != 0
+        && foreign_result.status == NEVA_STATUS_ACCESS_DENIED
+        && system_result.status == NEVA_STATUS_ACCESS_DENIED;
+    if (!valid) {
+        neva_print("B8_USER_CATALOG: results count=");
+        neva_print_int((uint64_t)(int64_t)count.status);
+        neva_print(" own=");
+        neva_print_int((uint64_t)(int64_t)own_result.status);
+        neva_print(" handle=");
+        neva_print_int(own_result.handle);
+        neva_print(" foreign=");
+        neva_print_int((uint64_t)(int64_t)foreign_result.status);
+        neva_print(" system=");
+        neva_print_int((uint64_t)(int64_t)system_result.status);
+        neva_putc('\n');
+    }
+    return valid ? 0 : -1;
+}
 
 static uint32_t shell_resolve(uint32_t root, const char* path,
                               uint32_t flags, uint32_t rights) {
@@ -105,6 +153,26 @@ void main(void) {
         ? root_record.handle : NEVA_INVALID_HANDLE;
     uint32_t system = neva_startup_find("system", &system_record)
             == NEVA_STATUS_OK ? system_record.handle : NEVA_INVALID_HANDLE;
+
+    if (shell_check_user_catalog() < 0) {
+        neva_println("B8_USER_CATALOG: FAIL");
+        sys_exit(1);
+    }
+    neva_println("B8_USER_CATALOG: own-only lookup/no manager authority PASS");
+    uint32_t passwd = shell_resolve(
+        root, "/etc/passwd", 0,
+        HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ);
+    uint32_t shadow = shell_resolve(
+        root, "/etc/shadow", 0,
+        HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ);
+    if (!passwd || shadow) {
+        if (passwd) (void)sys_handle_close(passwd);
+        if (shadow) (void)sys_handle_close(shadow);
+        neva_println("B8_SESSION_FILESYSTEM: FAIL secret view");
+        sys_exit(1);
+    }
+    (void)sys_handle_close(passwd);
+    neva_println("B8_SESSION_FILESYSTEM: passwd visible/shadow denied PASS");
 
     neva_print("\n======================\n");
     neva_print("d8b   db .d8888. db   db\n");

@@ -64,12 +64,13 @@ use delegated IRQ, MMIO, and DMA capabilities once those primitives exist.
 | VirtIO input and GPU | EL0 `compositord`; legacy EL1 sources build-disabled | EL0 `compositord` | IRQ, MMIO, DMA, and framebuffer-memory capabilities |
 | VirtIO network device | EL0 `netd`; legacy EL1 source build-disabled | EL0 `netd` feeding `tcpipd` | IRQ, MMIO, DMA, and packet rings |
 | Authentication policy | EL0 `authd`; EL1 enforcement | EL0 `authd` | PID-bound, one-shot credentials |
+| User session policy | supervised EL0 `sessiond` | EL0 per-session manager | derived user factory, typed process/domain events |
 | Network stack | `tcpipd` at EL0 | EL0 `tcpipd` | endpoint IPC and shared packet buffers |
 | Compositor | EL0 | EL0 | input, framebuffer, and shared-surface capabilities |
 
-The nameserver, block/filesystem boundary, and input/GPU/network migrations are
-complete through Item B B7. B8 moves the remaining process/session policy; B9
-then removes the transitional EL1 implementations and compatibility surfaces.
+The nameserver, block/filesystem boundary, device migrations, and user-session
+policy are complete through Item B B8. B9 removes the transitional EL1
+implementations and compatibility surfaces.
 Each move requires restart and peer-death handling, bounded bootstrap authority,
 and behavior-level regression coverage before the former implementation is
 deleted.

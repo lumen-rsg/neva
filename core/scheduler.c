@@ -26,7 +26,7 @@ extern void scheduler_idle(void);
 [[noreturn]] extern void scheduler_enter_idle_stack(uint64_t sp);
 [[noreturn]] extern void restore_context_and_eret(uint64_t sp);
 
-#define MAX_THREADS 32
+#define MAX_THREADS NEVA_MAX_THREADS
 
 static NevaThread* threads[MAX_THREADS];
 static int thread_count = 0;

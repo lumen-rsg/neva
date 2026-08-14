@@ -284,12 +284,20 @@ struct NevaServiceDomain {
     uint32_t process_count;
     uint32_t handle_count;
     VmQuota quota;
+    NevaProcessFactory* factory;
     uint32_t member_pids[NEVA_DOMAIN_MAX_PROCESSES];
 };
 
 struct NevaProcessFactory {
     NevaObject base;
     NevaDomainLimitsV1 ceiling;
+    uint32_t factory_id;
+    uint32_t owner_pid;
+    uint16_t owner_uid;
+    uint16_t max_domains;
+    uint16_t domain_count;
+    uint8_t user_scoped;
+    uint8_t owner_bound;
     uint32_t max_ports;
     uint32_t port_count;
     SpinLock lock;
@@ -298,6 +306,7 @@ struct NevaProcessFactory {
 static NevaProcessFactory g_root_factory;
 static uint32_t g_next_domain_id = 1;
 static uint32_t g_next_process_generation = 1;
+static uint32_t g_next_factory_id = 1;
 static NevaProcessObject* g_bootstrap_init_process;
 static void (*g_init_recovery_handler)(void);
 static uint8_t g_runtime_ready;
@@ -342,11 +351,22 @@ static void process_destroy(NevaObject* object) {
 static void domain_destroy(NevaObject* object) {
     NevaServiceDomain* domain = (NevaServiceDomain*)object;
     object_release(&domain->empty_event->base);
+    if (domain->factory) {
+        uint64_t flags = spinlock_acquire_irqsave(&domain->factory->lock);
+        if (domain->factory->domain_count > 0) domain->factory->domain_count--;
+        spinlock_release(&domain->factory->lock);
+        spinlock_irq_restore(flags);
+        object_release(&domain->factory->base);
+    }
     kfree(domain);
 }
 
+static void factory_destroy(NevaObject* object) {
+    kfree(object);
+}
+
 static const INevaObjectVTable factory_vtable = {
-    .destroy = NULL,
+    .destroy = factory_destroy,
     .get_type = NULL,
     .rpc = factory_rpc,
 };
@@ -381,6 +401,7 @@ static int domain_limits_valid(const NevaDomainLimitsV1* limits,
         || limits->version != NEVA_SERVICE_ABI_VERSION
         || limits->size != sizeof(*limits)
         || (limits->flags & ~NEVA_DOMAIN_FLAGS_MASK) != 0
+        || (limits->flags & ~ceiling->flags) != 0
         || limits->reserved != 0 || limits->max_processes == 0
         || limits->max_processes > ceiling->max_processes
         || limits->max_handles == 0
@@ -400,12 +421,28 @@ static int domain_limits_valid(const NevaDomainLimitsV1* limits,
     return 1;
 }
 
-static NevaServiceDomain* domain_create(const NevaDomainLimitsV1* limits) {
+static NevaServiceDomain* domain_create(NevaProcessFactory* factory,
+                                        const NevaDomainLimitsV1* limits) {
+    if (!factory) return NULL;
+    uint64_t factory_flags = spinlock_acquire_irqsave(&factory->lock);
+    if (factory->domain_count >= factory->max_domains) {
+        spinlock_release(&factory->lock);
+        spinlock_irq_restore(factory_flags);
+        return NULL;
+    }
+    factory->domain_count++;
+    spinlock_release(&factory->lock);
+    spinlock_irq_restore(factory_flags);
+
     NevaServiceDomain* domain = (NevaServiceDomain*)kmalloc(sizeof(*domain));
     NevaEvent* empty = event_create(1, 1);
     if (!domain || !empty) {
         if (empty) empty->base.vtable->destroy(&empty->base);
         if (domain) kfree(domain);
+        factory_flags = spinlock_acquire_irqsave(&factory->lock);
+        factory->domain_count--;
+        spinlock_release(&factory->lock);
+        spinlock_irq_restore(factory_flags);
         return NULL;
     }
     object_init_typed(&domain->base, &domain_vtable,
@@ -415,6 +452,7 @@ static NevaServiceDomain* domain_create(const NevaDomainLimitsV1* limits) {
     domain->generation = 1;
     domain->state = NEVA_DOMAIN_OPEN;
     domain->empty_event = empty;
+    domain->factory = (NevaProcessFactory*)object_acquire(&factory->base);
     object_acquire(&empty->base);
     return domain;
 }
@@ -785,6 +823,28 @@ static int reserved_bootstrap_name(const NevaSpawnSpecView* view,
     return process_match || domain_match;
 }
 
+static NevaStatus factory_authorize_user(NevaProcessFactory* factory,
+                                         NevaThread* caller, int claim) {
+    if (!factory || !caller) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (!factory->user_scoped) return NEVA_STATUS_OK;
+    if (caller->euid == 0) return NEVA_STATUS_ACCESS_DENIED;
+
+    uint64_t flags = spinlock_acquire_irqsave(&factory->lock);
+    NevaStatus status = NEVA_STATUS_OK;
+    if (!factory->owner_bound && claim) {
+        factory->owner_pid = caller->id;
+        factory->owner_uid = caller->euid;
+        factory->owner_bound = 1;
+    } else if (factory->owner_bound
+               && (factory->owner_pid != caller->id
+                   || factory->owner_uid != caller->euid)) {
+        status = NEVA_STATUS_ACCESS_DENIED;
+    }
+    spinlock_release(&factory->lock);
+    spinlock_irq_restore(flags);
+    return status;
+}
+
 static NevaStatus factory_spawn(NevaProcessFactory* factory,
                                 const NevaMessage* message) {
     if (!message->caller || message->arg1 < sizeof(NevaSpawnSpecV1)
@@ -821,6 +881,12 @@ static NevaStatus factory_spawn(NevaProcessFactory* factory,
         return NEVA_STATUS_BAD_HANDLE;
     }
     NevaServiceDomain* domain = (NevaServiceDomain*)domain_object;
+    if (domain->factory != factory) {
+        object_release(executable);
+        object_release(domain_object);
+        kfree(bytes);
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
 
     SpawnHandleTransfer transfers[NEVA_SPAWN_MAX_HANDLES] = { 0 };
     NevaObject* binding_objects[NEVA_SPAWN_MAX_HANDLES] = { 0 };
@@ -858,6 +924,11 @@ static NevaStatus factory_spawn(NevaProcessFactory* factory,
     uint32_t image_size = 0;
     status = service_read_executable(executable, &image, &image_size);
     if (status != NEVA_STATUS_OK) goto release_pins;
+    status = factory_authorize_user(factory, message->caller, 1);
+    if (status != NEVA_STATUS_OK) {
+        kfree(image);
+        goto release_pins;
+    }
     if (scheduler_reserve_thread() < 0) {
         kfree(image);
         status = NEVA_STATUS_LIMIT_REACHED;
@@ -964,6 +1035,51 @@ release_pins:
 static uint64_t factory_rpc(NevaObject* object, const NevaMessage* message) {
     NevaProcessFactory* factory = (NevaProcessFactory*)object;
     if (!message || !message->caller) return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+    if (message->method == PROCESS_FACTORY_RPC_DERIVE_USER) {
+        if (factory != &g_root_factory
+            || !service_runtime_is_bootstrap_init(message->caller)
+            || message->arg1 != sizeof(NevaUserFactoryCreateV1)) {
+            return (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED;
+        }
+        NevaUserFactoryCreateV1 create;
+        if (copy_from_rpc(message, &create, (uintptr_t)message->arg0,
+                          sizeof(create)) < 0) {
+            return (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+        }
+        if (create.magic != NEVA_USER_FACTORY_MAGIC
+            || create.version != NEVA_SERVICE_ABI_VERSION
+            || create.size != sizeof(create) || create.flags != 0
+            || create.reserved != 0 || create.max_domains == 0
+            || create.max_domains > 4 || create.max_ports > 4
+            || !domain_limits_valid(&create.domain_ceiling,
+                                    &g_root_factory.ceiling)
+            || create.domain_ceiling.flags != 0) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        NevaProcessFactory* derived =
+            (NevaProcessFactory*)kmalloc(sizeof(*derived));
+        if (!derived) return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+        object_init_typed(&derived->base, &factory_vtable,
+                          NEVA_OBJECT_PROCESS_FACTORY);
+        derived->ceiling = create.domain_ceiling;
+        derived->factory_id = next_nonzero(&g_next_factory_id);
+        derived->max_domains = create.max_domains;
+        derived->max_ports = create.max_ports;
+        derived->user_scoped = 1;
+        neva_handle_t handle = process_handle_register(
+            message->caller, &derived->base,
+            HANDLE_RIGHT_RPC | HANDLE_RIGHT_ADMIN | HANDLE_RIGHT_TRANSFER);
+        if (handle == NEVA_INVALID_HANDLE) {
+            derived->base.vtable->destroy(&derived->base);
+            return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+        }
+        return handle;
+    }
+    NevaStatus authorization = factory_authorize_user(
+        factory, message->caller, 0);
+    if (authorization != NEVA_STATUS_OK) {
+        return (uint64_t)(int64_t)authorization;
+    }
     if (message->method == PROCESS_FACTORY_RPC_CREATE_DOMAIN) {
         if (message->arg1 != sizeof(NevaDomainLimitsV1)) {
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
@@ -976,15 +1092,19 @@ static uint64_t factory_rpc(NevaObject* object, const NevaMessage* message) {
         if (!domain_limits_valid(&limits, &factory->ceiling)) {
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
         }
-        NevaServiceDomain* domain = domain_create(&limits);
-        if (!domain) return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+        authorization = factory_authorize_user(factory, message->caller, 1);
+        if (authorization != NEVA_STATUS_OK) {
+            return (uint64_t)(int64_t)authorization;
+        }
+        NevaServiceDomain* domain = domain_create(factory, &limits);
+        if (!domain) return (uint64_t)(int64_t)NEVA_STATUS_LIMIT_REACHED;
         neva_handle_t handle = process_handle_register(
             message->caller, &domain->base,
             HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_INSPECT
-                | HANDLE_RIGHT_ADMIN | HANDLE_RIGHT_TRANSFER);
+                | HANDLE_RIGHT_ADMIN
+                | (factory->user_scoped ? 0 : HANDLE_RIGHT_TRANSFER));
         if (handle == NEVA_INVALID_HANDLE) {
-            domain->empty_event->base.vtable->destroy(&domain->empty_event->base);
-            kfree(domain);
+            domain_destroy(&domain->base);
             return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
         }
         return handle;
@@ -1012,6 +1132,13 @@ static uint64_t factory_rpc(NevaObject* object, const NevaMessage* message) {
             || create.reserved != 0 || create.interface_id == 0) {
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
         }
+        if (factory->user_scoped
+            && (create.flags != 0
+                || create.interface_id
+                       != NEVA_USER_CATALOG_INTERFACE_BASE
+                              + message->caller->euid)) {
+            return (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED;
+        }
         NevaEvent* activation = NULL;
         if (create.activation_event_handle != NEVA_INVALID_HANDLE) {
             NevaObject* event = process_handle_acquire_typed(
@@ -1024,6 +1151,11 @@ static uint64_t factory_rpc(NevaObject* object, const NevaMessage* message) {
             && !activation) {
             object_release(activation ? &activation->base : NULL);
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        authorization = factory_authorize_user(factory, message->caller, 1);
+        if (authorization != NEVA_STATUS_OK) {
+            object_release(activation ? &activation->base : NULL);
+            return (uint64_t)(int64_t)authorization;
         }
         uint64_t factory_flags = spinlock_acquire_irqsave(&factory->lock);
         if (factory->port_count >= factory->max_ports) {
@@ -1047,7 +1179,7 @@ static uint64_t factory_rpc(NevaObject* object, const NevaMessage* message) {
         }
         object_init_typed(&port->base, &port_vtable, NEVA_OBJECT_SERVICE_PORT);
         port->activation_event = activation;
-        port->factory = factory;
+        port->factory = (NevaProcessFactory*)object_acquire(&factory->base);
         port->interface_id = create.interface_id;
         port->generation = 1;
         port->next_invocation = 1;
@@ -1058,6 +1190,7 @@ static uint64_t factory_rpc(NevaObject* object, const NevaMessage* message) {
             (size_t)create.inflight_limit * sizeof(*port->calls));
         if (!port->calls) {
             if (activation) object_release(&activation->base);
+            object_release(&factory->base);
             kfree(port);
             factory_flags = spinlock_acquire_irqsave(&factory->lock);
             factory->port_count--;
@@ -1080,6 +1213,7 @@ static uint64_t factory_rpc(NevaObject* object, const NevaMessage* message) {
         if (registry_slot < 0) {
             if (activation) object_release(&activation->base);
             kfree(port->calls);
+            object_release(&factory->base);
             kfree(port);
             factory_flags = spinlock_acquire_irqsave(&factory->lock);
             factory->port_count--;
@@ -1090,7 +1224,7 @@ static uint64_t factory_rpc(NevaObject* object, const NevaMessage* message) {
         neva_handle_t handle = process_handle_register(
             message->caller, &port->base,
             HANDLE_RIGHT_RPC | HANDLE_RIGHT_ADMIN | HANDLE_RIGHT_INSPECT
-                | HANDLE_RIGHT_TRANSFER);
+                | (factory->user_scoped ? 0 : HANDLE_RIGHT_TRANSFER));
         if (handle == NEVA_INVALID_HANDLE) {
             port_destroy(&port->base);
             return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
@@ -1273,6 +1407,8 @@ void service_runtime_init(void) {
         .max_shared_mapped_pages = VM_LIMIT_SHARED_MAPPED_PAGES,
         .max_pinned_pages = VM_LIMIT_PINNED_PAGES,
     };
+    g_root_factory.factory_id = next_nonzero(&g_next_factory_id);
+    g_root_factory.max_domains = NEVA_DOMAIN_MAX_PROCESSES;
     g_root_factory.max_ports = 64;
     object_acquire(&g_root_factory.base);
     g_runtime_ready = 1;
@@ -1296,7 +1432,7 @@ int service_bootstrap_init_process(NevaThread* thread,
     }
     NevaDomainLimitsV1 limits = g_root_factory.ceiling;
     limits.flags = NEVA_DOMAIN_FLAG_CRITICAL;
-    NevaServiceDomain* domain = domain_create(&limits);
+    NevaServiceDomain* domain = domain_create(&g_root_factory, &limits);
     if (!domain) return -1;
     NevaProcessObject* process = process_object_create(
         thread, domain, NEVA_PROCESS_CREATED);
@@ -2032,10 +2168,12 @@ static void port_destroy(NevaObject* object) {
     spinlock_release(&g_port_registry_lock);
     spinlock_irq_restore(flags);
     if (port->factory) {
+        NevaProcessFactory* factory = port->factory;
         flags = spinlock_acquire_irqsave(&port->factory->lock);
         if (port->factory->port_count > 0) port->factory->port_count--;
         spinlock_release(&port->factory->lock);
         spinlock_irq_restore(flags);
+        object_release(&factory->base);
     }
     if (port->activation_event) object_release(&port->activation_event->base);
     kfree(port->calls);

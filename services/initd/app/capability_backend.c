@@ -83,6 +83,30 @@ static uint32_t create_port(uint32_t factory, uint64_t interface_id,
                                               : NEVA_INVALID_HANDLE;
 }
 
+static uint32_t create_user_factory(uint32_t factory) {
+    NevaUserFactoryCreateV1 create = {
+        .magic = NEVA_USER_FACTORY_MAGIC,
+        .version = NEVA_SERVICE_ABI_VERSION,
+        .size = sizeof(create),
+        .max_domains = 1,
+        .max_ports = 1,
+        .domain_ceiling = {
+            .magic = NEVA_DOMAIN_LIMITS_MAGIC,
+            .version = NEVA_SERVICE_ABI_VERSION,
+            .size = sizeof(NevaDomainLimitsV1),
+            .max_processes = 8,
+            .max_handles = 128,
+            .max_reserved_pages = 1024,
+            .max_committed_private_pages = 512,
+            .max_resident_pages = 512,
+            .max_shared_mapped_pages = 128,
+            .max_pinned_pages = 32,
+        },
+    };
+    int64_t result = sys_factory_derive_user(factory, &create);
+    return result > 0 && result <= UINT32_MAX ? (uint32_t)result : 0;
+}
+
 static uint32_t mint_remote(uint32_t port, uint64_t interface_id,
                             uint32_t methods, uint32_t flags) {
     NevaRemoteMintV1 mint = {
@@ -204,10 +228,12 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
             int is_fsd = unit_executable_is(manifest, unit, "fsd");
             int is_vfsd = unit_executable_is(manifest, unit, "vfsd");
             int is_netd = unit_executable_is(manifest, unit, "netd");
+            int is_authd = unit_executable_is(manifest, unit, "authd");
             uint64_t interface_id = is_blockd ? NEVA_BLOCK_VOLUME_INTERFACE_ID
                 : is_fsd ? NEVA_MOUNT_PROVIDER_INTERFACE_ID
                 : is_vfsd ? NEVA_NAMESPACE_INTERFACE_ID
                 : is_netd ? NEVA_NET_DRIVER_INTERFACE_ID
+                : is_authd ? NEVA_AUTH_INTERFACE_ID
                 : NEVA_ACTIVATION_INTERFACE_BASE + unit + 1U;
             context->activation_port[unit] = create_port(
                 context->factory, interface_id,
@@ -243,7 +269,8 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                       NEVA_REMOTE_FLAG_ALLOW_ASYNC)
                 : mint_remote(
                       context->activation_port[unit], interface_id,
-                      neva_named_method_mask(SERVICE_ACTIVATION_RPC_RESOLVE),
+                      neva_named_method_mask(SERVICE_ACTIVATION_RPC_RESOLVE)
+                          | (is_authd ? neva_named_method_mask(2U) : 0),
                       NEVA_REMOTE_FLAG_ALLOW_ASYNC);
             if (!context->activation_port[unit]
                 || !context->activation_remote[unit]) {
@@ -340,6 +367,35 @@ static int provider_handle(InitCapabilityBackend* context,
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "bootstrap.devices")) {
         *handle = context->devices;
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "session.factory")) {
+        if (!context->user_factory[capability->unit]) {
+            context->user_factory[capability->unit] = create_user_factory(
+                context->factory);
+        }
+        *handle = context->user_factory[capability->unit];
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "session.autologin")) {
+        if (!context->session_autologin) {
+            for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
+                if (!unit_executable_is(manifest, unit, "authd")) continue;
+                context->session_autologin = mint_remote_v2(
+                    context->activation_port[unit],
+                    NEVA_OBJECT_TYPE_REMOTE_OBJECT, NEVA_AUTH_INTERFACE_ID,
+                    NEVA_SESSION_AUTOLOGIN_OBJECT_ID, 1U, 0);
+                break;
+            }
+        }
+        *handle = context->session_autologin;
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "auth.service")) {
+        *handle = NEVA_INVALID_HANDLE;
+        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
+            if (unit_executable_is(manifest, unit, "authd")) {
+                *handle = context->activation_remote[unit];
+                break;
+            }
+        }
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "blockd.volume")) {
         *handle = NEVA_INVALID_HANDLE;
@@ -456,6 +512,8 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
     if (definition->kind != INIT_UNIT_SERVICE) return INIT_STATUS_BAD_STATE;
 
     int is_named = unit_executable_is(manifest, unit, "named");
+    int is_sessiond = unit_executable_is(manifest, unit, "sessiond");
+    uint32_t session_executable = 0;
 
     const char* executable_name = init_manifest_string(
         manifest, definition->executable);
@@ -573,9 +631,26 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
         && append_binding(
                blob, &binding_count, &name_cursor,
                filesystem_root,
-               HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT,
+               HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT
+                   | (is_sessiond ? HANDLE_RIGHT_TRANSFER : 0),
                NEVA_SPAWN_TRANSFER_COPY, "fs.root", 7) != INIT_STATUS_OK) {
         goto fail;
+    }
+    if (is_sessiond) {
+        static const char shell_name[] = "shell";
+        int64_t opened = (int64_t)sys_rpc(
+            context->bundle, BOOT_BUNDLE_RPC_OPEN_EXECUTABLE,
+            (uint64_t)(uintptr_t)shell_name, sizeof(shell_name) - 1U);
+        if (opened <= 0 || opened > UINT32_MAX) goto fail;
+        session_executable = (uint32_t)opened;
+        if (append_binding(
+                blob, &binding_count, &name_cursor, session_executable,
+                HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_EXECUTE
+                    | HANDLE_RIGHT_EXECUTE_MAP | HANDLE_RIGHT_TRANSFER,
+                NEVA_SPAWN_TRANSFER_COPY, "session.exec", 12)
+                != INIT_STATUS_OK) {
+            goto fail;
+        }
     }
     if (unit_name_is(manifest, unit, "vm-failure.service")
         && append_binding(
@@ -620,6 +695,7 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
     spec->names_length = names_length;
     spec->total_size = final_names + names_length;
     int64_t process = sys_factory_spawn(context->factory, blob, spec->total_size);
+    if (session_executable) (void)sys_handle_close(session_executable);
     (void)sys_handle_close((uint32_t)executable);
     if (process <= 0 || process > UINT32_MAX) {
         neva_print("initd: spawn failed unit=");
@@ -629,6 +705,10 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
         neva_putc('\n');
         (void)sys_handle_close(domain);
         return INIT_STATUS_BACKEND;
+    }
+    if (is_sessiond) {
+        context->user_factory[unit] = 0;
+        context->session_autologin = 0;
     }
     context->domain[unit] = domain;
     context->process[unit] = (uint32_t)process;
@@ -669,6 +749,15 @@ fail:
     neva_print("initd: binding failed unit=");
     neva_println(executable_name);
     (void)sys_handle_close((uint32_t)executable);
+    if (session_executable) (void)sys_handle_close(session_executable);
+    if (is_sessiond && context->user_factory[unit]) {
+        (void)sys_handle_close(context->user_factory[unit]);
+        context->user_factory[unit] = 0;
+    }
+    if (is_sessiond && context->session_autologin) {
+        (void)sys_handle_close(context->session_autologin);
+        context->session_autologin = 0;
+    }
     (void)sys_handle_close(domain);
     return INIT_STATUS_BACKEND;
 }

@@ -664,9 +664,15 @@ def main():
         return write_file_to_fs(fname, data, parent_ino, mode=mode, uid=uid, gid=gid)
 
     # --- Pre-seed default config files ---
-    passwd_content = b'root:x:0:0:root:/root:/bin/shell\n'
-    shadow_content = b'root:!:0:0:99999:7:::\n'
-    group_content = b'root:x:0:\n'
+    passwd_content = (
+        b'root:x:0:0:root:/root:/bin/shell\n'
+        b'session:x:1000:1000:Session User:/home/session:/bin/shell\n'
+    )
+    shadow_content = (
+        b'root:!:0:0:99999:7:::\n'
+        b'session:!:0:0:99999:7:::\n'
+    )
+    group_content = b'root:x:0:\nsession:x:1000:\n'
 
     write_path('etc/passwd', passwd_content, mode=0o644, uid=0, gid=0)
     write_path('etc/shadow', shadow_content, mode=0o600, uid=0, gid=0)

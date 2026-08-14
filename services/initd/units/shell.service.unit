@@ -1,11 +1,11 @@
 [Unit]
 Name=shell.service
 Type=service
-Requires=compositor.service,named.service
-After=compositor.service,named.service
+Requires=auth.service,compositor.service,named.service,vfsd.service
+After=auth.service,compositor.service,named.service,vfsd.service
 
 [Service]
-Exec=shell
+Exec=sessiond
 Type=simple
 Restart=on-failure
 StartTimeoutMs=5000
@@ -17,9 +17,11 @@ StartLimitBurst=5
 StableReadyMs=30000
 
 [Capabilities]
-Require=console=bootstrap.console|read+write+rpc,system=bootstrap.system|read+rpc
+Require=console=bootstrap.console|read+write+rpc+transfer,system=bootstrap.system|read+rpc+transfer,auth=auth.service|write+rpc,autologin=session.autologin|rpc+inspect+transfer|move
+Credential=factory=session.factory|rpc+admin|move
 
 [Filesystem]
-Root=system-ro
+Root=empty
 PrivateTmp=yes
+ReadOnly=/bin,/boot,/test.txt,/etc/passwd,/etc/group
 StateDirectory=/var/lib/shell

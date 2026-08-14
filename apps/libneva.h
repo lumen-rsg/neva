@@ -213,6 +213,12 @@ static inline int64_t sys_factory_spawn(uint32_t factory,
                             (uint64_t)(uintptr_t)specification, size);
 }
 
+static inline int64_t sys_factory_derive_user(
+    uint32_t factory, const NevaUserFactoryCreateV1* create) {
+    return (int64_t)sys_rpc(factory, PROCESS_FACTORY_RPC_DERIVE_USER,
+                            (uint64_t)(uintptr_t)create, sizeof(*create));
+}
+
 typedef struct {
     NevaStatus status;
     uint64_t value;

@@ -22,6 +22,11 @@
 #define NEVA_REMOTE_INFO_MAGIC 0x3149524EU // "NRI1"
 #define NEVA_BINDING_INFO_MAGIC 0x3149424EU // "NBI1"
 #define NEVA_BOOT_INFO_MAGIC 0x3155424EU // "NBU1"
+#define NEVA_USER_FACTORY_MAGIC 0x3146554EU // "NUF1"
+
+#define NEVA_USER_CATALOG_INTERFACE_BASE 0x4E45565543000000ULL // "NEVUC\0\0\0"
+#define NEVA_AUTH_INTERFACE_ID 0x4E45564141555448ULL // "NEVAAUTH"
+#define NEVA_SESSION_AUTOLOGIN_OBJECT_ID 1ULL
 
 #define NEVA_SPAWN_SPEC_MAX_BYTES 4096U
 #define NEVA_SPAWN_MAX_ARGUMENTS 32U
@@ -46,6 +51,7 @@ typedef enum {
     PROCESS_FACTORY_RPC_CREATE_DOMAIN = 1,
     PROCESS_FACTORY_RPC_SPAWN = 2,
     PROCESS_FACTORY_RPC_CREATE_SERVICE_PORT = 3,
+    PROCESS_FACTORY_RPC_DERIVE_USER = 4,
 } ProcessFactoryRpc;
 
 typedef enum {
@@ -208,6 +214,20 @@ typedef struct {
     uint64_t max_shared_mapped_pages;
     uint64_t max_pinned_pages;
 } NevaDomainLimitsV1;
+
+// Initd derives this factory before starting a user manager. The resulting
+// capability binds on first use to one non-root PID/UID and may create only
+// the bounded domains and catalog ports described by this record.
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t flags;
+    uint16_t max_domains;
+    uint16_t max_ports;
+    uint32_t reserved;
+    NevaDomainLimitsV1 domain_ceiling;
+} NevaUserFactoryCreateV1;
 
 typedef struct {
     uint32_t magic;
@@ -390,6 +410,8 @@ _Static_assert(sizeof(NevaStartupHandleV1) == 24,
                "NevaStartupHandleV1 layout changed");
 _Static_assert(sizeof(NevaDomainLimitsV1) == 64,
                "NevaDomainLimitsV1 layout changed");
+_Static_assert(sizeof(NevaUserFactoryCreateV1) == 88,
+               "NevaUserFactoryCreateV1 layout changed");
 _Static_assert(sizeof(NevaProcessInfoV1) == 64,
                "NevaProcessInfoV1 layout changed");
 _Static_assert(sizeof(NevaDomainInfoV1) == 64,

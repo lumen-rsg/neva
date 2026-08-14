@@ -7,6 +7,7 @@
 #include "filesystem_service.h"
 
 #define AUTH_LOGIN 1U
+#define AUTH_SESSION_AUTOLOGIN 2U
 #define INITD_CONTROL_READY 1U
 #define PBKDF2_MIN_ITERATIONS 1000U
 #define PBKDF2_MAX_ITERATIONS 100000U
@@ -314,6 +315,61 @@ static void notify_ready(void) {
     }
 }
 
+static void serve_activation(uint32_t binding, uint32_t endpoint,
+                             uint32_t authority, uint32_t filesystem_root,
+                             char* passwd_data, size_t passwd_capacity,
+                             uint64_t deadline) {
+    NevaServiceInvocation call = sys_service_recv(binding, deadline);
+    if (call.status != NEVA_STATUS_OK) return;
+    if (call.method == SERVICE_ACTIVATION_RPC_RESOLVE) {
+        uint32_t duplicate = sys_handle_dup(
+            endpoint, HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
+        NevaStatus status = duplicate ? sys_service_reply(
+            binding, call.invocation, NEVA_STATUS_OK, duplicate)
+            : NEVA_STATUS_NO_MEMORY;
+        if (duplicate && status != NEVA_STATUS_OK) {
+            (void)sys_handle_close(duplicate);
+        }
+        return;
+    }
+    if (call.method != AUTH_SESSION_AUTOLOGIN || call.payload_length != 0
+        || !call.handle) {
+        if (call.handle) (void)sys_handle_close(call.handle);
+        (void)sys_service_reply(
+            binding, call.invocation,
+            (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED, 0);
+        return;
+    }
+
+    NevaRemoteObjectInfoV2 proof;
+    uint16_t uid = 0;
+    uint16_t gid = 0;
+    int passwd_length = read_file(
+        filesystem_root, "/etc/passwd", passwd_data, passwd_capacity);
+    int valid = (NevaStatus)(int64_t)sys_rpc(
+            call.handle, REMOTE_OBJECT_RPC_QUERY,
+            (uint64_t)(uintptr_t)&proof, sizeof(proof)) == NEVA_STATUS_OK
+        && proof.interface_id == NEVA_AUTH_INTERFACE_ID
+        && proof.object_id == NEVA_SESSION_AUTOLOGIN_OBJECT_ID
+        && passwd_length > 0
+        && find_user_ids(passwd_data, passwd_length, "session", &uid, &gid) == 0
+        && uid != 0;
+    (void)sys_handle_close(call.handle);
+    uint32_t token = valid ? sys_credential_mint(
+        authority, call.caller_pid, uid, gid) : 0;
+    neva_secure_clear(passwd_data, passwd_capacity);
+    if (!token) {
+        (void)sys_service_reply(
+            binding, call.invocation,
+            (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED, 0);
+        return;
+    }
+    neva_println("B8_AUTH_CAPABILITY: autologin proof confined PASS");
+    NevaStatus status = sys_service_reply(
+        binding, call.invocation, NEVA_STATUS_OK, token);
+    if (status != NEVA_STATUS_OK) (void)sys_handle_close(token);
+}
+
 void main(void) {
     uint32_t authority = startup_handle("authority", 0);
     uint32_t system = startup_handle("system", 0);
@@ -346,15 +402,17 @@ void main(void) {
 
     while (1) {
         uint64_t now_ms = sys_rpc(system, SYSTEM_RPC_UPTIME, 0, 0);
-        neva_activation_serve_once(
-            activation, endpoint, (now_ms + 1U) * 1000000ULL);
+        serve_activation(
+            activation, endpoint, authority, filesystem_root,
+            passwd_data, sizeof(passwd_data), (now_ms + 1U) * 1000000ULL);
         IpcMessage message;
         if (sys_ipc_poll(&message) == (uint64_t)-1) {
             sys_sleep(1);
             continue;
         }
-        // Authentication never accepts delegated handles. Closing unexpected
-        // transfers prevents an untrusted client from filling authd's table.
+        // Password authentication never accepts delegated handles. Closing
+        // unexpected transfers prevents an untrusted client from filling the
+        // service's table.
         if (message.handle != 0) sys_handle_close(message.handle);
         if (message.method != AUTH_LOGIN || message.buf_len < 3) {
             sys_ipc_reply((uint64_t)-1, 0);

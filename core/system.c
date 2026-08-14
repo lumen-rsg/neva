@@ -70,7 +70,8 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
         if (max_entries > 32) max_entries = 32;
         int count = 0;
         extern NevaThread* scheduler_get_thread(int idx);
-        for (int i = 0; i < 32 && (size_t)count < max_entries; i++) {
+        for (uint32_t i = 0;
+             i < NEVA_MAX_THREADS && (size_t)count < max_entries; i++) {
             NevaThread* t = scheduler_get_thread(i);
             if (!t) continue;
             if (!process_may_inspect(caller, t)) {

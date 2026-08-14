@@ -103,9 +103,9 @@ static int test_manifest_and_transaction(size_t size) {
     failed += expect(init_manifest_parse(g_bytes, size, &g_manifest)
                          == INIT_STATUS_OK,
                      "compiled manifest parses");
-    failed += expect(g_manifest.unit_count == 20 && g_manifest.edge_count == 87
-                         && g_manifest.capability_count == 39
-                         && g_manifest.fs_rule_count == 4,
+    failed += expect(g_manifest.unit_count == 20 && g_manifest.edge_count == 91
+                         && g_manifest.capability_count == 42
+                         && g_manifest.fs_rule_count == 9,
                      "manifest record counts");
 
     int compositor = init_manifest_find_unit(&g_manifest, "compositor.service");
@@ -173,7 +173,7 @@ static int test_manifest_and_transaction(size_t size) {
                          && transaction_level(&transaction, auth) == 5
                          && transaction_level(&transaction, compositor) == 2
                          && transaction_level(&transaction, tcpip) == 2
-                         && transaction_level(&transaction, shell) == 3
+                         && transaction_level(&transaction, shell) == 6
                          && transaction_level(&transaction, target) == 8,
                      "transaction readiness levels");
 
@@ -296,11 +296,11 @@ static int test_supervisor(void) {
                          first_generation, 10) == INIT_STATUS_OK,
                      "notify service reaches ready");
     failed += expect(supervisor.units[compositor].state == INIT_STATE_READY
-                         && supervisor.units[shell].state == INIT_STATE_READY
+                         && supervisor.units[shell].state == INIT_STATE_QUEUED
                          && supervisor.units[target].state == INIT_STATE_QUEUED
-                         && fake.start_calls[shell] == 1
+                         && fake.start_calls[shell] == 0
                          && supervisor.transaction_active,
-                     "compositor readiness advances shell");
+                     "session manager waits for auth and filesystem readiness");
     uint32_t tcpip_generation = supervisor.units[tcpip].generation;
     failed += expect(init_supervisor_notify_ready(
                          &supervisor, (uint16_t)tcpip,
@@ -362,6 +362,8 @@ static int test_supervisor(void) {
                          && fake.start_calls[block_client] == 1
                          && supervisor.units[vfs_client].state
                                 == INIT_STATE_READY
+                         && supervisor.units[shell].state == INIT_STATE_READY
+                         && fake.start_calls[shell] == 1
                          && supervisor.units[target].state == INIT_STATE_READY
                          && !supervisor.transaction_active,
                      "auth readiness completes dependent consumers");

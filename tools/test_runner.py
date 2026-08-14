@@ -83,7 +83,7 @@ def qemu_command(media_dir):
         '-device', 'virtio-blk-device,drive=hd2',
     ]
 
-PROMPT = b'# '
+PROMPT = b'1000$ '
 # TCG storage latency rises sharply with eight emulated CPUs. Keep the ordinary
 # bound tight while allowing the measured 1 MiB baseline to return its prompt.
 # Slow shared CI hosts can take just over two minutes for the uncached write.
@@ -339,6 +339,16 @@ BOOT_CHECKS = [
      'B6: provisioning uses only its manifest-derived account grant'),
     (b'B7_DRIVER_RESTART: reset/ring/consumer PASS',
      'B7: driver and consumer restart reconstruction'),
+    (b'B8_AUTH_CAPABILITY: autologin proof confined PASS',
+     'B8: authd accepted only the explicit session proof'),
+    (b'B8_FACTORY_SCOPE: non-root/owned-domain limits PASS',
+     'B8: user factory is non-root and domain-owned'),
+    (b'B8_SESSION_READY: uid-scoped manager/catalog PASS',
+     'B8: supervised user manager created the session'),
+    (b'B8_USER_CATALOG: own-only lookup/no manager authority PASS',
+     'B8: child sees only its UID catalog and no manager authority'),
+    (b'B8_SESSION_FILESYSTEM: passwd visible/shadow denied PASS',
+     'B8: user session cannot resolve authentication secrets'),
 ]
 
 if VM_FAILURE_TEST:
@@ -591,7 +601,13 @@ def run_tests():
     # Clean exit
     print("\n--- Cleanup ---")
     session.send('exit')
-    time.sleep(1)
+    if not session.read_until(b'B8_SESSION_TEARDOWN: capability/event cleanup PASS',
+                              timeout=30):
+        print("  [FAIL] B8 session teardown marker missing")
+        failed += 1
+    else:
+        print("  [PASS] B8 session teardown")
+        passed += 1
     session.kill()
 
     # Summary

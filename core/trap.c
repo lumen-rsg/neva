@@ -408,7 +408,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
             // Check if any thread is blocked CALLING to us (synchronous)
             NevaThread* sender = NULL;
-            for (int i = 0; i < 32; i++) {
+            for (uint32_t i = 0; i < NEVA_MAX_THREADS; i++) {
                 extern NevaThread* scheduler_get_thread(int idx);
                 NevaThread* t = scheduler_get_thread(i);
                 if (!t) continue;
@@ -424,7 +424,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             int async_slot_idx = -1;
             NevaThread* async_sender = NULL;
             if (!sender) {
-                for (int i = 0; i < 16 && !async_sender; i++) {
+                for (uint32_t i = 0; i < NEVA_MAX_THREADS && !async_sender;
+                     i++) {
                     NevaThread* t = scheduler_get_thread(i);
                     if (!t) continue;
                     for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {
@@ -1289,7 +1290,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
             // Check if any thread is blocked CALLING to us (synchronous)
             NevaThread* sender = NULL;
-            for (int i = 0; i < 32; i++) {
+            for (uint32_t i = 0; i < NEVA_MAX_THREADS; i++) {
                 extern NevaThread* scheduler_get_thread(int idx);
                 NevaThread* t = scheduler_get_thread(i);
                 if (!t) continue;
@@ -1305,7 +1306,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             int async_slot_idx = -1;
             NevaThread* async_sender = NULL;
             if (!sender) {
-                for (int i = 0; i < 16 && !async_sender; i++) {
+                for (uint32_t i = 0; i < NEVA_MAX_THREADS && !async_sender;
+                     i++) {
                     NevaThread* t = scheduler_get_thread(i);
                     if (!t) continue;
                     for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {

@@ -138,7 +138,8 @@ boot_bundle_fixture = custom_target(
             app_target_by_name['test_vm_failures'],
             app_target_by_name['named'], app_target_by_name['provisiond'],
             app_target_by_name['rescue'], app_target_by_name['shell'],
-            app_target_by_name['tcpipd'], app_target_by_name['netd']],
+            app_target_by_name['sessiond'], app_target_by_name['tcpipd'],
+            app_target_by_name['netd']],
     output: 'item-b-boot-bundle.bin',
     command: [
         python,
@@ -158,8 +159,9 @@ boot_bundle_fixture = custom_target(
         '--artifact', 'provisiond', 'executable', 'required,recovery', '@INPUT11@',
         '--artifact', 'rescue', 'executable', 'recovery', '@INPUT12@',
         '--artifact', 'shell', 'executable', 'required,recovery', '@INPUT13@',
-        '--artifact', 'tcpipd', 'executable', 'required,recovery', '@INPUT14@',
-        '--artifact', 'netd', 'executable', 'required,recovery', '@INPUT15@',
+        '--artifact', 'sessiond', 'executable', 'required,recovery', '@INPUT14@',
+        '--artifact', 'tcpipd', 'executable', 'required,recovery', '@INPUT15@',
+        '--artifact', 'netd', 'executable', 'required,recovery', '@INPUT16@',
     ],
     build_by_default: true,
 )
