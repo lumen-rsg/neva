@@ -1,6 +1,6 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C5 closed and C6a-C6b implemented as of
+Status: implementation active; C0-C5 closed and C6a-C6c implemented as of
 2026-08-14; C0-C5 foundation contracts frozen v1 on 2026-08-09 and C6
 pager/VMO contracts frozen v1 on 2026-08-14
 
@@ -563,9 +563,21 @@ retained service references. The warning-clean build and all 28 host tests pass.
 Canonical 1/4/8-vCPU QEMU suites pass 62/65/69 checks, including two consecutive
 clean 69-check SMP-8 runs.
 
+C6c implements `VMO_CREATE_PAGER` and the real `PagerFile` handoff. NevFS derives
+the create record from its stable volume/object/generation identity, rounds the
+authorized byte extent to the v1 page boundary, applies the read/execute ceiling,
+and transfers the resulting VMO capability to its consumer. EL1 validates the
+typed Pager authority, exact record, generation, stable identity, bounds, flags,
+and W^X before publication. The VMO retains its Pager independently of both
+handles; stale-generation and allocation failures restore the exact Pager
+reference baseline. Production EL0 checks query the transferred object and prove
+that object-backed `mmap` is still explicitly unsupported. The warning-clean
+build and all 28 host tests pass. Canonical 1/4/8-vCPU QEMU suites pass 63/66/70
+checks, including two consecutive clean 70-check SMP-8 runs.
+
 Frame grants, object-backed mapping, request delivery/coalescing and cancellation,
 pager-death propagation, wired bootstrap mappings, and the EL0 page cache remain
-C6 work. Syscalls 60-65 remain transactionally `NOT_SUPPORTED`.
+C6 work. Syscalls 61-65 remain transactionally `NOT_SUPPORTED`.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

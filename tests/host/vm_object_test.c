@@ -11,6 +11,16 @@ void kfree(void* pointer) {
     free(pointer);
 }
 
+NevaObject* object_acquire(NevaObject* object) {
+    if (object) object->ref_count++;
+    return object;
+}
+
+void object_release(NevaObject* object) {
+    if (!object || object->ref_count == 0) return;
+    object->ref_count--;
+}
+
 int copy_to_rpc(const NevaMessage* message, uintptr_t destination,
                 const void* source, size_t size) {
     (void)message;

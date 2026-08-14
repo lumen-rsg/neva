@@ -1,11 +1,17 @@
 #include "pager_object.h"
+#include "vm_object.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 
 static int port_destroyed;
+static int fail_next_allocation;
 
 void* kmalloc(size_t size) {
+    if (fail_next_allocation) {
+        fail_next_allocation = 0;
+        return NULL;
+    }
     return calloc(1, size);
 }
 
@@ -74,6 +80,8 @@ int main(void) {
     PagerObject* first = pager_object_create(&port, &domain, 7, 32);
     PagerObject* second = pager_object_create(&port, &domain, 7, 64);
     failed += expect(first != NULL && second != NULL, "pagers created");
+    if (first) object_acquire(&first->base); // Simulate Pager handle ownership.
+    if (second) object_acquire(&second->base);
     failed += expect(port.ref_count == 3 && domain.ref_count == 3,
                      "service authority retained");
     if (first && second) {
@@ -95,9 +103,81 @@ int main(void) {
                          "initial query state");
         failed += expect(first->service_port_generation == 7,
                          "service port generation captured");
+
+        NevaPagerVmObjectCreateV1 create = {
+            .magic = NEVA_PAGER_VMO_CREATE_MAGIC,
+            .version = NEVA_PAGER_ABI_VERSION,
+            .size = sizeof(create),
+            .flags = VM_OBJECT_FLAG_EXECUTABLE,
+            .max_prot = VM_PROT_READ | VM_PROT_EXEC,
+            .stable_filesystem_id = 0x101,
+            .stable_object_id = 0x202,
+            .object_generation = 3,
+            .size_bytes = 2 * USER_PAGE_SIZE,
+            .pager_offset = 4 * USER_PAGE_SIZE,
+            .expected_pager_generation = 1,
+        };
+        failed += expect(vm_object_validate_pager_create(&create)
+                         == NEVA_STATUS_OK, "pager VMO request valid");
+        NevaPagerVmObjectCreateV1 invalid = create;
+        invalid.size_bytes--;
+        failed += expect(vm_object_validate_pager_create(&invalid)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                         "unaligned pager VMO rejected");
+        invalid = create;
+        invalid.max_prot |= VM_PROT_WRITE;
+        failed += expect(vm_object_validate_pager_create(&invalid)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                         "writable executable VMO rejected");
+        invalid = create;
+        invalid.flags = 0;
+        failed += expect(vm_object_validate_pager_create(&invalid)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                         "execute flag mismatch rejected");
+
+        NevaStatus create_status = NEVA_STATUS_BAD_STATE;
+        VmObject* file = vm_object_create_pager(
+            first, &create, &create_status);
+        failed += expect(file != NULL && create_status == NEVA_STATUS_OK,
+                         "pager VMO created");
+        if (file) {
+            NevaVmObjectInfoV1 file_info = { 0 };
+            vm_object_get_info(file, &file_info);
+            failed += expect(file->pager == first && first->base.ref_count == 2,
+                             "pager VMO retains Pager");
+            failed += expect(file->stable_filesystem_id == 0x101
+                             && file->stable_object_id == 0x202
+                             && file->backing_generation == 3
+                             && file->pager_generation == 1
+                             && file->pager_offset == 4 * USER_PAGE_SIZE,
+                             "stable backing identity retained");
+            failed += expect(file_info.flags
+                                 == (VM_OBJECT_FLAG_PAGER_BACKED
+                                     | VM_OBJECT_FLAG_EXECUTABLE)
+                             && file_info.max_prot
+                                 == (VM_PROT_READ | VM_PROT_EXEC)
+                             && file_info.pager_id == first->pager_id,
+                             "pager VMO query state");
+            file->base.vtable->destroy(&file->base);
+        }
+        failed += expect(first->base.ref_count == 1,
+                         "pager VMO releases Pager");
+        fail_next_allocation = 1;
+        failed += expect(vm_object_create_pager(
+                             first, &create, &create_status) == NULL
+                         && create_status == NEVA_STATUS_NO_MEMORY
+                         && first->base.ref_count == 1,
+                         "pager VMO allocation failure rolls back");
+        invalid = create;
+        invalid.expected_pager_generation = 2;
+        failed += expect(vm_object_create_pager(
+                             first, &invalid, &create_status) == NULL
+                         && create_status == NEVA_STATUS_STALE
+                         && first->base.ref_count == 1,
+                         "stale Pager generation rolls back");
     }
-    if (first) first->base.vtable->destroy(&first->base);
-    if (second) second->base.vtable->destroy(&second->base);
+    if (first) object_release(&first->base);
+    if (second) object_release(&second->base);
     failed += expect(port.ref_count == 1 && domain.ref_count == 1
                      && port_destroyed == 0,
                      "pager teardown releases only retained references");

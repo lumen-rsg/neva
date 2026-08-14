@@ -283,9 +283,18 @@ static int test_pager(uint32_t namespace_handle) {
         opened.handle, PAGER_FILE_RPC_QUERY,
         (uint64_t)(uintptr_t)&pager_info, 0, 0, sizeof(pager_info),
         NEVA_DEADLINE_INFINITE).status : NEVA_STATUS_BAD_HANDLE;
-    NevaStatus deferred = opened.handle ? sys_service_call(
+    NevaServiceResult vmo = opened.handle ? sys_service_call(
         opened.handle, PAGER_FILE_RPC_CREATE_VM_OBJECT,
-        0, 0, 0, 0, NEVA_DEADLINE_INFINITE).status : NEVA_STATUS_BAD_HANDLE;
+        0, 0, 0, 0, NEVA_DEADLINE_INFINITE)
+        : (NevaServiceResult){ .status = NEVA_STATUS_BAD_HANDLE };
+    NevaVmObjectInfoV1 vmo_info = { 0 };
+    NevaStatus vmo_query = vmo.handle ? (NevaStatus)(int64_t)sys_rpc(
+        vmo.handle, VM_OBJECT_RPC_QUERY, (uint64_t)(uintptr_t)&vmo_info,
+        sizeof(vmo_info)) : NEVA_STATUS_BAD_HANDLE;
+    NevaStatus vmo_map = vmo.handle ? (NevaStatus)sys_mmap_raw(
+        NULL, USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_EXEC,
+        VM_MAP_PRIVATE | VM_MAP_INHERIT, vmo.handle, 0)
+        : NEVA_STATUS_BAD_HANDLE;
     NevaServiceResult snapshot = opened.handle ? sys_service_call(
         opened.handle, PAGER_FILE_RPC_CREATE_EXECUTABLE_SNAPSHOT,
         0, 0, 0, 0, NEVA_DEADLINE_INFINITE)
@@ -297,6 +306,7 @@ static int test_pager(uint32_t namespace_handle) {
     }
     int child_status = child > 0 ? sys_wait((uint32_t)child) : -1;
     if (snapshot.handle) (void)sys_handle_close(snapshot.handle);
+    if (vmo.handle) (void)sys_handle_close(vmo.handle);
     if (opened.handle) (void)sys_handle_close(opened.handle);
     if (file) (void)sys_handle_close(file);
     return status == NEVA_STATUS_OK && length == 4
@@ -307,7 +317,18 @@ static int test_pager(uint32_t namespace_handle) {
             && opened.status == NEVA_STATUS_OK
             && queried == NEVA_STATUS_OK
             && (pager_info.maximum_protection & NEVA_PAGER_FLAG_EXECUTE) != 0
-            && deferred == NEVA_STATUS_NOT_SUPPORTED
+            && vmo.status == NEVA_STATUS_OK && vmo.handle != 0
+            && vmo_query == NEVA_STATUS_OK
+            && vmo_info.magic == NEVA_VM_OBJECT_INFO_MAGIC
+            && vmo_info.flags
+                   == (VM_OBJECT_FLAG_PAGER_BACKED
+                       | VM_OBJECT_FLAG_EXECUTABLE)
+            && vmo_info.max_prot == (VM_PROT_READ | VM_PROT_EXEC)
+            && vmo_info.object_id != 0 && vmo_info.generation == 1
+            && vmo_info.size_bytes >= pager_info.byte_size
+            && (vmo_info.size_bytes & (USER_PAGE_SIZE - 1U)) == 0
+            && vmo_info.resident_pages == 0 && vmo_info.pager_id != 0
+            && vmo_map == NEVA_STATUS_NOT_SUPPORTED
             && snapshot.status == NEVA_STATUS_OK && child_status == 0
         ? 0 : -1;
 }
@@ -505,6 +526,7 @@ void main(void) {
         sys_exit(1);
     }
     neva_println("B5_PAGER: executable capability/PagerFile PASS");
+    neva_println("C6_PAGER_VMO: stable identity/protection PASS");
     neva_println("B6_REMOTE_EXEC: PagerFile snapshot to SYS_EXEC PASS");
     if (test_unit_boundaries() < 0) {
         neva_println("B6_UNIT_BOUNDARIES: FAIL");

@@ -2,6 +2,8 @@
 
 #include <stddef.h>
 
+#include "handle.h"
+#include "pager_object.h"
 #include "user_access.h"
 
 extern void* kmalloc(size_t size);
@@ -11,7 +13,46 @@ static SpinLock g_vm_object_identity_lock = { 0 };
 static uint64_t g_next_vm_object_id = 1;
 
 static void vm_object_destroy(NevaObject* base) {
-    kfree(base);
+    VmObject* object = (VmObject*)base;
+    object_release(object->pager ? &object->pager->base : NULL);
+    kfree(object);
+}
+
+NevaStatus vm_object_validate_pager_create(
+        const NevaPagerVmObjectCreateV1* request) {
+    if (!request || request->magic != NEVA_PAGER_VMO_CREATE_MAGIC
+        || request->version != NEVA_PAGER_ABI_VERSION
+        || request->size != sizeof(*request)
+        || request->reserved0 != 0 || request->reserved1 != 0
+        || (request->flags
+            & ~(VM_OBJECT_FLAG_RESIZABLE | VM_OBJECT_FLAG_EXECUTABLE)) != 0
+        || request->stable_filesystem_id == 0
+        || request->stable_object_id == 0
+        || request->object_generation == 0
+        || request->expected_pager_generation == 0
+        || request->size_bytes == 0
+        || request->size_bytes > NEVA_VMO_MAX_SIZE
+        || (request->size_bytes & (USER_PAGE_SIZE - 1U)) != 0
+        || (request->pager_offset & (USER_PAGE_SIZE - 1U)) != 0
+        || request->pager_offset > UINT64_MAX - request->size_bytes) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint32_t protection = request->max_prot;
+    if ((protection & ~VM_PROT_MASK) != 0
+        || (protection & VM_PROT_READ) == 0
+        || ((protection & VM_PROT_WRITE) != 0
+            && (protection & VM_PROT_READ) == 0)
+        || ((protection & VM_PROT_EXEC) != 0
+            && (protection & VM_PROT_READ) == 0)) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if ((protection & (VM_PROT_WRITE | VM_PROT_EXEC))
+            == (VM_PROT_WRITE | VM_PROT_EXEC)
+        || ((request->flags & VM_OBJECT_FLAG_EXECUTABLE) != 0)
+            != ((protection & VM_PROT_EXEC) != 0)) {
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+    return NEVA_STATUS_OK;
 }
 
 void vm_object_get_info(const VmObject* object, NevaVmObjectInfoV1* info) {
@@ -96,7 +137,69 @@ VmObject* vm_object_create_anonymous(uint64_t size_bytes,
     object->object_id = object_id;
     object->generation = 1;
     object->size_bytes = size_bytes;
+    object->pager = NULL;
     object->max_prot = max_prot;
     object->flags = VM_OBJECT_FLAG_ANONYMOUS | flags;
+    return object;
+}
+
+VmObject* vm_object_create_pager(
+        PagerObject* pager, const NevaPagerVmObjectCreateV1* request,
+        NevaStatus* status_out) {
+    NevaStatus status = vm_object_validate_pager_create(request);
+    if (status != NEVA_STATUS_OK || !pager) {
+        if (status_out) {
+            *status_out = pager ? status : NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        return NULL;
+    }
+    VmObject* object = (VmObject*)kmalloc(sizeof(VmObject));
+    if (!object) {
+        if (status_out) *status_out = NEVA_STATUS_NO_MEMORY;
+        return NULL;
+    }
+    PagerObject* retained = (PagerObject*)object_acquire(&pager->base);
+    uint64_t pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
+    uint64_t pager_id = pager->pager_id;
+    if (pager->generation != request->expected_pager_generation) {
+        status = NEVA_STATUS_STALE;
+    }
+    spinlock_release(&pager->lock);
+    spinlock_irq_restore(pager_irq_state);
+    if (status != NEVA_STATUS_OK) {
+        object_release(&retained->base);
+        kfree(object);
+        if (status_out) *status_out = status;
+        return NULL;
+    }
+
+    uint64_t identity_irq_state = spinlock_acquire_irqsave(
+        &g_vm_object_identity_lock);
+    uint64_t object_id = g_next_vm_object_id;
+    if (g_next_vm_object_id != 0) g_next_vm_object_id++;
+    spinlock_release(&g_vm_object_identity_lock);
+    spinlock_irq_restore(identity_irq_state);
+    if (object_id == 0) {
+        object_release(&retained->base);
+        kfree(object);
+        if (status_out) *status_out = NEVA_STATUS_LIMIT_REACHED;
+        return NULL;
+    }
+
+    object_init_typed(&object->base, &vm_object_vtable,
+                      NEVA_OBJECT_VM_OBJECT);
+    object->object_id = object_id;
+    object->generation = 1;
+    object->size_bytes = request->size_bytes;
+    object->pager_id = pager_id;
+    object->pager_generation = request->expected_pager_generation;
+    object->stable_filesystem_id = request->stable_filesystem_id;
+    object->stable_object_id = request->stable_object_id;
+    object->backing_generation = request->object_generation;
+    object->pager_offset = request->pager_offset;
+    object->pager = retained;
+    object->max_prot = (VmProt)request->max_prot;
+    object->flags = VM_OBJECT_FLAG_PAGER_BACKED | request->flags;
+    if (status_out) *status_out = NEVA_STATUS_OK;
     return object;
 }

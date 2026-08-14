@@ -72,6 +72,7 @@ typedef struct {
     uint32_t queue;
     uint32_t ring_handle;
     uint32_t data_handle;
+    uint32_t pager;
     NevaBlockRingHeaderV1* ring;
     uint8_t* data;
     uint64_t volume_id;
@@ -116,7 +117,7 @@ static uint32_t startup_handle(const char* name, uint32_t type) {
     return record.handle;
 }
 
-static int verify_pager_administration(uint32_t port) {
+static int initialize_pager_administration(FsdState* state, uint32_t port) {
     if (sys_pager_create(port, 0, 0) != NEVA_STATUS_INVALID_ARGUMENT
         || sys_pager_create(port, NEVA_PAGER_MAX_CACHE_PAGES + 1U, 0)
                != NEVA_STATUS_INVALID_ARGUMENT
@@ -149,11 +150,25 @@ static int verify_pager_administration(uint32_t port) {
                  pager, PAGER_RPC_QUERY, (uint64_t)(uintptr_t)&info,
                  sizeof(info) - 1U) != NEVA_STATUS_INVALID_ARGUMENT) stage = 5;
     else if (transfer_attempt.status != NEVA_STATUS_BAD_HANDLE) stage = 6;
+    NevaPagerVmObjectCreateV1 invalid = { 0 };
+    if (stage == 0
+        && (sys_vmo_create_pager(port, &invalid, sizeof(invalid))
+                != NEVA_STATUS_BAD_HANDLE
+            || sys_vmo_create_pager(pager, &invalid, sizeof(invalid))
+                != NEVA_STATUS_INVALID_ARGUMENT
+            || sys_vmo_create_pager(pager, &invalid, sizeof(invalid) - 1U)
+                != NEVA_STATUS_INVALID_ARGUMENT
+            || sys_vmo_create_pager(
+                   pager, (const NevaPagerVmObjectCreateV1*)(uintptr_t)1,
+                   sizeof(invalid)) != NEVA_STATUS_FAULT)) {
+        stage = 7;
+    }
     if (stage != 0) {
         (void)sys_handle_close(pager);
         return stage;
     }
-    return sys_handle_close(pager) == NEVA_STATUS_OK ? 0 : 3;
+    state->pager = pager;
+    return 0;
 }
 
 static int notify_ready(void) {
@@ -1433,6 +1448,36 @@ static NevaStatus serve_pager(FsdState* state, uint32_t port,
         };
         return NEVA_STATUS_OK;
     }
+    if (call->method == PAGER_FILE_RPC_CREATE_VM_OBJECT
+        && call->payload_length == 0 && state->pager != 0) {
+        uint64_t byte_size = state->nodes[5].size;
+        if (byte_size == 0 || byte_size > NEVA_VMO_MAX_SIZE
+            || byte_size > UINT64_MAX - (USER_PAGE_SIZE - 1U)) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        uint64_t rounded_size = (byte_size + USER_PAGE_SIZE - 1U)
+            & ~(uint64_t)(USER_PAGE_SIZE - 1U);
+        NevaPagerVmObjectCreateV1 request = {
+            .magic = NEVA_PAGER_VMO_CREATE_MAGIC,
+            .version = NEVA_PAGER_ABI_VERSION,
+            .size = sizeof(request),
+            .flags = VM_OBJECT_FLAG_EXECUTABLE,
+            .max_prot = VM_PROT_READ | VM_PROT_EXEC,
+            .stable_filesystem_id = state->volume_id,
+            .stable_object_id = state->provider_id
+                + FSD_FILE_OBJECT_OFFSET + 5U,
+            .object_generation = state->nodes[5].generation,
+            .size_bytes = rounded_size,
+            .expected_pager_generation = 1,
+        };
+        int64_t created = sys_vmo_create_pager(
+            state->pager, &request, sizeof(request));
+        if (created <= 0 || created > UINT32_MAX) {
+            return (NevaStatus)created;
+        }
+        *reply_handle = (uint32_t)created;
+        return NEVA_STATUS_OK;
+    }
     if (call->method == PAGER_FILE_RPC_CREATE_EXECUTABLE_SNAPSHOT
         && call->payload_length == 0) {
         uint64_t byte_size = state->nodes[5].size;
@@ -1539,7 +1584,7 @@ void main(int argc, char* argv[]) {
         neva_println("B5_FSD: FAIL activation");
         sys_exit(1);
     }
-    int pager_test = verify_pager_administration(port);
+    int pager_test = initialize_pager_administration(&state, port);
     if (pager_test != 0) {
         neva_print("C6_PAGER_TEST: FAIL stage=");
         neva_print_int((uint64_t)pager_test);
@@ -1565,10 +1610,10 @@ void main(int argc, char* argv[]) {
         } else {
             status = NEVA_STATUS_BAD_HANDLE;
         }
-        if (sys_service_reply(binding, call.invocation,
-                              (uint64_t)(int64_t)status, reply_handle)
-            != NEVA_STATUS_OK && reply_handle) {
-            (void)sys_handle_close(reply_handle);
-        }
+        (void)sys_service_reply(binding, call.invocation,
+                                (uint64_t)(int64_t)status, reply_handle);
+        // Successful reply transfer already consumed this token; closing the
+        // stale token is harmless and also covers a failed receiver admission.
+        if (reply_handle) (void)sys_handle_close(reply_handle);
     }
 }

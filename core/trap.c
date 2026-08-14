@@ -1841,6 +1841,58 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
+        case SYS_VMO_CREATE_PAGER: {
+            if (frame->x[0] > UINT32_MAX) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+                break;
+            }
+            if (frame->x[2] != sizeof(NevaPagerVmObjectCreateV1)
+                || frame->x[3] != 0) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+                break;
+            }
+            NevaThread* current = scheduler_current_thread();
+            NevaObject* base = process_handle_acquire_typed(
+                current, (neva_handle_t)frame->x[0], HANDLE_RIGHT_ADMIN,
+                NEVA_OBJECT_PAGER, NULL);
+            if (!base) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+                break;
+            }
+            NevaPagerVmObjectCreateV1 request;
+            if (copy_from_user(current->address_space, &request,
+                               (uintptr_t)frame->x[1], sizeof(request)) < 0) {
+                object_release(base);
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+                break;
+            }
+            NevaStatus status = NEVA_STATUS_OK;
+            VmObject* object = vm_object_create_pager(
+                (PagerObject*)base, &request, &status);
+            object_release(base);
+            if (!object) {
+                frame->x[0] = (uint64_t)(int64_t)status;
+                break;
+            }
+            uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC
+                | HANDLE_RIGHT_TRANSFER | HANDLE_RIGHT_INSPECT;
+            if ((object->max_prot & VM_PROT_WRITE) != 0) {
+                rights |= HANDLE_RIGHT_WRITE;
+            }
+            if ((object->max_prot & VM_PROT_EXEC) != 0) {
+                rights |= HANDLE_RIGHT_EXECUTE_MAP;
+            }
+            neva_handle_t handle = process_handle_register(
+                current, &object->base, rights);
+            if (handle == NEVA_INVALID_HANDLE) {
+                object->base.vtable->destroy(&object->base);
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+                break;
+            }
+            frame->x[0] = handle;
+            break;
+        }
+
         case SYS_SERVICE_CALL:
             if (service_syscall_call(frame, scheduler_current_thread(), 0, 0)) {
                 return scheduler_switch((uint64_t)frame);

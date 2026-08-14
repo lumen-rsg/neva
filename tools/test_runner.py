@@ -318,6 +318,8 @@ BOOT_CHECKS = [
      'B5: executable capability and PagerFile entry'),
     (b'C6_PAGER_TEST: PASS',
      'C6b: service-bound nontransferable Pager administration'),
+    (b'C6_PAGER_VMO: stable identity/protection PASS',
+     'C6c: PagerFile created and transferred a pager-backed VMO'),
     (b'B5_MUTATION: create/write/rename/link/unlink PASS',
      'B5: writable provider mutation transaction'),
     (b'B5_MUTATION_FAILURE: conflict rollback PASS',

@@ -6,7 +6,7 @@
 #include "pager.h"
 #include "spinlock.h"
 
-typedef struct {
+typedef struct PagerObject {
     NevaObject base;
     SpinLock lock;
     NevaObject* service_port;

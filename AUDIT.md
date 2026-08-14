@@ -970,6 +970,20 @@ Progress:
   The warning-clean build and all 28 host tests pass. Canonical QEMU regression
   passes 62/65/69 checks at 1/4/8 vCPUs plus a second consecutive clean 69-check
   SMP-8 run.
+- C6c implements `VMO_CREATE_PAGER` and the production `PagerFile` handoff.
+  The provider, not the consumer, constructs the versioned create record from
+  stable filesystem/object/generation identity and its immutable protection
+  ceiling. EL1 validates typed Pager authority, pager generation, page-aligned
+  bounds, flags, stable identity, and W^X before publishing a typed VMO; the VMO
+  retains its Pager independently of both handles. Host tests cover malformed,
+  stale, W+X, allocation-failure, identity, and reference rollback paths. The
+  real NevFS service transfers a read/execute VMO to its consumer, which verifies
+  its query fields and the still-explicit object-backed `mmap` refusal. Frame
+  grants, request delivery/coalescing/cancellation, pager-death propagation,
+  wired bootstrap mappings, and the EL0 page cache remain open C6 scope;
+  syscalls 61-65 still return `NOT_SUPPORTED`. The warning-clean build and all
+  28 host tests pass. Canonical QEMU regression passes 63/66/70 checks at
+  1/4/8 vCPUs plus a second consecutive clean 70-check SMP-8 run.
 
 ## Observed verification baseline
 

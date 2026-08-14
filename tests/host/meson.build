@@ -129,6 +129,7 @@ pager_object_test = executable(
     'pager_object_test',
     files(
         '../../core/pager_object.c',
+        '../../core/vm_object.c',
         '../../core/spinlock.c',
         'pager_object_test.c',
     ),

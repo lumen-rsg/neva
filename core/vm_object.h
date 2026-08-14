@@ -6,6 +6,8 @@
 #include "pager.h"
 #include "spinlock.h"
 
+struct PagerObject;
+
 typedef struct {
     NevaObject base;
     SpinLock lock;
@@ -14,6 +16,12 @@ typedef struct {
     uint64_t size_bytes;
     uint64_t resident_pages;
     uint64_t pager_id;
+    uint64_t pager_generation;
+    uint64_t stable_filesystem_id;
+    uint64_t stable_object_id;
+    uint64_t backing_generation;
+    uint64_t pager_offset;
+    struct PagerObject* pager;
     VmProt max_prot;
     uint32_t flags;
 } VmObject;
@@ -22,4 +30,10 @@ NevaStatus vm_object_validate_anonymous(uint64_t size_bytes,
                                         VmProt max_prot, uint32_t flags);
 VmObject* vm_object_create_anonymous(uint64_t size_bytes,
                                      VmProt max_prot, uint32_t flags);
+NevaStatus vm_object_validate_pager_create(
+    const NevaPagerVmObjectCreateV1* request);
+VmObject* vm_object_create_pager(
+    struct PagerObject* pager,
+    const NevaPagerVmObjectCreateV1* request,
+    NevaStatus* status_out);
 void vm_object_get_info(const VmObject* object, NevaVmObjectInfoV1* info);

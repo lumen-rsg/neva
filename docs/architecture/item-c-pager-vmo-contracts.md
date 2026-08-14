@@ -56,9 +56,10 @@ permitted.
 Unimplemented calls return `NOT_SUPPORTED`. They must not partially allocate,
 enqueue a request, change a generation, or fall back to eager I/O. C6a implements
 syscall 58 and `VmObject.QUERY`; C6b implements syscall 59 and `Pager.QUERY` with
-an immutable service-domain, service-port, and port-generation binding. Syscalls
-60-65 remain at the explicit boundary until the pager request state machine is
-present.
+an immutable service-domain, service-port, and port-generation binding. Syscall
+60 is implemented by C6c with `NEVA_PAGER_VMO_CREATE_MAGIC` (`"VMC1"`) as the
+create-record discriminator. Syscalls 61-65 remain at the explicit boundary
+until the pager request state machine is present.
 
 The register ABI is:
 
@@ -224,8 +225,9 @@ released exactly once on every success, cancellation, death, and OOM path.
 ## Acceptance
 
 C6 is complete only when the production behavior and verification gate in the
-Item C plan pass. The C6a-C6b foundation proves only ABI layout, typed VMO/Pager
+Item C plan pass. The C6a-C6c foundation proves only ABI layout, typed VMO/Pager
 lifecycle, immutable query fields, active service-domain binding, nontransferable
-Pager authority, invalid-input rejection, explicit object-backed `mmap` refusal,
-and clean handle teardown. It is not evidence for pager delivery, frame grants,
-page-cache coherence, filesystem I/O, cancellation, or demand paging.
+Pager authority, provider-derived stable VMO identity/protection, invalid-input
+rejection, explicit object-backed `mmap` refusal, and clean handle teardown. It
+is not evidence for pager delivery, frame grants, page-cache coherence,
+filesystem I/O, cancellation, or demand paging.
