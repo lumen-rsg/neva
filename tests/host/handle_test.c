@@ -5,6 +5,14 @@
 #include "service.h"
 #include "vm_object.h"
 
+int pmm_frame_acquire(uintptr_t physical_address) {
+    return physical_address != 0 ? 0 : -1;
+}
+
+int pmm_frame_release(uintptr_t physical_address) {
+    return physical_address != 0 ? 0 : -1;
+}
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,7 +60,7 @@ void* kmalloc(size_t size) {
         g_fail_allocation = 0;
         return NULL;
     }
-    return malloc(size);
+    return calloc(1, size);
 }
 
 void kfree(void* pointer) {

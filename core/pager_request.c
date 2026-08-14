@@ -5,6 +5,7 @@
 #include "frame_grant.h"
 #include "handle.h"
 #include "pager_object.h"
+#include "pmm.h"
 #include "service_runtime.h"
 #include "thread.h"
 #include "vm.h"
@@ -252,7 +253,8 @@ NevaStatus pager_request_begin(PagerObject* pager, VmObject* object,
         if (limit > PAGER_REQUEST_MAX_IN_FLIGHT) {
             limit = PAGER_REQUEST_MAX_IN_FLIGHT;
         }
-        if (pager->in_flight_requests >= limit) {
+        if (pager->resident_pages >= limit
+            || pager->in_flight_requests >= limit - pager->resident_pages) {
             status = NEVA_STATUS_QUOTA_EXCEEDED;
         } else {
             candidate->object_id = object->object_id;
@@ -492,6 +494,202 @@ static NevaStatus finish_termination(PagerObject* pager,
     spinlock_release(&pager->lock);
     spinlock_irq_restore(pager_irq_state);
     if (removed) release_request(request);
+    return status;
+}
+
+static uint64_t supplied_pte_flags(const VmArea* area) {
+    if (!area) return 0;
+    if ((area->prot & VM_PROT_EXEC) != 0) {
+        return PTE_USER_VM_OBJECT_RX;
+    }
+    return PTE_USER_VM_OBJECT_RO;
+}
+
+static int supply_waiter_matches(const PagerRequestWaiter* waiter,
+                                 const PagerRequestRecord* request,
+                                 const VmArea* area) {
+    if (!waiter || !request || !area || !waiter->linked
+        || waiter->request != request || area->kind != VM_AREA_VM_OBJECT
+        || area->object != request->object
+        || waiter->virtual_page < area->start
+        || waiter->virtual_page >= area->end
+        || (area->prot & VM_PROT_READ) == 0) {
+        return 0;
+    }
+    if (waiter->access == PAGER_ACCESS_WRITE
+        && (area->prot & VM_PROT_WRITE) == 0) {
+        return 0;
+    }
+    if (waiter->access == PAGER_ACCESS_EXECUTE
+        && (area->prot & VM_PROT_EXEC) == 0) {
+        return 0;
+    }
+    uint64_t delta = waiter->virtual_page - area->start;
+    return delta <= UINT64_MAX - area->backing_offset
+        && waiter->object_generation == request->object_generation
+        && waiter->page_index == request->page_index
+        && (area->backing_offset + delta) / USER_PAGE_SIZE
+               == request->page_index;
+}
+
+static void supply_waiters_release(PagerRequestWaiter** waiters,
+                                   uint32_t waiter_count) {
+    for (uint32_t index = 0; index < waiter_count; index++) {
+        pager_request_waiter_unpin(waiters[index]);
+    }
+}
+
+static void supply_mappings_rollback(PagerRequestWaiter** mapped,
+                                     uint32_t mapped_count) {
+    while (mapped_count > 0) {
+        PagerRequestWaiter* waiter = mapped[--mapped_count];
+        AddressSpace* as = waiter->address_space;
+        uint64_t vm_irq_state = vm_address_lock(&as->vm);
+        (void)mmu_unmap_page(as, waiter->virtual_page);
+        mmu_prune_empty_user_tables(
+            as, waiter->virtual_page,
+            waiter->virtual_page + USER_PAGE_SIZE);
+        vm_address_unlock(&as->vm, vm_irq_state);
+    }
+}
+
+NevaStatus pager_request_complete_supply(
+        PagerObject* pager, uint64_t cookie, FrameGrant* supplied_grant,
+        uint64_t valid_bytes, NevaThread* mapped_thread) {
+    if (!pager || cookie == 0 || !supplied_grant || !mapped_thread
+        || valid_bytes > USER_PAGE_SIZE) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    VmObjectResidentPage* resident = (VmObjectResidentPage*)kmalloc(
+        sizeof(*resident));
+    if (!resident) return NEVA_STATUS_NO_MEMORY;
+
+    PagerRequestWaiter* waiters[PAGER_REQUEST_MAX_WAITERS] = { 0 };
+    PagerRequestWaiter* mapped[PAGER_REQUEST_MAX_WAITERS] = { 0 };
+    uint32_t waiter_count = 0;
+    uint64_t pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
+    PagerRequestRecord* request = find_cookie_locked(pager, cookie);
+    NevaStatus status = NEVA_STATUS_OK;
+    if (!request || request->state != PAGER_REQUEST_STATE_ACTIVE) {
+        status = NEVA_STATUS_STALE;
+    } else if (request->grant != supplied_grant
+               || supplied_grant->pager != pager
+               || supplied_grant->vm_object != request->object) {
+        status = NEVA_STATUS_BAD_HANDLE;
+    } else if (request->object_generation != request->object->generation
+               || supplied_grant->object_generation
+                      != request->object_generation
+               || supplied_grant->page_index != request->page_index) {
+        status = NEVA_STATUS_STALE;
+    } else if (valid_bytes != USER_PAGE_SIZE
+               && request->page_index + 1U
+                      != request->object->size_bytes / USER_PAGE_SIZE) {
+        status = NEVA_STATUS_IO;
+    } else {
+        for (PagerRequestWaiter* waiter = request->wait_head;
+             waiter; waiter = waiter->next) {
+            if (waiter_count >= PAGER_REQUEST_MAX_WAITERS
+                || pager_request_waiter_pin(waiter) != NEVA_STATUS_OK) {
+                status = NEVA_STATUS_LIMIT_REACHED;
+                break;
+            }
+            waiters[waiter_count++] = waiter;
+        }
+    }
+    if (status == NEVA_STATUS_OK) request->state = PAGER_REQUEST_STATE_TERMINATING;
+    spinlock_release(&pager->lock);
+    spinlock_irq_restore(pager_irq_state);
+    if (status != NEVA_STATUS_OK) {
+        supply_waiters_release(waiters, waiter_count);
+        kfree(resident);
+        return status;
+    }
+
+    (void)service_port_cancel_pager_fault(pager->service_port, cookie);
+    uintptr_t physical_address = 0;
+    status = frame_grant_take_frame(
+        supplied_grant, mapped_thread, &physical_address);
+    if (status != NEVA_STATUS_OK) {
+        pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
+        if (find_cookie_locked(pager, cookie) == request
+            && request->state == PAGER_REQUEST_STATE_TERMINATING) {
+            request->state = PAGER_REQUEST_STATE_ACTIVE;
+        }
+        spinlock_release(&pager->lock);
+        spinlock_irq_restore(pager_irq_state);
+        supply_waiters_release(waiters, waiter_count);
+        kfree(resident);
+        return status;
+    }
+    uint8_t* bytes = (uint8_t*)physical_address;
+    for (uint64_t offset = valid_bytes; offset < USER_PAGE_SIZE; offset++) {
+        bytes[offset] = 0;
+    }
+
+    uint32_t mapped_count = 0;
+    for (uint32_t index = 0; index < waiter_count; index++) {
+        PagerRequestWaiter* waiter = waiters[index];
+        pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
+        int active = find_cookie_locked(pager, cookie) == request
+            && request->state == PAGER_REQUEST_STATE_TERMINATING
+            && waiter->linked;
+        if (active) {
+            AddressSpace* as = waiter->address_space;
+            uint64_t vm_irq_state = vm_address_lock(&as->vm);
+            const VmArea* area = vm_area_find(
+                &as->vm.areas, waiter->virtual_page);
+            if (supply_waiter_matches(waiter, request, area)
+                && mmu_get_physical(as, waiter->virtual_page) == 0
+                && vm_retained_find(&as->vm, waiter->virtual_page) == 0) {
+                if (mmu_prepare_user_tables(
+                        as, waiter->virtual_page,
+                        waiter->virtual_page + USER_PAGE_SIZE) < 0
+                    || mmu_map_page(
+                           as, waiter->virtual_page, physical_address,
+                           supplied_pte_flags(area)) < 0) {
+                    status = NEVA_STATUS_NO_MEMORY;
+                } else {
+                    mapped[mapped_count++] = waiter;
+                }
+            }
+            vm_address_unlock(&as->vm, vm_irq_state);
+        }
+        spinlock_release(&pager->lock);
+        spinlock_irq_restore(pager_irq_state);
+        if (status != NEVA_STATUS_OK) break;
+    }
+
+    if (status == NEVA_STATUS_OK) {
+        resident->physical_address = physical_address;
+        resident->object_generation = request->object_generation;
+        resident->page_index = request->page_index;
+        status = vm_object_resident_commit_owned(request->object, resident);
+    }
+    if (status != NEVA_STATUS_OK) {
+        supply_mappings_rollback(mapped, mapped_count);
+        (void)pmm_frame_release(physical_address);
+        kfree(resident);
+    }
+
+    PagerRequestRecord* release = NULL;
+    pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
+    if (find_cookie_locked(pager, cookie) != request
+        || request->state != PAGER_REQUEST_STATE_TERMINATING) {
+        status = NEVA_STATUS_STALE;
+    } else {
+        request->state = PAGER_REQUEST_STATE_TERMINAL;
+        request->terminal_status = status;
+        if (pager->in_flight_requests > 0) pager->in_flight_requests--;
+        if (request->snapshot_refs == 0
+            && detach_request_locked(pager, request)) {
+            release = request;
+        }
+    }
+    spinlock_release(&pager->lock);
+    spinlock_irq_restore(pager_irq_state);
+    if (release) release_request(release);
+    drain_terminal_waiters(pager, cookie);
+    supply_waiters_release(waiters, waiter_count);
     return status;
 }
 

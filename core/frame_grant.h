@@ -24,6 +24,7 @@ typedef struct FrameGrant {
     uint32_t mapped_process_id;
     int32_t terminal_status;
     uint8_t terminal;
+    uint8_t preserve_terminal_frame;
 } FrameGrant;
 
 FrameGrant* frame_grant_create(struct PagerObject* pager,
@@ -38,6 +39,10 @@ NevaStatus frame_grant_unmap(FrameGrant* grant, struct NevaThread* thread);
 NevaStatus frame_grant_revoke(FrameGrant* grant,
                               struct NevaThread* mapped_thread,
                               NevaStatus terminal_status);
+// On success, transfers the grant's original frame owner to the caller.
+NevaStatus frame_grant_take_frame(FrameGrant* grant,
+                                  struct NevaThread* mapped_thread,
+                                  uintptr_t* physical_address_out);
 int frame_grant_is_terminal(FrameGrant* grant);
 uint32_t frame_grant_mapped_process_id(FrameGrant* grant);
 void frame_grant_unmap_all(struct NevaThread* thread);

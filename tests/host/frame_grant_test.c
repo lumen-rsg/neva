@@ -292,7 +292,9 @@ int mmu_map_page(AddressSpace* address_space, uintptr_t virtual,
         return -1;
     }
     if (mapped_address != 0 || physical != (uintptr_t)fake_frame
-        || flags != PTE_USER_VM_OBJECT_RW) {
+        || (flags != PTE_USER_VM_OBJECT_RW
+            && flags != PTE_USER_VM_OBJECT_RO
+            && flags != PTE_USER_VM_OBJECT_RX)) {
         return -1;
     }
     if (vm_quota_resident_acquire(&address_space->vm) != NEVA_STATUS_OK) {
@@ -317,6 +319,16 @@ uintptr_t mmu_unmap_page(AddressSpace* address_space, uintptr_t virtual) {
     return physical;
 }
 
+uintptr_t mmu_get_physical(AddressSpace* address_space, uintptr_t virtual) {
+    (void)address_space;
+    return virtual == mapped_address ? mapped_physical : 0;
+}
+
+int mmu_prepare_user_tables(AddressSpace* address_space, uintptr_t start,
+                            uintptr_t end) {
+    return address_space && start < end ? 0 : -1;
+}
+
 void mmu_prune_empty_user_tables(AddressSpace* address_space,
                                  uintptr_t start, uintptr_t end) {
     (void)address_space;
@@ -326,6 +338,10 @@ void mmu_prune_empty_user_tables(AddressSpace* address_space,
 
 static void fake_destroy(NevaObject* object) {
     (void)object;
+}
+
+static void fake_backing_destroy(VmAreaBacking* backing) {
+    (void)backing;
 }
 
 static const INevaObjectVTable fake_vtable = {
@@ -1089,7 +1105,121 @@ int main(void) {
     failed += expect(pager->requests == NULL,
                      "explicit failure releases terminal request metadata");
 
+    first_fault_thread.signals.pending = 0;
+    first_fault_thread.signals.synchronous = 0;
+    VmAreaBacking supplied_backing;
+    vm_area_backing_init(
+        &supplied_backing, object, fake_backing_destroy);
+    VmAreaSpec supplied_area = {
+        .start = USER_MMAP_BASE,
+        .end = USER_MMAP_BASE + USER_PAGE_SIZE,
+        .prot = VM_PROT_READ,
+        .max_prot = VM_PROT_READ,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
+        .kind = VM_AREA_VM_OBJECT,
+        .object = object,
+        .accounting = &supplied_backing,
+        .backing_offset = USER_PAGE_SIZE,
+    };
+    failed += expect(vm_area_insert(
+                         &first_fault_space.vm.areas, &supplied_area)
+                         == NEVA_STATUS_OK,
+                     "supply waiter owns an exact object-backed VMA");
+
+    PagerRequestSnapshot supply_rollback = { 0 };
+    PagerRequestWaiter* supply_rollback_waiter = NULL;
+    failed += expect(pager_request_begin(
+                         pager, object, 1, PAGER_ACCESS_READ,
+                         &supply_rollback) == NEVA_STATUS_OK
+                     && pager_request_waiter_enqueue_blocked(
+                            &supply_rollback, &first_fault_thread,
+                            &first_fault_space, USER_MMAP_BASE,
+                            PAGER_ACCESS_READ, &supply_rollback_waiter)
+                            == NEVA_STATUS_OK
+                     && pager_request_publish(&supply_rollback)
+                            == NEVA_STATUS_OK,
+                     "supply rollback request reaches pager delivery");
+    complete_pager_delivery(NEVA_STATUS_OK, &pager_thread);
+    mapping = frame_grant_map(supply_rollback.grant, &pager_thread);
+    failed += expect(mapping >= (int64_t)USER_MMAP_BASE,
+                     "rollback grant maps for pager fill");
+    fail_next_map = 1;
+    status = pager_request_complete_supply(
+        pager, supply_rollback.cookie, supply_rollback.grant,
+        USER_PAGE_SIZE, &pager_thread);
+    pager_request_snapshot_release(&supply_rollback);
+    failed += expect(status == NEVA_STATUS_NO_MEMORY
+                     && first_fault_thread.state == THREAD_READY
+                     && (first_fault_thread.signals.pending & (1U << SIGBUS))
+                     && pager->resident_pages == 0
+                     && object->resident_pages == 0
+                     && pager->in_flight_requests == 0
+                     && pager->requests == NULL
+                     && mapped_address == 0 && !fake_frame_allocated
+                     && scheduler_pins == 0,
+                     "failed supply restores PTE, frame, request, and pins");
+
+    first_fault_thread.signals.pending = 0;
+    first_fault_thread.signals.synchronous = 0;
+    PagerRequestSnapshot supplied = { 0 };
+    PagerRequestWaiter* supplied_waiter = NULL;
+    failed += expect(pager_request_begin(
+                         pager, object, 1, PAGER_ACCESS_READ, &supplied)
+                         == NEVA_STATUS_OK
+                     && pager_request_waiter_enqueue_blocked(
+                            &supplied, &first_fault_thread,
+                            &first_fault_space, USER_MMAP_BASE,
+                            PAGER_ACCESS_READ, &supplied_waiter)
+                            == NEVA_STATUS_OK
+                     && pager_request_publish(&supplied) == NEVA_STATUS_OK,
+                     "successful supply request reaches pager delivery");
+    complete_pager_delivery(NEVA_STATUS_OK, &pager_thread);
+    mapping = frame_grant_map(supplied.grant, &pager_thread);
+    if (mapping >= (int64_t)USER_MMAP_BASE) {
+        memset(fake_frame, 0x5A, 32);
+    }
+    status = pager_request_complete_supply(
+        pager, supplied.cookie, supplied.grant, 32, &pager_thread);
+    pager_request_snapshot_release(&supplied);
+    pager_object_get_info(pager, &pager_info);
+    NevaVmObjectInfoV1 object_info = { 0 };
+    vm_object_get_info(object, &object_info);
+    int tail_zero = 1;
+    for (size_t index = 32; index < sizeof(fake_frame); index++) {
+        if (fake_frame[index] != 0) tail_zero = 0;
+    }
+    uintptr_t cached_physical = 0;
+    NevaStatus cache_status = vm_object_resident_acquire(
+        object, 1, &cached_physical);
+    failed += expect(status == NEVA_STATUS_OK
+                     && first_fault_thread.state == THREAD_READY
+                     && first_fault_thread.wait.reason == BLOCK_REASON_NONE
+                     && first_fault_thread.signals.pending == 0
+                     && pager_info.resident_pages == 1
+                     && pager_info.in_flight_requests == 0
+                     && object_info.resident_pages == 1
+                     && mapped_address == USER_MMAP_BASE
+                     && fake_frame_references == 3
+                     && fake_frame_pins == 0 && tail_zero
+                     && cache_status == NEVA_STATUS_OK
+                     && cached_physical == (uintptr_t)fake_frame
+                     && pager->requests == NULL && scheduler_pins == 0,
+                     "successful supply publishes cache owner and wakes cleanly");
+    if (cached_physical != 0) (void)pmm_frame_release(cached_physical);
+    failed += expect(mmu_unmap_page(
+                         &first_fault_space, USER_MMAP_BASE)
+                         == (uintptr_t)fake_frame
+                     && vm_area_remove(
+                            &first_fault_space.vm.areas, USER_MMAP_BASE,
+                            USER_MMAP_BASE + USER_PAGE_SIZE)
+                            == NEVA_STATUS_OK
+                     && fake_frame_references == 1,
+                     "resident mapping teardown preserves only cache owner");
+
     object_release(&object->base);
+    failed += expect(!fake_frame_allocated
+                     && pager->resident_pages == 0,
+                     "last VMO release drops cache frame and Pager charge");
     object_release(&pager->base);
     object_release(&port);
     object_release(&domain);

@@ -326,7 +326,8 @@ NevaStatus frame_grant_unmap(FrameGrant* grant, NevaThread* thread) {
 
 out:
     uintptr_t terminal_physical_address = 0;
-    if (mapping_removed && grant->terminal) {
+    if (mapping_removed && grant->terminal
+        && !grant->preserve_terminal_frame) {
         terminal_physical_address = grant->physical_address;
         grant->physical_address = 0;
     }
@@ -362,6 +363,7 @@ NevaStatus frame_grant_revoke(FrameGrant* grant, NevaThread* mapped_thread,
     }
     grant->terminal = 1;
     grant->terminal_status = terminal_status;
+    grant->preserve_terminal_frame = 0;
     spinlock_release(&grant->lock);
     spinlock_irq_restore(grant_irq_state);
 
@@ -395,6 +397,59 @@ NevaStatus frame_grant_revoke(FrameGrant* grant, NevaThread* mapped_thread,
         && pmm_frame_release(physical_address) < 0) {
         return NEVA_STATUS_BAD_STATE;
     }
+    return NEVA_STATUS_OK;
+}
+
+NevaStatus frame_grant_take_frame(FrameGrant* grant,
+                                  NevaThread* mapped_thread,
+                                  uintptr_t* physical_address_out) {
+    if (!grant || !physical_address_out || *physical_address_out != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint64_t grant_irq_state = spinlock_acquire_irqsave(&grant->lock);
+    if (grant->terminal || grant->physical_address == 0) {
+        spinlock_release(&grant->lock);
+        spinlock_irq_restore(grant_irq_state);
+        return NEVA_STATUS_STALE;
+    }
+    int mapped = grant->mapped_process_id != 0;
+    if (mapped && (!mapped_thread
+                   || mapped_thread->id != grant->mapped_process_id)) {
+        spinlock_release(&grant->lock);
+        spinlock_irq_restore(grant_irq_state);
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+    grant->terminal = 1;
+    grant->terminal_status = NEVA_STATUS_OK;
+    grant->preserve_terminal_frame = 1;
+    spinlock_release(&grant->lock);
+    spinlock_irq_restore(grant_irq_state);
+
+    if (mapped) {
+        NevaStatus status = frame_grant_unmap(grant, mapped_thread);
+        if (status != NEVA_STATUS_OK) {
+            grant_irq_state = spinlock_acquire_irqsave(&grant->lock);
+            int concurrently_unmapped = status == NEVA_STATUS_NOT_FOUND
+                && grant->mapped_process_id == 0;
+            if (!concurrently_unmapped) {
+                grant->terminal = 0;
+                grant->terminal_status = 0;
+                grant->preserve_terminal_frame = 0;
+            }
+            spinlock_release(&grant->lock);
+            spinlock_irq_restore(grant_irq_state);
+            if (!concurrently_unmapped) return status;
+        }
+    }
+
+    grant_irq_state = spinlock_acquire_irqsave(&grant->lock);
+    uintptr_t physical_address = grant->physical_address;
+    grant->physical_address = 0;
+    grant->preserve_terminal_frame = 0;
+    spinlock_release(&grant->lock);
+    spinlock_irq_restore(grant_irq_state);
+    if (physical_address == 0) return NEVA_STATUS_STALE;
+    *physical_address_out = physical_address;
     return NEVA_STATUS_OK;
 }
 

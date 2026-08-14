@@ -75,7 +75,10 @@ common EL0-return signal checkpoint required before production pager waits can
 resume. C6k publishes typed pager-backed VMAs with durable mapping-level VMO
 ownership. C6l admits a missing page from one of those VMAs into the established
 request, scheduler, service-delivery, and terminal-failure path. Successful
-supply and cache residency remain unsupported.
+supply and cache residency remain unsupported. C6m implements syscall 61,
+transfers the exact grant frame into one bounded kernel residency record, maps
+all still-valid waiters read-only, and services later missing mappings from that
+record without a second EL0 request. Syscalls 63-65 remain unsupported.
 
 The register ABI is:
 
@@ -279,14 +282,12 @@ request and restores every snapshot, address-space, scheduler, frame, and
 in-flight owner.
 
 The production NevFS pager validates the delivered `NevaPagerFaultV1` and its
-queryable nontransferable FrameGrant, then completes the cookie with `IO` while
-successful supply remains unavailable. That completion cancels the dispatched
-delivery, revokes the exact grant, wakes the faulting thread, and reaches the
-common EL0-return checkpoint as synchronous `SIGBUS`; the handler resumes after
-the failed instruction. A failed service reply is also a terminal delivery
-failure. Direct self-recursion by the Pager's own service domain is rejected
-before request creation and increments the bounded recursion-reject counter.
-Dependency-chain recursion remains later C6 work.
+queryable nontransferable FrameGrant. C6l used terminal `PAGER_FAIL(IO)` as its
+fail-closed production probe; C6m maps the grant, reads the requested NevFS file
+extent through blockd, and supplies the valid byte count. A failed service reply
+remains a terminal delivery failure. Direct self-recursion by the Pager's own
+service domain is rejected before request creation and increments the bounded
+recursion-reject counter. Dependency-chain recursion remains later C6 work.
 
 The fault record carries the exact pager/object generations, access kind, page
 index, cookie, and transferred frame-grant handle. The grant is bound to that
@@ -303,6 +304,20 @@ consumes the handle, installs read-only `PTE_BACKING_VM_OBJECT` leaves, wakes al
 still-valid waiters, and publishes one cache residency reference. Reuse, a wrong
 frame, wrong pager, stale generation, or an already terminal cookie returns
 `STALE` or `BAD_HANDLE` without installing a PTE.
+
+C6m implements that success transaction for clean pages. Request admission
+reserves capacity against the sum of resident and in-flight pages. Supply pins
+the bounded waiter set, transitions the request out of the active namespace,
+removes the pager's wired mapping, transfers the grant's original PMM owner,
+zeroes a short final page, and publishes read-only or read/execute leaves only
+after exact VMA/object/page revalidation. A mapping or quota failure removes any
+leaves already installed, releases the transferred owner, terminalizes the
+request with the failure, and drains its waiters with `SIGBUS`. Success consumes
+the receiver-local grant handle, publishes one VMO/Pager residency charge, and
+wakes waiters with `OK`. A later fault acquires the resident frame, revalidates
+the mapping, installs another non-owning leaf, and releases the temporary pin;
+last VMO destruction releases the cache owner and Pager charge. There is no
+eviction or dirty/writeback policy in this slice.
 
 `PAGER_FAIL` accepts only `IO`, `PEER_CLOSED`, `STALE`, `CANCELLED`, or
 `NO_MEMORY`. It consumes the live cookie, revokes the grant, and wakes waiters
@@ -369,7 +384,7 @@ released exactly once on every success, cancellation, death, and OOM path.
 ## Acceptance
 
 C6 is complete only when the production behavior and verification gate in the
-Item C plan pass. The C6a-C6l foundation proves only ABI layout, typed
+Item C plan pass. The C6a-C6m foundation proves only ABI layout, typed
 VMO/Pager/FrameGrant lifecycle, immutable query fields, active service-domain
 binding, nontransferable Pager authority, provider-derived stable VMO
 identity/protection, zeroed grant-frame ownership, one quota-bounded wired pager
@@ -384,5 +399,7 @@ pager-backed VMA publication with mapping-owned references, invalid-input
 rejection, production VMA fault admission and trap-path blocking, validated
 FrameGrant delivery, terminal service-reply propagation, synchronous
 failure-to-signal handoff, and clean tested teardown. It is not evidence for
-successful supply commit, page-cache residency or coherence, filesystem page
-I/O, dependency-chain recursion detection, or executable demand paging.
+dirty/writeback coherence, cache eviction or invalidation, dependency-chain
+recursion detection, or demand paging an executed instruction stream. The C6m
+NevFS probe does prove one block-backed clean-page supply and a later kernel
+residency hit; it is not evidence for a policy-bearing EL0 page cache.

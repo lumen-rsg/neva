@@ -1159,6 +1159,29 @@ Progress:
   supply/cache residency, filesystem page-in, dependency-chain recursion,
   executable demand paging, and the EL0 page cache remain open. Syscalls 61 and
   63-65 still return `NOT_SUPPORTED`.
+- C6m implements successful clean-page supply and bounded kernel residency.
+  `PAGER_SUPPLY` requires the caller's typed Pager administration authority and
+  the exact writable FrameGrant for the live cookie. Commit removes the wired
+  pager mapping, transfers its PMM owner into one generation-qualified VMO page
+  record, zeroes a short final page, revalidates and installs read-only or
+  read/execute object-backed leaves for all still-valid waiters, consumes the
+  receiver-local grant handle, and wakes without a signal. Resident plus
+  in-flight pages share the Pager's hard limit; later missing mappings acquire
+  the cached frame without another EL0 request, while last VMO destruction
+  releases the owner and Pager charge. Forced PTE-publication failure rolls back
+  every installed leaf, frame, request, waiter, scheduler/address-space pin, and
+  quota before terminal `SIGBUS`. NevFS maps the grant, reads the requested
+  `bin/true` extent through blockd, and supplies its exact valid byte count. The
+  production probe maps the VMO twice, closes its handle, observes ELF bytes
+  from the first supply and the second mapping's cache hit, then preserves
+  fork/exec and both-unmap lifecycle. The focused pager suite passes twenty
+  consecutive executions; the warning-clean build, all 30 host suites, and all
+  eight sanitizer-backed fuzz domains pass. Canonical clean-media QEMU
+  regression passes 63/66/70 checks at 1/4/8 vCPUs, including two consecutive
+  clean 70-check SMP-8 runs. Cache eviction/invalidation, dirty/writeback
+  coherence, dependency-chain recursion, executed-instruction demand paging,
+  and the policy-bearing EL0 page cache remain open. Syscalls 63-65 still return
+  `NOT_SUPPORTED`.
 
 ## Observed verification baseline
 
@@ -1177,7 +1200,7 @@ Progress:
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
   close-on-exec commit/rollback behavior, C6 typed pager lifecycle, VMA
   ownership, and return-handoff behavior, the Item B baseline, and SMP stress.
-  Two consecutive full 8-vCPU runs pass on the C6l implementation; the earlier
+  Two consecutive full 8-vCPU runs pass on the C6m implementation; the earlier
   C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
   passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.

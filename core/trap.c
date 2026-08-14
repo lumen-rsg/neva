@@ -1904,6 +1904,41 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
+        case SYS_PAGER_SUPPLY: {
+            if (frame->x[0] > UINT32_MAX || frame->x[2] > UINT32_MAX) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+                break;
+            }
+            if (frame->x[3] > USER_PAGE_SIZE) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+                break;
+            }
+            NevaThread* current = scheduler_current_thread();
+            NevaObject* pager_base = process_handle_acquire_typed(
+                current, (neva_handle_t)frame->x[0], HANDLE_RIGHT_ADMIN,
+                NEVA_OBJECT_PAGER, NULL);
+            NevaObject* grant_base = process_handle_acquire_typed(
+                current, (neva_handle_t)frame->x[2], HANDLE_RIGHT_WRITE,
+                NEVA_OBJECT_FRAME_GRANT, NULL);
+            if (!pager_base || !grant_base) {
+                object_release(grant_base);
+                object_release(pager_base);
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+                break;
+            }
+            neva_handle_t grant_handle = (neva_handle_t)frame->x[2];
+            NevaStatus status = pager_request_complete_supply(
+                (PagerObject*)pager_base, frame->x[1],
+                (FrameGrant*)grant_base, frame->x[3], current);
+            object_release(grant_base);
+            object_release(pager_base);
+            if (status == NEVA_STATUS_OK) {
+                (void)process_handle_release(current, grant_handle);
+            }
+            frame->x[0] = (uint64_t)(int64_t)status;
+            break;
+        }
+
         case SYS_PAGER_FAIL: {
             if (frame->x[0] > UINT32_MAX) {
                 frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;

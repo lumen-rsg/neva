@@ -311,15 +311,28 @@ static int test_pager(uint32_t namespace_handle) {
         NULL, USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_EXEC,
         VM_MAP_PRIVATE | VM_MAP_INHERIT, vmo.handle, 0)
         : NEVA_STATUS_BAD_HANDLE;
+    int64_t vmo_cached_map = vmo.handle ? sys_mmap_raw(
+        NULL, USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_EXEC,
+        VM_MAP_PRIVATE | VM_MAP_INHERIT, vmo.handle, 0)
+        : NEVA_STATUS_BAD_HANDLE;
     NevaStatus vmo_close = vmo.handle && vmo_map >= 0
+            && vmo_cached_map >= 0
         ? sys_handle_close(vmo.handle) : NEVA_STATUS_BAD_HANDLE;
     sighandler_t prior_sigbus = sys_sigaction(SIGBUS, pager_sigbus_handler);
     g_pager_sigbus_count = 0;
-    if (vmo_map >= 0 && vmo_close == NEVA_STATUS_OK) {
-        volatile uint8_t byte = *(volatile uint8_t*)(uintptr_t)vmo_map;
-        (void)byte;
+    uint8_t supplied_bytes[4] = { 0 };
+    uint8_t cached_bytes[4] = { 0 };
+    if (vmo_map >= 0 && vmo_cached_map >= 0
+        && vmo_close == NEVA_STATUS_OK) {
+        memcpy(supplied_bytes, (const void*)(uintptr_t)vmo_map,
+               sizeof(supplied_bytes));
+        memcpy(cached_bytes, (const void*)(uintptr_t)vmo_cached_map,
+               sizeof(cached_bytes));
     }
-    int pager_fault_failed = g_pager_sigbus_count == 1;
+    int pager_fault_supplied = g_pager_sigbus_count == 0
+        && supplied_bytes[0] == 0x7FU && supplied_bytes[1] == 'E'
+        && supplied_bytes[2] == 'L' && supplied_bytes[3] == 'F'
+        && memcmp(supplied_bytes, cached_bytes, sizeof(supplied_bytes)) == 0;
     (void)sys_sigaction(SIGBUS, prior_sigbus);
     NevaServiceResult snapshot = opened.handle ? sys_service_call(
         opened.handle, PAGER_FILE_RPC_CREATE_EXECUTABLE_SNAPSHOT,
@@ -333,6 +346,9 @@ static int test_pager(uint32_t namespace_handle) {
     int child_status = child > 0 ? sys_wait((uint32_t)child) : -1;
     NevaStatus vmo_unmap = vmo_map >= 0
         ? sys_munmap((void*)(uintptr_t)vmo_map, USER_PAGE_SIZE)
+        : NEVA_STATUS_BAD_HANDLE;
+    NevaStatus vmo_cached_unmap = vmo_cached_map >= 0
+        ? sys_munmap((void*)(uintptr_t)vmo_cached_map, USER_PAGE_SIZE)
         : NEVA_STATUS_BAD_HANDLE;
     if (snapshot.handle) (void)sys_handle_close(snapshot.handle);
     if (vmo.handle && vmo_close != NEVA_STATUS_OK) {
@@ -364,8 +380,9 @@ static int test_pager(uint32_t namespace_handle) {
             && vmo_map >= (int64_t)USER_MMAP_BASE
             && vmo_map < (int64_t)USER_MMAP_TOP
             && vmo_close == NEVA_STATUS_OK
-            && pager_fault_failed
+            && pager_fault_supplied
             && vmo_unmap == NEVA_STATUS_OK
+            && vmo_cached_unmap == NEVA_STATUS_OK
             && snapshot.status == NEVA_STATUS_OK && child_status == 0
         ? 0 : -1;
 }
@@ -563,7 +580,7 @@ void main(void) {
         sys_exit(1);
     }
     neva_println("B5_PAGER: executable capability/PagerFile PASS");
-    neva_println("C6_PAGER_VMO: fault delivery/fail/signal/lifecycle PASS");
+    neva_println("C6_PAGER_VMO: supply/cache/fork/exec/unmap PASS");
     neva_println("B6_REMOTE_EXEC: PagerFile snapshot to SYS_EXEC PASS");
     if (test_unit_boundaries() < 0) {
         neva_println("B6_UNIT_BOUNDARIES: FAIL");

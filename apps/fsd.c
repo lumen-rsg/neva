@@ -174,6 +174,13 @@ static int initialize_pager_administration(FsdState* state, uint32_t port) {
                 != NEVA_STATUS_STALE)) {
         stage = 8;
     }
+    if (stage == 0
+        && (sys_pager_supply(port, 1, port, USER_PAGE_SIZE)
+                != NEVA_STATUS_BAD_HANDLE
+            || sys_pager_supply(pager, 1, port, USER_PAGE_SIZE)
+                != NEVA_STATUS_BAD_HANDLE)) {
+        stage = 9;
+    }
     if (stage != 0) {
         (void)sys_handle_close(pager);
         return stage;
@@ -1543,7 +1550,8 @@ static NevaStatus serve_page_fault(FsdState* state,
         || fault->version != NEVA_PAGER_ABI_VERSION
         || fault->size != sizeof(*fault)
         || fault->request != PAGER_REQUEST_PAGE_IN
-        || fault->access != PAGER_ACCESS_READ
+        || (fault->access != PAGER_ACCESS_READ
+            && fault->access != PAGER_ACCESS_EXECUTE)
         || fault->fault_cookie == 0 || fault->object_id == 0
         || fault->object_generation == 0 || fault->frame_handle != call->handle
         || fault->reserved0 != 0
@@ -1557,9 +1565,46 @@ static NevaStatus serve_page_fault(FsdState* state,
         (void)sys_handle_close(call->handle);
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    NevaStatus status = sys_pager_fail(
-        state->pager, fault->fault_cookie, NEVA_STATUS_IO);
-    (void)sys_handle_close(call->handle);
+    if (fault->page_index > UINT64_MAX / USER_PAGE_SIZE) {
+        (void)sys_handle_close(call->handle);
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint64_t file_offset = fault->page_index * USER_PAGE_SIZE;
+    uint64_t file_size = state->nodes[5].size;
+    if (file_offset >= file_size) {
+        NevaStatus status = sys_pager_fail(
+            state->pager, fault->fault_cookie, NEVA_STATUS_STALE);
+        (void)sys_handle_close(call->handle);
+        return status;
+    }
+    uint64_t valid_bytes = file_size - file_offset;
+    if (valid_bytes > USER_PAGE_SIZE) valid_bytes = USER_PAGE_SIZE;
+    uint32_t sector_count = (uint32_t)((valid_bytes + 511U) / 512U);
+    int64_t mapping = (int64_t)sys_rpc(
+        call->handle, FRAME_GRANT_RPC_MAP, 0, 0);
+    if (mapping < (int64_t)USER_MMAP_BASE
+        || mapping >= (int64_t)USER_MMAP_TOP
+        || sector_count == 0 || sector_count > 8U
+        || block_submit(
+               state, state->nodes[5].start_sector + file_offset / 512U,
+               sector_count, state->data) < 0) {
+        (void)sys_pager_fail(
+            state->pager, fault->fault_cookie, NEVA_STATUS_IO);
+        (void)sys_handle_close(call->handle);
+        return NEVA_STATUS_IO;
+    }
+    memcpy((void*)(uintptr_t)mapping, state->data, valid_bytes);
+    memset((uint8_t*)(uintptr_t)mapping + valid_bytes, 0,
+           USER_PAGE_SIZE - valid_bytes);
+    NevaStatus status = sys_pager_supply(
+        state->pager, fault->fault_cookie, call->handle, valid_bytes);
+    if (status != NEVA_STATUS_OK) {
+        (void)sys_pager_fail(
+            state->pager, fault->fault_cookie,
+            status == NEVA_STATUS_NO_MEMORY
+                ? NEVA_STATUS_NO_MEMORY : NEVA_STATUS_IO);
+        (void)sys_handle_close(call->handle);
+    }
     return status;
 }
 

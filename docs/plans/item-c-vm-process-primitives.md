@@ -1,6 +1,6 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C5 closed and C6a-C6l implemented as of
+Status: implementation active; C0-C5 closed and C6a-C6m implemented as of
 2026-08-15; C0-C5 foundation contracts frozen v1 on 2026-08-09 and C6
 pager/VMO contracts frozen v1 on 2026-08-14
 
@@ -722,9 +722,31 @@ all 30 host suites, and all eight sanitizer-backed fuzz domains pass. Canonical
 clean-media QEMU regression passes 63/66/70 checks at 1/4/8 vCPUs, including
 two consecutive clean 70-check SMP-8 runs.
 
-Successful `PAGER_SUPPLY`, cache residency, filesystem page-in, executable
-demand paging, dependency-chain recursion detection, and the EL0 page cache
-remain C6 work. Syscalls 61 and 63-65 remain transactionally `NOT_SUPPORTED`.
+C6m implements successful clean-page supply and bounded kernel residency.
+`PAGER_SUPPLY` requires the caller's typed Pager administration authority and
+the exact writable FrameGrant handle for the live cookie. Commit removes the
+wired pager mapping, transfers the grant's PMM owner into a generation-qualified
+VMO page record, zeroes a short final page, installs read-only or read/execute
+object-backed leaves for every still-valid waiter, consumes the receiver-local
+grant handle, and wakes without a signal. Mapping failure rolls back every leaf,
+frame, request, waiter, and charge before waking with `SIGBUS`. Resident plus
+in-flight pages share the Pager's hard cache bound; last VMO destruction releases
+the cache owner and charge. Later faults revalidate and map the resident frame
+without another service request. NevFS now maps the grant, reads the requested
+`bin/true` extent through blockd, and supplies the exact valid byte count. The
+production probe maps the VMO twice, closes its handle, observes ELF bytes from
+the first supply and the second mapping's cache hit, then preserves fork/exec and
+both-unmap lifecycle. Focused coverage also forces PTE publication failure and
+proves exact rollback. The focused pager lifecycle suite passes twenty
+consecutive executions; the warning-clean build, all 30 host suites, and all
+eight sanitizer-backed fuzz domains pass. Canonical clean-media QEMU regression
+passes 63/66/70 checks at 1/4/8 vCPUs, including two consecutive clean 70-check
+SMP-8 runs.
+
+Cache eviction/invalidation, dirty/writeback coherence, dependency-chain
+recursion detection, and demand paging an executed instruction stream remain C6
+work. The present block-backed NevFS supply is not yet a policy-bearing EL0 page
+cache. Syscalls 63-65 remain transactionally `NOT_SUPPORTED`.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

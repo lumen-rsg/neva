@@ -653,6 +653,20 @@ static inline NevaStatus sys_pager_fail(uint32_t pager, uint64_t fault_cookie,
     return (NevaStatus)(int64_t)x0;
 }
 
+static inline NevaStatus sys_pager_supply(uint32_t pager,
+                                          uint64_t fault_cookie,
+                                          uint32_t frame_grant,
+                                          uint64_t valid_bytes) {
+    register uint64_t x0 __asm__("x0") = pager;
+    register uint64_t x1 __asm__("x1") = fault_cookie;
+    register uint64_t x2 __asm__("x2") = frame_grant;
+    register uint64_t x3 __asm__("x3") = valid_bytes;
+    register uint64_t x8 __asm__("x8") = SYS_PAGER_SUPPLY;
+    __asm__ volatile("svc #0" : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory");
+    return (NevaStatus)(int64_t)x0;
+}
+
 // Shared Memory: Create a shared memory region of the given size.
 // Returns a handle (or 0 on failure) that can be transferred via IPC.
 static inline uint32_t sys_shm_create(size_t size) {

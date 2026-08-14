@@ -1,6 +1,14 @@
 #include "pager_object.h"
 #include "vm_object.h"
 
+int pmm_frame_acquire(uintptr_t physical_address) {
+    return physical_address != 0 ? 0 : -1;
+}
+
+int pmm_frame_release(uintptr_t physical_address) {
+    return physical_address != 0 ? 0 : -1;
+}
+
 #include <stdio.h>
 #include <stdlib.h>
 

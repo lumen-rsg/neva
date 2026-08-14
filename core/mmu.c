@@ -247,7 +247,11 @@ static int user_mapping_matches_area(const AddressSpace* as, uintptr_t vaddr,
     int cow = (flags & PTE_SW_COW) != 0;
     int writable = (flags & PTE_RO) == 0 || cow;
     int executable = (flags & PTE_UXN) == 0;
-    if (writable != ((area->prot & VM_PROT_WRITE) != 0)
+    uint64_t backing = flags & PTE_BACKING_MASK;
+    int clean_vm_object = area->kind == VM_AREA_VM_OBJECT
+        && backing == PTE_BACKING_VM_OBJECT && !writable;
+    if ((!clean_vm_object
+         && writable != ((area->prot & VM_PROT_WRITE) != 0))
         || executable != ((area->prot & VM_PROT_EXEC) != 0)) {
         return 0;
     }
@@ -258,7 +262,6 @@ static int user_mapping_matches_area(const AddressSpace* as, uintptr_t vaddr,
         return 0;
     }
 
-    uint64_t backing = flags & PTE_BACKING_MASK;
     if (area->kind == VM_AREA_SHM) return backing == PTE_BACKING_SHM;
     if (area->kind == VM_AREA_IPC_WINDOW) return backing == PTE_BACKING_IPC;
     if (area->kind == VM_AREA_DEVICE) return backing == PTE_BACKING_DEVICE;

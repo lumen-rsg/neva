@@ -4,6 +4,7 @@
 
 #include "handle.h"
 #include "pager_object.h"
+#include "pmm.h"
 #include "user_access.h"
 #include "vm.h"
 
@@ -15,6 +16,23 @@ static uint64_t g_next_vm_object_id = 1;
 
 static void vm_object_destroy(NevaObject* base) {
     VmObject* object = (VmObject*)base;
+    VmObjectResidentPage* page = object->resident;
+    while (page) {
+        VmObjectResidentPage* next = page->next;
+        (void)pmm_frame_release(page->physical_address);
+        kfree(page);
+        page = next;
+    }
+    if (object->pager && object->resident_pages != 0) {
+        uint64_t irq_state = spinlock_acquire_irqsave(&object->pager->lock);
+        if (object->pager->resident_pages >= object->resident_pages) {
+            object->pager->resident_pages -= object->resident_pages;
+        } else {
+            object->pager->resident_pages = 0;
+        }
+        spinlock_release(&object->pager->lock);
+        spinlock_irq_restore(irq_state);
+    }
     object_release(object->pager ? &object->pager->base : NULL);
     kfree(object);
 }
@@ -77,6 +95,8 @@ NevaStatus vm_object_validate_pager_create(
 
 void vm_object_get_info(const VmObject* object, NevaVmObjectInfoV1* info) {
     if (!object || !info) return;
+    uint64_t irq_state = spinlock_acquire_irqsave(
+        (SpinLock*)&object->lock);
     *info = (NevaVmObjectInfoV1){
         .magic = NEVA_VM_OBJECT_INFO_MAGIC,
         .version = NEVA_PAGER_ABI_VERSION,
@@ -89,6 +109,76 @@ void vm_object_get_info(const VmObject* object, NevaVmObjectInfoV1* info) {
         .resident_pages = object->resident_pages,
         .pager_id = object->pager_id,
     };
+    spinlock_release((SpinLock*)&object->lock);
+    spinlock_irq_restore(irq_state);
+}
+
+NevaStatus vm_object_resident_acquire(VmObject* object, uint64_t page_index,
+                                      uintptr_t* physical_address_out) {
+    if (!object || !physical_address_out || *physical_address_out != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint64_t irq_state = spinlock_acquire_irqsave(&object->lock);
+    NevaStatus status = NEVA_STATUS_NOT_FOUND;
+    for (VmObjectResidentPage* page = object->resident;
+         page; page = page->next) {
+        if (page->object_generation != object->generation
+            || page->page_index != page_index) {
+            continue;
+        }
+        status = pmm_frame_acquire(page->physical_address) == 0
+            ? NEVA_STATUS_OK : NEVA_STATUS_BAD_STATE;
+        if (status == NEVA_STATUS_OK) {
+            *physical_address_out = page->physical_address;
+        }
+        break;
+    }
+    spinlock_release(&object->lock);
+    spinlock_irq_restore(irq_state);
+    return status;
+}
+
+NevaStatus vm_object_resident_commit_owned(VmObject* object,
+                                           VmObjectResidentPage* page) {
+    if (!object || !object->pager || !page
+        || page->physical_address == 0
+        || page->object_generation == 0
+        || page->page_index >= object->size_bytes / USER_PAGE_SIZE
+        || page->next) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
+    uint64_t pager_irq_state = spinlock_acquire_irqsave(
+        &object->pager->lock);
+    NevaStatus status = NEVA_STATUS_OK;
+    if (page->object_generation != object->generation
+        || object->pager_generation != object->pager->generation) {
+        status = NEVA_STATUS_STALE;
+    } else if (object->resident_pages == UINT64_MAX
+               || object->pager->resident_pages
+                      >= object->pager->cache_limit_pages) {
+        status = NEVA_STATUS_QUOTA_EXCEEDED;
+    } else {
+        for (VmObjectResidentPage* existing = object->resident;
+             existing; existing = existing->next) {
+            if (existing->object_generation == page->object_generation
+                && existing->page_index == page->page_index) {
+                status = NEVA_STATUS_ALREADY_EXISTS;
+                break;
+            }
+        }
+    }
+    if (status == NEVA_STATUS_OK) {
+        page->next = object->resident;
+        object->resident = page;
+        object->resident_pages++;
+        object->pager->resident_pages++;
+    }
+    spinlock_release(&object->pager->lock);
+    spinlock_irq_restore(pager_irq_state);
+    spinlock_release(&object->lock);
+    spinlock_irq_restore(object_irq_state);
+    return status;
 }
 
 static uint64_t vm_object_rpc(NevaObject* base, const NevaMessage* message) {

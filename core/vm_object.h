@@ -9,6 +9,13 @@
 struct PagerObject;
 struct VmAreaBacking;
 
+typedef struct VmObjectResidentPage {
+    uintptr_t physical_address;
+    uint64_t object_generation;
+    uint64_t page_index;
+    struct VmObjectResidentPage* next;
+} VmObjectResidentPage;
+
 typedef struct VmObject {
     NevaObject base;
     SpinLock lock;
@@ -25,6 +32,7 @@ typedef struct VmObject {
     struct PagerObject* pager;
     VmProt max_prot;
     uint32_t flags;
+    VmObjectResidentPage* resident;
 } VmObject;
 
 NevaStatus vm_object_validate_anonymous(uint64_t size_bytes,
@@ -41,3 +49,8 @@ VmObject* vm_object_create_pager(
 struct VmAreaBacking* vm_object_mapping_backing_create_owned(
     VmObject* object);
 void vm_object_get_info(const VmObject* object, NevaVmObjectInfoV1* info);
+NevaStatus vm_object_resident_acquire(VmObject* object, uint64_t page_index,
+                                      uintptr_t* physical_address_out);
+// On success, the VMO owns both page metadata and the caller's frame owner.
+NevaStatus vm_object_resident_commit_owned(VmObject* object,
+                                           VmObjectResidentPage* page);

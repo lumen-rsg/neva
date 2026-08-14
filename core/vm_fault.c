@@ -59,6 +59,13 @@ static PagerAccess pager_access_from_vm(VmAccessType access) {
     return PAGER_ACCESS_READ;
 }
 
+static uint64_t pager_cached_pte_flags(const VmArea* area) {
+    if (area && (area->prot & VM_PROT_EXEC) != 0) {
+        return PTE_USER_VM_OBJECT_RX;
+    }
+    return PTE_USER_VM_OBJECT_RO;
+}
+
 static int pager_area_matches(const VmArea* area, uintptr_t virtual_page,
                               VmAreaBacking* backing, VmObject* object,
                               uint64_t page_index, VmAccessType access) {
@@ -118,6 +125,34 @@ NevaStatus vm_fault_admit_pager(NevaThread* thread, uintptr_t address,
 unlock:
     vm_address_unlock(&as->vm, irq_state);
     if (status != NEVA_STATUS_OK) goto out;
+
+    uintptr_t cached_physical = 0;
+    status = vm_object_resident_acquire(
+        object, page_index, &cached_physical);
+    if (status == NEVA_STATUS_OK) {
+        irq_state = vm_address_lock(&as->vm);
+        area = vm_area_find(&as->vm.areas, address);
+        int still_valid = pager_area_matches(
+            area, virtual_page, backing, object, page_index, access)
+            && mmu_get_physical(as, virtual_page) == 0
+            && vm_retained_find(&as->vm, virtual_page) == 0;
+        if (!still_valid) {
+            status = NEVA_STATUS_STALE;
+        } else if (mmu_prepare_user_tables(
+                       as, virtual_page,
+                       virtual_page + USER_PAGE_SIZE) < 0
+                   || mmu_map_page(
+                          as, virtual_page, cached_physical,
+                          pager_cached_pte_flags(area)) < 0) {
+            mmu_prune_empty_user_tables(
+                as, virtual_page, virtual_page + USER_PAGE_SIZE);
+            status = NEVA_STATUS_NO_MEMORY;
+        }
+        vm_address_unlock(&as->vm, irq_state);
+        (void)pmm_frame_release(cached_physical);
+        goto out;
+    }
+    if (status != NEVA_STATUS_NOT_FOUND) goto out;
 
     PagerObject* pager = object->pager;
     if (!pager || pager->service_domain == (NevaObject*)thread->service_domain) {

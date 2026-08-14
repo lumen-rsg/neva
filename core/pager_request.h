@@ -84,6 +84,10 @@ NevaStatus pager_request_fail(struct PagerObject* pager,
 NevaStatus pager_request_complete_failure(
     struct PagerObject* pager, uint64_t cookie,
     NevaStatus terminal_status, struct NevaThread* mapped_thread);
+NevaStatus pager_request_complete_supply(
+    struct PagerObject* pager, uint64_t cookie,
+    struct FrameGrant* supplied_grant, uint64_t valid_bytes,
+    struct NevaThread* mapped_thread);
 NevaStatus pager_request_waiter_enqueue(
     const PagerRequestSnapshot* snapshot,
     struct NevaThread* thread,
