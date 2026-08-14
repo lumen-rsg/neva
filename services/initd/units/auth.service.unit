@@ -1,8 +1,8 @@
 [Unit]
 Name=auth.service
 Type=service
-Requires=auth.endpoint,provision.service,named.service
-After=auth.endpoint,provision.service,named.service
+Requires=auth.endpoint,provision.service,named.service,vfsd.service
+After=auth.endpoint,provision.service,named.service,vfsd.service
 CriticalAction=rescue
 
 [Service]
@@ -19,9 +19,8 @@ StableReadyMs=30000
 
 [Capabilities]
 Credential=authority=bootstrap.credential|write|move
-Require=vfs=bootstrap.vfs|read+rpc+transfer
 
 [Filesystem]
-Root=system-ro
+Root=empty
 PrivateTmp=yes
 ReadOnly=/etc

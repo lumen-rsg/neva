@@ -27,6 +27,11 @@
 #define NEVA_NAMESPACE_SYSTEM_RO_VIEW_BASE 0x100000100ULL
 #define NEVA_NAMESPACE_SYSTEM_RO_VIEW_COUNT 64ULL
 
+// Account views are derived only from the exact read-only /etc manifest rule.
+// They expose the account directory without the surrounding system root.
+#define NEVA_NAMESPACE_ACCOUNT_RO_VIEW_BASE 0x100000200ULL
+#define NEVA_NAMESPACE_ACCOUNT_RO_VIEW_COUNT 64ULL
+
 #define NEVA_NAMESPACE_INFO_MAGIC 0x314E534EU // "NSN1"
 #define NEVA_RESOLVE_MAGIC 0x3152534EU // "NSR1"
 #define NEVA_MUTATION_MAGIC 0x314D534EU // "NSM1"

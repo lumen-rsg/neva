@@ -104,7 +104,7 @@ static int test_manifest_and_transaction(size_t size) {
                          == INIT_STATUS_OK,
                      "compiled manifest parses");
     failed += expect(g_manifest.unit_count == 19 && g_manifest.edge_count == 83
-                         && g_manifest.capability_count == 22
+                         && g_manifest.capability_count == 21
                          && g_manifest.fs_rule_count == 4,
                      "manifest record counts");
 
@@ -159,15 +159,15 @@ static int test_manifest_and_transaction(size_t size) {
                          && transaction_level(&transaction, tcpip_endpoint) == 0
                          && transaction_level(&transaction, root_mount) == 0
                          && transaction_level(&transaction, provision) == 1
-                         && transaction_level(&transaction, blockd) == 3
-                         && transaction_level(&transaction, block_client) == 4
-                         && transaction_level(&transaction, fat32fs) == 4
-                         && transaction_level(&transaction, ext4fs) == 4
-                         && transaction_level(&transaction, nevfsfs) == 4
-                         && transaction_level(&transaction, vfsd) == 5
+                         && transaction_level(&transaction, blockd) == 1
+                         && transaction_level(&transaction, block_client) == 5
+                         && transaction_level(&transaction, fat32fs) == 2
+                         && transaction_level(&transaction, ext4fs) == 2
+                         && transaction_level(&transaction, nevfsfs) == 2
+                         && transaction_level(&transaction, vfsd) == 3
                          && transaction_level(&transaction, vfs_client) == 6
                          && transaction_level(&transaction, named) == 1
-                         && transaction_level(&transaction, auth) == 2
+                         && transaction_level(&transaction, auth) == 4
                          && transaction_level(&transaction, compositor) == 2
                          && transaction_level(&transaction, tcpip) == 2
                          && transaction_level(&transaction, shell) == 3
@@ -252,7 +252,7 @@ static int test_supervisor(void) {
     failed += expect(supervisor.units[named].state == INIT_STATE_STARTING
                          && supervisor.units[compositor].state == INIT_STATE_QUEUED
                          && supervisor.units[provision].state == INIT_STATE_STARTING
-                         && supervisor.units[blockd].state == INIT_STATE_QUEUED
+                         && supervisor.units[blockd].state == INIT_STATE_STARTING
                          && supervisor.units[auth].state == INIT_STATE_QUEUED
                          && supervisor.units[shell].state == INIT_STATE_QUEUED
                          && supervisor.units[target].state == INIT_STATE_QUEUED
@@ -274,8 +274,8 @@ static int test_supervisor(void) {
     failed += expect(init_supervisor_notify_ready(
                          &supervisor, (uint16_t)provision,
                          provision_generation, 5) == INIT_STATUS_OK
-                         && supervisor.units[auth].state == INIT_STATE_STARTING,
-                     "provision readiness advances auth");
+                         && supervisor.units[auth].state == INIT_STATE_QUEUED,
+                     "provision readiness still waits for account storage");
 
     failed += expect(supervisor.units[block_client].state == INIT_STATE_QUEUED
                          && fake.start_calls[block_client] == 0,
@@ -292,26 +292,18 @@ static int test_supervisor(void) {
                          && fake.start_calls[shell] == 1
                          && supervisor.transaction_active,
                      "compositor readiness advances shell");
-    uint32_t auth_generation = supervisor.units[auth].generation;
     uint32_t tcpip_generation = supervisor.units[tcpip].generation;
     failed += expect(init_supervisor_notify_ready(
                          &supervisor, (uint16_t)tcpip,
                          tcpip_generation, 11) == INIT_STATUS_OK,
                      "tcpip readiness is recorded");
-    failed += expect(init_supervisor_notify_ready(
-                         &supervisor, (uint16_t)auth,
-                         auth_generation, 12) == INIT_STATUS_OK
-                         && supervisor.units[blockd].state
-                                == INIT_STATE_STARTING
-                         && supervisor.units[target].state == INIT_STATE_QUEUED,
-                     "auth readiness advances the block stack");
     uint32_t blockd_generation = supervisor.units[blockd].generation;
     failed += expect(init_supervisor_notify_ready(
                          &supervisor, (uint16_t)blockd,
                          blockd_generation, 13) == INIT_STATUS_OK
                          && supervisor.units[block_client].state
-                                == INIT_STATE_READY
-                         && fake.start_calls[block_client] == 1
+                                == INIT_STATE_QUEUED
+                         && fake.start_calls[block_client] == 0
                          && supervisor.units[fat32fs].state
                                 == INIT_STATE_STARTING
                          && supervisor.units[ext4fs].state
@@ -339,11 +331,23 @@ static int test_supervisor(void) {
                          &supervisor, (uint16_t)vfsd,
                          supervisor.units[vfsd].generation, 15)
                              == INIT_STATUS_OK
+                         && supervisor.units[auth].state == INIT_STATE_STARTING
+                         && supervisor.units[vfs_client].state
+                                == INIT_STATE_QUEUED
+                         && supervisor.units[target].state == INIT_STATE_QUEUED,
+                     "vfsd readiness advances account service");
+    uint32_t auth_generation = supervisor.units[auth].generation;
+    failed += expect(init_supervisor_notify_ready(
+                         &supervisor, (uint16_t)auth,
+                         auth_generation, 16) == INIT_STATUS_OK
+                         && supervisor.units[block_client].state
+                                == INIT_STATE_READY
+                         && fake.start_calls[block_client] == 1
                          && supervisor.units[vfs_client].state
                                 == INIT_STATE_READY
                          && supervisor.units[target].state == INIT_STATE_READY
                          && !supervisor.transaction_active,
-                     "vfsd readiness completes default target");
+                     "auth readiness completes dependent consumers");
 
     failed += expect(init_supervisor_notify_watchdog(
                          &supervisor, (uint16_t)compositor,
@@ -495,7 +499,6 @@ static int test_rate_limit_and_rescue(void) {
 static int test_shutdown_deadline(void) {
     int failed = 0;
     int compositor = init_manifest_find_unit(&g_manifest, "compositor.service");
-    int auth = init_manifest_find_unit(&g_manifest, "auth.service");
     int provision = init_manifest_find_unit(&g_manifest, "provision.service");
     int named = init_manifest_find_unit(&g_manifest, "named.service");
     int tcpip = init_manifest_find_unit(&g_manifest, "tcpip.service");
@@ -529,10 +532,6 @@ static int test_shutdown_deadline(void) {
                          && init_supervisor_notify_ready(
                                 &supervisor, (uint16_t)tcpip,
                                 supervisor.units[tcpip].generation, 3)
-                                == INIT_STATUS_OK
-                         && init_supervisor_notify_ready(
-                                &supervisor, (uint16_t)auth,
-                                supervisor.units[auth].generation, 3)
                                 == INIT_STATUS_OK,
                      "shutdown-deadline services reach ready");
     InitStatus shutdown_status = init_supervisor_shutdown(&supervisor, 4);

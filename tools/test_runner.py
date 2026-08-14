@@ -319,10 +319,16 @@ BOOT_CHECKS = [
      'B5: provider and namespace restart recovery'),
     (b'B6_SYSTEM_RO_NAMESPACE: sealed read/exec PASS',
      'B6: Root=system-ro limits resolution to its sealed provider view'),
+    (b'B6_AUTH_ACCOUNT_VIEW: read-only isolation PASS',
+     'B6: authd uses only the manifest-derived account filesystem view'),
     (b'B6_EMPTY_NAMESPACE_RESTART: stable deny PASS',
      'B6: empty view identity and denial survive vfsd restart'),
     (b'B6_SYSTEM_RO_NAMESPACE_RESTART: stable read-only PASS',
      'B6: system read-only identity and ceiling survive vfsd restart'),
+    (b'B6_AUTH_ACCOUNT_VIEW_RESTART: stable isolation PASS',
+     'B6: auth account view survives vfsd restart without widening'),
+    (b'B6_AUTH_ACCOUNT_CONSUMER: remote login path PASS',
+     'B6: auth login consumer reads through the account view after restart'),
 ]
 
 if VM_FAILURE_TEST:

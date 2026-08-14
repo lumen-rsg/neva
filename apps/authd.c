@@ -4,6 +4,8 @@
 
 #include "libneva.h"
 
+#include "filesystem_service.h"
+
 #define AUTH_LOGIN 1U
 #define INITD_CONTROL_READY 1U
 #define PBKDF2_MIN_ITERATIONS 1000U
@@ -137,14 +139,72 @@ static int verify_shadow(const char* data, int length, const char* username,
     return -1;
 }
 
-static int read_file(uint32_t vfs, const char* path, char* buffer,
+static uint32_t resolve_account_path(uint32_t root, const char* path,
+                                     uint32_t flags, uint32_t rights,
+                                     NevaStatus* status) {
+    size_t path_length = strlen(path);
+    uint8_t payload[sizeof(NevaFsResolveV1) + 64] = { 0 };
+    if (!root || path_length == 0 || path_length > 64 || !status) return 0;
+    NevaFsResolveV1* resolve = (NevaFsResolveV1*)payload;
+    *resolve = (NevaFsResolveV1){
+        .magic = NEVA_RESOLVE_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(*resolve),
+        .path_offset = sizeof(*resolve),
+        .path_length = (uint16_t)path_length,
+        .resolve_flags = flags,
+        .requested_rights = rights | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER,
+        .expected_namespace_generation = 1,
+    };
+    memcpy(payload + sizeof(*resolve), path, path_length);
+    NevaServiceResult opened = sys_service_call(
+        root, NAMESPACE_RPC_RESOLVE, (uint64_t)(uintptr_t)payload,
+        0, 0, sizeof(*resolve) + path_length, NEVA_DEADLINE_INFINITE);
+    *status = opened.status;
+    return opened.status == NEVA_STATUS_OK ? opened.handle : 0;
+}
+
+static int read_file(uint32_t root, const char* path, char* buffer,
                      size_t capacity) {
-    uint32_t file = (uint32_t)sys_rpc(vfs, VFS_RPC_OPEN, (uint64_t)path, 0);
-    if (file == 0) return -1;
-    int length = (int)sys_rpc(file, FILE_RPC_READ, (uint64_t)buffer,
-                              capacity - 1);
-    sys_rpc(file, FILE_RPC_CLOSE, 0, 0);
-    if (length <= 0 || (size_t)length >= capacity) return -1;
+    NevaStatus status;
+    uint32_t file = resolve_account_path(
+        root, path, 0, HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ,
+        &status);
+    NevaRemoteFileInfoV1 info;
+    if (!file || status != NEVA_STATUS_OK
+        || sys_service_call(
+               file, REMOTE_FILE_RPC_QUERY, (uint64_t)(uintptr_t)&info,
+               0, 0, sizeof(info), NEVA_DEADLINE_INFINITE).status
+               != NEVA_STATUS_OK
+        || info.magic != NEVA_FILE_INFO_MAGIC || info.byte_size == 0
+        || info.byte_size >= capacity || info.byte_size > 4096U) {
+        if (file) (void)sys_handle_close(file);
+        return -1;
+    }
+    uint32_t shm = sys_shm_create(4096);
+    uint8_t* mapping = shm ? (uint8_t*)sys_shm_map(shm) : NULL;
+    uint32_t transfer = shm ? sys_handle_dup(
+        shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER) : 0;
+    NevaFileIoV1 io = {
+        .magic = NEVA_FILE_IO_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(io),
+        .data_region_handle = transfer,
+        .data_length = (uint32_t)info.byte_size,
+        .expected_change_generation = info.change_generation,
+    };
+    status = transfer && mapping && mapping != (void*)-1
+        ? sys_service_call(
+              file, REMOTE_FILE_RPC_READ_AT, (uint64_t)(uintptr_t)&io,
+              0, transfer, sizeof(io), NEVA_DEADLINE_INFINITE).status
+        : NEVA_STATUS_BAD_STATE;
+    if (status == NEVA_STATUS_OK) memcpy(buffer, mapping, info.byte_size);
+    (void)sys_handle_close(transfer);
+    if (mapping && mapping != (void*)-1) (void)sys_shm_unmap(shm);
+    else if (shm) (void)sys_handle_close(shm);
+    (void)sys_handle_close(file);
+    if (status != NEVA_STATUS_OK) return -1;
+    int length = (int)info.byte_size;
     buffer[length] = '\0';
     return length;
 }
@@ -156,6 +216,82 @@ static uint32_t startup_handle(const char* name, uint32_t type) {
         return NEVA_INVALID_HANDLE;
     }
     return record.handle;
+}
+
+static int verify_account_view(uint32_t root, char* passwd, size_t passwd_size,
+                               char* shadow, size_t shadow_size) {
+    NevaStartupHandleV1 record;
+    NevaStartupHandleV1 forbidden;
+    NevaRemoteObjectInfoV2 remote;
+    NevaNamespaceInfoV1 info;
+    uint32_t expected_rights = HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
+        | HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ;
+    if (neva_startup_find("vfs", &forbidden) != NEVA_STATUS_NOT_FOUND
+        || neva_startup_find("fs.root", &record) != NEVA_STATUS_OK
+        || record.handle != root
+        || record.object_type != NEVA_OBJECT_TYPE_NAMESPACE_VIEW
+        || (record.rights & HANDLE_RIGHT_TRANSFER) != 0
+        || (NevaStatus)(int64_t)sys_rpc(
+               root, REMOTE_OBJECT_RPC_QUERY,
+               (uint64_t)(uintptr_t)&remote, sizeof(remote)) != NEVA_STATUS_OK
+        || remote.interface_id != NEVA_NAMESPACE_INTERFACE_ID
+        || remote.object_id <= NEVA_NAMESPACE_ACCOUNT_RO_VIEW_BASE
+        || remote.object_id > NEVA_NAMESPACE_ACCOUNT_RO_VIEW_BASE
+                                + NEVA_NAMESPACE_ACCOUNT_RO_VIEW_COUNT
+        || sys_service_call(
+               root, NAMESPACE_RPC_QUERY, (uint64_t)(uintptr_t)&info,
+               0, 0, sizeof(info), NEVA_DEADLINE_INFINITE).status
+               != NEVA_STATUS_OK
+        || info.namespace_id != remote.object_id || info.generation != 1
+        || info.mount_count != 1 || info.grant_count != 1
+        || info.rights != expected_rights || info.root_provider_id == 0
+        || info.root_object_id == 0
+        || read_file(root, "/etc/passwd", passwd, passwd_size) < 7
+        || strncmp(passwd, "root:x:", 7) != 0
+        || read_file(root, "/etc/shadow", shadow, shadow_size) < 7
+        || strncmp(shadow, "root:!:", 7) != 0) {
+        return -1;
+    }
+
+    static const char* denied_paths[] = {
+        "/test.txt", "/bin/true", "/dev/null", "/proc/self",
+    };
+    for (uint32_t index = 0;
+         index < sizeof(denied_paths) / sizeof(denied_paths[0]); index++) {
+        NevaStatus status;
+        uint32_t leaked = resolve_account_path(
+            root, denied_paths[index], 0,
+            HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ, &status);
+        if (leaked) (void)sys_handle_close(leaked);
+        if (leaked || status != NEVA_STATUS_NOT_FOUND) return -1;
+    }
+    NevaStatus status;
+    uint32_t escaped = resolve_account_path(
+        root, "/etc/../test.txt", 0, HANDLE_RIGHT_READ_DATA, &status);
+    if (escaped) (void)sys_handle_close(escaped);
+    if (escaped || status != NEVA_STATUS_INVALID_ARGUMENT) return -1;
+    uint32_t writable = resolve_account_path(
+        root, "/etc/passwd", 0, HANDLE_RIGHT_WRITE_DATA, &status);
+    if (writable) (void)sys_handle_close(writable);
+    if (writable || status != NEVA_STATUS_ACCESS_DENIED) return -1;
+    uint32_t executable = resolve_account_path(
+        root, "/etc/passwd", 0, HANDLE_RIGHT_EXECUTE_MAP, &status);
+    if (executable) (void)sys_handle_close(executable);
+    if (executable || status != NEVA_STATUS_ACCESS_DENIED) return -1;
+    uint32_t directory = resolve_account_path(
+        root, "/etc", NEVA_RESOLVE_FLAG_DIRECTORY,
+        HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
+            | HANDLE_RIGHT_METADATA_READ,
+        &status);
+    NevaStatus mutation = directory ? sys_service_call(
+        directory, DIRECTORY_RPC_CREATE, 0, 0, 0, 0,
+        NEVA_DEADLINE_INFINITE).status : status;
+    if (directory) (void)sys_handle_close(directory);
+    return status == NEVA_STATUS_OK && mutation == NEVA_STATUS_ACCESS_DENIED
+            && sys_service_call(
+                   root, NAMESPACE_RPC_REPLACE_MOUNTS, 0, 0, 0, 0,
+                   NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_ACCESS_DENIED
+        ? 0 : -1;
 }
 
 static void notify_ready(void) {
@@ -184,13 +320,23 @@ void main(void) {
         sys_exit(1);
     }
 
-    uint32_t vfs = startup_handle("vfs", 0);
-    if (vfs == 0 || authority == 0) {
-        neva_println("authd: VFS discovery failed");
+    uint32_t filesystem_root = startup_handle(
+        "fs.root", NEVA_OBJECT_TYPE_NAMESPACE_VIEW);
+    if (filesystem_root == 0 || authority == 0) {
+        neva_println("authd: account view missing");
         sys_exit(1);
     }
     static char passwd_data[2048];
     static char shadow_data[2048];
+    if (verify_account_view(
+            filesystem_root, passwd_data, sizeof(passwd_data),
+            shadow_data, sizeof(shadow_data)) < 0) {
+        neva_println("B6_AUTH_ACCOUNT_VIEW: FAIL");
+        sys_exit(1);
+    }
+    neva_secure_clear(passwd_data, sizeof(passwd_data));
+    neva_secure_clear(shadow_data, sizeof(shadow_data));
+    neva_println("B6_AUTH_ACCOUNT_VIEW: read-only isolation PASS");
     neva_println("authd: ready");
     notify_ready();
 
@@ -229,10 +375,16 @@ void main(void) {
             && password_length < 128) {
             uint16_t uid = 0;
             uint16_t gid = 0;
-            int passwd_length = read_file(vfs, "/etc/passwd", passwd_data,
-                                          sizeof(passwd_data));
-            int shadow_length = read_file(vfs, "/etc/shadow", shadow_data,
-                                          sizeof(shadow_data));
+            int passwd_length = read_file(
+                filesystem_root, "/etc/passwd", passwd_data,
+                sizeof(passwd_data));
+            int shadow_length = read_file(
+                filesystem_root, "/etc/shadow", shadow_data,
+                sizeof(shadow_data));
+            if (passwd_length > 0 && shadow_length > 0) {
+                neva_println(
+                    "B6_AUTH_ACCOUNT_CONSUMER: remote login path PASS");
+            }
             if (passwd_length > 0 && shadow_length > 0
                 && find_user_ids(passwd_data, passwd_length, request,
                                  &uid, &gid) == 0

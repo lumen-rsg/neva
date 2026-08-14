@@ -9,7 +9,7 @@
 #define FSD_DIRECTORY_OBJECT_OFFSET 0x100ULL
 #define FSD_FILE_OBJECT_OFFSET 0x200ULL
 #define FSD_PAGER_OBJECT_OFFSET 0x300ULL
-#define FSD_NODE_MAX 8U
+#define FSD_NODE_MAX 9U
 #define FSD_OVERLAY_DATA_MAX 256U
 #define FSD_JOURNAL_HEADER_SECTOR 24ULL
 #define FSD_JOURNAL_PAYLOAD_SECTOR 25ULL
@@ -622,16 +622,31 @@ static int init_nevfs_nodes(FsdState* state) {
     uint32_t inode_table = read_le32(block + 8);
     uint32_t bin;
     uint32_t executable;
+    uint32_t etc;
+    uint32_t passwd;
+    uint32_t shadow;
+    uint32_t group;
     if (nevfs_find_entry(state, inode_table, 2, "bin", &bin) < 0
-        || nevfs_find_entry(state, inode_table, bin, "true", &executable) < 0) {
+        || nevfs_find_entry(state, inode_table, bin, "true", &executable) < 0
+        || nevfs_find_entry(state, inode_table, 2, "etc", &etc) < 0
+        || nevfs_find_entry(state, inode_table, etc, "passwd", &passwd) < 0
+        || nevfs_find_entry(state, inode_table, etc, "shadow", &shadow) < 0
+        || nevfs_find_entry(state, inode_table, etc, "group", &group) < 0) {
         return -1;
     }
     set_node(state, 0, "", 0, NEVA_FS_KIND_DIRECTORY, 0, 0, 0755);
     set_node(state, 1, "test.txt", 0, NEVA_FS_KIND_FILE,
              state->file_start_sector, state->file_size, 0644);
-    return nevfs_node_from_inode(state, inode_table, bin, 4, "bin", 0) < 0
+    return nevfs_node_from_inode(state, inode_table, etc, 2, "etc", 0) < 0
+            || nevfs_node_from_inode(
+                   state, inode_table, passwd, 3, "passwd", 2) < 0
+            || nevfs_node_from_inode(state, inode_table, bin, 4, "bin", 0) < 0
             || nevfs_node_from_inode(state, inode_table, executable, 5,
                                      "true", 4) < 0
+            || nevfs_node_from_inode(
+                   state, inode_table, shadow, 7, "shadow", 2) < 0
+            || nevfs_node_from_inode(
+                   state, inode_table, group, 8, "group", 2) < 0
         ? -1 : 0;
 }
 
@@ -866,6 +881,34 @@ static uint32_t file_method_mask(const FsdState* state, uint32_t node,
     return methods;
 }
 
+static uint32_t directory_method_mask(const FsdState* state,
+                                      uint32_t requested_rights) {
+    uint32_t methods = 0;
+    if ((requested_rights & HANDLE_RIGHT_METADATA_READ) != 0) {
+        methods |= 1U << (DIRECTORY_RPC_QUERY - 1U);
+    }
+    if ((requested_rights & HANDLE_RIGHT_LOOKUP) != 0) {
+        methods |= 1U << (DIRECTORY_RPC_LOOKUP - 1U);
+    }
+    if ((requested_rights & HANDLE_RIGHT_ENUMERATE) != 0) {
+        methods |= 1U << (DIRECTORY_RPC_ENUMERATE - 1U);
+    }
+    if (state->kind == FSD_NEVFS
+        && (requested_rights & HANDLE_RIGHT_CREATE) != 0) {
+        methods |= 1U << (DIRECTORY_RPC_CREATE - 1U);
+    }
+    if (state->kind == FSD_NEVFS
+        && (requested_rights & HANDLE_RIGHT_REMOVE) != 0) {
+        methods |= 1U << (DIRECTORY_RPC_REMOVE - 1U);
+    }
+    if (state->kind == FSD_NEVFS
+        && (requested_rights & HANDLE_RIGHT_RENAME_LINK) != 0) {
+        methods |= (1U << (DIRECTORY_RPC_RENAME - 1U))
+            | (1U << (DIRECTORY_RPC_LINK - 1U));
+    }
+    return methods;
+}
+
 static uint32_t mint_node(FsdState* state, uint32_t port, uint32_t node,
                           uint32_t requested_rights) {
     if (node >= FSD_NODE_MAX || !state->nodes[node].active) return 0;
@@ -873,9 +916,7 @@ static uint32_t mint_node(FsdState* state, uint32_t port, uint32_t node,
         return mint_object(
             port, NEVA_OBJECT_TYPE_DIRECTORY, NEVA_DIRECTORY_INTERFACE_ID,
             state->provider_id + FSD_DIRECTORY_OBJECT_OFFSET + node,
-            state->kind == FSD_NEVFS
-                ? method_mask(DIRECTORY_RPC_QUERY, DIRECTORY_RPC_LINK)
-                : method_mask(DIRECTORY_RPC_QUERY, DIRECTORY_RPC_ENUMERATE));
+            directory_method_mask(state, requested_rights));
     }
     return mint_object(
         port, NEVA_OBJECT_TYPE_REMOTE_FILE, NEVA_FILE_INTERFACE_ID,

@@ -753,10 +753,29 @@ Progress:
   NevFS provider, so manifest-rule derivation, a separately immutable system
   image, implicit bootstrap-handle removal, authd's account-only cutover, and
   remote filesystem/PagerFile exec remain open.
+- The B6 auth account-view slice landed on 2026-08-14. Initd now recognizes the
+  exact compiled `Root=empty` plus sole `ReadOnly=/etc` rule, assigns authd a
+  stable nontransferable namespace identity, and withholds the compatibility VFS
+  startup binding. Vfsd reconstructs only the `/etc` presentation with lookup,
+  enumeration, read-data, and metadata-read rights. Authd reads the real NevFS
+  passwd and shadow files through remote-file shared-memory I/O; startup checks
+  deny sibling system, dev, and proc paths, traversal escape, write, execute,
+  directory mutation, and mount replacement. The original account view retains
+  its identity, data path, and denial after vfsd restart, and a subsequent remote
+  login request completes through that restarted path without minting a token.
+  The dependency graph now starts storage and vfsd before authd without the old
+  blockd/auth cycle. The strict build and all 25 host tests pass; all eight
+  sanitizer fuzz domains pass; canonical QEMU regression passes 48/51/55 checks
+  at 1/4/8 vCPUs plus a second clean 55-check SMP-8 run; allocation-failure
+  kernels pass 51/54/58 checks; bundle/initd recovery and all three hostile-media
+  cases pass; and two isolated builds match across 104 artifacts. This is one
+  exact rule profile, not general rule composition: `PrivateTmp`, state/runtime/
+  writable grants, separately immutable account storage, implicit bootstrap
+  handle removal, and remote filesystem/PagerFile exec remain open.
 
-Item B remains open. B6 next continues with explicit grant-derived views and
-implicit bootstrap-handle removal, followed by a remote filesystem executable
-handoff without any EL1 VFS call.
+Item B remains open. B6 next continues with state/runtime/writable grant-derived
+views and implicit bootstrap-handle removal, followed by a remote filesystem
+executable handoff without any EL1 VFS call.
 
 ### [ ] C. Complete virtual memory and process primitives
 

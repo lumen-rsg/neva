@@ -14,6 +14,7 @@
 #define VM_FAILURE_RESOURCE 5U
 #define SYSTEM_RPC_VM_FAILURE_ARM 0xF100U
 #define SYSTEM_RPC_VM_FAILURE_STATE 0xF101U
+#define AUTH_LOGIN 1U
 
 #define INITD_MANIFEST_BUFFER_SIZE (128U * 1024U)
 
@@ -368,6 +369,67 @@ static int verify_system_ro_namespace_restart(void) {
     if (denied.handle) (void)sys_handle_close(denied.handle);
     return denied.status == NEVA_STATUS_ACCESS_DENIED && !denied.handle
         ? 0 : -1;
+}
+
+static int verify_account_namespace_restart(void) {
+    int auth = init_manifest_find_unit(&g_manifest, "auth.service");
+    if (auth < 0 || !g_backend.account_ro_namespace[auth]) return -1;
+    uint32_t root = g_backend.account_ro_namespace[auth];
+    uint32_t expected_rights = HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
+        | HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ;
+    NevaNamespaceInfoV1 info;
+    if (sys_service_call(
+            root, NAMESPACE_RPC_QUERY, (uint64_t)(uintptr_t)&info,
+            0, 0, sizeof(info), NEVA_DEADLINE_INFINITE).status
+            != NEVA_STATUS_OK
+        || info.namespace_id != NEVA_NAMESPACE_ACCOUNT_RO_VIEW_BASE
+                                    + (uint32_t)auth + 1U
+        || info.generation != 1 || info.mount_count != 1
+        || info.grant_count != 1 || info.rights != expected_rights
+        || info.root_provider_id == 0 || info.root_object_id == 0
+        || read_namespace_handle_path(root, "/etc/passwd", "root:x:") < 0) {
+        return -1;
+    }
+    static const char path[] = "/etc/passwd";
+    uint8_t payload[sizeof(NevaFsResolveV1) + sizeof(path) - 1U] = { 0 };
+    NevaFsResolveV1* resolve = (NevaFsResolveV1*)payload;
+    *resolve = (NevaFsResolveV1){
+        .magic = NEVA_RESOLVE_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(*resolve),
+        .path_offset = sizeof(*resolve),
+        .path_length = sizeof(path) - 1U,
+        .requested_rights = HANDLE_RIGHT_WRITE_DATA,
+        .expected_namespace_generation = 1,
+    };
+    memcpy(payload + sizeof(*resolve), path, sizeof(path) - 1U);
+    NevaServiceResult denied = sys_service_call(
+        root, NAMESPACE_RPC_RESOLVE, (uint64_t)(uintptr_t)payload,
+        0, 0, sizeof(payload), NEVA_DEADLINE_INFINITE);
+    if (denied.handle) (void)sys_handle_close(denied.handle);
+    return denied.status == NEVA_STATUS_ACCESS_DENIED && !denied.handle
+        ? 0 : -1;
+}
+
+static int verify_auth_account_consumer(void) {
+    int auth = init_manifest_find_unit(&g_manifest, "auth.service");
+    if (auth < 0 || !g_backend.activation_remote[auth]
+        || g_supervisor.units[auth].state != INIT_STATE_READY) {
+        return -1;
+    }
+    NevaServiceResult resolved = sys_service_call(
+        g_backend.activation_remote[auth], SERVICE_ACTIVATION_RPC_RESOLVE,
+        0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+    if (resolved.status != NEVA_STATUS_OK || !resolved.handle) return -1;
+
+    static const char request[] = "root\0not-the-password";
+    uint32_t token = 0;
+    uint64_t result = sys_ipc_call_buf_handle(
+        resolved.handle, AUTH_LOGIN, request, sizeof(request),
+        0, 0, &token);
+    if (token) (void)sys_handle_close(token);
+    (void)sys_handle_close(resolved.handle);
+    return result == (uint64_t)-1 && token == 0 ? 0 : -1;
 }
 
 static int open_scratch_device(uint32_t* device, uint32_t* reset_generation,
@@ -886,6 +948,15 @@ void main(void) {
         sys_exit(1);
     }
     neva_println("B6_SYSTEM_RO_NAMESPACE_RESTART: stable read-only PASS");
+    if (verify_account_namespace_restart() < 0) {
+        neva_println("B6_AUTH_ACCOUNT_VIEW_RESTART: FAIL");
+        sys_exit(1);
+    }
+    neva_println("B6_AUTH_ACCOUNT_VIEW_RESTART: stable isolation PASS");
+    if (verify_auth_account_consumer() < 0) {
+        neva_println("B6_AUTH_ACCOUNT_CONSUMER: FAIL");
+        sys_exit(1);
+    }
     if (run_vm_failure_service() < 0) {
         neva_println("VM_FAILURE_TEST: service transaction FAIL");
         sys_exit(1);

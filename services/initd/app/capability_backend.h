@@ -29,6 +29,7 @@ typedef struct {
     uint32_t activation_remote[INITD_MAX_UNITS];
     uint32_t empty_namespace[INITD_MAX_UNITS];
     uint32_t system_ro_namespace[INITD_MAX_UNITS];
+    uint32_t account_ro_namespace[INITD_MAX_UNITS];
     uint32_t block_volume[4];
     uint32_t rescue_process;
     uint32_t rescue_domain;

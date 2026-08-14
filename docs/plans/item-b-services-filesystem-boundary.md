@@ -1031,6 +1031,25 @@ artifacts. The current read-only view still shares the transitional writable
 NevFS provider, while manifest-rule derivation, implicit bootstrap-handle
 removal, authd's account-only cutover, and remote filesystem exec remain open.
 
+The fourth bounded substep implements the first exact manifest-rule-derived
+view and cuts authd's production account reads over to it. `auth.service` now
+uses `Root=empty` with its sole `ReadOnly=/etc` rule, depends on vfsd readiness,
+receives only a nontransferable `fs.root`, and no longer receives
+`bootstrap.vfs`. Initd accepts only the exact compiled rule shape and assigns a
+stable identity from a disjoint account-view range. Vfsd reconstructs only the
+`/etc` presentation, attenuates it to lookup, enumeration, read-data, and
+metadata-read, and authd consumes `passwd` and `shadow` through remote-file
+shared-memory I/O. Runtime checks deny sibling system, dev, and proc paths,
+traversal escape, write, execute, directory mutation, and mount administration;
+the view and an actual failed login request continue through a vfsd restart.
+This substep does not implement arbitrary rule composition, `PrivateTmp`,
+state/runtime/write grants, a separately immutable account provider, removal of
+ambient bootstrap catalog/system/console access, or remote filesystem exec. Its
+evidence is the strict build, 25 host tests, all eight sanitizer fuzz domains,
+canonical 48/51/55 QEMU checks at 1/4/8 vCPUs plus a second clean SMP-8 run,
+51/54/58 allocation-failure checks, recovery and hostile-media gates, and
+reproducibility across 104 artifacts.
+
 1. Change spawn defaults to an empty filesystem view and migrate every system
    unit to explicit read-only, read-write, state, runtime, temporary, device, and
    preopened-file grants.

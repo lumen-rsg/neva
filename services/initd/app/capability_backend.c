@@ -8,6 +8,10 @@
 #define INITD_CONTROL_READY 1U
 #define INITD_CONTROL_WATCHDOG 2U
 #define INITD_CONTROL_INTERFACE 0x494E495444435452ULL
+#define INITD_ACCOUNT_RO_RIGHTS \
+    (HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_LOOKUP \
+     | HANDLE_RIGHT_ENUMERATE | HANDLE_RIGHT_READ_DATA \
+     | HANDLE_RIGHT_EXECUTE_MAP | HANDLE_RIGHT_METADATA_READ)
 
 static int unit_executable_is(const InitManifest* manifest, uint16_t unit,
                               const char* expected) {
@@ -22,6 +26,29 @@ static int unit_name_is(const InitManifest* manifest, uint16_t unit,
     return unit < manifest->unit_count
         && init_manifest_string_equals(
                manifest, manifest->units[unit].name, expected);
+}
+
+static int unit_has_account_ro_rule(const InitManifest* manifest,
+                                    uint16_t unit) {
+    if (unit >= manifest->unit_count
+        || manifest->units[unit].root_mode != INIT_ROOT_EMPTY) {
+        return 0;
+    }
+    uint16_t count = 0;
+    for (uint16_t index = 0; index < manifest->fs_rule_count; index++) {
+        const InitFsRule* rule = &manifest->fs_rules[index];
+        if (rule->unit != unit) continue;
+        count++;
+        if (rule->kind != INIT_FS_READ_ONLY
+            || rule->flags
+                   != (INITD_FS_FLAG_BENEATH | INITD_FS_FLAG_NO_XDEV)
+            || rule->quota_bytes != 0 || rule->rights != INITD_ACCOUNT_RO_RIGHTS
+            || !init_manifest_string_equals(manifest, rule->source, "/etc")
+            || !init_manifest_string_equals(manifest, rule->target, "/etc")) {
+            return 0;
+        }
+    }
+    return count == 1;
 }
 
 static uint32_t startup_handle(const char* name, uint32_t type) {
@@ -279,7 +306,10 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
         }
         uint64_t object_id;
         uint32_t* destination;
-        if (definition->root_mode == INIT_ROOT_EMPTY) {
+        if (unit_has_account_ro_rule(manifest, unit)) {
+            object_id = NEVA_NAMESPACE_ACCOUNT_RO_VIEW_BASE + unit + 1U;
+            destination = &context->account_ro_namespace[unit];
+        } else if (definition->root_mode == INIT_ROOT_EMPTY) {
             object_id = NEVA_NAMESPACE_EMPTY_VIEW_BASE + unit + 1U;
             destination = &context->empty_namespace[unit];
         } else if (definition->root_mode == INIT_ROOT_SYSTEM_RO) {
@@ -573,8 +603,10 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
                != INIT_STATUS_OK) {
         goto fail;
     }
-    uint32_t filesystem_root = context->empty_namespace[unit]
-        ? context->empty_namespace[unit] : context->system_ro_namespace[unit];
+    uint32_t filesystem_root = context->account_ro_namespace[unit]
+        ? context->account_ro_namespace[unit]
+        : context->empty_namespace[unit] ? context->empty_namespace[unit]
+                                         : context->system_ro_namespace[unit];
     if (filesystem_root
         && append_binding(
                blob, &binding_count, &name_cursor,

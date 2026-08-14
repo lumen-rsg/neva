@@ -1,8 +1,8 @@
 [Unit]
 Name=blockd.service
 Type=service
-Requires=root.mount,auth.service
-After=root.mount,auth.service
+Requires=root.mount
+After=root.mount
 
 [Service]
 Exec=blockd

@@ -14,6 +14,12 @@
 #define VFSD_SYSTEM_RO_REQUEST_RIGHTS \
     (VFSD_SYSTEM_RO_RIGHTS | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER \
      | HANDLE_RIGHT_INSPECT)
+#define VFSD_ACCOUNT_RO_RIGHTS \
+    (HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE | HANDLE_RIGHT_READ_DATA \
+     | HANDLE_RIGHT_METADATA_READ)
+#define VFSD_ACCOUNT_RO_REQUEST_RIGHTS \
+    (VFSD_ACCOUNT_RO_RIGHTS | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER \
+     | HANDLE_RIGHT_INSPECT)
 
 typedef struct {
     const char* name;
@@ -31,6 +37,7 @@ typedef struct {
 
 static VfsMount g_mounts[VFSD_MOUNT_MAX];
 static uint32_t g_activation;
+static uint64_t g_account_root_object_id;
 
 static int empty_namespace_id(uint64_t object_id) {
     return object_id > NEVA_NAMESPACE_EMPTY_VIEW_BASE
@@ -42,6 +49,12 @@ static int system_ro_namespace_id(uint64_t object_id) {
     return object_id > NEVA_NAMESPACE_SYSTEM_RO_VIEW_BASE
         && object_id <= NEVA_NAMESPACE_SYSTEM_RO_VIEW_BASE
                             + NEVA_NAMESPACE_SYSTEM_RO_VIEW_COUNT;
+}
+
+static int account_ro_namespace_id(uint64_t object_id) {
+    return object_id > NEVA_NAMESPACE_ACCOUNT_RO_VIEW_BASE
+        && object_id <= NEVA_NAMESPACE_ACCOUNT_RO_VIEW_BASE
+                            + NEVA_NAMESPACE_ACCOUNT_RO_VIEW_COUNT;
 }
 
 static int bytes_equal(const uint8_t* bytes, const char* text, size_t length) {
@@ -188,9 +201,37 @@ static NevaStatus provider_lookup(uint32_t directory,
     NevaServiceResult result = sys_service_call(
         directory, DIRECTORY_RPC_LOOKUP, (uint64_t)(uintptr_t)payload,
         0, 0, sizeof(*lookup) + component->length, NEVA_DEADLINE_INFINITE);
-    if (result.status != NEVA_STATUS_OK || !result.handle) return result.status;
+    if (result.status != NEVA_STATUS_OK) return result.status;
+    if (!result.handle) return NEVA_STATUS_BAD_STATE;
     *result_handle = result.handle;
     return NEVA_STATUS_OK;
+}
+
+static int probe_account_root(void) {
+    static const uint8_t name[] = "etc";
+    VfsComponent component = { .bytes = name, .length = sizeof(name) - 1U };
+    NevaServiceResult opened = sys_service_call(
+        g_mounts[2].provider, MOUNT_PROVIDER_RPC_OPEN_ROOT,
+        0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+    uint32_t account = 0;
+    NevaStatus status = opened.status == NEVA_STATUS_OK && opened.handle
+        ? provider_lookup(
+              opened.handle, &component,
+              HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
+                  | HANDLE_RIGHT_METADATA_READ,
+              &account)
+        : NEVA_STATUS_BAD_STATE;
+    if (opened.handle) (void)sys_handle_close(opened.handle);
+    NevaRemoteObjectInfoV2 remote;
+    int valid = status == NEVA_STATUS_OK && account
+        && (NevaStatus)(int64_t)sys_rpc(
+               account, REMOTE_OBJECT_RPC_QUERY,
+               (uint64_t)(uintptr_t)&remote, sizeof(remote)) == NEVA_STATUS_OK
+        && remote.object_type == NEVA_OBJECT_TYPE_DIRECTORY
+        && remote.interface_id == NEVA_DIRECTORY_INTERFACE_ID;
+    if (valid) g_account_root_object_id = remote.object_id;
+    if (account) (void)sys_handle_close(account);
+    return valid ? 0 : -1;
 }
 
 static NevaStatus resolve_synthetic(const VfsMount* mount,
@@ -225,6 +266,53 @@ static NevaStatus resolve_synthetic(const VfsMount* mount,
     return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
 }
 
+static NevaStatus resolve_provider_path(
+        VfsMount* mount, const VfsComponent components[VFSD_COMPONENT_MAX],
+        uint32_t first, uint32_t count, uint32_t requested_rights,
+        uint32_t resolve_flags, uint32_t* reply_handle) {
+    NevaServiceResult opened = sys_service_call(
+        mount->provider, MOUNT_PROVIDER_RPC_OPEN_ROOT,
+        0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+    if (opened.status != NEVA_STATUS_OK) return opened.status;
+    if (!opened.handle) return NEVA_STATUS_BAD_STATE;
+    uint32_t current = opened.handle;
+    for (uint32_t i = first; i < count; i++) {
+        uint32_t next = 0;
+        uint32_t rights = i + 1U < count
+            ? HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
+                | HANDLE_RIGHT_METADATA_READ
+            : requested_rights;
+        NevaStatus status = provider_lookup(
+            current, &components[i], rights, &next);
+        (void)sys_handle_close(current);
+        if (status != NEVA_STATUS_OK) return status;
+        current = next;
+        if (i + 1U < count) {
+            NevaRemoteObjectInfoV2 remote;
+            if ((NevaStatus)(int64_t)sys_rpc(
+                    current, REMOTE_OBJECT_RPC_QUERY,
+                    (uint64_t)(uintptr_t)&remote, sizeof(remote))
+                    != NEVA_STATUS_OK
+                || remote.object_type != NEVA_OBJECT_TYPE_DIRECTORY) {
+                (void)sys_handle_close(current);
+                return NEVA_STATUS_NOT_FOUND;
+            }
+        }
+    }
+    if ((resolve_flags & NEVA_RESOLVE_FLAG_DIRECTORY) != 0) {
+        NevaRemoteObjectInfoV2 remote;
+        if ((NevaStatus)(int64_t)sys_rpc(
+                current, REMOTE_OBJECT_RPC_QUERY,
+                (uint64_t)(uintptr_t)&remote, sizeof(remote)) != NEVA_STATUS_OK
+            || remote.object_type != NEVA_OBJECT_TYPE_DIRECTORY) {
+            (void)sys_handle_close(current);
+            return NEVA_STATUS_NOT_FOUND;
+        }
+    }
+    *reply_handle = current;
+    return NEVA_STATUS_OK;
+}
+
 static NevaStatus resolve_path(const NevaFsResolveV1* request,
                                uint32_t payload_length,
                                uint32_t* reply_handle) {
@@ -241,46 +329,9 @@ static NevaStatus resolve_path(const NevaFsResolveV1* request,
                                 request->requested_rights, reply_handle)
             : NEVA_STATUS_NOT_FOUND;
     }
-    NevaServiceResult opened = sys_service_call(
-        mount->provider, MOUNT_PROVIDER_RPC_OPEN_ROOT,
-        0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
-    if (opened.status != NEVA_STATUS_OK || !opened.handle) return opened.status;
-    uint32_t current = opened.handle;
-    for (uint32_t i = 1; i < count; i++) {
-        uint32_t next = 0;
-        uint32_t rights = i + 1U < count
-            ? HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
-                | HANDLE_RIGHT_METADATA_READ
-            : request->requested_rights;
-        NevaStatus status = provider_lookup(
-            current, &components[i], rights, &next);
-        (void)sys_handle_close(current);
-        if (status != NEVA_STATUS_OK) return status;
-        current = next;
-        if (i + 1U < count) {
-            NevaRemoteObjectInfoV2 remote;
-            if ((NevaStatus)(int64_t)sys_rpc(
-                    current, REMOTE_OBJECT_RPC_QUERY,
-                    (uint64_t)(uintptr_t)&remote, sizeof(remote))
-                    != NEVA_STATUS_OK
-                || remote.object_type != NEVA_OBJECT_TYPE_DIRECTORY) {
-                (void)sys_handle_close(current);
-                return NEVA_STATUS_NOT_FOUND;
-            }
-        }
-    }
-    if ((request->resolve_flags & NEVA_RESOLVE_FLAG_DIRECTORY) != 0) {
-        NevaRemoteObjectInfoV2 remote;
-        if ((NevaStatus)(int64_t)sys_rpc(
-                current, REMOTE_OBJECT_RPC_QUERY,
-                (uint64_t)(uintptr_t)&remote, sizeof(remote)) != NEVA_STATUS_OK
-            || remote.object_type != NEVA_OBJECT_TYPE_DIRECTORY) {
-            (void)sys_handle_close(current);
-            return NEVA_STATUS_NOT_FOUND;
-        }
-    }
-    *reply_handle = current;
-    return NEVA_STATUS_OK;
+    return resolve_provider_path(
+        mount, components, 1, count, request->requested_rights,
+        request->resolve_flags, reply_handle);
 }
 
 static NevaStatus resolve_system_ro(const NevaFsResolveV1* request,
@@ -294,56 +345,38 @@ static NevaStatus resolve_system_ro(const NevaFsResolveV1* request,
     if ((request->requested_rights & ~VFSD_SYSTEM_RO_REQUEST_RIGHTS) != 0) {
         return NEVA_STATUS_ACCESS_DENIED;
     }
-    VfsMount* system = &g_mounts[2];
-    NevaServiceResult opened = sys_service_call(
-        system->provider, MOUNT_PROVIDER_RPC_OPEN_ROOT,
-        0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
-    if (opened.status != NEVA_STATUS_OK || !opened.handle) {
-        return opened.status;
+    return resolve_provider_path(
+        &g_mounts[2], components, 0, count, request->requested_rights,
+        request->resolve_flags, reply_handle);
+}
+
+static NevaStatus resolve_account_ro(const NevaFsResolveV1* request,
+                                     uint32_t payload_length,
+                                     uint32_t* reply_handle) {
+    VfsComponent components[VFSD_COMPONENT_MAX];
+    uint32_t count = 0;
+    if (split_path(request, payload_length, components, &count) < 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    uint32_t current = opened.handle;
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t next = 0;
-        uint32_t rights = i + 1U < count
-            ? HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
-                | HANDLE_RIGHT_METADATA_READ
-            : request->requested_rights;
-        NevaStatus status = provider_lookup(
-            current, &components[i], rights, &next);
-        (void)sys_handle_close(current);
-        if (status != NEVA_STATUS_OK) return status;
-        current = next;
-        if (i + 1U < count) {
-            NevaRemoteObjectInfoV2 remote;
-            if ((NevaStatus)(int64_t)sys_rpc(
-                    current, REMOTE_OBJECT_RPC_QUERY,
-                    (uint64_t)(uintptr_t)&remote, sizeof(remote))
-                    != NEVA_STATUS_OK
-                || remote.object_type != NEVA_OBJECT_TYPE_DIRECTORY) {
-                (void)sys_handle_close(current);
-                return NEVA_STATUS_NOT_FOUND;
-            }
-        }
+    if (components[0].length != 3
+        || !bytes_equal(components[0].bytes, "etc", 3)) {
+        return NEVA_STATUS_NOT_FOUND;
     }
-    if ((request->resolve_flags & NEVA_RESOLVE_FLAG_DIRECTORY) != 0) {
-        NevaRemoteObjectInfoV2 remote;
-        if ((NevaStatus)(int64_t)sys_rpc(
-                current, REMOTE_OBJECT_RPC_QUERY,
-                (uint64_t)(uintptr_t)&remote, sizeof(remote)) != NEVA_STATUS_OK
-            || remote.object_type != NEVA_OBJECT_TYPE_DIRECTORY) {
-            (void)sys_handle_close(current);
-            return NEVA_STATUS_NOT_FOUND;
-        }
+    if ((request->requested_rights & ~VFSD_ACCOUNT_RO_REQUEST_RIGHTS) != 0) {
+        return NEVA_STATUS_ACCESS_DENIED;
     }
-    *reply_handle = current;
-    return NEVA_STATUS_OK;
+    return resolve_provider_path(
+        &g_mounts[2], components, 0, count, request->requested_rights,
+        request->resolve_flags, reply_handle);
 }
 
 static NevaStatus serve_namespace(const NevaServiceInvocation* call,
                                   uint32_t* reply_handle) {
     int empty = empty_namespace_id(call->object_id);
     int system_ro = system_ro_namespace_id(call->object_id);
-    if (call->object_id != VFSD_NAMESPACE_ID && !empty && !system_ro) {
+    int account_ro = account_ro_namespace_id(call->object_id);
+    if (call->object_id != VFSD_NAMESPACE_ID && !empty && !system_ro
+        && !account_ro) {
         return NEVA_STATUS_STALE;
     }
     if (call->method == NAMESPACE_RPC_QUERY
@@ -357,14 +390,19 @@ static NevaStatus serve_namespace(const NevaServiceInvocation* call,
             .namespace_id = call->object_id,
             .generation = 1,
             .mount_generation = 1,
-            .rights = empty ? 0 : system_ro ? VFSD_SYSTEM_RO_RIGHTS
+            .rights = empty ? 0 : account_ro ? VFSD_ACCOUNT_RO_RIGHTS
+                : system_ro ? VFSD_SYSTEM_RO_RIGHTS
                 : HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
                     | HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_READ_DATA
                     | HANDLE_RIGHT_WRITE_DATA | HANDLE_RIGHT_CREATE
                     | HANDLE_RIGHT_REMOVE | HANDLE_RIGHT_RENAME_LINK,
-            .mount_count = empty ? 0 : system_ro ? 1 : VFSD_MOUNT_MAX,
+            .mount_count = empty ? 0
+                : (system_ro || account_ro) ? 1 : VFSD_MOUNT_MAX,
+            .grant_count = account_ro ? 1 : 0,
             .root_provider_id = empty ? 0 : g_mounts[2].provider_id,
-            .root_object_id = empty ? 0 : g_mounts[2].root_object_id,
+            .root_object_id = empty ? 0
+                : account_ro ? g_account_root_object_id
+                             : g_mounts[2].root_object_id,
         };
         return NEVA_STATUS_OK;
     }
@@ -382,6 +420,10 @@ static NevaStatus serve_namespace(const NevaServiceInvocation* call,
     if (system_ro) {
         return resolve_system_ro((NevaFsResolveV1*)(uintptr_t)call->arg0,
                                  call->payload_length, reply_handle);
+    }
+    if (account_ro) {
+        return resolve_account_ro((NevaFsResolveV1*)(uintptr_t)call->arg0,
+                                  call->payload_length, reply_handle);
     }
     return resolve_path((NevaFsResolveV1*)(uintptr_t)call->arg0,
                         call->payload_length, reply_handle);
@@ -480,6 +522,7 @@ void main(void) {
             sys_exit(1);
         }
     }
+    if (probe_account_root() < 0) sys_exit(1);
     g_activation = startup_handle("activation", NEVA_OBJECT_TYPE_SERVICE_PORT);
     neva_println("B5_EL0_PROVIDERS: fat32/ext4/nevfs PASS");
     uint32_t binding = neva_activation_bind();

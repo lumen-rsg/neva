@@ -2,7 +2,7 @@
 
 Status: B0 ABI v1 frozen and B0 gate closed 2026-08-11; production EL0
 filesystem/provider boundary implemented and B5 gate closed 2026-08-14; B6
-capability-only eager-exec plus stateless empty/system-ro view substeps
+capability-only eager-exec plus stateless empty/system-ro/account-view substeps
 implemented 2026-08-14
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
@@ -40,11 +40,13 @@ surviving hard link through the original namespace capability. FAT32 and ext4
 mint sparse read-only method ceilings; an attempted write is rejected before
 provider delivery. An executable NevFS file mints a stable `PagerFile`; creating
 the C6 VM object remains explicitly `NOT_SUPPORTED`. The bootstrap ramfs,
-implicit VFS handles, legacy pathname spawn, manifest-rule namespace derivation,
+implicit VFS handles, legacy pathname spawn, general manifest-rule composition,
 and kernel eager load from a remote filesystem capability remain the B6
 compatibility and enforcement boundary and must not be cited as completed
-filesystem isolation. Stateless per-unit empty and read-only system-root views
-are implemented. `SYS_EXEC` itself is now capability-only: EL1 accepts a typed
+filesystem isolation. Stateless per-unit empty, read-only system-root, and
+account-only views are implemented. Authd's production account reads now use its
+account-only remote filesystem view instead of the compatibility VFS. `SYS_EXEC`
+itself is now capability-only: EL1 accepts a typed
 execute-authorized file and performs no pathname lookup. The temporary EL0
 compatibility helper resolves legacy names before invoking it.
 
@@ -328,6 +330,20 @@ after vfsd restart. The current provider is shared with the writable legacy
 root, so a separate immutable system-image provider, named-root and manifest-rule
 derivation, and removal of compatibility VFS grants remain unfinished B6 work.
 
+The third profile recognizes only the exact compiled `Root=empty` plus
+`ReadOnly=/etc` rule used by `auth.service`: one `BENEATH | NO_XDEV` read-only
+grant, no quota, and no other filesystem rule. Initd assigns a unique identity in
+`NEVA_NAMESPACE_ACCOUNT_RO_VIEW_BASE`, supplies the nontransferable capability
+as `fs.root`, and supplies no compatibility `vfs` binding. Vfsd reconstructs the
+view from that identity, presents only `/etc`, and further removes execute-map
+authority from the generic read-only rule. Authd reads `passwd` and `shadow`
+through `RemoteFile` shared-memory I/O; paths outside `/etc`, traversal escape,
+write, execute, directory mutation, and mount replacement fail at the view or
+remote-method boundary. The same identity, data path, and denials survive a
+vfsd restart. This is the only effective manifest-rule profile so far; arbitrary
+rules, `PrivateTmp`, state/runtime/write grants, separately immutable account
+storage, and ambient bootstrap-catalog removal remain unfinished B6 work.
+
 ## Mount, I/O, durability, and restart
 
 A provider publishes `READY` only after full superblock/geometry validation,
@@ -429,8 +445,12 @@ mutation and mount-administration methods, and preserves the same denial after
 vfsd restart. The system-ro slice resolves and reads the system provider root,
 obtains an execute-authorized file, denies the full compatibility mount names and
 write rights, rejects traversal, and preserves its identity/read-only ceiling
-after vfsd restart. Exact failure injection for manifest-derived nonempty views
-and the remote filesystem/pager handoff remains B6 work.
+after vfsd restart. The account-view slice proves actual passwd/shadow reads,
+denies sibling system and synthetic paths, traversal, write, execute, directory
+mutation, and mount replacement, then repeats the account read/write boundary
+after vfsd restart and completes an auth login request through that restarted
+path. Exact failure injection for general manifest-derived nonempty views and the
+remote filesystem/pager handoff remains B6 work.
 
 ## B0 performance baseline contract
 

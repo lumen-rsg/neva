@@ -231,8 +231,12 @@ file, device, and proc view. Resolution flags are `NOFOLLOW`, `BENEATH`, and
 backend must resolve sources in its administrator view and pass only the resulting
 attenuated capabilities to the child.
 
-Manifest parsing does not make a filesystem rule effective. Until B6 constructs
-sealed namespace views, these records are validated policy data only.
+Manifest parsing alone does not make a filesystem rule effective. B6 currently
+recognizes one exact sealed profile: `auth.service` has `Root=empty`, one
+`ReadOnly=/etc` rule with `BENEATH | NO_XDEV`, the compiler's fixed read-only
+rights, no quota, and no other filesystem rule. Any other rule remains validated
+policy data until its namespace-construction profile is implemented; it does not
+silently widen the child's root.
 
 ## Supervisor state contract
 
