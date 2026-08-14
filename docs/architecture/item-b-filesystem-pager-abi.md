@@ -460,7 +460,8 @@ These values are a comparison baseline, not a hardware claim and not proof of an
 EL0 service boundary. B1 adds affinity-controlled same-core/cross-core and
 contention cases when service domains/ports can bind placement. B4/B5 rerun the
 same complete storage workload through EL0 block/filesystem paths and add flush,
-metadata, and failure cases. B7 adds network and compositor workloads.
+metadata, and failure cases. B7 closes the network, compositor, and input
+workload boundary in `docs/architecture/item-b-device-services.md`.
 
 No permanent EL1 exception is accepted without a named end-to-end workload,
 median/p99/throughput on QEMU and supported physical ARM64 hardware, the optimized

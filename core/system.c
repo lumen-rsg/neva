@@ -113,8 +113,10 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
         return 4;
     }
     if (msg->method == SYSTEM_RPC_INPUT_STATS) {
-        InputDiagnostics diagnostics;
-        input_get_diagnostics(&diagnostics);
+        // B7 moved normal-runtime input accounting into the EL0 compositor
+        // driver. Retain the legacy pointer-free shape without reaching into a
+        // kernel input implementation that is no longer in the boot image.
+        InputDiagnostics diagnostics = { 0 };
         if (system_copy_to_caller(msg, (uintptr_t)msg->arg0,
                                   &diagnostics, sizeof(diagnostics)) < 0) {
             return (uint64_t)-1;

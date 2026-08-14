@@ -104,12 +104,7 @@ kernel_sources = files(
     'core/elf.c',
     'adapters/virtio_mmio.c',
     'adapters/arm64_virtio_blk.c',
-    'adapters/arm64_virtio_gpu.c',
-    'adapters/arm64_virtio_input.c',
-    'adapters/arm64_fb_console.c',
-    'adapters/arm64_multi_console.c',
     'adapters/arm64_virtio_console.c',
-    'adapters/arm64_virtio_net.c',
     'core/nameserver.c',
     'core/irq.c',
     'core/driver.c',
@@ -127,7 +122,6 @@ kernel_sources = files(
     'core/devfs.c',
     'core/procfs.c',
     'core/shm.c',
-    'adapters/arm64_fbdev.c',
 )
 
 subdir('apps')
@@ -144,7 +138,7 @@ boot_bundle_fixture = custom_target(
             app_target_by_name['test_vm_failures'],
             app_target_by_name['named'], app_target_by_name['provisiond'],
             app_target_by_name['rescue'], app_target_by_name['shell'],
-            app_target_by_name['tcpipd']],
+            app_target_by_name['tcpipd'], app_target_by_name['netd']],
     output: 'item-b-boot-bundle.bin',
     command: [
         python,
@@ -165,6 +159,7 @@ boot_bundle_fixture = custom_target(
         '--artifact', 'rescue', 'executable', 'recovery', '@INPUT12@',
         '--artifact', 'shell', 'executable', 'required,recovery', '@INPUT13@',
         '--artifact', 'tcpipd', 'executable', 'required,recovery', '@INPUT14@',
+        '--artifact', 'netd', 'executable', 'required,recovery', '@INPUT15@',
     ],
     build_by_default: true,
 )
@@ -454,6 +449,19 @@ if qemu.found()
             files('tools/test_runner.py'),
             build_root,
             '--skip-build',
+        ],
+        depends: [kernel, fat32_image, ext4_image, nevfs_image],
+    )
+    run_target(
+        'b7-device-test',
+        command: [
+            python,
+            files('tools/run_b7_device_test.py'),
+            '--kernel', kernel,
+            '--disk', fat32_image,
+            '--ext4', ext4_image,
+            '--nevfs', nevfs_image,
+            '--smp', '4',
         ],
         depends: [kernel, fat32_image, ext4_image, nevfs_image],
     )

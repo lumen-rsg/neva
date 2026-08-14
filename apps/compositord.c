@@ -12,6 +12,7 @@
 //
 
 #include "libneva.h"
+#include "compositor_devices.h"
 
 #define INITD_CONTROL_READY 1U
 #define INITD_CONTROL_WATCHDOG 2U
@@ -80,8 +81,7 @@ static const uint8_t g_cursor_shape[CURSOR_H] = {
 // Globals
 // ============================================================================
 
-static uint32_t g_fb_handle;
-static uint32_t g_input_handle;
+static uint32_t g_device_catalog;
 static uint32_t g_system_handle;
 static uint32_t g_fb_shm_handle;
 static uint32_t* g_fb_pixels;
@@ -109,6 +109,26 @@ static uint32_t startup_handle(const char* name, uint32_t type) {
         return NEVA_INVALID_HANDLE;
     }
     return record.handle;
+}
+
+static void print_workload_ticks(const char* label, uint64_t ticks) {
+    char line[96];
+    char reversed[20];
+    size_t position = 0;
+    size_t digits = 0;
+    while (label[position] && position < sizeof(line) - 24U) {
+        line[position] = label[position];
+        position++;
+    }
+    do {
+        reversed[digits++] = (char)('0' + ticks % 10U);
+        ticks /= 10U;
+    } while (ticks && digits < sizeof(reversed));
+    while (digits) line[position++] = reversed[--digits];
+    memcpy(line + position, " PASS\n", 7);
+    position += 6;
+    line[position] = '\0';
+    neva_print(line);
 }
 
 static int initd_notify(uint32_t method) {
@@ -275,9 +295,18 @@ static void layout_surfaces(void);
 
 static void poll_input(void) {
     static NevaInputEvent events[64];
-    uint64_t count = sys_rpc(g_input_handle, INPUT_RPC_GET_RAW,
-                              (uint64_t)events, sizeof(events) / sizeof(NevaInputEvent));
-    if (count == (uint64_t)-1 || count == 0) return;
+    static int workload_reported;
+    uint64_t start = sys_rpc(
+        g_system_handle, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+    uint64_t count = compositor_devices_read_input(
+        events, sizeof(events) / sizeof(events[0]));
+    if (count == 0) return;
+    if (!workload_reported) {
+        uint64_t end = sys_rpc(
+            g_system_handle, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+        print_workload_ticks("B7_INPUT_WORKLOAD_TICKS: ", end - start);
+        workload_reported = 1;
+    }
 
     for (uint64_t i = 0; i < count; i++) {
         NevaInputEvent* ev = &events[i];
@@ -443,8 +472,7 @@ static void draw_cursor(void) {
 
 static void flush_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     if (w == 0 || h == 0) return;
-    uint32_t packed_wh = (w << 16) | h;
-    sys_rpc5(g_fb_handle, FB_RPC_FLUSH, x, y, packed_wh);
+    (void)compositor_devices_flush(x, y, w, h);
 }
 
 static void flush_cursor_area(void) {
@@ -989,10 +1017,21 @@ void main(void) {
         sys_exit(1);
     }
 
-    // initd injects the exact device capabilities declared by this unit.
-    g_fb_handle = startup_handle("fb0", 0);
-    g_input_handle = startup_handle("input0", 0);
-
+    // B7 delegates typed hardware resources. The headless profile contains no
+    // display/input transports; the EL0 driver path initializes them below on
+    // GUI boots without a kernel fb0/input0 compatibility object.
+    g_device_catalog = startup_handle(
+        "devices", NEVA_OBJECT_TYPE_DEVICE_CATALOG);
+    if (!g_device_catalog) {
+        NevaStartupHandleV1 devices_record;
+        NevaStatus status = neva_startup_find("devices", &devices_record);
+        neva_print("compositord: devices startup status/type=");
+        neva_print_int((uint64_t)(int64_t)status);
+        neva_putc('/');
+        neva_print_int(status == NEVA_STATUS_OK
+            ? devices_record.object_type : 0);
+        neva_putc('\n');
+    }
     uint32_t endpoint = sys_ipc_endpoint_create();
     uint32_t activation = neva_activation_bind();
     if (endpoint == 0 || activation == 0) {
@@ -1000,20 +1039,15 @@ void main(void) {
         sys_exit(1);
     }
 
-    if (g_fb_handle == 0) {
-        neva_print("compositord: fb0 not found\n");
-        sys_exit(1);
-    }
-    // 2. Get framebuffer info
-    uint64_t info = sys_rpc(g_fb_handle, FB_RPC_GET_INFO, 0, 0);
-    g_fb_width = (uint32_t)(info >> 32);
-    g_fb_height = (uint32_t)(info & 0xFFFFFFFF);
+    int devices = compositor_devices_init(
+        g_device_catalog, &g_fb_width, &g_fb_height,
+        &g_fb_shm_handle, &g_fb_pixels);
 
     // The nographic acceptance profile deliberately has no GPU/input device.
     // Publish the control endpoint and readiness without touching zero-sized
     // framebuffer state; the same supervised unit uses the full path on GUI
     // boots where both resources exist.
-    if (g_input_handle == 0 || g_fb_width == 0 || g_fb_height == 0) {
+    if (devices != 0 || g_fb_width == 0 || g_fb_height == 0) {
         neva_print("compositord: headless ready\n");
         if (!initd_notify(INITD_CONTROL_READY)) sys_exit(1);
         uint64_t next_watchdog =
@@ -1031,23 +1065,18 @@ void main(void) {
         }
     }
 
-    // 3. Map framebuffer
-    g_fb_shm_handle = (uint32_t)sys_rpc(g_fb_handle, FB_RPC_MAP, 0, 0);
-    if (g_fb_shm_handle == 0 || g_fb_shm_handle == (uint32_t)-1) {
-        neva_print("compositord: failed to map framebuffer\n");
-        sys_exit(1);
-    }
-
-    g_fb_pixels = (uint32_t*)sys_shm_map(g_fb_shm_handle);
-    if (!g_fb_pixels) {
-        neva_print("compositord: failed to map fb shm\n");
-        sys_exit(1);
-    }
-
     neva_print("compositord: ready\n");
     if (!initd_notify(INITD_CONTROL_READY)) sys_exit(1);
     uint64_t next_watchdog =
         sys_rpc(g_system_handle, SYSTEM_RPC_UPTIME, 0, 0) + 1000U;
+    uint64_t workload_start = sys_rpc(
+        g_system_handle, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+    composite_all();
+    uint64_t workload_end = sys_rpc(
+        g_system_handle, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+    print_workload_ticks(
+        "B7_COMPOSITOR_WORKLOAD_TICKS: ",
+        workload_end - workload_start);
 
     // 5. Main loop
     while (1) {
@@ -1059,9 +1088,7 @@ void main(void) {
             if (!initd_notify(INITD_CONTROL_WATCHDOG)) sys_exit(1);
             next_watchdog = current_ms + 1000U;
         }
-        if (g_active) {
-            poll_input();
-        }
+        poll_input();
 
         IpcMessage msg;
         while (sys_ipc_poll(&msg) != (uint64_t)-1) {

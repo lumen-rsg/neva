@@ -1,6 +1,7 @@
 #include "block_service.h"
 #include "boot_bundle.h"
 #include "device_abi.h"
+#include "device_service.h"
 #include "filesystem_service.h"
 #include "neva_abi.h"
 #include "named.h"
@@ -172,6 +173,21 @@ ABI_ASSERT(DEVICE_RPC_RESET == 5);
 ABI_ASSERT(DEVICE_RPC_REMOVE == 6);
 ABI_ASSERT(IRQ_RPC_COMPLETE == 6);
 ABI_ASSERT(DMA_BUFFER_RPC_SYNC_FOR_CPU == 5);
+
+ABI_ASSERT(NEVA_NET_DRIVER_INTERFACE_ID == 0x4E4556414E455431ULL);
+ABI_ASSERT(NET_DRIVER_RPC_QUERY == 1);
+ABI_ASSERT(NET_DRIVER_RPC_OPEN_RING == 2);
+ABI_ASSERT(NET_DRIVER_RPC_KICK == 3);
+ABI_ASSERT(NET_DRIVER_RPC_CLOSE == 4);
+ABI_ASSERT(NEVA_PACKET_RING_DEPTH == 16U);
+ABI_ASSERT(NEVA_PACKET_BYTES_MAX == 1514U);
+ABI_ASSERT(NEVA_PACKET_RING_BYTES == 65536U);
+ABI_ASSERT(sizeof(NevaNetDriverInfoV1) == 56U);
+ABI_ASSERT(sizeof(NevaPacketRingOpenV1) == 48U);
+ABI_ASSERT(sizeof(NevaPacketRingHeaderV1) == 64U);
+ABI_ASSERT(sizeof(NevaPacketDescriptorV1) == 32U);
+ABI_ASSERT(offsetof(NevaPacketRingHeaderV1, tx_producer) == 20U);
+ABI_ASSERT(offsetof(NevaPacketDescriptorV1, completion_generation) == 16U);
 
 ABI_ASSERT(NEVA_BLOCK_VOLUME_INTERFACE_ID == 0x4E455641424C4B31ULL);
 ABI_ASSERT(NEVA_BLOCK_QUEUE_DEPTH_MAX == 32U);

@@ -141,9 +141,6 @@ void main(void) {
     add_entry("console", HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);
     add_entry("vfs", HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);
     add_entry("kmsg", HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC);
-    add_entry("fb0", HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);
-    add_entry("input0", HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC);
-    add_entry("net0", HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);
     add_entry("auth", HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);
     add_entry("compositor", HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);
     add_entry("tcpip", HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);

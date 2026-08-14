@@ -1,6 +1,6 @@
 # Audit Item B: Isolated Services and Filesystem Boundary
 
-Status: implementation active as of 2026-08-14; B0-B6 are closed, B7 is next,
+Status: implementation active as of 2026-08-14; B0-B7 are closed, B8 is next,
 and Item B remains open through the later migration milestones
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
@@ -1081,7 +1081,7 @@ through lifecycle transitions without restoring ambient nameserver authority.
 B6 is closed. Its runtime gate includes the hostile path/right matrix, manifest
 grant and private-temp isolation, ambient-catalog denial, account/provision
 views, provider/vfsd restart stability, and the remote PagerFile-to-exec bridge.
-The full strict verification evidence is recorded in `AUDIT.md`. B7 is next.
+The full strict verification evidence is recorded in `AUDIT.md`. B7 is closed.
 
 1. Change spawn defaults to an empty filesystem view and migrate every system
    unit to explicit read-only, read-write, state, runtime, temporary, device, and
@@ -1114,6 +1114,26 @@ C6 while Item B continues.
 Gate: device reset/removal, service crash/restart, ring corruption, DMA bounds,
 and consumer behavior pass on SMP QEMU and, where supported, physical ARM64
 hardware.
+
+B7 closed on 2026-08-14. The typed catalog now publishes block, network, display,
+and input transports without initializing their normal-runtime drivers in EL1.
+Supervised `netd` owns VirtIO net and serves `tcpipd` through a stable activation
+remote plus a bounded 16-entry shared packet ring. Compositord directly owns the
+VirtIO GPU, keyboard, and mouse resources, including IRQ bindings, bounded DMA,
+queue negotiation, scanout flush, and input recycling. Service-domain death masks
+IRQs, resets each device, invalidates mappings/generations, and forces complete
+queue reconstruction by the replacement process.
+
+The dedicated gate corrupts the packet-ring header, measures a DHCP send and a
+complete compositor frame/flush, injects a real keyboard event, and restarts
+netd, tcpipd, and compositord. It passes at 1/4/8 vCPUs. The canonical regression
+passes 53/56/60 checks with two consecutive clean SMP-8 runs, and the allocation-
+failure kernel passes 56/59/63 checks with two consecutive clean SMP-8 runs. The
+strict build, 25 host tests, eight sanitizer fuzz domains, recovery/media gates,
+and reproducibility across 105 artifacts pass. No supported physical ARM64
+VirtIO GPU/input/network profile exists in this repository, so the conditional
+hardware half of the gate is not applicable. The normative boundary and closing
+counter samples are in `docs/architecture/item-b-device-services.md`. B8 is next.
 
 ### B8: Remaining process and session policy
 

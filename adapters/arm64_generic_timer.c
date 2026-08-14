@@ -59,10 +59,6 @@ static void timer_irq_handler_cb(uint32_t intid, void* ctx) {
     // Timer IRQs are per-CPU scheduling events. Wall time and deadlines come
     // from the one system-wide architectural counter, so SMP cannot speed them up.
     scheduler_tick();
-    if (cpu && cpu->cpu_id == 0) {
-        extern void fb_console_blink_tick(void);
-        fb_console_blink_tick();
-    }
     if (cpu) cpu->preempt_requested = 1;
 }
 

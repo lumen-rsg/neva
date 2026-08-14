@@ -1,6 +1,7 @@
 #include "device_resource.h"
 
 #include "device_abi.h"
+#include "debug.h"
 #include "event.h"
 #include "gic.h"
 #include "handle.h"
@@ -28,7 +29,10 @@ extern void kfree(void* pointer);
 #define VIRTIO_MMIO_VENDOR_ID 0x00CU
 #define VIRTIO_MMIO_STATUS 0x070U
 #define VIRTIO_MAGIC 0x74726976U
+#define VIRTIO_DEVICE_NETWORK 1U
 #define VIRTIO_DEVICE_BLOCK 2U
+#define VIRTIO_DEVICE_GPU 16U
+#define VIRTIO_DEVICE_INPUT 18U
 
 #define DEVICE_MAPPING_MAX 8U
 #define DEVICE_CATALOG_LIMIT 8U
@@ -55,10 +59,28 @@ struct NevaDeviceObject {
     uint64_t device_id;
     uint32_t vendor_id;
     uint32_t transport_index;
+    uint32_t virtio_device_id;
+    uint32_t device_class;
     uint32_t reset_generation;
     NevaIrqObject* irq;
     uint8_t present;
 };
+
+static uint32_t virtio_device_class(uint32_t device_id) {
+    if (device_id == VIRTIO_DEVICE_BLOCK) return NEVA_DEVICE_BLOCK;
+    if (device_id == VIRTIO_DEVICE_NETWORK) return NEVA_DEVICE_NETWORK;
+    if (device_id == VIRTIO_DEVICE_GPU) return NEVA_DEVICE_DISPLAY;
+    if (device_id == VIRTIO_DEVICE_INPUT) return NEVA_DEVICE_INPUT;
+    return NEVA_DEVICE_OTHER;
+}
+
+static const char* virtio_device_name(uint32_t device_id) {
+    if (device_id == VIRTIO_DEVICE_BLOCK) return "virtio-blk";
+    if (device_id == VIRTIO_DEVICE_NETWORK) return "virtio-net";
+    if (device_id == VIRTIO_DEVICE_GPU) return "virtio-gpu";
+    if (device_id == VIRTIO_DEVICE_INPUT) return "virtio-input";
+    return "virtio-device";
+}
 
 struct NevaIrqObject {
     NevaObject base;
@@ -942,7 +964,7 @@ static uint64_t device_rpc(NevaObject* object, const NevaMessage* message) {
             .size = sizeof(info),
             .device_id = device->device_id,
             .vendor_id = device->vendor_id,
-            .device_class = NEVA_DEVICE_BLOCK,
+            .device_class = device->device_class,
             .flags = NEVA_DEVICE_FLAG_RESETTABLE | NEVA_DEVICE_FLAG_DMA_CAPABLE,
             .irq_count = 1,
             .mmio_count = 1,
@@ -1208,14 +1230,17 @@ static uint64_t catalog_rpc(NevaObject* object, const NevaMessage* message) {
                 spinlock_irq_restore(catalog_state);
                 return NEVA_STATUS_BAD_STATE;
             }
-            const char prefix[] = "virtio-blk";
-            for (uint32_t j = 0; j < sizeof(prefix) - 1; j++) {
-                entries[i].name[j] = prefix[j];
+            const char* prefix = virtio_device_name(device->virtio_device_id);
+            uint32_t prefix_length = 0;
+            while (prefix[prefix_length] != '\0'
+                   && prefix_length < sizeof(entries[i].name) - 2U) {
+                entries[i].name[prefix_length] = prefix[prefix_length];
+                prefix_length++;
             }
-            entries[i].name[sizeof(prefix) - 1] =
+            entries[i].name[prefix_length] =
                 (char)('0' + device->transport_index % 10U);
             entries[i].device_id = device->device_id;
-            entries[i].device_class = NEVA_DEVICE_BLOCK;
+            entries[i].device_class = device->device_class;
             entries[i].flags = NEVA_DEVICE_FLAG_RESETTABLE
                 | NEVA_DEVICE_FLAG_DMA_CAPABLE;
             entries[i].irq_count = 1;
@@ -1305,18 +1330,24 @@ void device_resource_init(const DtbInfo* hardware) {
     for (uint32_t i = 0; i < count
                          && g_catalog.device_count < DEVICE_CATALOG_LIMIT; i++) {
         uintptr_t transport = base + (uintptr_t)i * VIRTIO_MMIO_STRIDE;
+        uint32_t virtio_id = mmio_read32(transport, VIRTIO_MMIO_DEVICE_ID);
+        uint32_t device_class = virtio_device_class(virtio_id);
         if (mmio_read32(transport, VIRTIO_MMIO_MAGIC_VALUE) != VIRTIO_MAGIC
-            || mmio_read32(transport, VIRTIO_MMIO_DEVICE_ID)
-                   != VIRTIO_DEVICE_BLOCK) {
+            || device_class == NEVA_DEVICE_OTHER) {
             continue;
         }
         NevaDeviceObject* device = &g_devices[g_catalog.device_count];
         object_init_typed(&device->base, &device_vtable, NEVA_OBJECT_DEVICE);
         spinlock_init(&device->lock);
         device->mmio_base = transport;
-        device->device_id = 0x56424C4B00000000ULL | ((uint64_t)i + 1U);
+        device->device_id = 0x5649525400000000ULL
+            | ((uint64_t)virtio_id << 32) | ((uint64_t)i + 1U);
         device->vendor_id = mmio_read32(transport, VIRTIO_MMIO_VENDOR_ID);
         device->transport_index = i;
+        device->virtio_device_id = virtio_id;
+        device->device_class = device_class;
+        LOG_INFO_U("device catalog: virtio id=", virtio_id);
+        LOG_INFO_U("device catalog: transport=", i);
         device->reset_generation = 1;
         device->present = 1;
         NevaIrqObject* irq = &g_irqs[g_catalog.device_count];

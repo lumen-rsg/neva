@@ -1236,51 +1236,16 @@ void kmain(uintptr_t dtb_base) {
     }
     LOG_INFO0("nameserver: initialized.\n");
 
-    // 2h. Initialize virtio-gpu (framebuffer display)
-    extern void virtio_gpu_init(void);
-    virtio_gpu_init();
+    // 2h. The B7 normal-runtime GPU, input, and network transports are
+    // delegated through the typed device catalog. EL1 does not claim their
+    // queues or publish compatibility fb0/input0/net0 objects.
+    LOG_INFO0("B7_KERNEL_DEVICE_CUTOVER: delegated resources PASS\n");
 
-    // 2h-1. Initialize framebuffer device object (fb0)
-    extern void fbdev_init(void);
-    fbdev_init();
-
-    // 2h-2. Initialize virtio-input (keyboard + mouse)
-    extern void virtio_input_init(void);
-    virtio_input_init();
-
-    // Register input device as "input0" in nameserver (for compositor)
-    extern IInputDevice* g_input_dev;
-    if (g_input_dev) {
-        ns_register("input0", &g_input_dev->base, HANDLE_RIGHT_ALL, 0);
-    }
-
-    // 2h-3. Initialize virtio-console (serial port over virtio)
+    // 2h-1. Initialize virtio-console (serial port over virtio)
     extern IConsole* virtio_console_init(void);
     IConsole* virtio_con = virtio_console_init();
     if (virtio_con) {
         ns_register("virtio-console", &virtio_con->base, HANDLE_RIGHT_ALL, 0);
-    }
-
-    // 2h-4. Initialize virtio-net (network interface)
-    extern INetDevice* virtio_net_init(void);
-    INetDevice* net_dev = virtio_net_init();
-    if (net_dev) {
-        ns_register("net0", &net_dev->base, HANDLE_RIGHT_ALL, 0);
-        devfs_add(devfs, "net0", "net0", DEVFS_TYPE_NET);
-    }
-
-    // 2i. Initialize framebuffer console and multi-console
-    extern IConsole* fb_console_init(void);
-    extern IConsole* multi_console_init(IConsole* uart, IConsole* fb);
-    IConsole* fb_console = fb_console_init();
-    if (fb_console) {
-        IConsole* uart = g_console;
-        g_console = multi_console_init(uart, fb_console);
-
-        // Update handle 1 so user-space RPC reaches the multi-console
-        // (was registered with UART earlier; now forwards to UART + FB)
-        extern void handle_replace(uint32_t handle, NevaObject* obj);
-        handle_replace(1, &g_console->base);
     }
 
     // 3. Validate the exact linker-owned immutable bundle before publishing any

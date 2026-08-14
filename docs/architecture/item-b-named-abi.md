@@ -30,8 +30,10 @@ Names are 1-31 bytes, NUL terminated, and contain only ASCII letters, digits,
 | admin | bounded entries | `NAMED_RPC_COUNT` | initd only |
 
 Public entries are exactly the precomputed compatibility set: `console`, `vfs`,
-optional `kmsg`, `fb0`, `input0`, and `net0`, plus the stable activation objects
-`auth`, `compositor`, and `tcpip`. Unknown or hidden names return `NOT_FOUND`.
+optional `kmsg`, plus the stable activation objects `auth`, `compositor`, and
+`tcpip`. B7 retired the `fb0`, `input0`, and `net0` aliases when their drivers
+moved to explicitly granted EL0 device services. Unknown or hidden names return
+`NOT_FOUND`.
 `named` duplicates a retained master with the entry's fixed rights. Duplication
 uses append-only syscall 55 (`SYS_HANDLE_DUP`) and intersects requested and
 source rights, so publication cannot amplify authority. Unknown rights bits are

@@ -1,8 +1,8 @@
 [Unit]
 Name=tcpip.service
 Type=service
-Requires=tcpip.endpoint,named.service
-After=tcpip.endpoint,named.service
+Requires=tcpip.endpoint,named.service,netd.service
+After=tcpip.endpoint,named.service,netd.service
 
 [Service]
 Exec=tcpipd
@@ -17,7 +17,7 @@ StartLimitBurst=5
 StableReadyMs=30000
 
 [Capabilities]
-Require=console=bootstrap.console|write+rpc,system=bootstrap.system|read+rpc,net0=bootstrap.net0|read+write+rpc+transfer|optional
+Require=console=bootstrap.console|write+rpc,system=bootstrap.system|read+rpc,net.driver=netd.driver|write+rpc+inspect+transfer
 
 [Filesystem]
 Root=empty

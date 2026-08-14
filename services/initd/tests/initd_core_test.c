@@ -103,8 +103,8 @@ static int test_manifest_and_transaction(size_t size) {
     failed += expect(init_manifest_parse(g_bytes, size, &g_manifest)
                          == INIT_STATUS_OK,
                      "compiled manifest parses");
-    failed += expect(g_manifest.unit_count == 19 && g_manifest.edge_count == 83
-                         && g_manifest.capability_count == 40
+    failed += expect(g_manifest.unit_count == 20 && g_manifest.edge_count == 87
+                         && g_manifest.capability_count == 39
                          && g_manifest.fs_rule_count == 4,
                      "manifest record counts");
 
@@ -126,6 +126,7 @@ static int test_manifest_and_transaction(size_t size) {
         &g_manifest, "vm-failure.service");
     int provision = init_manifest_find_unit(&g_manifest, "provision.service");
     int named = init_manifest_find_unit(&g_manifest, "named.service");
+    int netd = init_manifest_find_unit(&g_manifest, "netd.service");
     int root_mount = init_manifest_find_unit(&g_manifest, "root.mount");
     int shell = init_manifest_find_unit(&g_manifest, "shell.service");
     int tcpip_endpoint = init_manifest_find_unit(
@@ -138,7 +139,8 @@ static int test_manifest_and_transaction(size_t size) {
                          && nevfsfs >= 0 && vfsd >= 0 && vfs_client >= 0
                          && vm_failure >= 0
                          && provision >= 0 && root_mount >= 0
-                         && shell >= 0 && named >= 0 && tcpip_endpoint >= 0
+                         && shell >= 0 && named >= 0 && netd >= 0
+                         && tcpip_endpoint >= 0
                          && tcpip >= 0 && target >= 0,
                      "unit lookup");
     failed += expect(init_manifest_string_equals(
@@ -151,7 +153,7 @@ static int test_manifest_and_transaction(size_t size) {
                          &g_manifest, "default.target", &transaction)
                          == INIT_STATUS_OK,
                      "default transaction plans");
-    failed += expect(transaction.job_count == 18,
+    failed += expect(transaction.job_count == 19,
                      "transaction order is deterministic");
     failed += expect(transaction_level(&transaction, auth_endpoint) == 0
                          && transaction_level(&transaction,
@@ -167,6 +169,7 @@ static int test_manifest_and_transaction(size_t size) {
                          && transaction_level(&transaction, vfsd) == 3
                          && transaction_level(&transaction, vfs_client) == 7
                          && transaction_level(&transaction, named) == 1
+                         && transaction_level(&transaction, netd) == 1
                          && transaction_level(&transaction, auth) == 5
                          && transaction_level(&transaction, compositor) == 2
                          && transaction_level(&transaction, tcpip) == 2
@@ -230,6 +233,7 @@ static int test_supervisor(void) {
         &g_manifest, "vfs-client.service");
     int provision = init_manifest_find_unit(&g_manifest, "provision.service");
     int named = init_manifest_find_unit(&g_manifest, "named.service");
+    int netd = init_manifest_find_unit(&g_manifest, "netd.service");
     int tcpip = init_manifest_find_unit(&g_manifest, "tcpip.service");
     int shell = init_manifest_find_unit(&g_manifest, "shell.service");
     int target = init_manifest_find_unit(&g_manifest, "default.target");
@@ -267,8 +271,16 @@ static int test_supervisor(void) {
                          named_generation, 4) == INIT_STATUS_OK
                          && supervisor.units[compositor].state
                                 == INIT_STATE_STARTING
-                         && supervisor.units[tcpip].state == INIT_STATE_STARTING,
+                         && supervisor.units[tcpip].state == INIT_STATE_QUEUED,
                      "named readiness advances activation services");
+
+    uint32_t netd_generation = supervisor.units[netd].generation;
+    failed += expect(init_supervisor_notify_ready(
+                         &supervisor, (uint16_t)netd,
+                         netd_generation, 5) == INIT_STATUS_OK
+                         && supervisor.units[tcpip].state
+                                == INIT_STATE_STARTING,
+                     "network driver readiness advances tcpip");
 
     failed += expect(supervisor.units[provision].state == INIT_STATE_QUEUED
                          && supervisor.units[auth].state == INIT_STATE_QUEUED,
@@ -431,7 +443,7 @@ static int test_supervisor(void) {
                          "expected shutdown signal is accepted as success");
     }
     failed += expect(!supervisor.shutdown_active
-                         && fake.stop_order_count == shutdown_stop_base + 13U
+                         && fake.stop_order_count == shutdown_stop_base + 14U
                          && fake.stop_calls[shell] > 0
                          && fake.stop_calls[auth] > 0
                          && fake.stop_calls[provision] > 0
@@ -444,6 +456,7 @@ static int test_supervisor(void) {
                          && fake.stop_calls[vfs_client] > 0
                          && fake.stop_calls[compositor] > 0
                          && fake.stop_calls[named] > 0
+                         && fake.stop_calls[netd] > 0
                          && fake.stop_calls[tcpip] > 0,
                      "services stop in reverse readiness order");
     return failed;
@@ -500,6 +513,7 @@ static int test_shutdown_deadline(void) {
     int failed = 0;
     int compositor = init_manifest_find_unit(&g_manifest, "compositor.service");
     int named = init_manifest_find_unit(&g_manifest, "named.service");
+    int netd = init_manifest_find_unit(&g_manifest, "netd.service");
     int tcpip = init_manifest_find_unit(&g_manifest, "tcpip.service");
     FakeBackend fake = { 0 };
     static const InitBackendVTable vtable = {
@@ -521,12 +535,16 @@ static int test_shutdown_deadline(void) {
                          supervisor.units[named].generation, 1)
                          == INIT_STATUS_OK
                          && init_supervisor_notify_ready(
+                                &supervisor, (uint16_t)netd,
+                                supervisor.units[netd].generation, 2)
+                                == INIT_STATUS_OK
+                         && init_supervisor_notify_ready(
                                 &supervisor, (uint16_t)compositor,
-                                supervisor.units[compositor].generation, 2)
+                                supervisor.units[compositor].generation, 3)
                                 == INIT_STATUS_OK
                          && init_supervisor_notify_ready(
                                 &supervisor, (uint16_t)tcpip,
-                                supervisor.units[tcpip].generation, 3)
+                                supervisor.units[tcpip].generation, 4)
                                 == INIT_STATUS_OK,
                      "shutdown-deadline services reach ready");
     InitStatus shutdown_status = init_supervisor_shutdown(&supervisor, 4);

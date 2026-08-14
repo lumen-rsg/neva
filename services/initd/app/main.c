@@ -74,7 +74,7 @@ static int verify_bundle_object(void) {
         (uint64_t)(uintptr_t)&info, sizeof(info));
     if (status != NEVA_STATUS_OK || info.magic != NEVA_BOOT_INFO_MAGIC
         || info.version != NEVA_SERVICE_ABI_VERSION || info.size != sizeof(info)
-        || info.flags != 0 || info.artifact_count != 15 || info.bundle_id == 0
+        || info.flags != 0 || info.artifact_count != 16 || info.bundle_id == 0
         || info.rollback_index != 0) {
         return -1;
     }
@@ -881,6 +881,21 @@ static int verify_filesystem_restarts(void) {
     return 0;
 }
 
+static int verify_b7_driver_restarts(void) {
+    int netd = init_manifest_find_unit(&g_manifest, "netd.service");
+    int tcpip = init_manifest_find_unit(&g_manifest, "tcpip.service");
+    int compositor = init_manifest_find_unit(
+        &g_manifest, "compositor.service");
+    if (netd < 0 || tcpip < 0 || compositor < 0) return -1;
+    if (terminate_and_restart(netd) < 0) return -2;
+    // The stable driver port survives netd death, while the old shared mapping
+    // is retired with its owner. Restarting tcpipd reconstructs both handles
+    // and proves that no stale ring becomes ambient authority.
+    if (terminate_and_restart(tcpip) < 0) return -3;
+    if (terminate_and_restart(compositor) < 0) return -4;
+    return 0;
+}
+
 static int run_vm_failure_service(void) {
     if ((int64_t)sys_rpc(
             g_backend.system, SYSTEM_RPC_VM_FAILURE_STATE, 0, 0) < 0) {
@@ -991,6 +1006,14 @@ void main(void) {
         neva_println("B6_AUTH_ACCOUNT_CONSUMER: FAIL");
         sys_exit(1);
     }
+    int b7_restart = verify_b7_driver_restarts();
+    if (b7_restart < 0) {
+        neva_print("B7_DRIVER_RESTART: FAIL stage=");
+        neva_print_int((uint64_t)(-b7_restart));
+        neva_putc('\n');
+        sys_exit(1);
+    }
+    neva_println("B7_DRIVER_RESTART: reset/ring/consumer PASS");
     if (run_vm_failure_service() < 0) {
         neva_println("VM_FAILURE_TEST: service transaction FAIL");
         sys_exit(1);

@@ -20,6 +20,7 @@ initd_unit_sources = files(
     'units/ext4fs.service.unit',
     'units/fat32fs.service.unit',
     'units/named.service.unit',
+    'units/netd.service.unit',
     'units/nevfsfs.service.unit',
     'units/provision.service.unit',
     'units/root.mount.unit',

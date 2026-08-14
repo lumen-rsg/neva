@@ -75,6 +75,7 @@ app_names = [
     'revoke_test',
     'nettest',
     'tcpipd',
+    'netd',
     'blockd',
     'fsd',
     'test_block_service',
@@ -177,6 +178,19 @@ net_packet_object = custom_target(
     ],
 )
 
+compositor_devices_object = custom_target(
+    'compositor-devices-object',
+    input: 'compositor_devices.c',
+    output: 'compositor_devices.o',
+    depfile: 'compositor_devices.o.d',
+    command: [
+        cross_cc,
+    ] + app_c_args + [
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+        '-c', '@INPUT@', '-o', '@OUTPUT@',
+    ],
+)
+
 vfsd_manifest_object = custom_target(
     'vfsd-manifest-object',
     input: '../services/initd/src/manifest.c',
@@ -213,6 +227,9 @@ foreach app_name : app_names
     app_inputs = [crt0_object, libneva_object, app_object]
     if app_name == 'tcpipd'
         app_inputs += [net_packet_object]
+    endif
+    if app_name == 'compositord'
+        app_inputs += [compositor_devices_object]
     endif
     if app_name == 'vfsd'
         app_inputs += [vfsd_manifest_object]

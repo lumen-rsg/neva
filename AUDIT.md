@@ -805,8 +805,41 @@ Progress:
   bundle and initd-death recovery reach their sealed markers; all three hostile-
   media cases pass; and two isolated builds match across 104 artifacts.
 
-Item B remains open with B7 next. B6 is closed and unblocks C6; input/GPU/network
-service migration and the later B8/B9 process-policy/EL1-removal gates remain.
+- B7 closed on 2026-08-14. The typed device catalog now publishes VirtIO block,
+  network, display, and input transports, while the production kernel source set
+  no longer links the normal-runtime EL1 network, GPU, input, framebuffer,
+  framebuffer-console, or multi-console implementations. EL1 retains only typed
+  catalog/resource mediation, bounded DMA, IRQ delivery, crash-time reset, and
+  the accepted early UART/panic path.
+  Supervised `netd.service` owns VirtIO net behind an empty filesystem view and a
+  stable `net.driver` activation remote. `tcpipd` transfers one 64 KiB shared
+  region and event, then exchanges packets through separate 16-entry TX/RX rings
+  with 1,514-byte packet bounds. The driver validates ring generations, counter
+  distances, exact slot offsets, lengths, flags, and reserved fields before
+  touching DMA; a deliberately corrupted header returns `INVALID_ARGUMENT`.
+  Compositord now opens the GPU, keyboard, and mouse from its explicitly granted
+  catalog, binds every IRQ to its service domain, creates bounded DMA domains,
+  negotiates queues in EL0, flushes an 800x600 maximum scanout, and recycles exact
+  input-event descriptors. Device-domain teardown masks IRQs, resets transports,
+  advances generations, and invalidates mappings before initd restarts netd,
+  tcpipd, or compositord and reconstructs their queues.
+  The dedicated `b7-device-test` passes at 1/4/8 vCPUs with real VirtIO net/GPU/
+  keyboard/mouse devices, packet-ring corruption, measured DHCP and compositor
+  workloads, a QEMU-monitor-injected key event, and post-crash consumer recovery.
+  The strict build and all 25 host tests pass; all eight sanitizer fuzz domains
+  pass; canonical QEMU regression passes 53/56/60 checks at 1/4/8 vCPUs plus a
+  second consecutive clean 60-check SMP-8 run; allocation-failure kernels pass
+  56/59/63 checks plus a second consecutive clean 63-check SMP-8 run; corrupt
+  bundle and initd-death recovery reach their sealed markers; all three hostile-
+  media cases pass; and two isolated builds match across 105 artifacts. The
+  repository has no supported physical ARM64 VirtIO GPU/input/network profile,
+  so the conditional hardware gate is not applicable. The frozen ownership,
+  ring, reset, and measurement contract is
+  `docs/architecture/item-b-device-services.md`.
+
+Item B remains open with B8 next. B6 remains the filesystem boundary that
+unblocks C6, B7 is closed, and the later B8/B9 process-policy/EL1-removal gates
+remain.
 
 ### [ ] C. Complete virtual memory and process primitives
 

@@ -2,6 +2,7 @@
 
 #include "libneva.h"
 #include "block_service.h"
+#include "device_service.h"
 #include "filesystem_service.h"
 #include "named.h"
 
@@ -158,10 +159,6 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
     context->system = startup_handle("system", 0);
     context->vfs = startup_handle("vfs", 0);
     context->credential = startup_handle("credential", 0);
-    context->kmsg = startup_handle("kmsg", 0);
-    context->framebuffer = startup_handle("fb0", 0);
-    context->input = startup_handle("input0", 0);
-    context->net = startup_handle("net0", 0);
     context->devices = startup_handle(
         "devices", NEVA_OBJECT_TYPE_DEVICE_CATALOG);
     context->init_domain = startup_handle(
@@ -199,27 +196,36 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
         if (unit_executable_is(manifest, unit, "authd")
             || unit_executable_is(manifest, unit, "compositord")
             || unit_executable_is(manifest, unit, "tcpipd")
+            || unit_executable_is(manifest, unit, "netd")
             || unit_executable_is(manifest, unit, "blockd")
             || unit_executable_is(manifest, unit, "fsd")
             || unit_executable_is(manifest, unit, "vfsd")) {
             int is_blockd = unit_executable_is(manifest, unit, "blockd");
             int is_fsd = unit_executable_is(manifest, unit, "fsd");
             int is_vfsd = unit_executable_is(manifest, unit, "vfsd");
+            int is_netd = unit_executable_is(manifest, unit, "netd");
             uint64_t interface_id = is_blockd ? NEVA_BLOCK_VOLUME_INTERFACE_ID
                 : is_fsd ? NEVA_MOUNT_PROVIDER_INTERFACE_ID
                 : is_vfsd ? NEVA_NAMESPACE_INTERFACE_ID
+                : is_netd ? NEVA_NET_DRIVER_INTERFACE_ID
                 : NEVA_ACTIVATION_INTERFACE_BASE + unit + 1U;
             context->activation_port[unit] = create_port(
                 context->factory, interface_id,
                 NEVA_SERVICE_PORT_FLAG_ACTIVATABLE, 8, 8);
-            context->activation_remote[unit] = (is_blockd || is_fsd || is_vfsd)
+            context->activation_remote[unit] =
+                (is_blockd || is_fsd || is_vfsd || is_netd)
                 ? mint_remote_v2(
                       context->activation_port[unit],
                       is_fsd ? NEVA_OBJECT_TYPE_MOUNT_PROVIDER
                              : is_vfsd ? NEVA_OBJECT_TYPE_NAMESPACE_VIEW
                                        : NEVA_OBJECT_TYPE_REMOTE_OBJECT,
                       interface_id, 1,
-                      is_blockd
+                      is_netd
+                          ? (1U << (NET_DRIVER_RPC_QUERY - 1U))
+                                | (1U << (NET_DRIVER_RPC_OPEN_RING - 1U))
+                                | (1U << (NET_DRIVER_RPC_KICK - 1U))
+                                | (1U << (NET_DRIVER_RPC_CLOSE - 1U))
+                          : is_blockd
                           ? (1U << (BLOCK_VOLUME_RPC_QUERY - 1U))
                                 | (1U << (BLOCK_VOLUME_RPC_OPEN_QUEUE - 1U))
                                 | (1U << (BLOCK_VOLUME_RPC_FLUSH - 1U))
@@ -276,6 +282,12 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
         if (definition->kind != INIT_UNIT_SERVICE) {
             continue;
         }
+        if (unit_executable_is(manifest, unit, "netd")) {
+            // Root=empty with no filesystem rules is represented by absence of
+            // a namespace capability. This also avoids retaining a useless
+            // initd handle across driver restarts.
+            continue;
+        }
         context->unit_namespace[unit] = mint_remote_v2(
             namespace_port, NEVA_OBJECT_TYPE_NAMESPACE_VIEW,
             NEVA_NAMESPACE_INTERFACE_ID,
@@ -326,18 +338,6 @@ static int provider_handle(InitCapabilityBackend* context,
                    manifest, capability->provider, "bootstrap.system")) {
         *handle = context->system;
     } else if (init_manifest_string_equals(
-                   manifest, capability->provider, "bootstrap.kmsg")) {
-        *handle = context->kmsg;
-    } else if (init_manifest_string_equals(
-                   manifest, capability->provider, "bootstrap.fb0")) {
-        *handle = context->framebuffer;
-    } else if (init_manifest_string_equals(
-                   manifest, capability->provider, "bootstrap.input0")) {
-        *handle = context->input;
-    } else if (init_manifest_string_equals(
-                   manifest, capability->provider, "bootstrap.net0")) {
-        *handle = context->net;
-    } else if (init_manifest_string_equals(
                    manifest, capability->provider, "bootstrap.devices")) {
         *handle = context->devices;
     } else if (init_manifest_string_equals(
@@ -387,6 +387,25 @@ static int provider_handle(InitCapabilityBackend* context,
         *handle = NEVA_INVALID_HANDLE;
         for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
             if (unit_name_is(manifest, unit, "vfsd.service")) {
+                *handle = context->activation_remote[unit];
+            }
+        }
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "netd.driver")) {
+        *handle = NEVA_INVALID_HANDLE;
+        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
+            if (unit_name_is(manifest, unit, "netd.service")) {
+                if (!context->activation_remote[unit]) {
+                    context->activation_remote[unit] = mint_remote_v2(
+                        context->activation_port[unit],
+                        NEVA_OBJECT_TYPE_REMOTE_OBJECT,
+                        NEVA_NET_DRIVER_INTERFACE_ID, 1,
+                        (1U << (NET_DRIVER_RPC_QUERY - 1U))
+                            | (1U << (NET_DRIVER_RPC_OPEN_RING - 1U))
+                            | (1U << (NET_DRIVER_RPC_KICK - 1U))
+                            | (1U << (NET_DRIVER_RPC_CLOSE - 1U)),
+                        NEVA_REMOTE_FLAG_ALLOW_ASYNC);
+                }
                 *handle = context->activation_remote[unit];
             }
         }
@@ -622,6 +641,15 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
         goto spawned_fail;
     }
     context->process_pid[unit] = process_info.process_id;
+    if (unit_name_is(manifest, unit, "tcpip.service")) {
+        for (uint16_t candidate = 0; candidate < manifest->unit_count;
+             candidate++) {
+            if (!unit_name_is(manifest, candidate, "netd.service")) continue;
+            (void)sys_handle_close(context->activation_remote[candidate]);
+            context->activation_remote[candidate] = 0;
+            break;
+        }
+    }
     (void)sys_handle_close(domain);
     context->domain[unit] = 0;
     *process_cookie = (uint32_t)process;

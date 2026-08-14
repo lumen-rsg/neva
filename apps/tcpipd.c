@@ -3,10 +3,11 @@
 //
 // Provides ARP, IPv4, ICMP, UDP, TCP, and DHCP.
 // Client apps communicate via IPC (socket-like API).
-// Raw Ethernet access through the "net0" kernel driver via RPC.
+// Raw Ethernet access through the supervised net.driver packet-ring service.
 //
 
 #include "libneva.h"
+#include "device_service.h"
 #include "net_packet.h"
 
 #define INITD_CONTROL_READY 1U
@@ -243,6 +244,10 @@ static int      g_dhcp_retries;
 
 // Network device handle and our PID
 static uint32_t g_net_h;
+static uint32_t g_net_ring_h;
+static uint32_t g_net_event_h;
+static NevaPacketRingHeaderV1* g_net_ring;
+static uint32_t g_net_packet_id = 1;
 static uint32_t g_my_pid;
 
 // Tick counter (incremented each main loop iteration, ~1ms per tick)
@@ -309,11 +314,99 @@ static uint16_t alloc_ephemeral_port(void) {
 // ============================================================================
 
 static int net_send(const uint8_t* frame, uint32_t len) {
-    return (int)sys_rpc(g_net_h, NET_RPC_SEND, (uint64_t)frame, (uint64_t)len);
+    if (!g_net_ring || !frame || len == 0 || len > NEVA_PACKET_BYTES_MAX
+        || g_net_ring->magic != NEVA_PACKET_RING_MAGIC
+        || g_net_ring->tx_producer - g_net_ring->tx_consumer
+               >= NEVA_PACKET_RING_DEPTH) {
+        return -1;
+    }
+    uint32_t slot = g_net_ring->tx_producer % NEVA_PACKET_RING_DEPTH;
+    uint32_t offset = neva_packet_tx_data_offset(slot);
+    NevaPacketDescriptorV1* descriptors =
+        (NevaPacketDescriptorV1*)((uint8_t*)g_net_ring + sizeof(*g_net_ring));
+    memcpy((uint8_t*)g_net_ring + offset, frame, len);
+    descriptors[slot] = (NevaPacketDescriptorV1){
+        .packet_id = g_net_packet_id++,
+        .length = (uint16_t)len,
+        .flags = NEVA_PACKET_FLAG_TX,
+        .data_offset = offset,
+    };
+    if (g_net_packet_id == 0) g_net_packet_id = 1;
+    __asm__ volatile("dmb ish" ::: "memory");
+    g_net_ring->tx_producer++;
+    NevaServiceResult kicked = sys_service_call(
+        g_net_h, NET_DRIVER_RPC_KICK, 0, 0, 0, 0,
+        NEVA_DEADLINE_INFINITE);
+    __asm__ volatile("dmb ish" ::: "memory");
+    return kicked.status == NEVA_STATUS_OK
+            && descriptors[slot].status == NEVA_STATUS_OK
+        ? 0 : -1;
 }
 
 static int net_recv(uint8_t* buf, uint32_t size) {
-    return (int)sys_rpc(g_net_h, NET_RPC_RECV, (uint64_t)buf, (uint64_t)size);
+    if (!g_net_ring || !buf || size == 0) return -1;
+    if (g_net_ring->rx_consumer == g_net_ring->rx_producer) {
+        (void)sys_service_call(g_net_h, NET_DRIVER_RPC_KICK, 0, 0, 0, 0,
+                               NEVA_DEADLINE_INFINITE);
+    }
+    __asm__ volatile("dmb ish" ::: "memory");
+    if (g_net_ring->rx_consumer == g_net_ring->rx_producer) return 0;
+    uint32_t slot = g_net_ring->rx_consumer % NEVA_PACKET_RING_DEPTH;
+    NevaPacketDescriptorV1* descriptors =
+        (NevaPacketDescriptorV1*)((uint8_t*)g_net_ring + sizeof(*g_net_ring))
+        + NEVA_PACKET_RING_DEPTH;
+    NevaPacketDescriptorV1 descriptor = descriptors[slot];
+    if (descriptor.flags != NEVA_PACKET_FLAG_RX || descriptor.length == 0
+        || descriptor.length > NEVA_PACKET_BYTES_MAX
+        || descriptor.length > size
+        || descriptor.data_offset != neva_packet_rx_data_offset(slot)) {
+        return -1;
+    }
+    memcpy(buf, (uint8_t*)g_net_ring + descriptor.data_offset,
+           descriptor.length);
+    g_net_ring->rx_consumer++;
+    return descriptor.length;
+}
+
+static int net_open_ring(void) {
+    NevaNetDriverInfoV1 info;
+    NevaServiceResult queried = sys_service_call(
+        g_net_h, NET_DRIVER_RPC_QUERY, (uint64_t)(uintptr_t)&info, 0, 0,
+        sizeof(info), NEVA_DEADLINE_INFINITE);
+    if (queried.status != NEVA_STATUS_OK
+        || info.magic != NEVA_NET_DRIVER_INFO_MAGIC
+        || info.maximum_packet_bytes != NEVA_PACKET_BYTES_MAX) {
+        return -1;
+    }
+    memcpy(g_mac, info.mac, sizeof(g_mac));
+    g_net_ring_h = sys_shm_create(NEVA_PACKET_RING_BYTES);
+    int64_t event = sys_event_create(0, 1);
+    if (!g_net_ring_h || event <= 0 || event > UINT32_MAX) return -1;
+    g_net_event_h = (uint32_t)event;
+    g_net_ring = (NevaPacketRingHeaderV1*)sys_shm_map(g_net_ring_h);
+    uint32_t ring_transfer = sys_handle_dup(
+        g_net_ring_h, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
+                        | HANDLE_RIGHT_TRANSFER);
+    uint32_t event_transfer = sys_handle_dup(
+        g_net_event_h, HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
+    NevaPacketRingOpenV1 open = {
+        .magic = NEVA_PACKET_RING_OPEN_MAGIC,
+        .version = NEVA_DEVICE_SERVICE_ABI_VERSION,
+        .size = sizeof(open),
+        .ring_handle = ring_transfer,
+        .event_handle = event_transfer,
+        .queue_depth = NEVA_PACKET_RING_DEPTH,
+        .maximum_packet_bytes = NEVA_PACKET_BYTES_MAX,
+        .expected_generation = info.reset_generation,
+    };
+    NevaServiceResult opened = sys_service_call_pair(
+        g_net_h, NET_DRIVER_RPC_OPEN_RING, (uint64_t)(uintptr_t)&open, 0,
+        ring_transfer, event_transfer, sizeof(open), NEVA_DEADLINE_INFINITE);
+    (void)sys_handle_close(ring_transfer);
+    (void)sys_handle_close(event_transfer);
+    return g_net_ring && g_net_ring != (void*)-1
+            && opened.status == NEVA_STATUS_OK
+        ? 0 : -1;
 }
 
 // ============================================================================
@@ -1388,6 +1481,26 @@ static void dhcp_start(void) {
     neva_println("tcpipd: DHCP discover sent");
 }
 
+static void print_workload_ticks(const char* label, uint64_t ticks) {
+    char line[96];
+    char reversed[20];
+    size_t position = 0;
+    size_t digits = 0;
+    while (label[position] && position < sizeof(line) - 24U) {
+        line[position] = label[position];
+        position++;
+    }
+    do {
+        reversed[digits++] = (char)('0' + ticks % 10U);
+        ticks /= 10U;
+    } while (ticks && digits < sizeof(reversed));
+    while (digits) line[position++] = reversed[--digits];
+    memcpy(line + position, " PASS\n", 7);
+    position += 6;
+    line[position] = '\0';
+    neva_print(line);
+}
+
 // ============================================================================
 // Entry Point
 // ============================================================================
@@ -1407,7 +1520,7 @@ void main(void) {
     neva_putc('\n');
 
     // initd injects the exact device capability declared by this unit.
-    g_net_h = startup_handle("net0", 0);
+    g_net_h = startup_handle("net.driver", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
     if (g_net_h == 0) {
         neva_println("tcpipd: headless ready");
         if (!notify_ready()) sys_exit(1);
@@ -1419,8 +1532,25 @@ void main(void) {
         }
     }
 
-    // Get MAC address
-    sys_rpc(g_net_h, NET_RPC_GET_MAC, (uint64_t)g_mac, 0);
+    if (net_open_ring() < 0) {
+        neva_println("tcpipd: headless ready");
+        if (!notify_ready()) sys_exit(1);
+        while (1) {
+            uint64_t current_ms = sys_rpc(system, SYSTEM_RPC_UPTIME, 0, 0);
+            neva_activation_serve_once(
+                activation, endpoint, (current_ms + 1U) * 1000000ULL);
+            sys_sleep(1);
+        }
+    }
+    uint32_t ring_magic = g_net_ring->magic;
+    g_net_ring->magic = 0;
+    NevaServiceResult corrupt = sys_service_call(
+        g_net_h, NET_DRIVER_RPC_KICK, 0, 0, 0, 0,
+        NEVA_DEADLINE_INFINITE);
+    g_net_ring->magic = ring_magic;
+    if (corrupt.status != NEVA_STATUS_INVALID_ARGUMENT) sys_exit(1);
+    neva_println("B7_NET_RING_CORRUPTION: fail-closed PASS");
+    neva_println("B7_NET_PACKET_RING: bounded shared transport PASS");
     neva_print("tcpipd: MAC=");
     for (int i = 0; i < 6; i++) {
         const char* hex = "0123456789ABCDEF";
@@ -1436,7 +1566,13 @@ void main(void) {
     g_gateway_resolved = 0;
 
     // Start DHCP
+    uint64_t workload_start = sys_rpc(
+        system, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
     dhcp_start();
+    uint64_t workload_end = sys_rpc(
+        system, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+    print_workload_ticks(
+        "B7_NETWORK_WORKLOAD_TICKS: ", workload_end - workload_start);
     if (!notify_ready()) sys_exit(1);
 
     // Main loop

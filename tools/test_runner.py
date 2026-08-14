@@ -263,6 +263,8 @@ BOOT_CHECKS = [
     (b'generic timer initialized', 'Phase 1: timer'),
     (b'B5_KERNEL_STORAGE_CUTOVER: EL0 providers own disks PASS',
      'B4/B5: kernel storage cutover'),
+    (b'B7_KERNEL_DEVICE_CUTOVER: delegated resources PASS',
+     'B7: normal-runtime devices delegated out of EL1'),
     (b'nameserver: initialized', 'Phase 5: nameserver'),
     (b'authd: ready', 'P1.6: authentication service ready'),
     (b'B2_BOOT_BUNDLE: VERIFIED', 'B2: embedded bundle provenance'),
@@ -335,6 +337,8 @@ BOOT_CHECKS = [
      'B6: remote executable reached capability-only exec without EL1 VFS'),
     (b'B6_PROVISION_VIEW: remote account grant/no bootstrap VFS PASS',
      'B6: provisioning uses only its manifest-derived account grant'),
+    (b'B7_DRIVER_RESTART: reset/ring/consumer PASS',
+     'B7: driver and consumer restart reconstruction'),
 ]
 
 if VM_FAILURE_TEST:

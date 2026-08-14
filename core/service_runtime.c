@@ -1338,18 +1338,6 @@ int service_bootstrap_init_process(NevaThread* thread,
     };
     uint16_t name_lengths[13] = { 7, 3, 6, 7, 6, 7, 6, 10, 7 };
     uint32_t handle_count = 9;
-    static const char* optional_names[] = { "kmsg", "fb0", "input0", "net0" };
-    static const uint16_t optional_lengths[] = { 4, 3, 6, 4 };
-    for (uint32_t i = 0; i < 4; i++) {
-        uint32_t optional_rights = 0;
-        NevaObject* optional = ns_lookup(optional_names[i], &optional_rights);
-        if (!optional) continue;
-        objects[handle_count] = optional;
-        rights[handle_count] = optional_rights;
-        names[handle_count] = optional_names[i];
-        name_lengths[handle_count] = optional_lengths[i];
-        handle_count++;
-    }
     neva_handle_t handles[13] = { 0 };
     for (uint32_t i = 0; i < handle_count; i++) {
         handles[i] = process_handle_register(thread, objects[i], rights[i]);

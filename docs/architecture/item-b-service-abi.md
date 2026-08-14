@@ -434,5 +434,6 @@ This contract slice is implemented only when:
 - the audit records real capability-native init consumer evidence rather than ABI
   tests alone.
 
-This gate passed on 2026-08-11. B1 is closed; B2-B6 subsequently closed, and
-Item B remains open for B7-B9.
+This gate passed on 2026-08-11. B1 is closed; B2-B7 subsequently closed, and
+Item B remains open for B8-B9. The B7 device-service extension is frozen in
+`docs/architecture/item-b-device-services.md`.

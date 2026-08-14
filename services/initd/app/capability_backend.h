@@ -11,10 +11,6 @@ typedef struct {
     uint32_t system;
     uint32_t vfs;
     uint32_t credential;
-    uint32_t kmsg;
-    uint32_t framebuffer;
-    uint32_t input;
-    uint32_t net;
     uint32_t devices;
     uint32_t init_domain;
     uint32_t process[INITD_MAX_UNITS];

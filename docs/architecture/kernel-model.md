@@ -61,17 +61,18 @@ use delegated IRQ, MMIO, and DMA capabilities once those primitives exist.
 | VirtIO block | EL1 | EL0 block service | IRQ, MMIO, and bounded DMA capabilities |
 | FAT32, ext4, NevFS | EL1 | EL0 filesystem services | block endpoint and shared-memory/page grants |
 | Mount VFS, devfs, procfs | EL1 | EL0 VFS/policy services | service and process-information capabilities |
-| VirtIO input and GPU | EL1 | EL0 device services | IRQ, MMIO, DMA, and framebuffer-memory capabilities |
-| VirtIO network device | EL1 | EL0 network driver feeding `tcpipd` | IRQ, MMIO, DMA, and packet rings |
+| VirtIO input and GPU | EL0 `compositord`; legacy EL1 sources build-disabled | EL0 `compositord` | IRQ, MMIO, DMA, and framebuffer-memory capabilities |
+| VirtIO network device | EL0 `netd`; legacy EL1 source build-disabled | EL0 `netd` feeding `tcpipd` | IRQ, MMIO, DMA, and packet rings |
 | Authentication policy | EL0 `authd`; EL1 enforcement | EL0 `authd` | PID-bound, one-shot credentials |
 | Network stack | `tcpipd` at EL0 | EL0 `tcpipd` | endpoint IPC and shared packet buffers |
 | Compositor | EL0 | EL0 | input, framebuffer, and shared-surface capabilities |
 
-The nameserver migration is complete. The remaining order is: block driver,
-filesystems, input/GPU,
-network device, then remaining process policy. Each move requires restart and
-peer-death handling, bounded bootstrap authority, and behavior-level regression
-coverage before the former EL1 implementation is removed.
+The nameserver, block/filesystem boundary, and input/GPU/network migrations are
+complete through Item B B7. B8 moves the remaining process/session policy; B9
+then removes the transitional EL1 implementations and compatibility surfaces.
+Each move requires restart and peer-death handling, bounded bootstrap authority,
+and behavior-level regression coverage before the former implementation is
+deleted.
 
 ## Performance policy
 
@@ -99,8 +100,9 @@ QEMU workload and fixes the evidence contract in
 `docs/architecture/item-b-filesystem-pager-abi.md`. It measures the current short
 endpoint round trip and a complete 1 MiB create/write/read/unlink storage flow.
 B1 adds controlled same/cross-core and contention placement; B4/B5 rerun the same
-storage workload through the EL0 service path; B7 adds network and compositor
-consumer workloads.
+storage workload through the EL0 service path. B7 measures the EL0 network,
+compositor, and input consumers; its ownership and restart boundary is frozen in
+`docs/architecture/item-b-device-services.md`.
 
 Every migration report must:
 
