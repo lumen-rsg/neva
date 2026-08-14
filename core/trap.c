@@ -2009,13 +2009,23 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 break;
             }
             uint32_t flags = (uint32_t)frame->x[2];
-            if (flags != NEVA_MSYNC_ASYNC) {
+            if ((flags & NEVA_MSYNC_INVALIDATE) != 0) {
                 frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
                 break;
             }
-            NevaStatus status = vm_writeback_async(
-                scheduler_current_thread(), (uintptr_t)frame->x[0],
-                frame->x[1], flags, frame->x[3]);
+            NevaThread* current = scheduler_current_thread();
+            NevaStatus status;
+            int blocked = 0;
+            if (flags == NEVA_MSYNC_ASYNC) {
+                status = vm_writeback_async(
+                    current, (uintptr_t)frame->x[0], frame->x[1],
+                    flags, frame->x[3]);
+            } else {
+                status = vm_writeback_sync(
+                    current, (uintptr_t)frame->x[0], frame->x[1],
+                    flags, frame->x[3], frame, &blocked);
+            }
+            if (blocked) return scheduler_switch((uint64_t)frame);
             frame->x[0] = (uint64_t)(int64_t)status;
             break;
         }
@@ -2041,7 +2051,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             }
             NevaStatus status = pager_writeback_complete(
                 (PagerObject*)base, frame->x[1], frame->x[2], frame->x[3],
-                completion, current);
+                frame->x[5], completion, current);
             object_release(base);
             frame->x[0] = (uint64_t)(int64_t)status;
             break;

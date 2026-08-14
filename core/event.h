@@ -11,11 +11,14 @@ typedef struct NevaEvent {
     uint64_t maximum;
     NevaThread* wait_head;
     NevaThread* wait_tail;
+    NevaStatus completion_status;
     uint8_t destroyed;
+    uint8_t completed;
 } NevaEvent;
 
 NevaEvent* event_create(uint64_t initial_count, uint64_t maximum_count);
 NevaStatus event_signal(NevaEvent* event, uint64_t count);
+NevaStatus event_complete(NevaEvent* event, NevaStatus status);
 NevaStatus event_wait(NevaEvent* event, NevaThread* thread,
                       uint64_t deadline_ns, uint32_t flags,
                       TrapFrame* frame, int* blocked_out);
@@ -32,10 +35,12 @@ NevaStatus event_state_prepare_signal(NevaEvent* event, uint64_t count,
 void event_state_enqueue(NevaEvent* event, NevaThread* thread);
 void event_state_unlink(NevaEvent* event, NevaThread* thread);
 void event_state_mark_destroyed(NevaEvent* event);
+NevaStatus event_state_mark_completed(NevaEvent* event, NevaStatus status);
 
 // Scheduler-owned operations. All queue and wake transitions are serialized by
 // the scheduler lock rather than an event-local lock.
 NevaStatus scheduler_event_signal(NevaEvent* event, uint64_t count);
+NevaStatus scheduler_event_complete(NevaEvent* event, NevaStatus status);
 NevaStatus scheduler_event_wait(NevaEvent* event, NevaThread* thread,
                                 uint64_t deadline_ns, uint32_t flags,
                                 TrapFrame* frame, int* blocked_out);

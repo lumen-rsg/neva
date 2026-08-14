@@ -870,12 +870,12 @@ static int verify_filesystem_restarts(void) {
     }
     if (terminate_and_restart(provider) < 0
         || read_namespace_path("nevfs/test.txt", "Hello from Neva!") < 0
-        || read_namespace_path("nevfs/state.link", "C6 durable state\n") < 0) {
+        || read_namespace_path("nevfs/state.link", "S6 durable state\n") < 0) {
         return -2;
     }
     if (terminate_and_restart(vfsd) < 0
         || read_namespace_path("nevfs/test.txt", "Hello from Neva!") < 0
-        || read_namespace_path("nevfs/state.link", "C6 durable state\n") < 0) {
+        || read_namespace_path("nevfs/state.link", "S6 durable state\n") < 0) {
         return -3;
     }
     return 0;

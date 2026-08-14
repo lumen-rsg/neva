@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 
+#include "event.h"
 #include "frame_grant.h"
 #include "pager_object.h"
 #include "pmm.h"
@@ -23,6 +24,7 @@ typedef struct {
     uint64_t object_id;
     uint64_t page_index;
     uint64_t dirty_generation;
+    uint64_t attempt_id;
 } WritebackDelivery;
 
 static void writeback_spaces_release(WritebackSpace* spaces,
@@ -128,12 +130,13 @@ static NevaStatus writeback_space_protect(
 
 static PagerWritebackRecord* writeback_find_locked(
         PagerObject* pager, uint64_t object_id, uint64_t page_index,
-        uint64_t dirty_generation) {
+        uint64_t dirty_generation, uint64_t attempt_id) {
     for (PagerWritebackRecord* record = pager->writebacks;
          record; record = record->next) {
         if (record->object_id == object_id
             && record->page_index == page_index
-            && record->dirty_generation == dirty_generation) {
+            && record->dirty_generation == dirty_generation
+            && (attempt_id == 0 || record->attempt_id == attempt_id)) {
             return record;
         }
     }
@@ -152,16 +155,20 @@ static void writeback_detach_locked(PagerObject* pager,
 
 static void writeback_record_release(PagerWritebackRecord* record) {
     if (!record) return;
+    object_release(record->completion_event
+        ? &record->completion_event->base : NULL);
     object_release(record->grant ? &record->grant->base : NULL);
     object_release(record->object ? &record->object->base : NULL);
     kfree(record);
 }
 
-NevaStatus pager_writeback_complete(
+static NevaStatus pager_writeback_complete_attempt(
         PagerObject* pager, uint64_t object_id, uint64_t page_index,
-        uint64_t dirty_generation, NevaStatus status,
-        NevaThread* mapped_thread) {
+        uint64_t dirty_generation, uint64_t frame_id,
+        NevaStatus status, NevaThread* mapped_thread,
+        uint64_t attempt_id) {
     if (!pager || object_id == 0 || dirty_generation == 0
+        || (frame_id == 0 && attempt_id == 0)
         || (status != NEVA_STATUS_OK && status != NEVA_STATUS_IO
             && status != NEVA_STATUS_PEER_CLOSED
             && status != NEVA_STATUS_PEER_RESTARTED
@@ -172,7 +179,7 @@ NevaStatus pager_writeback_complete(
     VmObject* object = NULL;
     uint64_t pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
     PagerWritebackRecord* snapshot = writeback_find_locked(
-        pager, object_id, page_index, dirty_generation);
+        pager, object_id, page_index, dirty_generation, attempt_id);
     if (snapshot) {
         object = (VmObject*)object_acquire(&snapshot->object->base);
     }
@@ -183,9 +190,10 @@ NevaStatus pager_writeback_complete(
     uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
     pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
     PagerWritebackRecord* record = writeback_find_locked(
-        pager, object_id, page_index, dirty_generation);
+        pager, object_id, page_index, dirty_generation, attempt_id);
     NevaStatus result = NEVA_STATUS_OK;
     if (!record || record->object != object
+        || (frame_id != 0 && record->grant->frame_id != frame_id)
         || record->state != PAGER_WRITEBACK_ACTIVE) {
         result = NEVA_STATUS_STALE;
     } else {
@@ -207,7 +215,8 @@ NevaStatus pager_writeback_complete(
         object_irq_state = spinlock_acquire_irqsave(&object->lock);
         pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
         if (writeback_find_locked(
-                pager, object_id, page_index, dirty_generation) == record
+                pager, object_id, page_index, dirty_generation,
+                attempt_id) == record
             && record->state == PAGER_WRITEBACK_COMPLETING) {
             record->state = PAGER_WRITEBACK_ACTIVE;
         }
@@ -222,7 +231,7 @@ NevaStatus pager_writeback_complete(
     object_irq_state = spinlock_acquire_irqsave(&object->lock);
     pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
     record = writeback_find_locked(
-        pager, object_id, page_index, dirty_generation);
+        pager, object_id, page_index, dirty_generation, attempt_id);
     VmObjectResidentPage* resident = resident_find(
         object, object->generation, page_index, 0);
     if (!record || record->object != object
@@ -256,8 +265,22 @@ NevaStatus pager_writeback_complete(
     spinlock_release(&object->lock);
     spinlock_irq_restore(object_irq_state);
     object_release(&object->base);
-    if (result == NEVA_STATUS_OK) writeback_record_release(record);
+    if (result == NEVA_STATUS_OK) {
+        (void)event_complete(
+            record->completion_event,
+            status == NEVA_STATUS_OK ? NEVA_STATUS_OK : NEVA_STATUS_IO);
+        writeback_record_release(record);
+    }
     return result;
+}
+
+NevaStatus pager_writeback_complete(
+        PagerObject* pager, uint64_t object_id, uint64_t page_index,
+        uint64_t dirty_generation, uint64_t frame_id, NevaStatus status,
+        NevaThread* mapped_thread) {
+    return pager_writeback_complete_attempt(
+        pager, object_id, page_index, dirty_generation, frame_id, status,
+        mapped_thread, 0);
 }
 
 static void writeback_delivery_complete(void* opaque, NevaStatus status,
@@ -269,19 +292,21 @@ static void writeback_delivery_complete(void* opaque, NevaStatus status,
     NevaStatus terminal = status == NEVA_STATUS_PEER_CLOSED
             || status == NEVA_STATUS_PEER_RESTARTED
         ? NEVA_STATUS_PEER_CLOSED : NEVA_STATUS_IO;
-    (void)pager_writeback_complete(
+    (void)pager_writeback_complete_attempt(
         delivery->pager, delivery->object_id, delivery->page_index,
-        delivery->dirty_generation, terminal, server);
+        delivery->dirty_generation, 0, terminal, server,
+        delivery->attempt_id);
     object_release(&delivery->pager->base);
     kfree(delivery);
 }
 
-NevaStatus vm_writeback_async(NevaThread* caller,
-                              uintptr_t address, uint64_t length,
-                              uint32_t flags, uint64_t deadline_ns) {
+static NevaStatus vm_writeback_start(
+        NevaThread* caller, uintptr_t address, uint64_t length,
+        int join_existing, int fail_on_dirty_error,
+        NevaEvent** completion_out) {
     if (!caller || !caller->address_space || length != USER_PAGE_SIZE
         || (address & (USER_PAGE_SIZE - 1U)) != 0
-        || flags != NEVA_MSYNC_ASYNC || deadline_ns != 0) {
+        || (completion_out && *completion_out)) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
 
@@ -319,22 +344,45 @@ NevaStatus vm_writeback_async(NevaThread* caller,
         return status;
     }
 
-    WritebackSpace spaces[NEVA_MAX_THREADS] = { 0 };
-    uint32_t space_count = 0;
-    status = writeback_spaces_collect(spaces, &space_count);
-    if (status != NEVA_STATUS_OK) goto out;
-
     uintptr_t physical_address = 0;
     uint64_t object_generation = 0;
     uint64_t dirty_generation = 0;
+retry_snapshot:
+    physical_address = 0;
+    object_generation = 0;
+    dirty_generation = 0;
     uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
     VmObjectResidentPage* resident = resident_find(
         object, object->generation, page_index, 0);
     if (!resident || resident->dirty_generation == 0) {
-        status = NEVA_STATUS_OK;
+        if (resident && resident->writeback_generation != 0) {
+            if (!join_existing || !completion_out) {
+                status = NEVA_STATUS_BUSY;
+            } else {
+                uint64_t pager_irq_state = spinlock_acquire_irqsave(
+                    &object->pager->lock);
+                PagerWritebackRecord* existing = writeback_find_locked(
+                    object->pager, object->object_id, page_index,
+                    resident->writeback_generation, 0);
+                if (existing && existing->completion_event) {
+                    *completion_out = (NevaEvent*)object_acquire(
+                        &existing->completion_event->base);
+                    status = NEVA_STATUS_OK;
+                } else {
+                    status = NEVA_STATUS_STALE;
+                }
+                spinlock_release(&object->pager->lock);
+                spinlock_irq_restore(pager_irq_state);
+            }
+        } else {
+            status = NEVA_STATUS_OK;
+        }
     } else if (resident->pending_dirty_generation != 0
                || resident->writeback_generation != 0) {
         status = NEVA_STATUS_BUSY;
+    } else if (fail_on_dirty_error
+               && resident->dirty_error == NEVA_STATUS_IO) {
+        status = NEVA_STATUS_IO;
     } else {
         physical_address = resident->physical_address;
         object_generation = object->generation;
@@ -343,15 +391,22 @@ NevaStatus vm_writeback_async(NevaThread* caller,
     }
     spinlock_release(&object->lock);
     spinlock_irq_restore(object_irq_state);
-    if (status != NEVA_STATUS_OK || dirty_generation == 0) goto release_spaces;
+    if (status != NEVA_STATUS_OK || dirty_generation == 0) goto out;
+
+    WritebackSpace spaces[NEVA_MAX_THREADS] = { 0 };
+    uint32_t space_count = 0;
+    status = writeback_spaces_collect(spaces, &space_count);
+    if (status != NEVA_STATUS_OK) goto out;
 
     PagerWritebackRecord* record = (PagerWritebackRecord*)kmalloc(
         sizeof(*record));
     WritebackDelivery* delivery = (WritebackDelivery*)kmalloc(
         sizeof(*delivery));
-    if (!record || !delivery) {
+    NevaEvent* completion = event_create(0, 1);
+    if (!record || !delivery || !completion) {
         kfree(record);
         kfree(delivery);
+        if (completion) completion->base.vtable->destroy(&completion->base);
         status = NEVA_STATUS_NO_MEMORY;
         goto release_spaces;
     }
@@ -363,8 +418,10 @@ NevaStatus vm_writeback_async(NevaThread* caller,
         object_release(&record->object->base);
         kfree(record);
         kfree(delivery);
+        completion->base.vtable->destroy(&completion->base);
         goto release_spaces;
     }
+    record->completion_event = (NevaEvent*)object_acquire(&completion->base);
     record->grant = (FrameGrant*)object_acquire(&grant->base);
     record->object_id = object->object_id;
     record->object_generation = object_generation;
@@ -381,8 +438,10 @@ NevaStatus vm_writeback_async(NevaThread* caller,
         || resident->pending_dirty_generation != 0
         || resident->writeback_generation != 0
         || writeback_find_locked(
-               pager, object->object_id, page_index, dirty_generation)) {
+               pager, object->object_id, page_index, dirty_generation, 0)) {
         status = NEVA_STATUS_STALE;
+    } else if (pager->next_writeback_id == 0) {
+        status = NEVA_STATUS_LIMIT_REACHED;
     }
     for (uint32_t index = 0;
          status == NEVA_STATUS_OK && index < space_count; index++) {
@@ -397,6 +456,7 @@ NevaStatus vm_writeback_async(NevaThread* caller,
             physical_address, 1);
     }
     if (status == NEVA_STATUS_OK) {
+        record->attempt_id = pager->next_writeback_id++;
         resident->writeback_generation = dirty_generation;
         resident->dirty_generation = 0;
         record->next = pager->writebacks;
@@ -407,11 +467,18 @@ NevaStatus vm_writeback_async(NevaThread* caller,
     spinlock_release(&object->lock);
     spinlock_irq_restore(object_irq_state);
     if (status != NEVA_STATUS_OK) {
-        object_release(&record->grant->base);
-        object_release(&record->object->base);
-        kfree(record);
+        writeback_record_release(record);
         kfree(delivery);
+        if (join_existing && status == NEVA_STATUS_STALE) {
+            writeback_spaces_release(spaces, space_count);
+            goto retry_snapshot;
+        }
         goto release_spaces;
+    }
+
+    if (completion_out) {
+        *completion_out = (NevaEvent*)object_acquire(
+            &record->completion_event->base);
     }
 
     *delivery = (WritebackDelivery){
@@ -419,6 +486,7 @@ NevaStatus vm_writeback_async(NevaThread* caller,
         .object_id = object->object_id,
         .page_index = page_index,
         .dirty_generation = dirty_generation,
+        .attempt_id = record->attempt_id,
     };
     NevaPagerFaultV1 notification = {
         .magic = NEVA_PAGER_FAULT_MAGIC,
@@ -440,9 +508,9 @@ NevaStatus vm_writeback_async(NevaThread* caller,
     if (status != NEVA_STATUS_OK) {
         object_release(&delivery->pager->base);
         kfree(delivery);
-        (void)pager_writeback_complete(
+        (void)pager_writeback_complete_attempt(
             pager, object->object_id, page_index, dirty_generation,
-            NEVA_STATUS_IO, NULL);
+            0, NEVA_STATUS_IO, NULL, record->attempt_id);
     }
 
 release_spaces:
@@ -450,5 +518,35 @@ release_spaces:
 out:
     vm_area_backing_release(backing);
     vm_area_backing_reap_deferred();
+    return status;
+}
+
+NevaStatus vm_writeback_async(NevaThread* caller,
+                              uintptr_t address, uint64_t length,
+                              uint32_t flags, uint64_t deadline_ns) {
+    if (flags != NEVA_MSYNC_ASYNC || deadline_ns != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    return vm_writeback_start(
+        caller, address, length, 0, 0, NULL);
+}
+
+NevaStatus vm_writeback_sync(
+        NevaThread* caller, uintptr_t address, uint64_t length,
+        uint32_t flags, uint64_t deadline_ns, TrapFrame* frame,
+        int* blocked_out) {
+    if (!frame || !blocked_out || flags != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    *blocked_out = 0;
+    NevaEvent* completion = NULL;
+    NevaStatus status = vm_writeback_start(
+        caller, address, length, 1, 1, &completion);
+    if (!completion) return status;
+    int blocked = 0;
+    status = event_wait(
+        completion, caller, deadline_ns, 0, frame, &blocked);
+    object_release(&completion->base);
+    *blocked_out = blocked;
     return status;
 }

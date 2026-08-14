@@ -100,6 +100,7 @@ PagerObject* pager_object_create(NevaObject* service_port,
     pager->pager_id = pager_id;
     pager->generation = 1;
     pager->cache_limit_pages = cache_limit_pages;
+    pager->next_writeback_id = 1;
     pager->service_port_generation = service_port_generation;
     return pager;
 }

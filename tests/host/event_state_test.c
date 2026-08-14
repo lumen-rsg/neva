@@ -115,6 +115,17 @@ int main(void) {
                          == NEVA_STATUS_PEER_CLOSED,
                      "destroyed signal");
 
+    NevaEvent completed = { .maximum = 1 };
+    failed += expect(event_state_mark_completed(
+                         &completed, NEVA_STATUS_IO) == NEVA_STATUS_OK
+                     && event_state_consume(&completed) == NEVA_STATUS_IO
+                     && event_state_mark_completed(
+                            &completed, NEVA_STATUS_OK) == NEVA_STATUS_STALE
+                     && event_state_prepare_signal(
+                            &completed, 1, &wake_count)
+                            == NEVA_STATUS_PEER_CLOSED,
+                     "terminal completion retains its exact result");
+
     if (failed) return 1;
     puts("event_state_test: PASS");
     return 0;

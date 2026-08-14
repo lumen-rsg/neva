@@ -20,6 +20,7 @@ typedef struct PagerObject {
     uint64_t resident_pages;
     uint64_t in_flight_requests;
     uint64_t recursion_rejects;
+    uint64_t next_writeback_id;
     struct PagerRequestRecord* requests;
     struct PagerWritebackRecord* writebacks;
     uint32_t service_port_generation;

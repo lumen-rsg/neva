@@ -1273,6 +1273,28 @@ Progress:
   and invalidate-after-sync semantics, explicit writeback-error query/reporting,
   dependency recursion, executed-instruction paging, and deterministic EL0
   victim selection remain open.
+- C6r implements synchronous one-page `MSYNC` with an absolute monotonic
+  deadline. Each writeback record owns a terminal event that retains its exact
+  `OK` or `IO` result for both blocked and racing late waiters. Concurrent
+  synchronous calls join the same kernel-private writeback-attempt identity;
+  timeout unlinks only the caller and does not cancel or mutate the provider
+  transaction. Failed completion restores the exact dirty generation and makes
+  every later synchronous call return `IO` until an explicit asynchronous retry
+  succeeds. Public completion binds the immutable FrameGrant ID, while a private
+  monotonic attempt ID binds the delivery callback; together they prevent a
+  delayed duplicate or callback from an earlier failed delivery from terminating
+  a new retry of the same public dirty generation. The production NevFS probe
+  delays `T6` to prove `TIMED_OUT` plus successful join, injects one `E6`
+  durability failure and observes retained `IO`, retries it asynchronously, then
+  synchronously persists `S6`. Clean
+  discard and block-backed refill reproduce `S6`, and provider plus vfsd restart
+  preserve it. Focused event-state coverage proves retained terminal results.
+  The warning-clean build, all 30 host suites, and all eight sanitizer-backed
+  fuzz domains pass. Canonical clean-media QEMU regression passes 69/72/76
+  checks at 1/4/8 vCPUs, including two consecutive clean 76-check SMP-8 runs.
+  Multi-page batching, invalidate-after-sync, dependency recursion,
+  executed-instruction paging, and deterministic EL0 victim selection remain
+  open.
 
 ## Observed verification baseline
 
@@ -1285,13 +1307,13 @@ Progress:
 - All 30 host suites pass. Sanitizer-backed libFuzzer harnesses eight domains for
   5,000 ELF, DTB, filesystem, init-manifest, boot-bundle, filesystem-service,
   service-format, and network-protocol inputs without a finding.
-- Full QEMU runs pass 67 checks at 1 vCPU, 70 at 4 vCPUs, and 74 at 8 vCPUs,
+- Full QEMU runs pass 69 checks at 1 vCPU, 72 at 4 vCPUs, and 76 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
   hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
   close-on-exec commit/rollback behavior, C6 typed pager lifecycle, VMA
   ownership, and return-handoff behavior, the Item B baseline, and SMP stress.
-  Two consecutive full 8-vCPU runs pass on the C6q implementation. The earlier
+  Two consecutive full 8-vCPU runs pass on the C6r implementation. The earlier
   C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
   passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.

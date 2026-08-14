@@ -558,6 +558,23 @@ NevaStatus scheduler_event_signal(NevaEvent* event, uint64_t count) {
     return NEVA_STATUS_OK;
 }
 
+NevaStatus scheduler_event_complete(NevaEvent* event, NevaStatus status) {
+    if (!event || (status != NEVA_STATUS_OK && status != NEVA_STATUS_IO)) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    NevaStatus result = event_state_mark_completed(event, status);
+    int woke = 0;
+    while (result == NEVA_STATUS_OK && event->wait_head) {
+        event_complete_locked(event->wait_head, status);
+        woke = 1;
+    }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+    if (woke) __asm__ volatile("sev" ::: "memory");
+    return result;
+}
+
 NevaStatus scheduler_event_wait(NevaEvent* event, NevaThread* thread,
                                 uint64_t deadline_ns, uint32_t flags,
                                 TrapFrame* frame, int* blocked_out) {

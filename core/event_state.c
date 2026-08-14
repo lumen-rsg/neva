@@ -4,6 +4,7 @@
 
 NevaStatus event_state_consume(NevaEvent* event) {
     if (!event) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (event->completed) return event->completion_status;
     if (event->destroyed) return NEVA_STATUS_PEER_CLOSED;
     if (event->counter == 0) return NEVA_STATUS_WOULD_BLOCK;
     event->counter--;
@@ -57,4 +58,15 @@ void event_state_unlink(NevaEvent* event, NevaThread* thread) {
 
 void event_state_mark_destroyed(NevaEvent* event) {
     if (event) event->destroyed = 1;
+}
+
+NevaStatus event_state_mark_completed(NevaEvent* event, NevaStatus status) {
+    if (!event || (status != NEVA_STATUS_OK && status != NEVA_STATUS_IO)) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (event->destroyed) return NEVA_STATUS_STALE;
+    event->completion_status = status;
+    event->completed = 1;
+    event->destroyed = 1;
+    return NEVA_STATUS_OK;
 }

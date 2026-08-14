@@ -51,7 +51,7 @@ permitted.
 | `PAGER_FAIL` | 62 | Complete one cookie with an allowed terminal error. |
 | `VMO_INVALIDATE` | 63 | Invalidate or truncate an authorized object range. |
 | `MSYNC` | 64 | Request dirty writeback for a mapped range. |
-| `PAGER_MARK_CLEAN` | 65 | Complete writeback for one exact dirty generation. |
+| `PAGER_MARK_CLEAN` | 65 | Complete one exact dirty generation and FrameGrant. |
 
 Unimplemented calls return `NOT_SUPPORTED`. They must not partially allocate,
 enqueue a request, change a generation, or fall back to eager I/O. C6a implements
@@ -83,7 +83,8 @@ record without a second EL0 request. C6n implements the
 invalidation arrives in C6o. C6p adds the first shared-write dirty transition.
 C6q implements one-page asynchronous writeback and exact-generation clean
 completion; synchronous deadlines, multi-page ranges, and invalidate-after-sync
-remain unsupported.
+remain unsupported. C6r adds one-page synchronous waiting with absolute
+deadlines and exact terminal error observation.
 
 The register ABI is:
 
@@ -96,7 +97,8 @@ PAGER_FAIL(pager, cookie, terminal_status) -> status
 VMO_INVALIDATE(vmo, offset, length, new_size, expected_generation, flags)
     -> status
 MSYNC(address, length, flags, absolute_deadline_ns) -> status
-PAGER_MARK_CLEAN(pager, object_id, page_index, dirty_generation, status)
+PAGER_MARK_CLEAN(pager, object_id, page_index, dirty_generation, status,
+                 frame_id)
     -> status
 ```
 
@@ -364,8 +366,9 @@ transitions clean to dirty once and emits `DIRTY`; further writes do not duplica
 the notification. In the fixed v1 request record, `DIRTY` uses `fault_cookie` as
 the nonzero dirty generation, sets access to `WRITE`, and transfers no frame
 handle. `MSYNC` snapshots dirty generations and emits `WRITEBACK`.
-`PAGER_MARK_CLEAN` succeeds only for the exact supplied generation after durable
-provider ordering. A concurrent write keeps the newer generation dirty. Async
+`PAGER_MARK_CLEAN` succeeds only for the exact supplied generation and immutable
+writeback FrameGrant identity after durable provider ordering. A concurrent
+write keeps the newer generation dirty. Async
 sync may return after queueing; synchronous sync waits to its absolute deadline.
 I/O failure remains observable on the mapping and causes later synchronous sync
 to return `IO`.
@@ -386,6 +389,22 @@ or stale completion returns `STALE`. Clean and absent pages are no-op success.
 Unknown flags and nonzero async deadlines return `INVALID_ARGUMENT`; synchronous,
 multi-page, and invalidate-after-sync calls remain outside this boundary without
 partial mutation.
+
+C6r accepts the same aligned one-page range with zero flags and either an
+absolute monotonic deadline or `NEVA_DEADLINE_INFINITE`. The first caller starts
+the C6q transaction; concurrent synchronous callers join its exact kernel-private
+writeback-attempt identity. Each record owns a terminal completion event, so a
+waiter queued before completion and a waiter racing just after completion observe
+the same retained `OK` or `IO` result. Deadline expiry returns `TIMED_OUT` and
+unlinks only that waiter; it does not cancel or alter the provider transaction.
+Signal and process teardown reuse the event wait cleanup path. A failed
+generation remains dirty with `dirty_error=IO`, and every later synchronous call
+returns `IO` until an explicit asynchronous retry completes successfully. The
+public completion also supplies the immutable FrameGrant ID, so a delayed or
+duplicate completion cannot match a retry of the same dirty generation. The
+private monotonic attempt ID is not part of the EL0 ABI and gives the delivery
+callback the same protection. Clean and absent pages still complete immediately
+without checking an already-expired deadline because no wait is required.
 
 Invalidation is page-aligned and generation-qualified. Clean unused pages may be
 discarded. Truncate first advances object generation and size, cancels requests
@@ -450,6 +469,17 @@ writeback, observes exact-generation durable completion and zero dirty pages,
 discards the now-clean frame, and refills the persisted bytes through the block
 provider. Provider restart replays and exposes those same bytes. Synchronous
 waiting/deadlines, multi-page batching, explicit writeback-error query/reporting,
+dependency recursion, execution-backed demand paging, and deterministic EL0
+victim selection remain open.
+
+C6r extends that production probe with a deliberately delayed `T6` writeback:
+an expired synchronous deadline returns `TIMED_OUT`, a second infinite waiter
+joins the still-live transaction, and the completed page refills as `T6`. NevFS
+then injects one durable failure for `E6`; both the blocked caller and a later
+synchronous call observe `IO` while the exact dirty generation remains charged.
+An asynchronous retry clears that error. A final infinite-deadline synchronous
+writeback persists `S6`, which survives clean discard, block-backed refill,
+provider restart, and vfsd restart. Multi-page batching, invalidate-after-sync,
 dependency recursion, execution-backed demand paging, and deterministic EL0
 victim selection remain open.
 

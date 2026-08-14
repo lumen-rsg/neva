@@ -28,13 +28,22 @@ NevaEvent* event_create(uint64_t initial_count, uint64_t maximum_count) {
     event->maximum = maximum_count;
     event->wait_head = NULL;
     event->wait_tail = NULL;
+    event->completion_status = NEVA_STATUS_OK;
     event->destroyed = 0;
+    event->completed = 0;
     return event;
 }
 
 NevaStatus event_signal(NevaEvent* event, uint64_t count) {
     if (!event || count == 0) return NEVA_STATUS_INVALID_ARGUMENT;
     return scheduler_event_signal(event, count);
+}
+
+NevaStatus event_complete(NevaEvent* event, NevaStatus status) {
+    if (!event || (status != NEVA_STATUS_OK && status != NEVA_STATUS_IO)) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    return scheduler_event_complete(event, status);
 }
 
 NevaStatus event_wait(NevaEvent* event, NevaThread* thread,

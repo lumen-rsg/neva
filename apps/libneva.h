@@ -697,15 +697,17 @@ static inline NevaStatus sys_msync(void* address, uint64_t length,
 
 static inline NevaStatus sys_pager_mark_clean(
         uint32_t pager, uint64_t object_id, uint64_t page_index,
-        uint64_t dirty_generation, NevaStatus status) {
+        uint64_t dirty_generation, uint64_t frame_id, NevaStatus status) {
     register uint64_t x0 __asm__("x0") = pager;
     register uint64_t x1 __asm__("x1") = object_id;
     register uint64_t x2 __asm__("x2") = page_index;
     register uint64_t x3 __asm__("x3") = dirty_generation;
     register uint64_t x4 __asm__("x4") = (uint64_t)(int64_t)status;
+    register uint64_t x5 __asm__("x5") = frame_id;
     register uint64_t x8 __asm__("x8") = SYS_PAGER_MARK_CLEAN;
     __asm__ volatile("svc #0" : "+r"(x0)
-        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8) : "memory");
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
+        : "memory");
     return (NevaStatus)(int64_t)x0;
 }
 

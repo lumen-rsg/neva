@@ -823,11 +823,26 @@ eight sanitizer-backed fuzz domains pass. Canonical clean-media QEMU regression
 passes 67/70/74 checks at 1/4/8 vCPUs, including two consecutive clean 74-check
 SMP-8 runs.
 
-Synchronous deadlines, multi-page `MSYNC`, invalidate-after-sync, explicit
-writeback-error query/reporting, dependency-chain recursion detection,
+C6r adds synchronous one-page `MSYNC` with an absolute deadline. A writeback
+record owns a terminal event that retains the exact `OK` or `IO` result for
+blocked and racing late waiters. Timeout unlinks only the caller and leaves the
+provider transaction live. Failed generations remain dirty, later synchronous
+calls return `IO`, and an explicit asynchronous retry may clear the error.
+Public completion binds the immutable FrameGrant ID, while a kernel-private
+monotonic attempt ID prevents either a duplicate completion or an old service
+reply from failing a new retry of the same public dirty generation. The NevFS
+probe delays `T6` to
+prove timeout plus join, injects one `E6` durability failure and observes `IO`,
+retries it, then synchronously persists `S6` through discard, refill, and
+provider/vfsd restart. The warning-clean build, all 30 host suites, and all eight
+sanitizer-backed fuzz domains pass. Canonical clean-media QEMU regression passes
+69/72/76 checks at 1/4/8 vCPUs, including two consecutive clean 76-check SMP-8
+runs.
+
+Multi-page `MSYNC`, invalidate-after-sync, dependency-chain recursion detection,
 executed-instruction demand paging, and deterministic EL0 victim selection
 remain C6 work. Syscall 63 implements clean discard and aligned shrink truncate;
-syscalls 64-65 now implement only the bounded C6q asynchronous boundary.
+syscalls 64-65 implement the bounded C6q/C6r one-page writeback boundary.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

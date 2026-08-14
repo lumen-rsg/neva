@@ -68,6 +68,8 @@ typedef struct {
     uint64_t object_generation;
     uint64_t dirty_generation;
     uint32_t node;
+    uint8_t writeback_error_injected;
+    uint8_t writeback_delay_injected;
 } FsdPagerBinding;
 
 _Static_assert(sizeof(FsdOverlay) == 512, "FsdOverlay layout changed");
@@ -1673,24 +1675,39 @@ static NevaStatus serve_page_fault(FsdState* state,
             && mapping < (int64_t)USER_MMAP_TOP) {
             memcpy(state->overlay.data, (const void*)(uintptr_t)mapping,
                    state->overlay.data_length);
-            if (journal_commit(state) == 0) {
+            if (state->overlay.data_length >= 2
+                && state->overlay.data[0] == 'T'
+                && state->overlay.data[1] == '6'
+                && !binding->writeback_delay_injected) {
+                binding->writeback_delay_injected = 1;
+                sys_sleep(20);
+            }
+            if (state->overlay.data_length >= 2
+                && state->overlay.data[0] == 'E'
+                && state->overlay.data[1] == '6'
+                && !binding->writeback_error_injected) {
+                binding->writeback_error_injected = 1;
+            } else if (journal_commit(state) == 0) {
                 durable = NEVA_STATUS_OK;
             }
         }
         NevaStatus status = sys_pager_mark_clean(
             state->pager, fault->object_id, fault->page_index,
-            fault->fault_cookie, durable);
+            fault->fault_cookie, grant.frame_id, durable);
         NevaStatus duplicate = status == NEVA_STATUS_OK
             ? sys_pager_mark_clean(
                   state->pager, fault->object_id, fault->page_index,
-                  fault->fault_cookie, durable)
+                  fault->fault_cookie, grant.frame_id, durable)
             : NEVA_STATUS_STALE;
         (void)sys_handle_close(call->handle);
-        if (status == NEVA_STATUS_OK && duplicate == NEVA_STATUS_STALE
-            && durable == NEVA_STATUS_OK) {
-            binding->dirty_generation = 0;
-            neva_println("C6_WRITEBACK: durable exact-generation PASS");
-            return NEVA_STATUS_OK;
+        if (status == NEVA_STATUS_OK && duplicate == NEVA_STATUS_STALE) {
+            if (durable == NEVA_STATUS_OK) {
+                binding->dirty_generation = 0;
+                neva_println("C6_WRITEBACK: durable exact-generation PASS");
+                return NEVA_STATUS_OK;
+            }
+            neva_println("C6_WRITEBACK_ERROR: exact generation retained PASS");
+            return NEVA_STATUS_IO;
         }
         return status == NEVA_STATUS_OK ? NEVA_STATUS_BAD_STATE : status;
     }
