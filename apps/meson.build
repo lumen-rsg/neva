@@ -395,33 +395,3 @@ tcc_runtime_targets = [
     libsilt_runtime,
     libc_runtime,
 ]
-
-bootstrap_apps = ['authd', 'init', 'shell']
-bootstrap_elf_headers = []
-foreach app_name : bootstrap_apps
-    embedded_header = custom_target(
-        app_name + '-embedded-elf',
-        input: app_target_by_name[app_name],
-        output: app_name + '_elf.h',
-        command: [
-            python,
-            files('../tools/embed_elf.py'),
-            '--strip', cross_strip,
-            '--symbol', app_name + '_elf',
-            '@INPUT@',
-            '@OUTPUT@',
-        ],
-    )
-    bootstrap_elf_headers += [embedded_header]
-endforeach
-
-ramfs_entries = custom_target(
-    'ramfs-entries',
-    input: bootstrap_elf_headers,
-    output: 'ramfs_entries.inc',
-    command: [
-        python,
-        files('../tools/generate_ramfs_entries.py'),
-        '@OUTPUT@',
-    ] + bootstrap_apps,
-)

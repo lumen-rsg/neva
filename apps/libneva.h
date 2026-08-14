@@ -455,6 +455,7 @@ static inline void sys_yield(void) {
     __asm__ volatile("svc #0" : : "r"(x8) : "memory");
 }
 
+// Retired pathname ABI. Production kernels return NEVA_STATUS_NOT_SUPPORTED.
 static inline uint64_t sys_spawn_argv(const char* name, const char* argv_buf,
                                        size_t argv_len) {
     register uint64_t x0 __asm__("x0") = (uint64_t)name;
@@ -636,7 +637,7 @@ static inline int64_t sys_create_ipc_console(void) {
     return (int64_t)x0;
 }
 
-// Spawn a process with a custom console handle as the child's handle 1.
+// Retired pathname/custom-console ABI; retained only for negative probes.
 static inline uint64_t sys_spawn_with_console(const char* name,
                                                uint32_t console_handle,
                                                const char* argv_buf,
@@ -834,7 +835,7 @@ static inline uint64_t sys_ipc_wait(int slot_id) {
     return x0;
 }
 
-// Nameserver: Register a handle under a service name.
+// Bootstrap init publishes the exact owner-bound `named` catalog slot.
 static inline int sys_ns_register(const char* name, uint32_t handle, uint32_t rights) {
     register uint64_t x0 __asm__("x0") = (uint64_t)name;
     register uint64_t x1 __asm__("x1") = handle;
@@ -844,7 +845,7 @@ static inline int sys_ns_register(const char* name, uint32_t handle, uint32_t ri
     return (int)x0;
 }
 
-// Nameserver: Look up a service by name. Returns a handle in the caller's table.
+// Acquire the exact `named` bootstrap slot. Every other name fails.
 static inline uint32_t sys_ns_lookup(const char* name) {
     register uint64_t x0 __asm__("x0") = (uint64_t)name;
     register uint64_t x8 __asm__("x8") = SYS_NS_LOOKUP;
@@ -852,8 +853,8 @@ static inline uint32_t sys_ns_lookup(const char* name) {
     return (uint32_t)x0;
 }
 
-// B3 compatibility discovery. The kernel registry exposes only this fixed
-// public catalog capability; all name policy and object selection live in EL0.
+// EL0 catalog discovery. The kernel exposes only the fixed bootstrap catalog;
+// all name policy and object selection live in supervised named.
 static inline uint32_t neva_catalog_lookup(const char* name) {
     if (!name) return NEVA_INVALID_HANDLE;
     size_t length = 0;
@@ -1057,8 +1058,9 @@ static inline int sys_exec_handle(uint32_t executable, const char* argv_buf,
     return (int)x0;
 }
 
-// Transitional EL0 path resolver for legacy applications. The kernel exec
-// path sees only the returned executable capability and never searches a VFS.
+// Source-compatibility helper for legacy tests. B9 removed the production
+// `vfs` catalog entry, so production process creation uses an explicit
+// executable capability and this helper fails closed.
 static inline int neva_exec_path_compat(const char* name,
                                         const char* argv_buf,
                                         size_t argv_len) {

@@ -10,8 +10,12 @@ void service_runtime_init(void);
 void service_runtime_set_init_recovery(void (*handler)(void));
 int service_runtime_is_bootstrap_init(const NevaThread* thread);
 int service_bootstrap_init_process(NevaThread* thread,
-                                   NevaObject* boot_bundle,
-                                   NevaObject* bootstrap_vfs);
+                                   NevaObject* boot_bundle);
+NevaStatus service_bootstrap_catalog_publish(NevaThread* thread,
+                                             NevaObject* object,
+                                             uint32_t rights);
+NevaObject* service_bootstrap_catalog_lookup(uint32_t* rights);
+void service_bootstrap_catalog_release_owner(uint32_t process_id);
 NevaStatus service_read_executable(NevaObject* object, void** output,
                                    uint32_t* output_size);
 

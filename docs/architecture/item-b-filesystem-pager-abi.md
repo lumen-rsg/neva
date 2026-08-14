@@ -43,14 +43,15 @@ manifest-derived per-unit views and receive no implicit VFS, system, console, or
 catalog grants. Authd's production account reads and provisiond's verification
 use their account-only remote views. `SYS_EXEC` is capability-only, and the B6
 PagerFile bridge seals provider-read bytes into an immutable executable `File`;
-EL1 accepts the typed
-execute-authorized file and performs no pathname lookup. The temporary EL0
-compatibility helper resolves legacy names before invoking it.
+EL1 accepts the typed execute-authorized file and performs no pathname lookup.
+B9 removed the global VFS catalog entry and kernel pathname-spawn syscalls from
+production, so the legacy EL0 path helper has no production authority source.
 
 The C6 `VmObject`, frame-grant, fault-cookie, dirty, and invalidation protocol is
-deliberately not allocated here. `PagerFile` proves that an authorized, stable
-file identity can reach a pager service without path lookup; C6 owns the kernel
-fault protocol built on that entry.
+deliberately not allocated here. Item B's pager obligation ends at the
+authorized, stable `PagerFile` entry and eager executable handoff without a
+kernel VFS or pathname; Item C C6 owns the kernel fault protocol and EL0 page
+cache built on that entry.
 
 ## Append-only allocations
 
@@ -68,8 +69,9 @@ fault protocol built on that entry.
 These are typed client capabilities even when calls are transported through the
 generic `RemoteObject` mechanism. A service reply cannot choose the kernel object
 tag. Minting validates the declared interface ID and installs the matching tag.
-The transitional EL1 `VFS` and `FILE` types keep values 3 and 4 and never alias
-these families.
+Legacy `VFS` and `FILE` ABI values remain reserved as 3 and 4 and never alias
+these families; B9 removed their policy-bearing implementations from the
+production kernel.
 
 ### Interface IDs
 
@@ -175,13 +177,9 @@ An invalid token, wrong object family, attenuated right, unreadable argument
 buffer, malformed ELF, or allocation failure leaves the running image and its
 close-on-exec set unchanged. Successful commit applies close-on-exec normally.
 
-Legacy applications may call the temporary `neva_exec_path_compat` EL0 helper.
-It obtains the public compatibility VFS through named, requests an executable
-file capability, closes the VFS handle, marks the temporary executable handle
-close-on-exec, and then invokes `SYS_EXEC`. This helper is migration scaffolding
-and conveys no pathname into EL1. The current eager reader accepts the local
-typed `File` family used by BootBundle and the
-compatibility VFS. Production B6 consumers instead ask the remote file for its
+`neva_exec_path_compat` remains source compatibility for non-production test
+applications, but B9 removed its global VFS authority source and both kernel
+pathname-spawn syscalls. Production consumers ask the remote file for its
 `PagerFile`, then request method 3, `CREATE_EXECUTABLE_SNAPSHOT`. The EL0 provider
 reads the already-selected stable file identity and, using its administrative
 service-port capability, seals those bytes into an immutable execute-authorized
@@ -328,12 +326,12 @@ for diagnostics, while resolution enforces the selected path-specific ceiling.
 
 Private temporary state is bounded and indexed by unit, so identical `/tmp`
 paths in different views name different objects. Authd cannot resolve another
-unit's temporary file. Authd and provisiond receive account-only views and no
-compatibility VFS; shell and the hostile consumer receive system-ro roots plus
-only their declared state grants. Factory-spawned services and their fork
-descendants cannot recover the global catalog through `SYS_NS_LOOKUP`. Console,
-system, device, bundle, and compatibility capabilities exist only when named in
-the compiled unit manifest. These boundaries and denials reconstruct unchanged
+unit's temporary file. Authd and provisiond receive account-only views; shell and
+the hostile consumer receive system-ro roots plus only their declared state
+grants. Factory-spawned services and their fork descendants cannot recover the
+bootstrap catalog through `SYS_NS_LOOKUP`. Console, system, device, and bundle
+capabilities exist only when named in the compiled unit manifest; B9 removed the
+compatibility VFS entirely. These boundaries and denials reconstruct unchanged
 after vfsd restart.
 
 ## Mount, I/O, durability, and restart

@@ -14,8 +14,7 @@ int process_setup_user_address_space_vector(AddressSpace* as,
                                             size_t argument_length,
                                             uint16_t argument_count,
                                             int* out_argc);
-// Reconstruct immutable startup-capability metadata across fork/exec. A
-// sandboxed process requires this page; legacy processes may have none.
+// Reconstruct immutable startup-capability metadata across fork/exec.
 int process_copy_startup_info(AddressSpace* destination,
                               AddressSpace* source,
                               uint32_t process_id,
@@ -31,6 +30,3 @@ NevaStatus process_construct_capability(const void* image, size_t image_size,
 NevaStatus process_publish_capability(struct NevaThread* thread,
                                       int start_suspended);
 void process_destroy_unpublished(struct NevaThread* thread);
-
-// Read a complete executable image from the registered kernel VFS objects.
-uint64_t vfs_open_executable(const char* name, void** out_buf, uint32_t* out_size);

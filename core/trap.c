@@ -5,7 +5,6 @@
 #include "mmu.h"
 #include "prng.h"
 #include "pmm.h"
-#include "nameserver.h"
 #include "irq.h"
 #include "gic.h"
 #include "signal.h"
@@ -29,7 +28,6 @@
 #include "service_runtime.h"
 #include "device_resource.h"
 
-#define SYSCALL_BINARY_NAME_MAX 64
 #define SYSCALL_SERVICE_NAME_MAX 32
 #define SYSCALL_ARGV_MAX 128
 
@@ -43,10 +41,6 @@ static int syscall_service_name_is_named(const char* name) {
 }
 
 // Forward declarations
-extern uint64_t task_spawn_ext(const char* name, const char* argv_buf, size_t argv_len);
-extern uint64_t task_spawn_ext_with_console(const char* name, const char* argv_buf,
-                                             size_t argv_len, NevaObject* console_obj,
-                                             uint32_t console_rights);
 extern void timer_rearm(void);
 extern IConsole* g_console;
 extern int signal_check_pending(NevaThread* t);
@@ -192,23 +186,9 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         case SYS_YIELD: // YIELD
             return scheduler_switch((uint64_t)frame);
 
-        case SYS_SPAWN: { // SPAWN(name_ptr, argv_buf, argv_len)
-            NevaThread* current = scheduler_current_thread();
-            char name[SYSCALL_BINARY_NAME_MAX];
-            char argv[SYSCALL_ARGV_MAX];
-            size_t argv_len = (size_t)frame->x[2];
-
-            if (copy_syscall_string(current, (uintptr_t)frame->x[0], name,
-                                    sizeof(name)) < 0
-                || copy_syscall_argv(current, (uintptr_t)frame->x[1], argv_len,
-                                     argv, sizeof(argv)) < 0) {
-                frame->x[0] = (uint64_t)-1;
-                break;
-            }
-
-            frame->x[0] = task_spawn_ext(name, argv_len > 0 ? argv : NULL, argv_len);
+        case SYS_SPAWN: // Retired path-based compatibility spawn.
+            frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
             break;
-        }
 
         case SYS_EXIT: // EXIT(code) — thread is done, kill it with exit code
             scheduler_kill_current((int)frame->x[0]);
@@ -640,7 +620,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         }
 
         // ====================================================================
-        // Nameserver: Service registry (REGISTER / LOOKUP)
+        // Exact bootstrap catalog slot (REGISTER / LOOKUP)
         // ====================================================================
 
         case SYS_NS_REGISTER: { // NS_REGISTER(name_ptr, handle, rights)
@@ -667,7 +647,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             }
 
             rights &= source_rights;
-            frame->x[0] = (uint64_t)ns_register(name, obj, rights, current->id);
+            frame->x[0] = (uint64_t)(int64_t)
+                service_bootstrap_catalog_publish(current, obj, rights);
             object_release(obj);
             break;
         }
@@ -685,7 +666,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 break;
             }
 
-            NevaObject* obj = ns_lookup(name, &rights);
+            NevaObject* obj = service_bootstrap_catalog_lookup(&rights);
             if (!obj) {
                 frame->x[0] = NEVA_INVALID_HANDLE;
                 break;
@@ -1587,39 +1568,9 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case SYS_SPAWN_WITH_CONSOLE: { // SPAWN_WITH_CONSOLE(name, console_handle, argv_buf, argv_len)
-            NevaThread* current = scheduler_current_thread();
-            char name[SYSCALL_BINARY_NAME_MAX];
-            neva_handle_t console_h = (neva_handle_t)frame->x[1];
-            size_t argv_len = (size_t)frame->x[3];
-            char argv_buf[SYSCALL_ARGV_MAX];
-
-            if (copy_syscall_string(current, (uintptr_t)frame->x[0], name,
-                                    sizeof(name)) < 0
-                || copy_syscall_argv(current, (uintptr_t)frame->x[2], argv_len,
-                                     argv_buf, sizeof(argv_buf)) < 0) {
-                frame->x[0] = (uint64_t)-1;
-                break;
-            }
-
-            // Resolve the console handle to a kernel object
-            uint32_t console_rights = 0;
-            NevaObject* console_obj = process_handle_acquire(
-                current, console_h, HANDLE_RIGHT_TRANSFER, &console_rights);
-            if (!console_obj
-                || (console_obj->type != NEVA_OBJECT_CONSOLE
-                    && console_obj->type != NEVA_OBJECT_IPC_CONSOLE)) {
-                if (console_obj) object_release(console_obj);
-                frame->x[0] = (uint64_t)-1;
-                break;
-            }
-
-            frame->x[0] = task_spawn_ext_with_console(
-                name, argv_len > 0 ? argv_buf : NULL, argv_len, console_obj,
-                console_rights);
-            object_release(console_obj);
+        case SYS_SPAWN_WITH_CONSOLE: // Retired path-based compatibility spawn.
+            frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
             break;
-        }
 
         case SYS_HANDLE_CLOSE: { // HANDLE_CLOSE(handle)
             NevaThread* current = scheduler_current_thread();

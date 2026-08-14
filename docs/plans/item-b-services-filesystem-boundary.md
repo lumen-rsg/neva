@@ -1,7 +1,6 @@
 # Audit Item B: Isolated Services and Filesystem Boundary
 
-Status: implementation active as of 2026-08-14; B0-B8 are closed, B9 is next,
-and Item B remains open through the final migration milestone
+Status: complete as of 2026-08-14; B0-B9 and Item B are closed
 
 Audit source: `AUDIT.md`, architectural roadmap Item B
 
@@ -1178,6 +1177,8 @@ clean 69-check SMP-8 run. B9 is next.
 
 ### B9: Remove transitional EL1 services and close Item B
 
+Status: closed 2026-08-14.
+
 1. Delete or build-disable the kernel nameserver, mount VFS, devfs/procfs policy,
    FAT32/ext4/NevFS implementations, and normal-runtime VirtIO device drivers after
    their EL0 replacements meet parity gates.
@@ -1190,6 +1191,26 @@ clean 69-check SMP-8 run. B9 is next.
 Gate: shipped production builds contain no policy-bearing service implementation
 in EL1 beyond documented, measured, narrowly scoped exceptions. Source location,
 compile flags, and a disabled code path do not count as migration.
+
+The production kernel source set no longer links the general nameserver, ramfs,
+mount VFS, devfs/procfs, FAT32/ext4/NevFS, block adapter/policy, filesystem
+format/journal, legacy driver registry, VirtIO block, VirtIO console, or kernel
+file-proxy implementations. Boot registers only the early console and System
+mechanism; init and rescue come from the verified BootBundle. Init receives eight
+explicit bootstrap capabilities and no VFS. Syscalls 3 and 37 return
+`NOT_SUPPORTED`, while syscalls 11 and 12 address only one owner-bound exact
+`named` catalog slot implemented with the service runtime rather than a general
+registry. EL0 `named` no longer publishes `vfs` or `kmsg` compatibility entries.
+
+`kernel-service-boundary` inspects every defined symbol in the shipped ELF and
+fails if any retired service entry point returns. The runtime probe independently
+proves both pathname-spawn denial and exact-name-only catalog bootstrap. Closing
+evidence is the warning-clean cross-build; 26/26 host tests; all eight sanitizer
+fuzz domains; canonical QEMU regression at 60/63/67 checks for 1/4/8 vCPUs plus
+a second clean 67-check SMP-8 run; allocation-failure kernels at 63/66/70 checks
+plus a second clean 70-check SMP-8 run; all three hostile-media cases; bundle
+corruption and init-death recovery; the B7 GPU/input/network consumer gate; and
+two reproducible builds matching across 106 artifacts.
 
 ## Verification program
 
@@ -1258,8 +1279,9 @@ Item B may be checked complete only when all of the following are true:
    page-cache policy, and service discovery policy do not execute in EL1.
 6. Every migrated service has bounded queues/resources, peer-death and restart
    semantics, confused-deputy tests, and real consumer-path evidence.
-7. C6 faults can reach an authorized EL0 filesystem pager without kernel VFS or
-   path lookup, with recursion, cancellation, and pager-death handling.
+7. An authorized stable `PagerFile` can reach the kernel executable boundary
+   without kernel VFS or path lookup. Item C C6 owns the later fault-cookie,
+   recursion, cancellation, pager-death, VM-object, and EL0 page-cache protocol.
 8. The host/fuzz/failure-injection, fresh-media 1/4/8-vCPU QEMU, repeated 8-vCPU,
    reproducibility, and required physical-hardware gates pass and are recorded in
    `AUDIT.md`.

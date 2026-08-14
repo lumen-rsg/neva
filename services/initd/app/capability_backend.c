@@ -181,14 +181,13 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
         "bundle", NEVA_OBJECT_TYPE_BOOT_BUNDLE);
     context->console = startup_handle("console", 0);
     context->system = startup_handle("system", 0);
-    context->vfs = startup_handle("vfs", 0);
     context->credential = startup_handle("credential", 0);
     context->devices = startup_handle(
         "devices", NEVA_OBJECT_TYPE_DEVICE_CATALOG);
     context->init_domain = startup_handle(
         "domain", NEVA_OBJECT_TYPE_SERVICE_DOMAIN);
     if (!context->factory || !context->bundle || !context->console
-        || !context->system || !context->vfs || !context->credential
+        || !context->system || !context->credential
         || !context->devices || !context->init_domain) {
         return INIT_STATUS_BACKEND;
     }
@@ -213,6 +212,19 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                         HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC) < 0) {
         return INIT_STATUS_BACKEND;
     }
+    uint32_t bootstrap_catalog = sys_ns_lookup("named");
+    int64_t path_spawn = (int64_t)sys_spawn("rescue");
+    int64_t console_spawn = (int64_t)sys_spawn_with_console(
+        "rescue", context->console, NULL, 0);
+    if (!bootstrap_catalog || sys_ns_lookup("vfs") != NEVA_INVALID_HANDLE
+        || sys_ns_lookup("console") != NEVA_INVALID_HANDLE
+        || path_spawn != NEVA_STATUS_NOT_SUPPORTED
+        || console_spawn != NEVA_STATUS_NOT_SUPPORTED) {
+        if (bootstrap_catalog) (void)sys_handle_close(bootstrap_catalog);
+        return INIT_STATUS_BACKEND;
+    }
+    (void)sys_handle_close(bootstrap_catalog);
+    neva_println("B9_COMPATIBILITY_REMOVAL: fixed catalog/no path spawn PASS");
     (void)sys_handle_close(
         context->catalog_remote[NEVA_NAMED_VIEW_PUBLIC - 1U]);
     context->catalog_remote[NEVA_NAMED_VIEW_PUBLIC - 1U] = 0;
@@ -350,10 +362,7 @@ static int provider_handle(InitCapabilityBackend* context,
     const char* provider = init_manifest_string(manifest, capability->provider);
     if (!provider || !handle) return -1;
     if (init_manifest_string_equals(
-            manifest, capability->provider, "bootstrap.vfs")) {
-        *handle = context->vfs;
-    } else if (init_manifest_string_equals(
-                   manifest, capability->provider, "bootstrap.console")) {
+            manifest, capability->provider, "bootstrap.console")) {
         *handle = context->console;
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "bootstrap.bundle")) {

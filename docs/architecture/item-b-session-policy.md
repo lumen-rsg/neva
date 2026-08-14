@@ -91,6 +91,6 @@ two membership locks must never be held while invoking the other subsystem.
 B8 is closed only when the strict build and host suite pass and QEMU at 1, 4,
 and 8 vCPUs proves non-root factory binding, foreign-domain denial, exact user
 catalog isolation, shadow denial, and event-driven teardown. Lifecycle-sensitive
-SMP-8 runs must pass consecutively. B9 remains responsible for deleting the
-transitional EL1 and compatibility implementations; this contract does not count
-source relocation or a disabled path as B9 evidence.
+SMP-8 runs must pass consecutively. B9 subsequently deleted the production EL1
+and compatibility paths; its ELF-symbol and runtime gates, rather than source
+relocation alone, provide the closure evidence.

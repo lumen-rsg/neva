@@ -9,7 +9,6 @@ typedef struct {
     uint32_t bundle;
     uint32_t console;
     uint32_t system;
-    uint32_t vfs;
     uint32_t credential;
     uint32_t devices;
     uint32_t init_domain;

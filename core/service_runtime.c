@@ -7,7 +7,6 @@
 #include "event.h"
 #include "filesystem_service.h"
 #include "handle.h"
-#include "nameserver.h"
 #include "ipc_buffer.h"
 #include "mmu.h"
 #include "pmm.h"
@@ -313,6 +312,10 @@ static uint8_t g_runtime_ready;
 static SpinLock g_port_registry_lock;
 static NevaServicePort* g_ports[64];
 static uint32_t g_service_payload_bytes;
+static SpinLock g_bootstrap_catalog_lock;
+static NevaObject* g_bootstrap_catalog;
+static uint32_t g_bootstrap_catalog_rights;
+static uint32_t g_bootstrap_catalog_owner;
 
 static uint64_t process_rpc(NevaObject* object, const NevaMessage* message);
 static uint64_t domain_rpc(NevaObject* object, const NevaMessage* message);
@@ -1422,12 +1425,61 @@ int service_runtime_is_bootstrap_init(const NevaThread* thread) {
     return thread && thread->service_process == g_bootstrap_init_process;
 }
 
+NevaStatus service_bootstrap_catalog_publish(NevaThread* thread,
+                                             NevaObject* object,
+                                             uint32_t rights) {
+    const uint32_t ceiling = HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC;
+    if (!service_runtime_is_bootstrap_init(thread) || !object
+        || object->type != NEVA_OBJECT_REMOTE_OBJECT || rights == 0
+        || (rights & ~ceiling) != 0) {
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+
+    object_acquire(object);
+    uint64_t flags = spinlock_acquire_irqsave(&g_bootstrap_catalog_lock);
+    if (g_bootstrap_catalog) {
+        spinlock_release(&g_bootstrap_catalog_lock);
+        spinlock_irq_restore(flags);
+        object_release(object);
+        return NEVA_STATUS_ALREADY_EXISTS;
+    }
+    g_bootstrap_catalog = object;
+    g_bootstrap_catalog_rights = rights;
+    g_bootstrap_catalog_owner = thread->id;
+    spinlock_release(&g_bootstrap_catalog_lock);
+    spinlock_irq_restore(flags);
+    return NEVA_STATUS_OK;
+}
+
+NevaObject* service_bootstrap_catalog_lookup(uint32_t* rights) {
+    uint64_t flags = spinlock_acquire_irqsave(&g_bootstrap_catalog_lock);
+    NevaObject* object = g_bootstrap_catalog
+        ? object_acquire(g_bootstrap_catalog) : NULL;
+    if (object && rights) *rights = g_bootstrap_catalog_rights;
+    spinlock_release(&g_bootstrap_catalog_lock);
+    spinlock_irq_restore(flags);
+    return object;
+}
+
+void service_bootstrap_catalog_release_owner(uint32_t process_id) {
+    if (process_id == 0) return;
+    NevaObject* object = NULL;
+    uint64_t flags = spinlock_acquire_irqsave(&g_bootstrap_catalog_lock);
+    if (g_bootstrap_catalog_owner == process_id) {
+        object = g_bootstrap_catalog;
+        g_bootstrap_catalog = NULL;
+        g_bootstrap_catalog_rights = 0;
+        g_bootstrap_catalog_owner = 0;
+    }
+    spinlock_release(&g_bootstrap_catalog_lock);
+    spinlock_irq_restore(flags);
+    if (object) object_release(object);
+}
+
 int service_bootstrap_init_process(NevaThread* thread,
-                                   NevaObject* boot_bundle,
-                                   NevaObject* bootstrap_vfs) {
+                                   NevaObject* boot_bundle) {
     if (!thread || !thread->address_space || !thread->handles || !g_runtime_ready
-        || !boot_bundle || boot_bundle->type != NEVA_OBJECT_BOOT_BUNDLE
-        || !bootstrap_vfs || bootstrap_vfs->type != NEVA_OBJECT_VFS) {
+        || !boot_bundle || boot_bundle->type != NEVA_OBJECT_BOOT_BUNDLE) {
         return -1;
     }
     NevaDomainLimitsV1 limits = g_root_factory.ceiling;
@@ -1439,20 +1491,18 @@ int service_bootstrap_init_process(NevaThread* thread,
     if (!process) return -1;
 
     NevaObject* console = handle_acquire(1);
-    NevaObject* system = handle_acquire(3);
+    NevaObject* system = handle_acquire(2);
     if (!console || !system) {
         object_release(console);
         object_release(system);
         return -1;
     }
-    NevaObject* objects[13] = {
-        console, bootstrap_vfs, system, &process->base, &domain->base,
+    NevaObject* objects[8] = {
+        console, system, &process->base, &domain->base,
         &g_root_factory.base, boot_bundle, credential_authority(),
         device_resource_catalog(),
     };
-    uint32_t rights[13] = {
-        HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
-            | HANDLE_RIGHT_TRANSFER,
+    uint32_t rights[8] = {
         HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
             | HANDLE_RIGHT_TRANSFER,
         HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER,
@@ -1468,25 +1518,21 @@ int service_bootstrap_init_process(NevaThread* thread,
         HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_ENUMERATE
             | HANDLE_RIGHT_ADMIN | HANDLE_RIGHT_TRANSFER,
     };
-    const char* names[13] = {
-        "console", "vfs", "system", "process", "domain", "factory",
+    const char* names[8] = {
+        "console", "system", "process", "domain", "factory",
         "bundle", "credential", "devices",
     };
-    uint16_t name_lengths[13] = { 7, 3, 6, 7, 6, 7, 6, 10, 7 };
-    uint32_t handle_count = 9;
-    neva_handle_t handles[13] = { 0 };
+    uint16_t name_lengths[8] = { 7, 6, 7, 6, 7, 6, 10, 7 };
+    uint32_t handle_count = 8;
+    neva_handle_t handles[8] = { 0 };
     for (uint32_t i = 0; i < handle_count; i++) {
         handles[i] = process_handle_register(thread, objects[i], rights[i]);
         if (handles[i] == NEVA_INVALID_HANDLE) {
-            for (uint32_t j = 9; j < handle_count; j++) {
-                object_release(objects[j]);
-            }
             object_release(console);
             object_release(system);
             return -1;
         }
     }
-    for (uint32_t i = 9; i < handle_count; i++) object_release(objects[i]);
     object_release(console);
     object_release(system);
 

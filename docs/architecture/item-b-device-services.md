@@ -111,5 +111,5 @@ no supported physical ARM64 device profile for these VirtIO GPU/input/network
 resources, so the conditional hardware gate is not applicable to B7.
 
 B7 removes the old normal-runtime EL1 GPU, input, framebuffer-console, and network
-objects from the production kernel source set. B8 remains the next open Item B
-milestone; the transitional storage/filesystem/nameserver removal belongs to B9.
+objects from the production kernel source set. B8 and the final B9
+storage/filesystem/nameserver compatibility removal subsequently closed.

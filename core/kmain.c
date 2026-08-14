@@ -5,21 +5,13 @@
 #include "mmu.h"
 #include "pmm.h"
 #include "thread.h"
-#include "vfs.h"
-#include "block.h"
-#include "nameserver.h"
-#include "net.h"
-#include "input.h"
 #include "irq.h"
 #include "gic.h"
-#include "driver.h"
 #include "dtb.h"
 #include "cpulocal.h"
 #include "spinlock.h"
 #include "prng.h"
 #include "kmsg.h"
-#include "devfs.h"
-#include "nevfs.h"
 #include "system.h"
 #include "fault_access.h"
 #include "process_image.h"
@@ -27,8 +19,6 @@
 #include "timekeeping.h"
 #include "timer.h"
 #include "ipc_buffer.h"
-#include "ipc_endpoint.h"
-#include "credential.h"
 #include "service_runtime.h"
 #include "service.h"
 #include "boot_bundle_runtime.h"
@@ -40,11 +30,8 @@
 /* --- Kernel Forward Declarations --- */
 extern IConsole* pl011_uart_init(void);
 extern void load_vectors(void);
-extern IVfs* ramfs_init(void);
 extern void* kmalloc(size_t size);
 extern void kfree(void* ptr);
-extern size_t strlen(const char* s);
-extern int strcmp(const char* lhs, const char* rhs);
 extern void kmalloc_early_init(void);
 extern void kmalloc_init_dynamic(void);
 extern void scheduler_start(void);
@@ -79,18 +66,9 @@ static void run_fault_access_self_test(void) {
 /* Global Kernel Console Pointer */
 IConsole* g_console = NULL;
 
-/* Track VFS handle numbers for task_spawn */
-#define MAX_VFS_HANDLES 4
-static neva_handle_t g_vfs_handles[MAX_VFS_HANDLES];
-static int g_vfs_count = 0;
+#ifndef NEVA_B2_RECOVERY_TEST
 static NevaObject* g_boot_bundle;
-static NevaObject* g_bootstrap_vfs;
-
-static void register_vfs_handle(neva_handle_t h) {
-    if (g_vfs_count < MAX_VFS_HANDLES) {
-        g_vfs_handles[g_vfs_count++] = h;
-    }
-}
+#endif
 
 // Exit trampoline: mov x8, #4; svc #0
 static const uint8_t exit_trampoline[] = {
@@ -158,6 +136,7 @@ int process_copy_startup_info(AddressSpace* destination, AddressSpace* source,
     return 0;
 }
 
+#ifndef NEVA_B2_RECOVERY_TEST
 static int process_map_recovery_startup_info(NevaThread* thread,
                                              neva_handle_t console) {
     if (!thread || !thread->address_space || console == NEVA_INVALID_HANDLE) {
@@ -219,6 +198,7 @@ static int process_map_recovery_startup_info(NevaThread* thread,
     }
     return 0;
 }
+#endif
 
 /*
  * Populate the non-ELF portion of a fresh userspace image. Both spawn and exec
@@ -406,6 +386,7 @@ int process_setup_user_address_space_vector(AddressSpace* as,
         as, argument_bytes, argument_length, argument_count, 1, out_argc);
 }
 
+#ifndef NEVA_B2_RECOVERY_TEST
 static int setup_user_thread(NevaThread* t, uintptr_t entry_point,
                              AddressSpace* as, uint8_t* k_stack,
                              uint32_t id, uintptr_t brk_base,
@@ -445,6 +426,7 @@ static int setup_user_thread(NevaThread* t, uintptr_t entry_point,
     t->kernel_sp = (uint64_t)frame;
     return 0;
 }
+#endif
 
 static void destroy_unpublished_process(NevaThread* thread, uint8_t* kernel_stack,
                                         AddressSpace* address_space) {
@@ -575,94 +557,13 @@ static inline void sys_yield(void) {
 }
 
 
-/*
- * KERNEL SPACE: task_spawn_ext
- * Backend for Syscall 3 (SPAWN).
- * Reads an ELF binary from the VFS, loads it, and creates a user process.
- * argv_buf is a flat space-separated string of arguments (may be NULL).
- */
-// Open an executable from any registered VFS and read it into kernel memory.
-// On success, returns 0 and sets *out_buf / *out_size. Caller must kfree the buffer.
-uint64_t vfs_open_executable(const char* name, void** out_buf, uint32_t* out_size) {
-    neva_handle_t file_h = 0;
-    size_t nlen = strlen(name);
-
-    // Try "/bin/<name>" first — uses path-based resolution to target ramfs
-    // specifically, avoiding bare-name matches against procfs/devfs entries.
-    if (nlen > 0 && nlen < 60 && name[0] != '/') {
-        char prefixed[68];
-        const char prefix[] = "/bin/";
-        for (int i = 0; i < 5; i++) prefixed[i] = prefix[i];
-        for (size_t i = 0; i < nlen; i++) prefixed[5 + i] = name[i];
-        prefixed[5 + nlen] = '\0';
-        NevaMessage pmsg = { .method = VFS_RPC_OPEN_EXEC,
-                             .arg0 = (uint64_t)prefixed };
-        for (int i = 0; i < g_vfs_count; i++) {
-            NevaObject* vfs_obj = handle_acquire(g_vfs_handles[i]);
-            if (!vfs_obj) continue;
-            file_h = (neva_handle_t)vfs_obj->vtable->rpc(vfs_obj, &pmsg);
-            object_release(vfs_obj);
-            if (file_h != 0) break;
-        }
-    }
-
-    // Fallback: try the name as-is (works for full paths, bare names on other mounts)
-    if (file_h == 0) {
-        NevaMessage open_msg = { .method = VFS_RPC_OPEN_EXEC,
-                                 .arg0 = (uint64_t)name };
-        for (int i = 0; i < g_vfs_count; i++) {
-            NevaObject* vfs_obj = handle_acquire(g_vfs_handles[i]);
-            if (!vfs_obj) continue;
-            file_h = (neva_handle_t)vfs_obj->vtable->rpc(vfs_obj, &open_msg);
-            object_release(vfs_obj);
-            if (file_h != 0) break;
-        }
-    }
-
-    if (file_h == 0 || file_h == (neva_handle_t)-1) return (uint64_t)-1;
-
-    NevaObject* file_obj = handle_acquire(file_h);
-    if (!file_obj) {
-        LOG_ERROR_U("vfs_open_executable: handle_acquire failed, handle=", file_h);
-        handle_release(file_h);
-        return (uint64_t)-1;
-    }
-    NevaMessage size_msg = { .method = FILE_RPC_SIZE, .arg0 = 0 };
-    uint32_t file_size = (uint32_t)file_obj->vtable->rpc(file_obj, &size_msg);
-    if (file_size == 0 || file_size > (8 * 1024 * 1024)) {
-        handle_release(file_h);
-        object_release(file_obj);
-        return (uint64_t)-1;
-    }
-
-    void* code_mem = kmalloc(file_size);
-    if (!code_mem) {
-        handle_release(file_h);
-        object_release(file_obj);
-        return (uint64_t)-1;
-    }
-    NevaMessage read_msg = { .method = FILE_RPC_READ, .arg0 = (uint64_t)code_mem, .arg1 = file_size };
-    uint64_t bytes_read = file_obj->vtable->rpc(file_obj, &read_msg);
-
-    // Release the file handle — don't leak RamFile in the global table
-    handle_release(file_h);
-    object_release(file_obj);
-
-    if (bytes_read != file_size) {
-        kfree(code_mem);
-        return (uint64_t)-1;
-    }
-
-    *out_buf = code_mem;
-    *out_size = file_size;
-    return 0;
-}
-
-static uint64_t task_spawn_loaded_internal(
-    const char* name, const char* argv_buf, size_t argv_len,
-    NevaObject* console_obj, uint32_t console_rights,
-    void* code_mem, uint32_t file_size, int boot_mode) {
-    if (!name || !code_mem || file_size == 0) {
+// Load the fixed init or sealed rescue artifact selected from the verified boot
+// bundle. No normal-runtime path or filesystem object reaches this boundary.
+#ifndef NEVA_B2_RECOVERY_TEST
+static uint64_t task_spawn_boot_image(const char* argv_buf, size_t argv_len,
+                                      void* code_mem, uint32_t file_size,
+                                      int recovery_mode) {
+    if (!code_mem || file_size == 0) {
         kfree(code_mem);
         return (uint64_t)-1;
     }
@@ -728,57 +629,14 @@ static uint64_t task_spawn_loaded_internal(
         return (uint64_t)-1;
     }
 
-    // 9. Initialize per-process handle table and inherit standard handles
+    // 9. Initialize an empty process capability table. The init and rescue
+    // bootstrap paths publish only their explicit immutable startup bindings.
     if (handle_table_init(t) < 0) {
         destroy_unpublished_process(t, k_stack, as);
         return (uint64_t)-1;
     }
-    // Resolve parent thread early (needed for handle inheritance and later setup)
-    NevaThread* current = boot_mode == 0 ? scheduler_current_thread() : NULL;
-    // The fixed initd image receives only the explicit named bootstrap set.
-    // Legacy processes retain their compatibility standard handles until B3/B6.
-    if (boot_mode == 0) {
-        // Handle 1 uses the selected console and handles 2-3 retain the
-        // compatibility VFS/System convention for unmigrated applications.
-        if (console_obj) {
-            if (process_handle_register(t, console_obj, console_rights)
-                == NEVA_INVALID_HANDLE) {
-                destroy_unpublished_process(t, k_stack, as);
-                return (uint64_t)-1;
-            }
-        } else {
-            uint32_t inherited_rights = HANDLE_RIGHT_ALL;
-            NevaObject* parent_console = current
-                ? process_handle_acquire(current, 1, 0, &inherited_rights) : NULL;
-            NevaObject* inherited_console = parent_console
-                ? parent_console : handle_acquire(1);
-            neva_handle_t console_handle = process_handle_register(
-                t, inherited_console, inherited_rights);
-            object_release(inherited_console);
-            if (console_handle == NEVA_INVALID_HANDLE) {
-                destroy_unpublished_process(t, k_stack, as);
-                return (uint64_t)-1;
-            }
-        }
-        NevaObject* inherited_vfs = handle_acquire(2);
-        neva_handle_t vfs_handle = process_handle_register(
-            t, inherited_vfs, HANDLE_RIGHT_ALL);
-        object_release(inherited_vfs);
-        if (vfs_handle == NEVA_INVALID_HANDLE) {
-            destroy_unpublished_process(t, k_stack, as);
-            return (uint64_t)-1;
-        }
-        NevaObject* inherited_system = handle_acquire(3);
-        neva_handle_t system_handle = process_handle_register(
-            t, inherited_system, HANDLE_RIGHT_ALL);
-        object_release(inherited_system);
-        if (system_handle == NEVA_INVALID_HANDLE) {
-            destroy_unpublished_process(t, k_stack, as);
-            return (uint64_t)-1;
-        }
-    }
 
-    if (boot_mode == 2) {
+    if (recovery_mode) {
         NevaObject* recovery_console = handle_acquire(1);
         neva_handle_t recovery_handle = process_handle_register(
             t, recovery_console,
@@ -794,43 +652,11 @@ static uint64_t task_spawn_loaded_internal(
         }
     }
 
-    // Legacy direct-authd startup remains unreachable in the production B2
-    // path; preserve it only for isolated compatibility targets.
-    if (boot_mode == 0 && !current && strcmp(name, "authd") == 0) {
-        if (process_handle_register(t, credential_authority(),
-                                    HANDLE_RIGHT_WRITE)
-            == NEVA_INVALID_HANDLE) {
-            destroy_unpublished_process(t, k_stack, as);
-            return (uint64_t)-1;
-        }
-    }
-
-    // Initd is the single fixed-image bootstrap exception. It receives only a
-    // named, immutable startup page; ordinary legacy spawn never inherits
-    // ProcessFactory, ServiceDomain, BootBundle, or credential authority.
-    if (boot_mode == 1
-        && service_bootstrap_init_process(
-               t, g_boot_bundle, g_bootstrap_vfs) < 0) {
+    // Initd is the single fixed-image bootstrap exception.
+    if (!recovery_mode
+        && service_bootstrap_init_process(t, g_boot_bundle) < 0) {
         destroy_unpublished_process(t, k_stack, as);
         return (uint64_t)-1;
-    }
-
-    // Delegate one explicit send endpoint for the parent. Kernel-spawned
-    // bootstrap processes have no parent endpoint and create/register their
-    // own service endpoint instead.
-    if (current) {
-        NevaObject* parent_endpoint = ipc_endpoint_create(current->id);
-        if (!parent_endpoint) {
-            destroy_unpublished_process(t, k_stack, as);
-            return (uint64_t)-1;
-        }
-        neva_handle_t endpoint_handle = process_handle_register(
-            t, parent_endpoint, HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
-        if (endpoint_handle == NEVA_INVALID_HANDLE) {
-            parent_endpoint->vtable->destroy(parent_endpoint);
-            destroy_unpublished_process(t, k_stack, as);
-            return (uint64_t)-1;
-        }
     }
 
     // Initialize SHM mapping tracking
@@ -842,22 +668,17 @@ static uint64_t task_spawn_loaded_internal(
     }
 
     // 10. Set parent, priority, and hand to scheduler
-    t->parent_pid = current ? current->id : 0;
+    t->parent_pid = 0;
     t->id = pid;
     t->priority = THREAD_PRIORITY_LOW;
 
-    // Inherit credentials from parent (kernel threads are uid=0 by default)
-    t->uid  = current ? current->uid  : 0;
-    t->gid  = current ? current->gid  : 0;
-    t->euid = current ? current->euid : 0;
-    t->egid = current ? current->egid : 0;
-    t->suid = current ? current->suid : 0;
-    t->sgid = current ? current->sgid : 0;
-    t->ngroups = current ? current->ngroups : 0;
-    if (current) {
-        for (int gi = 0; gi < current->ngroups && gi < 16; gi++)
-            t->groups[gi] = current->groups[gi];
-    }
+    t->uid = 0;
+    t->gid = 0;
+    t->euid = 0;
+    t->egid = 0;
+    t->suid = 0;
+    t->sgid = 0;
+    t->ngroups = 0;
 
     // Track process-owned allocations only after construction is complete.
     extern void kmalloc_track(void* ptr, NevaThread* owner);
@@ -879,21 +700,8 @@ static uint64_t task_spawn_loaded_internal(
     return (uint64_t)pid; // Success — return child PID
 }
 
-static uint64_t task_spawn_internal(const char* name, const char* argv_buf,
-                                     size_t argv_len, NevaObject* console_obj,
-                                     uint32_t console_rights) {
-    void* code_mem = NULL;
-    uint32_t file_size = 0;
-    if (vfs_open_executable(name, &code_mem, &file_size) != 0) {
-        return (uint64_t)-1;
-    }
-    return task_spawn_loaded_internal(name, argv_buf, argv_len, console_obj,
-                                      console_rights, code_mem, file_size, 0);
-}
-
-#ifndef NEVA_B2_RECOVERY_TEST
 static uint64_t task_spawn_boot_artifact(const char* artifact_name,
-                                         int boot_mode) {
+                                         int recovery_mode) {
     const uint8_t* image = NULL;
     size_t image_size = 0;
     if (boot_bundle_kernel_artifact(
@@ -907,27 +715,16 @@ static uint64_t task_spawn_boot_artifact(const char* artifact_name,
     for (size_t index = 0; index < image_size; index++) {
         ((uint8_t*)copy)[index] = image[index];
     }
-    return task_spawn_loaded_internal(artifact_name, NULL, 0, NULL, 0,
-                                      copy, (uint32_t)image_size, boot_mode);
+    return task_spawn_boot_image(NULL, 0, copy, (uint32_t)image_size,
+                                 recovery_mode);
 }
 
 static void task_spawn_boot_rescue(void) {
-    if (task_spawn_boot_artifact("rescue", 2) == (uint64_t)-1) {
+    if (task_spawn_boot_artifact("rescue", 1) == (uint64_t)-1) {
         LOG_ERROR0("B2_RESCUE_MODE: launch failed\n");
     }
 }
 #endif
-
-uint64_t task_spawn_ext(const char* name, const char* argv_buf, size_t argv_len) {
-    return task_spawn_internal(name, argv_buf, argv_len, NULL, 0);
-}
-
-uint64_t task_spawn_ext_with_console(const char* name, const char* argv_buf,
-                                      size_t argv_len, NevaObject* console_obj,
-                                      uint32_t console_rights) {
-    return task_spawn_internal(name, argv_buf, argv_len, console_obj,
-                               console_rights);
-}
 
 static uint64_t mpidr_affinity(void) {
     uint64_t mpidr;
@@ -1100,11 +897,10 @@ void kmain(uintptr_t dtb_base) {
     // 1a. Initialize IRQ dispatch table (before any interrupt source)
     irq_init();
 
-    // 2. Register Secure Handles (The "Capabilities")
-    handle_register(&g_console->base);      // Handle 1
-    IVfs* ramfs_vfs = ramfs_init();
-    neva_handle_t ramfs_h = handle_register(&ramfs_vfs->base);  // Handle 2
-    handle_register(system_init());         // Handle 3
+    // 2. Register the two fixed bootstrap mechanisms. No filesystem or dynamic
+    // service registry is installed in the global kernel handle table.
+    handle_register(&g_console->base); // Handle 1
+    handle_register(system_init());    // Handle 2
 
     LOG_INFO0("booting neva microkernel...\n");
     LOG_INFO0("free-list allocator ready..\n");
@@ -1165,10 +961,8 @@ void kmain(uintptr_t dtb_base) {
     gic_init();
     LOG_INFO0("GICv3 initialized.\n");
 
-    // 2d. Driver framework — register and probe all drivers
-    extern IDriver* timer_get_driver(void);
-    driver_register(timer_get_driver());
-    driver_probe_all();
+    // 2d. Initialize the architectural scheduling timer directly.
+    timer_init();
     LOG_INFO0("generic timer initialized.\n");
 
     // 2d-1. Seed PRNG from hardware timer counter for ASLR
@@ -1178,75 +972,16 @@ void kmain(uintptr_t dtb_base) {
         prng_seed(cntpct);
     }
 
-    // 2e. Create the bootstrap-only in-memory VFS. Disk parsing and data I/O
-    // belong to the supervised B4/B5 services below this boundary.
-    IVfs* mountvfs = mountvfs_init();
-    g_bootstrap_vfs = &mountvfs->base;
-    mountvfs_add(mountvfs, "", ramfs_vfs, ramfs_h);
-    mountvfs_add(mountvfs, "boot", ramfs_vfs, ramfs_h);
+    // Filesystem parsing, mount policy, and device queues are owned by the
+    // supervised EL0 service graph. Init is selected from the verified bundle.
     LOG_INFO0("B5_KERNEL_STORAGE_CUTOVER: EL0 providers own disks PASS\n");
-    neva_handle_t mountvfs_h = handle_register(&mountvfs->base);
-    register_vfs_handle(mountvfs_h);
-    LOG_INFO0("mount vfs: initialized.\n");
-
-    // 2f-2. Initialize devfs and mount at /dev
-    IVfs* devfs = devfs_init();
-    neva_handle_t devfs_h = handle_register(&devfs->base);
-    devfs_add(devfs, "console", "console", DEVFS_TYPE_CHAR);
-    devfs_add(devfs, "kmsg",    "kmsg",    DEVFS_TYPE_MISC);
-    mountvfs_add(mountvfs, "dev", devfs, devfs_h);
-    LOG_INFO0("devfs: initialized.\n");
-
-    // 2f-3. Initialize procfs and mount at /proc
-    {
-        extern IVfs* procfs_init(void);
-        extern int procfs_add(IVfs*, const char*, uint32_t);
-        IVfs* procfs = procfs_init();
-        neva_handle_t procfs_h = handle_register(&procfs->base);
-        procfs_add(procfs, "uptime",  1);  // PROCFS_TYPE_UPTIME
-        procfs_add(procfs, "meminfo", 2);  // PROCFS_TYPE_MEMINFO
-        procfs_add(procfs, "version", 3);  // PROCFS_TYPE_VERSION
-        mountvfs_add(mountvfs, "proc", procfs, procfs_h);
-        LOG_INFO0("procfs: initialized.\n");
-    }
-
-    // 2g. Initialize nameserver and register built-in services
-    ns_init();
-    ns_register("console", &g_console->base, HANDLE_RIGHT_ALL, 0);
-    ns_register("vfs", &mountvfs->base, HANDLE_RIGHT_ALL, 0);
-    NevaObject* ramfs_service = handle_acquire(ramfs_h);
-    ns_register("ramfs", ramfs_service, HANDLE_RIGHT_ALL, 0);
-    object_release(ramfs_service);
-    NevaObject* system_service = handle_acquire(3);
-    ns_register("system", system_service, HANDLE_RIGHT_ALL, 0);
-    object_release(system_service);
-
-    // 2g-1. Register kmsg device in nameserver
-    {
-        extern uint32_t kmsg_file_open(void);
-        // Create a persistent kmsg reader and register it
-        // We register the object directly — kmsg_file_open creates a fresh instance
-        // For the nameserver entry, we need a stable object. Create one now.
-        uint32_t kmsg_h = kmsg_file_open();
-        if (kmsg_h) {
-            NevaObject* kmsg_service = handle_acquire(kmsg_h);
-            ns_register("kmsg", kmsg_service, HANDLE_RIGHT_ALL, 0);
-            object_release(kmsg_service);
-        }
-    }
-    LOG_INFO0("nameserver: initialized.\n");
 
     // 2h. The B7 normal-runtime GPU, input, and network transports are
     // delegated through the typed device catalog. EL1 does not claim their
     // queues or publish compatibility fb0/input0/net0 objects.
     LOG_INFO0("B7_KERNEL_DEVICE_CUTOVER: delegated resources PASS\n");
 
-    // 2h-1. Initialize virtio-console (serial port over virtio)
-    extern IConsole* virtio_console_init(void);
-    IConsole* virtio_con = virtio_console_init();
-    if (virtio_con) {
-        ns_register("virtio-console", &virtio_con->base, HANDLE_RIGHT_ALL, 0);
-    }
+    LOG_INFO0("B9_KERNEL_BOUNDARY: retired EL1 services absent PASS\n");
 
     // 3. Validate the exact linker-owned immutable bundle before publishing any
     // executable authority. Initd is the sole EL1-spawned userspace process;
@@ -1262,7 +997,7 @@ void kmain(uintptr_t dtb_base) {
     g_boot_bundle = boot_bundle_init_embedded();
     if (!g_boot_bundle) {
         LOG_ERROR0("B2_RECOVERY: bundle validation failed; bootstrap denied\n");
-    } else if (task_spawn_boot_artifact("init", 1) == (uint64_t)-1) {
+    } else if (task_spawn_boot_artifact("init", 0) == (uint64_t)-1) {
         LOG_ERROR0("B2_RECOVERY: fixed init launch failed; bootstrap denied\n");
     } else {
         service_runtime_set_init_recovery(task_spawn_boot_rescue);

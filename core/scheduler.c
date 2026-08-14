@@ -10,7 +10,6 @@
 #include "spinlock.h"
 #include "timekeeping.h"
 #include "ipc_buffer.h"
-#include "nameserver.h"
 #include "shm.h"
 #include "gic.h"
 #include "event.h"
@@ -863,7 +862,7 @@ static int release_thread_resources(NevaThread* thread) {
 
     // External mappings must be released while their address space still
     // exists. Neither path depends on a live capability handle.
-    ns_unregister_owner(thread->id);
+    service_bootstrap_catalog_release_owner(thread->id);
     shm_unmap_all(thread);
     device_resource_unmap_all(thread);
     ipc_buffer_cleanup_thread(thread);

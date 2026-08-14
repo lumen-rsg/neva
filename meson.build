@@ -19,7 +19,7 @@ python = find_program('python3')
 cross_cc = find_program('aarch64-none-elf-gcc')
 cross_ld = find_program('aarch64-none-elf-ld')
 cross_ar = find_program('aarch64-none-elf-ar')
-cross_strip = find_program('aarch64-none-elf-strip')
+cross_nm = find_program('aarch64-none-elf-nm')
 qemu = find_program('qemu-system-aarch64', required: false)
 
 source_root = meson.project_source_root()
@@ -77,19 +77,9 @@ kernel_sources = files(
     'adapters/arm64_fault_access.c',
     'core/scheduler.c',
     'core/timekeeping.c',
-    'core/ramfs.c',
-    'core/mountvfs.c',
-    'core/vfs_user_access.c',
     'core/lib.c',
     'core/memory.c',
     'core/system.c',
-    'core/block.c',
-    'core/block_user_access.c',
-    'core/fs_format.c',
-    'core/fs_journal.c',
-    'core/fat32.c',
-    'core/ext4.c',
-    'core/nevfs.c',
     'adapters/arm64_gicv3.c',
     'adapters/arm64_generic_timer.c',
     'adapters/arm64_psci.c',
@@ -103,11 +93,7 @@ kernel_sources = files(
     'core/user_access.c',
     'core/elf.c',
     'adapters/virtio_mmio.c',
-    'adapters/arm64_virtio_blk.c',
-    'adapters/arm64_virtio_console.c',
-    'core/nameserver.c',
     'core/irq.c',
-    'core/driver.c',
     'core/dtb.c',
     'core/stack_protector.c',
     'core/signal.c',
@@ -118,9 +104,6 @@ kernel_sources = files(
     'core/prng.c',
     'core/kmsg.c',
     'core/panic.c',
-    'core/kmsg_file.c',
-    'core/devfs.c',
-    'core/procfs.c',
     'core/shm.c',
 )
 
@@ -192,8 +175,6 @@ boot_bundle_external_fixture = custom_target(
     build_by_default: false,
 )
 
-kernel_sources += bootstrap_elf_headers
-kernel_sources += [ramfs_entries]
 kernel_sources += [boot_bundle_blob_header]
 
 kernel = executable(
@@ -324,6 +305,15 @@ test(
     'kernel-layout',
     python,
     args: [files('tools/check_kernel_layout.py'), kernel],
+    depends: kernel,
+    suite: 'host',
+)
+
+test(
+    'kernel-service-boundary',
+    python,
+    args: [files('tools/check_kernel_service_boundary.py'),
+           '--nm', cross_nm.full_path(), kernel],
     depends: kernel,
     suite: 'host',
 )

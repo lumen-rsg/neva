@@ -476,7 +476,7 @@ EL1. The accepted boundary, transitional-service ledger, performance-exception
 policy, and grounded-performance-model TODO are recorded in
 `docs/architecture/kernel-model.md`.
 
-### [ ] B. Move services to isolated EL0 processes
+### [x] B. Move services to isolated EL0 processes
 
 Recommended order: nameserver, block driver, filesystems, input/GPU, networking,
 then process policy. Add IRQ/DMA capabilities, restart supervision, and bounded
@@ -864,10 +864,32 @@ Progress:
   59/62/66 checks at 1/4/8 vCPUs plus a second consecutive clean 66-check SMP-8
   run. Allocation-failure kernels pass 62/65/69 checks plus a second consecutive
   clean 69-check SMP-8 run.
-
-Item B remains open with B9 next. B6 remains the filesystem boundary that
-unblocks C6, B7 and B8 are closed, and the final transitional EL1/compatibility
-removal gate remains.
+- B9 and Item B closed on 2026-08-14. The production kernel no longer links the
+  general nameserver, ramfs/mount VFS, devfs/procfs, FAT32/ext4/NevFS, legacy
+  block and filesystem format/journal policy, driver registry, VirtIO block,
+  VirtIO console, or kernel file-proxy implementations. Boot registers only the
+  early console and System mechanism; the fixed init and rescue images come
+  directly from the verified BootBundle. Init receives eight explicitly named
+  bootstrap capabilities and no VFS. Path-based syscalls 3 and 37 now return
+  `NOT_SUPPORTED`; syscalls 11 and 12 expose only an owner-bound exact `named`
+  bootstrap slot in the service runtime, and EL0 named no longer publishes the
+  global `vfs` or `kmsg` compatibility entries.
+  The new `kernel-service-boundary` host test inspects the shipped ELF symbol
+  table and rejects every retired service entry point, while active boot probes
+  verify the fixed catalog and pathname-spawn denial. The accepted EL1 boundary
+  is limited to boot/early console, isolation and capability enforcement,
+  scheduling/VM/IPC, typed IRQ/MMIO/DMA mediation, immutable executable-snapshot
+  sealing/ELF validation, and bounded enforcement observability. Item C C6 still
+  owns pager-backed VM objects, fault cookies, cancellation/recursion, and the
+  EL0 page cache; Item B closes on its already-authorized `PagerFile` entry and
+  no-kernel-VFS/path handoff rather than claiming those future VM behaviors.
+  The warning-clean build and all 26 host tests pass; all eight sanitizer fuzz
+  domains pass; canonical QEMU regression passes 60/63/67 checks at 1/4/8 vCPUs
+  plus a second consecutive clean 67-check SMP-8 run; allocation-failure kernels
+  pass 63/66/70 checks plus a second consecutive clean 70-check SMP-8 run. All
+  three hostile-media cases, bundle-corruption and init-death recovery, the B7
+  GPU/input/network consumer gate, and reproducibility across 106 artifacts also
+  pass.
 
 ### [ ] C. Complete virtual memory and process primitives
 

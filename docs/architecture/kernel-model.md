@@ -21,14 +21,16 @@ does not become an EL1 mechanism merely because it is performance-sensitive.
 
 ## Current classification
 
-Until those services have moved out of EL1, Neva must be described as a
-**modular, capability-oriented kernel transitioning toward a microkernel**. Its
-`NevaObject` interfaces and capability checks provide useful internal modularity,
-but code sharing the EL1 address space is in the same fault domain.
+Item B closed on 2026-08-14 after the production link and runtime paths stopped
+including the policy-bearing services listed below. Neva is therefore a
+**capability-oriented microkernel** under the accepted boundary in this document.
+Its remaining EL1 components are isolation mechanisms or the explicit bounded
+exceptions recorded below; source files retained for host compatibility tests are
+not linked into a shipped kernel.
 
 This distinction is intentional:
 
-- **Current implementation:** modular capability-oriented kernel.
+- **Current implementation:** capability-oriented microkernel.
 - **Architectural target:** capability-oriented microkernel.
 - **Migration strategy:** preserve service contracts while moving one bounded
   service at a time across the EL1/EL0 boundary.
@@ -53,14 +55,14 @@ The minimal early-boot UART and platform discovery path may remain in EL1 so the
 kernel can boot and report fatal failures. Normal runtime device service should
 use delegated IRQ, MMIO, and DMA capabilities once those primitives exist.
 
-## Transitional boundary ledger
+## Enforced service-boundary ledger
 
 | Functionality | Present location | Target owner | Required kernel mechanism |
 | --- | --- | --- | --- |
-| Fixed `named` bootstrap | EL1 exact-name mapping; policy and inventory are absent | supervised EL0 `named` | stable ports and capability transfer |
-| VirtIO block | EL1 | EL0 block service | IRQ, MMIO, and bounded DMA capabilities |
-| FAT32, ext4, NevFS | EL1 | EL0 filesystem services | block endpoint and shared-memory/page grants |
-| Mount VFS, devfs, procfs | EL1 | EL0 VFS/policy services | service and process-information capabilities |
+| Fixed `named` bootstrap | EL1 one-slot, owner-bound catalog publication; no inventory or name policy | supervised EL0 `named` | stable ports and capability transfer |
+| VirtIO block | EL0 `blockd`; EL1 retains typed resource mediation only | EL0 `blockd` | IRQ, MMIO, and bounded DMA capabilities |
+| FAT32, ext4, NevFS | supervised EL0 `fsd` instances | EL0 filesystem services | block endpoint and shared-memory/page grants |
+| Mount VFS, devfs, procfs | supervised EL0 `vfsd` | EL0 VFS/policy services | service and process-information capabilities |
 | VirtIO input and GPU | EL0 `compositord`; legacy EL1 sources build-disabled | EL0 `compositord` | IRQ, MMIO, DMA, and framebuffer-memory capabilities |
 | VirtIO network device | EL0 `netd`; legacy EL1 source build-disabled | EL0 `netd` feeding `tcpipd` | IRQ, MMIO, DMA, and packet rings |
 | Authentication policy | EL0 `authd`; EL1 enforcement | EL0 `authd` | PID-bound, one-shot credentials |
@@ -68,12 +70,23 @@ use delegated IRQ, MMIO, and DMA capabilities once those primitives exist.
 | Network stack | `tcpipd` at EL0 | EL0 `tcpipd` | endpoint IPC and shared packet buffers |
 | Compositor | EL0 | EL0 | input, framebuffer, and shared-surface capabilities |
 
-The nameserver, block/filesystem boundary, device migrations, and user-session
-policy are complete through Item B B8. B9 removes the transitional EL1
-implementations and compatibility surfaces.
-Each move requires restart and peer-death handling, bounded bootstrap authority,
-and behavior-level regression coverage before the former implementation is
-deleted.
+The nameserver, block/filesystem boundary, device migrations, user-session
+policy, and transitional compatibility removal are complete through Item B B9.
+The production kernel does not link the retired nameserver, ramfs/mount VFS,
+devfs/procfs, FAT32/ext4/NevFS, block, journal/format, normal VirtIO block, or
+VirtIO console implementations. `SYS_SPAWN` and `SYS_SPAWN_WITH_CONSOLE` fail
+with `NOT_SUPPORTED`; init and rescue are selected only from the verified
+BootBundle, and all later process creation uses a ProcessFactory plus an explicit
+executable capability.
+
+The accepted narrow EL1 exceptions are the early PL011 console; the exact
+owner-bound `named` bootstrap slot; typed capability, IPC, VM, IRQ, MMIO, DMA,
+and device-reset enforcement; immutable executable-snapshot sealing and ELF
+image validation; and bounded system observability required to enforce those
+boundaries. Filesystem parsing, path and mount policy, service inventory, block
+queue policy, device protocols, and session/authentication policy do not execute
+in EL1. Item C C6 remains responsible for replacing eager executable snapshots
+with fault-driven pager-backed VM objects and an EL0 page cache.
 
 ## Performance policy
 

@@ -79,11 +79,13 @@ apps/        User-space applications (built as ELF binaries, embedded into ramfs
 └─────────────────────────────────────────────┘
 ```
 
-> **Note:** The shell runs at EL0 as the init process (first user-space program,
-> spawned by the kernel from ramfs). All user processes run at EL0 with per-process
+> **Note:** The kernel launches only the fixed initd image from the verified
+> BootBundle; initd supervises the EL0 service graph and sessiond launches the
+> shell. All user processes run at EL0 with per-process
 > address spaces and W^X enforcement (`PTE_USER_RX` for code, `PTE_USER_RW` for data).
 > Each user process has its own TTBR0 page table, 64-slot handle table, and signal state.
-> The kernel spawns "init" from ramfs at boot via `task_spawn_ext("init", NULL, 0)`.
+> Path-based kernel spawn is retired; process creation uses ProcessFactory plus
+> an explicit executable capability.
 > Kernel `.text` and `.rodata` are mapped read-only after boot. Stack canaries enabled
 > for both kernel and user code. Process heap growth is bounded by `brk_limit`.
 > `mmu_copy_kernel_mapping` deep-copies PGD[0] page tables, filtering to kernel-only
@@ -116,7 +118,7 @@ Every kernel object follows this pattern:
 |---------|-----|-------------|
 | RPC | 1 | Call a method on a handle (args: x0=handle, x1=method, x2=arg0, x3=arg1) |
 | YIELD | 2 | Cooperative context switch |
-| SPAWN | 3 | Create a new process from VFS binary (x0=name, x1=argv_buf, x2=argv_len) |
+| SPAWN | 3 | Retired pathname compatibility syscall; returns `NOT_SUPPORTED` |
 | EXIT | 4 | Terminate current thread |
 | GETPID | 5 | Return current process ID |
 | WAIT | 6 | Wait for child process to exit (polling) |
@@ -124,8 +126,8 @@ Every kernel object follows this pattern:
 | IPC_CALL | 8 | Send through an endpoint capability (x0=endpoint, x1=method, x2=arg0, x3=arg1, x4=handle) |
 | IPC_RECV | 9 | Receive IPC message (returns: x0=from_pid, x1-x3=msg, x4=handle) |
 | IPC_REPLY | 10 | Reply to last received message (x0=retval) |
-| NS_REGISTER | 11 | Register service name (x0=name, x1=handle, x2=rights) |
-| NS_LOOKUP | 12 | Look up service by name (x0=name, returns handle) |
+| NS_REGISTER | 11 | Bootstrap init publishes the exact `named` catalog slot |
+| NS_LOOKUP | 12 | Acquire the exact `named` bootstrap catalog; all other names fail |
 | SLEEP | 13 | Sleep for N milliseconds (x0=ms, blocks current thread) |
 | SIGACTION | 14 | Register signal handler (x0=sig, x1=handler, returns old handler) |
 | SIGRETURN | 15 | Return from signal handler (restores saved trap frame) |
@@ -159,18 +161,13 @@ IRQ-safe capability lock. Handle consumers acquire a pinned object reference for
 the full operation and release it afterward; last-reference destructors always run
 outside the lock.
 
-User processes inherit handles 1–3 (console, VFS, system) with `HANDLE_RIGHT_ALL` at spawn time.
-Each ordinary spawn also delegates a write/transfer endpoint for its parent in
-slot 4. Kernel bootstrap processes create and register their own service endpoints;
-`authd` instead receives the private credential-mint authority in slot 4.
-Kernel handles: 1=console, 2=ramfs, 3=system. Additional handles registered dynamically
-for block devices (virtio-blk), FAT32 VFS, and ext4 VFS. Handle numbers vary based on
-probe order. `g_vfs_handles[]` tracks VFS handles for `task_spawn_ext`.
-Services registered in nameserver include `console`, `ramfs`, `system`, `fat32`,
-`ext4`, and endpoint capabilities such as `auth`, `compositor`, and `tcpip`.
-
-User apps discover VFS handles via `sys_ns_lookup("ramfs")` / `sys_ns_lookup("fat32")` instead
-of hardcoding handle numbers.
+ProcessFactory spawn publishes only the capabilities named in its validated spawn
+specification; there are no implicit console, VFS, System, parent, or fixed-slot
+handles. Kernel global handles are 1=early console and 2=System. Initd receives an
+explicit eight-capability bootstrap page and no VFS. The kernel retains only one
+owner-bound exact `named` bootstrap slot; service inventory and discovery policy
+live in supervised EL0 `named`. Filesystem access uses explicit namespace and
+remote-file capabilities supplied by the manifest or session manager.
 
 IPC call syscalls accept only typed endpoint capabilities with write rights; raw
 PIDs are return metadata, not ambient send authority. IPC rendezvous, reply, wait,

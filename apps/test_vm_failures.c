@@ -16,7 +16,6 @@
 #define TWO_MIB   0x00200000ULL
 
 static uint32_t g_system;
-static uint32_t g_vfs;
 static uint32_t g_executable;
 
 static int read_memory_info(uint64_t info[4]) {
@@ -302,11 +301,11 @@ static void test_cow_failures(void) {
 }
 
 static void test_exec_failures(void) {
-    uint32_t flagged = (uint32_t)sys_rpc(
-        g_vfs, VFS_RPC_OPEN, (uint64_t)(uintptr_t)"/etc/passwd", 0);
-    uint32_t retained = (uint32_t)sys_rpc(
-        g_vfs, VFS_RPC_OPEN, (uint64_t)(uintptr_t)"/etc/passwd", 0);
-    if (g_vfs == NEVA_INVALID_HANDLE || flagged == NEVA_INVALID_HANDLE
+    uint32_t snapshot_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC
+        | HANDLE_RIGHT_EXECUTE | HANDLE_RIGHT_EXECUTE_MAP;
+    uint32_t flagged = sys_handle_dup(g_executable, snapshot_rights);
+    uint32_t retained = sys_handle_dup(g_executable, snapshot_rights);
+    if (flagged == NEVA_INVALID_HANDLE
         || flagged == UINT32_MAX || retained == NEVA_INVALID_HANDLE
         || retained == UINT32_MAX
         || sys_handle_set_flags(flagged, HANDLE_FLAG_CLOEXEC)
@@ -405,7 +404,7 @@ static void test_capability_exec_validation(void) {
         g_executable, HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC);
     int zero = sys_exec_handle(0, NULL, 0);
     int wide = sys_exec_handle(UINT32_MAX, NULL, 0);
-    int family = sys_exec_handle(g_vfs, NULL, 0);
+    int family = sys_exec_handle(g_system, NULL, 0);
     int rights = sys_exec_handle(attenuated, NULL, 0);
     int argv = sys_exec_handle(
         g_executable, (const char*)0x30000000ULL, 1);
@@ -440,15 +439,12 @@ void main(int argc, char* argv[]) {
         sys_exit(0);
     }
     NevaStartupHandleV1 system;
-    NevaStartupHandleV1 vfs;
     NevaStartupHandleV1 executable;
     if (neva_startup_find("system", &system) != NEVA_STATUS_OK
-        || neva_startup_find("vfs", &vfs) != NEVA_STATUS_OK
         || neva_startup_find("exec", &executable) != NEVA_STATUS_OK) {
         sys_exit(1);
     }
     g_system = system.handle;
-    g_vfs = vfs.handle;
     g_executable = executable.handle;
     // The service is shipped so the special test kernel can execute it through
     // the capability-native boot path. Production kernels keep it inert.
