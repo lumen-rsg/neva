@@ -80,7 +80,8 @@ transfers the exact grant frame into one bounded kernel residency record, maps
 all still-valid waiters read-only, and services later missing mappings from that
 record without a second EL0 request. C6n implements the
 `VMO_INVALIDATE(DISCARD_CLEAN)` suboperation for unused resident pages. Truncate
-invalidation arrives in C6o; syscalls 64-65 remain unsupported.
+invalidation arrives in C6o. C6p adds the first shared-write dirty transition;
+syscalls 64-65 remain unsupported.
 
 The register ABI is:
 
@@ -140,8 +141,9 @@ silently rebound to different contents.
 mapping range must fit the current object size. `MAP_PRIVATE` writable mappings
 start from the shared clean frame and become ordinary private COW pages on first
 write. Read-only and private mappings are the first pager-backed stage.
-Writable `MAP_SHARED` remains `NOT_SUPPORTED` until dirty/writeback coherence is
-implemented.
+Writable `MAP_SHARED` is admitted starting in C6p with a generation-qualified
+first-write dirty transition. Durable `MSYNC`/writeback/clean completion remains
+unsupported until the rest of dirty/writeback coherence is implemented.
 
 A VMA owns a strong VMO reference independently of its originating handle.
 Splits, fork, `mprotect`, partial unmap, exec, and exit preserve exact VMA and
@@ -351,7 +353,9 @@ with PTE, request, grant, private-COW, or writeback references is not evictable.
 
 Shared writable support adds a dirty generation per page. The first write trap
 transitions clean to dirty once and emits `DIRTY`; further writes do not duplicate
-the notification. `MSYNC` snapshots dirty generations and emits `WRITEBACK`.
+the notification. In the fixed v1 request record, `DIRTY` uses `fault_cookie` as
+the nonzero dirty generation, sets access to `WRITE`, and transfers no frame
+handle. `MSYNC` snapshots dirty generations and emits `WRITEBACK`.
 `PAGER_MARK_CLEAN` succeeds only for the exact supplied generation after durable
 provider ordering. A concurrent write keeps the newer generation dirty. Async
 sync may return after queueing; synchronous sync waits to its absolute deadline.
@@ -398,6 +402,24 @@ closed instead of silently widening the object. Page-aligned v1 sizes make the
 partial-final-page zeroing rule vacuous in this slice; growth and dirty-page
 truncate remain unsupported.
 
+C6p implements the clean-to-dirty half of shared writable coherence. Pager-backed
+`MAP_SHARED` mappings may request write protection when the VMO ceiling and
+mapping capability allow it, but every supplied or cache-hit page is initially
+installed read-only. The first write permission fault revalidates the mapping,
+resident frame, object generation, and page index; under the VMO lock it reserves
+the next nonzero pending dirty generation, drops all kernel locks to enqueue one
+`DIRTY` request through the Pager's immutable service-port generation, then
+commits `VmObject.QUERY.dirty_pages` under the VMO lock. A competing writer that
+sees the pending generation yields and retries. Only after commit is the faulting
+leaf remapped `PTE_USER_VM_OBJECT_RW` with
+address-space-qualified invalidation. Other shared mappings remain read-only
+until their first local write fault, where they observe the existing generation
+and become writable without another notification. A failed delivery remains an
+error on the exact dirty generation for the later synchronous writeback path.
+Clean discard and dirty-suffix truncate return `BUSY`; no operation silently
+discards the dirty frame. C6p does not implement `MSYNC`, `WRITEBACK`, or
+`PAGER_MARK_CLEAN`.
+
 ## Transactions, locks, and accounting
 
 Fault publication, supply, invalidation, and truncate are prepare/commit
@@ -421,7 +443,7 @@ released exactly once on every success, cancellation, death, and OOM path.
 ## Acceptance
 
 C6 is complete only when the production behavior and verification gate in the
-Item C plan pass. The C6a-C6o foundation proves only ABI layout, typed
+Item C plan pass. The C6a-C6p foundation proves only ABI layout, typed
 VMO/Pager/FrameGrant lifecycle, immutable query fields, active service-domain
 binding, nontransferable Pager authority, provider-derived stable VMO
 identity/protection, zeroed grant-frame ownership, one quota-bounded wired pager
@@ -436,7 +458,10 @@ pager-backed VMA publication with mapping-owned references, invalid-input
 rejection, production VMA fault admission and trap-path blocking, validated
 FrameGrant delivery, terminal service-reply propagation, synchronous
 failure-to-signal handoff, clean tested teardown, and transactional shrink
-invalidation. It is not evidence for dirty/writeback coherence,
+invalidation. C6p additionally proves an authorized first-write dirty
+generation, one frame-less `DIRTY` notification, shared-leaf write enablement,
+observable dirty accounting, and dirty discard refusal. It is not evidence for
+`MSYNC`, durable writeback/clean completion,
 dependency-chain recursion detection, or demand paging an executed instruction
 stream. The C6m
 NevFS probe does prove one block-backed clean-page supply and a later kernel

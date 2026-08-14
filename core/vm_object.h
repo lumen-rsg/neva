@@ -13,6 +13,9 @@ typedef struct VmObjectResidentPage {
     uintptr_t physical_address;
     uint64_t object_generation;
     uint64_t page_index;
+    uint64_t dirty_generation;
+    uint64_t pending_dirty_generation;
+    NevaStatus dirty_error;
     uint32_t truncate_mappings;
     struct VmObjectResidentPage* next;
 } VmObjectResidentPage;
@@ -24,6 +27,8 @@ typedef struct VmObject {
     uint64_t generation;
     uint64_t size_bytes;
     uint64_t resident_pages;
+    uint64_t dirty_pages;
+    uint64_t next_dirty_generation;
     uint64_t pager_id;
     uint64_t pager_generation;
     uint64_t stable_filesystem_id;

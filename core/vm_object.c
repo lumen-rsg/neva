@@ -109,6 +109,7 @@ void vm_object_get_info(const VmObject* object, NevaVmObjectInfoV1* info) {
         .size_bytes = object->size_bytes,
         .resident_pages = object->resident_pages,
         .pager_id = object->pager_id,
+        .dirty_pages = object->dirty_pages,
     };
     spinlock_release((SpinLock*)&object->lock);
     spinlock_irq_restore(irq_state);
@@ -229,7 +230,9 @@ NevaStatus vm_object_invalidate_clean(VmObject* object, uint64_t offset,
                 || page->page_index >= end_page) {
                 continue;
             }
-            if (pmm_frame_refcount(page->physical_address) != 1
+            if (page->dirty_generation != 0
+                || page->pending_dirty_generation != 0
+                || pmm_frame_refcount(page->physical_address) != 1
                 || pmm_frame_pincount(page->physical_address) != 0) {
                 status = NEVA_STATUS_BUSY;
                 break;
@@ -342,6 +345,7 @@ VmObject* vm_object_create_anonymous(uint64_t size_bytes,
     object->object_id = object_id;
     object->generation = 1;
     object->size_bytes = size_bytes;
+    object->next_dirty_generation = 1;
     object->pager = NULL;
     object->max_prot = max_prot;
     object->flags = VM_OBJECT_FLAG_ANONYMOUS | flags;
@@ -396,6 +400,7 @@ VmObject* vm_object_create_pager(
     object->object_id = object_id;
     object->generation = 1;
     object->size_bytes = request->size_bytes;
+    object->next_dirty_generation = 1;
     object->pager_id = pager_id;
     object->pager_generation = request->expected_pager_generation;
     object->stable_filesystem_id = request->stable_filesystem_id;

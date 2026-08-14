@@ -3,10 +3,14 @@
 #include "pager_object.h"
 #include "pager_request.h"
 #include "pmm.h"
+#include "service_runtime.h"
 #include "thread.h"
 #include "vm.h"
 #include "vm_failure.h"
 #include "vm_object.h"
+
+extern void* kmalloc(size_t size);
+extern void kfree(void* pointer);
 
 static uintptr_t page_floor(uintptr_t address) {
     return address & ~((uintptr_t)USER_PAGE_SIZE - 1);
@@ -80,6 +84,165 @@ static int pager_area_matches(const VmArea* area, uintptr_t virtual_page,
         && (area->backing_offset + delta) / USER_PAGE_SIZE == page_index;
 }
 
+typedef struct {
+    VmObject* object;
+    uint64_t page_index;
+    uint64_t dirty_generation;
+} PagerDirtyDelivery;
+
+static void pager_dirty_delivery_complete(void* opaque, NevaStatus status,
+                                          NevaThread* server) {
+    (void)server;
+    PagerDirtyDelivery* delivery = (PagerDirtyDelivery*)opaque;
+    if (!delivery) return;
+    if (status != NEVA_STATUS_OK) {
+        uint64_t irq_state = spinlock_acquire_irqsave(
+            &delivery->object->lock);
+        for (VmObjectResidentPage* page = delivery->object->resident;
+             page; page = page->next) {
+            if (page->page_index == delivery->page_index
+                && (page->dirty_generation == delivery->dirty_generation
+                    || page->pending_dirty_generation
+                           == delivery->dirty_generation)) {
+                page->dirty_error = status;
+                break;
+            }
+        }
+        spinlock_release(&delivery->object->lock);
+        spinlock_irq_restore(irq_state);
+    }
+    object_release(&delivery->object->base);
+    kfree(delivery);
+}
+
+static NevaStatus pager_mark_shared_dirty(
+        NevaThread* thread, AddressSpace* as, uintptr_t virtual_page,
+        VmAreaBacking* backing, VmObject* object, uint64_t page_index,
+        uintptr_t mapped_physical) {
+    if (!thread || !as || !backing || !object || !object->pager
+        || mapped_physical == 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (object->pager->service_domain
+        == (NevaObject*)thread->service_domain) {
+        return NEVA_STATUS_BAD_STATE;
+    }
+    PagerDirtyDelivery* delivery = (PagerDirtyDelivery*)kmalloc(
+        sizeof(*delivery));
+    if (!delivery) return NEVA_STATUS_NO_MEMORY;
+
+    uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
+    VmObjectResidentPage* resident = NULL;
+    int delivery_prepared = 0;
+    int delivery_queued = 0;
+    uint64_t prepared_generation = 0;
+    for (VmObjectResidentPage* page = object->resident;
+         page; page = page->next) {
+        if (page->object_generation == object->generation
+            && page->page_index == page_index
+            && page->physical_address == mapped_physical) {
+            resident = page;
+            break;
+        }
+    }
+    NevaStatus status = NEVA_STATUS_OK;
+    if (!resident || object->generation == 0
+        || page_index >= object->size_bytes / USER_PAGE_SIZE) {
+        status = NEVA_STATUS_STALE;
+    } else if (resident->dirty_generation == 0
+               && resident->pending_dirty_generation != 0) {
+        status = NEVA_STATUS_WOULD_BLOCK;
+    } else if (resident->dirty_generation == 0) {
+        if (object->next_dirty_generation == 0
+            || object->dirty_pages == UINT64_MAX) {
+            status = NEVA_STATUS_LIMIT_REACHED;
+        } else {
+            uint64_t dirty_generation = object->next_dirty_generation;
+            *delivery = (PagerDirtyDelivery){
+                .object = (VmObject*)object_acquire(&object->base),
+                .page_index = page_index,
+                .dirty_generation = dirty_generation,
+            };
+            resident->pending_dirty_generation = dirty_generation;
+            resident->dirty_error = NEVA_STATUS_OK;
+            object->next_dirty_generation++;
+            prepared_generation = dirty_generation;
+            delivery_prepared = 1;
+        }
+    }
+    spinlock_release(&object->lock);
+    spinlock_irq_restore(object_irq_state);
+    if (status != NEVA_STATUS_OK) {
+        kfree(delivery);
+        return status;
+    }
+    if (delivery_prepared) {
+        NevaPagerFaultV1 notification = {
+            .magic = NEVA_PAGER_FAULT_MAGIC,
+            .version = NEVA_PAGER_ABI_VERSION,
+            .size = sizeof(notification),
+            .request = PAGER_REQUEST_DIRTY,
+            .access = PAGER_ACCESS_WRITE,
+            .fault_cookie = prepared_generation,
+            .pager_id = object->pager_id,
+            .pager_generation = object->pager_generation,
+            .object_id = object->object_id,
+            .object_generation = object->generation,
+            .page_index = page_index,
+        };
+        status = service_port_enqueue_pager_fault(
+            object->pager->service_port,
+            object->pager->service_port_generation,
+            &notification, NULL, pager_dirty_delivery_complete, delivery);
+        delivery_queued = status == NEVA_STATUS_OK;
+        object_irq_state = spinlock_acquire_irqsave(&object->lock);
+        resident = NULL;
+        for (VmObjectResidentPage* page = object->resident;
+             page; page = page->next) {
+            if (page->page_index == page_index
+                && page->physical_address == mapped_physical
+                && page->pending_dirty_generation
+                       == prepared_generation) {
+                resident = page;
+                break;
+            }
+        }
+        if (!resident) {
+            status = NEVA_STATUS_STALE;
+        } else if (status == NEVA_STATUS_OK) {
+            resident->dirty_generation = prepared_generation;
+            resident->pending_dirty_generation = 0;
+            object->dirty_pages++;
+        } else {
+            resident->pending_dirty_generation = 0;
+        }
+        spinlock_release(&object->lock);
+        spinlock_irq_restore(object_irq_state);
+        if (status != NEVA_STATUS_OK && !delivery_queued) {
+            object_release(&delivery->object->base);
+            kfree(delivery);
+        }
+        if (status != NEVA_STATUS_OK) return status;
+    } else {
+        kfree(delivery);
+    }
+
+    uint64_t vm_irq_state = vm_address_lock(&as->vm);
+    const VmArea* area = vm_area_find(&as->vm.areas, virtual_page);
+    int still_valid = pager_area_matches(
+        area, virtual_page, backing, object, page_index, VM_ACCESS_WRITE)
+        && (area->map_flags & VM_MAP_SHARED) != 0
+        && mmu_get_physical(as, virtual_page) == mapped_physical;
+    if (!still_valid) {
+        status = NEVA_STATUS_STALE;
+    } else if (mmu_remap_page(
+                   as, virtual_page, PTE_USER_VM_OBJECT_RW) < 0) {
+        status = NEVA_STATUS_BAD_STATE;
+    }
+    vm_address_unlock(&as->vm, vm_irq_state);
+    return status;
+}
+
 NevaStatus vm_fault_admit_pager(NevaThread* thread, uintptr_t address,
                                 VmAccessType access, int* blocked_out) {
     if (!thread || !thread->address_space || !blocked_out || *blocked_out
@@ -106,8 +269,14 @@ NevaStatus vm_fault_admit_pager(NevaThread* thread, uintptr_t address,
         status = NEVA_STATUS_ACCESS_DENIED;
         goto unlock;
     }
-    if (mmu_get_physical(as, virtual_page) != 0
-        || vm_retained_find(&as->vm, virtual_page) != 0) {
+    uintptr_t mapped_physical = mmu_get_physical(as, virtual_page);
+    if (mapped_physical != 0
+        && (access != VM_ACCESS_WRITE
+            || (area->map_flags & VM_MAP_SHARED) == 0)) {
+        status = NEVA_STATUS_BAD_STATE;
+        goto unlock;
+    }
+    if (vm_retained_find(&as->vm, virtual_page) != 0) {
         status = NEVA_STATUS_BAD_STATE;
         goto unlock;
     }
@@ -125,6 +294,13 @@ NevaStatus vm_fault_admit_pager(NevaThread* thread, uintptr_t address,
 unlock:
     vm_address_unlock(&as->vm, irq_state);
     if (status != NEVA_STATUS_OK) goto out;
+
+    if (mapped_physical != 0) {
+        status = pager_mark_shared_dirty(
+            thread, as, virtual_page, backing, object, page_index,
+            mapped_physical);
+        goto out;
+    }
 
     uintptr_t cached_physical = 0;
     uint64_t cached_generation = 0;

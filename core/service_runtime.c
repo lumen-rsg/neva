@@ -1770,26 +1770,37 @@ static void notify_kernel_completion(const ServiceCall* call,
 }
 
 static int pager_fault_record_valid(const NevaPagerFaultV1* fault) {
-    return fault && fault->magic == NEVA_PAGER_FAULT_MAGIC
-        && fault->version == NEVA_PAGER_ABI_VERSION
-        && fault->size == sizeof(*fault)
-        && fault->request == PAGER_REQUEST_PAGE_IN
-        && (fault->access == PAGER_ACCESS_READ
+    if (!fault || fault->magic != NEVA_PAGER_FAULT_MAGIC
+        || fault->version != NEVA_PAGER_ABI_VERSION
+        || fault->size != sizeof(*fault)) {
+        return 0;
+    }
+    if (fault->fault_cookie == 0 || fault->pager_id == 0
+        || fault->pager_generation == 0 || fault->object_id == 0
+        || fault->object_generation == 0 || fault->frame_handle != 0
+        || fault->reserved0 != 0) {
+        return 0;
+    }
+    if (fault->request == PAGER_REQUEST_PAGE_IN) {
+        return fault->access == PAGER_ACCESS_READ
             || fault->access == PAGER_ACCESS_WRITE
-            || fault->access == PAGER_ACCESS_EXECUTE)
-        && fault->fault_cookie != 0 && fault->pager_id != 0
-        && fault->pager_generation != 0 && fault->object_id != 0
-        && fault->object_generation != 0 && fault->frame_handle == 0
-        && fault->reserved0 == 0;
+            || fault->access == PAGER_ACCESS_EXECUTE;
+    }
+    return fault->request == PAGER_REQUEST_DIRTY
+        && fault->access == PAGER_ACCESS_WRITE;
 }
 
 NevaStatus service_port_enqueue_pager_fault(
         NevaObject* object, uint32_t expected_generation,
         const NevaPagerFaultV1* fault, NevaObject* frame_grant,
         ServiceKernelCallCompletion completion, void* context) {
+    int page_in = fault && fault->request == PAGER_REQUEST_PAGE_IN;
     if (!object || object->type != NEVA_OBJECT_SERVICE_PORT
         || expected_generation == 0 || !pager_fault_record_valid(fault)
-        || !frame_grant || frame_grant->type != NEVA_OBJECT_FRAME_GRANT
+        || (page_in
+            && (!frame_grant
+                || frame_grant->type != NEVA_OBJECT_FRAME_GRANT))
+        || (!page_in && frame_grant)
         || !completion || !context) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
@@ -1843,14 +1854,17 @@ NevaStatus service_port_enqueue_pager_fault(
         *call = (ServiceCall){
             .state = SERVICE_CALL_QUEUED,
             .pager_delivery = 1,
-            .durable_transfer_mask = 1U,
-            .method = PAGER_REQUEST_PAGE_IN,
+            .durable_transfer_mask = page_in ? 1U : 0U,
+            .method = fault->request,
             .remote_object_type = NEVA_OBJECT_PAGER,
             .invocation_id = ((uint64_t)port->generation << 32)
                 | (uint32_t)invocation,
             .interface_id = NEVA_PAGER_INTERFACE_ID,
             .object_id = fault->pager_id,
-            .transfer_objects = { object_acquire(frame_grant), NULL },
+            .transfer_objects = {
+                page_in ? object_acquire(frame_grant) : NULL,
+                NULL,
+            },
             .transfer_rights = {
                 HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
                     | HANDLE_RIGHT_INSPECT,
@@ -1858,7 +1872,7 @@ NevaStatus service_port_enqueue_pager_fault(
             },
             .payload_paddr = payload,
             .payload_length = sizeof(*fault),
-            .pager_cookie = fault->fault_cookie,
+            .pager_cookie = page_in ? fault->fault_cookie : 0,
             .kernel_completion = completion,
             .kernel_context = context,
         };
@@ -2805,7 +2819,10 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
             ? (NevaPagerFaultV1*)delivered.payload_paddr : NULL;
         if (!pager_fault_record_valid(fault)
             || delivered.payload_length != sizeof(*fault)
-            || received[0] == NEVA_INVALID_HANDLE) {
+            || (fault->request == PAGER_REQUEST_PAGE_IN
+                && received[0] == NEVA_INVALID_HANDLE)
+            || (fault->request != PAGER_REQUEST_PAGE_IN
+                && received[0] != NEVA_INVALID_HANDLE)) {
             for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
                 if (received[i] != NEVA_INVALID_HANDLE) {
                     (void)process_handle_release(server, received[i]);
@@ -2817,7 +2834,9 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
             frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_STATE;
             return 0;
         }
-        fault->frame_handle = received[0];
+        if (fault->request == PAGER_REQUEST_PAGE_IN) {
+            fault->frame_handle = received[0];
+        }
     }
     if (delivered.payload_paddr
         && ipc_window_map(server, delivered.payload_paddr,

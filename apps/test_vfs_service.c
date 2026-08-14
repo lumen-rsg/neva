@@ -508,6 +508,63 @@ static int test_mutation(uint32_t namespace_handle) {
         ? 0 : -1;
 }
 
+static int test_shared_dirty(uint32_t namespace_handle) {
+    NevaStatus status;
+    uint32_t file = resolve_path(
+        namespace_handle, "nevfs/state.link", 0,
+        HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_WRITE_DATA
+            | HANDLE_RIGHT_METADATA_READ, &status);
+    NevaServiceResult opened = file ? sys_service_call(
+        file, REMOTE_FILE_RPC_OPEN_PAGER, 0, 0, 0, 0,
+        NEVA_DEADLINE_INFINITE) : (NevaServiceResult){ .status = status };
+    NevaServiceResult vmo = opened.handle ? sys_service_call(
+        opened.handle, PAGER_FILE_RPC_CREATE_VM_OBJECT,
+        0, 0, 0, 0, NEVA_DEADLINE_INFINITE)
+        : (NevaServiceResult){ .status = NEVA_STATUS_BAD_HANDLE };
+    NevaVmObjectInfoV1 before = { 0 };
+    NevaStatus before_query = vmo.handle ? (NevaStatus)(int64_t)sys_rpc(
+        vmo.handle, VM_OBJECT_RPC_QUERY, (uint64_t)(uintptr_t)&before,
+        sizeof(before)) : NEVA_STATUS_BAD_HANDLE;
+    int64_t mapped = vmo.handle ? sys_mmap_raw(
+        NULL, USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+        VM_MAP_SHARED | VM_MAP_INHERIT, vmo.handle, 0)
+        : NEVA_STATUS_BAD_HANDLE;
+    uint8_t original = 0;
+    if (mapped >= (int64_t)USER_MMAP_BASE
+        && mapped < (int64_t)USER_MMAP_TOP) {
+        volatile uint8_t* bytes = (volatile uint8_t*)(uintptr_t)mapped;
+        original = bytes[0];
+        bytes[0] = 'C';
+        bytes[1] = '6';
+        sys_yield();
+    }
+    NevaVmObjectInfoV1 after = { 0 };
+    NevaStatus after_query = vmo.handle ? (NevaStatus)(int64_t)sys_rpc(
+        vmo.handle, VM_OBJECT_RPC_QUERY, (uint64_t)(uintptr_t)&after,
+        sizeof(after)) : NEVA_STATUS_BAD_HANDLE;
+    NevaStatus unmapped = mapped >= (int64_t)USER_MMAP_BASE
+        ? sys_munmap((void*)(uintptr_t)mapped, USER_PAGE_SIZE)
+        : NEVA_STATUS_BAD_HANDLE;
+    NevaStatus dirty_invalidate = vmo.handle && after_query == NEVA_STATUS_OK
+        ? sys_vmo_invalidate(
+              vmo.handle, 0, USER_PAGE_SIZE, 0, after.generation,
+              PAGER_INVALIDATE_DISCARD_CLEAN)
+        : NEVA_STATUS_BAD_HANDLE;
+    if (vmo.handle) (void)sys_handle_close(vmo.handle);
+    if (opened.handle) (void)sys_handle_close(opened.handle);
+    if (file) (void)sys_handle_close(file);
+    return status == NEVA_STATUS_OK && opened.status == NEVA_STATUS_OK
+            && vmo.status == NEVA_STATUS_OK && before_query == NEVA_STATUS_OK
+            && before.max_prot == (VM_PROT_READ | VM_PROT_WRITE)
+            && before.dirty_pages == 0
+            && mapped >= (int64_t)USER_MMAP_BASE
+            && mapped < (int64_t)USER_MMAP_TOP
+            && original == 'B' && after_query == NEVA_STATUS_OK
+            && after.dirty_pages == 1 && unmapped == NEVA_STATUS_OK
+            && dirty_invalidate == NEVA_STATUS_BUSY
+        ? 0 : -1;
+}
+
 static int test_system_ro_namespace(void) {
     NevaStartupHandleV1 record;
     uint32_t root = neva_startup_find("fs.root", &record) == NEVA_STATUS_OK
@@ -680,6 +737,11 @@ void main(void) {
     }
     neva_println("B5_MUTATION: create/write/rename/link/unlink PASS");
     neva_println("B5_MUTATION_FAILURE: conflict rollback PASS");
+    if (test_shared_dirty(namespace_handle) < 0) {
+        neva_println("C6_SHARED_DIRTY: FAIL");
+        sys_exit(1);
+    }
+    neva_println("C6_SHARED_DIRTY: first-write generation/dedup PASS");
     if (test_system_ro_namespace() < 0) {
         neva_println("B6_SYSTEM_RO_NAMESPACE: FAIL");
         sys_exit(1);

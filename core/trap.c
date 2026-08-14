@@ -2072,6 +2072,9 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                         ? scheduler_switch((uint64_t)frame)
                         : (uint64_t)frame;
                 }
+                if (pager_status == NEVA_STATUS_WOULD_BLOCK) {
+                    return scheduler_switch((uint64_t)frame);
+                }
                 if (pager_status != NEVA_STATUS_NOT_FOUND
                     && pager_status != NEVA_STATUS_ACCESS_DENIED) {
                     fault_signal = SIGBUS;

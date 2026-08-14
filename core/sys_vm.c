@@ -52,11 +52,6 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
             object_release(base);
             return NEVA_STATUS_ACCESS_DENIED;
         }
-        if ((map_flags & VM_MAP_SHARED) != 0
-            && (prot & VM_PROT_WRITE) != 0) {
-            object_release(base);
-            return NEVA_STATUS_NOT_SUPPORTED;
-        }
         if (offset > object_size || rounded_length > object_size - offset) {
             object_release(base);
             return NEVA_STATUS_INVALID_ARGUMENT;

@@ -1,6 +1,6 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C5 closed and C6a-C6o implemented as of
+Status: implementation active; C0-C5 closed and C6a-C6p implemented as of
 2026-08-15; C0-C5 foundation contracts frozen v1 on 2026-08-09 and C6
 pager/VMO contracts frozen v1 on 2026-08-14
 
@@ -788,10 +788,31 @@ suites, and all eight sanitizer-backed fuzz domains pass. Canonical clean-media
 QEMU regression passes 63/66/70 checks at 1/4/8 vCPUs, including two consecutive
 clean 70-check SMP-8 runs.
 
-Dirty/writeback coherence, dependency-chain recursion detection,
+C6p enables writable `MAP_SHARED` pager-backed mappings through a first-write
+permission trap. Supplied and cache-hit pages remain read-only until that trap
+reserves the page's next nonzero pending dirty generation under the VMO lock,
+drops kernel locks to enqueue one kernel-origin `DIRTY` request to the bound
+pager service, then commits the generation and accounts the page once. The
+fixed fault record carries the dirty generation in
+`fault_cookie`, transfers no FrameGrant, and uses the immutable Pager service-port
+generation for delivery. A later write fault on another mapping observes the
+existing generation, remaps that leaf writable with ASID-qualified invalidation,
+and emits no duplicate notification. Delivery failure is retained on the exact
+dirty page for the later writeback boundary. `VmObject.QUERY` exposes
+`dirty_pages`; clean discard and dirty-suffix truncate reject the page with
+`BUSY`. The production NevFS probe creates a read/write PagerFile for its durable
+overlay, supplies the first page, performs two writes through one shared mapping,
+observes one dirty page and one generation-qualified EL0 notification, unmaps,
+and proves clean discard still refuses the dirty page. The warning-clean build,
+all 30 host suites, and all eight sanitizer-backed fuzz domains pass. Canonical
+clean-media QEMU regression passes 65/68/72 checks at 1/4/8 vCPUs, including two
+consecutive clean 72-check SMP-8 runs.
+
+Synchronous/async `MSYNC`, `WRITEBACK`, exact-generation `PAGER_MARK_CLEAN`,
+writeback-error reporting, dependency-chain recursion detection,
 executed-instruction demand paging, and deterministic EL0 victim selection
-remain C6 work. Syscall 63 now implements clean discard and aligned shrink
-truncate; syscalls 64-65 remain transactionally `NOT_SUPPORTED`.
+remain C6 work. Syscall 63 implements clean discard and aligned shrink truncate;
+syscalls 64-65 remain transactionally `NOT_SUPPORTED`.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

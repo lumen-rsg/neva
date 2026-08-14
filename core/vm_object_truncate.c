@@ -223,7 +223,9 @@ NevaStatus vm_object_truncate(VmObject* object, uint64_t offset,
             }
             if (page->page_index < new_page_count) continue;
             uint64_t expected_references = 1U + page->truncate_mappings;
-            if (pmm_frame_refcount(page->physical_address)
+            if (page->dirty_generation != 0
+                || page->pending_dirty_generation != 0
+                || pmm_frame_refcount(page->physical_address)
                     != expected_references
                 || pmm_frame_pincount(page->physical_address) != 0) {
                 status = NEVA_STATUS_BUSY;

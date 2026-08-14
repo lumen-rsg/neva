@@ -80,7 +80,7 @@ typedef struct {
     uint64_t size_bytes;
     uint64_t resident_pages;
     uint64_t pager_id;
-    uint64_t reserved0;
+    uint64_t dirty_pages;
 } NevaVmObjectInfoV1;
 
 typedef struct {

@@ -3,6 +3,7 @@
 #include "object.h"
 #include "pager.h"
 
+#include <stddef.h>
 #include <stdio.h>
 
 #define ABI_ASSERT(expression) _Static_assert((expression), #expression)
@@ -146,6 +147,7 @@ ABI_ASSERT(VM_OBJECT_FLAG_PAGER_BACKED == 2U);
 ABI_ASSERT(VM_OBJECT_FLAG_RESIZABLE == 4U);
 ABI_ASSERT(VM_OBJECT_FLAG_EXECUTABLE == 8U);
 ABI_ASSERT(sizeof(NevaVmObjectInfoV1) == 64U);
+ABI_ASSERT(offsetof(NevaVmObjectInfoV1, dirty_pages) == 56U);
 ABI_ASSERT(sizeof(NevaPagerInfoV1) == 56U);
 ABI_ASSERT(sizeof(NevaFrameGrantInfoV1) == 56U);
 ABI_ASSERT(sizeof(NevaPagerVmObjectCreateV1) == 80U);

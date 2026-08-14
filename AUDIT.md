@@ -1226,6 +1226,27 @@ Progress:
   two consecutive clean 70-check SMP-8 runs. Dirty/writeback coherence,
   dependency recursion, executed-instruction paging, and deterministic EL0
   victim selection remain open; syscalls 64-65 still return `NOT_SUPPORTED`.
+- C6p enables capability-authorized writable `MAP_SHARED` pager VMOs without
+  making clean pages writable eagerly. The first write permission fault
+  revalidates the VMA, resident frame, object generation, and page index, then
+  reserves the next nonzero pending dirty generation under the VMO lock. It
+  drops kernel locks, enqueues one kernel-origin `DIRTY` request to the Pager's
+  immutable service-port generation with the dirty generation in `fault_cookie`
+  and no FrameGrant, then commits the exact VMO dirty-page count. Competing
+  writers yield on the pending generation; after commit the kernel remaps the leaf
+  writable with ASID-qualified invalidation. Later write faults on the same page
+  observe that generation and do not duplicate the notification. Delivery
+  failure is retained on the exact dirty page for the later writeback boundary;
+  clean discard and dirty-suffix truncate return `BUSY`. The production NevFS
+  overlay probe supplies a read/write PagerFile page, performs two shared writes,
+  observes exactly one dirty page and one generation-qualified EL0 notification,
+  unmaps, and proves clean invalidation still refuses the dirty frame. The
+  warning-clean build, all 30 host suites, and all eight sanitizer-backed fuzz
+  domains pass. Canonical clean-media QEMU regression passes 65/68/72 checks at
+  1/4/8 vCPUs, including two consecutive clean 72-check SMP-8 runs. `MSYNC`,
+  `WRITEBACK`, exact-generation `PAGER_MARK_CLEAN`, writeback error reporting,
+  dependency recursion, executed-instruction paging, and deterministic EL0
+  victim selection remain open; syscalls 64-65 still return `NOT_SUPPORTED`.
 
 ## Observed verification baseline
 
@@ -1238,13 +1259,13 @@ Progress:
 - All 30 host suites pass. Sanitizer-backed libFuzzer harnesses eight domains for
   5,000 ELF, DTB, filesystem, init-manifest, boot-bundle, filesystem-service,
   service-format, and network-protocol inputs without a finding.
-- Full QEMU runs pass 63 checks at 1 vCPU, 66 at 4 vCPUs, and 70 at 8 vCPUs,
+- Full QEMU runs pass 65 checks at 1 vCPU, 68 at 4 vCPUs, and 72 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
   hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
   close-on-exec commit/rollback behavior, C6 typed pager lifecycle, VMA
   ownership, and return-handoff behavior, the Item B baseline, and SMP stress.
-  Two consecutive full 8-vCPU runs pass on the C6o implementation. The earlier
+  Two consecutive full 8-vCPU runs pass on the C6p implementation. The earlier
   C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
   passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.
