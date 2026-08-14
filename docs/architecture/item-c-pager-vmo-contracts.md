@@ -80,8 +80,10 @@ transfers the exact grant frame into one bounded kernel residency record, maps
 all still-valid waiters read-only, and services later missing mappings from that
 record without a second EL0 request. C6n implements the
 `VMO_INVALIDATE(DISCARD_CLEAN)` suboperation for unused resident pages. Truncate
-invalidation arrives in C6o. C6p adds the first shared-write dirty transition;
-syscalls 64-65 remain unsupported.
+invalidation arrives in C6o. C6p adds the first shared-write dirty transition.
+C6q implements one-page asynchronous writeback and exact-generation clean
+completion; synchronous deadlines, multi-page ranges, and invalidate-after-sync
+remain unsupported.
 
 The register ABI is:
 
@@ -111,6 +113,12 @@ requires `RPC | WRITE`, and `UNMAP=3` requires `RPC | ADMIN`.
 `FrameGrant.QUERY` uses `(record_ptr, record_size, reserved=0)`; `MAP` and
 `UNMAP` require all three message arguments to be zero. `MAP` returns the wired
 user address, while `UNMAP` returns a status.
+
+Page-in grants have zero flags and map read/write so the provider can populate
+the new frame before `PAGER_SUPPLY`. A `WRITEBACK` grant sets exactly
+`FRAME_GRANT_FLAG_READ_ONLY`, retains the existing resident frame, maps it
+read-only, and cannot transfer frame ownership. `PAGER_MARK_CLEAN` revokes that
+wired provider window before publishing the clean or failed result.
 
 Unknown methods return `NOT_SUPPORTED`. Wrong record sizes, nonzero reserved
 fields, unknown flags, overflow, or misalignment return `INVALID_ARGUMENT`
@@ -142,8 +150,8 @@ mapping range must fit the current object size. `MAP_PRIVATE` writable mappings
 start from the shared clean frame and become ordinary private COW pages on first
 write. Read-only and private mappings are the first pager-backed stage.
 Writable `MAP_SHARED` is admitted starting in C6p with a generation-qualified
-first-write dirty transition. Durable `MSYNC`/writeback/clean completion remains
-unsupported until the rest of dirty/writeback coherence is implemented.
+first-write dirty transition. C6q adds bounded asynchronous writeback for one
+resident page; broader range and synchronous semantics remain unsupported.
 
 A VMA owns a strong VMO reference independently of its originating handle.
 Splits, fork, `mprotect`, partial unmap, exec, and exit preserve exact VMA and
@@ -362,6 +370,23 @@ sync may return after queueing; synchronous sync waits to its absolute deadline.
 I/O failure remains observable on the mapping and causes later synchronous sync
 to return `IO`.
 
+C6q accepts exactly one aligned page, `NEVA_MSYNC_ASYNC`, and a zero deadline.
+It lifecycle-pins every live address space, revalidates all shared writable
+mappings of the resident frame, and write-protects their leaves with
+ASID-qualified invalidation before snapshot publication. The dirty generation
+moves to one pager-owned writeback record without decrementing `dirty_pages`.
+The fixed v1 `WRITEBACK` request sets access to `WRITE`, places the dirty
+generation in `fault_cookie`, and transfers the read-only resident FrameGrant.
+The EL0 provider copies from that grant, completes its journal and flush ordering,
+then calls `PAGER_MARK_CLEAN` for the exact object, page, and generation. Success
+clears the page and decrements its dirty charge only when no concurrent write
+created a newer generation; failure or a provider reply without prior clean
+completion restores the snapshot as dirty with an observable I/O error. Duplicate
+or stale completion returns `STALE`. Clean and absent pages are no-op success.
+Unknown flags and nonzero async deadlines return `INVALID_ARGUMENT`; synchronous,
+multi-page, and invalidate-after-sync calls remain outside this boundary without
+partial mutation.
+
 Invalidation is page-aligned and generation-qualified. Clean unused pages may be
 discarded. Truncate first advances object generation and size, cancels requests
 beyond EOF, removes affected PTEs with ASID-qualified invalidation, and then
@@ -417,8 +442,16 @@ until their first local write fault, where they observe the existing generation
 and become writable without another notification. A failed delivery remains an
 error on the exact dirty generation for the later synchronous writeback path.
 Clean discard and dirty-suffix truncate return `BUSY`; no operation silently
-discards the dirty frame. C6p does not implement `MSYNC`, `WRITEBACK`, or
-`PAGER_MARK_CLEAN`.
+discards the dirty frame.
+
+C6q completes the first durable half-cycle described above. Its production
+NevFS probe writes `C6` through a shared mapping, queues one asynchronous
+writeback, observes exact-generation durable completion and zero dirty pages,
+discards the now-clean frame, and refills the persisted bytes through the block
+provider. Provider restart replays and exposes those same bytes. Synchronous
+waiting/deadlines, multi-page batching, explicit writeback-error query/reporting,
+dependency recursion, execution-backed demand paging, and deterministic EL0
+victim selection remain open.
 
 ## Transactions, locks, and accounting
 

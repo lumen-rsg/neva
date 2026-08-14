@@ -808,11 +808,26 @@ all 30 host suites, and all eight sanitizer-backed fuzz domains pass. Canonical
 clean-media QEMU regression passes 65/68/72 checks at 1/4/8 vCPUs, including two
 consecutive clean 72-check SMP-8 runs.
 
-Synchronous/async `MSYNC`, `WRITEBACK`, exact-generation `PAGER_MARK_CLEAN`,
-writeback-error reporting, dependency-chain recursion detection,
+C6q implements a one-page asynchronous `MSYNC` transaction. EL1 write-protects
+every shared writable mapping before moving the exact dirty generation into an
+in-flight writeback record, transfers a read-only resident FrameGrant in the
+fixed `WRITEBACK` request, and accepts `PAGER_MARK_CLEAN` only for that exact
+object/page/generation after the provider's journal and flush ordering. A
+concurrent write retains a newer dirty generation; failed delivery, provider
+failure, or a reply without mark-clean restores dirty state and records I/O
+failure. The production NevFS probe persists `C6`, observes zero dirty pages,
+discards the clean frame, refills the same bytes, and survives provider/vfsd
+restart. Focused host coverage fixes the read-only grant ABI and proves it cannot
+transfer frame ownership. The warning-clean build, all 30 host suites, and all
+eight sanitizer-backed fuzz domains pass. Canonical clean-media QEMU regression
+passes 67/70/74 checks at 1/4/8 vCPUs, including two consecutive clean 74-check
+SMP-8 runs.
+
+Synchronous deadlines, multi-page `MSYNC`, invalidate-after-sync, explicit
+writeback-error query/reporting, dependency-chain recursion detection,
 executed-instruction demand paging, and deterministic EL0 victim selection
 remain C6 work. Syscall 63 implements clean discard and aligned shrink truncate;
-syscalls 64-65 remain transactionally `NOT_SUPPORTED`.
+syscalls 64-65 now implement only the bounded C6q asynchronous boundary.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

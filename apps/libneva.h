@@ -683,6 +683,32 @@ static inline NevaStatus sys_vmo_invalidate(
     return (NevaStatus)(int64_t)x0;
 }
 
+static inline NevaStatus sys_msync(void* address, uint64_t length,
+                                   uint32_t flags, uint64_t deadline_ns) {
+    register uint64_t x0 __asm__("x0") = (uint64_t)(uintptr_t)address;
+    register uint64_t x1 __asm__("x1") = length;
+    register uint64_t x2 __asm__("x2") = flags;
+    register uint64_t x3 __asm__("x3") = deadline_ns;
+    register uint64_t x8 __asm__("x8") = SYS_MSYNC;
+    __asm__ volatile("svc #0" : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory");
+    return (NevaStatus)(int64_t)x0;
+}
+
+static inline NevaStatus sys_pager_mark_clean(
+        uint32_t pager, uint64_t object_id, uint64_t page_index,
+        uint64_t dirty_generation, NevaStatus status) {
+    register uint64_t x0 __asm__("x0") = pager;
+    register uint64_t x1 __asm__("x1") = object_id;
+    register uint64_t x2 __asm__("x2") = page_index;
+    register uint64_t x3 __asm__("x3") = dirty_generation;
+    register uint64_t x4 __asm__("x4") = (uint64_t)(int64_t)status;
+    register uint64_t x8 __asm__("x8") = SYS_PAGER_MARK_CLEAN;
+    __asm__ volatile("svc #0" : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8) : "memory");
+    return (NevaStatus)(int64_t)x0;
+}
+
 // Shared Memory: Create a shared memory region of the given size.
 // Returns a handle (or 0 on failure) that can be transferred via IPC.
 static inline uint32_t sys_shm_create(size_t size) {

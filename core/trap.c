@@ -24,6 +24,7 @@
 #include "neva_abi.h"
 #include "sys_vm.h"
 #include "vm_fault.h"
+#include "vm_writeback.h"
 #include "event.h"
 #include "service_runtime.h"
 #include "device_resource.h"
@@ -1996,6 +1997,51 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 : vm_object_truncate(
                       (VmObject*)base, frame->x[1], frame->x[2], frame->x[3],
                       frame->x[4], &evicted_pages);
+            object_release(base);
+            frame->x[0] = (uint64_t)(int64_t)status;
+            break;
+        }
+
+        case SYS_MSYNC: {
+            if (frame->x[2] > UINT32_MAX
+                || ((uint32_t)frame->x[2] & ~NEVA_MSYNC_FLAGS_MASK) != 0) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+                break;
+            }
+            uint32_t flags = (uint32_t)frame->x[2];
+            if (flags != NEVA_MSYNC_ASYNC) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+                break;
+            }
+            NevaStatus status = vm_writeback_async(
+                scheduler_current_thread(), (uintptr_t)frame->x[0],
+                frame->x[1], flags, frame->x[3]);
+            frame->x[0] = (uint64_t)(int64_t)status;
+            break;
+        }
+
+        case SYS_PAGER_MARK_CLEAN: {
+            if (frame->x[0] > UINT32_MAX) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+                break;
+            }
+            NevaStatus completion = (NevaStatus)(int64_t)frame->x[4];
+            if (completion != NEVA_STATUS_OK
+                && completion != NEVA_STATUS_IO) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+                break;
+            }
+            NevaThread* current = scheduler_current_thread();
+            NevaObject* base = process_handle_acquire_typed(
+                current, (neva_handle_t)frame->x[0], HANDLE_RIGHT_ADMIN,
+                NEVA_OBJECT_PAGER, NULL);
+            if (!base) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+                break;
+            }
+            NevaStatus status = pager_writeback_complete(
+                (PagerObject*)base, frame->x[1], frame->x[2], frame->x[3],
+                completion, current);
             object_release(base);
             frame->x[0] = (uint64_t)(int64_t)status;
             break;

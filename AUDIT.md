@@ -1247,6 +1247,32 @@ Progress:
   `WRITEBACK`, exact-generation `PAGER_MARK_CLEAN`, writeback error reporting,
   dependency recursion, executed-instruction paging, and deterministic EL0
   victim selection remain open; syscalls 64-65 still return `NOT_SUPPORTED`.
+- C6q implements the first durable writeback half-cycle through a bounded
+  one-page asynchronous `MSYNC`. The syscall accepts exactly one aligned page,
+  `NEVA_MSYNC_ASYNC`, and a zero deadline; it lifecycle-pins every live address
+  space, validates every shared writable mapping of the exact resident frame,
+  and write-protects those leaves with ASID-qualified invalidation before moving
+  the dirty generation into one Pager-owned writeback record. EL1 sends the
+  fixed `WRITEBACK` request with that generation in `fault_cookie` and transfers
+  a read-only FrameGrant retaining the resident frame. The grant advertises the
+  new immutable flag, maps read-only, cannot transfer frame ownership, and is
+  revoked by `PAGER_MARK_CLEAN`. The EL0 NevFS provider copies the page, commits
+  its journal and flush ordering, then completes the exact object/page/generation;
+  duplicates return `STALE`. A successful completion decrements `dirty_pages`
+  only when no concurrent writer created a newer generation. Delivery failure,
+  provider failure, or a service reply without prior mark-clean restores the
+  snapshot as dirty and records I/O failure; clean or absent pages are no-op
+  success, while in-flight writeback blocks invalidate/truncate. The production
+  probe writes `C6`, observes exact-generation durable completion and zero dirty
+  pages, discards the clean frame, refills the same bytes through NevFS/blockd,
+  and proves them again after provider and vfsd restart. Focused host coverage
+  proves the read-only grant ABI and ownership baseline. The warning-clean build,
+  all 30 host suites, and all eight sanitizer-backed fuzz domains pass. Canonical
+  clean-media QEMU regression passes 67/70/74 checks at 1/4/8 vCPUs, including
+  two consecutive clean 74-check SMP-8 runs. Synchronous deadlines, multi-page
+  and invalidate-after-sync semantics, explicit writeback-error query/reporting,
+  dependency recursion, executed-instruction paging, and deterministic EL0
+  victim selection remain open.
 
 ## Observed verification baseline
 
@@ -1259,13 +1285,13 @@ Progress:
 - All 30 host suites pass. Sanitizer-backed libFuzzer harnesses eight domains for
   5,000 ELF, DTB, filesystem, init-manifest, boot-bundle, filesystem-service,
   service-format, and network-protocol inputs without a finding.
-- Full QEMU runs pass 65 checks at 1 vCPU, 68 at 4 vCPUs, and 72 at 8 vCPUs,
+- Full QEMU runs pass 67 checks at 1 vCPU, 70 at 4 vCPUs, and 74 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
   hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
   close-on-exec commit/rollback behavior, C6 typed pager lifecycle, VMA
   ownership, and return-handoff behavior, the Item B baseline, and SMP stress.
-  Two consecutive full 8-vCPU runs pass on the C6p implementation. The earlier
+  Two consecutive full 8-vCPU runs pass on the C6q implementation. The earlier
   C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
   passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.

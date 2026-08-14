@@ -1611,7 +1611,8 @@ static NevaStatus serve_page_fault(FsdState* state,
                                    const NevaServiceInvocation* call) {
     if (!state || !call || state->pager == NEVA_INVALID_HANDLE
         || (call->method != PAGER_REQUEST_PAGE_IN
-            && call->method != PAGER_REQUEST_DIRTY)
+            && call->method != PAGER_REQUEST_DIRTY
+            && call->method != PAGER_REQUEST_WRITEBACK)
         || call->payload_length != sizeof(NevaPagerFaultV1)) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
@@ -1642,6 +1643,56 @@ static NevaStatus serve_page_fault(FsdState* state,
         binding->dirty_generation = fault->fault_cookie;
         neva_println("C6_DIRTY_NOTIFY: generation-qualified PASS");
         return NEVA_STATUS_OK;
+    }
+
+    if (fault->request == PAGER_REQUEST_WRITEBACK) {
+        NevaFrameGrantInfoV1 grant = { 0 };
+        if (fault->access != PAGER_ACCESS_WRITE
+            || fault->object_generation != binding->object_generation
+            || call->handle == NEVA_INVALID_HANDLE
+            || fault->frame_handle != call->handle
+            || binding->node != FSD_OVERLAY_NODE
+            || fault->page_index != 0
+            || binding->dirty_generation != fault->fault_cookie
+            || (NevaStatus)(int64_t)sys_rpc(
+                   call->handle, FRAME_GRANT_RPC_QUERY,
+                   (uint64_t)(uintptr_t)&grant, sizeof(grant))
+                   != NEVA_STATUS_OK
+            || grant.magic != NEVA_FRAME_GRANT_MAGIC
+            || grant.flags != FRAME_GRANT_FLAG_READ_ONLY
+            || grant.fault_cookie != fault->fault_cookie
+            || grant.object_id != fault->object_id
+            || grant.page_index != fault->page_index) {
+            if (call->handle) (void)sys_handle_close(call->handle);
+            return NEVA_STATUS_BAD_STATE;
+        }
+        int64_t mapping = (int64_t)sys_rpc(
+            call->handle, FRAME_GRANT_RPC_MAP, 0, 0);
+        NevaStatus durable = NEVA_STATUS_IO;
+        if (mapping >= (int64_t)USER_MMAP_BASE
+            && mapping < (int64_t)USER_MMAP_TOP) {
+            memcpy(state->overlay.data, (const void*)(uintptr_t)mapping,
+                   state->overlay.data_length);
+            if (journal_commit(state) == 0) {
+                durable = NEVA_STATUS_OK;
+            }
+        }
+        NevaStatus status = sys_pager_mark_clean(
+            state->pager, fault->object_id, fault->page_index,
+            fault->fault_cookie, durable);
+        NevaStatus duplicate = status == NEVA_STATUS_OK
+            ? sys_pager_mark_clean(
+                  state->pager, fault->object_id, fault->page_index,
+                  fault->fault_cookie, durable)
+            : NEVA_STATUS_STALE;
+        (void)sys_handle_close(call->handle);
+        if (status == NEVA_STATUS_OK && duplicate == NEVA_STATUS_STALE
+            && durable == NEVA_STATUS_OK) {
+            binding->dirty_generation = 0;
+            neva_println("C6_WRITEBACK: durable exact-generation PASS");
+            return NEVA_STATUS_OK;
+        }
+        return status == NEVA_STATUS_OK ? NEVA_STATUS_BAD_STATE : status;
     }
 
     if (fault->object_generation > binding->object_generation) {

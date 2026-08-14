@@ -232,6 +232,7 @@ NevaStatus vm_object_invalidate_clean(VmObject* object, uint64_t offset,
             }
             if (page->dirty_generation != 0
                 || page->pending_dirty_generation != 0
+                || page->writeback_generation != 0
                 || pmm_frame_refcount(page->physical_address) != 1
                 || pmm_frame_pincount(page->physical_address) != 0) {
                 status = NEVA_STATUS_BUSY;

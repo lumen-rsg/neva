@@ -212,7 +212,9 @@ static NevaStatus pager_mark_shared_dirty(
         } else if (status == NEVA_STATUS_OK) {
             resident->dirty_generation = prepared_generation;
             resident->pending_dirty_generation = 0;
-            object->dirty_pages++;
+            if (resident->writeback_generation == 0) {
+                object->dirty_pages++;
+            }
         } else {
             resident->pending_dirty_generation = 0;
         }

@@ -25,6 +25,7 @@ typedef struct FrameGrant {
     int32_t terminal_status;
     uint8_t terminal;
     uint8_t preserve_terminal_frame;
+    uint8_t writable;
 } FrameGrant;
 
 FrameGrant* frame_grant_create(struct PagerObject* pager,
@@ -33,6 +34,11 @@ FrameGrant* frame_grant_create(struct PagerObject* pager,
                                uint64_t object_generation,
                                uint64_t page_index,
                                NevaStatus* status_out);
+FrameGrant* frame_grant_create_resident(
+    struct PagerObject* pager, struct VmObject* object,
+    uint64_t dirty_generation, uint64_t object_generation,
+    uint64_t page_index, uintptr_t physical_address,
+    NevaStatus* status_out);
 void frame_grant_get_info(FrameGrant* grant, NevaFrameGrantInfoV1* info);
 int64_t frame_grant_map(FrameGrant* grant, struct NevaThread* thread);
 NevaStatus frame_grant_unmap(FrameGrant* grant, struct NevaThread* thread);

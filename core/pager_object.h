@@ -7,6 +7,7 @@
 #include "spinlock.h"
 
 struct PagerRequestRecord;
+struct PagerWritebackRecord;
 
 typedef struct PagerObject {
     NevaObject base;
@@ -20,6 +21,7 @@ typedef struct PagerObject {
     uint64_t in_flight_requests;
     uint64_t recursion_rejects;
     struct PagerRequestRecord* requests;
+    struct PagerWritebackRecord* writebacks;
     uint32_t service_port_generation;
 } PagerObject;
 

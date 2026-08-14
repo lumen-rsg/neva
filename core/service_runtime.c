@@ -1786,7 +1786,8 @@ static int pager_fault_record_valid(const NevaPagerFaultV1* fault) {
             || fault->access == PAGER_ACCESS_WRITE
             || fault->access == PAGER_ACCESS_EXECUTE;
     }
-    return fault->request == PAGER_REQUEST_DIRTY
+    return (fault->request == PAGER_REQUEST_DIRTY
+            || fault->request == PAGER_REQUEST_WRITEBACK)
         && fault->access == PAGER_ACCESS_WRITE;
 }
 
@@ -1795,12 +1796,15 @@ NevaStatus service_port_enqueue_pager_fault(
         const NevaPagerFaultV1* fault, NevaObject* frame_grant,
         ServiceKernelCallCompletion completion, void* context) {
     int page_in = fault && fault->request == PAGER_REQUEST_PAGE_IN;
+    int frame_delivery = fault
+        && (fault->request == PAGER_REQUEST_PAGE_IN
+            || fault->request == PAGER_REQUEST_WRITEBACK);
     if (!object || object->type != NEVA_OBJECT_SERVICE_PORT
         || expected_generation == 0 || !pager_fault_record_valid(fault)
-        || (page_in
+        || (frame_delivery
             && (!frame_grant
                 || frame_grant->type != NEVA_OBJECT_FRAME_GRANT))
-        || (!page_in && frame_grant)
+        || (!frame_delivery && frame_grant)
         || !completion || !context) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
@@ -1854,7 +1858,7 @@ NevaStatus service_port_enqueue_pager_fault(
         *call = (ServiceCall){
             .state = SERVICE_CALL_QUEUED,
             .pager_delivery = 1,
-            .durable_transfer_mask = page_in ? 1U : 0U,
+            .durable_transfer_mask = frame_delivery ? 1U : 0U,
             .method = fault->request,
             .remote_object_type = NEVA_OBJECT_PAGER,
             .invocation_id = ((uint64_t)port->generation << 32)
@@ -1862,7 +1866,7 @@ NevaStatus service_port_enqueue_pager_fault(
             .interface_id = NEVA_PAGER_INTERFACE_ID,
             .object_id = fault->pager_id,
             .transfer_objects = {
-                page_in ? object_acquire(frame_grant) : NULL,
+                frame_delivery ? object_acquire(frame_grant) : NULL,
                 NULL,
             },
             .transfer_rights = {
@@ -2819,9 +2823,11 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
             ? (NevaPagerFaultV1*)delivered.payload_paddr : NULL;
         if (!pager_fault_record_valid(fault)
             || delivered.payload_length != sizeof(*fault)
-            || (fault->request == PAGER_REQUEST_PAGE_IN
+            || ((fault->request == PAGER_REQUEST_PAGE_IN
+                 || fault->request == PAGER_REQUEST_WRITEBACK)
                 && received[0] == NEVA_INVALID_HANDLE)
             || (fault->request != PAGER_REQUEST_PAGE_IN
+                && fault->request != PAGER_REQUEST_WRITEBACK
                 && received[0] != NEVA_INVALID_HANDLE)) {
             for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
                 if (received[i] != NEVA_INVALID_HANDLE) {
@@ -2834,7 +2840,8 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
             frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_STATE;
             return 0;
         }
-        if (fault->request == PAGER_REQUEST_PAGE_IN) {
+        if (fault->request == PAGER_REQUEST_PAGE_IN
+            || fault->request == PAGER_REQUEST_WRITEBACK) {
             fault->frame_handle = received[0];
         }
     }

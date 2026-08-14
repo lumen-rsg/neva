@@ -31,6 +31,12 @@ typedef enum {
 } FrameGrantRpc;
 
 typedef enum {
+    FRAME_GRANT_FLAG_READ_ONLY = 1U << 0,
+} FrameGrantFlags;
+
+#define FRAME_GRANT_FLAGS_MASK FRAME_GRANT_FLAG_READ_ONLY
+
+typedef enum {
     PAGER_REQUEST_PAGE_IN = 1,
     PAGER_REQUEST_DIRTY = 2,
     PAGER_REQUEST_WRITEBACK = 3,

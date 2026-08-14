@@ -225,6 +225,7 @@ NevaStatus vm_object_truncate(VmObject* object, uint64_t offset,
             uint64_t expected_references = 1U + page->truncate_mappings;
             if (page->dirty_generation != 0
                 || page->pending_dirty_generation != 0
+                || page->writeback_generation != 0
                 || pmm_frame_refcount(page->physical_address)
                     != expected_references
                 || pmm_frame_pincount(page->physical_address) != 0) {

@@ -89,6 +89,7 @@ kernel_sources = files(
     'core/vm_quota.c',
     'core/vm_failure.c',
     'core/vm_fault.c',
+    'core/vm_writeback.c',
     'core/vm_object.c',
     'core/vm_object_truncate.c',
     'core/pager_object.c',

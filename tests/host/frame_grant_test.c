@@ -407,7 +407,7 @@ int main(void) {
         .magic = NEVA_PAGER_VMO_CREATE_MAGIC,
         .version = NEVA_PAGER_ABI_VERSION,
         .size = sizeof(request),
-        .max_prot = VM_PROT_READ,
+        .max_prot = VM_PROT_READ | VM_PROT_WRITE,
         .stable_filesystem_id = 11,
         .stable_object_id = 12,
         .object_generation = 7,
@@ -597,6 +597,44 @@ int main(void) {
     failed += expect(!fake_frame_allocated
                      && pager_info.in_flight_requests == 0,
                      "last terminal grant release preserves frame baseline");
+
+    uintptr_t resident_frame = pmm_alloc_user_page();
+    FrameGrant* writeback_grant = frame_grant_create_resident(
+        pager, object, 10, object->generation, 0, resident_frame, &status);
+    failed += expect(writeback_grant != NULL && status == NEVA_STATUS_OK
+                     && fake_frame_references == 2,
+                     "writeback grant retains an existing resident frame");
+    if (!writeback_grant) return 1;
+    object_acquire(&writeback_grant->base);
+    frame_grant_get_info(writeback_grant, &info);
+    failed += expect(info.flags == FRAME_GRANT_FLAG_READ_ONLY
+                     && info.fault_cookie == 10 && info.page_index == 0,
+                     "writeback grant advertises immutable read-only access");
+    map.caller = &pager_thread;
+    mapping = (int64_t)writeback_grant->base.vtable->rpc(
+        &writeback_grant->base, &map);
+    area = vm_area_find(&address_space.vm.areas, (uintptr_t)mapping);
+    uintptr_t stolen = 0;
+    failed += expect(mapping >= (int64_t)USER_MMAP_BASE
+                     && area && area->prot == VM_PROT_READ
+                     && area->max_prot == VM_PROT_READ
+                     && frame_grant_take_frame(
+                            writeback_grant, &pager_thread, &stolen)
+                            == NEVA_STATUS_INVALID_ARGUMENT
+                     && stolen == 0,
+                     "writeback grant maps read-only and cannot transfer ownership");
+    unmap.caller = &pager_thread;
+    failed += expect((NevaStatus)(int64_t)writeback_grant->base.vtable->rpc(
+                         &writeback_grant->base, &unmap) == NEVA_STATUS_OK
+                     && frame_grant_revoke(
+                            writeback_grant, &pager_thread,
+                            NEVA_STATUS_STALE) == NEVA_STATUS_OK
+                     && fake_frame_references == 1,
+                     "writeback grant teardown preserves the resident owner");
+    object_release(&writeback_grant->base);
+    failed += expect(pmm_frame_release(resident_frame) == 0
+                     && !fake_frame_allocated,
+                     "resident owner release restores the frame baseline");
 
     RequestThreadContext creator = {
         .pager = pager,
