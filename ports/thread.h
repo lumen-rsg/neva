@@ -71,11 +71,13 @@ typedef enum {
     BLOCK_REASON_IPC_ASYNC,
     BLOCK_REASON_EVENT,
     BLOCK_REASON_CHILD,
+    BLOCK_REASON_PAGER,
 } BlockReason;
 
 struct NevaThread;
 struct NevaProcessObject;
 struct NevaServiceDomain;
+struct PagerRequestWaiter;
 
 typedef struct {
     BlockReason reason;
@@ -205,6 +207,9 @@ int scheduler_thread_count(void);
 NevaThread* scheduler_find_by_pid(uint32_t pid);
 NevaStatus scheduler_thread_acquire(NevaThread* thread);
 void scheduler_thread_release(NevaThread* thread);
+NevaStatus scheduler_pager_wait_begin(struct PagerRequestWaiter* waiter);
+NevaStatus scheduler_pager_wait_complete(struct PagerRequestWaiter* waiter,
+                                         NevaStatus terminal_status);
 
 // IPC helpers (used by trap handler)
 void scheduler_unblock(NevaThread* t);

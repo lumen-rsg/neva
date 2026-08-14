@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include "pager.h"
+#include "spinlock.h"
 
 struct FrameGrant;
 struct NevaThread;
@@ -38,6 +39,7 @@ typedef struct PagerRequestRecord {
 } PagerRequestRecord;
 
 typedef struct PagerRequestWaiter {
+    SpinLock lifetime_lock;
     struct PagerObject* pager;
     PagerRequestRecord* request;
     struct NevaThread* thread;
@@ -49,6 +51,7 @@ typedef struct PagerRequestWaiter {
     NevaStatus completion_status;
     struct PagerRequestWaiter* previous;
     struct PagerRequestWaiter* next;
+    uint32_t references;
     uint8_t linked;
 } PagerRequestWaiter;
 
@@ -77,10 +80,22 @@ NevaStatus pager_request_waiter_enqueue(
     uintptr_t virtual_page,
     PagerAccess access,
     PagerRequestWaiter** waiter_out);
-NevaStatus pager_request_waiter_cancel(
-    PagerRequestWaiter* waiter,
-    struct NevaThread* mapped_thread);
+NevaStatus pager_request_waiter_enqueue_blocked(
+    const PagerRequestSnapshot* snapshot,
+    struct NevaThread* thread,
+    struct AddressSpace* address_space,
+    uintptr_t virtual_page,
+    PagerAccess access,
+    PagerRequestWaiter** waiter_out);
+NevaStatus pager_request_waiter_pin(PagerRequestWaiter* waiter);
+void pager_request_waiter_unpin(PagerRequestWaiter* waiter);
 NevaStatus pager_request_waiter_take(struct PagerObject* pager,
                                      uint64_t cookie,
                                      PagerRequestWaiter** waiter_out);
-NevaStatus pager_request_waiter_complete(PagerRequestWaiter* waiter);
+// Consumes the detached FIFO owner returned by waiter_take. A matching live
+// scheduler record is completed and releases its independent owner.
+NevaStatus pager_request_waiter_wake(PagerRequestWaiter* waiter);
+// Consumes the SchedulerWaitRecord owner transferred by pager_wait_state_cancel;
+// the waiter must not be used afterward unless another owner still holds it.
+NevaStatus pager_request_waiter_finish_scheduler_cancel(
+    PagerRequestWaiter* waiter, struct NevaThread* mapped_thread);

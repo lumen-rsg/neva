@@ -1039,6 +1039,26 @@ Progress:
   pager VMAs, or publish a request/grant to EL0; object-backed `mmap`, service
   delivery, supply commit, pager-death propagation, and the EL0 page cache remain
   open, and syscalls 61-65 still return `NOT_SUPPORTED`.
+- C6g attaches the internal C6f waiter to a scheduler-owned pager block without
+  publishing the request protocol. Blocked admission links the waiter and
+  installs the exact `SchedulerWaitRecord.source` in one Pager-to-scheduler lock
+  transaction. The scheduler owns a separate waiter reference; terminal failure
+  clears only the matching record, makes the thread runnable, queues `SIGBUS`,
+  and releases scheduler/FIFO ownership outside the scheduler lock. Signal,
+  rollback-unblock, and process-stop cancellation detach scheduler state and
+  transfer its reference first, then unlink under the Pager lock, preventing both
+  lock inversion and completion/cancellation use-after-free. Focused pthread
+  coverage races terminal wake against scheduler cancellation twenty times per
+  execution and proves that either side may win while the request, frame, thread,
+  address-space, and quota baselines are restored exactly. This remains an
+  internal pre-publication slice: the production fault path does not yet validate
+  a pager VMA or enter this wait, no service request or grant is published, and
+  pager-death/mapped-grant cancellation, object-backed `mmap`, supply commit, and
+  the EL0 page cache remain open. The focused test passes twenty consecutive
+  executions (400 controlled races); the warning-clean build, all 29 host suites,
+  and all eight sanitizer-backed fuzz domains pass. Canonical QEMU regression
+  remains 63/66/70 checks at 1/4/8 vCPUs, including two consecutive clean
+  70-check SMP-8 runs. Syscalls 61-65 still return `NOT_SUPPORTED`.
 
 ## Observed verification baseline
 

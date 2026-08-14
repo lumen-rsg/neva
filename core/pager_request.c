@@ -145,6 +145,35 @@ static void waiter_destroy(PagerRequestWaiter* waiter) {
     release_request(release);
 }
 
+NevaStatus pager_request_waiter_pin(PagerRequestWaiter* waiter) {
+    if (!waiter) return NEVA_STATUS_INVALID_ARGUMENT;
+    uint64_t irq_state = spinlock_acquire_irqsave(&waiter->lifetime_lock);
+    NevaStatus status = NEVA_STATUS_OK;
+    if (waiter->references == 0) {
+        status = NEVA_STATUS_STALE;
+    } else if (waiter->references == UINT32_MAX) {
+        status = NEVA_STATUS_LIMIT_REACHED;
+    } else {
+        waiter->references++;
+    }
+    spinlock_release(&waiter->lifetime_lock);
+    spinlock_irq_restore(irq_state);
+    return status;
+}
+
+void pager_request_waiter_unpin(PagerRequestWaiter* waiter) {
+    if (!waiter) return;
+    uint64_t irq_state = spinlock_acquire_irqsave(&waiter->lifetime_lock);
+    int destroy = 0;
+    if (waiter->references > 0) {
+        waiter->references--;
+        destroy = waiter->references == 0;
+    }
+    spinlock_release(&waiter->lifetime_lock);
+    spinlock_irq_restore(irq_state);
+    if (destroy) waiter_destroy(waiter);
+}
+
 static void rollback_preparing(PagerObject* pager,
                                PagerRequestRecord* request) {
     uint64_t irq_state = spinlock_acquire_irqsave(&pager->lock);
@@ -358,10 +387,10 @@ NevaStatus pager_request_fail(PagerObject* pager, uint64_t cookie,
         pager, request, terminal_status, mapped_thread);
 }
 
-NevaStatus pager_request_waiter_enqueue(
+static NevaStatus waiter_enqueue(
         const PagerRequestSnapshot* snapshot, NevaThread* thread,
         AddressSpace* address_space, uintptr_t virtual_page,
-        PagerAccess access, PagerRequestWaiter** waiter_out) {
+        PagerAccess access, int block, PagerRequestWaiter** waiter_out) {
     if (!snapshot || !snapshot->pager || !snapshot->request
         || snapshot->cookie == 0 || !thread || !address_space || !waiter_out
         || *waiter_out || thread->address_space != address_space
@@ -407,6 +436,7 @@ NevaStatus pager_request_waiter_enqueue(
         }
     }
     if (status == NEVA_STATUS_OK) {
+        spinlock_init(&waiter->lifetime_lock);
         waiter->pager = pager;
         waiter->request = request;
         waiter->thread = thread;
@@ -415,9 +445,16 @@ NevaStatus pager_request_waiter_enqueue(
         waiter->object_generation = request->object_generation;
         waiter->page_index = request->page_index;
         waiter->access = access;
+        waiter->references = 1;
         request->snapshot_refs++;
         waiter_link_locked(request, waiter);
-        *waiter_out = waiter;
+        if (block) status = scheduler_pager_wait_begin(waiter);
+        if (status == NEVA_STATUS_OK) {
+            *waiter_out = waiter;
+        } else {
+            (void)waiter_unlink_locked(request, waiter);
+            request->snapshot_refs--;
+        }
     }
     spinlock_release(&pager->lock);
     spinlock_irq_restore(irq_state);
@@ -429,8 +466,24 @@ NevaStatus pager_request_waiter_enqueue(
     return status;
 }
 
-NevaStatus pager_request_waiter_cancel(PagerRequestWaiter* waiter,
-                                       NevaThread* mapped_thread) {
+NevaStatus pager_request_waiter_enqueue(
+        const PagerRequestSnapshot* snapshot, NevaThread* thread,
+        AddressSpace* address_space, uintptr_t virtual_page,
+        PagerAccess access, PagerRequestWaiter** waiter_out) {
+    return waiter_enqueue(snapshot, thread, address_space, virtual_page,
+                          access, 0, waiter_out);
+}
+
+NevaStatus pager_request_waiter_enqueue_blocked(
+        const PagerRequestSnapshot* snapshot, NevaThread* thread,
+        AddressSpace* address_space, uintptr_t virtual_page,
+        PagerAccess access, PagerRequestWaiter** waiter_out) {
+    return waiter_enqueue(snapshot, thread, address_space, virtual_page,
+                          access, 1, waiter_out);
+}
+
+static NevaStatus waiter_cancel(PagerRequestWaiter* waiter,
+                                NevaThread* mapped_thread) {
     if (!waiter || !waiter->pager || !waiter->request) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
@@ -449,11 +502,12 @@ NevaStatus pager_request_waiter_cancel(PagerRequestWaiter* waiter,
     }
     spinlock_release(&pager->lock);
     spinlock_irq_restore(irq_state);
-    if (status == NEVA_STATUS_OK) waiter_destroy(waiter);
-    return terminate
+    NevaStatus terminal_status = terminate
         ? finish_termination(pager, request, NEVA_STATUS_CANCELLED,
                              mapped_thread)
         : status;
+    if (status == NEVA_STATUS_OK) pager_request_waiter_unpin(waiter);
+    return terminal_status;
 }
 
 NevaStatus pager_request_waiter_take(PagerObject* pager, uint64_t cookie,
@@ -479,9 +533,26 @@ NevaStatus pager_request_waiter_take(PagerObject* pager, uint64_t cookie,
     return status;
 }
 
-NevaStatus pager_request_waiter_complete(PagerRequestWaiter* waiter) {
+static NevaStatus waiter_complete(PagerRequestWaiter* waiter) {
     if (!waiter) return NEVA_STATUS_INVALID_ARGUMENT;
     if (waiter->linked) return NEVA_STATUS_BUSY;
-    waiter_destroy(waiter);
+    pager_request_waiter_unpin(waiter);
     return NEVA_STATUS_OK;
+}
+
+NevaStatus pager_request_waiter_wake(PagerRequestWaiter* waiter) {
+    if (!waiter || waiter->linked) return NEVA_STATUS_INVALID_ARGUMENT;
+    NevaStatus status = scheduler_pager_wait_complete(
+        waiter, waiter->completion_status);
+    NevaStatus release_status = waiter_complete(waiter);
+    return status == NEVA_STATUS_OK ? release_status : status;
+}
+
+NevaStatus pager_request_waiter_finish_scheduler_cancel(
+        PagerRequestWaiter* waiter, NevaThread* mapped_thread) {
+    if (!waiter) return NEVA_STATUS_INVALID_ARGUMENT;
+    NevaStatus status = waiter_cancel(waiter, mapped_thread);
+    // Drop the SchedulerWaitRecord owner transferred by pager_wait_state_cancel.
+    pager_request_waiter_unpin(waiter);
+    return status;
 }

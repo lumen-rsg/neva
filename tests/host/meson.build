@@ -145,6 +145,7 @@ frame_grant_test = executable(
     files(
         '../../core/frame_grant.c',
         '../../core/pager_request.c',
+        '../../core/pager_wait.c',
         '../../core/pager_object.c',
         '../../core/vm_object.c',
         '../../core/vm.c',

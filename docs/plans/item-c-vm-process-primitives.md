@@ -1,6 +1,6 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C5 closed and C6a-C6f implemented as of
+Status: implementation active; C0-C5 closed and C6a-C6g implemented as of
 2026-08-14; C0-C5 foundation contracts frozen v1 on 2026-08-09 and C6
 pager/VMO contracts frozen v1 on 2026-08-14
 
@@ -623,10 +623,27 @@ the warning-clean build, all 29 host suites, and all eight sanitizer-backed fuzz
 domains pass. Canonical QEMU regression remains 63/66/70 checks at 1/4/8 vCPUs,
 including two consecutive clean 70-check SMP-8 runs.
 
-Object-backed file mapping, fault-waiter delivery/blocking/cancellation,
+C6g attaches the C6f waiter to an exact scheduler-owned pager wait. Admission
+links the FIFO record and installs `BLOCK_REASON_PAGER` while the Pager and
+scheduler locks still serialize the transaction. A separate scheduler reference,
+transferred to deferred cancellation when the wait is detached, makes completion
+versus signal/stop teardown safe: terminal failure clears only the matching wait,
+queues `SIGBUS`, and releases every waiter, thread, address-space, request, frame,
+and quota owner exactly once. Cancellation detaches under the scheduler lock and
+unlinks under the Pager lock only after that lock is released, preserving the
+global lock order. Controlled pthread coverage races terminal wake against
+scheduler cancellation twenty times per focused run and accepts only the two
+valid one-owner outcomes. This is still an internal pre-publication seam: no
+production VMA fault reaches it, pager requests/grants are not delivered to EL0,
+and pager-death or mapped-grant cancellation remains unimplemented. The focused
+test passes twenty consecutive executions (400 controlled races); the
+warning-clean build, all 29 host suites, and all eight sanitizer-backed fuzz
+domains pass. Canonical QEMU regression remains 63/66/70 checks at 1/4/8 vCPUs,
+including two consecutive clean 70-check SMP-8 runs.
+
+Object-backed file mapping, trap-path fault admission, service delivery,
 pager-death propagation, grant transfer/consumption, supply commit, and the EL0
-page cache remain C6 work. Syscalls 61-65 remain transactionally
-`NOT_SUPPORTED`.
+page cache remain C6 work. Syscalls 61-65 remain transactionally `NOT_SUPPORTED`.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

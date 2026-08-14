@@ -8,6 +8,7 @@
 #include "mmu.h"
 #include "pager_object.h"
 #include "pager_request.h"
+#include "pager_wait.h"
 #include "thread.h"
 #include "vm_object.h"
 
@@ -26,6 +27,11 @@ static int block_next_frame;
 static int frame_allocation_waiting;
 static uint32_t scheduler_pins;
 static int fail_next_scheduler_pin;
+static pthread_mutex_t fake_scheduler_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t pager_wait_race_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pager_wait_race_condition = PTHREAD_COND_INITIALIZER;
+static int pager_wait_race_arrivals;
+static int pager_wait_race_started;
 
 void* kmalloc(size_t size) {
     if (fail_next_allocation) {
@@ -65,6 +71,57 @@ NevaStatus scheduler_thread_acquire(NevaThread* thread) {
 
 void scheduler_thread_release(NevaThread* thread) {
     if (thread && scheduler_pins > 0) scheduler_pins--;
+}
+
+NevaStatus scheduler_pager_wait_begin(PagerRequestWaiter* waiter) {
+    pthread_mutex_lock(&fake_scheduler_lock);
+    NevaStatus status = pager_wait_state_begin(waiter);
+    pthread_mutex_unlock(&fake_scheduler_lock);
+    return status;
+}
+
+NevaStatus scheduler_pager_wait_complete(PagerRequestWaiter* waiter,
+                                         NevaStatus terminal_status) {
+    pthread_mutex_lock(&fake_scheduler_lock);
+    NevaStatus status = pager_wait_state_complete(waiter, terminal_status);
+    if (status == NEVA_STATUS_OK) pager_request_waiter_unpin(waiter);
+    pthread_mutex_unlock(&fake_scheduler_lock);
+    return status;
+}
+
+typedef struct {
+    PagerRequestWaiter* waiter;
+    NevaThread* thread;
+    NevaStatus status;
+} PagerWaitRaceContext;
+
+static void pager_wait_race_arrive(void) {
+    pthread_mutex_lock(&pager_wait_race_lock);
+    pager_wait_race_arrivals++;
+    pthread_cond_broadcast(&pager_wait_race_condition);
+    while (!pager_wait_race_started) {
+        pthread_cond_wait(&pager_wait_race_condition, &pager_wait_race_lock);
+    }
+    pthread_mutex_unlock(&pager_wait_race_lock);
+}
+
+static void* pager_wait_complete_worker(void* argument) {
+    PagerWaitRaceContext* context = (PagerWaitRaceContext*)argument;
+    pager_wait_race_arrive();
+    context->status = pager_request_waiter_wake(context->waiter);
+    return NULL;
+}
+
+static void* pager_wait_cancel_worker(void* argument) {
+    PagerWaitRaceContext* context = (PagerWaitRaceContext*)argument;
+    pager_wait_race_arrive();
+    pthread_mutex_lock(&fake_scheduler_lock);
+    PagerRequestWaiter* waiter = pager_wait_state_cancel(context->thread, 1);
+    pthread_mutex_unlock(&fake_scheduler_lock);
+    context->status = waiter
+        ? pager_request_waiter_finish_scheduler_cancel(waiter, NULL)
+        : NEVA_STATUS_NOT_FOUND;
+    return NULL;
 }
 
 int copy_to_rpc(const NevaMessage* message, uintptr_t destination,
@@ -476,11 +533,11 @@ int main(void) {
     };
     PagerRequestWaiter* first_waiter = NULL;
     PagerRequestWaiter* second_waiter = NULL;
-    failed += expect(pager_request_waiter_enqueue(
+    failed += expect(pager_request_waiter_enqueue_blocked(
                          &first, &first_fault_thread, &first_fault_space,
                          USER_MMAP_BASE, PAGER_ACCESS_READ, &first_waiter)
                          == NEVA_STATUS_OK
-                     && pager_request_waiter_enqueue(
+                     && pager_request_waiter_enqueue_blocked(
                             &duplicate, &second_fault_thread,
                             &second_fault_space, USER_MMAP_BASE,
                             PAGER_ACCESS_READ, &second_waiter)
@@ -492,11 +549,38 @@ int main(void) {
                      && second_fault_space.vm.lifetime_state == 2
                      && scheduler_pins == 2,
                      "fault waiters retain FIFO thread and address-space pins");
-    failed += expect(pager_request_waiter_complete(first_waiter)
-                         == NEVA_STATUS_BUSY
+    failed += expect(first_fault_thread.state == THREAD_BLOCKED
+                     && second_fault_thread.state == THREAD_BLOCKED
+                     && first_fault_thread.wait.reason == BLOCK_REASON_PAGER
+                     && second_fault_thread.wait.reason == BLOCK_REASON_PAGER
+                     && first_fault_thread.wait.source == first_waiter
+                     && second_fault_thread.wait.source == second_waiter,
+                     "fault waiters own exact scheduler block records");
+    failed += expect(pager_request_waiter_wake(first_waiter)
+                         == NEVA_STATUS_INVALID_ARGUMENT
                      && first.request->waiter_count == 2,
                      "linked waiter cannot bypass terminal or cancellation");
     PagerRequestWaiter* rejected_waiter = NULL;
+    AddressSpace busy_fault_space = { 0 };
+    vm_address_state_init(&busy_fault_space.vm);
+    NevaThread busy_fault_thread = {
+        .address_space = &busy_fault_space,
+        .id = 53,
+        .state = THREAD_BLOCKED,
+        .wait = {
+            .reason = BLOCK_REASON_EVENT,
+        },
+    };
+    failed += expect(pager_request_waiter_enqueue_blocked(
+                         &first, &busy_fault_thread, &busy_fault_space,
+                         USER_MMAP_BASE + USER_PAGE_SIZE,
+                         PAGER_ACCESS_READ, &rejected_waiter)
+                         == NEVA_STATUS_BUSY
+                     && !rejected_waiter && first.request->waiter_count == 2
+                     && busy_fault_thread.wait.reason == BLOCK_REASON_EVENT
+                     && busy_fault_space.vm.lifetime_state == 1
+                     && scheduler_pins == 2,
+                     "failed scheduler admission rolls back waiter ownership");
     failed += expect(pager_request_waiter_enqueue(
                          &first, &first_fault_thread, &first_fault_space,
                          USER_MMAP_BASE + USER_PAGE_SIZE,
@@ -510,7 +594,7 @@ int main(void) {
     closed_fault_space.vm.lifetime_state |= VM_ADDRESS_DESTROYING;
     NevaThread closed_fault_thread = {
         .address_space = &closed_fault_space,
-        .id = 53,
+        .id = 54,
     };
     failed += expect(pager_request_waiter_enqueue(
                          &first, &closed_fault_thread, &closed_fault_space,
@@ -621,14 +705,17 @@ int main(void) {
                      && completed_waiter->completion_status == NEVA_STATUS_IO
                      && first.request->waiter_count == 1,
                      "terminal waiter drain preserves FIFO order");
-    failed += expect(pager_request_waiter_complete(completed_waiter)
+    failed += expect(pager_request_waiter_wake(completed_waiter)
                          == NEVA_STATUS_OK,
-                     "completed waiter accepts one release");
+                     "terminal waiter wakes with one ownership release");
     completed_waiter = NULL;
-    failed += expect(first_fault_space.vm.lifetime_state == 1
+    failed += expect(first_fault_thread.state == THREAD_READY
+                     && first_fault_thread.wait.reason == BLOCK_REASON_NONE
+                     && (first_fault_thread.signals.pending & (1U << SIGBUS))
+                     && first_fault_space.vm.lifetime_state == 1
                      && second_fault_space.vm.lifetime_state == 2
                      && scheduler_pins == 1,
-                     "first terminal waiter releases its exact pins");
+                     "first terminal waiter receives SIGBUS and releases pins");
     pager_request_snapshot_release(&duplicate);
     pager_request_snapshot_release(&first);
     failed += expect(pager->requests != NULL,
@@ -639,11 +726,14 @@ int main(void) {
                      && completed_waiter == second_waiter
                      && completed_waiter->completion_status == NEVA_STATUS_IO,
                      "final terminal waiter drains after snapshots release");
-    failed += expect(pager_request_waiter_complete(completed_waiter)
+    failed += expect(pager_request_waiter_wake(completed_waiter)
                          == NEVA_STATUS_OK,
-                     "final waiter completion succeeds");
+                     "final waiter wake succeeds");
     completed_waiter = NULL;
     failed += expect(pager->requests == NULL
+                     && second_fault_thread.state == THREAD_READY
+                     && second_fault_thread.wait.reason == BLOCK_REASON_NONE
+                     && (second_fault_thread.signals.pending & (1U << SIGBUS))
                      && first_fault_space.vm.lifetime_state == 1
                      && second_fault_space.vm.lifetime_state == 1
                      && scheduler_pins == 0
@@ -674,7 +764,7 @@ int main(void) {
                      "request key is reusable after allocation rollback");
     uint64_t cancelled_cookie = failed_request.cookie;
     PagerRequestWaiter* cancelled_waiter = NULL;
-    failed += expect(pager_request_waiter_enqueue(
+    failed += expect(pager_request_waiter_enqueue_blocked(
                          &failed_request, &first_fault_thread,
                          &first_fault_space, USER_MMAP_BASE,
                          PAGER_ACCESS_READ, &cancelled_waiter)
@@ -682,9 +772,17 @@ int main(void) {
                      && scheduler_pins == 1
                      && first_fault_space.vm.lifetime_state == 2,
                      "cancellable waiter owns exact lifetime pins");
+    failed += expect(first_fault_thread.state == THREAD_BLOCKED
+                     && first_fault_thread.wait.reason == BLOCK_REASON_PAGER,
+                     "cancellable waiter enters the pager wait state");
     pager_request_snapshot_release(&failed_request);
-    failed += expect(pager_request_waiter_cancel(
-                         cancelled_waiter, NULL) == NEVA_STATUS_OK
+    PagerRequestWaiter* cancellation = pager_wait_state_cancel(
+        &first_fault_thread, 1);
+    failed += expect(cancellation == cancelled_waiter
+                     && pager_request_waiter_finish_scheduler_cancel(
+                            cancellation, NULL) == NEVA_STATUS_OK
+                     && first_fault_thread.state == THREAD_READY
+                     && first_fault_thread.wait.reason == BLOCK_REASON_NONE
                      && scheduler_pins == 0
                      && first_fault_space.vm.lifetime_state == 1
                      && pager->requests == NULL
@@ -694,6 +792,81 @@ int main(void) {
                             pager, cancelled_cookie, NEVA_STATUS_CANCELLED,
                             NULL) == NEVA_STATUS_STALE,
                      "last waiter atomically cancels its request exactly once");
+
+    for (int iteration = 0; iteration < 20; iteration++) {
+        PagerRequestSnapshot race_request = { 0 };
+        PagerRequestWaiter* race_waiter = NULL;
+        failed += expect(pager_request_begin(
+                             pager, object, 1, PAGER_ACCESS_READ,
+                             &race_request) == NEVA_STATUS_OK
+                         && pager_request_waiter_enqueue_blocked(
+                                &race_request, &first_fault_thread,
+                                &first_fault_space, USER_MMAP_BASE,
+                                PAGER_ACCESS_READ, &race_waiter)
+                                == NEVA_STATUS_OK,
+                         "race waiter enters one scheduler-owned wait");
+        uint64_t race_cookie = race_request.cookie;
+        pager_request_snapshot_release(&race_request);
+        failed += expect(pager_request_fail(
+                             pager, race_cookie, NEVA_STATUS_IO, NULL)
+                             == NEVA_STATUS_OK,
+                         "race request reaches terminal state");
+        PagerRequestWaiter* race_completion = NULL;
+        failed += expect(pager_request_waiter_take(
+                             pager, race_cookie, &race_completion)
+                             == NEVA_STATUS_OK
+                         && race_completion == race_waiter,
+                         "race completion owns the detached waiter");
+
+        PagerWaitRaceContext complete_context = {
+            .waiter = race_completion,
+            .thread = &first_fault_thread,
+            .status = NEVA_STATUS_BUSY,
+        };
+        PagerWaitRaceContext cancel_context = {
+            .thread = &first_fault_thread,
+            .status = NEVA_STATUS_BUSY,
+        };
+        pthread_mutex_lock(&pager_wait_race_lock);
+        pager_wait_race_arrivals = 0;
+        pager_wait_race_started = 0;
+        pthread_mutex_unlock(&pager_wait_race_lock);
+        pthread_t complete_thread;
+        pthread_t cancel_thread;
+        failed += expect(pthread_create(
+                             &complete_thread, NULL,
+                             pager_wait_complete_worker,
+                             &complete_context) == 0
+                         && pthread_create(
+                                &cancel_thread, NULL,
+                                pager_wait_cancel_worker,
+                                &cancel_context) == 0,
+                         "pager completion race workers start");
+        pthread_mutex_lock(&pager_wait_race_lock);
+        while (pager_wait_race_arrivals != 2) {
+            pthread_cond_wait(
+                &pager_wait_race_condition, &pager_wait_race_lock);
+        }
+        pager_wait_race_started = 1;
+        pthread_cond_broadcast(&pager_wait_race_condition);
+        pthread_mutex_unlock(&pager_wait_race_lock);
+        failed += expect(pthread_join(complete_thread, NULL) == 0
+                         && pthread_join(cancel_thread, NULL) == 0,
+                         "pager completion race workers join");
+        int completion_won = complete_context.status == NEVA_STATUS_OK
+            && cancel_context.status == NEVA_STATUS_NOT_FOUND;
+        int cancellation_won = complete_context.status == NEVA_STATUS_STALE
+            && cancel_context.status == NEVA_STATUS_STALE;
+        failed += expect((completion_won || cancellation_won)
+                         && first_fault_thread.state == THREAD_READY
+                         && first_fault_thread.wait.reason == BLOCK_REASON_NONE
+                         && first_fault_space.vm.lifetime_state == 1
+                         && scheduler_pins == 0
+                         && pager->requests == NULL
+                         && pager->in_flight_requests == 0
+                         && !fake_frame_allocated,
+                         "completion and cancellation race releases one owner");
+    }
 
     object_release(&object->base);
     object_release(&pager->base);

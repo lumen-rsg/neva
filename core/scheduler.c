@@ -12,6 +12,8 @@
 #include "ipc_buffer.h"
 #include "shm.h"
 #include "frame_grant.h"
+#include "pager_request.h"
+#include "pager_wait.h"
 #include "gic.h"
 #include "event.h"
 #include "service_runtime.h"
@@ -44,8 +46,9 @@ static void wait_reset_locked(NevaThread* thread);
 static void deadline_enqueue_locked(NevaThread* thread);
 static void deadline_unlink_locked(NevaThread* thread);
 static void event_unlink_waiter_locked(NevaEvent* event, NevaThread* thread);
-static void wait_cancel_locked(NevaThread* thread, NevaStatus status,
-                               int make_runnable);
+static PagerRequestWaiter* wait_cancel_locked(NevaThread* thread,
+                                              NevaStatus status,
+                                              int make_runnable);
 
 typedef struct {
     NevaThread* parent;
@@ -296,9 +299,13 @@ static void event_unlink_waiter_locked(NevaEvent* event, NevaThread* thread) {
     event_state_unlink(event, thread);
 }
 
-static void wait_cancel_locked(NevaThread* thread, NevaStatus status,
-                               int make_runnable) {
-    if (!thread || thread->wait.reason == BLOCK_REASON_NONE) return;
+static PagerRequestWaiter* wait_cancel_locked(NevaThread* thread,
+                                              NevaStatus status,
+                                              int make_runnable) {
+    if (!thread || thread->wait.reason == BLOCK_REASON_NONE) return NULL;
+    if (thread->wait.reason == BLOCK_REASON_PAGER) {
+        return pager_wait_state_cancel(thread, make_runnable);
+    }
     deadline_unlink_locked(thread);
     if (thread->wait.reason == BLOCK_REASON_EVENT) {
         event_unlink_waiter_locked((NevaEvent*)thread->wait.source, thread);
@@ -316,6 +323,38 @@ static void wait_cancel_locked(NevaThread* thread, NevaStatus status,
     if (make_runnable && thread->state == THREAD_BLOCKED) {
         thread->state = THREAD_READY;
     }
+    return NULL;
+}
+
+static void finish_pager_wait_cancel(PagerRequestWaiter* waiter) {
+    if (!waiter) return;
+    // C6g has no EL0 grant publication, so no mapped pager owner can exist on
+    // this path. The delivery slice must resolve that exact owner before it
+    // enables scheduler cancellation of a published request.
+    (void)pager_request_waiter_finish_scheduler_cancel(waiter, NULL);
+}
+
+NevaStatus scheduler_pager_wait_begin(PagerRequestWaiter* waiter) {
+    if (!waiter) return NEVA_STATUS_INVALID_ARGUMENT;
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    NevaStatus status = pager_wait_state_begin(waiter);
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+    return status;
+}
+
+NevaStatus scheduler_pager_wait_complete(PagerRequestWaiter* waiter,
+                                         NevaStatus terminal_status) {
+    if (!waiter) return NEVA_STATUS_INVALID_ARGUMENT;
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    NevaStatus status = pager_wait_state_complete(waiter, terminal_status);
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+    if (status == NEVA_STATUS_OK) {
+        pager_request_waiter_unpin(waiter);
+        __asm__ volatile("sev" ::: "memory");
+    }
+    return status;
 }
 
 void scheduler_block_thread(NevaThread* thread, BlockReason reason) {
@@ -355,21 +394,25 @@ int scheduler_commit_current_block(NevaThread* thread) {
 void scheduler_cancel_current_block(NevaThread* thread) {
     if (!thread) return;
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
-    wait_cancel_locked(thread, NEVA_STATUS_CANCELLED, 0);
+    PagerRequestWaiter* pager_waiter = wait_cancel_locked(
+        thread, NEVA_STATUS_CANCELLED, 0);
     if (thread->state == THREAD_BLOCKED) thread->state = THREAD_RUNNING;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
+    finish_pager_wait_cancel(pager_waiter);
 }
 
 // Unblock a protocol wait after its producer has filled the saved return frame.
 void scheduler_unblock(NevaThread* t) {
     if (!t) return;
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    PagerRequestWaiter* pager_waiter = NULL;
     if (t->state == THREAD_BLOCKED) {
-        wait_cancel_locked(t, NEVA_STATUS_OK, 1);
+        pager_waiter = wait_cancel_locked(t, NEVA_STATUS_OK, 1);
     }
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
+    finish_pager_wait_cancel(pager_waiter);
 }
 
 // Get a lifecycle-pinned thread by index (for IPC scans).
@@ -746,16 +789,19 @@ int scheduler_signal_thread(NevaThread* thread, int signal_number) {
         return 0;
     }
     thread->signals.pending |= (1U << signal_number);
+    PagerRequestWaiter* pager_waiter = NULL;
     if (thread->state == THREAD_BLOCKED) {
         if (thread->wait.reason == BLOCK_REASON_EVENT
             || thread->wait.reason == BLOCK_REASON_CHILD) {
-            wait_cancel_locked(thread, NEVA_STATUS_INTERRUPTED, 1);
+            pager_waiter = wait_cancel_locked(
+                thread, NEVA_STATUS_INTERRUPTED, 1);
         } else {
-            wait_cancel_locked(thread, NEVA_STATUS_OK, 1);
+            pager_waiter = wait_cancel_locked(thread, NEVA_STATUS_OK, 1);
         }
     }
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
+    finish_pager_wait_cancel(pager_waiter);
     __asm__ volatile("sev" ::: "memory");
     return 0;
 }
@@ -832,10 +878,12 @@ static void ipc_notify_peer_death_locked(uint32_t dead_pid) {
     }
 }
 
-static void stop_thread_locked(NevaThread* thread, int exit_code) {
-    if (!thread || thread->state >= THREAD_ZOMBIE) return;
+static PagerRequestWaiter* stop_thread_locked(NevaThread* thread,
+                                              int exit_code) {
+    if (!thread || thread->state >= THREAD_ZOMBIE) return NULL;
     ipc_notify_peer_death_locked(thread->id);
-    wait_cancel_locked(thread, NEVA_STATUS_CANCELLED, 0);
+    PagerRequestWaiter* pager_waiter = wait_cancel_locked(
+        thread, NEVA_STATUS_CANCELLED, 0);
     thread->exit_code = exit_code;
     thread->wait_sequence = next_wait_sequence++;
     if (next_wait_sequence == 0) next_wait_sequence = 1;
@@ -855,6 +903,7 @@ static void stop_thread_locked(NevaThread* thread, int exit_code) {
             child->reap_requested = 1;
         }
     }
+    return pager_waiter;
 }
 
 static int thread_handed_off_locked(const NevaThread* thread) {
@@ -989,6 +1038,7 @@ int scheduler_request_kill(uint32_t pid, int exit_code) {
     uint64_t ipc_flags = ipc_rendezvous_lock();
     (void)spinlock_acquire_irqsave(&g_sched_lock);
     int result = -1;
+    PagerRequestWaiter* pager_waiter = NULL;
     for (int i = 0; i < thread_count; i++) {
         NevaThread* target = threads[i];
         if (!target || target->id != pid || target->state >= THREAD_DYING) continue;
@@ -998,13 +1048,14 @@ int scheduler_request_kill(uint32_t pid, int exit_code) {
             target->exit_code = exit_code;
             target->running_cpu = owner_cpu;
         } else {
-            stop_thread_locked(target, exit_code);
+            pager_waiter = stop_thread_locked(target, exit_code);
         }
         result = 0;
         break;
     }
     spinlock_release(&g_sched_lock);
     ipc_rendezvous_unlock(ipc_flags);
+    finish_pager_wait_cancel(pager_waiter);
     if (result == 0) {
         gic_send_reschedule();
         __asm__ volatile("sev" ::: "memory");
@@ -1092,6 +1143,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     CpuLocal* cl = cpulocal_get();
 
     NevaThread* previous = cl->current_thread;
+    PagerRequestWaiter* pager_waiter = NULL;
     // Save the current stack pointer into the suspended thread.
     if (previous) {
         previous->kernel_sp = current_sp;
@@ -1104,7 +1156,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
             previous->state = THREAD_READY;
             previous->running_cpu = THREAD_CPU_NONE;
         } else if (previous->state == THREAD_DYING) {
-            stop_thread_locked(previous, previous->exit_code);
+            pager_waiter = stop_thread_locked(previous, previous->exit_code);
         } else {
             previous->running_cpu = THREAD_CPU_NONE;
         }
@@ -1132,6 +1184,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         switch_ttbr0(NULL);
         spinlock_release(&g_sched_lock);
         ipc_rendezvous_release();
+        finish_pager_wait_cancel(pager_waiter);
         // Keep IRQs masked until scheduler_enter_idle_stack installs the
         // durable per-CPU idle stack.
         scheduler_enter_idle_stack(idle_sp);
@@ -1148,6 +1201,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
 
     spinlock_release(&g_sched_lock);
     ipc_rendezvous_release();
+    finish_pager_wait_cancel(pager_waiter);
     // Keep IRQs masked until the assembly epilogue installs the selected
     // kernel stack and eret restores that thread's saved PSTATE.
 
@@ -1159,6 +1213,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     (void)spinlock_acquire_irqsave(&g_sched_lock);
     CpuLocal* cl = cpulocal_get();
     NevaThread* dead = cl->current_thread;
+    PagerRequestWaiter* pager_waiter = NULL;
     int start = 0;
     if (dead) {
         dead->exit_code = exit_code;
@@ -1168,7 +1223,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
                 break;
             }
         }
-        stop_thread_locked(dead, exit_code);
+        pager_waiter = stop_thread_locked(dead, exit_code);
         // The reaper must not release this stack until the CPU has resumed on
         // a different thread or its durable idle stack.
         cl->retired_thread = dead;
@@ -1190,6 +1245,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     }
     spinlock_release(&g_sched_lock);
     ipc_rendezvous_release();
+    finish_pager_wait_cancel(pager_waiter);
     // Keep IRQs masked across both stack handoff paths. eret restores the
     // selected thread's PSTATE; the idle trampoline unmasks after switching
     // to the durable per-CPU stack.
