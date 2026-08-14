@@ -57,6 +57,7 @@ NevaStatus pager_wait_state_complete(PagerRequestWaiter* waiter,
     if (thread->state == THREAD_BLOCKED) thread->state = THREAD_READY;
     if (terminal_status != NEVA_STATUS_OK) {
         thread->signals.pending |= (1U << SIGBUS);
+        thread->signals.synchronous |= (1U << SIGBUS);
     }
     return NEVA_STATUS_OK;
 }

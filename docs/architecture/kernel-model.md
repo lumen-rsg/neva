@@ -85,9 +85,10 @@ and device-reset enforcement; immutable executable-snapshot sealing and ELF
 image validation; and bounded system observability required to enforce those
 boundaries. Filesystem parsing, path and mount policy, service inventory, block
 queue policy, device protocols, and session/authentication policy do not execute
-in EL1. Item C C6 now has a reply-decoupled kernel-to-pager fault-delivery seam;
-production VMA fault admission, page supply, cache residency, and the EL0 page
-cache remain responsible for replacing eager executable snapshots.
+in EL1. Item C C6 now has reply-decoupled kernel-to-pager fault delivery,
+authorized terminal failure, and a scheduler-to-signal checkpoint before EL0
+return. Production VMA fault admission, page supply, cache residency, and the
+EL0 page cache remain responsible for replacing eager executable snapshots.
 
 ## Performance policy
 

@@ -70,7 +70,9 @@ delivery cancellation on last-waiter or binding teardown. The trap fault path
 still cannot create that wait or invoke delivery. C6i implements syscall 62 as
 an ADMIN-authorized, one-shot terminal-failure transaction that revokes the
 exact grant and drains all cookie waiters. Syscalls 61 and 63-65 remain at the
-explicit boundary until supply and cache commit are connected.
+explicit boundary until supply and cache commit are connected. C6j adds the
+common EL0-return signal checkpoint required before production pager waits can
+resume.
 
 The register ABI is:
 
@@ -233,6 +235,18 @@ inputs do not mutate the request; repeated or unknown cookies return `STALE`.
 The syscall does not make pager-backed mappings reachable, so no production
 fault can block on this path until the VMA and fault-admission slices land.
 
+C6j closes the scheduler-to-signal handoff for terminal pager wakes. Pager
+failure marks `SIGBUS` as both pending and synchronous while completing the
+exact scheduler wait. Every assembly path that may return a saved frame to EL0
+passes that selected frame through one signal checkpoint: synchronous trap, IRQ
+switch, scheduler start/idle, and fatal-thread handoff. The checkpoint ignores
+EL1 frames. For an installed unblocked handler it forges the signal frame and
+advances only the frame restored by `SIGRETURN` past the failed AArch64
+instruction. Default, ignored, blocked, or nested synchronous delivery
+terminates before `eret`, so none can recreate the same fault indefinitely. A
+return-stack safe point retires the prior exception stack before that fatal
+handoff can select another thread.
+
 The fault record carries the exact pager/object generations, access kind, page
 index, cookie, and transferred frame-grant handle. The grant is bound to that
 cookie, VMO, generation, and page index. `MAP` creates one wired, non-executable,
@@ -314,7 +328,7 @@ released exactly once on every success, cancellation, death, and OOM path.
 ## Acceptance
 
 C6 is complete only when the production behavior and verification gate in the
-Item C plan pass. The C6a-C6i foundation proves only ABI layout, typed
+Item C plan pass. The C6a-C6j foundation proves only ABI layout, typed
 VMO/Pager/FrameGrant lifecycle, immutable query fields, active service-domain
 binding, nontransferable Pager authority, provider-derived stable VMO
 identity/protection, zeroed grant-frame ownership, one quota-bounded wired pager
@@ -324,6 +338,7 @@ block registration, race-safe terminal `SIGBUS` wake and cancellation, atomic
 last-waiter cancellation, one-shot reply-decoupled service delivery, durable
 receiver-local grant ownership, binding-death cancellation, terminal grant
 revocation and waiter draining, ADMIN-authorized one-shot failure completion,
-invalid-input rejection, explicit object-backed `mmap` refusal, and clean tested
-teardown. It is not evidence for production VMA fault validation, trap-path
-blocking, supply commit, page-cache coherence, filesystem I/O, or demand paging.
+single-checkpoint synchronous signal delivery before EL0 return, invalid-input
+rejection, explicit object-backed `mmap` refusal, and clean tested teardown. It
+is not evidence for production VMA fault validation, trap-path blocking, supply
+commit, page-cache coherence, filesystem I/O, or demand paging.

@@ -1,6 +1,6 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C5 closed and C6a-C6i implemented as of
+Status: implementation active; C0-C5 closed and C6a-C6j implemented as of
 2026-08-14; C0-C5 foundation contracts frozen v1 on 2026-08-09 and C6
 pager/VMO contracts frozen v1 on 2026-08-14
 
@@ -671,10 +671,24 @@ executions; the warning-clean build, all 29 host suites, and all eight
 sanitizer-backed fuzz domains pass. Canonical QEMU regression passes 63/66/70
 checks at 1/4/8 vCPUs, including two consecutive clean 70-check SMP-8 runs.
 
-Object-backed file mapping, explicit wake-to-signal delivery on the resumed
-fault frame, production trap-path fault admission, successful supply/cache
-residency, executable demand paging, and the EL0 page cache remain C6 work.
-Syscalls 61 and 63-65 remain transactionally `NOT_SUPPORTED`.
+C6j adds the missing EL0-return commit point for a terminal pager wake. Pager
+completion marks `SIGBUS` as a synchronous pending signal; synchronous traps,
+IRQ switches, scheduler start/idle, and fatal-thread handoffs all pass their
+selected frame through one checkpoint before `eret`. An installed unblocked
+handler receives the signal and `SIGRETURN` continues after the failed AArch64
+instruction. Default, ignored, blocked, and nested synchronous outcomes
+terminate without resuming the fault frame. EL1 returns are untouched, and a
+safe reaper point protects consecutive fatal handoffs. Focused host coverage
+separates synchronous and ordinary signal-PC behavior and exercises every
+terminal disposition. The signal-return and pager lifecycle suites pass twenty
+consecutive executions; the warning-clean build, all 30 host suites, and all
+eight sanitizer-backed fuzz domains pass. Canonical QEMU regression passes
+63/66/70 checks at 1/4/8 vCPUs, including two consecutive clean 70-check SMP-8
+runs.
+
+Object-backed file mapping, production trap-path fault admission, successful
+supply/cache residency, executable demand paging, and the EL0 page cache remain
+C6 work. Syscalls 61 and 63-65 remain transactionally `NOT_SUPPORTED`.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

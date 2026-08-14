@@ -1099,6 +1099,24 @@ Progress:
   frame, production trap admission, supply/cache residency, executable demand
   paging, and the EL0 page cache remain open. Syscalls 61 and 63-65 still return
   `NOT_SUPPORTED`.
+- C6j closes the scheduler-to-signal handoff required before a pager-backed
+  fault may block. Terminal pager wake marks `SIGBUS` as a synchronous pending
+  signal, and every assembly path that can restore a selected EL0 frame now
+  passes through one return checkpoint. An installed unblocked handler receives
+  a forged signal frame whose `SIGRETURN` continuation skips the failed AArch64
+  instruction; default, ignored, blocked, and nested synchronous delivery
+  terminates before `eret`, preventing a terminal pager failure from becoming a
+  refault loop. EL1 frames remain untouched. A scheduler safe point retires the
+  prior exception stack before a fatal handoff, preserving consecutive-switch
+  ownership. Focused host coverage distinguishes synchronous from ordinary
+  signal-PC semantics and exercises every terminal disposition. The
+  signal-return and pager lifecycle suites pass twenty consecutive executions;
+  the warning-clean build, all 30 host suites, and all eight sanitizer-backed
+  fuzz domains pass. Canonical QEMU regression passes 63/66/70 checks at 1/4/8
+  vCPUs, including two consecutive clean 70-check SMP-8 runs. Object-backed
+  `mmap`, production trap admission, supply/cache residency, executable demand
+  paging, and the EL0 page cache remain open. Syscalls 61 and 63-65 still return
+  `NOT_SUPPORTED`.
 
 ## Observed verification baseline
 
@@ -1108,15 +1126,16 @@ Progress:
 - Two isolated builds produce identical SHA-256 digests for all 95 shipped
   kernel, application, runtime, and filesystem artifacts. Kernel ELF load
   segments are independently checked as RX, R, and RW.
-- All 25 host suites pass. Sanitizer-backed libFuzzer harnesses eight domains for
+- All 30 host suites pass. Sanitizer-backed libFuzzer harnesses eight domains for
   5,000 ELF, DTB, filesystem, init-manifest, boot-bundle, filesystem-service,
   service-format, and network-protocol inputs without a finding.
-- Full QEMU runs pass 58 checks at 1 vCPU, 61 at 4 vCPUs, and 65 at 8 vCPUs,
+- Full QEMU runs pass 63 checks at 1 vCPU, 66 at 4 vCPUs, and 70 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
   hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
-  close-on-exec commit/rollback behavior, the Item B baseline, and SMP stress.
-  Two consecutive full 8-vCPU runs pass on the C5 implementation; the earlier
+  close-on-exec commit/rollback behavior, C6 typed pager lifecycle and return
+  handoff behavior, the Item B baseline, and SMP stress.
+  Two consecutive full 8-vCPU runs pass on the C6j implementation; the earlier
   C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
   passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.

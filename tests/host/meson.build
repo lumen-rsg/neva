@@ -80,6 +80,16 @@ event_state_test = executable(
 )
 test('event-state', event_state_test, suite: 'host')
 
+signal_return_test = executable(
+    'signal_return_test',
+    files('../../core/signal.c', 'signal_return_test.c'),
+    native: true,
+    c_args: host_test_args,
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('signal-return', signal_return_test, suite: 'host')
+
 vm_test = executable(
     'vm_test',
     files(

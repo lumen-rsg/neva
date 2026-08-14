@@ -172,6 +172,10 @@ NevaThread* scheduler_current_thread(void) {
     return cpulocal_current_thread();
 }
 
+void scheduler_return_safe_point(void) {
+    if (g_scheduler_active) scheduler_reap_deferred();
+}
+
 // Find the highest-priority runnable thread, starting from `start` (inclusive).
 // Only THREAD_READY threads are eligible; every other lifecycle state is skipped.
 // Caller must hold g_sched_lock.

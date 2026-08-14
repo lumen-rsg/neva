@@ -815,6 +815,8 @@ int main(void) {
     failed += expect(first_fault_thread.state == THREAD_READY
                      && first_fault_thread.wait.reason == BLOCK_REASON_NONE
                      && (first_fault_thread.signals.pending & (1U << SIGBUS))
+                     && (first_fault_thread.signals.synchronous
+                            & (1U << SIGBUS))
                      && first_fault_space.vm.lifetime_state == 1
                      && second_fault_space.vm.lifetime_state == 2
                      && scheduler_pins == 1,
@@ -837,6 +839,8 @@ int main(void) {
                      && second_fault_thread.state == THREAD_READY
                      && second_fault_thread.wait.reason == BLOCK_REASON_NONE
                      && (second_fault_thread.signals.pending & (1U << SIGBUS))
+                     && (second_fault_thread.signals.synchronous
+                            & (1U << SIGBUS))
                      && first_fault_space.vm.lifetime_state == 1
                      && second_fault_space.vm.lifetime_state == 1
                      && scheduler_pins == 0
@@ -989,6 +993,8 @@ int main(void) {
                      && first_fault_thread.state == THREAD_READY
                      && first_fault_thread.wait.reason == BLOCK_REASON_NONE
                      && (first_fault_thread.signals.pending & (1U << SIGBUS))
+                     && (first_fault_thread.signals.synchronous
+                            & (1U << SIGBUS))
                      && first_fault_space.vm.lifetime_state == 1
                      && scheduler_pins == 0
                      && pager->in_flight_requests == 0
@@ -999,6 +1005,7 @@ int main(void) {
                      "delivery failure snapshot releases terminal metadata");
 
     first_fault_thread.signals.pending = 0;
+    first_fault_thread.signals.synchronous = 0;
     PagerRequestSnapshot explicit_failure = { 0 };
     PagerRequestWaiter* explicit_failure_waiter = NULL;
     failed += expect(pager_request_begin(
@@ -1029,6 +1036,8 @@ int main(void) {
                      && first_fault_thread.state == THREAD_READY
                      && first_fault_thread.wait.reason == BLOCK_REASON_NONE
                      && (first_fault_thread.signals.pending & (1U << SIGBUS))
+                     && (first_fault_thread.signals.synchronous
+                            & (1U << SIGBUS))
                      && first_fault_space.vm.lifetime_state == 1
                      && scheduler_pins == 0
                      && pager->in_flight_requests == 0

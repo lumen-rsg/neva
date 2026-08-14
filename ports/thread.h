@@ -40,6 +40,7 @@ typedef struct {
     sighandler_t handlers[NSIG];     // Registered handlers
     uint32_t     pending;            // Bitmask of pending signals
     uint32_t     blocked;            // Bitmask of blocked signals
+    uint32_t     synchronous;        // Pending faults tied to the saved EL0 frame
     TrapFrame    saved_frame;        // Saved frame for sigreturn
     int          in_signal;          // 1 = currently in signal handler
 } SignalState;
@@ -208,6 +209,9 @@ int scheduler_thread_count(void);
 NevaThread* scheduler_find_by_pid(uint32_t pid);
 NevaStatus scheduler_thread_acquire(NevaThread* thread);
 void scheduler_thread_release(NevaThread* thread);
+// The selected thread is now running on its own kernel stack, so the prior
+// exception-stack handoff can be retired before a fatal return signal switches.
+void scheduler_return_safe_point(void);
 NevaStatus scheduler_pager_wait_begin(struct PagerRequestWaiter* waiter);
 NevaStatus scheduler_pager_wait_complete(struct PagerRequestWaiter* waiter,
                                          NevaStatus terminal_status);

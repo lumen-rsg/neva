@@ -898,6 +898,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 }
                 child->signals.pending = 0;
                 child->signals.blocked = 0;
+                child->signals.synchronous = 0;
                 child->signals.in_signal = 0;
 
                 // Inherit credentials from parent

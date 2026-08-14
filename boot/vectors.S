@@ -43,6 +43,7 @@ load_vectors:
 .global sync_trap_handler
 .extern handle_sync_trap
 .extern handle_unhandled_trap
+.extern signal_prepare_user_return
 
 .macro save_context
     sub sp, sp, #272
@@ -97,6 +98,12 @@ load_vectors:
     add sp, sp, #272
 .endm
 
+.macro prepare_user_return
+    mov x0, sp
+    bl signal_prepare_user_return
+    mov sp, x0
+.endm
+
 unhandled_trap:
     save_context
     mov x0, sp
@@ -114,6 +121,7 @@ sync_trap_handler:
     // The C function returns the new Stack Pointer! Context Switch!
     mov sp, x0
 
+    prepare_user_return
     restore_context
     eret
 
@@ -121,6 +129,7 @@ sync_trap_handler:
 .global restore_context_and_eret
 restore_context_and_eret:
     mov sp, x0
+    prepare_user_return
     restore_context
     eret
 
@@ -149,6 +158,7 @@ irq_handler:
     // The C function returns the new Stack Pointer (may be different!)
     mov sp, x0
 
+    prepare_user_return
     restore_context
     eret
 
