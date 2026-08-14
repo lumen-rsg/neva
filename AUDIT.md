@@ -1117,6 +1117,27 @@ Progress:
   `mmap`, production trap admission, supply/cache residency, executable demand
   paging, and the EL0 page cache remain open. Syscalls 61 and 63-65 still return
   `NOT_SUPPORTED`.
+- C6k implements the first object-backed `mmap` publication boundary. A typed
+  pager VMO is accepted only with read authority, requested protection within
+  the intersection of its immutable maximum and write/execute-map rights, and
+  a complete rounded range within the object. Private and read-only shared
+  mappings are accepted; writable shared and anonymous-VMO mappings remain
+  explicitly unsupported. Each original mapping owns one retained VMO reference
+  through a bounded mapping record, while partial-unmap splits and fork clones
+  retain derived VMA references. Failed publication, VMO-handle close, fork
+  rollback, child exec, parent unmap, and process teardown release exactly once;
+  final object destruction is deferred until no VM lock is held. Focused host
+  coverage exercises middle removal, fork cloning, rollback, and safe final
+  destruction for twenty consecutive executions. The production EL0 probe maps
+  an executable NevFS pager VMO, closes the handle, inherits the untouched VMA,
+  discards it on child exec, and unmaps it in the parent. The VMA is intentionally
+  not admitted into the pager fault path yet: touching it fails closed without
+  publishing a request. The warning-clean build, all 30 host suites, and all
+  eight sanitizer-backed fuzz domains pass. Canonical clean-media QEMU
+  regression passes 63/66/70 checks at 1/4/8 vCPUs, including two consecutive
+  clean 70-check SMP-8 runs. Production fault admission, supply/cache residency,
+  executable demand paging, and the EL0 page cache remain open. Syscalls 61 and
+  63-65 still return `NOT_SUPPORTED`.
 
 ## Observed verification baseline
 
@@ -1133,9 +1154,9 @@ Progress:
   including exact IPC pairing, real TCC output execution, revocation identity,
   hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
-  close-on-exec commit/rollback behavior, C6 typed pager lifecycle and return
-  handoff behavior, the Item B baseline, and SMP stress.
-  Two consecutive full 8-vCPU runs pass on the C6j implementation; the earlier
+  close-on-exec commit/rollback behavior, C6 typed pager lifecycle, VMA
+  ownership, and return-handoff behavior, the Item B baseline, and SMP stress.
+  Two consecutive full 8-vCPU runs pass on the C6k implementation; the earlier
   C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
   passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.

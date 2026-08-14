@@ -72,7 +72,8 @@ an ADMIN-authorized, one-shot terminal-failure transaction that revokes the
 exact grant and drains all cookie waiters. Syscalls 61 and 63-65 remain at the
 explicit boundary until supply and cache commit are connected. C6j adds the
 common EL0-return signal checkpoint required before production pager waits can
-resume.
+resume. C6k publishes typed pager-backed VMAs with durable mapping-level VMO
+ownership; it does not yet admit their faults into the pager request path.
 
 The register ABI is:
 
@@ -247,6 +248,20 @@ terminates before `eret`, so none can recreate the same fault indefinitely. A
 return-stack safe point retires the prior exception stack before that fatal
 handoff can select another thread.
 
+C6k implements the first pager-backed `mmap` publication transaction. The
+kernel requires a typed VMO with read authority, intersects its immutable
+maximum protection with write and execute-map rights, checks the complete
+rounded object range, and rejects writable `MAP_SHARED`. Each original mapping
+owns one retained VMO reference through a mapping-level backing record. VMA
+splits and fork clones acquire node references to that record; handle close,
+partial unmap, failed clone, exec, and address-space teardown release them
+exactly once. The final release is queued under the VM lock and performs object
+destruction only after that lock is dropped. The production test closes the VMO
+handle before fork, discards the inherited child VMA through exec, and unmaps
+the parent VMA without touching it. C6k deliberately leaves `VM_AREA_VM_OBJECT`
+faults outside lazy-anonymous resolution, so an early access fails as an invalid
+mapping instead of publishing a request until C6l connects fault admission.
+
 The fault record carries the exact pager/object generations, access kind, page
 index, cookie, and transferred frame-grant handle. The grant is bound to that
 cookie, VMO, generation, and page index. `MAP` creates one wired, non-executable,
@@ -328,7 +343,7 @@ released exactly once on every success, cancellation, death, and OOM path.
 ## Acceptance
 
 C6 is complete only when the production behavior and verification gate in the
-Item C plan pass. The C6a-C6j foundation proves only ABI layout, typed
+Item C plan pass. The C6a-C6k foundation proves only ABI layout, typed
 VMO/Pager/FrameGrant lifecycle, immutable query fields, active service-domain
 binding, nontransferable Pager authority, provider-derived stable VMO
 identity/protection, zeroed grant-frame ownership, one quota-bounded wired pager
@@ -338,7 +353,8 @@ block registration, race-safe terminal `SIGBUS` wake and cancellation, atomic
 last-waiter cancellation, one-shot reply-decoupled service delivery, durable
 receiver-local grant ownership, binding-death cancellation, terminal grant
 revocation and waiter draining, ADMIN-authorized one-shot failure completion,
-single-checkpoint synchronous signal delivery before EL0 return, invalid-input
-rejection, explicit object-backed `mmap` refusal, and clean tested teardown. It
-is not evidence for production VMA fault validation, trap-path blocking, supply
-commit, page-cache coherence, filesystem I/O, or demand paging.
+single-checkpoint synchronous signal delivery before EL0 return, typed
+pager-backed VMA publication with mapping-owned references, invalid-input
+rejection, and clean tested teardown. It is not evidence for production VMA
+fault admission, trap-path blocking, supply commit, page-cache coherence,
+filesystem I/O, or demand paging.

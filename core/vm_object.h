@@ -7,6 +7,7 @@
 #include "spinlock.h"
 
 struct PagerObject;
+struct VmAreaBacking;
 
 typedef struct VmObject {
     NevaObject base;
@@ -36,4 +37,7 @@ VmObject* vm_object_create_pager(
     struct PagerObject* pager,
     const NevaPagerVmObjectCreateV1* request,
     NevaStatus* status_out);
+// On success, the returned mapping record owns the caller's VMO reference.
+struct VmAreaBacking* vm_object_mapping_backing_create_owned(
+    VmObject* object);
 void vm_object_get_info(const VmObject* object, NevaVmObjectInfoV1* info);

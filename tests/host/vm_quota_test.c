@@ -8,6 +8,10 @@ static int expect(int condition, const char* name) {
     return 1;
 }
 
+static void destroy_mapping_backing(VmAreaBacking* backing) {
+    (void)backing;
+}
+
 static VmAreaSpec private_area(uintptr_t start, uint64_t pages,
                                VmProt max_prot, uint64_t owner) {
     return (VmAreaSpec){
@@ -158,6 +162,39 @@ int main(void) {
         vm_quota_resident_release(&shared_state);
     }
     vm_area_map_destroy(&shared_state.areas);
+
+    VmAddressState object_shared_state;
+    vm_address_state_init(&object_shared_state);
+    VmAreaBacking object_backing;
+    vm_area_backing_init(&object_backing, &object_shared_state,
+                         destroy_mapping_backing);
+    VmAreaSpec object_shared = {
+        .start = USER_MMAP_BASE,
+        .end = USER_MMAP_BASE
+            + VM_LIMIT_SHARED_MAPPED_PAGES * USER_PAGE_SIZE,
+        .prot = VM_PROT_READ,
+        .max_prot = VM_PROT_READ,
+        .map_flags = VM_MAP_SHARED | VM_MAP_DONTFORK,
+        .kind = VM_AREA_VM_OBJECT,
+        .object = &object_shared_state,
+        .accounting = &object_backing,
+        .owner_id = 12,
+    };
+    VmAreaSpec object_shared_over = object_shared;
+    object_shared_over.start = object_shared.end;
+    object_shared_over.end = object_shared.end + USER_PAGE_SIZE;
+    failed += expect(vm_area_insert(&object_shared_state.areas,
+                                    &object_shared) == NEVA_STATUS_OK
+                     && object_shared_state.quota.shared_mapped_pages
+                         == VM_LIMIT_SHARED_MAPPED_PAGES
+                     && vm_area_insert(&object_shared_state.areas,
+                                       &object_shared_over)
+                         == NEVA_STATUS_QUOTA_EXCEEDED,
+                     "shared VM-object mapping boundary");
+    vm_area_map_destroy(&object_shared_state.areas);
+    vm_area_backing_reap_deferred();
+    failed += expect(object_shared_state.quota.shared_mapped_pages == 0,
+                     "shared VM-object charge releases exactly");
 
     VmAddressState domain_state;
     vm_address_state_init(&domain_state);

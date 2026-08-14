@@ -30,11 +30,13 @@ static int area_counts_commit(const VmAreaSpec* spec) {
     }
     return spec->kind == VM_AREA_ANONYMOUS || spec->kind == VM_AREA_IMAGE
         || spec->kind == VM_AREA_HEAP || spec->kind == VM_AREA_STACK
-        || spec->kind == VM_AREA_PAGER;
+        || spec->kind == VM_AREA_PAGER || spec->kind == VM_AREA_VM_OBJECT;
 }
 
-static int area_counts_shared(VmAreaKind kind) {
-    return kind == VM_AREA_SHM;
+static int area_counts_shared(const VmAreaSpec* spec) {
+    return spec->kind == VM_AREA_SHM
+        || (spec->kind == VM_AREA_VM_OBJECT
+            && (spec->map_flags & VM_MAP_SHARED) != 0);
 }
 
 static int area_counts_pinned(const VmAreaSpec* spec) {
@@ -126,7 +128,7 @@ NevaStatus vm_quota_area_charge(VmQuota* quota, const VmAreaSpec* spec) {
     uint64_t pages = area_pages(spec->start, spec->end);
     uint64_t reserved = area_counts_reserved(spec->kind) ? pages : 0;
     uint64_t committed = area_counts_commit(spec) ? pages : 0;
-    uint64_t shared = area_counts_shared(spec->kind) ? pages : 0;
+    uint64_t shared = area_counts_shared(spec) ? pages : 0;
     uint64_t pinned = area_counts_pinned(spec) ? pages : 0;
     if (add_overflows(quota->reserved_pages, reserved,
                       VM_LIMIT_RESERVED_PAGES)
@@ -177,7 +179,7 @@ void vm_quota_area_release(VmQuota* quota, const VmArea* area,
     uint64_t pages = area_pages(start, end);
     uint64_t reserved = area_counts_reserved(area->kind) ? pages : 0;
     uint64_t committed = area_counts_commit(&spec) ? pages : 0;
-    uint64_t shared = area_counts_shared(area->kind) ? pages : 0;
+    uint64_t shared = area_counts_shared(&spec) ? pages : 0;
     uint64_t pinned = area_counts_pinned(&spec) ? pages : 0;
     if (reserved > quota->reserved_pages
         || committed > quota->committed_private_pages

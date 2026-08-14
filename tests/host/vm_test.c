@@ -12,6 +12,14 @@ static int expect(int condition, const char* description) {
     return 1;
 }
 
+static uint32_t g_backing_destroy_count;
+static void* g_backing_destroyed_object;
+
+static void test_backing_destroy(VmAreaBacking* backing) {
+    g_backing_destroy_count++;
+    g_backing_destroyed_object = backing ? backing->object : NULL;
+}
+
 static VmAreaSpec anonymous_area(uintptr_t start, uintptr_t end, uint64_t owner_id) {
     return (VmAreaSpec) {
         .start = start,
@@ -221,8 +229,9 @@ static int test_mmap_validation_and_selection(void) {
     failed += expect(vm_mmap_validate(USER_PAGE_SIZE, VM_PROT_READ,
                                       VM_MAP_PRIVATE | VM_MAP_INHERIT,
                                       9, USER_PAGE_SIZE, &rounded)
-                         == NEVA_STATUS_NOT_SUPPORTED,
-                     "object-backed mmap is explicitly unsupported");
+                         == NEVA_STATUS_OK
+                     && rounded == USER_PAGE_SIZE,
+                     "object-backed mmap passes syntax validation");
     failed += expect(vm_mmap_validate(USER_PAGE_SIZE, VM_PROT_READ,
                                       VM_MAP_PRIVATE | VM_MAP_INHERIT,
                                       9, 1, &rounded)
@@ -686,6 +695,76 @@ static int test_owned_remove_and_fork_clone(void) {
     return failed;
 }
 
+static int test_object_backing_lifecycle(void) {
+    vm_area_pool_init();
+    VmAreaMap parent;
+    VmAreaMap child;
+    vm_area_map_init(&parent);
+    vm_area_map_init(&child);
+    int object_marker = 0;
+    VmAreaBacking backing;
+    vm_area_backing_init(&backing, &object_marker, test_backing_destroy);
+    g_backing_destroy_count = 0;
+    g_backing_destroyed_object = NULL;
+    int failed = 0;
+
+    VmAreaSpec area = {
+        .start = TEST_PAGE(0),
+        .end = TEST_PAGE(4),
+        .prot = VM_PROT_READ,
+        .max_prot = VM_PROT_READ | VM_PROT_EXEC,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
+        .kind = VM_AREA_VM_OBJECT,
+        .object = &object_marker,
+        .accounting = &backing,
+        .owner_id = 700,
+    };
+    VmAreaSpec invalid = area;
+    invalid.accounting = NULL;
+    failed += expect(vm_area_insert(&parent, &invalid)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "object VMA requires durable backing ownership");
+    failed += expect(vm_area_insert(&parent, &area) == NEVA_STATUS_OK
+                     && vm_area_backing_reference_count(&backing) == 1,
+                     "object mmap publishes one backing owner");
+    failed += expect(vm_area_remove(&parent, TEST_PAGE(1), TEST_PAGE(3))
+                         == NEVA_STATUS_OK
+                     && parent.area_count == 2
+                     && vm_area_backing_reference_count(&backing) == 2,
+                     "middle unmap transfers ownership to both surviving VMAs");
+    failed += expect(vm_area_clone_inheritable(&child, &parent)
+                         == NEVA_STATUS_OK
+                     && child.area_count == 2
+                     && vm_area_backing_reference_count(&backing) == 4,
+                     "fork clone retains every inherited object VMA");
+
+    vm_area_map_destroy(&parent);
+    failed += expect(vm_area_backing_reference_count(&backing) == 2
+                     && g_backing_destroy_count == 0,
+                     "parent teardown preserves child mapping ownership");
+    vm_area_map_destroy(&child);
+    failed += expect(vm_area_backing_reference_count(&backing) == 0
+                     && g_backing_destroy_count == 0,
+                     "final VMA release defers object destruction");
+    vm_area_backing_reap_deferred();
+    failed += expect(g_backing_destroy_count == 1
+                     && g_backing_destroyed_object == &object_marker,
+                     "safe reaper destroys the mapped object exactly once");
+    failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
+                     "object lifecycle returns every VMA node");
+
+    VmAreaBacking unpublished;
+    vm_area_backing_init(&unpublished, &parent, test_backing_destroy);
+    vm_area_backing_discard(&unpublished);
+    failed += expect(g_backing_destroy_count == 2
+                     && g_backing_destroyed_object == &parent,
+                     "unpublished mapping rollback destroys its owner directly");
+    vm_area_backing_discard(&unpublished);
+    failed += expect(g_backing_destroy_count == 2,
+                     "mapping rollback destruction is one shot");
+    return failed;
+}
+
 static int test_protect_and_retained_transactions(void) {
     vm_area_pool_init();
     VmAreaMap map;
@@ -788,11 +867,23 @@ static int test_fork_clone_pool_rollback(void) {
     vm_area_map_init(&source);
     vm_area_map_init(&destination);
     for (size_t i = 0; i < 15; i++) vm_area_map_init(&fillers[i]);
+    int object_marker = 0;
+    VmAreaBacking object_backing;
+    vm_area_backing_init(&object_backing, &object_marker,
+                         test_backing_destroy);
+    g_backing_destroy_count = 0;
+    g_backing_destroyed_object = NULL;
     int failed = 0;
 
     for (size_t area = 0; area < VM_MAX_AREAS_PER_PROCESS; area++) {
         VmAreaSpec spec = anonymous_area(TEST_PAGE(area * 2),
                                          TEST_PAGE(area * 2 + 1), area + 1);
+        if (area == 0) {
+            spec.map_flags &= ~VM_MAP_ANONYMOUS;
+            spec.kind = VM_AREA_VM_OBJECT;
+            spec.object = &object_marker;
+            spec.accounting = &object_backing;
+        }
         failed += expect(vm_area_insert(&source, &spec) == NEVA_STATUS_OK,
                          "fill fork source map");
     }
@@ -816,10 +907,17 @@ static int test_fork_clone_pool_rollback(void) {
                      "failed fork clone rolls back every partial node");
     failed += expect(vm_area_pool_available() == 10,
                      "failed clone returns reserved temporary nodes");
+    failed += expect(vm_area_backing_reference_count(&object_backing) == 1
+                     && g_backing_destroy_count == 0,
+                     "failed clone restores object backing ownership");
 
     vm_area_map_destroy(&destination);
     vm_area_map_destroy(&source);
     for (size_t i = 0; i < 15; i++) vm_area_map_destroy(&fillers[i]);
+    vm_area_backing_reap_deferred();
+    failed += expect(g_backing_destroy_count == 1
+                     && g_backing_destroyed_object == &object_marker,
+                     "rollback source releases object backing exactly once");
     failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
                      "clone rollback test returns every node");
     return failed;
@@ -915,6 +1013,7 @@ int main(void) {
     failed += test_pool_exhaustion_rollback();
     failed += test_address_state_lifetime();
     failed += test_owned_remove_and_fork_clone();
+    failed += test_object_backing_lifecycle();
     failed += test_protect_and_retained_transactions();
     failed += test_fork_clone_pool_rollback();
     failed += test_randomized_reference_model();

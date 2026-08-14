@@ -184,9 +184,10 @@ separately accepted contract.
 
 An anonymous call requires `object == NEVA_INVALID_HANDLE` and `offset == 0`.
 A non-anonymous call requires a typed memory-object handle and a page-aligned,
-overflow-safe object offset. C1 implements only anonymous private mappings;
-syntactically valid shared or object-backed requests return
-`NEVA_STATUS_NOT_SUPPORTED` until their owning milestone lands.
+overflow-safe object offset. C1 implements anonymous private mappings. C6k
+adds pager-backed read-only and private mappings whose rounded range fits the
+object; anonymous-VMO mappings and writable `MAP_SHARED` remain
+`NEVA_STATUS_NOT_SUPPORTED` until their owning C6 cache/coherence stages land.
 
 The initial maximum protection is derived, never supplied by the caller:
 
@@ -218,7 +219,7 @@ operation.
 - private/shared and inherit/dontfork state;
 - grow-down, locked, and reserved state;
 - kind: anonymous, image, heap, stack, guard, trampoline, SHM, IPC window,
-  device, or pager;
+  device, wired pager grant, or mapped VM object;
 - an optional pinned `VmObject` reference;
 - committed and resident accounting attribution.
 

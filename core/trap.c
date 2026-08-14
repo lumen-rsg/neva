@@ -240,6 +240,13 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         }
 
         case SYS_MMAP: {
+            if (frame->x[2] > UINT32_MAX || frame->x[3] > UINT32_MAX
+                || frame->x[4] > UINT32_MAX) {
+                frame->x[0] = frame->x[4] > UINT32_MAX
+                    ? (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE
+                    : (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+                break;
+            }
             int64_t result = sys_vm_mmap(
                 scheduler_current_thread(), (uintptr_t)frame->x[0],
                 (size_t)frame->x[1], (VmProt)frame->x[2],

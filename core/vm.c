@@ -11,6 +11,8 @@ static VmRetainedPage g_vm_retained_nodes[VM_LIMIT_RESIDENT_PAGES * 2U];
 static VmRetainedPage* g_vm_retained_free;
 static size_t g_vm_retained_free_count;
 static SpinLock g_vm_retained_pool_lock;
+static VmAreaBacking* g_vm_backing_deferred;
+static SpinLock g_vm_backing_deferred_lock;
 
 static int vm_prot_valid(VmProt prot) {
     uint32_t value = (uint32_t)prot;
@@ -30,7 +32,102 @@ static int vm_map_flags_valid(uint32_t flags) {
 }
 
 static int vm_kind_valid(VmAreaKind kind) {
-    return kind >= VM_AREA_ANONYMOUS && kind <= VM_AREA_PAGER;
+    return kind >= VM_AREA_ANONYMOUS && kind <= VM_AREA_VM_OBJECT;
+}
+
+static VmAreaBacking* vm_area_backing(const VmArea* area) {
+    return area && area->kind == VM_AREA_VM_OBJECT
+        ? (VmAreaBacking*)area->accounting : NULL;
+}
+
+static void vm_area_backing_release(VmAreaBacking* backing) {
+    if (!backing) return;
+    uint64_t irq_state = spinlock_acquire_irqsave(&backing->lock);
+    int defer = 0;
+    if (backing->references > 0) {
+        backing->references--;
+        if (backing->references == 0 && !backing->terminal) {
+            backing->terminal = 1;
+            defer = 1;
+        }
+    }
+    spinlock_release(&backing->lock);
+    spinlock_irq_restore(irq_state);
+    if (!defer) return;
+
+    irq_state = spinlock_acquire_irqsave(&g_vm_backing_deferred_lock);
+    backing->deferred_next = g_vm_backing_deferred;
+    g_vm_backing_deferred = backing;
+    spinlock_release(&g_vm_backing_deferred_lock);
+    spinlock_irq_restore(irq_state);
+}
+
+static void vm_area_release_backing(const VmArea* area) {
+    vm_area_backing_release(vm_area_backing(area));
+}
+
+void vm_area_backing_init(VmAreaBacking* backing, void* object,
+                          VmAreaBackingDestroy destroy) {
+    if (!backing) return;
+    backing->object = object;
+    backing->destroy = destroy;
+    spinlock_init(&backing->lock);
+    backing->references = 0;
+    backing->terminal = 0;
+    backing->deferred_next = NULL;
+}
+
+NevaStatus vm_area_backing_acquire(VmAreaBacking* backing) {
+    if (!backing || !backing->object || !backing->destroy) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint64_t irq_state = spinlock_acquire_irqsave(&backing->lock);
+    NevaStatus status = NEVA_STATUS_OK;
+    if (backing->terminal) {
+        status = NEVA_STATUS_STALE;
+    } else if (backing->references == UINT64_MAX) {
+        status = NEVA_STATUS_LIMIT_REACHED;
+    } else {
+        backing->references++;
+    }
+    spinlock_release(&backing->lock);
+    spinlock_irq_restore(irq_state);
+    return status;
+}
+
+void vm_area_backing_discard(VmAreaBacking* backing) {
+    if (!backing) return;
+    uint64_t irq_state = spinlock_acquire_irqsave(&backing->lock);
+    int destroy = backing->references == 0 && !backing->terminal;
+    if (destroy) backing->terminal = 1;
+    spinlock_release(&backing->lock);
+    spinlock_irq_restore(irq_state);
+    if (destroy && backing->destroy) backing->destroy(backing);
+}
+
+void vm_area_backing_reap_deferred(void) {
+    for (;;) {
+        uint64_t irq_state = spinlock_acquire_irqsave(
+            &g_vm_backing_deferred_lock);
+        VmAreaBacking* backing = g_vm_backing_deferred;
+        if (backing) {
+            g_vm_backing_deferred = backing->deferred_next;
+            backing->deferred_next = NULL;
+        }
+        spinlock_release(&g_vm_backing_deferred_lock);
+        spinlock_irq_restore(irq_state);
+        if (!backing) return;
+        if (backing->destroy) backing->destroy(backing);
+    }
+}
+
+uint64_t vm_area_backing_reference_count(VmAreaBacking* backing) {
+    if (!backing) return 0;
+    uint64_t irq_state = spinlock_acquire_irqsave(&backing->lock);
+    uint64_t references = backing->references;
+    spinlock_release(&backing->lock);
+    spinlock_irq_restore(irq_state);
+    return references;
 }
 
 static void vm_area_copy_spec(VmArea* area, const VmAreaSpec* spec) {
@@ -135,6 +232,8 @@ void vm_area_pool_init(void) {
         g_vm_area_free_count++;
     }
     spinlock_init(&g_vm_retained_pool_lock);
+    spinlock_init(&g_vm_backing_deferred_lock);
+    g_vm_backing_deferred = NULL;
     g_vm_retained_free = NULL;
     g_vm_retained_free_count = 0;
     for (size_t i = 0; i < VM_LIMIT_RESIDENT_PAGES * 2U; i++) {
@@ -175,6 +274,7 @@ void vm_area_map_destroy(VmAreaMap* map) {
         if (map->quota) {
             vm_quota_area_release(map->quota, area, area->start, area->end);
         }
+        vm_area_release_backing(area);
         vm_area_node_release(area);
         area = next;
     }
@@ -255,6 +355,7 @@ NevaStatus vm_address_finish_destroy(VmAddressState* state) {
     spinlock_irq_restore(irq_state);
     if (status != NEVA_STATUS_OK) return status;
     vm_area_map_destroy(&state->areas);
+    vm_area_backing_reap_deferred();
     return NEVA_STATUS_OK;
 }
 
@@ -362,7 +463,6 @@ NevaStatus vm_mmap_validate(size_t length, VmProt prot, uint32_t map_flags,
             return NEVA_STATUS_INVALID_ARGUMENT;
         }
         if (rounded_end > UINT64_MAX - offset) return NEVA_STATUS_OVERFLOW;
-        return NEVA_STATUS_NOT_SUPPORTED;
     }
 
     *rounded_length = rounded_end;
@@ -555,6 +655,10 @@ static int vm_area_spec_valid(const VmAreaSpec* spec) {
                     && (spec->attributes & VM_AREA_RESERVED) != 0);
         case VM_AREA_PAGER:
             return layout == VM_LAYOUT_MMAP_ARENA && spec->object;
+        case VM_AREA_VM_OBJECT:
+            return layout == VM_LAYOUT_MMAP_ARENA && spec->object
+                && spec->accounting
+                && (spec->map_flags & VM_MAP_ANONYMOUS) == 0;
     }
     return 1;
 }
@@ -623,12 +727,27 @@ NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec) {
             return quota_status;
         }
     }
+    if (inserted && spec->kind == VM_AREA_VM_OBJECT) {
+        NevaStatus backing_status = vm_area_backing_acquire(
+            (VmAreaBacking*)spec->accounting);
+        if (backing_status != NEVA_STATUS_OK) {
+            if (map->quota) {
+                VmArea charged = { 0 };
+                vm_area_copy_spec(&charged, spec);
+                vm_quota_area_release(map->quota, &charged,
+                                      charged.start, charged.end);
+            }
+            vm_area_node_release(inserted);
+            return backing_status;
+        }
+    }
     if (merge_previous) {
         previous->end = spec->end;
         if (merge_next) {
             previous->end = next->end;
             previous->next = next->next;
             map->area_count--;
+            vm_area_release_backing(next);
             vm_area_node_release(next);
         }
         return NEVA_STATUS_OK;
@@ -670,6 +789,18 @@ static NevaStatus vm_area_remove_prepare_internal(
         if (map->area_count >= VM_MAX_AREAS_PER_PROCESS) return NEVA_STATUS_NO_MEMORY;
         split_node = vm_area_node_acquire();
         if (!split_node) return NEVA_STATUS_NO_MEMORY;
+        for (VmArea* area = map->head; area && area->start < end;
+             area = area->next) {
+            if (start <= area->start || end >= area->end) continue;
+            vm_area_copy(split_node, area);
+            VmAreaBacking* backing = vm_area_backing(area);
+            if (backing
+                && vm_area_backing_acquire(backing) != NEVA_STATUS_OK) {
+                vm_area_node_release(split_node);
+                return NEVA_STATUS_LIMIT_REACHED;
+            }
+            break;
+        }
     }
 
     removal->map = map;
@@ -738,6 +869,7 @@ void vm_area_remove_commit(VmAreaRemoval* removal) {
             if (previous) previous->next = area;
             else map->head = area;
             map->area_count--;
+            vm_area_release_backing(removed);
             vm_area_node_release(removed);
             continue;
         }
@@ -754,7 +886,6 @@ void vm_area_remove_commit(VmAreaRemoval* removal) {
             continue;
         }
 
-        vm_area_copy(split_node, area);
         split_node->start = end;
         split_node->backing_offset += end - area->start;
         split_node->next = area->next;
@@ -765,6 +896,7 @@ void vm_area_remove_commit(VmAreaRemoval* removal) {
         break;
     }
 
+    vm_area_release_backing(split_node);
     vm_area_node_release(split_node);
     removal->map = NULL;
     removal->split_node = NULL;
@@ -772,6 +904,7 @@ void vm_area_remove_commit(VmAreaRemoval* removal) {
 
 void vm_area_remove_cancel(VmAreaRemoval* removal) {
     if (!removal || !removal->map) return;
+    vm_area_release_backing(removal->split_node);
     vm_area_node_release(removal->split_node);
     removal->map = NULL;
     removal->split_node = NULL;
@@ -893,6 +1026,7 @@ void vm_area_protect_commit(VmAreaProtection* protection) {
             area->end = merged->end;
             area->next = merged->next;
             map->area_count--;
+            vm_area_release_backing(merged);
             vm_area_node_release(merged);
         } else {
             area = area->next;

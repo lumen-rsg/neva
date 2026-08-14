@@ -1,8 +1,10 @@
 #include "sys_vm.h"
 
+#include "handle.h"
 #include "mmu.h"
 #include "pmm.h"
 #include "vm.h"
+#include "vm_object.h"
 
 int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
                     VmProt prot, uint32_t map_flags, uint32_t object_handle,
@@ -14,9 +16,62 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
     if (status != NEVA_STATUS_OK) return status;
     if (!current || !current->address_space) return NEVA_STATUS_ACCESS_DENIED;
 
+    VmObject* object = NULL;
+    VmAreaBacking* backing = NULL;
+    VmProt maximum_protection = VM_PROT_READ | VM_PROT_WRITE;
+    if ((map_flags & VM_MAP_ANONYMOUS) == 0) {
+        uint32_t rights = 0;
+        NevaObject* base = process_handle_acquire_typed(
+            current, object_handle, HANDLE_RIGHT_READ,
+            NEVA_OBJECT_VM_OBJECT, &rights);
+        if (!base) return NEVA_STATUS_BAD_HANDLE;
+        object = (VmObject*)base;
+
+        uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
+        uint64_t object_size = object->size_bytes;
+        uint32_t object_flags = object->flags;
+        maximum_protection = object->max_prot;
+        spinlock_release(&object->lock);
+        spinlock_irq_restore(object_irq_state);
+
+        if ((object_flags & VM_OBJECT_FLAG_PAGER_BACKED) == 0) {
+            object_release(base);
+            return NEVA_STATUS_NOT_SUPPORTED;
+        }
+        if ((maximum_protection & VM_PROT_WRITE) != 0
+            && (rights & HANDLE_RIGHT_WRITE) == 0) {
+            maximum_protection = (VmProt)(maximum_protection & ~VM_PROT_WRITE);
+        }
+        if ((maximum_protection & VM_PROT_EXEC) != 0
+            && (rights & HANDLE_RIGHT_EXECUTE_MAP) == 0) {
+            maximum_protection = (VmProt)(maximum_protection & ~VM_PROT_EXEC);
+        }
+        if (((uint32_t)prot & ~(uint32_t)maximum_protection) != 0) {
+            object_release(base);
+            return NEVA_STATUS_ACCESS_DENIED;
+        }
+        if ((map_flags & VM_MAP_SHARED) != 0
+            && (prot & VM_PROT_WRITE) != 0) {
+            object_release(base);
+            return NEVA_STATUS_NOT_SUPPORTED;
+        }
+        if (offset > object_size || rounded_length > object_size - offset) {
+            object_release(base);
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        backing = vm_object_mapping_backing_create_owned(object);
+        if (!backing) {
+            object_release(base);
+            return NEVA_STATUS_NO_MEMORY;
+        }
+    }
+
     AddressSpace* as = current->address_space;
     status = vm_address_pin(&as->vm);
-    if (status != NEVA_STATUS_OK) return status;
+    if (status != NEVA_STATUS_OK) {
+        vm_area_backing_discard(backing);
+        return status;
+    }
 
     uint64_t irq_state = vm_address_lock(&as->vm);
     uintptr_t start = 0;
@@ -28,9 +83,12 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
         .start = start,
         .end = start + rounded_length,
         .prot = prot,
-        .max_prot = VM_PROT_READ | VM_PROT_WRITE,
+        .max_prot = maximum_protection,
         .map_flags = map_flags,
-        .kind = VM_AREA_ANONYMOUS,
+        .kind = backing ? VM_AREA_VM_OBJECT : VM_AREA_ANONYMOUS,
+        .object = object,
+        .backing_offset = offset,
+        .accounting = backing,
         // Separate calls retain distinct rollback and future unmap identity.
         .owner_id = start,
     };
@@ -44,6 +102,7 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
 out:
     vm_address_unlock(&as->vm, irq_state);
     vm_address_unpin(&as->vm);
+    vm_area_backing_discard(backing);
     return status;
 }
 
@@ -89,6 +148,7 @@ NevaStatus sys_vm_munmap(NevaThread* current, uintptr_t address, size_t length) 
 out:
     vm_address_unlock(&as->vm, irq_state);
     vm_address_unpin(&as->vm);
+    vm_area_backing_reap_deferred();
     return status;
 }
 

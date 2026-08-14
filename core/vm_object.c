@@ -5,6 +5,7 @@
 #include "handle.h"
 #include "pager_object.h"
 #include "user_access.h"
+#include "vm.h"
 
 extern void* kmalloc(size_t size);
 extern void kfree(void* pointer);
@@ -16,6 +17,25 @@ static void vm_object_destroy(NevaObject* base) {
     VmObject* object = (VmObject*)base;
     object_release(object->pager ? &object->pager->base : NULL);
     kfree(object);
+}
+
+static void vm_object_mapping_backing_destroy(VmAreaBacking* backing) {
+    if (!backing) return;
+    object_release((NevaObject*)backing->object);
+    kfree(backing);
+}
+
+VmAreaBacking* vm_object_mapping_backing_create_owned(VmObject* object) {
+    if (!object) return NULL;
+    VmAreaBacking* backing = (VmAreaBacking*)kmalloc(sizeof(VmAreaBacking));
+    if (!backing) return NULL;
+    backing->object = object;
+    backing->destroy = vm_object_mapping_backing_destroy;
+    spinlock_init(&backing->lock);
+    backing->references = 0;
+    backing->terminal = 0;
+    backing->deferred_next = NULL;
+    return backing;
 }
 
 NevaStatus vm_object_validate_pager_create(

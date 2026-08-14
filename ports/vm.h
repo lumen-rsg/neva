@@ -17,6 +17,7 @@ typedef enum {
     VM_AREA_IPC_WINDOW,
     VM_AREA_DEVICE,
     VM_AREA_PAGER,
+    VM_AREA_VM_OBJECT,
 } VmAreaKind;
 
 typedef enum {
@@ -40,6 +41,19 @@ typedef enum {
 
 typedef struct VmArea VmArea;
 typedef struct VmRetainedPage VmRetainedPage;
+typedef struct VmAreaBacking VmAreaBacking;
+typedef void (*VmAreaBackingDestroy)(VmAreaBacking* backing);
+
+// One retained object owner shared by every VMA node derived from an original
+// object-backed mmap. Final destruction is deferred until no VM lock is held.
+struct VmAreaBacking {
+    void* object;
+    VmAreaBackingDestroy destroy;
+    SpinLock lock;
+    uint64_t references;
+    uint8_t terminal;
+    VmAreaBacking* deferred_next;
+};
 
 typedef struct VmQuota VmQuota;
 typedef NevaStatus (*VmQuotaParentCharge)(void* context,
@@ -167,6 +181,13 @@ typedef enum {
 void vm_area_pool_init(void);
 size_t vm_area_pool_available(void);
 size_t vm_retained_pool_available(void);
+
+void vm_area_backing_init(VmAreaBacking* backing, void* object,
+                          VmAreaBackingDestroy destroy);
+NevaStatus vm_area_backing_acquire(VmAreaBacking* backing);
+void vm_area_backing_discard(VmAreaBacking* backing);
+void vm_area_backing_reap_deferred(void);
+uint64_t vm_area_backing_reference_count(VmAreaBacking* backing);
 
 // Initializes the global no-overcommit pool after permanent PMM/MMU metadata
 // is accounted. Failure means the frozen system reserve cannot be established.

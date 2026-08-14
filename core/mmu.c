@@ -233,7 +233,8 @@ static int area_has_private_commit(const VmArea* area) {
         && (area->max_prot & VM_PROT_WRITE) != 0
         && (area->kind == VM_AREA_ANONYMOUS
             || area->kind == VM_AREA_IMAGE || area->kind == VM_AREA_HEAP
-            || area->kind == VM_AREA_STACK || area->kind == VM_AREA_PAGER);
+            || area->kind == VM_AREA_STACK || area->kind == VM_AREA_PAGER
+            || area->kind == VM_AREA_VM_OBJECT);
 }
 
 static int user_mapping_matches_area(const AddressSpace* as, uintptr_t vaddr,
@@ -261,7 +262,9 @@ static int user_mapping_matches_area(const AddressSpace* as, uintptr_t vaddr,
     if (area->kind == VM_AREA_SHM) return backing == PTE_BACKING_SHM;
     if (area->kind == VM_AREA_IPC_WINDOW) return backing == PTE_BACKING_IPC;
     if (area->kind == VM_AREA_DEVICE) return backing == PTE_BACKING_DEVICE;
-    if (area->kind == VM_AREA_PAGER) return backing == PTE_BACKING_VM_OBJECT;
+    if (area->kind == VM_AREA_PAGER || area->kind == VM_AREA_VM_OBJECT) {
+        return backing == PTE_BACKING_VM_OBJECT;
+    }
     return backing == PTE_BACKING_PRIVATE;
 }
 
@@ -914,6 +917,7 @@ out:
     vm_address_unlock(&parent->vm, parent_irq_state);
     vm_address_unpin(&child->vm);
     vm_address_unpin(&parent->vm);
+    vm_area_backing_reap_deferred();
     return result;
 }
 
