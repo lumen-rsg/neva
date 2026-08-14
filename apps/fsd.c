@@ -116,6 +116,46 @@ static uint32_t startup_handle(const char* name, uint32_t type) {
     return record.handle;
 }
 
+static int verify_pager_administration(uint32_t port) {
+    if (sys_pager_create(port, 0, 0) != NEVA_STATUS_INVALID_ARGUMENT
+        || sys_pager_create(port, NEVA_PAGER_MAX_CACHE_PAGES + 1U, 0)
+               != NEVA_STATUS_INVALID_ARGUMENT
+        || sys_pager_create(port, 1, 1) != NEVA_STATUS_INVALID_ARGUMENT) {
+        return 1;
+    }
+    int64_t result = sys_pager_create(port, FSD_QUEUE_DEPTH, 0);
+    if (result <= 0 || result > UINT32_MAX) return (int)-result + 100;
+    uint32_t pager = (uint32_t)result;
+    NevaPagerInfoV1 info = { 0 };
+    uint32_t control = startup_handle(
+        "control", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
+    NevaServiceResult transfer_attempt = control
+        ? sys_service_call(
+              control, INITD_CONTROL_READY, 0, 0, pager, 0,
+              NEVA_DEADLINE_INFINITE)
+        : (NevaServiceResult){ .status = NEVA_STATUS_BAD_STATE };
+    NevaStatus query_status = (NevaStatus)(int64_t)sys_rpc(
+        pager, PAGER_RPC_QUERY, (uint64_t)(uintptr_t)&info, sizeof(info));
+    int stage = 0;
+    if (query_status != NEVA_STATUS_OK) stage = 2;
+    else if (info.magic != NEVA_PAGER_INFO_MAGIC
+             || info.version != NEVA_PAGER_ABI_VERSION
+             || info.size != sizeof(info) || info.flags != 0) stage = 3;
+    else if (info.pager_id == 0 || info.generation != 1
+             || info.cache_limit_pages != FSD_QUEUE_DEPTH
+             || info.resident_pages != 0
+             || info.in_flight_requests != 0) stage = 4;
+    else if ((NevaStatus)(int64_t)sys_rpc(
+                 pager, PAGER_RPC_QUERY, (uint64_t)(uintptr_t)&info,
+                 sizeof(info) - 1U) != NEVA_STATUS_INVALID_ARGUMENT) stage = 5;
+    else if (transfer_attempt.status != NEVA_STATUS_BAD_HANDLE) stage = 6;
+    if (stage != 0) {
+        (void)sys_handle_close(pager);
+        return stage;
+    }
+    return sys_handle_close(pager) == NEVA_STATUS_OK ? 0 : 3;
+}
+
 static int notify_ready(void) {
     uint32_t control = startup_handle("control", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
     const NevaStartupInfoV1* startup =
@@ -1499,6 +1539,14 @@ void main(int argc, char* argv[]) {
         neva_println("B5_FSD: FAIL activation");
         sys_exit(1);
     }
+    int pager_test = verify_pager_administration(port);
+    if (pager_test != 0) {
+        neva_print("C6_PAGER_TEST: FAIL stage=");
+        neva_print_int((uint64_t)pager_test);
+        neva_putc('\n');
+        sys_exit(1);
+    }
+    neva_println("C6_PAGER_TEST: PASS");
     while (1) {
         NevaServiceInvocation call = sys_service_recv(
             binding, NEVA_DEADLINE_INFINITE);

@@ -316,6 +316,8 @@ BOOT_CHECKS = [
      'B5: synthetic device and process providers'),
     (b'B5_PAGER: executable capability/PagerFile PASS',
      'B5: executable capability and PagerFile entry'),
+    (b'C6_PAGER_TEST: PASS',
+     'C6b: service-bound nontransferable Pager administration'),
     (b'B5_MUTATION: create/write/rename/link/unlink PASS',
      'B5: writable provider mutation transaction'),
     (b'B5_MUTATION_FAILURE: conflict rollback PASS',

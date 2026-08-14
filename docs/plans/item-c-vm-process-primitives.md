@@ -1,8 +1,8 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C5 closed and C6a implemented as of 2026-08-14;
-C0-C5 foundation contracts frozen v1 on 2026-08-09 and C6 pager/VMO contracts
-frozen v1 on 2026-08-14
+Status: implementation active; C0-C5 closed and C6a-C6b implemented as of
+2026-08-14; C0-C5 foundation contracts frozen v1 on 2026-08-09 and C6
+pager/VMO contracts frozen v1 on 2026-08-14
 
 Audit source: `AUDIT.md`, architectural roadmap Item C
 
@@ -550,10 +550,22 @@ C6a froze the versioned pager/VMO contract and allocated object types 35-37 and
 syscalls 58-65. The first production object is a typed anonymous
 `VmObject` with immutable identity, page-aligned size, maximum protection, and
 query ABI. EL0 coverage proves creation, query, explicit refusal of object-backed
-`mmap`, and last-handle destruction. Pager objects, frame grants, object-backed
-mapping, request delivery/coalescing, and the EL0 page cache remain C6 work. The
-warning-clean build, all 27 host tests, and canonical 1/4/8-vCPU QEMU suites pass
-with 61/64/68 checks; a second consecutive SMP-8 run also passes 68 checks.
+`mmap`, and last-handle destruction.
+
+C6b implements `PAGER_CREATE` and the typed `Pager` administration object. The
+syscall accepts only the caller's currently bound service port with administrative
+authority, retains the exact service domain and port, snapshots the nonzero port
+generation, applies the frozen cache-page bound, and publishes no transfer right.
+The query ABI exposes only immutable Pager identity/generation, the cache limit,
+and zero initial counters. Invalid limits/flags, wrong query sizes, and a real
+service transfer attempt fail before widening authority; last close releases both
+retained service references. The warning-clean build and all 28 host tests pass.
+Canonical 1/4/8-vCPU QEMU suites pass 62/65/69 checks, including two consecutive
+clean 69-check SMP-8 runs.
+
+Frame grants, object-backed mapping, request delivery/coalescing and cancellation,
+pager-death propagation, wired bootstrap mappings, and the EL0 page cache remain
+C6 work. Syscalls 60-65 remain transactionally `NOT_SUPPORTED`.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

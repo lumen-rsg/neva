@@ -55,8 +55,10 @@ permitted.
 
 Unimplemented calls return `NOT_SUPPORTED`. They must not partially allocate,
 enqueue a request, change a generation, or fall back to eager I/O. C6a implements
-only syscall 58 and `VmObject.QUERY`; this explicit boundary remains until the
-pager request state machine is present.
+syscall 58 and `VmObject.QUERY`; C6b implements syscall 59 and `Pager.QUERY` with
+an immutable service-domain, service-port, and port-generation binding. Syscalls
+60-65 remain at the explicit boundary until the pager request state machine is
+present.
 
 The register ABI is:
 
@@ -222,8 +224,8 @@ released exactly once on every success, cancellation, death, and OOM path.
 ## Acceptance
 
 C6 is complete only when the production behavior and verification gate in the
-Item C plan pass. The contract/anonymous-object C6a slice proves only ABI layout,
-typed object lifecycle, immutable query fields, invalid-input rejection, explicit
-object-backed `mmap` refusal, and clean handle teardown. It is not evidence for
-pager delivery, page-cache coherence, filesystem I/O, cancellation, or demand
-paging.
+Item C plan pass. The C6a-C6b foundation proves only ABI layout, typed VMO/Pager
+lifecycle, immutable query fields, active service-domain binding, nontransferable
+Pager authority, invalid-input rejection, explicit object-backed `mmap` refusal,
+and clean handle teardown. It is not evidence for pager delivery, frame grants,
+page-cache coherence, filesystem I/O, cancellation, or demand paging.

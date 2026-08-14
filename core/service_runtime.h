@@ -25,6 +25,9 @@ void service_process_stopped(NevaThread* thread, int exit_status);
 void service_process_resources_released(NevaThread* thread);
 NevaStatus service_domain_reserve_handles(NevaThread* thread, uint32_t count);
 void service_domain_release_handles(NevaThread* thread, uint32_t count);
+NevaStatus service_port_validate_pager_owner(
+    NevaObject* object, const NevaThread* caller,
+    uint32_t* generation_out);
 
 // Stable-port syscalls. A return value of one means the caller was blocked and
 // the trap handler must switch; zero means frame->x[0...] already holds output.

@@ -125,6 +125,20 @@ vm_object_test = executable(
 )
 test('vm-object', vm_object_test, suite: 'host')
 
+pager_object_test = executable(
+    'pager_object_test',
+    files(
+        '../../core/pager_object.c',
+        '../../core/spinlock.c',
+        'pager_object_test.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST'],
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('pager-object', pager_object_test, suite: 'host')
+
 user_access_test = executable(
     'user_access_test',
     files(

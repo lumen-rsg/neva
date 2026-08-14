@@ -28,6 +28,7 @@
 #include "service_runtime.h"
 #include "device_resource.h"
 #include "vm_object.h"
+#include "pager_object.h"
 
 #define SYSCALL_SERVICE_NAME_MAX 32
 #define SYSCALL_ARGV_MAX 128
@@ -1779,6 +1780,60 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 scheduler_current_thread(), &object->base, rights);
             if (handle == NEVA_INVALID_HANDLE) {
                 object->base.vtable->destroy(&object->base);
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+                break;
+            }
+            frame->x[0] = handle;
+            break;
+        }
+
+        case SYS_PAGER_CREATE: {
+            if (frame->x[0] > UINT32_MAX) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+                break;
+            }
+            if (frame->x[2] > UINT32_MAX || frame->x[3] != 0) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+                break;
+            }
+            uint64_t cache_limit_pages = frame->x[1];
+            uint32_t flags = (uint32_t)frame->x[2];
+            NevaStatus status = pager_object_validate_create(
+                cache_limit_pages, flags);
+            if (status != NEVA_STATUS_OK) {
+                frame->x[0] = (uint64_t)(int64_t)status;
+                break;
+            }
+            NevaThread* current = scheduler_current_thread();
+            NevaObject* port = process_handle_acquire_typed(
+                current, (neva_handle_t)frame->x[0], HANDLE_RIGHT_ADMIN,
+                NEVA_OBJECT_SERVICE_PORT, NULL);
+            if (!port) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+                break;
+            }
+            uint32_t port_generation = 0;
+            status = service_port_validate_pager_owner(
+                port, current, &port_generation);
+            if (status != NEVA_STATUS_OK) {
+                object_release(port);
+                frame->x[0] = (uint64_t)(int64_t)status;
+                break;
+            }
+            PagerObject* pager = pager_object_create(
+                port, (NevaObject*)current->service_domain,
+                port_generation, cache_limit_pages);
+            object_release(port);
+            if (!pager) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+                break;
+            }
+            uint32_t rights = HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+                | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_ADMIN;
+            neva_handle_t handle = process_handle_register(
+                current, &pager->base, rights);
+            if (handle == NEVA_INVALID_HANDLE) {
+                pager->base.vtable->destroy(&pager->base);
                 frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
                 break;
             }

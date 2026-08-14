@@ -608,6 +608,31 @@ void service_domain_release_handles(NevaThread* thread, uint32_t count) {
     spinlock_irq_restore(flags);
 }
 
+NevaStatus service_port_validate_pager_owner(
+        NevaObject* object, const NevaThread* caller,
+        uint32_t* generation_out) {
+    if (!object || object->type != NEVA_OBJECT_SERVICE_PORT || !caller
+        || !caller->service_domain || !generation_out) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    NevaServicePort* port = (NevaServicePort*)object;
+    uint64_t flags = spinlock_acquire_irqsave(&port->lock);
+    NevaServiceBinding* binding = port->current_binding;
+    NevaStatus status = NEVA_STATUS_OK;
+    if (!binding || binding->state != NEVA_SERVICE_BINDING_CURRENT
+        || binding->generation != port->generation) {
+        status = NEVA_STATUS_BAD_STATE;
+    } else if (binding->owner_pid != caller->id
+               || binding->domain != caller->service_domain) {
+        status = NEVA_STATUS_ACCESS_DENIED;
+    } else {
+        *generation_out = port->generation;
+    }
+    spinlock_release(&port->lock);
+    spinlock_irq_restore(flags);
+    return status;
+}
+
 static void domain_release_reservation(NevaServiceDomain* domain,
                                        const VmQuota* quota,
                                        uint32_t handles, uint32_t pid) {

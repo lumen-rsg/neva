@@ -958,6 +958,18 @@ Progress:
   production EL0 VMO probe passes in the canonical QEMU suites at 1/4/8 vCPUs
   (61/64/68 total checks), including a second consecutive clean 68-check SMP-8
   run.
+- C6b implements `PAGER_CREATE` and the typed, nontransferable `Pager`
+  administration object. Creation requires the caller's active receive-domain
+  binding and administrative service-port authority, retains the exact domain
+  and port, snapshots its generation, and enforces the frozen cache limit before
+  publication. Query, invalid-input, wrong-record-size, real transfer denial,
+  last-close, and retained-authority lifetime checks pass in host and production
+  EL0 tests. Pager delivery, frame grants, coalescing/cancellation, pager-death
+  propagation, wired bootstrap mappings, object-backed mappings, and the EL0
+  page cache remain open C6 scope; syscalls 60-65 still return `NOT_SUPPORTED`.
+  The warning-clean build and all 28 host tests pass. Canonical QEMU regression
+  passes 62/65/69 checks at 1/4/8 vCPUs plus a second consecutive clean 69-check
+  SMP-8 run.
 
 ## Observed verification baseline
 
