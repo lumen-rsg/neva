@@ -325,10 +325,19 @@ NevaStatus frame_grant_unmap(FrameGrant* grant, NevaThread* thread) {
     mapping_removed = 1;
 
 out:
+    uintptr_t terminal_physical_address = 0;
+    if (mapping_removed && grant->terminal) {
+        terminal_physical_address = grant->physical_address;
+        grant->physical_address = 0;
+    }
     vm_address_unlock(&address_space->vm, vm_irq_state);
     spinlock_release(&grant->lock);
     spinlock_irq_restore(grant_irq_state);
     vm_address_unpin(&address_space->vm);
+    if (terminal_physical_address != 0
+        && pmm_frame_release(terminal_physical_address) < 0) {
+        status = NEVA_STATUS_BAD_STATE;
+    }
     if (mapping_removed) object_release(&grant->base);
     return status;
 }
@@ -345,8 +354,8 @@ NevaStatus frame_grant_revoke(FrameGrant* grant, NevaThread* mapped_thread,
         return NEVA_STATUS_STALE;
     }
     int mapped = grant->mapped_process_id != 0;
-    if (mapped && (!mapped_thread
-                   || mapped_thread->id != grant->mapped_process_id)) {
+    if (mapped && mapped_thread
+        && mapped_thread->id != grant->mapped_process_id) {
         spinlock_release(&grant->lock);
         spinlock_irq_restore(grant_irq_state);
         return NEVA_STATUS_ACCESS_DENIED;
@@ -355,6 +364,11 @@ NevaStatus frame_grant_revoke(FrameGrant* grant, NevaThread* mapped_thread,
     grant->terminal_status = terminal_status;
     spinlock_release(&grant->lock);
     spinlock_irq_restore(grant_irq_state);
+
+    // A dying mapped owner cannot be lifecycle-pinned. Its external-map reaper
+    // will unmap the now-terminal grant and release the frame before destroying
+    // the address space.
+    if (mapped && !mapped_thread) return NEVA_STATUS_OK;
 
     if (mapped) {
         NevaStatus status = frame_grant_unmap(grant, mapped_thread);
@@ -391,6 +405,15 @@ int frame_grant_is_terminal(FrameGrant* grant) {
     spinlock_release(&grant->lock);
     spinlock_irq_restore(irq_state);
     return terminal;
+}
+
+uint32_t frame_grant_mapped_process_id(FrameGrant* grant) {
+    if (!grant) return 0;
+    uint64_t irq_state = spinlock_acquire_irqsave(&grant->lock);
+    uint32_t process_id = grant->mapped_process_id;
+    spinlock_release(&grant->lock);
+    spinlock_irq_restore(irq_state);
+    return process_id;
 }
 
 void frame_grant_unmap_all(NevaThread* thread) {

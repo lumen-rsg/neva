@@ -328,9 +328,8 @@ static PagerRequestWaiter* wait_cancel_locked(NevaThread* thread,
 
 static void finish_pager_wait_cancel(PagerRequestWaiter* waiter) {
     if (!waiter) return;
-    // C6g has no EL0 grant publication, so no mapped pager owner can exist on
-    // this path. The delivery slice must resolve that exact owner before it
-    // enables scheduler cancellation of a published request.
+    // Request termination cancels any queued delivery and resolves the exact
+    // mapped grant owner. Do not retain a process pointer across cancellation.
     (void)pager_request_waiter_finish_scheduler_cancel(waiter, NULL);
 }
 

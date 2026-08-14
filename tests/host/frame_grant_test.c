@@ -9,6 +9,7 @@
 #include "pager_object.h"
 #include "pager_request.h"
 #include "pager_wait.h"
+#include "service_runtime.h"
 #include "thread.h"
 #include "vm_object.h"
 
@@ -32,6 +33,12 @@ static pthread_mutex_t pager_wait_race_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pager_wait_race_condition = PTHREAD_COND_INITIALIZER;
 static int pager_wait_race_arrivals;
 static int pager_wait_race_started;
+static NevaStatus fail_next_pager_delivery;
+static int pager_delivery_queued;
+static NevaPagerFaultV1 queued_pager_fault;
+static NevaObject* queued_pager_grant;
+static ServiceKernelCallCompletion queued_pager_completion;
+static void* queued_pager_context;
 
 void* kmalloc(size_t size) {
     if (fail_next_allocation) {
@@ -71,6 +78,68 @@ NevaStatus scheduler_thread_acquire(NevaThread* thread) {
 
 void scheduler_thread_release(NevaThread* thread) {
     if (thread && scheduler_pins > 0) scheduler_pins--;
+}
+
+NevaThread* scheduler_find_by_pid(uint32_t pid) {
+    (void)pid;
+    return NULL;
+}
+
+NevaStatus service_port_enqueue_pager_fault(
+        NevaObject* object, uint32_t expected_generation,
+        const NevaPagerFaultV1* fault, NevaObject* frame_grant,
+        ServiceKernelCallCompletion completion, void* context) {
+    if (!object || object->type != NEVA_OBJECT_SERVICE_PORT
+        || expected_generation == 0 || !fault || !frame_grant
+        || !completion || !context || pager_delivery_queued) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (fail_next_pager_delivery != NEVA_STATUS_OK) {
+        NevaStatus status = fail_next_pager_delivery;
+        fail_next_pager_delivery = NEVA_STATUS_OK;
+        return status;
+    }
+    pager_delivery_queued = 1;
+    queued_pager_fault = *fault;
+    queued_pager_grant = object_acquire(frame_grant);
+    queued_pager_completion = completion;
+    queued_pager_context = context;
+    return NEVA_STATUS_OK;
+}
+
+NevaStatus service_port_cancel_pager_fault(NevaObject* object,
+                                           uint64_t fault_cookie) {
+    if (!object || object->type != NEVA_OBJECT_SERVICE_PORT
+        || fault_cookie == 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (!pager_delivery_queued
+        || queued_pager_fault.fault_cookie != fault_cookie) {
+        return NEVA_STATUS_NOT_FOUND;
+    }
+    ServiceKernelCallCompletion completion = queued_pager_completion;
+    void* context = queued_pager_context;
+    NevaObject* grant = queued_pager_grant;
+    pager_delivery_queued = 0;
+    queued_pager_grant = NULL;
+    queued_pager_completion = NULL;
+    queued_pager_context = NULL;
+    completion(context, NEVA_STATUS_CANCELLED, NULL);
+    object_release(grant);
+    return NEVA_STATUS_OK;
+}
+
+static void complete_pager_delivery(NevaStatus status,
+                                    NevaThread* server) {
+    ServiceKernelCallCompletion completion = queued_pager_completion;
+    void* context = queued_pager_context;
+    NevaObject* grant = queued_pager_grant;
+    pager_delivery_queued = 0;
+    queued_pager_grant = NULL;
+    queued_pager_completion = NULL;
+    queued_pager_context = NULL;
+    completion(context, status, server);
+    object_release(grant);
 }
 
 NevaStatus scheduler_pager_wait_begin(PagerRequestWaiter* waiter) {
@@ -454,17 +523,23 @@ int main(void) {
     mapping = (int64_t)grant->base.vtable->rpc(&grant->base, &map);
     failed += expect(mapping >= (int64_t)USER_MMAP_BASE,
                      "grant remapped for teardown test");
+    failed += expect(frame_grant_revoke(
+                         grant, NULL, NEVA_STATUS_CANCELLED) == NEVA_STATUS_OK
+                     && frame_grant_is_terminal(grant)
+                     && fake_frame_allocated && fake_frame_pins == 1,
+                     "dying mapped owner defers only physical grant teardown");
     frame_grant_unmap_all(&pager_thread);
     failed += expect(address_space.vm.areas.area_count == 0
                      && pager_thread.pager_grant_mapping.object == NULL
-                     && fake_frame_references == 1 && fake_frame_pins == 0,
-                     "process cleanup revokes grant mapping");
+                     && !fake_frame_allocated && fake_frame_references == 0
+                     && fake_frame_pins == 0,
+                     "process cleanup finishes deferred grant revocation");
 
     object_release(&grant->base);
     pager_object_get_info(pager, &pager_info);
     failed += expect(!fake_frame_allocated
                      && pager_info.in_flight_requests == 0,
-                     "last grant release frees its frame");
+                     "last terminal grant release preserves frame baseline");
 
     RequestThreadContext creator = {
         .pager = pager,
@@ -556,6 +631,34 @@ int main(void) {
                      && first_fault_thread.wait.source == first_waiter
                      && second_fault_thread.wait.source == second_waiter,
                      "fault waiters own exact scheduler block records");
+    failed += expect(pager_request_publish(&first) == NEVA_STATUS_OK
+                     && pager_request_publish(&duplicate)
+                            == NEVA_STATUS_ALREADY_EXISTS
+                     && pager_delivery_queued
+                     && queued_pager_grant == &first.grant->base
+                     && queued_pager_fault.magic == NEVA_PAGER_FAULT_MAGIC
+                     && queued_pager_fault.version == NEVA_PAGER_ABI_VERSION
+                     && queued_pager_fault.size == sizeof(queued_pager_fault)
+                     && queued_pager_fault.request == PAGER_REQUEST_PAGE_IN
+                     && queued_pager_fault.access == PAGER_ACCESS_READ
+                     && queued_pager_fault.fault_cookie == first.cookie
+                     && queued_pager_fault.pager_id == pager->pager_id
+                     && queued_pager_fault.pager_generation
+                            == pager->generation
+                     && queued_pager_fault.object_id == object->object_id
+                     && queued_pager_fault.object_generation
+                            == object->generation
+                     && queued_pager_fault.page_index == 0
+                     && queued_pager_fault.frame_handle == 0,
+                     "one request publishes one unbound pager fault record");
+    complete_pager_delivery(NEVA_STATUS_OK, &pager_thread);
+    failed += expect(!pager_delivery_queued
+                     && first.request->delivery_state
+                            == PAGER_DELIVERY_ACKNOWLEDGED
+                     && first_fault_thread.state == THREAD_BLOCKED
+                     && second_fault_thread.state == THREAD_BLOCKED
+                     && scheduler_pins == 2,
+                     "delivery reply acknowledges without waking fault waiters");
     failed += expect(pager_request_waiter_wake(first_waiter)
                          == NEVA_STATUS_INVALID_ARGUMENT
                      && first.request->waiter_count == 2,
@@ -867,6 +970,33 @@ int main(void) {
                          && !fake_frame_allocated,
                          "completion and cancellation race releases one owner");
     }
+
+    PagerRequestSnapshot delivery_failure = { 0 };
+    PagerRequestWaiter* delivery_failure_waiter = NULL;
+    failed += expect(pager_request_begin(
+                         pager, object, 1, PAGER_ACCESS_READ,
+                         &delivery_failure) == NEVA_STATUS_OK
+                     && pager_request_waiter_enqueue_blocked(
+                            &delivery_failure, &first_fault_thread,
+                            &first_fault_space, USER_MMAP_BASE,
+                            PAGER_ACCESS_READ, &delivery_failure_waiter)
+                            == NEVA_STATUS_OK,
+                     "delivery failure request owns one blocked waiter");
+    fail_next_pager_delivery = NEVA_STATUS_PEER_CLOSED;
+    failed += expect(pager_request_publish(&delivery_failure)
+                         == NEVA_STATUS_PEER_CLOSED
+                     && !pager_delivery_queued
+                     && first_fault_thread.state == THREAD_READY
+                     && first_fault_thread.wait.reason == BLOCK_REASON_NONE
+                     && (first_fault_thread.signals.pending & (1U << SIGBUS))
+                     && first_fault_space.vm.lifetime_state == 1
+                     && scheduler_pins == 0
+                     && pager->in_flight_requests == 0
+                     && !fake_frame_allocated,
+                     "delivery failure terminalizes and wakes exactly once");
+    pager_request_snapshot_release(&delivery_failure);
+    failed += expect(pager->requests == NULL,
+                     "delivery failure snapshot releases terminal metadata");
 
     object_release(&object->base);
     object_release(&pager->base);

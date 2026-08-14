@@ -39,4 +39,5 @@ NevaStatus frame_grant_revoke(FrameGrant* grant,
                               struct NevaThread* mapped_thread,
                               NevaStatus terminal_status);
 int frame_grant_is_terminal(FrameGrant* grant);
+uint32_t frame_grant_mapped_process_id(FrameGrant* grant);
 void frame_grant_unmap_all(struct NevaThread* thread);

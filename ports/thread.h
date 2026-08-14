@@ -185,6 +185,7 @@ typedef struct NevaThread {
     void* service_binding;
     uint64_t service_invocation_id;
     neva_handle_t service_borrowed_handles[NEVA_SERVICE_TRANSFER_MAX];
+    neva_handle_t service_durable_handles[NEVA_SERVICE_TRANSFER_MAX];
 } NevaThread;
 
 // Scheduler Contract

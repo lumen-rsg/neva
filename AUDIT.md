@@ -1059,6 +1059,28 @@ Progress:
   and all eight sanitizer-backed fuzz domains pass. Canonical QEMU regression
   remains 63/66/70 checks at 1/4/8 vCPUs, including two consecutive clean
   70-check SMP-8 runs. Syscalls 61-65 still return `NOT_SUPPORTED`.
+- C6h implements the reply-decoupled kernel-to-pager delivery seam. One
+  `pager_request_publish` claim queues one exact `NevaPagerFaultV1` on the
+  Pager's retained service-port generation under the fixed `NEVAPAGE`
+  interface identity. Receive installs a rights-attenuated, nontransferable
+  receiver-local `FrameGrant` handle and patches only that local token into the
+  delivered record. Unlike ordinary borrowed service handles, the grant remains
+  owned by the pager after reply; reply acknowledges delivery but neither
+  completes the cookie nor wakes a fault waiter. Last-waiter cancellation and
+  binding retirement remove queued or dispatched delivery, revoke any exact
+  mapped grant through its pinned owner or dying-thread external-map reaper,
+  terminalize the request, and
+  drain blocked waiters with `SIGBUS`. The receive/cancel handoff publishes the
+  invocation and its handles under the port lock, so an SMP cancellation cannot
+  strand an untracked grant. Focused host coverage proves single publication,
+  exact record identity, durable grant ownership, reply decoupling, and
+  fail-closed delivery failure. The warning-clean build, all 29 host suites, and
+  all eight sanitizer-backed fuzz domains pass. Canonical QEMU regression
+  remains 63/66/70 checks at 1/4/8 vCPUs, including two consecutive clean
+  70-check SMP-8 runs. The production trap path still does not admit a pager VMA
+  or call this delivery seam; object-backed `mmap`, supply/fail syscalls, cache
+  residency, and the EL0 page cache remain open. Syscalls 61-65 still return
+  `NOT_SUPPORTED`.
 
 ## Observed verification baseline
 

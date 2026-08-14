@@ -1,6 +1,6 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C5 closed and C6a-C6g implemented as of
+Status: implementation active; C0-C5 closed and C6a-C6h implemented as of
 2026-08-14; C0-C5 foundation contracts frozen v1 on 2026-08-09 and C6
 pager/VMO contracts frozen v1 on 2026-08-14
 
@@ -641,9 +641,26 @@ warning-clean build, all 29 host suites, and all eight sanitizer-backed fuzz
 domains pass. Canonical QEMU regression remains 63/66/70 checks at 1/4/8 vCPUs,
 including two consecutive clean 70-check SMP-8 runs.
 
-Object-backed file mapping, trap-path fault admission, service delivery,
-pager-death propagation, grant transfer/consumption, supply commit, and the EL0
-page cache remain C6 work. Syscalls 61-65 remain transactionally `NOT_SUPPORTED`.
+C6h implements reply-decoupled kernel-to-pager request delivery. A one-shot
+publication claim queues the exact versioned fault record against the Pager's
+retained service-port generation. The service receives a rights-attenuated,
+nontransferable FrameGrant under a receiver-local handle; that handle survives
+reply because reply acknowledges delivery rather than completing the cookie or
+waking waiters. Queue failure, binding teardown, and last-waiter cancellation
+remove the exact call, revoke through the pinned mapped owner or dying-thread
+external-map reaper, terminalize the request, and drain waiters with `SIGBUS`.
+Receive commits the
+invocation and received-handle ownership under the port lock so cancellation
+cannot strand a handle between dispatch and publication. Focused host coverage
+proves exact single publication, durable grant identity, reply decoupling, and
+delivery-failure teardown. The warning-clean build, all 29 host suites, and all
+eight sanitizer-backed fuzz domains pass. Canonical QEMU regression remains
+63/66/70 checks at 1/4/8 vCPUs, including two consecutive clean 70-check SMP-8
+runs.
+
+Object-backed file mapping, production trap-path fault admission, supply/fail
+consumption, cache residency, executable demand paging, and the EL0 page cache
+remain C6 work. Syscalls 61-65 remain transactionally `NOT_SUPPORTED`.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

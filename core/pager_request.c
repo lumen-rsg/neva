@@ -5,6 +5,7 @@
 #include "frame_grant.h"
 #include "handle.h"
 #include "pager_object.h"
+#include "service_runtime.h"
 #include "thread.h"
 #include "vm.h"
 #include "vm_object.h"
@@ -14,6 +15,11 @@ extern void kfree(void* pointer);
 
 static SpinLock g_pager_cookie_lock = { 0 };
 static uint64_t g_next_pager_cookie = 1;
+
+typedef struct {
+    PagerObject* pager;
+    uint64_t cookie;
+} PagerDeliveryContext;
 
 static uint64_t allocate_cookie(void) {
     uint64_t irq_state = spinlock_acquire_irqsave(&g_pager_cookie_lock);
@@ -329,6 +335,118 @@ void pager_request_snapshot_release(PagerRequestSnapshot* snapshot) {
     release_request(release);
 }
 
+static NevaStatus delivery_terminal_status(NevaStatus status) {
+    if (status == NEVA_STATUS_NO_MEMORY || status == NEVA_STATUS_STALE
+        || status == NEVA_STATUS_CANCELLED) {
+        return status;
+    }
+    if (status == NEVA_STATUS_PEER_CLOSED
+        || status == NEVA_STATUS_PEER_RESTARTED) {
+        return NEVA_STATUS_PEER_CLOSED;
+    }
+    return NEVA_STATUS_IO;
+}
+
+static void drain_terminal_waiters(PagerObject* pager, uint64_t cookie) {
+    for (;;) {
+        PagerRequestWaiter* waiter = NULL;
+        if (pager_request_waiter_take(pager, cookie, &waiter)
+                != NEVA_STATUS_OK) {
+            return;
+        }
+        (void)pager_request_waiter_wake(waiter);
+    }
+}
+
+static void pager_delivery_complete(void* opaque, NevaStatus status,
+                                    NevaThread* server) {
+    PagerDeliveryContext* context = (PagerDeliveryContext*)opaque;
+    if (!context || !context->pager || context->cookie == 0) return;
+    PagerObject* pager = context->pager;
+    uint64_t irq_state = spinlock_acquire_irqsave(&pager->lock);
+    PagerRequestRecord* request = find_cookie_locked(pager, context->cookie);
+    int fail = request && request->state == PAGER_REQUEST_STATE_ACTIVE
+        && request->delivery_state == PAGER_DELIVERY_QUEUED
+        && status != NEVA_STATUS_OK;
+    if (request && request->state == PAGER_REQUEST_STATE_ACTIVE
+        && request->delivery_state == PAGER_DELIVERY_QUEUED
+        && status == NEVA_STATUS_OK) {
+        request->delivery_state = PAGER_DELIVERY_ACKNOWLEDGED;
+    }
+    spinlock_release(&pager->lock);
+    spinlock_irq_restore(irq_state);
+    if (fail) {
+        (void)pager_request_fail(
+            pager, context->cookie, delivery_terminal_status(status), server);
+        drain_terminal_waiters(pager, context->cookie);
+    }
+    object_release(&pager->base);
+    kfree(context);
+}
+
+NevaStatus pager_request_publish(const PagerRequestSnapshot* snapshot) {
+    if (!snapshot || !snapshot->pager || !snapshot->request
+        || !snapshot->grant || snapshot->cookie == 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    PagerDeliveryContext* context = (PagerDeliveryContext*)kmalloc(
+        sizeof(*context));
+    if (!context) {
+        (void)pager_request_fail(snapshot->pager, snapshot->cookie,
+                                 NEVA_STATUS_NO_MEMORY, NULL);
+        drain_terminal_waiters(snapshot->pager, snapshot->cookie);
+        return NEVA_STATUS_NO_MEMORY;
+    }
+    context->pager = (PagerObject*)object_acquire(&snapshot->pager->base);
+    context->cookie = snapshot->cookie;
+
+    NevaPagerFaultV1 fault = { 0 };
+    uint64_t irq_state = spinlock_acquire_irqsave(&snapshot->pager->lock);
+    PagerRequestRecord* request = find_cookie_locked(
+        snapshot->pager, snapshot->cookie);
+    NevaStatus status = NEVA_STATUS_OK;
+    int delivery_claimed = 0;
+    if (request != snapshot->request || request->grant != snapshot->grant
+        || request->state != PAGER_REQUEST_STATE_ACTIVE) {
+        status = NEVA_STATUS_STALE;
+    } else if (request->delivery_state != PAGER_DELIVERY_NONE) {
+        status = NEVA_STATUS_ALREADY_EXISTS;
+    } else {
+        request->delivery_state = PAGER_DELIVERY_QUEUED;
+        delivery_claimed = 1;
+        fault = (NevaPagerFaultV1){
+            .magic = NEVA_PAGER_FAULT_MAGIC,
+            .version = NEVA_PAGER_ABI_VERSION,
+            .size = sizeof(fault),
+            .request = PAGER_REQUEST_PAGE_IN,
+            .access = request->access,
+            .fault_cookie = request->cookie,
+            .pager_id = snapshot->pager->pager_id,
+            .pager_generation = snapshot->pager->generation,
+            .object_id = request->object_id,
+            .object_generation = request->object_generation,
+            .page_index = request->page_index,
+        };
+    }
+    spinlock_release(&snapshot->pager->lock);
+    spinlock_irq_restore(irq_state);
+    if (status == NEVA_STATUS_OK) {
+        status = service_port_enqueue_pager_fault(
+            snapshot->pager->service_port,
+            snapshot->pager->service_port_generation, &fault,
+            &snapshot->grant->base, pager_delivery_complete, context);
+    }
+    if (status != NEVA_STATUS_OK) {
+        if (!delivery_claimed) {
+            object_release(&context->pager->base);
+            kfree(context);
+        } else {
+            pager_delivery_complete(context, status, NULL);
+        }
+    }
+    return status;
+}
+
 static int terminal_status_allowed(NevaStatus status) {
     return status == NEVA_STATUS_IO || status == NEVA_STATUS_PEER_CLOSED
         || status == NEVA_STATUS_STALE || status == NEVA_STATUS_CANCELLED
@@ -341,8 +459,20 @@ static NevaStatus finish_termination(PagerObject* pager,
                                      NevaThread* mapped_thread) {
     uint64_t cookie = request->cookie;
     FrameGrant* grant = request->grant;
+    (void)service_port_cancel_pager_fault(pager->service_port, cookie);
+    NevaThread* retained_mapped_thread = NULL;
+    if (!mapped_thread) {
+        uint32_t mapped_process_id = frame_grant_mapped_process_id(grant);
+        if (mapped_process_id != 0) {
+            retained_mapped_thread = scheduler_find_by_pid(mapped_process_id);
+            mapped_thread = retained_mapped_thread;
+        }
+    }
     NevaStatus status = frame_grant_revoke(
         grant, mapped_thread, terminal_status);
+    if (retained_mapped_thread) {
+        scheduler_thread_release(retained_mapped_thread);
+    }
     int grant_terminal = frame_grant_is_terminal(grant);
     uint64_t pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
     if (find_cookie_locked(pager, cookie) != request

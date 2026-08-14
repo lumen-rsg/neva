@@ -21,6 +21,12 @@ typedef enum {
     PAGER_REQUEST_STATE_TERMINAL,
 } PagerRequestState;
 
+typedef enum {
+    PAGER_DELIVERY_NONE = 0,
+    PAGER_DELIVERY_QUEUED,
+    PAGER_DELIVERY_ACKNOWLEDGED,
+} PagerDeliveryState;
+
 typedef struct PagerRequestRecord {
     struct VmObject* object;
     struct FrameGrant* grant;
@@ -30,6 +36,7 @@ typedef struct PagerRequestRecord {
     uint64_t page_index;
     PagerAccess access;
     PagerRequestState state;
+    PagerDeliveryState delivery_state;
     NevaStatus terminal_status;
     uint32_t snapshot_refs;
     uint32_t waiter_count;
@@ -69,6 +76,7 @@ NevaStatus pager_request_begin(struct PagerObject* pager,
                                PagerAccess access,
                                PagerRequestSnapshot* snapshot);
 void pager_request_snapshot_release(PagerRequestSnapshot* snapshot);
+NevaStatus pager_request_publish(const PagerRequestSnapshot* snapshot);
 NevaStatus pager_request_fail(struct PagerObject* pager,
                               uint64_t cookie,
                               NevaStatus terminal_status,
