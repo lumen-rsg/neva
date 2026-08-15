@@ -39,6 +39,7 @@ typedef enum {
     CONSOLE_RPC_CLEAR_LINE  = 8,  // arg0: 0=cursor-to-EOL, 1=whole-line
     CONSOLE_RPC_PUT_AT      = 9,  // arg0 = char, arg1 = (row << 16) | col
     CONSOLE_RPC_SHOW_CURSOR = 10, // arg0: 1=show, 0=hide
+    CONSOLE_RPC_DUP_READ_EVENT = 11, // returns a read Event capability
 } ConsoleRpc;
 
 // The Console Object

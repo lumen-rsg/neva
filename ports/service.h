@@ -86,6 +86,7 @@ typedef enum {
 typedef enum {
     SERVICE_BINDING_RPC_UNBIND = 1,
     SERVICE_BINDING_RPC_QUERY = 2,
+    SERVICE_BINDING_RPC_REGISTER_PEER_EVENT = 3,
 } ServiceBindingRpc;
 
 typedef enum {

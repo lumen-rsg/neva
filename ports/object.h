@@ -47,6 +47,9 @@ typedef enum {
     NEVA_OBJECT_FRAME_GRANT = NEVA_OBJECT_TYPE_FRAME_GRANT,
     NEVA_OBJECT_JOB_CONTROL = NEVA_OBJECT_TYPE_JOB_CONTROL,
     NEVA_OBJECT_PROCESS_GROUP = NEVA_OBJECT_TYPE_PROCESS_GROUP,
+    NEVA_OBJECT_TTY_CONTROLLER = NEVA_OBJECT_TYPE_TTY_CONTROLLER,
+    NEVA_OBJECT_PTY_MASTER = NEVA_OBJECT_TYPE_PTY_MASTER,
+    NEVA_OBJECT_PTY_SLAVE = NEVA_OBJECT_TYPE_PTY_SLAVE,
 } NevaObjectType;
 
 _Static_assert(NEVA_OBJECT_CREDENTIAL_AUTHORITY == 14,
@@ -66,6 +69,10 @@ _Static_assert(NEVA_OBJECT_VM_OBJECT == 35
 _Static_assert(NEVA_OBJECT_JOB_CONTROL == 38
                && NEVA_OBJECT_PROCESS_GROUP == 39,
                "Item C7 object type allocation changed");
+_Static_assert(NEVA_OBJECT_TTY_CONTROLLER == 40
+               && NEVA_OBJECT_PTY_MASTER == 41
+               && NEVA_OBJECT_PTY_SLAVE == 42,
+               "Item C8 object type allocation changed");
 
 // 1. The universal Neva RPC Message
 typedef struct {

@@ -161,6 +161,9 @@ typedef enum {
 #define NEVA_OBJECT_TYPE_FRAME_GRANT 37U
 #define NEVA_OBJECT_TYPE_JOB_CONTROL 38U
 #define NEVA_OBJECT_TYPE_PROCESS_GROUP 39U
+#define NEVA_OBJECT_TYPE_TTY_CONTROLLER 40U
+#define NEVA_OBJECT_TYPE_PTY_MASTER 41U
+#define NEVA_OBJECT_TYPE_PTY_SLAVE 42U
 
 #define USER_PAGE_SIZE           0x00001000ULL
 #define USER_CODE_BASE           0x00010000ULL
@@ -260,3 +263,7 @@ _Static_assert(NEVA_OBJECT_TYPE_VM_OBJECT == 35U
 _Static_assert(NEVA_OBJECT_TYPE_JOB_CONTROL == 38U
                && NEVA_OBJECT_TYPE_PROCESS_GROUP == 39U,
                "Item C7 object type allocation changed");
+_Static_assert(NEVA_OBJECT_TYPE_TTY_CONTROLLER == 40U
+               && NEVA_OBJECT_TYPE_PTY_MASTER == 41U
+               && NEVA_OBJECT_TYPE_PTY_SLAVE == 42U,
+               "Item C8 object type allocation changed");

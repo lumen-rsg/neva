@@ -1459,6 +1459,15 @@ Progress:
   reproducibility across 106 artifacts, canonical QEMU at 1/4/8 vCPUs with
   80/83/87 checks, two consecutive clean SMP-8 runs, and the injected VM
   rollback matrix at 1/4/8 vCPUs pass. C7 is closed; C8 is next.
+- C8a freezes the version-1 EL0 TTY/PTY boundary before production code. Object
+  types 40-42 identify a controller, PTY master, and PTY slave transported by
+  restart-stable typed ServicePort remotes. The contract fixes bounded queues,
+  canonical/raw editing, echo and control characters, byte/EOF encoding,
+  Event-backed retry, peer retirement, UART IRQ wakeup, PTY master leases,
+  signal-only foreground ProcessGroup delegation, shell job capabilities, and
+  rendered GUI acceptance. Numeric PIDs, session IDs, and group IDs remain
+  metadata rather than authority. Production behavior and verification remain
+  open C8 scope.
 
 ## Observed verification baseline
 

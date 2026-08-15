@@ -3,7 +3,7 @@
 Status: implementation active; C0-C7 closed as of 2026-08-15; C0-C5
 foundation contracts frozen v1 on 2026-08-09, C6 pager/VMO contracts frozen
 v1 on 2026-08-14, and C7 process/job-control contracts frozen v1 on
-2026-08-15
+2026-08-15; C8 TTY/PTY contracts frozen v1 on 2026-08-15
 
 Audit source: `AUDIT.md`, architectural roadmap Item C
 
@@ -14,6 +14,8 @@ Frozen contract source: `docs/architecture/item-c-foundation-contracts.md`
 C6 contract source: `docs/architecture/item-c-pager-vmo-contracts.md`
 
 C7 contract source: `docs/architecture/item-c-process-job-control-contracts.md`
+
+C8 contract source: `docs/architecture/item-c-tty-pty-contracts.md`
 
 ## Goal
 
@@ -133,9 +135,8 @@ summary; if it is less specific than the frozen contract, the frozen contract
 governs. The Pager/VMO wire protocol is frozen in
 `docs/architecture/item-c-pager-vmo-contracts.md`. The C7 process/job-control
 protocol is frozen in
-`docs/architecture/item-c-process-job-control-contracts.md`. TTY/PTY wire
-protocols remain explicitly unfrozen and require a versioned amendment before
-milestone C8 begins production implementation.
+`docs/architecture/item-c-process-job-control-contracts.md`. The C8 TTY/PTY
+protocol is frozen in `docs/architecture/item-c-tty-pty-contracts.md`.
 
 ### 1. User virtual-address layout
 
@@ -1033,6 +1034,11 @@ Verification gate:
   membership set without granting extra signal authority.
 
 ### Milestone C8: EL0 TTY/PTY and shell integration
+
+Status: contract frozen v1 on 2026-08-15; production implementation active.
+The normative ABI, ownership boundary, queue/event semantics, foreground
+authority, teardown rules, and closure matrix are in
+`docs/architecture/item-c-tty-pty-contracts.md`.
 
 Production work:
 

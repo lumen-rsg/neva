@@ -12,6 +12,7 @@
 #include "pager.h"
 #include "job_control.h"
 #include "service.h"
+#include "tty.h"
 
 // ============================================================================
 // RPC Method Numbers (mirrored from kernel port headers)
@@ -28,6 +29,7 @@
 #define CONSOLE_RPC_CLEAR_LINE  8   // arg0: 0=cursor-to-EOL, 1=whole-line
 #define CONSOLE_RPC_PUT_AT      9   // arg0 = char, arg1 = (row << 16) | col
 #define CONSOLE_RPC_SHOW_CURSOR 10  // arg0: 1=show, 0=hide
+#define CONSOLE_RPC_DUP_READ_EVENT 11 // returns a read Event capability
 
 // Navigation key codes (produced by kernel input driver)
 #define NEVA_KEY_UP    0x80
@@ -168,7 +170,7 @@ static inline NevaStatus neva_startup_find(const char* name,
             || record->name_offset > info->string_bytes
             || record->name_length > info->string_bytes - record->name_offset
             || record->object_type == 0
-            || record->object_type > NEVA_OBJECT_TYPE_PROCESS_GROUP) {
+            || record->object_type > NEVA_OBJECT_TYPE_PTY_SLAVE) {
             return NEVA_STATUS_BAD_STATE;
         }
         int match = record->name_length == wanted;
