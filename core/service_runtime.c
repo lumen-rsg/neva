@@ -13,6 +13,7 @@
 #include "pmm.h"
 #include "process_image.h"
 #include "prng.h"
+#include "service_queue.h"
 #include "service_format.h"
 #include "spinlock.h"
 #include "user_access.h"
@@ -43,6 +44,7 @@ typedef enum {
 } ServiceCallState;
 
 typedef struct {
+    uint64_t queue_sequence;
     ServiceCallState state;
     uint8_t asynchronous;
     uint8_t async_slot;
@@ -70,6 +72,9 @@ typedef struct {
     void* kernel_context;
 } ServiceCall;
 
+_Static_assert(offsetof(ServiceCall, queue_sequence) == 0,
+               "service queue selector requires a leading sequence");
+
 struct NevaServicePort {
     NevaObject base;
     SpinLock lock;
@@ -78,6 +83,7 @@ struct NevaServicePort {
     NevaServiceBinding* current_binding;
     uint64_t interface_id;
     uint64_t next_invocation;
+    uint64_t next_queue_sequence;
     uint32_t generation;
     uint32_t flags;
     uint16_t queue_limit;
@@ -1227,6 +1233,7 @@ static uint64_t factory_rpc(NevaObject* object, const NevaMessage* message) {
         port->interface_id = create.interface_id;
         port->generation = 1;
         port->next_invocation = 1;
+        port->next_queue_sequence = 1;
         port->flags = create.flags;
         port->queue_limit = create.queue_limit;
         port->inflight_limit = create.inflight_limit;
@@ -1896,11 +1903,15 @@ NevaStatus service_port_enqueue_pager_fault(
         }
         if (!call) status = NEVA_STATUS_LIMIT_REACHED;
     }
+    if (status == NEVA_STATUS_OK && port->next_queue_sequence == 0) {
+        status = NEVA_STATUS_LIMIT_REACHED;
+    }
     if (status == NEVA_STATUS_OK) {
         object_acquire(&port->base);
         uint64_t invocation = port->next_invocation++;
         if (invocation == 0) invocation = port->next_invocation++;
         *call = (ServiceCall){
+            .queue_sequence = port->next_queue_sequence++,
             .state = SERVICE_CALL_QUEUED,
             .pager_delivery = 1,
             .durable_transfer_mask = frame_delivery ? 1U : 0U,
@@ -2690,11 +2701,15 @@ int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
             status = NEVA_STATUS_LIMIT_REACHED;
         }
     }
+    if (status == NEVA_STATUS_OK && port->next_queue_sequence == 0) {
+        status = NEVA_STATUS_LIMIT_REACHED;
+    }
     if (status == NEVA_STATUS_OK) {
         object_acquire(&port->base); // Queue ownership.
         uint64_t invocation = port->next_invocation++;
         if (invocation == 0) invocation = port->next_invocation++;
         *call = (ServiceCall){
+            .queue_sequence = port->next_queue_sequence++,
             .state = SERVICE_CALL_QUEUED,
             .asynchronous = (uint8_t)asynchronous,
             .async_slot = async_slot,
@@ -2793,13 +2808,10 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
         frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_STALE;
         return 0;
     }
-    ServiceCall* call = NULL;
-    for (uint32_t i = 0; i < port->inflight_limit; i++) {
-        if (port->calls[i].state == SERVICE_CALL_QUEUED) {
-            call = &port->calls[i];
-            break;
-        }
-    }
+    uint32_t queued_index = service_queue_oldest_index(
+        port->calls, sizeof(*port->calls), port->inflight_limit);
+    ServiceCall* call = queued_index == SERVICE_QUEUE_INDEX_NONE
+        ? NULL : &port->calls[queued_index];
     if (!call) {
         spinlock_release(&port->lock);
         spinlock_irq_restore(flags);
@@ -2824,6 +2836,7 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
             ? NEVA_STATUS_WOULD_BLOCK : wait_status);
         return 0;
     }
+    call->queue_sequence = 0;
     call->state = SERVICE_CALL_DISPATCHED;
     call->binding_generation = binding->generation;
     port->queued_calls--;

@@ -66,6 +66,7 @@ kernel_sources = files(
     'core/device_resource.c',
     'core/service_format.c',
     'core/service_runtime.c',
+    'core/service_queue.c',
     'core/handle.c',
     'core/event.c',
     'core/event_state.c',

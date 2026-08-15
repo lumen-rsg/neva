@@ -1351,6 +1351,16 @@ Progress:
   sanitizer-backed fuzz domains pass. Canonical clean-media QEMU regression
   passes 72/75/79 checks at 1/4/8 vCPUs, including two consecutive clean
   79-check SMP-8 runs.
+- A C6u SMP-8 follow-up reproduced an intermittent false writeback `IO`: the
+  stable ServicePort received by reusable array-slot order, so a newer
+  `WRITEBACK` could occupy a lower slot and overtake its matching older `DIRTY`
+  notification. The NevFS provider correctly rejected the unseen generation as
+  `BAD_STATE`, and the batch surfaced `IO` before the delayed page later became
+  durable. Every queued service call now carries a nonzero monotonic admission
+  sequence; receive dispatches the oldest sequence regardless of storage-slot
+  reuse, and exhaustion fails closed before publication. A focused host test
+  reproduces the lower-slot reuse ordering. The full 82-check SMP-8 suite passes
+  ten consecutive stress runs after the fix.
 - C6v closes pager dependency-chain recursion without extending the userspace
   ABI. Kernel-origin pager dispatch stamps the source pager identity on the
   servicing thread. Before a missing target page can create or join a request,
@@ -1431,7 +1441,7 @@ Progress:
 - Two isolated builds produce identical SHA-256 digests for all 106 shipped
   kernel, application, runtime, and filesystem artifacts. Kernel ELF load
   segments are independently checked as RX, R, and RW.
-- All 31 host suites pass. Sanitizer-backed libFuzzer harnesses eight domains for
+- All 32 host suites pass. Sanitizer-backed libFuzzer harnesses eight domains for
   5,000 ELF, DTB, filesystem, init-manifest, boot-bundle, filesystem-service,
   service-format, and network-protocol inputs without a finding.
 - Full QEMU runs pass 75 checks at 1 vCPU, 78 at 4 vCPUs, and 82 at 8 vCPUs,
@@ -1441,7 +1451,8 @@ Progress:
   close-on-exec commit/rollback behavior, C6 typed pager lifecycle, C7a Process
   identity/state queries, VMA ownership and return-handoff behavior, the Item B
   baseline, and SMP stress.
-  Two consecutive full 8-vCPU runs pass on the C7a implementation. The earlier
+  The FIFO-corrected tree passes ten consecutive full 8-vCPU stress runs plus
+  two consecutive final 8-vCPU runs. The earlier
   C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
   passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.

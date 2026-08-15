@@ -323,6 +323,10 @@ may be live. One port may pin at most 32 KiB of payload and all ports together m
 pin at most 256 KiB. Queue slots, payload pages, borrowed handles, and waiter
 references are charged before a call is admitted.
 
+Queued calls dispatch in strict admission order. Reusing a lower internal slot
+cannot let a later call overtake an older call; this ordering also applies to
+kernel-originated pager `DIRTY`, `PAGE_IN`, and `WRITEBACK` deliveries.
+
 An activatable unbound port may queue calls and signal its activation event. A
 nonactivatable unbound port returns `PEER_CLOSED`. Queue exhaustion returns
 `LIMIT_REACHED` without transferring a handle or retaining caller memory.

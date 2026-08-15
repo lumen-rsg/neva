@@ -881,6 +881,13 @@ The warning-clean build, all 30 host suites, and all eight sanitizer-backed fuzz
 domains pass. Canonical clean-media QEMU regression passes 72/75/79 checks at
 1/4/8 vCPUs, including two consecutive clean 79-check SMP-8 runs.
 
+A later SMP-8 follow-up found that reusable ServicePort storage slots could
+dispatch a newer `WRITEBACK` before its older `DIRTY` notification. Queued calls
+now carry a nonzero monotonic admission sequence and receive selects the oldest
+admission independently of slot index. Focused host coverage reproduces the
+lower-slot reuse pattern, and the full 82-check SMP-8 suite passes ten
+consecutive stress runs after the fix.
+
 C6v implements allocation-free dependency-cycle detection over at most
 `NEVA_MAX_THREADS` active pager-service edges. Dispatch records the source pager
 identity on the servicing thread; a missing target page is admitted only when

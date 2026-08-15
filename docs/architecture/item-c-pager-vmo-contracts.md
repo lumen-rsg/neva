@@ -483,6 +483,11 @@ failure restores the exact generation and I/O error for synchronous observation;
 an explicit asynchronous call may retry an errored dirty page. Invalidate remains
 synchronous-only, and any nonzero async deadline is invalid.
 
+Pager notifications use the ServicePort's strict admission FIFO. In particular,
+a `WRITEBACK` admitted after the matching `DIRTY` notification cannot overtake it
+when a lower reusable call-array slot becomes free. The provider therefore sees
+each public dirty generation before any writeback request that names it.
+
 Invalidation is page-aligned and generation-qualified. Clean unused pages may be
 discarded; synchronous invalidate-after-writeback may also remove matching live
 PTEs while preserving their VMAs. Truncate first advances object generation and
