@@ -121,7 +121,7 @@ Every kernel object follows this pattern:
 | SPAWN | 3 | Retired pathname compatibility syscall; returns `NOT_SUPPORTED` |
 | EXIT | 4 | Terminate current thread |
 | GETPID | 5 | Return current process ID |
-| WAIT | 6 | Wait for child process to exit (polling) |
+| WAIT | 6 | Wait for child state (blocking, deadline-aware) |
 | SBRK | 7 | Expand process heap |
 | IPC_CALL | 8 | Send through an endpoint capability (x0=endpoint, x1=method, x2=arg0, x3=arg1, x4=handle) |
 | IPC_RECV | 9 | Receive IPC message (returns: x0=from_pid, x1-x3=msg, x4=handle) |
@@ -133,7 +133,7 @@ Every kernel object follows this pattern:
 | SIGRETURN | 15 | Return from signal handler (restores saved trap frame) |
 | KILL | 16 | Send signal to process (x0=pid, x1=sig) |
 | FORK | 17 | Fork process (copy-on-write private mappings) |
-| EXEC | 18 | Replace process image |
+| EXEC | 18 | Replace from a PagerFile VMO; verified BootBundle File is the bootstrap exception |
 | IPC_ASYNC_CALL | 19 | Non-blocking send through an endpoint capability (returns slot_id 0-3) |
 | IPC_WAIT | 20 | Wait for async IPC reply (x0=slot or -1) |
 | REVOKE | 21 | Revoke capability (x0=handle, x1=target_pid, 0=all) |
@@ -167,7 +167,10 @@ handles. Kernel global handles are 1=early console and 2=System. Initd receives 
 explicit eight-capability bootstrap page and no VFS. The kernel retains only one
 owner-bound exact `named` bootstrap slot; service inventory and discovery policy
 live in supervised EL0 `named`. Filesystem access uses explicit namespace and
-remote-file capabilities supplied by the manifest or session manager.
+remote-file capabilities supplied by the manifest or session manager. Ordinary
+execution obtains an executable VMO from PagerFile method 2; EL1 maps immutable
+segments on demand and privately initializes writable data. PagerFile method 3
+and ServicePort method 5 are reserved retired eager-snapshot slots.
 
 IPC call syscalls accept only typed endpoint capabilities with write rights; raw
 PIDs are return metadata, not ambient send authority. IPC rendezvous, reply, wait,
@@ -270,7 +273,7 @@ per-interface, defined as typed enums in port headers. Userspace mirrors these a
 | File | `FileRpc` | `ports/vfs.h` | `READ`=1, `WRITE`=2, `CLOSE`=3, `SIZE`=4, `SEEK`=5, `STAT`=6, `CHMOD`=7, `CHOWN`=8 |
 | Block | `BlockRpc` | `ports/block.h` | `READ`=1, `WRITE`=2, `GET_SIZE`=3 |
 | Net | `NetRpc` | `ports/net.h` | `SEND`=1, `RECV`=2, `GET_MAC`=3, `GET_STATUS`=4 |
-| System | `SystemRpc` | `ports/system.h` | `GET_CPU_ID`=1, `UPTIME`=2, `PROC_LIST`=3, `MEM_INFO`=4, `KBD_DEBUG`=5, `RANDOM`=6 |
+| System | `SystemRpc` | `ports/system.h` | Core queries=1-6, counter queries=7-8, Item C diagnostics=9 |
 
 ### Error Handling
 

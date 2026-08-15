@@ -1,8 +1,8 @@
 # Item C Pager and Memory-Object Contracts
 
-Status: frozen v1, append-only C6x extension, 2026-08-15
+Status: frozen v1, append-only C6x/C9 extension, 2026-08-15
 
-Applies to: milestone C6 in
+Applies to: milestones C6 and C9 in
 `docs/plans/item-c-vm-process-primitives.md`
 
 Dependencies: Item C foundation contract v1 and Item B filesystem/pager-entry
@@ -24,8 +24,9 @@ metadata, or call a kernel VFS.
 
 The Item B `PagerFile` is the authority-bearing entry. Its stable filesystem,
 object, and generation values seed a pager-backed `VmObject`; a pathname never
-becomes VMO identity. The eager executable snapshot remains valid migration
-machinery and is not a page cache.
+becomes VMO identity. C9 retires the eager executable-snapshot bridge for
+ordinary runtime execution. Verified BootBundle `File` objects remain the one
+bounded bootstrap compatibility exception.
 
 ## Canonical ABI
 
@@ -660,6 +661,35 @@ provider-visible counters. The full warning-clean build, host and fuzz suites,
 reproducibility comparison, and 1/4/8-vCPU QEMU matrix including two consecutive
 clean SMP-8 runs are the closure gate recorded in `AUDIT.md`.
 
-This closure does not claim later process-manager/group, session, TTY/PTY, or
-final eager-executable-snapshot retirement work. Those remain C7 and later Item
-C milestones.
+This C6 closure did not claim the later process-manager/group, session, TTY/PTY,
+or executable-handoff work. C7-C9 now close those milestones under their own
+acceptance evidence in `AUDIT.md`.
+
+## C9 executable-VMO and observability extension
+
+Normal-runtime `SYS_EXEC` accepts an execute-map-authorized, pager-backed,
+executable `VmObject`. EL0 maps and touches only the first metadata page and
+file-backed writable initializer pages before entering EL1. Shipped application
+ELFs are linked with 4 KiB-congruent `PT_LOAD` offsets and virtual addresses.
+EL1 validates all headers from that bounded metadata page, rejects overlapping,
+noncongruent, out-of-object, non-W^X, or generation-changing images, publishes
+immutable segments as private `VM_AREA_VM_OBJECT` mappings, and privately copies
+only writable initializer bytes. Writable BSS remains first-touch private.
+Failure removes every VMA, mapping, backing reference, frame, and quota charge
+before returning to the old image. A successful replacement retains the
+existing atomic exec/CLOEXEC commit point.
+
+PagerFile method 3 and ServicePort method 5 are reserved numeric holes. No
+runtime implementation mints an eager executable snapshot. The fixed verified
+BootBundle `File` path remains eager because it is needed before the supervised
+filesystem pager graph exists; it is not available through ordinary PagerFile
+or ServicePort APIs.
+
+`SYSTEM_RPC_ITEM_C_DIAGNOSTICS` returns only the versioned, fixed-size
+`NevaItemCDiagnosticsV1` record. It exposes saturating minor/COW/pager fault,
+live resident/committed-page, quota-rejection, pager cache/writeback, and event
+wake-reason counters without virtual, physical, kernel, object, process, or
+thread addresses. PTY master method 9 and slave method 10 separately expose
+packed cumulative input/output queue-rejection counts. Counter
+reads are observational and confer no mutation or inspection authority over
+the underlying objects.

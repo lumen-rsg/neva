@@ -196,5 +196,5 @@ the PTY output changes the compositor buffer and the surface is committed.
 The release evidence recorded in `AUDIT.md` includes the warning-clean build,
 host and sanitizer suites, reproducibility, QEMU 1/4/8-vCPU matrices with two
 clean SMP-8 runs, the B7 GUI/device consumer, and the affected VM rollback
-matrix. Item C remains open only for the C9 integration and audit-closure
-milestone.
+matrix. C9 subsequently completed integration and audit closure; its release
+evidence is recorded in `AUDIT.md`.

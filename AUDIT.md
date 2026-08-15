@@ -789,11 +789,13 @@ Progress:
   migrated libneva/shell code resolves startup handles by name rather than fixed
   slots. Provisiond verifies the account store through its writable `/etc` view;
   shell canonical reads use its remote `fs.root`.
-  NevFS `PagerFile` method 3 now reads the already-selected executable in EL0 and
-  asks its administrative service port to seal an immutable eager snapshot. A
+  At the B6 migration point, NevFS `PagerFile` method 3 read the already-selected
+  executable in EL0 and asked its administrative service port to seal an
+  immutable eager snapshot. A
   consumer executes the real `/bin/true` snapshot through capability-only
   `SYS_EXEC`; method 2 remains the explicit C6 `NOT_SUPPORTED` boundary. No EL1
-  pathname or VFS lookup participates in that handoff.
+  pathname or VFS lookup participated in that handoff. C9 later retired this
+  bridge, reserved method 3, and moved ordinary execution to method-2 VMOs.
   The immutable startup-capability page is reconstructed explicitly across
   fork and exec with refreshed process, generation, and nonce metadata, so
   sandboxed descendants retain named discovery without ambient fallback. The
@@ -1493,8 +1495,55 @@ Progress:
   object type, attenuated signal authority, and stale group generations, and
   cover line editing, raw mode, EOF, echo, window round-trip, queue saturation,
   explicit hangup, lease expiry, ttyd death/rebind, and foreground restoration.
-  Item C remains open only for C9 integration, performance, and final audit
-  closure.
+  C8 is closed; C9 supplies the final Item C integration and audit gate.
+- [x] C9 closes Item C integration, performance, observability, and superseded
+  compatibility paths. All shipped EL0 images now use page-congruent 4 KiB
+  `PT_LOAD` layout. Ordinary execution resolves a PagerFile VMO in EL0,
+  prefaults only its bounded metadata and writable initializer pages, and asks
+  EL1 to publish immutable segments as pager-backed VMAs. Writable initial data
+  is private, BSS is first-touch, generation changes fail closed, and every
+  failed loader transaction removes its areas, mappings, frames, backing
+  references, and quota charges before the old image resumes. Verified
+  BootBundle `File` loading remains the fixed pre-pager bootstrap exception.
+
+  PagerFile method 3 and ServicePort method 5 are now reserved ABI holes; fsd's
+  whole-executable buffer and the EL1 executable-snapshot implementation are
+  removed. The shell and production filesystem probe execute the real
+  `/bin/true` VMO and cross instruction-page boundaries through EL0 pager
+  supply. Libneva console input now waits on the PL011 read Event instead of
+  sleeping and polling. Earlier C3/C4/C8 gates already removed eager fork,
+  polling child wait, and terminal polling from their production paths.
+
+  `SYSTEM_RPC_ITEM_C_DIAGNOSTICS` exposes the fixed 152-byte
+  `NevaItemCDiagnosticsV1` record: minor/COW/pager faults, live resident and
+  committed-private pages, quota rejects, pager hit/miss/eviction and
+  writeback outcomes, and event wake reasons. The record contains no pointer,
+  address, PID, thread, or object identity. PTY master method 9 and slave method
+  10 expose packed cumulative input/output backpressure rejection counters.
+  Host ABI assertions freeze every new numeric value and layout.
+
+  The `c9bench` shell probe validates live counter deltas and records a
+  QEMU-relative regression baseline. The final measured tick coordinates were:
+
+  | vCPU | touch 8p | copy 8p | COW | event x32 | pager miss | pager hit | TTY 32 B |
+  | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | 1 | 24,951 | 12,154 | 526,386 | 9,981 | 146,752 | 25,635 | 699,674 |
+  | 4 | 11,714 | 13,096 | 798,649 | 90,756 | 221,729 | 9,378 | 2,288,258 |
+  | 8 | 27,691 | 17,391 | 1,484,052 | 138,522 | 1,317,703 | 10,726 | 6,090,670 |
+
+  These are QEMU Cortex-A72/TCG regression coordinates with uncontrolled host
+  placement, not hardware performance claims. The miss/hit columns time a
+  real PagerFile tail-page round trip followed by a resident-cache fault; live
+  diagnostic deltas distinguish those paths. Eviction policy remains
+  independently exercised by the C6x two-page-cache probe.
+
+  Closure evidence is the warning-clean build plus no-op rebuild, all 32 host
+  suites, eight sanitizer-backed fuzz domains, 107-artifact reproducibility,
+  full QEMU runs with 92/95/99 checks at 1/4/8 vCPUs, and two consecutive clean
+  final 99-check SMP-8 runs. The exact-accounting injected VM matrix passes
+  87/90/94 checks at 1/4/8 vCPUs. Fault-access, structured-panic, and all three
+  corrupt-media fail-closed tests pass. Every QEMU run uses private temporary
+  media. Item C is complete.
 
 ## Observed verification baseline
 
@@ -1507,7 +1556,7 @@ Progress:
 - All 32 host suites pass. Sanitizer-backed libFuzzer harnesses eight domains for
   5,000 ELF, DTB, filesystem, init-manifest, boot-bundle, filesystem-service,
   service-format, and network-protocol inputs without a finding.
-- Full QEMU runs pass 91 checks at 1 vCPU, 94 at 4 vCPUs, and 98 at 8 vCPUs,
+- Full QEMU runs pass 92 checks at 1 vCPU, 95 at 4 vCPUs, and 99 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
   hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
@@ -1517,7 +1566,7 @@ Progress:
   capability-backed shell job control, capability-qualified background job
   signals, foreground restoration, VMA ownership
   and return-handoff behavior, the Item B baseline, and SMP stress. The current
-  C8 tree passes two consecutive final full 98-check SMP-8 runs. The earlier
+  C9 tree passes two consecutive final full 99-check SMP-8 runs. The earlier
   FIFO-corrected tree passed ten consecutive full 8-vCPU stress runs, and the
   earlier C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately

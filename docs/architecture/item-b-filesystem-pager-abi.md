@@ -167,12 +167,13 @@ A `FileDescription` is generation-specific and becomes `PEER_CLOSED` after
 provider death. It is never rebound to a replacement service. A `RemoteFile` may
 be reconstructed only under the mount-provider restart rules below.
 
-### Eager exec syscall boundary
+### Pager-backed exec syscall boundary
 
 `SYS_EXEC` register `x0` is an opaque executable handle, not a user pointer or
-pathname. EL1 pins a typed `File` carrying `READ | RPC | EXECUTE | EXECUTE_MAP`,
-copies the argument buffer, eagerly reads that already-selected object, and
-prepares the entire replacement address space before its existing atomic commit.
+pathname. Ordinary runtime callers pass a pager-backed executable `VmObject`
+carrying `READ | RPC | EXECUTE_MAP`. EL0 prefaults its bounded ELF metadata and
+writable initializer pages; EL1 maps immutable segments from the VMO and
+privately initializes writable data before its existing atomic commit.
 An invalid token, wrong object family, attenuated right, unreadable argument
 buffer, malformed ELF, or allocation failure leaves the running image and its
 close-on-exec set unchanged. Successful commit applies close-on-exec normally.
@@ -180,11 +181,11 @@ close-on-exec set unchanged. Successful commit applies close-on-exec normally.
 `neva_exec_path_compat` remains source compatibility for non-production test
 applications, but B9 removed its global VFS authority source and both kernel
 pathname-spawn syscalls. Production consumers ask the remote file for its
-`PagerFile`, then request method 3, `CREATE_EXECUTABLE_SNAPSHOT`. The EL0 provider
-reads the already-selected stable file identity and, using its administrative
-service-port capability, seals those bytes into an immutable execute-authorized
-local `File`. `SYS_EXEC` consumes that snapshot without a pathname or EL1 VFS
-call. This eager bridge is bounded migration machinery, not a C6 page cache.
+`PagerFile`, then request method 2, `CREATE_VM_OBJECT`. `SYS_EXEC` consumes that
+object without a pathname, whole-file buffer, or EL1 VFS call. PagerFile method
+3 and ServicePort method 5 remain reserved append-only ABI holes. Only verified
+BootBundle `File` objects use the eager loader during fixed bootstrap before the
+pager graph exists.
 
 ### MountProvider and PagerFile
 
@@ -198,7 +199,7 @@ call. This eager bridge is bounded migration machinery, not a C6 page cache.
 | provider 6 | prepare unmount | `ADMIN` |
 | pager 1 | query stable file/pager identity | `INSPECT` |
 | pager 2 | create C6 `VmObject` | `EXECUTE_MAP` and requested protection |
-| pager 3 | create immutable eager executable snapshot | `EXECUTE_MAP` |
+| pager 3 | reserved; eager executable snapshot retired | none |
 | pager 4 | query bounded C6 cache policy and counters | `INSPECT` |
 
 `CREATE_VM_OBJECT` uses the frozen C6 Pager/VMO protocol. It never invokes the
@@ -445,8 +446,8 @@ mutation, and mount replacement, then repeats the account read/write boundary
 after vfsd restart and completes an auth login request through that restarted
 path. The closing gate additionally creates and removes state-grant data, proves
 cross-unit private-temp and ambient-catalog denial, verifies provisiond's
-account-only cutover, and executes a real remote PagerFile snapshot through
-capability-only `SYS_EXEC`.
+account-only cutover, and executes a real remote PagerFile VMO through
+capability-only `SYS_EXEC`. The historical B6 snapshot bridge is retired by C9.
 
 ## B0 performance baseline contract
 

@@ -1075,18 +1075,20 @@ Completed verification gate:
 
 ### Milestone C9: Integration, performance, and audit closure
 
-1. Remove superseded eager-fork, polling-wait, console polling, and
+Status: complete, 2026-08-15. Direct evidence is recorded in `AUDIT.md`.
+
+1. [x] Remove superseded eager-fork, polling-wait, console polling, and
    whole-executable-buffer paths only after their replacements pass. The C1 SHM
    bump allocator has already been removed after its common-allocator gates passed.
-2. Update `AGENTS.md`, syscall tables, public headers, and architecture ledgers to
+2. [x] Update `AGENTS.md`, syscall tables, public headers, and architecture ledgers to
    describe the implemented contracts, not planned behavior.
-3. Add counters for minor/COW/pager faults, resident/committed pages, quota rejects,
+3. [x] Add counters for minor/COW/pager faults, resident/committed pages, quota rejects,
    page-cache hit/miss/eviction/writeback, event wake reasons, and TTY queue drops.
    Expose counters without kernel or physical addresses.
-4. Benchmark eager versus COW fork, anonymous first-touch, cache hit/miss, pager
+4. [x] Benchmark eager versus COW fork, anonymous first-touch, cache hit/miss, pager
    round trips, wait/event wake latency, and TTY throughput. Record QEMU-relative
    results separately from any hardware claim.
-5. Run the full release gate below. Mark Item C complete in `AUDIT.md` only after
+5. [x] Run the full release gate below. Mark Item C complete in `AUDIT.md` only after
    every acceptance criterion has direct evidence.
 
 ## Cross-cutting failure and teardown rules

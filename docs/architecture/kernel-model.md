@@ -82,8 +82,8 @@ executable capability.
 
 The accepted narrow EL1 exceptions are the early PL011 console; the exact
 owner-bound `named` bootstrap slot; typed capability, IPC, VM, IRQ, MMIO, DMA,
-and device-reset enforcement; immutable executable-snapshot sealing and ELF
-image validation; and bounded system observability required to enforce those
+and device-reset enforcement; ELF/VMO image validation; and bounded system
+observability required to enforce those
 boundaries. Filesystem parsing, path and mount policy, service inventory, block
 queue policy, device protocols, and session/authentication policy do not execute
 in EL1. Item C C6 now has reply-decoupled kernel-to-pager fault delivery,
@@ -94,8 +94,9 @@ maintenance before publishing an RX leaf. The bounded EL0 filesystem page cache
 uses stable filesystem/object/generation/page identity, canonical VMO reuse, and
 a deterministic clean FIFO policy under a dedicated quota. Dirty or kernel-busy
 entries are not discarded, and kernel/EL0 counters make hits, misses,
-invalidations, and policy decisions observable. Eager executable snapshots remain
-only as the capability-native exec handoff during later loader migration.
+invalidations, and policy decisions observable. C9 maps ordinary executable
+images from PagerFile VMOs; only fixed verified BootBundle files use eager
+loading before supervised pager services exist.
 
 Item C C8 adds no line discipline or foreground-job policy to EL1. The kernel
 only exposes typed terminal remotes, PL011 receive Events, binding-retirement
