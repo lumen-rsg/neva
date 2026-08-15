@@ -220,11 +220,6 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
                 break;
             }
-            if ((report_bits & (WAIT_REPORT_STOPPED | WAIT_REPORT_CONTINUED)) != 0) {
-                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
-                break;
-            }
-
             int blocked = 0;
             NevaStatus status = scheduler_wait_child(
                 current, (uint32_t)selector_value, options, deadline_ns,
@@ -234,12 +229,44 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
-        case SYS_WAIT_CAPABILITY:
-            // C7a reserves the capability-selected blocking ABI. Process and
-            // ProcessGroup report queues arrive with the later state-machine
-            // slice; no PID fallback or partial wait is permitted here.
-            frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+        case SYS_WAIT_CAPABILITY: {
+            uint64_t selector_value = frame->x[0];
+            uint64_t options_value = frame->x[1];
+            uint32_t options = (uint32_t)options_value;
+            uint32_t report_bits = options & (WAIT_REPORT_EXITED
+                                               | WAIT_REPORT_STOPPED
+                                               | WAIT_REPORT_CONTINUED);
+            if (selector_value == 0 || selector_value > UINT32_MAX
+                || options_value > UINT32_MAX || report_bits == 0
+                || (options & ~WAIT_OPTIONS_MASK) != 0) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+                break;
+            }
+            NevaThread* current = scheduler_current_thread();
+            NevaObject* selector = process_handle_acquire(
+                current, (uint32_t)selector_value, HANDLE_RIGHT_INSPECT, NULL);
+            if (!selector) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+                break;
+            }
+            uint32_t selector_type = 0;
+            uint64_t selector_id = 0;
+            uint32_t selector_generation = 0;
+            NevaStatus status = service_wait_selector_identity(
+                selector, &selector_type, &selector_id, &selector_generation);
+            object_release(selector);
+            if (status != NEVA_STATUS_OK) {
+                frame->x[0] = (uint64_t)(int64_t)status;
+                break;
+            }
+            int blocked = 0;
+            status = scheduler_wait_child_capability(
+                current, selector_type, selector_id, selector_generation,
+                options, frame->x[2], frame, &blocked);
+            if (blocked) return scheduler_switch((uint64_t)frame);
+            frame->x[0] = (uint64_t)(int64_t)status;
             break;
+        }
 
         case SYS_SBRK: {
             frame->x[0] = sys_vm_sbrk(scheduler_current_thread(),
@@ -720,7 +747,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
-            if (sig == SIGKILL) {
+            if (sig == SIGKILL || sig == SIGSTOP) {
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
@@ -901,6 +928,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
+                child->intrinsic_process_handle = parent->intrinsic_process_handle;
 
                 // Initialize SHM mapping tracking (fork does not inherit SHM mappings)
                 for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
@@ -928,6 +956,18 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 for (int gi = 0; gi < parent->ngroups && gi < 16; gi++)
                     child->groups[gi] = parent->groups[gi];
 
+                neva_handle_t child_process_handle = NEVA_INVALID_HANDLE;
+                NevaStatus fork_status = service_process_prepare_fork(
+                    parent, child, &child_process_handle);
+                if (fork_status != NEVA_STATUS_OK) {
+                    process_handle_release_all(child);
+                    destroy_process_address_space(child_as);
+                    kfree(child);
+                    kfree(child_kstack);
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
+
                 // Track process-owned allocations for cleanup on exit
                 child->owned_allocs = NULL;  // Zeroed by kmalloc, but be explicit
                 extern void kmalloc_track(void* ptr, NevaThread* owner);
@@ -936,6 +976,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
                 // Add child to scheduler
                 if (scheduler_add_thread(child) < 0) {
+                    service_process_abort_fork(
+                        parent, child, child_process_handle);
                     process_handle_release_all(child);
                     destroy_process_address_space(child_as);
                     extern void kfree_thread_owned(NevaThread* owner);
@@ -946,6 +988,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
                 // Return child PID to parent
                 frame->x[0] = (uint64_t)child->id;
+                frame->x[1] = child_process_handle;
                 break;
         }
 
@@ -2183,6 +2226,11 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             int sig = signal_check_pending(current);
             if (sig > 0) {
                 // If default action and no handler, kill
+                if (current->signals.handlers[sig] == SIG_DFL
+                    && (sig == SIGCHLD || sig == SIGCONT)) {
+                    current->signals.pending &= ~(1U << sig);
+                    return (uint64_t)frame;
+                }
                 if (current->signals.handlers[sig] == SIG_DFL) {
                     LOG_INFO_U("Signal ", sig);
                     LOG_INFO0(" (default) — terminating\n");

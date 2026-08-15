@@ -458,12 +458,28 @@ void main(int argc, char* argv[]) {
     if (warmup == 0) warm_allocator();
     if (warmup < 0 || sys_wait((uint32_t)warmup) != 0) fail("warmup");
 
+    int64_t fork_barrier_result = sys_event_create(0, 1);
+    if (fork_barrier_result <= 0 || fork_barrier_result > UINT32_MAX) {
+        fail("fork barrier");
+    }
+    uint32_t fork_barrier = (uint32_t)fork_barrier_result;
     uint64_t baseline[4] = { 0, 0, 0, 0 };
     if (read_memory_info(baseline) < 0) fail("baseline");
     int64_t child = sys_fork();
-    if (child == 0) run_failure_matrix();
+    if (child == 0) {
+        if (sys_event_wait(fork_barrier, NEVA_DEADLINE_INFINITE, 0)
+                != NEVA_STATUS_OK) {
+            fail("fork barrier wait");
+        }
+        run_failure_matrix();
+    }
+    if (child > 0
+        && sys_event_signal(fork_barrier, 1) != NEVA_STATUS_OK) {
+        fail("fork barrier signal");
+    }
     if (child < 0 || sys_wait((uint32_t)child) != 0) fail("child");
     if (!memory_unchanged(baseline)) fail("exit accounting");
+    if (sys_handle_close(fork_barrier) != 0) fail("fork barrier cleanup");
 
     neva_println("VM_FAILURE_TEST: PASS");
     sys_exit(0);

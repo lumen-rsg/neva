@@ -2,6 +2,7 @@
 #include "mmu.h"
 #include "object.h"
 #include "handle.h"
+#include "job_control.h"
 #include "signal.h"
 #include "shm.h"
 #include <stdint.h>
@@ -11,6 +12,7 @@ typedef enum {
     THREAD_READY,    // Runnable, waiting for CPU time
     THREAD_RUNNING,  // Currently executing
     THREAD_BLOCKED,  // Waiting for an event (future: I/O, sleep)
+    THREAD_STOPPED,  // Job-control stop; wait source remains authoritative
     THREAD_DYING,    // Remote death requested; owning CPU must stop it
     THREAD_ZOMBIE,   // Stopped; exit status retained for parent wait
     THREAD_REAPABLE, // Parent collected status or process is orphaned
@@ -90,7 +92,19 @@ typedef struct {
     uint64_t deadline_ns;
     uint32_t child_selector;
     uint32_t child_options;
+    uint32_t child_selector_type;
+    uint32_t child_selector_generation;
+    uint64_t child_selector_id;
 } SchedulerWaitRecord;
+
+typedef struct {
+    uint64_t order;
+    uint64_t sequence;
+    uint32_t process_generation;
+    uint32_t kind;
+    int32_t status;
+    uint32_t reserved;
+} ChildStateReport;
 
 // A Thread is a NevaObject!
 typedef struct NevaThread {
@@ -178,15 +192,24 @@ typedef struct NevaThread {
     uint8_t  resources_released;
     uint8_t  reap_requested;
     uint64_t wait_sequence;
+    ThreadState stop_resume_state;
+    uint8_t child_report_head;
+    uint8_t child_report_count;
+    ChildStateReport child_reports[NEVA_PROCESS_REPORT_MAX];
 
     // Capability-native lifecycle ownership. These are kernel-held object
     // references, never user-visible pointers or ambient PID authority.
     struct NevaProcessObject* service_process;
+    uint32_t service_process_id;
+    uint32_t service_process_generation;
+    uint64_t service_process_group_id;
+    uint32_t service_process_group_generation;
     struct NevaServiceDomain* service_domain;
     void* service_binding;
     uint64_t service_invocation_id;
     // Nonzero only while dispatching a kernel-origin pager service call.
     uint64_t service_pager_id;
+    neva_handle_t intrinsic_process_handle;
     neva_handle_t service_borrowed_handles[NEVA_SERVICE_TRANSFER_MAX];
     neva_handle_t service_durable_handles[NEVA_SERVICE_TRANSFER_MAX];
 } NevaThread;
@@ -232,11 +255,18 @@ NevaThread* scheduler_get_thread(int idx);
 int scheduler_request_kill(uint32_t pid, int exit_code);
 int scheduler_resume_thread(uint32_t pid);
 int scheduler_signal_thread(NevaThread* thread, int signal_number);
+NevaStatus scheduler_signal_process_group(NevaThread* const* members,
+                                          uint32_t member_count,
+                                          int signal_number);
 
 // Blocking syscalls prepare their saved TrapFrame before switching away.
 NevaStatus scheduler_wait_child(NevaThread* parent, uint32_t child_selector,
                                 uint32_t options, uint64_t deadline_ns,
                                 TrapFrame* frame, int* blocked_out);
+NevaStatus scheduler_wait_child_capability(
+    NevaThread* parent, uint32_t selector_type, uint64_t selector_id,
+    uint32_t selector_generation, uint32_t options, uint64_t deadline_ns,
+    TrapFrame* frame, int* blocked_out);
 void scheduler_sleep_current(NevaThread* thread, uint64_t milliseconds);
 
 // Per-CPU timer tick — check system-wide monotonic sleep deadlines.

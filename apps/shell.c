@@ -7,6 +7,7 @@
 //
 
 #include "libneva.h"
+#include "libsilt/libsilt.h"
 #include "filesystem_service.h"
 #include "named.h"
 
@@ -87,6 +88,15 @@ static int shell_check_user_catalog(void) {
         neva_putc('\n');
     }
     return valid ? 0 : -1;
+}
+
+static int shell_check_session_manager(void) {
+    int process_group = getpgrp();
+    int session = getsid(0);
+    return process_group > 0 && getpgid(0) == process_group && session > 0
+        && setpgid(0, process_group) == NEVA_STATUS_OK
+        && setsid() == NEVA_STATUS_ACCESS_DENIED
+        && killpg(process_group, SIGCONT) == NEVA_STATUS_OK ? 0 : -1;
 }
 
 static uint32_t shell_resolve(uint32_t root, const char* path,
@@ -178,18 +188,85 @@ static int shell_exec(uint32_t root, const char* name,
     return result;
 }
 
-void main(void) {
+static int shell_test_fork_exec(void) {
+    NevaStartupHandleV1 self_record;
+    NevaStartupHandleV1 executable_record;
+    NevaProcessJobInfoV1 self_info;
+    NevaProcessJobInfoV1 child_before;
+    NevaProcessJobInfoV1 child_after;
+    if (neva_startup_find("process", &self_record) != NEVA_STATUS_OK) return -1;
+    if (neva_startup_find("self.exec", &executable_record) != NEVA_STATUS_OK) {
+        return -1;
+    }
+    if (executable_record.object_type != NEVA_OBJECT_TYPE_FILE) return -1;
+    if ((NevaStatus)(int64_t)sys_rpc(
+            self_record.handle, PROCESS_RPC_QUERY_JOB_CONTROL,
+            (uint64_t)(uintptr_t)&self_info, sizeof(self_info))
+            != NEVA_STATUS_OK) return -1;
+    NevaForkResult fork_result = sys_fork_capability();
+    if (fork_result.child_pid == 0) {
+        static const char arguments[] = "shell c7-exec-probe";
+        sys_exec_handle(
+            executable_record.handle, arguments, sizeof(arguments) - 1U);
+        sys_exit(127);
+    }
+    if (fork_result.child_pid < 0 || !fork_result.child_process_handle) {
+        return -1;
+    }
+    int inherited = (NevaStatus)(int64_t)sys_rpc(
+            fork_result.child_process_handle, PROCESS_RPC_QUERY_JOB_CONTROL,
+            (uint64_t)(uintptr_t)&child_before, sizeof(child_before))
+            == NEVA_STATUS_OK
+        && child_before.job_control_id == self_info.job_control_id
+        && child_before.session_id == self_info.session_id
+        && child_before.process_group_id == self_info.process_group_id
+        && child_before.process_group_generation
+               == self_info.process_group_generation;
+    NevaWaitResult waited = sys_wait_capability(
+        fork_result.child_process_handle, WAIT_REPORT_EXITED,
+        NEVA_DEADLINE_INFINITE);
+    int preserved = inherited && waited.status == NEVA_STATUS_OK
+        && waited.exit_status == 0
+        && (NevaStatus)(int64_t)sys_rpc(
+               fork_result.child_process_handle,
+               PROCESS_RPC_QUERY_JOB_CONTROL,
+               (uint64_t)(uintptr_t)&child_after, sizeof(child_after))
+               == NEVA_STATUS_OK
+        && child_after.state == NEVA_PROCESS_EXITED
+        && child_after.job_control_id == child_before.job_control_id
+        && child_after.session_id == child_before.session_id
+        && child_after.process_group_id == child_before.process_group_id
+        && child_after.process_group_generation
+               == child_before.process_group_generation;
+    (void)sys_handle_close(fork_result.child_process_handle);
+    return preserved ? 0 : -1;
+}
+
+void main(int argc, char* argv[]) {
+    if (argc == 2 && strcmp(argv[1], "c7-exec-probe") == 0) {
+        sys_exit(0);
+    }
     NevaStartupHandleV1 root_record;
     NevaStartupHandleV1 system_record;
     uint32_t root = neva_startup_find("fs.root", &root_record) == NEVA_STATUS_OK
         ? root_record.handle : NEVA_INVALID_HANDLE;
     uint32_t system = neva_startup_find("system", &system_record)
             == NEVA_STATUS_OK ? system_record.handle : NEVA_INVALID_HANDLE;
-
     if (shell_check_user_catalog() < 0) {
         neva_println("B8_USER_CATALOG: FAIL");
         sys_exit(1);
     }
+    if (shell_check_session_manager() < 0) {
+        neva_println("C7_LIBSILT_MANAGER: FAIL");
+        sys_exit(1);
+    }
+    neva_println("C7_LIBSILT_MANAGER: scoped POSIX subset PASS");
+    int fork_exec_status = shell_test_fork_exec();
+    if (fork_exec_status < 0) {
+        neva_println("C7_FORK_EXEC: FAIL");
+        sys_exit(1);
+    }
+    neva_println("C7_FORK_EXEC: inherited/preserved membership PASS");
     neva_println("B8_USER_CATALOG: own-only lookup/no manager authority PASS");
     uint32_t passwd = shell_resolve(
         root, "/etc/passwd", 0,
@@ -292,6 +369,11 @@ void main(void) {
         else if (strcmp(tokens[0], "vmo-test") == 0) {
             neva_println(shell_test_vmo_contract() == 0
                 ? "C6_VMO_TEST: PASS" : "C6_VMO_TEST: FAIL");
+        }
+        else if (strcmp(tokens[0], "c7-manager-test") == 0) {
+            neva_println(shell_check_session_manager() == 0
+                ? "C7_MANAGER_SURFACE: restart-stable calls PASS"
+                : "C7_MANAGER_SURFACE: FAIL");
         }
         else {
             // Fallback: try to spawn as external binary via /bin/<name>

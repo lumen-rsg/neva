@@ -143,7 +143,8 @@ libneva_object = custom_target(
 )
 
 libsilt_objects = []
-foreach source_name : ['heap', 'string', 'stdio', 'stdlib', 'ctype']
+libsilt_process_object = []
+foreach source_name : ['heap', 'string', 'stdio', 'stdlib', 'ctype', 'process']
     libsilt_object = custom_target(
         'libsilt-' + source_name + '-object',
         input: 'libsilt/' + source_name + '.c',
@@ -157,6 +158,9 @@ foreach source_name : ['heap', 'string', 'stdio', 'stdlib', 'ctype']
         ],
     )
     libsilt_objects += [libsilt_object]
+    if source_name == 'process'
+        libsilt_process_object = libsilt_object
+    endif
 endforeach
 libsilt_setjmp_object = custom_target(
     'libsilt-setjmp-object',
@@ -226,6 +230,9 @@ foreach app_name : app_names
     )
     target_id = app_name == 'test' ? 'neva-test-app' : app_name + '-app'
     app_inputs = [crt0_object, libneva_object, app_object]
+    if app_name == 'shell'
+        app_inputs += [libsilt_process_object]
+    endif
     if app_name == 'tcpipd'
         app_inputs += [net_packet_object]
     endif

@@ -1,6 +1,6 @@
 # Item C Process and Job-Control Contracts
 
-Status: frozen v1, C7a foundation implemented, 2026-08-15
+Status: frozen v1, C7 implemented, 2026-08-15
 
 Applies to: milestone C7 in
 `docs/plans/item-c-vm-process-primitives.md`
@@ -32,7 +32,7 @@ teardown container; it is never a POSIX session or process group.
 
 `ports/neva_abi.h` owns syscall and object-type values. `ports/service.h` owns
 the append-only Process and ProcessFactory method values. `ports/job_control.h`
-owns the C7 records, limits, transition values, and future signal allocation.
+owns the C7 records, limits, transition values, and signal allocation.
 Kernel and userspace include these leaf headers directly; handwritten record
 mirrors are forbidden.
 
@@ -81,17 +81,16 @@ last transition, a nonzero monotonic state sequence, and the current opaque
 JobControl/session/group identities and group generation. Numeric identity is
 never accepted as authority by another operation.
 
-C7a implements `QUERY_JOB_CONTROL`. An unattached process reports zero for every
+An unattached process reports zero for every
 job-control identity and flag. A normally published process starts at sequence
 one and transition `RUNNING`; a suspended publication starts at sequence one
 and transition `CREATED`, and consuming its resume advances it to `RUNNING`.
 Terminal exit advances it to `EXITED`. The group fields become nonzero only at
-the transactional C7 membership-commit boundary.
+the transactional membership-commit boundary.
 
-`DUP_STATE_EVENT` will duplicate a read-only counter Event for state changes.
-It is reserved in C7a and returns `NOT_SUPPORTED` until the bounded report queue
-and stop/continue transition slice is present. `DUP_EXIT_EVENT` remains valid
-and is not broadened into a job-control event implicitly.
+`DUP_STATE_EVENT` duplicates a read-only counter Event signaled by each committed
+state transition. `DUP_EXIT_EVENT` remains a distinct terminal-only event and is
+not broadened into a job-control event implicitly.
 
 ### JobControl and ProcessGroup methods
 
@@ -112,6 +111,9 @@ JobControl methods are:
 | `JOIN` | 3 | `RPC | ADMIN` |
 | `LEAVE` | 4 | `RPC | ADMIN` |
 | `ENUMERATE` | 5 | `RPC | INSPECT` |
+| `REGISTER_MANAGER_PORT` | 6 | `RPC | ADMIN` |
+| `DUP_MANAGER_PORT` | 7 | `RPC | ADMIN` |
+| `RECOVER_GROUP` | 8 | `RPC | ADMIN` |
 
 ProcessGroup methods are:
 
@@ -121,9 +123,14 @@ ProcessGroup methods are:
 | `SIGNAL` | 2 | `RPC | SIGNAL` |
 | `DUP_STATE_EVENT` | 3 | `RPC | INSPECT` |
 
-C7a reserves these values and object tags. Creation and methods return
-`NOT_SUPPORTED` until the corresponding C7 slices are implemented; they must
-not allocate a hidden registry, mutate a Process, or fall back to PID authority.
+`REGISTER_MANAGER_PORT` retains exactly one typed ServicePort on the JobControl
+and accepts its fixed user-catalog interface identifier. `DUP_MANAGER_PORT`
+duplicates that retained port for a replacement manager; the replacement binds
+the next port generation, so Remote capabilities held by live jobs continue to
+name the same endpoint. `RECOVER_GROUP` upgrades one exact enumerated group to a
+manager handle only after both the query capability and expected generation
+match the retained membership registry. None of these methods accepts a numeric
+process or group identity as authority.
 
 ## Identity, generations, and rights
 
@@ -153,8 +160,9 @@ Rights are attenuated by use:
 
 The legacy PID `KILL` authorization remains only during migration. It never
 authorizes group signalling or membership, and C7 production callers do not use
-it. Removal or further confinement is a C7 integration decision and cannot
-silently change the capability methods.
+it. C7 leaves that compatibility syscall explicitly deprecated; removing or
+further confining it requires a separate ABI decision and cannot silently change
+the capability methods.
 
 ## Membership model
 
@@ -287,15 +295,23 @@ its EL0 session tables. Enumeration does not mint signal-only TTY authority;
 the manager must explicitly duplicate and attenuate the chosen foreground group
 again. Old manager handles are revoked by normal process teardown.
 
-If the JobControl object itself is lost, live Process membership does not rebind
-to a new object. The affected groups become orphaned and fail administrative
-mutation; existing signal-only group handles remain limited to their exact
-generation until teardown. This fail-closed path prevents a replacement manager
-from acquiring authority over unrelated processes.
+The JobControl also retains the manager's exact ServicePort. A replacement
+manager duplicates that port through its JobControl administration capability,
+queries the retired generation, and binds the next generation. Existing Remote
+capabilities therefore survive manager failure without acquiring any wider
+interface, method, or group authority.
+
+Each live or retained retired ProcessGroup holds its JobControl object alive, so
+closing every administration handle cannot leave a dangling membership pointer.
+If initd also loses the last administration handle, no replacement manager can
+recover or rebind that authority: existing signal-only group handles remain
+limited to their exact generation until normal group teardown releases the
+internally retained JobControl. This fail-closed path prevents reconstruction
+from numeric identities or acquisition over unrelated processes.
 
 ## Locking and teardown
 
-The global lock order is:
+The ordinary mutation lock order is:
 
 ```text
 capability pin (released before mutation)
@@ -303,11 +319,16 @@ capability pin (released before mutation)
         -> Process lock
 ```
 
-The scheduler lock, ServiceDomain lock, capability lock, event lock, VM lock,
-and service-port lock are never acquired while the membership lock is held.
-Cross-subsystem work uses prepare, lifecycle-pin, revalidate, commit, and
-deferred release. No object destructor, Event signal, user copy, scheduler
-switch, service call, or memory allocation runs under the membership lock.
+The scheduler lock, ServiceDomain lock, event lock, VM lock, and service-port
+lock are never acquired while the membership lock is held. Enumeration may take
+the capability lock only to increment an already-retained object reference while
+the membership snapshot is stable; it performs no handle-table mutation there,
+and no capability-lock path acquires the membership lock. All handle publication
+and reference release happen after unlocking, and last-reference destructors are
+already deferred outside the capability lock. Other cross-subsystem work uses
+prepare, lifecycle-pin, revalidate, commit, and deferred release. No object
+destructor, Event signal, user copy, scheduler switch, service call, or memory
+allocation runs under the membership lock.
 
 Exit and manager-death teardown may discover work in either subsystem, but each
 detaches a private list under its own lock and completes the other subsystem
@@ -329,6 +350,14 @@ queries through the EL0 manager. The initial subset omits:
   `NevaThread`.
 
 These omissions are visible status results, not silent approximations.
+
+The manager service uses append-only methods 16 through 21 for `getpgrp`,
+`getpgid`, `getsid`, `setpgid`, `setsid`, and `killpg`. It authorizes an exact
+caller Process identity carried by the service invocation and validates the
+retained Process/ProcessGroup capabilities before answering or mutating state.
+The current single-job subset permits the existing session leader's idempotent
+`setpgid`, rejects `setsid` for that leader, and requires the exact live group
+identity for `killpg`; broader pipeline policy remains an EL0 C8 concern.
 
 ## Validation and closure matrix
 
@@ -352,10 +381,10 @@ C7 is not closed until tests prove:
 
 ## Implementation boundary
 
-C7a freezes this contract, reserves syscall 66 and object types 38-39, reserves
-the appended method/record/signal values, and implements
-`Process.QUERY_JOB_CONTROL` across real creation, suspended-resume, and terminal
-state sequencing. `WAIT_CAPABILITY`, `DUP_STATE_EVENT`, JobControl creation,
-ProcessGroup methods, membership, appended signal delivery, stopped scheduling,
-report queues, manager recovery, and libsilt calls remain explicit
-`NOT_SUPPORTED` or unpublished boundaries for later C7 slices.
+C7 implements syscall 66, typed JobControl and ProcessGroup objects,
+transactional membership, group signalling, stopped scheduling, bounded ordered
+child reports, state events, fork inheritance, spawn attachment, exec
+preservation, exit detach, manager enumeration/recovery, restart-stable service
+ports, and the libsilt process-group/session surface. Numeric identities remain
+metadata throughout. C8 is the next boundary: it delegates an attenuated
+signal-only foreground-group capability to the EL0 TTY policy service.

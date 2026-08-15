@@ -28,6 +28,28 @@ NevaStatus service_read_executable(NevaObject* object, void** output,
 // resource-release hook drops the kernel's Process reference.
 void service_process_stopped(NevaThread* thread, int exit_status);
 void service_process_resources_released(NevaThread* thread);
+int service_process_identity_matches(const NevaThread* thread,
+                                     uint32_t process_generation,
+                                     uint64_t process_group_id,
+                                     uint32_t process_group_generation);
+int service_process_wait_matches(const NevaThread* thread,
+                                 uint32_t selector_type,
+                                 uint64_t selector_id,
+                                 uint32_t selector_generation);
+uint32_t service_process_generation(const NevaThread* thread);
+NevaStatus service_wait_selector_identity(NevaObject* selector,
+                                          uint32_t* type_out,
+                                          uint64_t* id_out,
+                                          uint32_t* generation_out);
+uint64_t service_process_record_transition(NevaThread* thread,
+                                           uint32_t state,
+                                           uint32_t transition);
+void service_process_signal_state(NevaThread* thread);
+NevaStatus service_process_prepare_fork(NevaThread* parent,
+                                        NevaThread* child,
+                                        neva_handle_t* parent_process_handle);
+void service_process_abort_fork(NevaThread* parent, NevaThread* child,
+                                neva_handle_t parent_process_handle);
 NevaStatus service_domain_reserve_handles(NevaThread* thread, uint32_t count);
 void service_domain_release_handles(NevaThread* thread, uint32_t count);
 NevaStatus service_port_validate_pager_owner(

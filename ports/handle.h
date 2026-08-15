@@ -93,6 +93,10 @@ NevaStatus process_handle_commit_spawn(
     NevaObject* process_object, NevaObject* domain_object,
     const SpawnHandleTransfer* transfers, uint16_t transfer_count,
     neva_handle_t* child_handles, neva_handle_t* caller_process_handle);
+NevaStatus process_handle_commit_fork(
+    struct NevaThread* parent, struct NevaThread* child,
+    neva_handle_t child_intrinsic_handle, NevaObject* expected_parent_process,
+    NevaObject* child_process, neva_handle_t* parent_process_handle);
 void          process_handle_close_on_exec(struct NevaThread* t);
 #ifndef NEVA_HOST_TEST
 struct AddressSpace* process_handle_exec_commit(struct NevaThread* t,

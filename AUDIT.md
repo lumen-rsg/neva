@@ -1432,6 +1432,33 @@ Progress:
   106 artifacts pass. Full QEMU regression passes 75/78/82 checks at 1/4/8
   vCPUs with two consecutive clean SMP-8 runs. C7 remains open; JobControl
   authority creation and ProcessGroup lifecycle are next.
+- [x] C7 closes the version-1 capability-native process/job-control boundary.
+  Typed JobControl and ProcessGroup objects own generation-qualified identity,
+  bounded membership, query-only recovery enumeration, attenuated signalling,
+  and restart-stable manager ServicePort authority. Capability-selected wait
+  accepts only exact direct-child Process or ProcessGroup capabilities and
+  returns ordered, at-most-once stop/continue/exit reports; a retained retired
+  group remains a valid selector for reports already queued before detach but
+  cannot signal or mutate. `SIGSTOP` and `SIGKILL` are uncatchable, `SIGCONT`
+  resumes atomically, and stopped processes preserve the underlying event, IPC,
+  child, sleep, or pager wait state even when stop races the wait commit.
+  Nonterminal report saturation fails without a state transition, while exit
+  retains its dedicated terminal slot. Fork publishes a stable child Process
+  capability, inherits the exact group and ServiceDomain accounting, and rolls
+  back transactionally; suspended spawn attaches before first execution, exec
+  preserves membership, and exit detaches it. Initd retains JobControl and the
+  manager ServicePort. A replacement sessiond validates query-only enumeration,
+  recovers only the exact group generation, rebinds the next port generation,
+  and serves the same scoped Remote already held by the live shell. Libsilt
+  exposes the documented `getpgrp`/`getpgid`/`getsid`/`setpgid`/`setsid`/
+  `killpg` subset through that EL0 manager without numeric authority. Production
+  probes cover forged and stale selectors, rights attenuation, FIFO saturation
+  and order, stop/continue over a concurrently committing IPC wait, fork/exec
+  preservation, manager failure/recovery, and post-restart service calls. The
+  warning-clean build, all 32 host suites, eight sanitizer-backed fuzz domains,
+  reproducibility across 106 artifacts, canonical QEMU at 1/4/8 vCPUs with
+  80/83/87 checks, two consecutive clean SMP-8 runs, and the injected VM
+  rollback matrix at 1/4/8 vCPUs pass. C7 is closed; C8 is next.
 
 ## Observed verification baseline
 
@@ -1444,18 +1471,19 @@ Progress:
 - All 32 host suites pass. Sanitizer-backed libFuzzer harnesses eight domains for
   5,000 ELF, DTB, filesystem, init-manifest, boot-bundle, filesystem-service,
   service-format, and network-protocol inputs without a finding.
-- Full QEMU runs pass 75 checks at 1 vCPU, 78 at 4 vCPUs, and 82 at 8 vCPUs,
+- Full QEMU runs pass 80 checks at 1 vCPU, 83 at 4 vCPUs, and 87 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
   hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
-  close-on-exec commit/rollback behavior, C6 typed pager lifecycle, C7a Process
-  identity/state queries, VMA ownership and return-handoff behavior, the Item B
-  baseline, and SMP stress.
-  The FIFO-corrected tree passes ten consecutive full 8-vCPU stress runs plus
-  two consecutive final 8-vCPU runs. The earlier
+  close-on-exec commit/rollback behavior, C6 typed pager lifecycle, C7 typed
+  process groups, ordered reports, blocked-stop restoration, fork/exec
+  inheritance, manager restart, VMA ownership and return-handoff behavior, the
+  Item B baseline, and SMP stress. The current C7 tree passes two consecutive
+  final full 8-vCPU runs. The earlier FIFO-corrected tree passed ten consecutive
+  full 8-vCPU stress runs, and the earlier
   C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
-  passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.
+  passes its capability-native allocation rollback matrix at 1, 4, and 8 vCPUs.
   Test media remain byte-identical because each QEMU session uses private
   temporary copies.
 - Fault-access and structured-panic injection pass. FAT32 oversized geometry,

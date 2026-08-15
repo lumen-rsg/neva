@@ -1,9 +1,9 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C6 closed and C7a implemented as of
-2026-08-15; C0-C5 foundation contracts frozen v1 on 2026-08-09, C6
-pager/VMO contracts frozen v1 on 2026-08-14, and C7 process/job-control
-contracts frozen v1 on 2026-08-15
+Status: implementation active; C0-C7 closed as of 2026-08-15; C0-C5
+foundation contracts frozen v1 on 2026-08-09, C6 pager/VMO contracts frozen
+v1 on 2026-08-14, and C7 process/job-control contracts frozen v1 on
+2026-08-15
 
 Audit source: `AUDIT.md`, architectural roadmap Item C
 
@@ -451,8 +451,9 @@ sorted intrusive deadline queue avoids timer scans of the thread table. Syscall 
 now blocks for an exact child or any child, preserves exit-event order, supports
 `WAIT_NOHANG`, timeout, and interruption, and reports a child only after its
 address space, capabilities, mappings, stack, and owned thread allocations have
-reached a safe accounting baseline. Stopped/continued reports return
-`NEVA_STATUS_NOT_SUPPORTED` until C7 supplies job-control states.
+reached a safe accounting baseline. At C4 closure, stopped/continued reports
+returned `NEVA_STATUS_NOT_SUPPORTED`; C7 now implements both through the same
+ordered wait machinery.
 
 The closure gate passed a warning-clean production build followed by an
 immediate no-op build, 19/19 native host suites, 20 consecutive event-state host
@@ -979,21 +980,25 @@ Verification gate:
 
 ### Milestone C7: Process groups, sessions, and job-control signals
 
-Status: C7a implemented on 2026-08-15. The complete version-1 process and
-job-control mechanism contract is frozen in
-`docs/architecture/item-c-process-job-control-contracts.md`. C7a allocates
-`WAIT_CAPABILITY=66`, `JobControl=38`, and `ProcessGroup=39`, freezes bounded
-records and later method/signal values, and implements
-`Process.QUERY_JOB_CONTROL=6`. The real capability-native shell Process reports
-its stable Process generation, nonzero state sequence, exact running state,
-and an explicitly unattached job-control identity. Unsupported group, event,
-and capability-wait operations remain fail-closed without PID fallback. C7
-remains open; JobControl authority creation and ProcessGroup lifecycle are next.
-The C7a gate passes the warning-clean build, all 31 host suites, all eight
-sanitizer-backed fuzz domains, reproducibility across 106 artifacts, and full
-QEMU regression at 1/4/8 vCPUs with 75/78/82 checks. Two consecutive full
-SMP-8 runs pass. The production probe also rejects a short record and nonzero
-reserved argument before accepting the exact query.
+Status: closed on 2026-08-15. The complete version-1 process and job-control
+mechanism contract is frozen in
+`docs/architecture/item-c-process-job-control-contracts.md`. C7 implements
+capability-selected wait, typed JobControl and ProcessGroup objects,
+transactional membership, atomic group signal transitions, exact bounded
+stop/continue/exit reports, and state events. Fork inherits the exact membership,
+suspended spawn attaches before first execution, exec preserves membership, and
+exit detaches it. Initd retains the JobControl and manager ServicePort so a
+replacement sessiond can enumerate query-only identities, recover only the
+generation-matched group authority, rebind the next service generation, and
+continue serving the Remote capability already held by the live shell. Libsilt
+publishes the documented process-group/session subset without numeric authority.
+The closure gate passes the warning-clean build, all 32 host suites, all eight
+sanitizer-backed fuzz domains, reproducibility across 106 artifacts, canonical
+QEMU at 1/4/8 vCPUs with 80/83/87 checks, two consecutive clean SMP-8 runs, and
+the injected VM rollback matrix at 1/4/8 vCPUs. Production coverage includes
+rights/stale/forged rejection, exact FIFO saturation and ordering, blocked-wait
+stop restoration, fork/exec preservation, manager failure/reconstruction, and
+post-restart calls through the pre-existing Remote capability.
 
 Production work:
 

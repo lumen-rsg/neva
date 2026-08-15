@@ -34,13 +34,14 @@ static uint32_t startup_handle(const char* name, uint32_t type) {
     return record.handle;
 }
 
-static uint32_t create_domain(uint32_t factory, uint32_t flags) {
+static uint32_t create_domain(uint32_t factory, uint32_t flags,
+                              uint32_t max_processes) {
     NevaDomainLimitsV1 limits = {
         .magic = NEVA_DOMAIN_LIMITS_MAGIC,
         .version = NEVA_SERVICE_ABI_VERSION,
         .size = sizeof(limits),
         .flags = flags,
-        .max_processes = 1,
+        .max_processes = max_processes,
         // Slot zero is invalid; the process table exposes 63 usable tokens.
         // Driver domains need room for one typed resource set per device.
         .max_handles = 63,
@@ -190,6 +191,33 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
         || !context->system || !context->credential
         || !context->devices || !context->init_domain) {
         return INIT_STATUS_BACKEND;
+    }
+    NevaJobControlCreateV1 job_create = {
+        .magic = NEVA_JOB_CONTROL_CREATE_MAGIC,
+        .version = NEVA_JOB_CONTROL_ABI_VERSION,
+        .size = sizeof(job_create),
+        .max_groups = NEVA_JOB_CONTROL_MAX_GROUPS,
+        .max_members = NEVA_PROCESS_GROUP_MAX_MEMBERS,
+    };
+    int64_t job_control = (int64_t)sys_rpc(
+        context->factory, PROCESS_FACTORY_RPC_CREATE_JOB_CONTROL,
+        (uint64_t)(uintptr_t)&job_create, sizeof(job_create));
+    if (job_control <= 0 || job_control > UINT32_MAX) {
+        return INIT_STATUS_BACKEND;
+    }
+    context->job_control = (uint32_t)job_control;
+    int credential_required = 0;
+    for (uint16_t index = 0; index < manifest->capability_count; index++) {
+        if (init_manifest_string_equals(
+                manifest, manifest->capabilities[index].provider,
+                "bootstrap.credential")) {
+            credential_required = 1;
+            break;
+        }
+    }
+    if (!credential_required) {
+        (void)sys_handle_close(context->credential);
+        context->credential = 0;
     }
     context->virtual_cookie = 0x80000000U;
     for (uint32_t view = 0; view < 3; view++) {
@@ -538,7 +566,11 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
 
     uint32_t flags = (definition->flags & INITD_UNIT_FLAG_CRITICAL)
         ? NEVA_DOMAIN_FLAG_CRITICAL : 0;
-    uint32_t domain = create_domain(context->factory, flags);
+    int vm_failure = unit_name_is(manifest, unit, "vm-failure.service");
+    uint32_t max_processes = vm_failure ? 3U
+        : unit_name_is(manifest, unit, "vfs-client.service") ? 2U : 1U;
+    uint32_t domain = create_domain(
+        context->factory, flags, max_processes);
     if (!domain) {
         neva_print("initd: domain create failed unit=");
         neva_println(executable_name);
@@ -657,6 +689,14 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
                 HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_EXECUTE
                     | HANDLE_RIGHT_EXECUTE_MAP | HANDLE_RIGHT_TRANSFER,
                 NEVA_SPAWN_TRANSFER_COPY, "session.exec", 12)
+                != INIT_STATUS_OK) {
+            goto fail;
+        }
+        if (append_binding(
+                blob, &binding_count, &name_cursor, context->job_control,
+                HANDLE_RIGHT_RPC | HANDLE_RIGHT_ADMIN | HANDLE_RIGHT_INSPECT
+                    | HANDLE_RIGHT_TRANSFER,
+                NEVA_SPAWN_TRANSFER_COPY, "job.control", 11)
                 != INIT_STATUS_OK) {
             goto fail;
         }
@@ -795,7 +835,8 @@ static int capability_enter_rescue(InitCapabilityBackend* context) {
         (uint64_t)(uintptr_t)rescue_name, sizeof(rescue_name) - 1U);
     if (executable <= 0 || executable > UINT32_MAX) return -1;
 
-    uint32_t domain = create_domain(context->factory, NEVA_DOMAIN_FLAG_CRITICAL);
+    uint32_t domain = create_domain(
+        context->factory, NEVA_DOMAIN_FLAG_CRITICAL, 1);
     if (!domain) {
         (void)sys_handle_close((uint32_t)executable);
         return -1;
@@ -919,6 +960,15 @@ void initd_capability_poll_processes(InitCapabilityBackend* context,
                 process, PROCESS_RPC_QUERY, (uint64_t)(uintptr_t)&info,
                 sizeof(info)) != NEVA_STATUS_OK
             || info.state != NEVA_PROCESS_EXITED) {
+            continue;
+        }
+        NevaWaitResult waited = sys_wait_capability(
+            process, WAIT_REPORT_EXITED | WAIT_NOHANG,
+            NEVA_DEADLINE_INFINITE);
+        if (waited.status == NEVA_STATUS_WOULD_BLOCK) continue;
+        if (waited.status != NEVA_STATUS_OK
+            || waited.kind != WAIT_KIND_EXITED
+            || waited.child_pid != info.process_id) {
             continue;
         }
         InitUnitResult result = info.exit_status == 0

@@ -73,18 +73,19 @@ filesystem view before publishing the prompt.
 ## Lifecycle and Item C7
 
 A service domain is a resource, capability-accounting, and teardown container.
-It is not a POSIX session or process group. Item C7 remains responsible for
-job-control membership, foreground groups, and terminal signaling. C7 objects
-must be separate capabilities and must not infer membership from a service-domain
-ID.
+It is not a POSIX session or process group. Item C7 implements job-control
+membership and group signalling through separate typed capabilities; no
+membership is inferred from a service-domain ID. C8 remains responsible for
+foreground-group selection and terminal policy.
 
-For the current pre-C7 runtime, sessiond owns the child Process and ServiceDomain
-capabilities. It duplicates typed exit and empty events, serves its catalog until
-the child exit event fires, requests domain termination through the domain
-capability, waits for the empty event, and verifies zero members. No B8 management
-message contains a PID. When C7 lands, teardown ordering is child Process exit,
-job-control group/session detach, domain termination, then the empty event; the
-two membership locks must never be held while invoking the other subsystem.
+Sessiond owns the child Process and ServiceDomain capabilities and an attenuated
+copy of initd's retained JobControl. It duplicates typed exit and empty events,
+serves its catalog until the child exit event fires, requests domain termination
+through the domain capability, waits for the empty event, and verifies zero
+members. No B8 management message contains a PID as authority. Teardown ordering
+is child Process exit, job-control group/session detach, domain termination, then
+the empty event; the two membership locks are never held while invoking the
+other subsystem.
 
 ## Acceptance gate
 

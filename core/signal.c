@@ -105,6 +105,11 @@ int signal_prepare_user_frame(TrapFrame* frame, NevaThread* thread) {
 
     sig = signal_check_pending(thread);
     if (sig <= 0) return 0;
+    if (thread->signals.handlers[sig] == SIG_DFL
+        && (sig == SIGCHLD || sig == SIGCONT)) {
+        thread->signals.pending &= ~(1U << sig);
+        return 0;
+    }
     if (thread->signals.handlers[sig] == SIG_DFL) {
         thread->signals.pending &= ~(1U << sig);
         return sig;

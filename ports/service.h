@@ -106,6 +106,7 @@ typedef enum {
     NEVA_PROCESS_RUNNING = 3,
     NEVA_PROCESS_TERMINATING = 4,
     NEVA_PROCESS_EXITED = 5,
+    NEVA_PROCESS_STOPPED = 6,
 } NevaProcessState;
 
 typedef enum {

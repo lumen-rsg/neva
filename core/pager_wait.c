@@ -13,6 +13,9 @@ static void reset_wait_record(NevaThread* thread) {
     thread->wait.deadline_ns = NEVA_DEADLINE_INFINITE;
     thread->wait.child_selector = 0;
     thread->wait.child_options = 0;
+    thread->wait.child_selector_type = 0;
+    thread->wait.child_selector_generation = 0;
+    thread->wait.child_selector_id = 0;
 }
 
 NevaStatus pager_wait_state_begin(PagerRequestWaiter* waiter) {
@@ -25,7 +28,11 @@ NevaStatus pager_wait_state_begin(PagerRequestWaiter* waiter) {
     thread->wait.reason = BLOCK_REASON_PAGER;
     thread->wait.source = waiter;
     thread->wait.deadline_ns = NEVA_DEADLINE_INFINITE;
-    thread->state = THREAD_BLOCKED;
+    if (thread->state == THREAD_STOPPED) {
+        thread->stop_resume_state = THREAD_BLOCKED;
+    } else {
+        thread->state = THREAD_BLOCKED;
+    }
     return NEVA_STATUS_OK;
 }
 
@@ -39,8 +46,12 @@ PagerRequestWaiter* pager_wait_state_cancel(NevaThread* thread,
     // Clearing the record transfers its scheduler-owned reference to the
     // deferred cancellation path; terminal completion cannot release it.
     reset_wait_record(thread);
-    if (make_runnable && thread->state == THREAD_BLOCKED) {
-        thread->state = THREAD_READY;
+    if (make_runnable) {
+        if (thread->state == THREAD_BLOCKED) {
+            thread->state = THREAD_READY;
+        } else if (thread->state == THREAD_STOPPED) {
+            thread->stop_resume_state = THREAD_READY;
+        }
     }
     return waiter;
 }
@@ -54,7 +65,11 @@ NevaStatus pager_wait_state_complete(PagerRequestWaiter* waiter,
         return NEVA_STATUS_STALE;
     }
     reset_wait_record(thread);
-    if (thread->state == THREAD_BLOCKED) thread->state = THREAD_READY;
+    if (thread->state == THREAD_BLOCKED) {
+        thread->state = THREAD_READY;
+    } else if (thread->state == THREAD_STOPPED) {
+        thread->stop_resume_state = THREAD_READY;
+    }
     if (terminal_status != NEVA_STATUS_OK) {
         thread->signals.pending |= (1U << SIGBUS);
         thread->signals.synchronous |= (1U << SIGBUS);

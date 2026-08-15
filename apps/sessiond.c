@@ -5,6 +5,7 @@
 #include "libneva.h"
 
 #include "named.h"
+#include "session_control.h"
 
 #define AUTH_SESSION_AUTOLOGIN 2U
 
@@ -60,12 +61,13 @@ static uint32_t create_catalog(uint32_t factory) {
     return port > 0 && port <= UINT32_MAX ? (uint32_t)port : 0;
 }
 
-static uint32_t bind_catalog(uint32_t port, uint32_t manager_domain) {
+static uint32_t bind_catalog(uint32_t port, uint32_t manager_domain,
+                             uint32_t expected_generation) {
     NevaServicePortBindV1 bind = {
         .magic = NEVA_SERVICE_BIND_MAGIC,
         .version = NEVA_SERVICE_ABI_VERSION,
         .size = sizeof(bind),
-        .expected_generation = 1,
+        .expected_generation = expected_generation,
         .domain_handle = manager_domain,
     };
     int64_t binding = (int64_t)sys_rpc(
@@ -79,7 +81,13 @@ static uint32_t mint_catalog(uint32_t port) {
         .version = NEVA_SERVICE_ABI_VERSION,
         .size = sizeof(mint),
         .rights = neva_named_method_mask(NAMED_RPC_LOOKUP)
-            | neva_named_method_mask(NAMED_RPC_COUNT),
+            | neva_named_method_mask(NAMED_RPC_COUNT)
+            | neva_session_control_method_mask(SESSION_CONTROL_RPC_GETPGRP)
+            | neva_session_control_method_mask(SESSION_CONTROL_RPC_GETPGID)
+            | neva_session_control_method_mask(SESSION_CONTROL_RPC_GETSID)
+            | neva_session_control_method_mask(SESSION_CONTROL_RPC_SETPGID)
+            | neva_session_control_method_mask(SESSION_CONTROL_RPC_SETSID)
+            | neva_session_control_method_mask(SESSION_CONTROL_RPC_KILLPG),
         .interface_id = NEVA_USER_CATALOG_INTERFACE_BASE + neva_geteuid(),
     };
     int64_t remote = (int64_t)sys_rpc(
@@ -122,7 +130,8 @@ static int64_t spawn_shell(uint32_t factory, uint32_t executable,
         .domain_handle = domain,
         .arguments_offset = sizeof(*spec),
         .bindings_offset = sizeof(*spec),
-        .binding_count = 4,
+        .binding_count = 5,
+        .flags = NEVA_SPAWN_FLAG_START_SUSPENDED,
         .unit_id = 1,
         .instance_generation = 1,
     };
@@ -142,7 +151,12 @@ static int64_t spawn_shell(uint32_t factory, uint32_t executable,
                           "fs.root", &cursor) < 0
         || append_binding(blob, 3, catalog,
                           HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
-                          "catalog", &cursor) < 0) {
+                          "catalog", &cursor) < 0
+        || append_binding(blob, 4, executable,
+                          HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC
+                              | HANDLE_RIGHT_EXECUTE
+                              | HANDLE_RIGHT_EXECUTE_MAP,
+                          "self.exec", &cursor) < 0) {
         return NEVA_STATUS_BAD_STATE;
     }
     spec->names_length = cursor - spec->names_offset;
@@ -168,15 +182,61 @@ static int64_t foreign_domain_probe(uint32_t factory, uint32_t executable,
     return sys_factory_spawn(factory, &spec, sizeof(spec));
 }
 
-static void serve_catalog(uint32_t binding, uint32_t catalog,
-                          uint32_t system) {
+static int valid_session_caller(const NevaServiceInvocation* call,
+                                const NevaProcessInfoV1* process_info) {
+    return call->caller_pid == process_info->process_id
+        && call->payload_length == 0 && call->handle == 0
+        && call->second_handle == 0;
+}
+
+static int serve_catalog(uint32_t binding, uint32_t catalog, uint32_t system,
+                         uint32_t group,
+                         const NevaProcessInfoV1* process_info,
+                         const NevaProcessGroupInfoV1* group_info) {
     uint64_t now = sys_rpc(system, SYSTEM_RPC_UPTIME, 0, 0);
     NevaServiceInvocation call = sys_service_recv(
         binding, (now + 1U) * 1000000ULL);
-    if (call.status != NEVA_STATUS_OK) return;
+    if (call.status != NEVA_STATUS_OK) return 0;
     if (call.method == NAMED_RPC_COUNT) {
         (void)sys_service_reply(binding, call.invocation, 1, 0);
-        return;
+        return 0;
+    }
+    if (call.method >= SESSION_CONTROL_RPC_GETPGRP
+        && call.method <= SESSION_CONTROL_RPC_KILLPG) {
+        int64_t result = NEVA_STATUS_ACCESS_DENIED;
+        if (valid_session_caller(&call, process_info)) {
+            uint32_t pid = (uint32_t)call.arg0;
+            uint32_t process_group = (uint32_t)call.arg1;
+            if (call.method == SESSION_CONTROL_RPC_GETPGRP) {
+                result = (int64_t)group_info->process_group_id;
+            } else if (call.method == SESSION_CONTROL_RPC_GETPGID) {
+                result = pid == 0 || pid == process_info->process_id
+                    ? (int64_t)group_info->process_group_id
+                    : NEVA_STATUS_NOT_FOUND;
+            } else if (call.method == SESSION_CONTROL_RPC_GETSID) {
+                result = pid == 0 || pid == process_info->process_id
+                    ? (int64_t)group_info->session_id
+                    : NEVA_STATUS_NOT_FOUND;
+            } else if (call.method == SESSION_CONTROL_RPC_SETPGID) {
+                result = (pid == 0 || pid == process_info->process_id)
+                        && (process_group == 0
+                            || process_group
+                                   == (uint32_t)group_info->process_group_id)
+                    ? NEVA_STATUS_OK : NEVA_STATUS_ACCESS_DENIED;
+            } else if (call.method == SESSION_CONTROL_RPC_SETSID) {
+                // The initial shell is already both group and session leader.
+                result = NEVA_STATUS_ACCESS_DENIED;
+            } else if ((uint32_t)call.arg0
+                       == (uint32_t)group_info->process_group_id) {
+                result = (int64_t)sys_rpc(
+                    group, PROCESS_GROUP_RPC_SIGNAL, call.arg1,
+                    group_info->generation);
+            }
+        }
+        (void)sys_service_reply(
+            binding, call.invocation, (uint64_t)result, 0);
+        return call.method == SESSION_CONTROL_RPC_KILLPG
+            && result == NEVA_STATUS_OK;
     }
     int own = call.method == NAMED_RPC_LOOKUP
         && call.payload_length == 0 && call.arg0 == neva_geteuid();
@@ -184,7 +244,7 @@ static void serve_catalog(uint32_t binding, uint32_t catalog,
         (void)sys_service_reply(
             binding, call.invocation,
             (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED, 0);
-        return;
+        return 0;
     }
     uint32_t duplicate = sys_handle_dup(
         catalog, HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
@@ -193,6 +253,120 @@ static void serve_catalog(uint32_t binding, uint32_t catalog,
         binding, call.invocation, NEVA_STATUS_OK, duplicate)
         : NEVA_STATUS_NO_MEMORY;
     if (duplicate && status != NEVA_STATUS_OK) (void)sys_handle_close(duplicate);
+    return 0;
+}
+
+static int recover_live_session(uint32_t job_control, uint32_t manager_domain,
+                                uint32_t system) {
+    NevaJobControlEnumerateEntryV1 entries[4] = { 0 };
+    NevaJobControlEnumerateV1 enumeration = {
+        .magic = NEVA_JOB_CONTROL_ENUMERATE_MAGIC,
+        .version = NEVA_JOB_CONTROL_ABI_VERSION,
+        .size = sizeof(enumeration),
+        .entries_address = (uint64_t)(uintptr_t)entries,
+        .capacity = 4,
+    };
+    if ((NevaStatus)(int64_t)sys_rpc(
+            job_control, JOB_CONTROL_RPC_ENUMERATE,
+            (uint64_t)(uintptr_t)&enumeration, sizeof(enumeration))
+            != NEVA_STATUS_OK) {
+        return -1;
+    }
+    if (enumeration.count == 0) return 0;
+
+    uint32_t leader = UINT32_MAX;
+    NevaProcessInfoV1 process_info;
+    NevaProcessJobInfoV1 job_info;
+    NevaProcessGroupInfoV1 group_info;
+    for (uint32_t i = 0; i < enumeration.count; i++) {
+        int valid = (NevaStatus)(int64_t)sys_rpc(
+                entries[i].process_handle, PROCESS_RPC_QUERY,
+                (uint64_t)(uintptr_t)&process_info, sizeof(process_info))
+                == NEVA_STATUS_OK
+            && (NevaStatus)(int64_t)sys_rpc(
+                   entries[i].process_handle,
+                   PROCESS_RPC_QUERY_JOB_CONTROL,
+                   (uint64_t)(uintptr_t)&job_info, sizeof(job_info))
+                   == NEVA_STATUS_OK
+            && (NevaStatus)(int64_t)sys_rpc(
+                   entries[i].group_handle, PROCESS_GROUP_RPC_QUERY,
+                   (uint64_t)(uintptr_t)&group_info, sizeof(group_info))
+                   == NEVA_STATUS_OK
+            && process_info.process_id == entries[i].process_id
+            && process_info.generation == entries[i].process_generation
+            && job_info.process_group_id == entries[i].process_group_id
+            && job_info.process_group_generation
+                   == entries[i].process_group_generation
+            && group_info.process_group_id == entries[i].process_group_id
+            && group_info.generation == entries[i].process_group_generation;
+        if (!valid) return -1;
+        if ((entries[i].flags & (NEVA_PROCESS_JOB_FLAG_GROUP_LEADER
+                                 | NEVA_PROCESS_JOB_FLAG_SESSION_LEADER))
+                == (NEVA_PROCESS_JOB_FLAG_GROUP_LEADER
+                    | NEVA_PROCESS_JOB_FLAG_SESSION_LEADER)) {
+            leader = i;
+        }
+    }
+    if (leader == UINT32_MAX
+        || (int64_t)sys_rpc(
+               entries[leader].group_handle, PROCESS_GROUP_RPC_SIGNAL,
+               SIGCONT, entries[leader].process_group_generation)
+               != -1) {
+        return -1;
+    }
+    int64_t group_result = (int64_t)sys_rpc(
+        job_control, JOB_CONTROL_RPC_RECOVER_GROUP,
+        entries[leader].group_handle,
+        entries[leader].process_group_generation);
+    int64_t port_result = (int64_t)sys_rpc(
+        job_control, JOB_CONTROL_RPC_DUP_MANAGER_PORT, 0, 0);
+    if (group_result <= 0 || group_result > UINT32_MAX
+        || port_result <= 0 || port_result > UINT32_MAX) {
+        return -1;
+    }
+    uint32_t group = (uint32_t)group_result;
+    uint32_t port = (uint32_t)port_result;
+    NevaServicePortInfoV1 port_info;
+    if ((NevaStatus)(int64_t)sys_rpc(
+            port, SERVICE_PORT_RPC_QUERY, (uint64_t)(uintptr_t)&port_info,
+            sizeof(port_info)) != NEVA_STATUS_OK) {
+        return -1;
+    }
+    uint32_t binding = bind_catalog(
+        port, manager_domain, port_info.generation);
+    uint32_t catalog = binding ? mint_catalog(port) : 0;
+    if (!binding || !catalog
+        || (NevaStatus)(int64_t)sys_rpc(
+               entries[leader].process_handle, PROCESS_RPC_QUERY,
+               (uint64_t)(uintptr_t)&process_info, sizeof(process_info))
+               != NEVA_STATUS_OK
+        || (NevaStatus)(int64_t)sys_rpc(
+               group, PROCESS_GROUP_RPC_QUERY,
+               (uint64_t)(uintptr_t)&group_info, sizeof(group_info))
+               != NEVA_STATUS_OK) {
+        return -1;
+    }
+    int64_t event_result = (int64_t)sys_rpc(
+        entries[leader].process_handle, PROCESS_RPC_DUP_EXIT_EVENT, 0, 0);
+    if (event_result <= 0 || event_result > UINT32_MAX) return -1;
+    uint32_t exit_event = (uint32_t)event_result;
+    for (uint32_t i = 0; i < enumeration.count; i++) {
+        (void)sys_handle_close(entries[i].process_handle);
+        (void)sys_handle_close(entries[i].group_handle);
+    }
+    neva_println(
+        "C7_MANAGER_RESTART: retained generation/query-only recovery PASS");
+    NevaStatus exit_status;
+    while ((exit_status = sys_event_wait(
+                exit_event, 0, EVENT_WAIT_NONBLOCK))
+           == NEVA_STATUS_WOULD_BLOCK) {
+        (void)serve_catalog(
+            binding, catalog, system, group, &process_info, &group_info);
+    }
+    (void)sys_handle_close(exit_event);
+    if (exit_status != NEVA_STATUS_OK) return -1;
+    neva_println("B8_SESSION_TEARDOWN: capability/event cleanup PASS");
+    sys_exit(0);
 }
 
 void main(void) {
@@ -208,10 +382,12 @@ void main(void) {
         "autologin", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
     uint32_t manager_domain = startup_handle(
         "domain", NEVA_OBJECT_TYPE_SERVICE_DOMAIN);
+    uint32_t job_control = startup_handle(
+        "job.control", NEVA_OBJECT_TYPE_JOB_CONTROL);
     NevaStartupHandleV1 forbidden;
     NevaDomainLimitsV1 limits = session_limits(0);
     if (!factory || !executable || !console || !system || !root || !auth
-        || !proof || !manager_domain
+        || !proof || !manager_domain || !job_control
         || neva_startup_find("bundle", &forbidden) != NEVA_STATUS_NOT_FOUND
         || neva_startup_find("credential", &forbidden)
                != NEVA_STATUS_NOT_FOUND
@@ -232,13 +408,24 @@ void main(void) {
         neva_println("B8_SESSION_MANAGER: FAIL factory scope");
         sys_exit(1);
     }
+    int recovery = recover_live_session(job_control, manager_domain, system);
+    if (recovery < 0) {
+        neva_println("C7_MANAGER_RESTART: FAIL");
+        sys_exit(1);
+    }
     uint32_t domain = (uint32_t)domain_result;
     uint32_t port = create_catalog(factory);
-    uint32_t binding = port ? bind_catalog(port, manager_domain) : 0;
+    uint32_t binding = port ? bind_catalog(port, manager_domain, 1) : 0;
     uint32_t catalog = port ? mint_catalog(port) : 0;
     int64_t empty_result = domain ? (int64_t)sys_rpc(
         domain, SERVICE_DOMAIN_RPC_DUP_EMPTY_EVENT, 0, 0) : 0;
-    if (!port || !binding || !catalog || empty_result <= 0
+    uint64_t catalog_interface = NEVA_USER_CATALOG_INTERFACE_BASE
+        + neva_geteuid();
+    NevaStatus port_registration = port ? (NevaStatus)(int64_t)sys_rpc(
+        job_control, JOB_CONTROL_RPC_REGISTER_MANAGER_PORT, port,
+        catalog_interface) : NEVA_STATUS_BAD_STATE;
+    if (!port || !binding || !catalog
+        || port_registration != NEVA_STATUS_OK || empty_result <= 0
         || empty_result > UINT32_MAX) {
         neva_println("B8_SESSION_MANAGER: FAIL catalog/domain setup");
         sys_exit(1);
@@ -277,7 +464,7 @@ void main(void) {
         || job_info.process_id != info.process_id
         || job_info.process_generation != info.generation
         || job_info.state != info.state || job_info.state_sequence == 0
-        || job_info.last_transition != NEVA_PROCESS_TRANSITION_RUNNING
+        || job_info.last_transition != NEVA_PROCESS_TRANSITION_CREATED
         || job_info.job_control_id != 0 || job_info.session_id != 0
         || job_info.process_group_id != 0
         || job_info.process_group_generation != 0 || job_info.flags != 0
@@ -285,14 +472,218 @@ void main(void) {
         neva_println("B8_SESSION_MANAGER: FAIL child identity");
         sys_exit(1);
     }
+
+    NevaProcessGroupCreateV1 group_create = {
+        .magic = NEVA_PROCESS_GROUP_CREATE_MAGIC,
+        .version = NEVA_JOB_CONTROL_ABI_VERSION,
+        .size = sizeof(group_create),
+        .leader_process_handle = process,
+        .session_id = 0x100000001ULL,
+    };
+    int64_t group_result = (int64_t)sys_rpc(
+        job_control, JOB_CONTROL_RPC_CREATE_GROUP,
+        (uint64_t)(uintptr_t)&group_create, sizeof(group_create));
+    if (group_result <= 0 || group_result > UINT32_MAX) {
+        neva_println("C7_JOB_CONTROL: FAIL group creation");
+        sys_exit(1);
+    }
+    uint32_t group = (uint32_t)group_result;
+    NevaProcessGroupInfoV1 group_info;
+    int64_t process_state_event = (int64_t)sys_rpc(
+        process, PROCESS_RPC_DUP_STATE_EVENT, 0, 0);
+    int64_t group_state_event = (int64_t)sys_rpc(
+        group, PROCESS_GROUP_RPC_DUP_STATE_EVENT, 0, 0);
+    if (process_state_event <= 0 || process_state_event > UINT32_MAX
+        || group_state_event <= 0 || group_state_event > UINT32_MAX
+        || (NevaStatus)(int64_t)sys_rpc(
+               group, PROCESS_GROUP_RPC_QUERY,
+               (uint64_t)(uintptr_t)&group_info, sizeof(group_info))
+               != NEVA_STATUS_OK
+        || group_info.process_group_id == 0 || group_info.generation == 0
+        || group_info.member_count != 1
+        || group_info.leader_process_id != info.process_id
+        || (NevaStatus)(int64_t)sys_rpc(
+               process, PROCESS_RPC_RESUME, 0, 0) != NEVA_STATUS_OK
+        || (NevaStatus)(int64_t)sys_rpc(
+               process, PROCESS_RPC_QUERY_JOB_CONTROL,
+               (uint64_t)(uintptr_t)&job_info, sizeof(job_info))
+               != NEVA_STATUS_OK
+        || job_info.last_transition != NEVA_PROCESS_TRANSITION_RUNNING
+        || job_info.job_control_id == 0
+        || job_info.session_id != group_info.session_id
+        || job_info.process_group_id != group_info.process_group_id
+        || job_info.process_group_generation != group_info.generation
+        || (job_info.flags & (NEVA_PROCESS_JOB_FLAG_ATTACHED
+                              | NEVA_PROCESS_JOB_FLAG_GROUP_LEADER
+                              | NEVA_PROCESS_JOB_FLAG_SESSION_LEADER))
+               != (NEVA_PROCESS_JOB_FLAG_ATTACHED
+                   | NEVA_PROCESS_JOB_FLAG_GROUP_LEADER
+                   | NEVA_PROCESS_JOB_FLAG_SESSION_LEADER)) {
+        neva_println("C7_JOB_CONTROL: FAIL attach/resume");
+        sys_exit(1);
+    }
+
+    if ((NevaStatus)(int64_t)sys_rpc(
+            group, PROCESS_GROUP_RPC_SIGNAL, SIGSTOP,
+            group_info.generation) != NEVA_STATUS_OK) {
+        neva_println("C7_JOB_CONTROL: FAIL stop");
+        sys_exit(1);
+    }
+    NevaWaitResult stopped = sys_wait_capability(
+        process, WAIT_REPORT_STOPPED | WAIT_NOHANG, NEVA_DEADLINE_INFINITE);
+    if (stopped.status != NEVA_STATUS_OK || stopped.kind != WAIT_KIND_STOPPED
+        || stopped.child_pid != info.process_id || stopped.exit_status != SIGSTOP
+        || (NevaStatus)(int64_t)sys_rpc(
+               process, PROCESS_RPC_QUERY_JOB_CONTROL,
+               (uint64_t)(uintptr_t)&job_info, sizeof(job_info))
+               != NEVA_STATUS_OK
+        || job_info.state != NEVA_PROCESS_STOPPED
+        || job_info.last_transition != NEVA_PROCESS_TRANSITION_STOPPED
+        || (NevaStatus)(int64_t)sys_event_wait(
+               (uint32_t)process_state_event, 0, EVENT_WAIT_NONBLOCK)
+               != NEVA_STATUS_OK) {
+        neva_println("C7_JOB_CONTROL: FAIL stopped report");
+        sys_exit(1);
+    }
+    if ((NevaStatus)(int64_t)sys_rpc(
+            group, PROCESS_GROUP_RPC_SIGNAL, SIGCONT,
+            group_info.generation) != NEVA_STATUS_OK) {
+        neva_println("C7_JOB_CONTROL: FAIL continue");
+        sys_exit(1);
+    }
+    NevaWaitResult continued = sys_wait_capability(
+        group, WAIT_REPORT_CONTINUED | WAIT_NOHANG,
+        NEVA_DEADLINE_INFINITE);
+    if (continued.status != NEVA_STATUS_OK
+        || continued.kind != WAIT_KIND_CONTINUED
+        || continued.child_pid != info.process_id
+        || continued.exit_status != SIGCONT) {
+        NevaStatus query_status = (NevaStatus)(int64_t)sys_rpc(
+            process, PROCESS_RPC_QUERY_JOB_CONTROL,
+            (uint64_t)(uintptr_t)&job_info, sizeof(job_info));
+        if (continued.status == NEVA_STATUS_WOULD_BLOCK
+            && query_status == NEVA_STATUS_OK
+            && job_info.last_transition
+                   == NEVA_PROCESS_TRANSITION_CONTINUED) {
+            neva_println("C7_JOB_CONTROL: FAIL continued report missing");
+        } else {
+            neva_println("C7_JOB_CONTROL: FAIL continued transition");
+        }
+        sys_exit(1);
+    }
+    if ((NevaStatus)(int64_t)sys_event_wait(
+            (uint32_t)process_state_event, 0, EVENT_WAIT_NONBLOCK)
+            != NEVA_STATUS_OK) {
+        neva_println("C7_JOB_CONTROL: FAIL continued process event");
+        sys_exit(1);
+    }
+    if ((NevaStatus)(int64_t)sys_event_wait(
+            (uint32_t)group_state_event, 0, EVENT_WAIT_NONBLOCK)
+            != NEVA_STATUS_OK) {
+        neva_println("C7_JOB_CONTROL: FAIL continued group event");
+        sys_exit(1);
+    }
+
+    uint32_t signal_only = sys_handle_dup(
+        group, HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL);
+    NevaProcessGroupInfoV1 denied_info;
+    if (!signal_only
+        || (NevaStatus)(int64_t)sys_rpc(
+               signal_only, PROCESS_GROUP_RPC_QUERY,
+               (uint64_t)(uintptr_t)&denied_info, sizeof(denied_info))
+               == NEVA_STATUS_OK
+        || (NevaStatus)(int64_t)sys_rpc(
+               group, PROCESS_GROUP_RPC_SIGNAL, SIGSTOP,
+               group_info.generation + 1U) != NEVA_STATUS_STALE) {
+        neva_println("C7_JOB_CONTROL: FAIL rights/stale generation");
+        sys_exit(1);
+    }
+    for (uint32_t cycle = 0; cycle < NEVA_PROCESS_REPORT_MAX / 2U; cycle++) {
+        uint32_t stop_handle = cycle == 0 ? signal_only : group;
+        if ((NevaStatus)(int64_t)sys_rpc(
+                stop_handle, PROCESS_GROUP_RPC_SIGNAL, SIGSTOP,
+                group_info.generation) != NEVA_STATUS_OK
+            || (NevaStatus)(int64_t)sys_rpc(
+                   group, PROCESS_GROUP_RPC_SIGNAL, SIGCONT,
+                   group_info.generation) != NEVA_STATUS_OK) {
+            neva_println("C7_JOB_CONTROL: FAIL report fill");
+            sys_exit(1);
+        }
+    }
+    if ((NevaStatus)(int64_t)sys_rpc(
+            group, PROCESS_GROUP_RPC_SIGNAL, SIGSTOP,
+            group_info.generation) != NEVA_STATUS_LIMIT_REACHED
+        || (NevaStatus)(int64_t)sys_rpc(
+               process, PROCESS_RPC_QUERY_JOB_CONTROL,
+               (uint64_t)(uintptr_t)&job_info, sizeof(job_info))
+               != NEVA_STATUS_OK
+        || job_info.state != NEVA_PROCESS_RUNNING
+        || job_info.last_transition != NEVA_PROCESS_TRANSITION_CONTINUED) {
+        neva_println("C7_JOB_CONTROL: FAIL report backpressure");
+        sys_exit(1);
+    }
+    for (uint32_t report = 0; report < NEVA_PROCESS_REPORT_MAX; report++) {
+        uint32_t expected_kind = (report & 1U) == 0
+            ? WAIT_KIND_STOPPED : WAIT_KIND_CONTINUED;
+        NevaWaitResult queued = sys_wait_capability(
+            process, WAIT_REPORT_STOPPED | WAIT_REPORT_CONTINUED | WAIT_NOHANG,
+            NEVA_DEADLINE_INFINITE);
+        if (queued.status != NEVA_STATUS_OK || queued.kind != expected_kind) {
+            neva_println("C7_JOB_CONTROL: FAIL report FIFO");
+            sys_exit(1);
+        }
+    }
+    if (sys_wait_capability(
+            (1U << 31) | group_info.generation,
+            WAIT_REPORT_STOPPED | WAIT_NOHANG,
+            NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_BAD_HANDLE) {
+        neva_println("C7_JOB_CONTROL: FAIL forged selector");
+        sys_exit(1);
+    }
+    (void)sys_handle_close(signal_only);
+
+    NevaJobControlEnumerateEntryV1 entries[4];
+    NevaJobControlEnumerateV1 enumeration = {
+        .magic = NEVA_JOB_CONTROL_ENUMERATE_MAGIC,
+        .version = NEVA_JOB_CONTROL_ABI_VERSION,
+        .size = sizeof(enumeration),
+        .entries_address = (uint64_t)(uintptr_t)entries,
+        .capacity = 4,
+    };
+    if ((NevaStatus)(int64_t)sys_rpc(
+            job_control, JOB_CONTROL_RPC_ENUMERATE,
+            (uint64_t)(uintptr_t)&enumeration, sizeof(enumeration))
+            != NEVA_STATUS_OK
+        || enumeration.count != 1
+        || entries[0].process_id != info.process_id
+        || entries[0].process_group_id != group_info.process_group_id
+        || !entries[0].process_handle || !entries[0].group_handle) {
+        neva_println("C7_JOB_CONTROL: FAIL recovery enumeration");
+        sys_exit(1);
+    }
+    (void)sys_handle_close(entries[0].process_handle);
+    (void)sys_handle_close(entries[0].group_handle);
     uint32_t exit_event = (uint32_t)exit_result;
     neva_println("B8_FACTORY_SCOPE: non-root/owned-domain limits PASS");
     neva_println("B8_SESSION_READY: uid-scoped manager/catalog PASS");
     neva_println("C7_PROCESS_CAPABILITY: generation/sequence query PASS");
+    neva_println("C7_JOB_CONTROL: group/FIFO/rights/recovery PASS");
 
-    while (sys_event_wait(exit_event, 0, EVENT_WAIT_NONBLOCK)
-           == NEVA_STATUS_WOULD_BLOCK) {
-        serve_catalog(binding, catalog, system);
+    int restart_manager = 0;
+    while (!restart_manager
+           && sys_event_wait(exit_event, 0, EVENT_WAIT_NONBLOCK)
+                  == NEVA_STATUS_WOULD_BLOCK) {
+        restart_manager = serve_catalog(
+            binding, catalog, system, group, &info, &group_info);
+    }
+    if (restart_manager) sys_exit(77);
+
+    NevaWaitResult exited = sys_wait_capability(
+        process, WAIT_REPORT_EXITED, NEVA_DEADLINE_INFINITE);
+    if (exited.status != NEVA_STATUS_OK || exited.kind != WAIT_KIND_EXITED
+        || exited.child_pid != info.process_id) {
+        neva_println("C7_JOB_CONTROL: FAIL exit wait");
+        sys_exit(1);
     }
 
     if ((NevaStatus)(int64_t)sys_rpc(

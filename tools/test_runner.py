@@ -175,6 +175,9 @@ TESTS = [
     # validation, and last-handle destruction from the production EL0 shell.
     ('vmo-test', [b'C6_VMO_TEST: PASS'], 'pager_vmo_object'),
 
+    ('c7-manager-test', [b'C7_MANAGER_SURFACE: restart-stable calls PASS'],
+     'c7_manager_surface'),
+
     # C1: transactional split/remap, holes, exact frame release, and
     # ASID-scoped stale-TLB removal after per-process CPU migration.
     ('test_munmap', MUNMAP_EXPECTED, 'transactional_munmap'),
@@ -384,6 +387,14 @@ BOOT_CHECKS = [
      'B8: user session cannot resolve authentication secrets'),
     (b'C7_PROCESS_CAPABILITY: generation/sequence query PASS',
      'C7a: typed Process query exposes stable identity and state sequence'),
+    (b'C7_JOB_CONTROL: group/FIFO/rights/recovery PASS',
+     'C7: capability-backed groups, transitions, wait, and recovery'),
+    (b'C7_LIBSILT_MANAGER: scoped POSIX subset PASS',
+     'C7: libsilt uses the scoped EL0 session manager'),
+    (b'C7_FORK_EXEC: inherited/preserved membership PASS',
+     'C7: fork and exec preserve process-group membership'),
+    (b'C7_MANAGER_RESTART: retained generation/query-only recovery PASS',
+     'C7: replacement manager recovers the retained JobControl generation'),
 ]
 
 if VM_FAILURE_TEST:
@@ -573,6 +584,7 @@ def run_tests():
     print("\n--- Shell Tests ---")
     cutover_tests = {
         'help', 'cat_hello_txt', 'cat_test_txt', 'pager_vmo_object',
+        'c7_manager_surface',
     }
     selected_tests = [
         test for test in TESTS

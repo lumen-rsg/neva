@@ -94,6 +94,17 @@ void   exit(int code);
 void   abort(void);
 
 // ============================================================================
+// Process groups and sessions (process.c)
+// ============================================================================
+
+int getpgrp(void);
+int getpgid(int pid);
+int getsid(int pid);
+int setpgid(int pid, int process_group);
+int setsid(void);
+int killpg(int process_group, int signal_number);
+
+// ============================================================================
 // ctype functions (ctype.c)
 // ============================================================================
 

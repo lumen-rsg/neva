@@ -1132,6 +1132,12 @@ void neva_print_int(uint64_t val);
 #define SIGTERM   15
 #define SIGUSR1   16
 #define SIGUSR2   17
+#define SIGCHLD   18
+#define SIGCONT   19
+#define SIGSTOP   20
+#define SIGTSTP   21
+#define SIGTTIN   22
+#define SIGTTOU   23
 
 typedef void (*sighandler_t)(int sig);
 #define SIG_DFL  ((sighandler_t)0)
@@ -1166,13 +1172,32 @@ static inline int sys_revoke(uint32_t handle, uint32_t target_pid) {
 // fork() / exec() Wrappers
 // ============================================================================
 
-// Fork the current process. Returns child PID to parent, 0 to child, -1 on error.
-static inline int64_t sys_fork(void) {
+typedef struct {
+    int64_t child_pid;
+    uint32_t child_process_handle;
+} NevaForkResult;
+
+static inline NevaForkResult sys_fork_capability(void) {
+    register uint64_t x0 __asm__("x0") = 0;
+    register uint64_t x1 __asm__("x1") = 0;
     register uint64_t x8 __asm__("x8") = SYS_FORK;
-    __asm__ volatile("svc #0" : : "r"(x8) : "memory");
-    register uint64_t x0 __asm__("x0");
-    __asm__ volatile("" : "=r"(x0));
-    return (int64_t)x0;
+    __asm__ volatile("svc #0" : "+r"(x0), "+r"(x1)
+        : "r"(x8) : "memory");
+    return (NevaForkResult){
+        .child_pid = (int64_t)x0,
+        .child_process_handle = x0 > 0 && x1 <= UINT32_MAX ? (uint32_t)x1 : 0,
+    };
+}
+
+// Compatibility fork returns only the display PID. Capability-aware callers
+// use sys_fork_capability(); this wrapper closes the otherwise unobserved
+// Process capability so repeated legacy forks do not leak authority.
+static inline int64_t sys_fork(void) {
+    NevaForkResult result = sys_fork_capability();
+    if (result.child_pid > 0 && result.child_process_handle) {
+        (void)sys_handle_close(result.child_process_handle);
+    }
+    return result.child_pid;
 }
 
 // Replace the current image from an execute-authorized file capability.

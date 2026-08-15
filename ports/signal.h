@@ -16,7 +16,13 @@
 #define SIGTERM   15
 #define SIGUSR1   16
 #define SIGUSR2   17
-#define NSIG      18
+#define SIGCHLD   18
+#define SIGCONT   19
+#define SIGSTOP   20
+#define SIGTSTP   21
+#define SIGTTIN   22
+#define SIGTTOU   23
+#define NSIG      24
 
 // Signal handler type
 typedef void (*sighandler_t)(int sig);

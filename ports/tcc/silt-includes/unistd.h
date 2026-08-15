@@ -13,3 +13,8 @@ int mkdir(const char *path, unsigned mode);
 int rmdir(const char *path);
 int rename(const char *old, const char *new);
 int getpid(void);
+int getpgrp(void);
+int getpgid(int pid);
+int getsid(int pid);
+int setpgid(int pid, int process_group);
+int setsid(void);

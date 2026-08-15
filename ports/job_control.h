@@ -6,8 +6,7 @@
 #include <stdint.h>
 
 // Item C7 process and job-control ABI. Published values are append-only within
-// version 1. Process groups and state-event methods remain explicit
-// NOT_SUPPORTED boundaries until their documented C7 slices are implemented.
+// version 1.
 
 #define NEVA_JOB_CONTROL_ABI_VERSION 1U
 
@@ -17,13 +16,13 @@
 #define NEVA_PROCESS_GROUP_CREATE_MAGIC 0x3143474EU // "NGC1"
 #define NEVA_PROCESS_GROUP_MEMBER_MAGIC 0x314D474EU // "NGM1"
 #define NEVA_JOB_CONTROL_CREATE_MAGIC 0x314B4A4EU // "NJK1"
+#define NEVA_JOB_CONTROL_ENUMERATE_MAGIC 0x31454A4EU // "NJE1"
 
 #define NEVA_JOB_CONTROL_MAX_GROUPS 32U
 #define NEVA_PROCESS_GROUP_MAX_MEMBERS 40U
 #define NEVA_PROCESS_REPORT_MAX 8U
 
-// Appended signal values. They are reserved by C7a; delivery becomes live with
-// the C7 stop/continue state-machine slice.
+// Appended job-control signal values implemented by C7.
 #define NEVA_SIGNAL_CHLD 18U
 #define NEVA_SIGNAL_CONT 19U
 #define NEVA_SIGNAL_STOP 20U
@@ -38,6 +37,9 @@ typedef enum {
     JOB_CONTROL_RPC_JOIN = 3,
     JOB_CONTROL_RPC_LEAVE = 4,
     JOB_CONTROL_RPC_ENUMERATE = 5,
+    JOB_CONTROL_RPC_REGISTER_MANAGER_PORT = 6,
+    JOB_CONTROL_RPC_DUP_MANAGER_PORT = 7,
+    JOB_CONTROL_RPC_RECOVER_GROUP = 8,
 } JobControlRpc;
 
 typedef enum {
@@ -64,9 +66,9 @@ typedef enum {
 #define NEVA_PROCESS_GROUP_FLAG_ORPHANED (1U << 0)
 #define NEVA_PROCESS_GROUP_FLAGS_MASK NEVA_PROCESS_GROUP_FLAG_ORPHANED
 
-// C7a publishes this generation- and sequence-qualified Process query. Zero
-// job-control, session, and group identities mean that no C7 membership has
-// been attached; numeric identities are observation only and never authority.
+// This generation- and sequence-qualified Process query reports zero
+// job-control, session, and group identities when no membership is attached;
+// numeric identities are observation only and never authority.
 typedef struct {
     uint32_t magic;
     uint16_t version;
@@ -148,6 +150,32 @@ typedef struct {
     uint64_t reserved1;
 } NevaJobControlCreateV1;
 
+// ENUMERATE publishes one entry per live membership. Handles are minted with
+// query-only rights and are authority; the accompanying numeric identities are
+// generation-qualified recovery metadata only. The caller supplies storage for
+// entries and must provide capacity for the complete snapshot.
+typedef struct {
+    uint32_t group_handle;
+    uint32_t process_handle;
+    uint64_t process_group_id;
+    uint32_t process_group_generation;
+    uint32_t process_id;
+    uint32_t process_generation;
+    uint32_t flags;
+} NevaJobControlEnumerateEntryV1;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint64_t entries_address;
+    uint32_t capacity;
+    uint32_t count;
+    uint32_t flags;
+    uint32_t reserved0;
+    uint64_t reserved[2];
+} NevaJobControlEnumerateV1;
+
 _Static_assert(sizeof(NevaProcessJobInfoV1) == 64U,
                "C7 Process job-info ABI changed");
 _Static_assert(offsetof(NevaProcessJobInfoV1, state_sequence) == 24U,
@@ -162,3 +190,7 @@ _Static_assert(sizeof(NevaProcessGroupMemberV1) == 48U,
                "C7 group-member ABI changed");
 _Static_assert(sizeof(NevaJobControlCreateV1) == 32U,
                "C7 JobControl create ABI changed");
+_Static_assert(sizeof(NevaJobControlEnumerateEntryV1) == 32U,
+               "C7 enumeration-entry ABI changed");
+_Static_assert(sizeof(NevaJobControlEnumerateV1) == 48U,
+               "C7 enumeration ABI changed");
