@@ -714,6 +714,62 @@ static int test_shared_dirty(uint32_t namespace_handle) {
               (void*)(uintptr_t)batch_mapping, 2U * USER_PAGE_SIZE,
               0, 1)
         : NEVA_STATUS_BAD_HANDLE;
+    NevaStatus batch_first_sync = batch_mapping
+            >= (int64_t)USER_MMAP_BASE
+        ? sys_msync(
+              (void*)(uintptr_t)batch_mapping, 2U * USER_PAGE_SIZE,
+              0, NEVA_DEADLINE_INFINITE)
+        : NEVA_STATUS_BAD_HANDLE;
+    NevaVmObjectInfoV1 batch_first_clean = { 0 };
+    NevaStatus batch_first_clean_query = batch_vmo.handle
+        ? (NevaStatus)(int64_t)sys_rpc(
+              batch_vmo.handle, VM_OBJECT_RPC_QUERY,
+              (uint64_t)(uintptr_t)&batch_first_clean,
+              sizeof(batch_first_clean))
+        : NEVA_STATUS_BAD_HANDLE;
+    if (batch_first_sync == NEVA_STATUS_OK
+        && batch_mapping >= (int64_t)USER_MMAP_BASE
+        && batch_mapping < (int64_t)USER_MMAP_TOP - USER_PAGE_SIZE) {
+        volatile uint8_t* first =
+            (volatile uint8_t*)(uintptr_t)batch_mapping;
+        volatile uint8_t* second = first + USER_PAGE_SIZE;
+        first[0] = 'A';
+        first[1] = '0';
+        second[0] = 'A';
+        second[1] = '1';
+    }
+    NevaVmObjectInfoV1 batch_async_dirty = { 0 };
+    NevaStatus batch_async_dirty_query = batch_vmo.handle
+        ? (NevaStatus)(int64_t)sys_rpc(
+              batch_vmo.handle, VM_OBJECT_RPC_QUERY,
+              (uint64_t)(uintptr_t)&batch_async_dirty,
+              sizeof(batch_async_dirty))
+        : NEVA_STATUS_BAD_HANDLE;
+    NevaStatus batch_async_invalid = batch_mapping
+            >= (int64_t)USER_MMAP_BASE
+        ? sys_msync(
+              (void*)(uintptr_t)batch_mapping, 3U * USER_PAGE_SIZE,
+              NEVA_MSYNC_ASYNC, 0)
+        : NEVA_STATUS_BAD_HANDLE;
+    NevaVmObjectInfoV1 batch_after_async_invalid = { 0 };
+    NevaStatus batch_after_async_invalid_query = batch_vmo.handle
+        ? (NevaStatus)(int64_t)sys_rpc(
+              batch_vmo.handle, VM_OBJECT_RPC_QUERY,
+              (uint64_t)(uintptr_t)&batch_after_async_invalid,
+              sizeof(batch_after_async_invalid))
+        : NEVA_STATUS_BAD_HANDLE;
+    NevaStatus batch_async = batch_mapping >= (int64_t)USER_MMAP_BASE
+        ? sys_msync(
+              (void*)(uintptr_t)batch_mapping, 2U * USER_PAGE_SIZE,
+              NEVA_MSYNC_ASYNC, 0)
+        : NEVA_STATUS_BAD_HANDLE;
+    NevaVmObjectInfoV1 batch_pending = { 0 };
+    NevaStatus batch_pending_query = batch_vmo.handle
+        ? (NevaStatus)(int64_t)sys_rpc(
+              batch_vmo.handle, VM_OBJECT_RPC_QUERY,
+              (uint64_t)(uintptr_t)&batch_pending,
+              sizeof(batch_pending))
+        : NEVA_STATUS_BAD_HANDLE;
     NevaStatus batch_sync = batch_mapping >= (int64_t)USER_MMAP_BASE
         ? sys_msync(
               (void*)(uintptr_t)batch_mapping, 2U * USER_PAGE_SIZE,
@@ -729,7 +785,7 @@ static int test_shared_dirty(uint32_t namespace_handle) {
             >= (int64_t)USER_MMAP_BASE
         ? sys_msync(
               (void*)(uintptr_t)batch_mapping, 2U * USER_PAGE_SIZE,
-              0, 1)
+              NEVA_MSYNC_ASYNC, 0)
         : NEVA_STATUS_BAD_HANDLE;
     int batch_bytes = 0;
     if (batch_sync == NEVA_STATUS_OK && batch_clean.resident_pages == 0
@@ -738,8 +794,8 @@ static int test_shared_dirty(uint32_t namespace_handle) {
         volatile const uint8_t* first =
             (volatile const uint8_t*)(uintptr_t)batch_mapping;
         volatile const uint8_t* second = first + USER_PAGE_SIZE;
-        batch_bytes = first[0] == 'M' && first[1] == '0'
-            && second[0] == 'M' && second[1] == '1';
+        batch_bytes = first[0] == 'A' && first[1] == '0'
+            && second[0] == 'A' && second[1] == '1';
     }
     NevaStatus batch_unmap = batch_mapping >= (int64_t)USER_MMAP_BASE
         ? sys_munmap(
@@ -787,6 +843,18 @@ static int test_shared_dirty(uint32_t namespace_handle) {
             && batch_after_invalid_query == NEVA_STATUS_OK
             && batch_after_invalid.dirty_pages == 2
             && batch_expired == NEVA_STATUS_TIMED_OUT
+            && batch_first_sync == NEVA_STATUS_OK
+            && batch_first_clean_query == NEVA_STATUS_OK
+            && batch_first_clean.dirty_pages == 0
+            && batch_first_clean.resident_pages == 2
+            && batch_async_dirty_query == NEVA_STATUS_OK
+            && batch_async_dirty.dirty_pages == 2
+            && batch_async_invalid == NEVA_STATUS_INVALID_ARGUMENT
+            && batch_after_async_invalid_query == NEVA_STATUS_OK
+            && batch_after_async_invalid.dirty_pages == 2
+            && batch_async == NEVA_STATUS_OK
+            && batch_pending_query == NEVA_STATUS_OK
+            && batch_pending.dirty_pages != 0
             && batch_sync == NEVA_STATUS_OK
             && batch_clean_query == NEVA_STATUS_OK
             && batch_clean.dirty_pages == 0
@@ -997,6 +1065,7 @@ void main(void) {
     neva_println("C6_SYNC_WRITEBACK: deadline/error/durable refill PASS");
     neva_println("C6_BATCH_WRITEBACK: two-page atomic admission/refill PASS");
     neva_println("C6_SYNC_INVALIDATE: clean eviction/refault PASS");
+    neva_println("C6_ASYNC_BATCH: nonblocking two-page admission/join PASS");
     if (test_system_ro_namespace() < 0) {
         neva_println("B6_SYSTEM_RO_NAMESPACE: FAIL");
         sys_exit(1);

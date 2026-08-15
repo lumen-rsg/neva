@@ -882,7 +882,8 @@ static void writeback_batch_pages_release(
 
 static NevaStatus vm_writeback_start_batch(
         NevaThread* caller, uintptr_t address, uint64_t length,
-        int invalidate, NevaEvent** completion_out) {
+        int invalidate, int fail_on_dirty_error,
+        NevaEvent** completion_out) {
     if (!caller || !caller->address_space || !completion_out
         || *completion_out || length == 0
         || (address & (USER_PAGE_SIZE - 1U)) != 0
@@ -963,7 +964,8 @@ static NevaStatus vm_writeback_start_batch(
             status = NEVA_STATUS_BUSY;
             break;
         }
-        if (resident->dirty_error == NEVA_STATUS_IO) {
+        if (fail_on_dirty_error
+            && resident->dirty_error == NEVA_STATUS_IO) {
             status = NEVA_STATUS_IO;
             break;
         }
@@ -1184,8 +1186,15 @@ NevaStatus vm_writeback_async(NevaThread* caller,
     if (flags != NEVA_MSYNC_ASYNC || deadline_ns != 0) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    return vm_writeback_start(
-        caller, address, length, 0, 0, NULL);
+    if (length == USER_PAGE_SIZE) {
+        return vm_writeback_start(
+            caller, address, length, 0, 0, NULL);
+    }
+    NevaEvent* completion = NULL;
+    NevaStatus status = vm_writeback_start_batch(
+        caller, address, length, 0, 0, &completion);
+    object_release(completion ? &completion->base : NULL);
+    return status;
 }
 
 NevaStatus vm_writeback_sync(
@@ -1204,7 +1213,7 @@ NevaStatus vm_writeback_sync(
               caller, address, length, 1, 1, &completion)
         : vm_writeback_start_batch(
               caller, address, length,
-              (flags & NEVA_MSYNC_INVALIDATE) != 0, &completion);
+              (flags & NEVA_MSYNC_INVALIDATE) != 0, 1, &completion);
     if (!completion) return status;
     int blocked = 0;
     status = event_wait(

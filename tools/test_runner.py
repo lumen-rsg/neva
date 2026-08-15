@@ -336,6 +336,8 @@ BOOT_CHECKS = [
      'C6s: multi-page sync admitted and durably refilled the full range'),
     (b'C6_SYNC_INVALIDATE: clean eviction/refault PASS',
      'C6t: synchronous writeback evicted and refaulted clean ranges'),
+    (b'C6_ASYNC_BATCH: nonblocking two-page admission/join PASS',
+     'C6u: asynchronous batch returned before durable completion'),
     (b'B5_MUTATION: create/write/rename/link/unlink PASS',
      'B5: writable provider mutation transaction'),
     (b'B5_MUTATION_FAILURE: conflict rollback PASS',

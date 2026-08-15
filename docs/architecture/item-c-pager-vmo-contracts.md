@@ -86,7 +86,8 @@ completion; synchronous deadlines, multi-page ranges, and invalidate-after-sync
 remain unsupported. C6r adds one-page synchronous waiting with absolute
 deadlines and exact terminal error observation. C6s batches bounded synchronous
 ranges. C6t implements synchronous `MSYNC | INVALIDATE` for the same bounded
-one-to-eight-page range.
+one-to-eight-page range. C6u extends `NEVA_MSYNC_ASYNC` to bounded multi-page
+ranges.
 
 The register ABI is:
 
@@ -435,6 +436,18 @@ dirty generation or other eviction conflict completes the invalidate aggregate
 with `BUSY` and leaves the whole range resident. Caller timeout unlinks only the
 waiter: admitted writeback and its eventual clean eviction continue.
 
+C6u accepts `NEVA_MSYNC_ASYNC` with a zero deadline for the same aligned
+one-to-eight-page range. One page retains the C6q transaction; two through eight
+pages reuse the C6s prepare/revalidate/commit path, including all-or-nothing
+record, grant, delivery, alias-protection, and dirty-generation publication.
+The caller releases its aggregate observation reference immediately after
+admission, while the batch remains owned by its attached records until every
+page reaches a terminal result. Already-active pages join without duplicate
+delivery, and clean or absent ranges return immediate success. A later provider
+failure restores the exact generation and I/O error for synchronous observation;
+an explicit asynchronous call may retry an errored dirty page. Invalidate remains
+synchronous-only, and any nonzero async deadline is invalid.
+
 Invalidation is page-aligned and generation-qualified. Clean unused pages may be
 discarded; synchronous invalidate-after-writeback may also remove matching live
 PTEs while preserving their VMAs. Truncate first advances object generation and
@@ -532,6 +545,16 @@ probe then observes zero dirty and resident pages while retaining the original
 VMA, and direct access refaults `T6`, `S6`, `M0`, and `M1` byte-identically. The
 injected `E6` durability failure proves that failed invalidate-after-sync keeps
 one dirty resident page. Asynchronous multi-page writeback, dependency recursion,
+execution-backed demand paging, and deterministic EL0 victim selection remain.
+
+C6u redirties the two-page production mapping as `A0` and `A1`, injects a
+bounded provider delay on page one, and admits both generations with one
+asynchronous call. The immediate VMO query still observes a dirty charge, proving
+the call returned before durable completion. A synchronous invalidate joins the
+same records without duplicate delivery, waits for both pages, evicts them, and
+refaults `A0`/`A1`; provider and vfsd restart preserve those bytes. Invalid
+three-page asynchronous admission leaves both dirty charges unchanged, and a
+clean absent async range is an immediate no-op. Dependency recursion,
 execution-backed demand paging, and deterministic EL0 victim selection remain.
 
 ## Transactions, locks, and accounting

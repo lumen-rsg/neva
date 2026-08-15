@@ -1332,6 +1332,23 @@ Progress:
   clean 78-check SMP-8 runs. Asynchronous multi-page ranges, dependency
   recursion, executed-instruction paging, and deterministic EL0 victim
   selection remain open.
+- C6u extends `NEVA_MSYNC_ASYNC` to bounded two-through-eight-page ranges by
+  reusing C6s atomic prepare/revalidate/commit. The caller releases its aggregate
+  observation reference after admission, while record-attached batch members
+  retain the transaction to terminal completion. Already-active pages join
+  without duplicate provider delivery; clean or absent ranges are immediate
+  no-ops, later failures remain dirty and synchronously observable, and explicit
+  async retry bypasses the retained I/O refusal. The production probe redirties
+  both pages as `A0`/`A1`, returns from async admission while a deliberately
+  delayed page-one generation is still charged, then joins with synchronous
+  invalidate, observes zero residency, and refaults both bytes through the
+  original VMA. Invalid three-page admission leaves both dirty charges intact,
+  and provider plus vfsd restart preserve `A0`/`A1`. Dependency recursion,
+  executed-instruction paging, and deterministic EL0 victim selection remain
+  open. The warning-clean build, all 30 host suites, and all eight
+  sanitizer-backed fuzz domains pass. Canonical clean-media QEMU regression
+  passes 72/75/79 checks at 1/4/8 vCPUs, including two consecutive clean
+  79-check SMP-8 runs.
 
 ## Observed verification baseline
 
@@ -1344,13 +1361,13 @@ Progress:
 - All 30 host suites pass. Sanitizer-backed libFuzzer harnesses eight domains for
   5,000 ELF, DTB, filesystem, init-manifest, boot-bundle, filesystem-service,
   service-format, and network-protocol inputs without a finding.
-- Full QEMU runs pass 71 checks at 1 vCPU, 74 at 4 vCPUs, and 78 at 8 vCPUs,
+- Full QEMU runs pass 72 checks at 1 vCPU, 75 at 4 vCPUs, and 79 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
   hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
   close-on-exec commit/rollback behavior, C6 typed pager lifecycle, VMA
   ownership, and return-handoff behavior, the Item B baseline, and SMP stress.
-  Two consecutive full 8-vCPU runs pass on the C6t implementation. The earlier
+  Two consecutive full 8-vCPU runs pass on the C6u implementation. The earlier
   C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
   passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.

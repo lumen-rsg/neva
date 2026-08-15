@@ -73,6 +73,7 @@ typedef struct {
     uint32_t node;
     uint8_t writeback_error_injected;
     uint8_t writeback_delay_injected;
+    uint8_t async_batch_delay_injected;
 } FsdPagerBinding;
 
 _Static_assert(sizeof(FsdOverlay) == FSD_OVERLAY_SECTORS * 512U,
@@ -1728,6 +1729,13 @@ static NevaStatus serve_page_fault(FsdState* state,
                         && state->overlay.data[file_offset + 1U] == '1'))
                 && !binding->writeback_delay_injected) {
                 binding->writeback_delay_injected = 1;
+                sys_sleep(20);
+            }
+            if (fault->page_index == 1 && valid_bytes >= 2
+                && state->overlay.data[file_offset] == 'A'
+                && state->overlay.data[file_offset + 1U] == '1'
+                && !binding->async_batch_delay_injected) {
+                binding->async_batch_delay_injected = 1;
                 sys_sleep(20);
             }
             if (fault->page_index == 0 && valid_bytes >= 2

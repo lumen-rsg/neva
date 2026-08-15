@@ -863,10 +863,21 @@ sanitizer-backed fuzz domains pass. Canonical clean-media QEMU regression passes
 71/74/78 checks at 1/4/8 vCPUs, including two consecutive clean 78-check SMP-8
 runs.
 
-Asynchronous multi-page `MSYNC`, dependency-chain
+C6u extends `NEVA_MSYNC_ASYNC` to two-through-eight-page ranges through the C6s
+atomic batch admission path. The caller drops its aggregate observation reference
+after publication while record-attached members own the batch to terminal
+completion. Already-active pages join without duplicate delivery, later failures
+remain observable to synchronous callers, and async calls can explicitly retry
+retained I/O errors. The production probe returns while delayed page-one
+writeback remains dirty, then joins, invalidates, and refaults durable `A0`/`A1`.
+The warning-clean build, all 30 host suites, and all eight sanitizer-backed fuzz
+domains pass. Canonical clean-media QEMU regression passes 72/75/79 checks at
+1/4/8 vCPUs, including two consecutive clean 79-check SMP-8 runs.
+
+Dependency-chain
 recursion detection, executed-instruction demand paging, and deterministic EL0
 victim selection remain C6 work. Syscall 63 implements clean discard and aligned
-shrink truncate; syscalls 64-65 implement the bounded C6q-C6t writeback boundary.
+shrink truncate; syscalls 64-65 implement the bounded C6q-C6u writeback boundary.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

@@ -886,16 +886,16 @@ static int verify_filesystem_restarts(void) {
     }
     if (terminate_and_restart(provider) < 0
         || read_namespace_path("nevfs/test.txt", "Hello from Neva!") < 0
-        || read_namespace_path("nevfs/state.link", "M0 durable state\n") < 0
+        || read_namespace_path("nevfs/state.link", "A0 durable state\n") < 0
         || read_namespace_path_at(
-               "nevfs/state.link", USER_PAGE_SIZE, "M1") < 0) {
+               "nevfs/state.link", USER_PAGE_SIZE, "A1") < 0) {
         return -2;
     }
     if (terminate_and_restart(vfsd) < 0
         || read_namespace_path("nevfs/test.txt", "Hello from Neva!") < 0
-        || read_namespace_path("nevfs/state.link", "M0 durable state\n") < 0
+        || read_namespace_path("nevfs/state.link", "A0 durable state\n") < 0
         || read_namespace_path_at(
-               "nevfs/state.link", USER_PAGE_SIZE, "M1") < 0) {
+               "nevfs/state.link", USER_PAGE_SIZE, "A1") < 0) {
         return -3;
     }
     return 0;
