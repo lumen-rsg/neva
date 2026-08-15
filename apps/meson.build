@@ -137,6 +137,7 @@ libneva_object = custom_target(
     command: [
         cross_cc,
     ] + app_c_args + [
+        '-ffunction-sections', '-fdata-sections',
         '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
         '-c', '@INPUT@', '-o', '@OUTPUT@',
     ],

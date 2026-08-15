@@ -41,6 +41,11 @@ KERNEL_NAME = next(
      if arg.startswith('--kernel=')),
     'neva.elf',
 )
+NEVFS_IMAGE = Path(next(
+    (arg.removeprefix('--nevfs-image=') for arg in sys.argv[1:]
+     if arg.startswith('--nevfs-image=')),
+    str(BUILD_DIR / 'nevfs.img'),
+)).resolve()
 VM_FAILURE_TEST = '--vm-failure-test' in sys.argv[1:]
 LEGACY_SHELL_SUITE = '--legacy-shell-suite' in sys.argv[1:]
 ONLY = next(
@@ -460,8 +465,9 @@ class QemuSession:
     def start(self):
         self.media_context = tempfile.TemporaryDirectory(prefix='neva-qemu-media-')
         media_dir = Path(self.media_context.name)
-        for image in ('disk.img', 'ext4.img', 'nevfs.img'):
+        for image in ('disk.img', 'ext4.img'):
             shutil.copyfile(BUILD_DIR / image, media_dir / image)
+        shutil.copyfile(NEVFS_IMAGE, media_dir / 'nevfs.img')
         # The private fourth disk is reserved for destructive blockd tests. The
         # three filesystem services use their real fixture devices directly.
         with (media_dir / 'scratch.img').open('wb') as scratch:

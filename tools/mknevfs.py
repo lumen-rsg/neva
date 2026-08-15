@@ -165,9 +165,10 @@ def main():
         if idx + 1 < len(sys.argv):
             apps_list = sys.argv[idx + 1].split()
 
-    if '--extra-app' in sys.argv:
-        idx = sys.argv.index('--extra-app')
-        if idx + 2 < len(sys.argv):
+    for idx, argument in enumerate(sys.argv):
+        if argument == '--extra-app':
+            if idx + 2 >= len(sys.argv):
+                raise ValueError('--extra-app requires a name and path')
             extra_apps.append((sys.argv[idx + 1], sys.argv[idx + 2]))
 
     if '--init-manifest' in sys.argv:

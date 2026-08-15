@@ -146,7 +146,8 @@ static void shell_jobs_reap(ShellJob jobs[SHELL_JOB_MAX]) {
     }
 }
 
-static int shell_wait_foreground(ShellJob* job, uint32_t shell_group) {
+static int shell_wait_foreground(ShellJob* job, uint32_t shell_group,
+                                 int* exit_status) {
     uint32_t tty = neva_tty_handle();
     if (neva_tty_set_foreground(tty, job->group) != NEVA_STATUS_OK) return -1;
     if (job->stopped) {
@@ -166,6 +167,7 @@ static int shell_wait_foreground(ShellJob* job, uint32_t shell_group) {
         job->stopped = 1;
         return 1;
     }
+    if (exit_status) *exit_status = waited.exit_status;
     shell_job_close(job);
     return 0;
 }
@@ -400,10 +402,11 @@ static int shell_exec(uint32_t root, const char* name,
                     result = 0;
                 }
             } else {
+                int exit_status = 0;
                 int waited = shell_wait_foreground(
-                    &jobs[slot], shell_group);
+                    &jobs[slot], shell_group, &exit_status);
                 if (waited == 1) shell_job_print(slot, &jobs[slot]);
-                result = waited < 0 ? -1 : 0;
+                result = waited < 0 ? -1 : waited == 1 ? 0 : exit_status;
             }
             if (result < 0) {
                 (void)shell_group_signal(jobs[slot].group, SIGKILL);
@@ -554,6 +557,7 @@ void main(int argc, char* argv[]) {
 
     char buffer[128];
     ShellJob jobs[SHELL_JOB_MAX] = { 0 };
+    int last_status = 0;
     while (1) {
         shell_jobs_reap(jobs);
         // User-aware prompt
@@ -586,7 +590,7 @@ void main(int argc, char* argv[]) {
 
         if (strcmp(tokens[0], "help") == 0) {
             neva_println("Built-ins: help, about, ls [path], cat <file>, chmod, mkdir, chown,");
-            neva_println("  jobs, fg <job>, bg <job>, kbdstat, vmo-test, c9bench, exit");
+            neva_println("  jobs, fg <job>, bg <job>, status, kbdstat, vmo-test, c9bench, exit");
             neva_println("External: cp, rm, mv, touch, ln, ps, meminfo, kmsg, uname, sleep,");
             neva_println("  hostname, id, whoami, passwd, su, adduser, echo, ...");
         }
@@ -608,6 +612,11 @@ void main(int argc, char* argv[]) {
                 if (jobs[i].process) shell_job_print(i, &jobs[i]);
             }
         }
+        else if (strcmp(tokens[0], "status") == 0) {
+            neva_print("status=");
+            neva_print_int((uint64_t)(uint32_t)last_status);
+            neva_putc('\n');
+        }
         else if ((strcmp(tokens[0], "fg") == 0
                   || strcmp(tokens[0], "bg") == 0) && ntokens > 1) {
             int slot = shell_job_index(tokens[1]);
@@ -621,7 +630,7 @@ void main(int argc, char* argv[]) {
                 }
             } else {
                 int waited = shell_wait_foreground(
-                    &jobs[slot], shell_group);
+                    &jobs[slot], shell_group, NULL);
                 if (waited == 1) shell_job_print(slot, &jobs[slot]);
             }
         }
@@ -687,10 +696,15 @@ void main(int argc, char* argv[]) {
             }
             argv_buf[pos] = '\0';
 
-            if (shell_exec(root, tokens[0], argv_buf, (size_t)pos,
-                           background, shell_group, jobs) < 0) {
+            int status = shell_exec(
+                root, tokens[0], argv_buf, (size_t)pos,
+                background, shell_group, jobs);
+            if (status < 0) {
                 neva_print("Unknown: ");
                 neva_println(tokens[0]);
+                last_status = 127;
+            } else {
+                last_status = status;
             }
         }
     }

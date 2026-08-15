@@ -9,11 +9,13 @@
 #define FSD_DIRECTORY_OBJECT_OFFSET 0x100ULL
 #define FSD_FILE_OBJECT_OFFSET 0x200ULL
 #define FSD_PAGER_OBJECT_OFFSET 0x300ULL
-#define FSD_NODE_MAX 16U
+#define FSD_NODE_MAX 192U
+#define FSD_DYNAMIC_NODE_BASE 16U
+#define FSD_NODE_NAME_MAX 64U
 #define FSD_OVERLAY_NODE 6U
 #define FSD_OVERLAY_PAGE_COUNT 2U
 #define FSD_OVERLAY_DATA_MAX (FSD_OVERLAY_PAGE_COUNT * USER_PAGE_SIZE)
-#define FSD_PAGER_BINDING_MAX 8U
+#define FSD_PAGER_BINDING_MAX 16U
 #define FSD_PAGE_CACHE_LIMIT 2U
 #define FSD_JOURNAL_HEADER_SECTOR 24ULL
 #define FSD_JOURNAL_PAYLOAD_SECTOR 25ULL
@@ -114,6 +116,10 @@ typedef struct {
     uint32_t health_generation;
     uint32_t directory_generation;
     FsdNode nodes[FSD_NODE_MAX];
+    char node_names[FSD_NODE_MAX - FSD_DYNAMIC_NODE_BASE][FSD_NODE_NAME_MAX];
+    uint32_t import_inodes[FSD_NODE_MAX];
+    uint8_t import_nodes[FSD_NODE_MAX];
+    uint8_t import_block[4096];
     FsdOverlay overlay;
     FsdOverlay journal_payload;
     FsdOverlay journal_home;
@@ -748,6 +754,95 @@ static int nevfs_node_from_inode(FsdState* state, uint32_t inode_table,
     return 0;
 }
 
+static int nevfs_import_tree(FsdState* state, uint32_t inode_table) {
+    uint8_t inode[128];
+    uint32_t next_node = FSD_DYNAMIC_NODE_BASE;
+    uint32_t head = 0;
+    uint32_t tail = 1;
+    state->import_inodes[0] = 2;
+    state->import_nodes[0] = 0;
+    while (head < tail) {
+        uint32_t directory_inode = state->import_inodes[head];
+        uint32_t parent_node = state->import_nodes[head++];
+        if (read_nevfs_inode(state, inode_table, directory_inode, inode) < 0
+            || (read_le16(inode) & 0xF000U) != 0x4000U) {
+            return -1;
+        }
+        uint32_t directory_size = read_le32(inode + 4);
+        if (directory_size == 0 || directory_size % sizeof(state->import_block)
+                != 0
+            || directory_size / sizeof(state->import_block) > 12U) {
+            return -1;
+        }
+        uint32_t block_count = directory_size / sizeof(state->import_block);
+        for (uint32_t block_index = 0; block_index < block_count;
+             block_index++) {
+            uint32_t directory_block = read_le32(inode + 44 + block_index * 4U);
+            if (!directory_block
+                || block_submit(
+                       state, (uint64_t)directory_block * 8U, 8,
+                       state->import_block) < 0) {
+                return -1;
+            }
+            for (uint32_t offset = 0;
+                 offset + 8U <= sizeof(state->import_block);) {
+                uint32_t inode_number = read_le32(state->import_block + offset);
+                uint16_t record = read_le16(state->import_block + offset + 4);
+                uint8_t length = state->import_block[offset + 6];
+                if (record < 8U
+                    || record > sizeof(state->import_block) - offset
+                    || length > record - 8U) {
+                    return -1;
+                }
+                const uint8_t* name = state->import_block + offset + 8U;
+                int special = length == 1U && name[0] == '.';
+                special = special || (length == 2U && name[0] == '.'
+                                       && name[1] == '.');
+                if (inode_number && !special) {
+                    int existing = -1;
+                    for (uint32_t node = 1; node < FSD_NODE_MAX; node++) {
+                        if (state->nodes[node].active
+                            && state->nodes[node].parent == parent_node
+                            && state->nodes[node].name_length == length
+                            && bytes_equal(
+                                   name, state->nodes[node].name, length)) {
+                            existing = (int)node;
+                            break;
+                        }
+                    }
+                    uint32_t child_node;
+                    if (existing >= 0) {
+                        child_node = (uint32_t)existing;
+                    } else {
+                        if (length == 0 || length >= FSD_NODE_NAME_MAX) {
+                            return -1;
+                        }
+                        if (next_node >= FSD_NODE_MAX) return 0;
+                        child_node = next_node++;
+                        char* stored_name = state->node_names[
+                            child_node - FSD_DYNAMIC_NODE_BASE];
+                        memcpy(stored_name, name, length);
+                        stored_name[length] = '\0';
+                        if (nevfs_node_from_inode(
+                                state, inode_table, inode_number, child_node,
+                                stored_name, (uint8_t)parent_node) < 0) {
+                            return -1;
+                        }
+                    }
+                    if (state->nodes[child_node].kind
+                            == NEVA_FS_KIND_DIRECTORY) {
+                        if (tail >= FSD_NODE_MAX) return 0;
+                        state->import_inodes[tail] = inode_number;
+                        state->import_nodes[tail++] = (uint8_t)child_node;
+                    }
+                }
+                offset += record;
+            }
+        }
+    }
+    return 0;
+}
+
 static int init_nevfs_nodes(FsdState* state) {
     uint8_t block[4096];
     if (block_submit(state, 16, 8, block) < 0) return -1;
@@ -785,29 +880,31 @@ static int init_nevfs_nodes(FsdState* state) {
     set_node(state, 0, "", 0, NEVA_FS_KIND_DIRECTORY, 0, 0, 0755);
     set_node(state, 1, "test.txt", 0, NEVA_FS_KIND_FILE,
              state->file_start_sector, state->file_size, 0644);
-    return nevfs_node_from_inode(state, inode_table, etc, 2, "etc", 0) < 0
-            || nevfs_node_from_inode(
-                   state, inode_table, passwd, 3, "passwd", 2) < 0
-            || nevfs_node_from_inode(state, inode_table, bin, 4, "bin", 0) < 0
-            || nevfs_node_from_inode(state, inode_table, executable, 5,
-                                     "true", 4) < 0
-            || nevfs_node_from_inode(
-                   state, inode_table, shadow, 7, "shadow", 2) < 0
-            || nevfs_node_from_inode(
-                   state, inode_table, group, 8, "group", 2) < 0
-            || nevfs_node_from_inode(state, inode_table, var, 9, "var", 0) < 0
-            || nevfs_node_from_inode(state, inode_table, lib, 10, "lib", 9) < 0
-            || nevfs_node_from_inode(
-                   state, inode_table, shell, 11, "shell", 10) < 0
-            || nevfs_node_from_inode(
-                   state, inode_table, vfs_client, 12, "vfs-client", 10) < 0
-            || nevfs_node_from_inode(
-                   state, inode_table, boot, 13, "boot", 0) < 0
-            || nevfs_node_from_inode(
-                   state, inode_table, boot_etc, 14, "etc", 13) < 0
-            || nevfs_node_from_inode(
-                   state, inode_table, hello, 15, "hello.txt", 14) < 0
-        ? -1 : 0;
+    if (nevfs_node_from_inode(state, inode_table, etc, 2, "etc", 0) < 0
+        || nevfs_node_from_inode(
+               state, inode_table, passwd, 3, "passwd", 2) < 0
+        || nevfs_node_from_inode(state, inode_table, bin, 4, "bin", 0) < 0
+        || nevfs_node_from_inode(state, inode_table, executable, 5,
+                                 "true", 4) < 0
+        || nevfs_node_from_inode(
+               state, inode_table, shadow, 7, "shadow", 2) < 0
+        || nevfs_node_from_inode(
+               state, inode_table, group, 8, "group", 2) < 0
+        || nevfs_node_from_inode(state, inode_table, var, 9, "var", 0) < 0
+        || nevfs_node_from_inode(state, inode_table, lib, 10, "lib", 9) < 0
+        || nevfs_node_from_inode(
+               state, inode_table, shell, 11, "shell", 10) < 0
+        || nevfs_node_from_inode(
+               state, inode_table, vfs_client, 12, "vfs-client", 10) < 0
+        || nevfs_node_from_inode(
+               state, inode_table, boot, 13, "boot", 0) < 0
+        || nevfs_node_from_inode(
+               state, inode_table, boot_etc, 14, "etc", 13) < 0
+        || nevfs_node_from_inode(
+               state, inode_table, hello, 15, "hello.txt", 14) < 0) {
+        return -1;
+    }
+    return nevfs_import_tree(state, inode_table);
 }
 
 static uint32_t crc32_bytes(const uint8_t* bytes, size_t length) {
@@ -1028,6 +1125,13 @@ static NevaStatus serve_mount(FsdState* state, uint32_t port,
     return NEVA_STATUS_NOT_SUPPORTED;
 }
 
+static int node_is_executable(const FsdState* state, uint32_t node) {
+    return state && state->kind == FSD_NEVFS && node < FSD_NODE_MAX
+        && node != FSD_OVERLAY_NODE && state->nodes[node].active
+        && state->nodes[node].kind == NEVA_FS_KIND_FILE
+        && (state->nodes[node].mode & 0111U) != 0;
+}
+
 static uint32_t file_method_mask(const FsdState* state, uint32_t node,
                                  uint32_t requested_rights) {
     uint32_t methods = 0;
@@ -1043,7 +1147,7 @@ static uint32_t file_method_mask(const FsdState* state, uint32_t node,
             | (1U << (REMOTE_FILE_RPC_RESIZE - 1U))
             | (1U << (REMOTE_FILE_RPC_SYNC - 1U));
     }
-    if (state->kind == FSD_NEVFS && node == 5U
+    if (node_is_executable(state, node)
         && (requested_rights & HANDLE_RIGHT_EXECUTE_MAP) != 0) {
         methods |= 1U << (REMOTE_FILE_RPC_OPEN_PAGER - 1U);
     }
@@ -1415,7 +1519,8 @@ static NevaStatus serve_file(FsdState* state, uint32_t port,
             .object_generation = state->nodes[node].generation,
             .rights = HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ
                 | (node == FSD_OVERLAY_NODE ? HANDLE_RIGHT_WRITE_DATA : 0)
-                | (node == 5U ? HANDLE_RIGHT_EXECUTE_MAP : 0),
+                | (node_is_executable(state, node)
+                    ? HANDLE_RIGHT_EXECUTE_MAP : 0),
             .byte_size = byte_size,
             .change_generation = node == FSD_OVERLAY_NODE
                 ? state->overlay.generation : state->nodes[node].generation,
@@ -1429,7 +1534,7 @@ static NevaStatus serve_file(FsdState* state, uint32_t port,
     }
     if (call->method == REMOTE_FILE_RPC_OPEN_PAGER
         && call->payload_length == 0
-        && (node == 5U || node == FSD_OVERLAY_NODE)) {
+        && (node_is_executable(state, node) || node == FSD_OVERLAY_NODE)) {
         *reply_handle = mint_object(
             port, NEVA_OBJECT_TYPE_PAGER_FILE, NEVA_PAGER_FILE_INTERFACE_ID,
             state->provider_id + FSD_PAGER_OBJECT_OFFSET + node,
@@ -1545,11 +1650,11 @@ static FsdPagerBinding* pager_binding_find_reusable(
     return NULL;
 }
 
-static uint32_t pager_vmo_rights(uint32_t node) {
+static uint32_t pager_vmo_rights(const FsdState* state, uint32_t node) {
     uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC
         | HANDLE_RIGHT_TRANSFER | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_ADMIN;
     if (node == FSD_OVERLAY_NODE) rights |= HANDLE_RIGHT_WRITE;
-    if (node == 5U) rights |= HANDLE_RIGHT_EXECUTE_MAP;
+    if (node_is_executable(state, node)) rights |= HANDLE_RIGHT_EXECUTE_MAP;
     return rights;
 }
 
@@ -1704,16 +1809,16 @@ static NevaStatus serve_pager(FsdState* state, uint32_t port,
     if (state->kind != FSD_NEVFS
         || call->object_id < state->provider_id + FSD_PAGER_OBJECT_OFFSET
         || call->object_id
-               > state->provider_id + FSD_PAGER_OBJECT_OFFSET
-                   + FSD_OVERLAY_NODE) {
+               >= state->provider_id + FSD_PAGER_OBJECT_OFFSET
+                   + FSD_NODE_MAX) {
         return NEVA_STATUS_STALE;
     }
     uint64_t node_value = call->object_id - state->provider_id
         - FSD_PAGER_OBJECT_OFFSET;
-    if (node_value != 5U && node_value != FSD_OVERLAY_NODE) {
+    uint32_t node = (uint32_t)node_value;
+    if (node != FSD_OVERLAY_NODE && !node_is_executable(state, node)) {
         return NEVA_STATUS_STALE;
     }
-    uint32_t node = (uint32_t)node_value;
     uint64_t byte_size = node == FSD_OVERLAY_NODE
         ? state->overlay.data_length : state->nodes[node].size;
     uint64_t backing_generation = node == FSD_OVERLAY_NODE
@@ -1790,7 +1895,7 @@ static NevaStatus serve_pager(FsdState* state, uint32_t port,
             state, node, backing_generation, rounded_size);
         if (reusable) {
             uint32_t duplicate = sys_handle_dup(
-                reusable->vmo_control, pager_vmo_rights(node));
+                reusable->vmo_control, pager_vmo_rights(state, node));
             if (!duplicate) return NEVA_STATUS_NO_MEMORY;
             *reply_handle = duplicate;
             return NEVA_STATUS_OK;
@@ -1800,9 +1905,11 @@ static NevaStatus serve_pager(FsdState* state, uint32_t port,
             .version = NEVA_PAGER_ABI_VERSION,
             .size = sizeof(request),
             .flags = VM_OBJECT_FLAG_RESIZABLE
-                | (node == 5U ? VM_OBJECT_FLAG_EXECUTABLE : 0),
+                | (node_is_executable(state, node)
+                    ? VM_OBJECT_FLAG_EXECUTABLE : 0),
             .max_prot = VM_PROT_READ
-                | (node == 5U ? VM_PROT_EXEC : VM_PROT_WRITE),
+                | (node_is_executable(state, node)
+                    ? VM_PROT_EXEC : VM_PROT_WRITE),
             .stable_filesystem_id = state->volume_id,
             .stable_object_id = state->provider_id
                 + FSD_FILE_OBJECT_OFFSET + node,
@@ -1824,7 +1931,7 @@ static NevaStatus serve_pager(FsdState* state, uint32_t port,
             return binding_status;
         }
         uint32_t duplicate = sys_handle_dup(
-            (uint32_t)created, pager_vmo_rights(node));
+            (uint32_t)created, pager_vmo_rights(state, node));
         if (!duplicate) {
             *binding = (FsdPagerBinding){ 0 };
             (void)sys_handle_close((uint32_t)created);
@@ -1985,7 +2092,8 @@ static NevaStatus serve_page_fault(FsdState* state,
             && fault->access != PAGER_ACCESS_EXECUTE)
         || (binding->node == FSD_OVERLAY_NODE
             && fault->access == PAGER_ACCESS_EXECUTE)
-        || (binding->node == 5U && fault->access == PAGER_ACCESS_WRITE)
+        || (node_is_executable(state, binding->node)
+            && fault->access == PAGER_ACCESS_WRITE)
         || fault->frame_handle != call->handle
         || (NevaStatus)(int64_t)sys_rpc(
                call->handle, FRAME_GRANT_RPC_QUERY,
