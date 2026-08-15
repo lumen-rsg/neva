@@ -109,6 +109,7 @@ typedef enum {
     INIT_FS_DEVICE = 6,
     INIT_FS_PROC = 7,
     INIT_FS_READ_ONLY_NOEXEC = 8,
+    INIT_FS_DIRECTORY = 9,
 } InitFsRuleKind;
 
 typedef enum {

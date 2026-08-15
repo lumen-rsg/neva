@@ -57,6 +57,7 @@ FS_KINDS = {
     "Device": 6,
     "Proc": 7,
     "ReadOnlyNoExec": 8,
+    "Directory": 9,
 }
 ROOT_MODES = {"empty": 0, "system-ro": 1, "named": 2}
 
@@ -98,6 +99,9 @@ FS_RW_RIGHTS = (
     FS_RO_NOEXEC_RIGHTS | RIGHTS["write"] | RIGHTS["write-data"]
     | RIGHTS["create"] | RIGHTS["remove"] | RIGHTS["rename-link"]
     | RIGHTS["metadata-write"]
+)
+FS_DIRECTORY_RIGHTS = (
+    RIGHTS["lookup"] | RIGHTS["enumerate"] | RIGHTS["metadata-read"]
 )
 
 ALLOWED_SECTIONS = {"Unit", "Service", "Capabilities", "Filesystem"}
@@ -304,6 +308,8 @@ def _parse_filesystem(section: configparser.SectionProxy) \
             rights = FS_RO_RIGHTS
             if key == "ReadOnlyNoExec":
                 rights = FS_RO_NOEXEC_RIGHTS
+            if key == "Directory":
+                rights = FS_DIRECTORY_RIGHTS
             if key in {"ReadWrite", "StateDirectory", "RuntimeDirectory"}:
                 rights = FS_RW_RIGHTS
                 if any(_path_overlaps(target, other) for other in writable_targets):

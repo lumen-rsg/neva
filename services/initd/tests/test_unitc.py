@@ -60,6 +60,18 @@ def main() -> int:
                      strings_offset + root_offset + root_length] == b"base.view", \
             "named root identity was not serialized"
 
+    with tempfile.TemporaryDirectory() as directory:
+        shell_path = Path(directory) / "shell.unit"
+        shell_path.write_text(
+            "[Unit]\nName=shell.service\nType=service\n"
+            "[Service]\nExec=shell\n"
+            "[Filesystem]\nDirectory=/etc\nReadOnly=/etc/passwd\n",
+            encoding="utf-8",
+        )
+        compiled = unitc.compile_manifest([shell_path])
+        fs_count = struct.unpack_from("<H", compiled, 22)[0]
+        assert fs_count == 2, "directory and leaf grants were not serialized"
+
     expect_rejected(unitc, {
         "a.unit": "[Unit]\nName=a.service\nType=service\nUnknown=yes\n"
                   "[Service]\nExec=a\n",

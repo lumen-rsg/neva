@@ -24,4 +24,5 @@ Credential=factory=session.factory|rpc+admin|move
 Root=empty
 PrivateTmp=yes
 ReadOnly=/bin,/boot,/test.txt,/etc/passwd,/etc/group,/etc/os-release,/etc/motd
+Directory=/etc
 StateDirectory=/var/lib/shell

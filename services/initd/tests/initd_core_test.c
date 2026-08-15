@@ -105,7 +105,7 @@ static int test_manifest_and_transaction(size_t size) {
                      "compiled manifest parses");
     failed += expect(g_manifest.unit_count == 23 && g_manifest.edge_count == 97
                          && g_manifest.capability_count == 48
-                         && g_manifest.fs_rule_count == 11,
+                         && g_manifest.fs_rule_count == 12,
                      "manifest record counts");
 
     int compositor = init_manifest_find_unit(&g_manifest, "compositor.service");

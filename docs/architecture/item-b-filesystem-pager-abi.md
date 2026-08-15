@@ -329,8 +329,10 @@ identity. Rule targets use longest component-prefix matching and map the suffix
 to the declared source beneath the NevFS provider. `Root=system-ro` supplies the
 read/metadata/execute fallback; `Root=empty` supplies none. Read-write, state,
 runtime, and temporary ceilings exclude execute-map. `ReadOnlyNoExec` is the
-append-only manifest kind used for account data. Query reports the rights union
-for diagnostics, while resolution enforces the selected path-specific ceiling.
+append-only manifest kind used for account data. `Directory` grants only lookup,
+enumeration, and metadata-read rights; a more specific leaf rule is still
+required to read file data. Query reports the rights union for diagnostics,
+while resolution enforces the selected path-specific ceiling.
 
 Private temporary state is bounded and indexed by unit, so identical `/tmp`
 paths in different views name different objects. Authd cannot resolve another
