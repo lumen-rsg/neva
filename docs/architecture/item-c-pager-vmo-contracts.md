@@ -345,7 +345,10 @@ frame, wrong pager, stale generation, or an already terminal cookie returns
 `STALE` or `BAD_HANDLE` without installing a PTE.
 
 C6m implements that success transaction for clean pages. Request admission
-reserves capacity against the sum of resident and in-flight pages. Supply pins
+reserves capacity against the sum of resident and in-flight pages. The Pager's
+configured cache limit bounds that sum, while `PAGER_REQUEST_MAX_IN_FLIGHT`
+independently bounds concurrent requests; it does not cap clean resident pages
+below the configured cache limit. Supply pins
 the bounded waiter set, transitions the request out of the active namespace,
 removes the pager's wired mapping, transfers the grant's original PMM owner,
 zeroes a short final page, and publishes read-only or read/execute leaves only

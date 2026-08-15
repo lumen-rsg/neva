@@ -1000,7 +1000,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 break;
         }
 
-        case SYS_EXEC: { // EXEC(executable_handle, argv_buf, argv_len)
+        case SYS_EXEC: { // EXEC(executable, argv_buf, argv_len, argument_count)
                 NevaThread* current = scheduler_current_thread();
                 if (!current || !current->address_space) {
                     frame->x[0] = (uint64_t)-1;
@@ -1034,6 +1034,14 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     break;
                 }
                 size_t argv_len = (size_t)frame->x[2];
+                uint64_t argument_count_raw = frame->x[3];
+                if (argument_count_raw > 16U
+                    || (argument_count_raw != 0 && argv_len == 0)) {
+                    object_release(executable);
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
+                uint16_t argument_count = (uint16_t)argument_count_raw;
                 char argv_buf[SYSCALL_ARGV_MAX];
                 if (copy_syscall_argv(current, (uintptr_t)frame->x[1], argv_len,
                                          argv_buf, sizeof(argv_buf)) < 0) {
@@ -1066,9 +1074,13 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 }
                 if (!new_as
                     || load_status < 0
-                    || process_setup_user_address_space(
-                        new_as, argv_len > 0 ? argv_buf : NULL,
-                        argv_len, &actual_argc) < 0
+                    || (argument_count == 0
+                        ? process_setup_user_address_space(
+                            new_as, argv_len > 0 ? argv_buf : NULL,
+                            argv_len, &actual_argc)
+                        : process_setup_user_address_space_vector(
+                            new_as, (const uint8_t*)argv_buf, argv_len,
+                            argument_count, &actual_argc)) < 0
                     || process_copy_startup_info(
                         new_as, current->address_space, current->id,
                         current->capability_sandboxed) < 0) {
@@ -2242,9 +2254,13 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         }
 
         // No handler — kill the faulting thread
+        uint64_t fault_address;
+        __asm__ volatile("mrs %0, far_el1" : "=r"(fault_address));
         LOG_ERROR0("Thread fault\n");
         LOG_ERROR_X("  ESR=", esr);
         LOG_ERROR_X("  EC=", (esr >> 26) & 0x3F);
+        LOG_ERROR_X("  FAR=", fault_address);
+        LOG_ERROR_X("  ELR=", frame->elr_el1);
 
         scheduler_kill_current(1);
     }

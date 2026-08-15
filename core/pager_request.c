@@ -251,12 +251,13 @@ NevaStatus pager_request_begin(PagerObject* pager, VmObject* object,
     } else if (existing) {
         status = NEVA_STATUS_BUSY;
     } else if (status == NEVA_STATUS_OK) {
-        uint64_t limit = pager->cache_limit_pages;
-        if (limit > PAGER_REQUEST_MAX_IN_FLIGHT) {
-            limit = PAGER_REQUEST_MAX_IN_FLIGHT;
-        }
-        if (pager->resident_pages >= limit
-            || pager->in_flight_requests >= limit - pager->resident_pages) {
+        uint64_t resident_limit = pager->cache_limit_pages;
+        uint64_t in_flight_limit = resident_limit < PAGER_REQUEST_MAX_IN_FLIGHT
+            ? resident_limit : PAGER_REQUEST_MAX_IN_FLIGHT;
+        if (pager->resident_pages >= resident_limit
+            || pager->in_flight_requests >= in_flight_limit
+            || pager->in_flight_requests
+                >= resident_limit - pager->resident_pages) {
             status = NEVA_STATUS_QUOTA_EXCEEDED;
             audit_metric_add(AUDIT_METRIC_QUOTA_REJECT, 1);
         } else {

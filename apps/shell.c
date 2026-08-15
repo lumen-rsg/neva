@@ -13,6 +13,8 @@
 #include "session_control.h"
 
 #define SHELL_JOB_MAX 8
+#define SHELL_ARGUMENT_MAX 8
+#define SHELL_ARGUMENT_BYTES_MAX 128
 
 typedef struct {
     uint32_t process;
@@ -21,6 +23,40 @@ typedef struct {
     uint8_t stopped;
     char command[32];
 } ShellJob;
+
+// Split only the outer recovery-shell command line. Quotes group one argument
+// and are removed; their contents remain opaque for the launched program.
+static int shell_split_arguments(char* input, char* arguments[], int capacity) {
+    int count = 0;
+    char* read = input;
+    char* write = input;
+    while (*read) {
+        while (*read == ' ') read++;
+        if (!*read) break;
+        if (count == capacity) return -1;
+
+        arguments[count++] = write;
+        char quote = '\0';
+        while (*read) {
+            char character = *read++;
+            if (quote) {
+                if (character == quote) quote = '\0';
+                else *write++ = character;
+            } else if (character == '\'' || character == '"') {
+                quote = character;
+            } else if (character == ' ') {
+                break;
+            } else if (character == '\\' && *read) {
+                *write++ = *read++;
+            } else {
+                *write++ = character;
+            }
+        }
+        if (quote) return -1;
+        *write++ = '\0';
+    }
+    return count;
+}
 
 static uint32_t shell_catalog(void) {
     NevaStartupHandleV1 record;
@@ -329,6 +365,7 @@ static int shell_cat(uint32_t root, const char* path) {
 
 static int shell_exec(uint32_t root, const char* name,
                       const char* arguments, size_t argument_length,
+                      uint16_t argument_count,
                       int background, uint32_t shell_group,
                       ShellJob jobs[SHELL_JOB_MAX]) {
     char path[NEVA_FS_PATH_MAX + 1U] = "/bin/";
@@ -360,7 +397,8 @@ static int shell_exec(uint32_t root, const char* name,
         if (!use_self && neva_prepare_exec_vmo(executable.handle) < 0) {
             sys_exit(127);
         }
-        sys_exec_handle(executable.handle, arguments, argument_length);
+        sys_exec_handle_vector(
+            executable.handle, arguments, argument_length, argument_count);
         sys_exit(127);
     }
     int result = -1;
@@ -580,9 +618,13 @@ void main(int argc, char* argv[]) {
         }
         if (len == 0) continue;
 
-        char* tokens[8];
-        int ntokens = str_split(buffer, tokens, 8);
-        if (ntokens == 0) continue;
+        char* tokens[SHELL_ARGUMENT_MAX];
+        int ntokens = shell_split_arguments(
+            buffer, tokens, SHELL_ARGUMENT_MAX);
+        if (ntokens <= 0) {
+            if (ntokens < 0) neva_println("nsh: invalid argument quoting");
+            continue;
+        }
         int background = ntokens > 1
             && strcmp(tokens[ntokens - 1], "&") == 0;
         if (background) ntokens--;
@@ -685,19 +727,26 @@ void main(int argc, char* argv[]) {
         }
         else {
             // Fallback: try to spawn as external binary via /bin/<name>
-            char argv_buf[128];
-            int pos = 0;
-            for (int i = 0; i < ntokens && pos < 120; i++) {
-                if (i > 0) argv_buf[pos++] = ' ';
-                int tlen = (int)strlen(tokens[i]);
-                for (int j = 0; j < tlen && pos < 127; j++) {
-                    argv_buf[pos++] = tokens[i][j];
+            char argv_buf[SHELL_ARGUMENT_BYTES_MAX];
+            size_t pos = 0;
+            int complete = 1;
+            for (int i = 0; i < ntokens; i++) {
+                size_t token_length = strlen(tokens[i]) + 1U;
+                if (token_length > sizeof(argv_buf) - pos) {
+                    complete = 0;
+                    break;
                 }
+                memcpy(argv_buf + pos, tokens[i], token_length);
+                pos += token_length;
             }
-            argv_buf[pos] = '\0';
+            if (!complete) {
+                neva_println("nsh: argument vector too large");
+                last_status = 126;
+                continue;
+            }
 
             int status = shell_exec(
-                root, tokens[0], argv_buf, (size_t)pos,
+                root, tokens[0], argv_buf, pos, (uint16_t)ntokens,
                 background, shell_group, jobs);
             if (status < 0) {
                 neva_print("Unknown: ");

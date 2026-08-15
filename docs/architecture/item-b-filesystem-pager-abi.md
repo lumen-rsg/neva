@@ -173,7 +173,10 @@ be reconstructed only under the mount-provider restart rules below.
 pathname. Ordinary runtime callers pass a pager-backed executable `VmObject`
 carrying `READ | RPC | EXECUTE_MAP`. EL0 prefaults its bounded ELF metadata and
 writable initializer pages; EL1 maps immutable segments from the VMO and
-privately initializes writable data before its existing atomic commit.
+privately initializes writable data before its existing atomic commit. `x1`
+and `x2` select the bounded argument byte region. `x3 == 0` retains the legacy
+space-delimited form; a nonzero `x3` declares the exact count of non-empty,
+NUL-terminated vector entries so whitespace inside an argument is preserved.
 An invalid token, wrong object family, attenuated right, unreadable argument
 buffer, malformed ELF, or allocation failure leaves the running image and its
 close-on-exec set unchanged. Successful commit applies close-on-exec normally.

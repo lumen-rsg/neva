@@ -1213,8 +1213,28 @@ static inline int sys_exec_handle(uint32_t executable, const char* argv_buf,
     register uint64_t x0 __asm__("x0") = executable;
     register uint64_t x1 __asm__("x1") = (uint64_t)argv_buf;
     register uint64_t x2 __asm__("x2") = (uint64_t)argv_len;
+    register uint64_t x3 __asm__("x3") = 0;
     register uint64_t x8 __asm__("x8") = SYS_EXEC;
-    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    __asm__ volatile(
+        "svc #0" : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory");
+    return (int)x0;
+}
+
+// Vector form uses exactly argument_count non-empty, NUL-terminated strings
+// in argv_buf. This preserves whitespace and quoting within each argument.
+static inline int sys_exec_handle_vector(uint32_t executable,
+                                         const char* argv_buf,
+                                         size_t argv_len,
+                                         uint16_t argument_count) {
+    register uint64_t x0 __asm__("x0") = executable;
+    register uint64_t x1 __asm__("x1") = (uint64_t)argv_buf;
+    register uint64_t x2 __asm__("x2") = (uint64_t)argv_len;
+    register uint64_t x3 __asm__("x3") = argument_count;
+    register uint64_t x8 __asm__("x8") = SYS_EXEC;
+    __asm__ volatile(
+        "svc #0" : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory");
     return (int)x0;
 }
 

@@ -426,6 +426,24 @@ int main(void) {
     if (!object) return 1;
     object_acquire(&object->base);
 
+    uint64_t initial_cache_limit = pager->cache_limit_pages;
+    pager->cache_limit_pages = 64;
+    pager->resident_pages = PAGER_REQUEST_MAX_IN_FLIGHT;
+    PagerRequestSnapshot resident_above_request_limit = { 0 };
+    failed += expect(pager_request_begin(
+                         pager, object, 1, PAGER_ACCESS_READ,
+                         &resident_above_request_limit) == NEVA_STATUS_OK,
+                     "resident cache may exceed the in-flight request bound");
+    if (resident_above_request_limit.cookie) {
+        failed += expect(pager_request_complete_failure(
+                             pager, resident_above_request_limit.cookie,
+                             NEVA_STATUS_CANCELLED, NULL) == NEVA_STATUS_OK,
+                         "resident-limit probe releases its request");
+        pager_request_snapshot_release(&resident_above_request_limit);
+    }
+    pager->resident_pages = 0;
+    pager->cache_limit_pages = initial_cache_limit;
+
     failed += expect(frame_grant_create(
                          pager, object, 0, object->generation, 0, &status)
                          == NULL
