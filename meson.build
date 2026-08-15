@@ -131,7 +131,8 @@ boot_bundle_fixture = custom_target(
             app_target_by_name['named'], app_target_by_name['provisiond'],
             app_target_by_name['rescue'], app_target_by_name['shell'],
             app_target_by_name['sessiond'], app_target_by_name['tcpipd'],
-            app_target_by_name['netd']],
+            app_target_by_name['netd'], app_target_by_name['ttyd'],
+            app_target_by_name['terminal']],
     output: 'item-b-boot-bundle.bin',
     command: [
         python,
@@ -154,6 +155,8 @@ boot_bundle_fixture = custom_target(
         '--artifact', 'sessiond', 'executable', 'required,recovery', '@INPUT14@',
         '--artifact', 'tcpipd', 'executable', 'required,recovery', '@INPUT15@',
         '--artifact', 'netd', 'executable', 'required,recovery', '@INPUT16@',
+        '--artifact', 'ttyd', 'executable', 'required,recovery', '@INPUT17@',
+        '--artifact', 'terminal', 'executable', 'required,recovery', '@INPUT18@',
     ],
     build_by_default: true,
 )

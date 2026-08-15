@@ -12,6 +12,7 @@
 #include "pager.h"
 #include "job_control.h"
 #include "service.h"
+#include "session_control.h"
 #include "tty.h"
 
 // ============================================================================
@@ -30,6 +31,7 @@
 #define CONSOLE_RPC_PUT_AT      9   // arg0 = char, arg1 = (row << 16) | col
 #define CONSOLE_RPC_SHOW_CURSOR 10  // arg0: 1=show, 0=hide
 #define CONSOLE_RPC_DUP_READ_EVENT 11 // returns a read Event capability
+#define CONSOLE_RPC_REGISTER_READ_EVENT 12 // admin: arg0 = writable Event
 
 // Navigation key codes (produced by kernel input driver)
 #define NEVA_KEY_UP    0x80
@@ -1100,6 +1102,8 @@ void neva_println(const char* s);
 void neva_putc(char c);
 char neva_getc(void);
 int neva_readline(char* buf, int max);
+uint32_t neva_tty_handle(void);
+NevaStatus neva_tty_set_foreground(uint32_t tty, uint32_t group);
 
 // Extended console operations
 void neva_set_cursor(uint32_t row, uint32_t col);

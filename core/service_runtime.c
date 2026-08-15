@@ -9,6 +9,7 @@
 #include "handle.h"
 #include "ipc_buffer.h"
 #include "job_control.h"
+#include "tty.h"
 #include "mmu.h"
 #include "pmm.h"
 #include "process_image.h"
@@ -232,6 +233,12 @@ static int remote_type_matches_interface(uint32_t type, uint64_t interface_id) {
         return interface_id == NEVA_MOUNT_PROVIDER_INTERFACE_ID;
     case NEVA_OBJECT_PAGER_FILE:
         return interface_id == NEVA_PAGER_FILE_INTERFACE_ID;
+    case NEVA_OBJECT_TTY_CONTROLLER:
+        return interface_id == NEVA_TTY_CONTROLLER_INTERFACE_ID;
+    case NEVA_OBJECT_PTY_MASTER:
+        return interface_id == NEVA_PTY_MASTER_INTERFACE_ID;
+    case NEVA_OBJECT_PTY_SLAVE:
+        return interface_id == NEVA_PTY_SLAVE_INTERFACE_ID;
     default:
         return 0;
     }
@@ -244,7 +251,10 @@ static int remote_type_valid(uint32_t type) {
         || type == NEVA_OBJECT_REMOTE_FILE
         || type == NEVA_OBJECT_FILE_DESCRIPTION
         || type == NEVA_OBJECT_MOUNT_PROVIDER
-        || type == NEVA_OBJECT_PAGER_FILE;
+        || type == NEVA_OBJECT_PAGER_FILE
+        || type == NEVA_OBJECT_TTY_CONTROLLER
+        || type == NEVA_OBJECT_PTY_MASTER
+        || type == NEVA_OBJECT_PTY_SLAVE;
 }
 
 static int service_pair_payload_valid(uintptr_t payload, uint32_t length,
@@ -260,6 +270,7 @@ struct NevaServiceBinding {
     NevaServicePort* port;
     NevaServiceDomain* domain;
     NevaEvent* receive_event;
+    NevaEvent* peer_event;
     uint32_t owner_pid;
     uint32_t generation;
     uint32_t state;
@@ -1705,8 +1716,41 @@ static uint64_t job_control_rpc(NevaObject* object,
         neva_handle_t handle = process_handle_register(
             message->caller, group_object,
             HANDLE_RIGHT_RPC | HANDLE_RIGHT_ADMIN | HANDLE_RIGHT_INSPECT
-                | HANDLE_RIGHT_SIGNAL);
+                | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_TRANSFER);
         object_release(group_object);
+        return handle ? handle : (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+    }
+    if (message->method == JOB_CONTROL_RPC_DUP_MEMBER_GROUP) {
+        if (message->arg0 == 0 || message->arg0 > UINT32_MAX
+            || message->arg1 == 0 || message->arg2 != 0) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        NevaProcessGroup* selected = NULL;
+        uint64_t flags = spinlock_acquire_irqsave(&job->lock);
+        if (!job->terminating) {
+            for (uint32_t i = 0; i < job->group_count && !selected; i++) {
+                NevaProcessGroup* group = job->groups[i];
+                if (group->retired || group->session_id != message->arg1) {
+                    continue;
+                }
+                for (uint32_t j = 0; j < group->member_count; j++) {
+                    if (group->members[j]->process_id
+                            == (uint32_t)message->arg0) {
+                        selected = (NevaProcessGroup*)object_acquire(
+                            &group->base);
+                        break;
+                    }
+                }
+            }
+        }
+        spinlock_release(&job->lock);
+        spinlock_irq_restore(flags);
+        if (!selected) return (uint64_t)(int64_t)NEVA_STATUS_NOT_FOUND;
+        neva_handle_t handle = process_handle_register(
+            message->caller, &selected->base,
+            HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_INSPECT
+                | HANDLE_RIGHT_TRANSFER);
+        object_release(&selected->base);
         return handle ? handle : (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
     }
     return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
@@ -1754,11 +1798,56 @@ static uint64_t process_group_rpc(NevaObject* object,
                            sizeof(info)) < 0
             ? (uint64_t)(int64_t)NEVA_STATUS_FAULT : NEVA_STATUS_OK;
     }
-    if (message->method != PROCESS_GROUP_RPC_SIGNAL) {
+    if (message->method == PROCESS_GROUP_RPC_VALIDATE_SIGNAL_AUTHORITY) {
+        if (message->arg0 == 0 || message->arg0 > UINT32_MAX
+            || message->arg1 == 0 || message->arg2 != 0 || !job) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        uint64_t flags = spinlock_acquire_irqsave(&job->lock);
+        NevaStatus status = group->retired
+                || group->generation != (uint32_t)message->arg0
+                || group->session_id != message->arg1
+            ? NEVA_STATUS_STALE : NEVA_STATUS_OK;
+        spinlock_release(&job->lock);
+        spinlock_irq_restore(flags);
+        return (uint64_t)(int64_t)status;
+    }
+    if (message->method == PROCESS_GROUP_RPC_CONTAINS_PROCESS) {
+        if (message->arg0 == 0 || message->arg0 > UINT32_MAX
+            || message->arg1 == 0 || message->arg1 > UINT32_MAX
+            || message->arg2 != 0 || !job) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        uint64_t flags = spinlock_acquire_irqsave(&job->lock);
+        NevaStatus status = group->retired
+                || group->generation != (uint32_t)message->arg1
+            ? NEVA_STATUS_STALE : NEVA_STATUS_NOT_FOUND;
+        if (status == NEVA_STATUS_NOT_FOUND) {
+            for (uint32_t i = 0; i < group->member_count; i++) {
+                if (group->members[i]->process_id == (uint32_t)message->arg0) {
+                    status = NEVA_STATUS_OK;
+                    break;
+                }
+            }
+        }
+        spinlock_release(&job->lock);
+        spinlock_irq_restore(flags);
+        return (uint64_t)(int64_t)status;
+    }
+    int signal_if_member =
+        message->method == PROCESS_GROUP_RPC_SIGNAL_IF_MEMBER;
+    if (message->method != PROCESS_GROUP_RPC_SIGNAL && !signal_if_member) {
         return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
     }
-    if (message->arg0 == 0 || message->arg0 >= NEVA_SIGNAL_COUNT
-        || message->arg1 == 0 || message->arg1 > UINT32_MAX
+    uint32_t signal_number = signal_if_member
+        ? (uint32_t)message->arg1 : (uint32_t)message->arg0;
+    uint32_t member_pid = signal_if_member ? (uint32_t)message->arg0 : 0;
+    if (signal_number == 0 || signal_number >= NEVA_SIGNAL_COUNT
+        || (signal_if_member && message->arg1 > UINT32_MAX)
+        || (signal_if_member && (message->arg0 == 0
+                                 || message->arg0 > UINT32_MAX))
+        || (!signal_if_member && (message->arg1 == 0
+                                  || message->arg1 > UINT32_MAX))
         || message->arg2 != 0 || !job) {
         return (uint64_t)(int64_t)(job ? NEVA_STATUS_INVALID_ARGUMENT
                                       : NEVA_STATUS_STALE);
@@ -1766,11 +1855,25 @@ static uint64_t process_group_rpc(NevaObject* object,
     uint32_t pids[NEVA_PROCESS_GROUP_MAX_MEMBERS] = { 0 };
     uint32_t generations[NEVA_PROCESS_GROUP_MAX_MEMBERS] = { 0 };
     uint64_t flags = spinlock_acquire_irqsave(&job->lock);
-    if (group->retired || group->generation != (uint32_t)message->arg1) {
+    int member_found = !signal_if_member;
+    if (signal_if_member) {
+        for (uint32_t i = 0; i < group->member_count; i++) {
+            if (group->members[i]->process_id == member_pid) {
+                member_found = 1;
+                break;
+            }
+        }
+    }
+    if (group->retired
+        || (!signal_if_member
+            && group->generation != (uint32_t)message->arg1)
+        || !member_found) {
         spinlock_release(&job->lock);
         spinlock_irq_restore(flags);
-        return (uint64_t)(int64_t)NEVA_STATUS_STALE;
+        return (uint64_t)(int64_t)(member_found ? NEVA_STATUS_STALE
+                                               : NEVA_STATUS_ACCESS_DENIED);
     }
+    uint32_t group_generation = group->generation;
     uint32_t count = group->member_count;
     for (uint32_t i = 0; i < count; i++) {
         pids[i] = group->members[i]->process_id;
@@ -1787,14 +1890,14 @@ static uint64_t process_group_rpc(NevaObject* object,
         if (!members[pinned]
             || !service_process_identity_matches(
                    members[pinned], generations[pinned],
-                   group->process_group_id, (uint32_t)message->arg1)) {
+                   group->process_group_id, group_generation)) {
             status = NEVA_STATUS_STALE;
             break;
         }
     }
     if (status == NEVA_STATUS_OK) {
         status = scheduler_signal_process_group(
-            members, count, (int)message->arg0);
+            members, count, (int)signal_number);
     }
     for (uint32_t i = 0; i < pinned; i++) {
         scheduler_thread_release(members[i]);
@@ -2429,7 +2532,7 @@ int service_bootstrap_init_process(NevaThread* thread,
     };
     uint32_t rights[8] = {
         HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
-            | HANDLE_RIGHT_TRANSFER,
+            | HANDLE_RIGHT_ADMIN | HANDLE_RIGHT_TRANSFER,
         HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER,
         HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_INSPECT
             | HANDLE_RIGHT_ADMIN,
@@ -3192,6 +3295,12 @@ static void retire_binding(NevaServiceBinding* binding) {
     }
     spinlock_release(&port->lock);
     spinlock_irq_restore(flags);
+    if (binding->peer_event) {
+        (void)event_complete(
+            binding->peer_event,
+            (port->flags & NEVA_SERVICE_PORT_FLAG_ACTIVATABLE) != 0
+                ? NEVA_STATUS_PEER_RESTARTED : NEVA_STATUS_PEER_CLOSED);
+    }
     NevaThread* server = scheduler_find_by_pid(binding->owner_pid);
     if (server && server->service_binding == binding) {
         ipc_window_unmap(server);
@@ -3401,6 +3510,7 @@ static uint64_t port_rpc(NevaObject* object, const NevaMessage* message) {
         binding->port = (NevaServicePort*)object_acquire(&port->base);
         binding->domain = (NevaServiceDomain*)domain_object;
         binding->receive_event = (NevaEvent*)event_object;
+        binding->peer_event = NULL;
         binding->owner_pid = message->caller->id;
         binding->state = NEVA_SERVICE_BINDING_CURRENT;
 
@@ -3497,6 +3607,33 @@ static uint64_t binding_rpc(NevaObject* object, const NevaMessage* message) {
                            sizeof(info)) < 0
             ? (uint64_t)(int64_t)NEVA_STATUS_FAULT : NEVA_STATUS_OK;
     }
+    if (message->method == SERVICE_BINDING_RPC_REGISTER_PEER_EVENT) {
+        if (message->arg1 != 0 || message->arg2 != 0) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        NevaObject* event_object = process_handle_acquire_typed(
+            message->caller, (neva_handle_t)message->arg0,
+            HANDLE_RIGHT_WRITE, NEVA_OBJECT_EVENT, NULL);
+        if (!event_object) {
+            return (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+        }
+        uint64_t flags = spinlock_acquire_irqsave(&binding->port->lock);
+        NevaStatus status = NEVA_STATUS_OK;
+        if (binding->state != NEVA_SERVICE_BINDING_CURRENT
+            || binding->port->current_binding != binding
+            || binding->generation != binding->port->generation) {
+            status = NEVA_STATUS_STALE;
+        } else if (binding->peer_event) {
+            status = NEVA_STATUS_ALREADY_EXISTS;
+        } else {
+            binding->peer_event = (NevaEvent*)event_object;
+            event_object = NULL;
+        }
+        spinlock_release(&binding->port->lock);
+        spinlock_irq_restore(flags);
+        object_release(event_object);
+        return (uint64_t)(int64_t)status;
+    }
     return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
 }
 
@@ -3533,6 +3670,7 @@ static void binding_destroy(NevaObject* object) {
     object_release(&binding->port->base);
     object_release(&binding->domain->base);
     if (binding->receive_event) object_release(&binding->receive_event->base);
+    if (binding->peer_event) object_release(&binding->peer_event->base);
     kfree(binding);
 }
 

@@ -588,7 +588,10 @@ NevaStatus scheduler_event_signal(NevaEvent* event, uint64_t count) {
 
 NevaStatus scheduler_event_complete(NevaEvent* event, NevaStatus status) {
     if (!event || (status != NEVA_STATUS_OK && status != NEVA_STATUS_IO
-                   && status != NEVA_STATUS_BUSY)) {
+                   && status != NEVA_STATUS_BUSY
+                   && status != NEVA_STATUS_PEER_CLOSED
+                   && status != NEVA_STATUS_PEER_RESTARTED
+                   && status != NEVA_STATUS_CANCELLED)) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);

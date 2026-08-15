@@ -844,9 +844,10 @@ Progress:
   non-critical session domain and one UID-specific catalog port in production,
   and refuses spawn into initd's or another factory's domain. Domains and ports
   retain their owning factory and release exact quota counters through common
-  teardown, including handle-publication rollback. The scheduler's shared bound
-  is now 40 slots so the persistent session manager is admitted without changing
-  unboundedly sized scans or tables.
+  teardown, including handle-publication rollback. B8 raised the scheduler's
+  shared bound to 40 slots for the persistent session manager; C8 subsequently
+  raises the same statically sized tables to 48 for the supervised terminal
+  graph without introducing unbounded scans or allocation.
   Authd accepts autologin only through the typed activation port with the exact
   proof identity and returns a one-shot token bound to sessiond's caller PID.
   Sessiond applies UID 1000, creates the bounded user catalog, and spawns the
@@ -905,8 +906,9 @@ Progress:
   child wait, and close-on-exec flags. The C6 Pager/VMO contract is also frozen
   and implemented through its bounded policy-bearing EL0 page cache. The C7
   process/job-control contract is frozen as v1 in
-  `docs/architecture/item-c-process-job-control-contracts.md`; TTY/PTY remains
-  deliberately unfrozen until its milestone dependencies are ready.
+  `docs/architecture/item-c-process-job-control-contracts.md`; the C8 TTY/PTY
+  contract is frozen and implemented in
+  `docs/architecture/item-c-tty-pty-contracts.md`.
 - [x] C0 established typed bounded VMAs, the frozen user layout and guards,
   non-global EL0 mappings, kernel W^X/EL0-XN, ASID-qualified invalidation, and
   exact page ownership. Host, fuzz, and 1/4/8-vCPU fault/isolation gates are
@@ -1459,40 +1461,70 @@ Progress:
   reproducibility across 106 artifacts, canonical QEMU at 1/4/8 vCPUs with
   80/83/87 checks, two consecutive clean SMP-8 runs, and the injected VM
   rollback matrix at 1/4/8 vCPUs pass. C7 is closed; C8 is next.
-- C8a freezes the version-1 EL0 TTY/PTY boundary before production code. Object
+- [x] C8 closes the version-1 EL0 TTY/PTY boundary. Object
   types 40-42 identify a controller, PTY master, and PTY slave transported by
   restart-stable typed ServicePort remotes. The contract fixes bounded queues,
   canonical/raw editing, echo and control characters, byte/EOF encoding,
   Event-backed retry, peer retirement, UART IRQ wakeup, PTY master leases,
   signal-only foreground ProcessGroup delegation, shell job capabilities, and
   rendered GUI acceptance. Numeric PIDs, session IDs, and group IDs remain
-  metadata rather than authority. Production behavior and verification remain
-  open C8 scope.
+  metadata rather than authority.
+
+  Supervised EL0 `ttyd` now owns the UART line discipline and eight bounded PTY
+  pairs. PL011 receive interrupts wake an Event; canonical/raw input, exact
+  erase/kill/EOF/echo, window state, atomic backpressure, master leases, and
+  hangup remain outside EL1. Typed controller/master/slave remotes survive
+  service replacement. Binding retirement completes the shared state Event,
+  clients reacquire the replacement Event, and sessiond restores exact
+  foreground ProcessGroup authority after ttyd restart.
+
+  Libneva uses the inherited terminal slave for standard I/O with early-console
+  fallback only during bootstrap failure. The shell retains bounded Process and
+  ProcessGroup job records and implements `jobs`, `fg`, `bg`, foreground wait,
+  and trailing `&`; foreground assignment precedes `SIGCONT`, avoiding fast-exit
+  group retirement races. Real UART input drives `^Z`, `SIGTTIN` on a background
+  read, `bg`, `fg`, and `^C`, then verifies that the shell regains its group.
+  The compositor terminal owns a PTY master, drains output into its pixel grid,
+  forwards keyboard input, refreshes the lease, and commits a changed surface;
+  the retired PID-bound `IpcConsole` path is not used.
+
+  The expanded supervised graph remains statically bounded at 48 threads and
+  128 process-local handle slots. Focused ABI and runtime probes reject wrong
+  object type, attenuated signal authority, and stale group generations, and
+  cover line editing, raw mode, EOF, echo, window round-trip, queue saturation,
+  explicit hangup, lease expiry, ttyd death/rebind, and foreground restoration.
+  Item C remains open only for C9 integration, performance, and final audit
+  closure.
 
 ## Observed verification baseline
 
 - The pinned Arm GNU 15.3.Rel1 toolchain completes the warning-clean cross-build;
   an immediate incremental build is a no-op, and generated dependency records
   track kernel and userspace headers.
-- Two isolated builds produce identical SHA-256 digests for all 106 shipped
+- Two isolated builds produce identical SHA-256 digests for all 107 shipped
   kernel, application, runtime, and filesystem artifacts. Kernel ELF load
   segments are independently checked as RX, R, and RW.
 - All 32 host suites pass. Sanitizer-backed libFuzzer harnesses eight domains for
   5,000 ELF, DTB, filesystem, init-manifest, boot-bundle, filesystem-service,
   service-format, and network-protocol inputs without a finding.
-- Full QEMU runs pass 80 checks at 1 vCPU, 83 at 4 vCPUs, and 87 at 8 vCPUs,
+- Full QEMU runs pass 91 checks at 1 vCPU, 94 at 4 vCPUs, and 98 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
   hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
   close-on-exec commit/rollback behavior, C6 typed pager lifecycle, C7 typed
   process groups, ordered reports, blocked-stop restoration, fork/exec
-  inheritance, manager restart, VMA ownership and return-handoff behavior, the
-  Item B baseline, and SMP stress. The current C7 tree passes two consecutive
-  final full 8-vCPU runs. The earlier FIFO-corrected tree passed ten consecutive
-  full 8-vCPU stress runs, and the earlier
-  C4 lifecycle handoff
+  inheritance, manager restart, C8 UART and GUI TTY paths, PTY lifecycle,
+  capability-backed shell job control, capability-qualified background job
+  signals, foreground restoration, VMA ownership
+  and return-handoff behavior, the Item B baseline, and SMP stress. The current
+  C8 tree passes two consecutive final full 98-check SMP-8 runs. The earlier
+  FIFO-corrected tree passed ten consecutive full 8-vCPU stress runs, and the
+  earlier C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
-  passes its capability-native allocation rollback matrix at 1, 4, and 8 vCPUs.
+  passes its 87/90/94-check capability-native allocation rollback matrix at
+  1, 4, and 8 vCPUs, including two consecutive final SMP-8 runs. The B7 device
+  gate also renders PTY output through the compositor while exercising the
+  GPU/input/network workload.
   Test media remain byte-identical because each QEMU session uses private
   temporary copies.
 - Fault-access and structured-panic injection pass. FAT32 oversized geometry,

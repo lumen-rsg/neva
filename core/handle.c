@@ -23,7 +23,7 @@
 #endif
 
 #define MAX_HANDLES 1024
-#define PROCESS_HANDLE_SLOT_BITS 6U
+#define PROCESS_HANDLE_SLOT_BITS 7U
 #define PROCESS_HANDLE_SLOT_MASK ((1U << PROCESS_HANDLE_SLOT_BITS) - 1U)
 #define PROCESS_HANDLE_GENERATION_MASK (UINT32_MAX >> PROCESS_HANDLE_SLOT_BITS)
 
@@ -103,7 +103,10 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
         case CONSOLE_RPC_GETC:
         case CONSOLE_RPC_GET_CURSOR:
         case CONSOLE_RPC_GET_SIZE:
+        case CONSOLE_RPC_DUP_READ_EVENT:
             return HANDLE_RIGHT_READ;
+        case CONSOLE_RPC_REGISTER_READ_EVENT:
+            return HANDLE_RIGHT_ADMIN;
         case CONSOLE_RPC_PUTC:
         case CONSOLE_RPC_PRINT:
         case CONSOLE_RPC_SET_CURSOR:
@@ -159,7 +162,11 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
             || method == PROCESS_GROUP_RPC_DUP_STATE_EVENT) {
             return HANDLE_RIGHT_INSPECT;
         }
-        return method == PROCESS_GROUP_RPC_SIGNAL ? HANDLE_RIGHT_SIGNAL : 0;
+        return method == PROCESS_GROUP_RPC_SIGNAL
+                || method == PROCESS_GROUP_RPC_VALIDATE_SIGNAL_AUTHORITY
+                || method == PROCESS_GROUP_RPC_CONTAINS_PROCESS
+                || method == PROCESS_GROUP_RPC_SIGNAL_IF_MEMBER
+            ? HANDLE_RIGHT_SIGNAL : 0;
     case NEVA_OBJECT_SERVICE_DOMAIN:
         return method == SERVICE_DOMAIN_RPC_QUERY
                    || method == SERVICE_DOMAIN_RPC_DUP_EMPTY_EVENT
@@ -174,6 +181,9 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
     case NEVA_OBJECT_FILE_DESCRIPTION:
     case NEVA_OBJECT_MOUNT_PROVIDER:
     case NEVA_OBJECT_PAGER_FILE:
+    case NEVA_OBJECT_TTY_CONTROLLER:
+    case NEVA_OBJECT_PTY_MASTER:
+    case NEVA_OBJECT_PTY_SLAVE:
         return HANDLE_RIGHT_INSPECT;
     case NEVA_OBJECT_VM_OBJECT:
         return method == VM_OBJECT_RPC_QUERY ? HANDLE_RIGHT_INSPECT : 0;

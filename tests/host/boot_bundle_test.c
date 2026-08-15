@@ -68,7 +68,7 @@ static int test_embedded(const char* path) {
                                           NULL, NULL, &view)
                          == NEVA_STATUS_OK,
                      "validate embedded bundle");
-    failed += expect(view.artifact_count == 17, "production artifact count");
+    failed += expect(view.artifact_count == 19, "production artifact count");
     failed += expect(view.bundle_id != 0, "nonzero bundle identity");
 
     NevaBootArtifactView artifact;

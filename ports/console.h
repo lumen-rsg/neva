@@ -40,6 +40,7 @@ typedef enum {
     CONSOLE_RPC_PUT_AT      = 9,  // arg0 = char, arg1 = (row << 16) | col
     CONSOLE_RPC_SHOW_CURSOR = 10, // arg0: 1=show, 0=hide
     CONSOLE_RPC_DUP_READ_EVENT = 11, // returns a read Event capability
+    CONSOLE_RPC_REGISTER_READ_EVENT = 12, // admin: arg0 = writable Event
 } ConsoleRpc;
 
 // The Console Object

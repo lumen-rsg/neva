@@ -1,6 +1,6 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C7 closed as of 2026-08-15; C0-C5
+Status: implementation active; C0-C8 closed as of 2026-08-15; C0-C5
 foundation contracts frozen v1 on 2026-08-09, C6 pager/VMO contracts frozen
 v1 on 2026-08-14, and C7 process/job-control contracts frozen v1 on
 2026-08-15; C8 TTY/PTY contracts frozen v1 on 2026-08-15
@@ -1035,35 +1035,35 @@ Verification gate:
 
 ### Milestone C8: EL0 TTY/PTY and shell integration
 
-Status: contract frozen v1 on 2026-08-15; production implementation active.
-The normative ABI, ownership boundary, queue/event semantics, foreground
-authority, teardown rules, and closure matrix are in
+Status: closed on 2026-08-15. The production implementation and version-1
+contract are complete. The normative ABI, ownership boundary, queue/event
+semantics, foreground authority, teardown rules, and closure matrix are in
 `docs/architecture/item-c-tty-pty-contracts.md`.
 
-Production work:
+Implemented production boundary:
 
-1. Add typed TTY endpoint contracts but implement line discipline in an EL0
+1. Typed TTY endpoint contracts transport authority while line discipline runs in EL0
    `ttyd`. Provide blocking read/write, canonical and raw modes, echo, erase/kill,
    EOF, window size, hangup, and bounded input/output queues.
-2. Connect the early UART/input provider and GUI terminal to TTY service endpoints.
+2. The early UART/input provider and GUI terminal connect to TTY service endpoints.
    Replace `IpcConsole` PID binding with endpoint capabilities and peer-death
    handling; no proxy stores an ambient server PID.
-3. Implement PTY master/slave pairs. A terminal emulator owns the master; a shell
+3. Bounded PTY master/slave pairs give the emulator the master while the shell
    and children inherit the slave as their standard terminal handle. libsilt maps
    stdin/stdout/stderr behavior onto this capability while retaining an early
    console fallback for bootstrap failures.
 4. The TTY service tracks controlling session and foreground process-group
    capability. It sends `SIGINT`, `SIGTSTP`, and hangup through delegated group
    authority and applies background read/write rules without root identity.
-5. Replace console `GETC` polling and 8 ms sleeps with event-backed blocking reads.
-   Add shell job records and minimal `jobs`, `fg`, `bg`, foreground wait, and `&`
+5. Event-backed blocking reads replace console `GETC` polling and 8 ms sleeps.
+   Bounded shell job records implement `jobs`, `fg`, `bg`, foreground wait, and `&`
    handling. Pipelines and general file-descriptor duplication are a separate
    follow-up unless explicitly added to Item C.
-6. Bound queues and define backpressure. A dead reader/writer, terminal emulator,
+6. Fixed queues return atomic backpressure. A dead reader/writer, terminal emulator,
    TTY service, or foreground group must wake blocked peers with a terminal error;
    it must not leave an IPC call or event wait stuck.
 
-Verification gate:
+Completed verification gate:
 
 - Automated PTY tests cover canonical editing, raw input, EOF, echo, queue
   backpressure, window size, hangup, and service death.

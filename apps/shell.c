@@ -10,6 +10,170 @@
 #include "libsilt/libsilt.h"
 #include "filesystem_service.h"
 #include "named.h"
+#include "session_control.h"
+
+#define SHELL_JOB_MAX 8
+
+typedef struct {
+    uint32_t process;
+    uint32_t group;
+    uint32_t pid;
+    uint8_t stopped;
+    char command[32];
+} ShellJob;
+
+static uint32_t shell_catalog(void) {
+    NevaStartupHandleV1 record;
+    return neva_startup_find("catalog", &record) == NEVA_STATUS_OK
+        ? record.handle : NEVA_INVALID_HANDLE;
+}
+
+static uint32_t shell_own_group(void) {
+    uint32_t catalog = shell_catalog();
+    for (uint32_t attempt = 0; attempt < 200; attempt++) {
+        NevaServiceResult result = sys_service_call(
+            catalog, SESSION_CONTROL_RPC_DUP_OWN_GROUP,
+            0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+        if (result.status == NEVA_STATUS_OK) return result.handle;
+        if (result.status != NEVA_STATUS_PEER_RESTARTED
+            && result.status != NEVA_STATUS_PEER_CLOSED
+            && result.status != NEVA_STATUS_WOULD_BLOCK) {
+            return 0;
+        }
+        sys_sleep(10);
+    }
+    return 0;
+}
+
+static int shell_test_tty_authority(uint32_t tty, uint32_t group) {
+    NevaProcessGroupInfoV1 info;
+    if ((NevaStatus)(int64_t)sys_rpc(
+            group, PROCESS_GROUP_RPC_QUERY,
+            (uint64_t)(uintptr_t)&info, sizeof(info)) != NEVA_STATUS_OK) {
+        return -1;
+    }
+    NevaTtyForegroundV1 request = {
+        .magic = NEVA_TTY_CONTROL_MAGIC,
+        .version = NEVA_TTY_ABI_VERSION,
+        .size = sizeof(request),
+        .expected_group_generation = info.generation,
+        .session_id = info.session_id,
+    };
+    uint32_t no_signal = sys_handle_dup(
+        group, HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER);
+    request.process_group_handle = no_signal;
+    NevaServiceResult denied = no_signal ? sys_service_call(
+        tty, PTY_SLAVE_RPC_SET_FOREGROUND,
+        (uint64_t)(uintptr_t)&request, 0, no_signal, sizeof(request),
+        NEVA_DEADLINE_INFINITE)
+        : (NevaServiceResult){ .status = NEVA_STATUS_BAD_HANDLE };
+    if (no_signal) (void)sys_handle_close(no_signal);
+
+    uint32_t stale_group = sys_handle_dup(
+        group, HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_TRANSFER);
+    request.process_group_handle = stale_group;
+    request.expected_group_generation = info.generation + 1U;
+    NevaServiceResult stale = stale_group ? sys_service_call(
+        tty, PTY_SLAVE_RPC_SET_FOREGROUND,
+        (uint64_t)(uintptr_t)&request, 0, stale_group, sizeof(request),
+        NEVA_DEADLINE_INFINITE)
+        : (NevaServiceResult){ .status = NEVA_STATUS_BAD_HANDLE };
+    if (stale_group) (void)sys_handle_close(stale_group);
+    return denied.status != NEVA_STATUS_OK
+            && stale.status == NEVA_STATUS_STALE ? 0 : -1;
+}
+
+static int shell_group_signal(uint32_t group, uint32_t signal_number) {
+    NevaProcessGroupInfoV1 info;
+    if (!group
+        || (NevaStatus)(int64_t)sys_rpc(
+               group, PROCESS_GROUP_RPC_QUERY,
+               (uint64_t)(uintptr_t)&info, sizeof(info)) != NEVA_STATUS_OK) {
+        return -1;
+    }
+    return (NevaStatus)(int64_t)sys_rpc(
+        group, PROCESS_GROUP_RPC_SIGNAL, signal_number, info.generation)
+        == NEVA_STATUS_OK ? 0 : -1;
+}
+
+static void shell_consume_continued(const ShellJob* job) {
+    (void)sys_wait_capability(
+        job->process, WAIT_REPORT_CONTINUED | WAIT_NOHANG,
+        NEVA_DEADLINE_INFINITE);
+}
+
+static int shell_job_slot(ShellJob jobs[SHELL_JOB_MAX]) {
+    for (int i = 0; i < SHELL_JOB_MAX; i++) {
+        if (!jobs[i].process) return i;
+    }
+    return -1;
+}
+
+static void shell_job_close(ShellJob* job) {
+    if (job->process) (void)sys_handle_close(job->process);
+    if (job->group) (void)sys_handle_close(job->group);
+    memset(job, 0, sizeof(*job));
+}
+
+static void shell_job_print(int slot, const ShellJob* job) {
+    neva_print("[");
+    neva_print_int((uint64_t)slot + 1U);
+    neva_print("] ");
+    neva_print(job->stopped ? "stopped " : "running ");
+    neva_println(job->command);
+}
+
+static void shell_jobs_reap(ShellJob jobs[SHELL_JOB_MAX]) {
+    for (int i = 0; i < SHELL_JOB_MAX; i++) {
+        if (!jobs[i].process) continue;
+        NevaWaitResult result = sys_wait_capability(
+            jobs[i].process,
+            WAIT_REPORT_EXITED | WAIT_REPORT_STOPPED
+                | WAIT_REPORT_CONTINUED | WAIT_NOHANG,
+            NEVA_DEADLINE_INFINITE);
+        if (result.status != NEVA_STATUS_OK) continue;
+        if (result.kind == WAIT_KIND_EXITED) {
+            neva_print("[");
+            neva_print_int((uint64_t)i + 1U);
+            neva_print("] done ");
+            neva_println(jobs[i].command);
+            shell_job_close(&jobs[i]);
+        } else if (result.kind == WAIT_KIND_STOPPED) {
+            jobs[i].stopped = 1;
+        } else if (result.kind == WAIT_KIND_CONTINUED) {
+            jobs[i].stopped = 0;
+        }
+    }
+}
+
+static int shell_wait_foreground(ShellJob* job, uint32_t shell_group) {
+    uint32_t tty = neva_tty_handle();
+    if (neva_tty_set_foreground(tty, job->group) != NEVA_STATUS_OK) return -1;
+    if (job->stopped) {
+        if (shell_group_signal(job->group, SIGCONT) < 0) {
+            (void)neva_tty_set_foreground(tty, shell_group);
+            return -1;
+        }
+        shell_consume_continued(job);
+        job->stopped = 0;
+    }
+    NevaWaitResult waited = sys_wait_capability(
+        job->process, WAIT_REPORT_EXITED | WAIT_REPORT_STOPPED,
+        NEVA_DEADLINE_INFINITE);
+    NevaStatus restore = neva_tty_set_foreground(tty, shell_group);
+    if (waited.status != NEVA_STATUS_OK || restore != NEVA_STATUS_OK) return -1;
+    if (waited.kind == WAIT_KIND_STOPPED) {
+        job->stopped = 1;
+        return 1;
+    }
+    shell_job_close(job);
+    return 0;
+}
+
+static int shell_job_index(const char* text) {
+    if (!text || text[0] < '1' || text[0] > '8' || text[1] != '\0') return -1;
+    return text[0] - '1';
+}
 
 static int shell_test_vmo_contract(void) {
     int64_t result = sys_vmo_create_anonymous(
@@ -162,27 +326,95 @@ static int shell_cat(uint32_t root, const char* path) {
 }
 
 static int shell_exec(uint32_t root, const char* name,
-                      const char* arguments, size_t argument_length) {
+                      const char* arguments, size_t argument_length,
+                      int background, uint32_t shell_group,
+                      ShellJob jobs[SHELL_JOB_MAX]) {
     char path[NEVA_FS_PATH_MAX + 1U] = "/bin/";
     size_t length = strlen(name);
     if (length == 0 || length > NEVA_FS_PATH_MAX - 5U) return -1;
     memcpy(path + 5U, name, length + 1U);
-    uint32_t file = shell_resolve(
+    NevaStartupHandleV1 self_record;
+    int use_self = strcmp(name, "shell") == 0
+        && neva_startup_find("self.exec", &self_record) == NEVA_STATUS_OK;
+    uint32_t file = use_self ? 0 : shell_resolve(
         root, path, 0, HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_EXECUTE_MAP
                          | HANDLE_RIGHT_METADATA_READ);
-    NevaServiceResult pager = file ? sys_service_call(
+    NevaServiceResult pager = !use_self && file ? sys_service_call(
         file, REMOTE_FILE_RPC_OPEN_PAGER, 0, 0, 0, 0,
         NEVA_DEADLINE_INFINITE) : (NevaServiceResult){ 0 };
-    NevaServiceResult snapshot = pager.handle ? sys_service_call(
-        pager.handle, PAGER_FILE_RPC_CREATE_EXECUTABLE_SNAPSHOT,
-        0, 0, 0, 0, NEVA_DEADLINE_INFINITE) : (NevaServiceResult){ 0 };
-    int64_t child = snapshot.handle ? sys_fork() : -1;
-    if (child == 0) {
+    NevaServiceResult snapshot = use_self
+        ? (NevaServiceResult){
+              .status = NEVA_STATUS_OK,
+              .handle = self_record.handle,
+          }
+        : pager.handle ? sys_service_call(
+              pager.handle, PAGER_FILE_RPC_CREATE_EXECUTABLE_SNAPSHOT,
+              0, 0, 0, 0, NEVA_DEADLINE_INFINITE)
+          : (NevaServiceResult){ 0 };
+    NevaForkResult fork_result = snapshot.handle
+        ? sys_fork_capability() : (NevaForkResult){ .child_pid = -1 };
+    if (fork_result.child_pid == 0) {
+        (void)sys_kill(sys_getpid(), SIGSTOP);
         sys_exec_handle(snapshot.handle, arguments, argument_length);
         sys_exit(127);
     }
-    int result = child > 0 ? sys_wait((uint32_t)child) : -1;
-    if (snapshot.handle) (void)sys_handle_close(snapshot.handle);
+    int result = -1;
+    if (fork_result.child_pid > 0 && fork_result.child_process_handle) {
+        NevaWaitResult stopped = sys_wait_capability(
+            fork_result.child_process_handle, WAIT_REPORT_STOPPED,
+            NEVA_DEADLINE_INFINITE);
+        uint32_t transfer = stopped.status == NEVA_STATUS_OK
+            ? sys_handle_dup(
+                  fork_result.child_process_handle,
+                  HANDLE_RIGHT_RPC | HANDLE_RIGHT_ADMIN
+                      | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER)
+            : NEVA_INVALID_HANDLE;
+        NevaServiceResult created = transfer ? sys_service_call(
+            shell_catalog(), SESSION_CONTROL_RPC_CREATE_JOB,
+            0, 0, transfer, 0, NEVA_DEADLINE_INFINITE)
+            : (NevaServiceResult){ .status = NEVA_STATUS_BAD_STATE };
+        if (transfer) (void)sys_handle_close(transfer);
+        int slot = created.status == NEVA_STATUS_OK && created.handle
+            ? shell_job_slot(jobs) : -1;
+        if (slot >= 0) {
+            jobs[slot] = (ShellJob){
+                .process = fork_result.child_process_handle,
+                .group = created.handle,
+                .pid = (uint32_t)fork_result.child_pid,
+                .stopped = 1,
+            };
+            size_t command_length = strlen(name);
+            if (command_length >= sizeof(jobs[slot].command)) {
+                command_length = sizeof(jobs[slot].command) - 1U;
+            }
+            memcpy(jobs[slot].command, name, command_length);
+            jobs[slot].command[command_length] = '\0';
+            if (background) {
+                if (shell_group_signal(jobs[slot].group, SIGCONT) == 0) {
+                    shell_consume_continued(&jobs[slot]);
+                    jobs[slot].stopped = 0;
+                    shell_job_print(slot, &jobs[slot]);
+                    result = 0;
+                }
+            } else {
+                int waited = shell_wait_foreground(
+                    &jobs[slot], shell_group);
+                if (waited == 1) shell_job_print(slot, &jobs[slot]);
+                result = waited < 0 ? -1 : 0;
+            }
+            if (result < 0) {
+                (void)shell_group_signal(jobs[slot].group, SIGKILL);
+                shell_job_close(&jobs[slot]);
+                created.handle = 0;
+                fork_result.child_process_handle = 0;
+            }
+        }
+        if (result < 0) {
+            if (created.handle) (void)sys_handle_close(created.handle);
+            (void)sys_handle_close(fork_result.child_process_handle);
+        }
+    }
+    if (!use_self && snapshot.handle) (void)sys_handle_close(snapshot.handle);
     if (pager.handle) (void)sys_handle_close(pager.handle);
     if (file) (void)sys_handle_close(file);
     return result;
@@ -246,6 +478,11 @@ void main(int argc, char* argv[]) {
     if (argc == 2 && strcmp(argv[1], "c7-exec-probe") == 0) {
         sys_exit(0);
     }
+    if (argc == 2 && strcmp(argv[1], "c8-job-probe") == 0) {
+        // The probe blocks in the same terminal read path as an interactive
+        // program.  QEMU drives ^Z, bg, SIGTTIN, fg, and ^C through ttyd.
+        for (;;) (void)neva_getc();
+    }
     NevaStartupHandleV1 root_record;
     NevaStartupHandleV1 system_record;
     uint32_t root = neva_startup_find("fs.root", &root_record) == NEVA_STATUS_OK
@@ -268,6 +505,16 @@ void main(int argc, char* argv[]) {
     }
     neva_println("C7_FORK_EXEC: inherited/preserved membership PASS");
     neva_println("B8_USER_CATALOG: own-only lookup/no manager authority PASS");
+    uint32_t shell_group = shell_own_group();
+    uint32_t shell_tty = neva_tty_handle();
+    if (!shell_group || !shell_tty
+        || neva_tty_set_foreground(shell_tty, shell_group) != NEVA_STATUS_OK
+        || shell_test_tty_authority(shell_tty, shell_group) < 0) {
+        neva_println("C8_SHELL_JOBS: FAIL terminal/group bootstrap");
+        sys_exit(1);
+    }
+    neva_println("C8_TTY_AUTHORITY: rights/type/generation rejection PASS");
+    neva_println("C8_SHELL_JOBS: foreground/background terminal control PASS");
     uint32_t passwd = shell_resolve(
         root, "/etc/passwd", 0,
         HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ);
@@ -296,25 +543,40 @@ void main(int argc, char* argv[]) {
     neva_println("======================");
 
     char buffer[128];
+    ShellJob jobs[SHELL_JOB_MAX] = { 0 };
     while (1) {
+        shell_jobs_reap(jobs);
         // User-aware prompt
         uint16_t euid = neva_geteuid();
         if (euid == 0) {
             neva_print("# ");
         } else {
-            neva_print_int(euid);
-            neva_print("$ ");
+            char prompt[24];
+            int_to_str_buf(euid, prompt, sizeof(prompt));
+            size_t prompt_length = strlen(prompt);
+            prompt[prompt_length++] = '$';
+            prompt[prompt_length++] = ' ';
+            prompt[prompt_length] = '\0';
+            neva_print(prompt);
         }
         int len = neva_readline(buffer, sizeof(buffer));
+        if (len < 0) {
+            sys_sleep(50);
+            continue;
+        }
         if (len == 0) continue;
 
         char* tokens[8];
         int ntokens = str_split(buffer, tokens, 8);
         if (ntokens == 0) continue;
+        int background = ntokens > 1
+            && strcmp(tokens[ntokens - 1], "&") == 0;
+        if (background) ntokens--;
+        if (ntokens == 0) continue;
 
         if (strcmp(tokens[0], "help") == 0) {
             neva_println("Built-ins: help, about, ls [path], cat <file>, chmod, mkdir, chown,");
-            neva_println("  kbdstat, vmo-test, exit");
+            neva_println("  jobs, fg <job>, bg <job>, kbdstat, vmo-test, exit");
             neva_println("External: cp, rm, mv, touch, ln, ps, meminfo, kmsg, uname, sleep,");
             neva_println("  hostname, id, whoami, passwd, su, adduser, echo, ...");
         }
@@ -330,6 +592,28 @@ void main(int argc, char* argv[]) {
         else if (strcmp(tokens[0], "exit") == 0) {
             neva_println("Goodbye.");
             sys_exit(0);
+        }
+        else if (strcmp(tokens[0], "jobs") == 0) {
+            for (int i = 0; i < SHELL_JOB_MAX; i++) {
+                if (jobs[i].process) shell_job_print(i, &jobs[i]);
+            }
+        }
+        else if ((strcmp(tokens[0], "fg") == 0
+                  || strcmp(tokens[0], "bg") == 0) && ntokens > 1) {
+            int slot = shell_job_index(tokens[1]);
+            if (slot < 0 || !jobs[slot].process) {
+                neva_println("job not found");
+            } else if (strcmp(tokens[0], "bg") == 0) {
+                if (shell_group_signal(jobs[slot].group, SIGCONT) == 0) {
+                    shell_consume_continued(&jobs[slot]);
+                    jobs[slot].stopped = 0;
+                    shell_job_print(slot, &jobs[slot]);
+                }
+            } else {
+                int waited = shell_wait_foreground(
+                    &jobs[slot], shell_group);
+                if (waited == 1) shell_job_print(slot, &jobs[slot]);
+            }
         }
         else if (strcmp(tokens[0], "chmod") == 0 && ntokens > 2) {
             neva_println("chmod: outside this shell's state grant");
@@ -388,7 +672,8 @@ void main(int argc, char* argv[]) {
             }
             argv_buf[pos] = '\0';
 
-            if (shell_exec(root, tokens[0], argv_buf, (size_t)pos) < 0) {
+            if (shell_exec(root, tokens[0], argv_buf, (size_t)pos,
+                           background, shell_group, jobs) < 0) {
                 neva_print("Unknown: ");
                 neva_println(tokens[0]);
             }

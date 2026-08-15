@@ -103,8 +103,8 @@ static int test_manifest_and_transaction(size_t size) {
     failed += expect(init_manifest_parse(g_bytes, size, &g_manifest)
                          == INIT_STATUS_OK,
                      "compiled manifest parses");
-    failed += expect(g_manifest.unit_count == 20 && g_manifest.edge_count == 91
-                         && g_manifest.capability_count == 40
+    failed += expect(g_manifest.unit_count == 23 && g_manifest.edge_count == 97
+                         && g_manifest.capability_count == 48
                          && g_manifest.fs_rule_count == 9,
                      "manifest record counts");
 
@@ -132,6 +132,10 @@ static int test_manifest_and_transaction(size_t size) {
     int tcpip_endpoint = init_manifest_find_unit(
         &g_manifest, "tcpip.endpoint");
     int tcpip = init_manifest_find_unit(&g_manifest, "tcpip.service");
+    int tty_endpoint = init_manifest_find_unit(&g_manifest, "tty.endpoint");
+    int ttyd = init_manifest_find_unit(&g_manifest, "ttyd.service");
+    int terminal = init_manifest_find_unit(
+        &g_manifest, "terminal.service");
     int target = init_manifest_find_unit(&g_manifest, "default.target");
     failed += expect(compositor >= 0 && compositor_endpoint >= 0
                          && auth_endpoint >= 0 && auth >= 0 && blockd >= 0
@@ -141,7 +145,9 @@ static int test_manifest_and_transaction(size_t size) {
                          && provision >= 0 && root_mount >= 0
                          && shell >= 0 && named >= 0 && netd >= 0
                          && tcpip_endpoint >= 0
-                         && tcpip >= 0 && target >= 0,
+                         && tcpip >= 0 && tty_endpoint >= 0 && ttyd >= 0
+                         && terminal >= 0
+                         && target >= 0,
                      "unit lookup");
     failed += expect(init_manifest_string_equals(
                          &g_manifest, g_manifest.units[compositor].executable,
@@ -153,12 +159,13 @@ static int test_manifest_and_transaction(size_t size) {
                          &g_manifest, "default.target", &transaction)
                          == INIT_STATUS_OK,
                      "default transaction plans");
-    failed += expect(transaction.job_count == 19,
+    failed += expect(transaction.job_count == 22,
                      "transaction order is deterministic");
     failed += expect(transaction_level(&transaction, auth_endpoint) == 0
                          && transaction_level(&transaction,
                                               compositor_endpoint) == 0
                          && transaction_level(&transaction, tcpip_endpoint) == 0
+                         && transaction_level(&transaction, tty_endpoint) == 0
                          && transaction_level(&transaction, root_mount) == 0
                          && transaction_level(&transaction, provision) == 4
                          && transaction_level(&transaction, blockd) == 1
@@ -173,6 +180,8 @@ static int test_manifest_and_transaction(size_t size) {
                          && transaction_level(&transaction, auth) == 5
                          && transaction_level(&transaction, compositor) == 2
                          && transaction_level(&transaction, tcpip) == 2
+                         && transaction_level(&transaction, ttyd) == 1
+                         && transaction_level(&transaction, terminal) == 3
                          && transaction_level(&transaction, shell) == 6
                          && transaction_level(&transaction, target) == 8,
                      "transaction readiness levels");
@@ -236,6 +245,9 @@ static int test_supervisor(void) {
     int netd = init_manifest_find_unit(&g_manifest, "netd.service");
     int tcpip = init_manifest_find_unit(&g_manifest, "tcpip.service");
     int shell = init_manifest_find_unit(&g_manifest, "shell.service");
+    int ttyd = init_manifest_find_unit(&g_manifest, "ttyd.service");
+    int terminal = init_manifest_find_unit(
+        &g_manifest, "terminal.service");
     int target = init_manifest_find_unit(&g_manifest, "default.target");
     FakeBackend fake = { 0 };
     static const InitBackendVTable vtable = {
@@ -281,6 +293,11 @@ static int test_supervisor(void) {
                          && supervisor.units[tcpip].state
                                 == INIT_STATE_STARTING,
                      "network driver readiness advances tcpip");
+    failed += expect(init_supervisor_notify_ready(
+                         &supervisor, (uint16_t)ttyd,
+                         supervisor.units[ttyd].generation, 5)
+                         == INIT_STATUS_OK,
+                     "terminal service readiness is explicit");
 
     failed += expect(supervisor.units[provision].state == INIT_STATE_QUEUED
                          && supervisor.units[auth].state == INIT_STATE_QUEUED,
@@ -363,6 +380,7 @@ static int test_supervisor(void) {
                          && supervisor.units[vfs_client].state
                                 == INIT_STATE_READY
                          && supervisor.units[shell].state == INIT_STATE_READY
+                         && supervisor.units[terminal].state == INIT_STATE_READY
                          && fake.start_calls[shell] == 1
                          && supervisor.units[target].state == INIT_STATE_READY
                          && !supervisor.transaction_active,
@@ -445,7 +463,7 @@ static int test_supervisor(void) {
                          "expected shutdown signal is accepted as success");
     }
     failed += expect(!supervisor.shutdown_active
-                         && fake.stop_order_count == shutdown_stop_base + 14U
+                         && fake.stop_order_count == shutdown_stop_base + 16U
                          && fake.stop_calls[shell] > 0
                          && fake.stop_calls[auth] > 0
                          && fake.stop_calls[provision] > 0
@@ -459,7 +477,9 @@ static int test_supervisor(void) {
                          && fake.stop_calls[compositor] > 0
                          && fake.stop_calls[named] > 0
                          && fake.stop_calls[netd] > 0
-                         && fake.stop_calls[tcpip] > 0,
+                         && fake.stop_calls[tcpip] > 0
+                         && fake.stop_calls[ttyd] > 0
+                         && fake.stop_calls[terminal] > 0,
                      "services stop in reverse readiness order");
     return failed;
 }

@@ -67,6 +67,7 @@ use delegated IRQ, MMIO, and DMA capabilities once those primitives exist.
 | VirtIO network device | EL0 `netd`; legacy EL1 source build-disabled | EL0 `netd` feeding `tcpipd` | IRQ, MMIO, DMA, and packet rings |
 | Authentication policy | EL0 `authd`; EL1 enforcement | EL0 `authd` | PID-bound, one-shot credentials |
 | User session policy | supervised EL0 `sessiond` | EL0 per-session manager | derived user factory, typed process/domain events |
+| TTY/PTY and terminal policy | supervised EL0 `ttyd`; compositor-backed EL0 terminal emulator | EL0 terminal services | typed remotes, Events, ProcessGroup signal authority, UART IRQ |
 | Network stack | `tcpipd` at EL0 | EL0 `tcpipd` | endpoint IPC and shared packet buffers |
 | Compositor | EL0 | EL0 | input, framebuffer, and shared-surface capabilities |
 
@@ -95,6 +96,13 @@ a deterministic clean FIFO policy under a dedicated quota. Dirty or kernel-busy
 entries are not discarded, and kernel/EL0 counters make hits, misses,
 invalidations, and policy decisions observable. Eager executable snapshots remain
 only as the capability-native exec handoff during later loader migration.
+
+Item C C8 adds no line discipline or foreground-job policy to EL1. The kernel
+only exposes typed terminal remotes, PL011 receive Events, binding-retirement
+completion, and ProcessGroup validation/signalling. `ttyd` owns canonical/raw
+processing and bounded PTYs; `sessiond` and the shell own foreground policy.
+The expanded supervised graph is bounded at 48 threads and 128 process-local
+handle slots. These are compile-time limits, not dynamically growing tables.
 
 ## Performance policy
 

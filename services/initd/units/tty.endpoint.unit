@@ -1,0 +1,7 @@
+[Unit]
+Name=tty.endpoint
+Type=endpoint
+
+[Filesystem]
+Root=empty
+PrivateTmp=no

@@ -29,6 +29,7 @@
 
 /* --- Kernel Forward Declarations --- */
 extern IConsole* pl011_uart_init(void);
+extern int pl011_uart_enable_rx_irq(void);
 extern void load_vectors(void);
 extern void* kmalloc(size_t size);
 extern void kfree(void* ptr);
@@ -960,6 +961,9 @@ void kmain(uintptr_t dtb_base) {
     // 2c. Initialize interrupt controller
     gic_init();
     LOG_INFO0("GICv3 initialized.\n");
+    if (pl011_uart_enable_rx_irq() < 0) {
+        LOG_ERROR0("PL011 RX interrupt initialization failed.\n");
+    }
 
     // 2d. Initialize the architectural scheduling timer directly.
     timer_init();

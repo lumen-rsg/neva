@@ -1,6 +1,6 @@
 # Item C TTY and PTY Contracts
 
-Status: frozen v1, C8 implementation active, 2026-08-15
+Status: frozen v1 and implemented, C8 closed 2026-08-15
 
 Applies to: milestone C8 in
 `docs/plans/item-c-vm-process-primitives.md`
@@ -68,18 +68,20 @@ EOF is currently available. Clients duplicate the shared terminal state Event,
 wait, and retry. Spurious wakeups are permitted and must be handled by retrying
 the capability operation. This replaces console polling and timed sleeps.
 
-`SERVICE_BINDING.REGISTER_PEER_EVENT=3` registers a distinct peer Event. Ttyd
-signals it after an
-input commit, output drain, attribute/window transition, foreground transition,
-or hangup. Binding retirement completes it with `PEER_RESTARTED` or
+`SERVICE_BINDING.REGISTER_PEER_EVENT=3` registers the terminal state Event as
+the binding's peer-completion Event. Ttyd signals it after an input commit,
+output drain, attribute/window transition, foreground transition, or hangup.
+Binding retirement completes it with `PEER_RESTARTED` or
 `PEER_CLOSED`, waking every waiter. Clients then discard the stale Event and
 retry the restart-stable terminal Remote; no waiter may remain stranded on an
 EL0-owned Event after service death.
 
-The UART console exposes `DUP_READ_EVENT=11`. PL011 RX/timeout interrupts
-signal that Event, and ttyd drains all currently available bytes after wakeup.
-The Event is also the ttyd binding receive Event, allowing either UART input or
-a service call to wake its single-threaded loop without periodic `GETC` polling.
+The UART console exposes read-only `DUP_READ_EVENT=11` and administrative
+`REGISTER_READ_EVENT=12`. Ttyd creates its binding receive Event and registers
+that exact writable Event; PL011 RX/timeout interrupts and service calls can
+therefore wake its single-threaded loop without granting arbitrary console
+clients signalling authority or requiring periodic `GETC` polling. Ttyd drains
+all currently available UART bytes after each wakeup.
 
 ## Line discipline
 
@@ -99,6 +101,22 @@ signals `SIGTSTP` through the exact retained foreground ProcessGroup
 capability. The delegated handle carries `RPC | SIGNAL` only. Ttyd never looks
 up a group by PID, process-group ID, session ID, UID, or root identity.
 
+C8 appends `ProcessGroup.VALIDATE_SIGNAL_AUTHORITY=4`,
+`ProcessGroup.CONTAINS_PROCESS=5`, and
+`ProcessGroup.SIGNAL_IF_MEMBER=6`. All require `SIGNAL`, not `INSPECT`.
+Validation compares the exact expected group generation and opaque session;
+membership compares the service invocation's caller PID only while possession
+of that exact group capability supplies authority. Neither method mints,
+enumerates, or upgrades a group capability. `SIGNAL_IF_MEMBER` atomically
+verifies that kernel-authenticated PID is a live member before signalling its
+complete group.
+
+`JobControl.DUP_MEMBER_GROUP=9` requires `ADMIN` and accepts a PID plus the
+opaque session identity only as selectors under that JobControl capability. It
+returns an attenuated `RPC | SIGNAL | INSPECT | TRANSFER` group handle only for
+a live matching membership. Sessiond uses it to implement UID-catalog
+`DUP_OWN_GROUP`; untrusted clients never receive JobControl administration.
+
 ## Controlling session and background access
 
 `SET_FOREGROUND` transfers one `NevaTtyForegroundV1` and the exact ProcessGroup
@@ -108,9 +126,11 @@ authority. The session manager and shell retain policy ownership; ttyd retains
 only the attenuated group handle and opaque session metadata.
 
 Reads from a process outside the foreground group return `ACCESS_DENIED` after
-the manager's capability-qualified foreground decision. With `TOSTOP`, a
-background write signals `SIGTTOU` and returns `INTERRUPTED`; otherwise writes
-remain permitted. C8 does not infer membership from a caller PID inside ttyd.
+signalling `SIGTTIN` through the caller's transferred group capability. With
+`TOSTOP`, a background write similarly signals `SIGTTOU` and returns
+`INTERRUPTED`; otherwise writes remain permitted. The UID-scoped session
+manager resolves `DUP_OWN_GROUP` through its JobControl authority and the
+kernel-authenticated caller PID; ttyd never gains ambient PID signal authority.
 The session manager provides a scoped terminal Remote or changes foreground
 authority at job transition boundaries.
 
@@ -153,9 +173,9 @@ The GUI terminal owns a PTY master, writes keyboard bytes through
 and renders drained bytes before committing its compositor surface. It never
 creates an `IpcConsole` or stores an ambient shell/server PID.
 
-## Validation and closure matrix
+## Implemented validation and closure matrix
 
-C8 is not closed until automated evidence covers canonical edit/kill/EOF,
+Automated evidence covers canonical edit/kill/EOF,
 raw input, echo, window size, queue backpressure, explicit hangup, master lease
 expiry, service death/rebind, and rights/type/generation rejection. QEMU must
 exercise foreground and background jobs, `^C`, `^Z`, `jobs`, `fg`, `bg`,
@@ -166,6 +186,15 @@ The GUI-device gate must create a compositor surface, drain PTY output into the
 pixel grid, commit it, and report success only after the rendered buffer changes.
 Endpoint registration or log-only output is not GUI terminal evidence.
 
-The full warning-clean build, host suite, sanitizer suite, reproducibility gate,
-canonical QEMU 1/4/8-vCPU matrix, consecutive clean SMP-8 runs, and affected VM
-rollback matrix must pass before `AUDIT.md` marks C8 closed.
+The standard QEMU runner drives the UART with real control bytes and validates
+`jobs`, `fg`, `bg`, `SIGTTIN`, `^C`, `^Z`, and foreground restoration. Its boot
+transaction kills and restarts ttyd, observes the binding peer completion, and
+requires sessiond to restore exact foreground authority before proceeding. The
+B7 device gate separately requires `C8_GUI_TERMINAL: rendered PTY PASS` after
+the PTY output changes the compositor buffer and the surface is committed.
+
+The release evidence recorded in `AUDIT.md` includes the warning-clean build,
+host and sanitizer suites, reproducibility, QEMU 1/4/8-vCPU matrices with two
+clean SMP-8 runs, the B7 GUI/device consumer, and the affected VM rollback
+matrix. Item C remains open only for the C9 integration and audit-closure
+milestone.

@@ -83,7 +83,7 @@ apps/        User-space applications (built as ELF binaries, embedded into ramfs
 > BootBundle; initd supervises the EL0 service graph and sessiond launches the
 > shell. All user processes run at EL0 with per-process
 > address spaces and W^X enforcement (`PTE_USER_RX` for code, `PTE_USER_RW` for data).
-> Each user process has its own TTBR0 page table, 64-slot handle table, and signal state.
+> Each user process has its own TTBR0 page table, 128-slot handle table, and signal state.
 > Path-based kernel spawn is retired; process creation uses ProcessFactory plus
 > an explicit executable capability.
 > Kernel `.text` and `.rodata` are mapped read-only after boot. Stack canaries enabled
@@ -145,7 +145,7 @@ Every kernel object follows this pattern:
 ### Handle Table
 
 Handles are opaque `uint32_t` capability tokens. The kernel maps them to `NevaObject*`
-via per-process tables (64 slots each) with associated capability rights. Kernel threads
+via per-process tables (128 slots each) with associated capability rights. Kernel threads
 use a global table (1024 slots, no rights tracking). Slot 0 is always invalid.
 Userspace never sees pointers — only handle numbers.
 

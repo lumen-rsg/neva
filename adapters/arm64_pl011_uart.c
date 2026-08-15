@@ -1,6 +1,10 @@
 #include "console.h"
 #include "user_access.h"
 #include "spinlock.h"
+#include "event.h"
+#include "handle.h"
+#include "irq.h"
+#include "gic.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -12,10 +16,18 @@
 #define UART0_FBRD  ((volatile uint32_t *)(UART0_BASE + 0x28))
 #define UART0_LCR_H ((volatile uint32_t *)(UART0_BASE + 0x2C))
 #define UART0_CR    ((volatile uint32_t *)(UART0_BASE + 0x30))
+#define UART0_IMSC  ((volatile uint32_t *)(UART0_BASE + 0x38))
+#define UART0_MIS   ((volatile uint32_t *)(UART0_BASE + 0x40))
+#define UART0_ICR   ((volatile uint32_t *)(UART0_BASE + 0x44))
+#define UART0_INTID 33U
+#define UART_RX_IRQ ((1U << 4) | (1U << 6))
 
 typedef struct {
     IConsole console;
     SpinLock lock;
+    SpinLock event_lock;
+    NevaEvent* read_event;
+    NevaEvent* registered_read_event;
 } Pl011Uart;
 
 static void pl011_putc_raw(char c) {
@@ -51,6 +63,7 @@ static char pl011_getc(IConsole* self) {
 
 static uint64_t pl011_rpc(NevaObject* self, const NevaMessage* msg) {
     IConsole* console = (IConsole*)self;
+    Pl011Uart* uart = (Pl011Uart*)self;
 
     switch (msg->method) {
     case CONSOLE_RPC_PUTC:        pl011_putc(console, (char)msg->arg0); return 0;
@@ -70,6 +83,27 @@ static uint64_t pl011_rpc(NevaObject* self, const NevaMessage* msg) {
     case CONSOLE_RPC_CLEAR_LINE:  return 0;
     case CONSOLE_RPC_PUT_AT:      return 0;
     case CONSOLE_RPC_SHOW_CURSOR: return 0;
+    case CONSOLE_RPC_DUP_READ_EVENT:
+        if (!msg->caller || !uart->read_event) return (uint64_t)-1;
+        return process_handle_register(
+            msg->caller, &uart->read_event->base,
+            HANDLE_RIGHT_READ | HANDLE_RIGHT_TRANSFER);
+    case CONSOLE_RPC_REGISTER_READ_EVENT: {
+        if (!msg->caller || msg->arg1 != 0 || msg->arg2 != 0) {
+            return (uint64_t)-1;
+        }
+        NevaObject* event = process_handle_acquire_typed(
+            msg->caller, (neva_handle_t)msg->arg0, HANDLE_RIGHT_WRITE,
+            NEVA_OBJECT_EVENT, NULL);
+        if (!event) return (uint64_t)-1;
+        uint64_t flags = spinlock_acquire_irqsave(&uart->event_lock);
+        NevaEvent* previous = uart->registered_read_event;
+        uart->registered_read_event = (NevaEvent*)event;
+        spinlock_release(&uart->event_lock);
+        spinlock_irq_restore(flags);
+        if (previous) object_release(&previous->base);
+        return 0;
+    }
     default: return (uint64_t)-1;
     }
 }
@@ -107,5 +141,36 @@ IConsole* pl011_uart_init(void) {
                       (const INevaObjectVTable*)&pl011_vtable,
                       NEVA_OBJECT_CONSOLE);
     spinlock_init(&global_uart.lock);
+    spinlock_init(&global_uart.event_lock);
+    global_uart.read_event = event_create(0, 1);
+    if (global_uart.read_event) object_acquire(&global_uart.read_event->base);
     return &global_uart.console;
+}
+
+static void pl011_rx_irq(uint32_t intid, void* context) {
+    Pl011Uart* uart = (Pl011Uart*)context;
+    (void)intid;
+    uint32_t pending = *UART0_MIS & UART_RX_IRQ;
+    if (!pending) return;
+    *UART0_ICR = pending;
+    if (uart && uart->read_event) (void)event_signal(uart->read_event, 1);
+    if (uart) {
+        uint64_t flags = spinlock_acquire_irqsave(&uart->event_lock);
+        if (uart->registered_read_event) {
+            (void)event_signal(uart->registered_read_event, 1);
+        }
+        spinlock_release(&uart->event_lock);
+        spinlock_irq_restore(flags);
+    }
+}
+
+int pl011_uart_enable_rx_irq(void) {
+    if (!global_uart.read_event
+        || irq_register(UART0_INTID, pl011_rx_irq, &global_uart) < 0) {
+        return -1;
+    }
+    *UART0_ICR = UART_RX_IRQ;
+    *UART0_IMSC |= UART_RX_IRQ;
+    gic_enable_spi(UART0_INTID, 0x80);
+    return 0;
 }

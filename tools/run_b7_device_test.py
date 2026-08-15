@@ -75,6 +75,7 @@ def main() -> int:
                 b"B7_EL0_GPU_INPUT: delegated resources PASS",
                 b"B7_DRIVER_RESTART: reset/ring/consumer PASS",
                 b"B7_NETWORK_WORKLOAD_TICKS:",
+                b"C8_GUI_TERMINAL: rendered PTY PASS",
             ]
             compositor_workload = b"B7_COMPOSITOR_WORKLOAD_TICKS:"
             input_workload = b"B7_INPUT_WORKLOAD_TICKS:"

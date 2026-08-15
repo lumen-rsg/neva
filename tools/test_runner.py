@@ -395,6 +395,18 @@ BOOT_CHECKS = [
      'C7: fork and exec preserve process-group membership'),
     (b'C7_MANAGER_RESTART: retained generation/query-only recovery PASS',
      'C7: replacement manager recovers the retained JobControl generation'),
+    (b'C8_TTYD: EL0 line discipline ready',
+     'C8: supervised EL0 terminal service'),
+    (b'C8_TTY_CONTRACT: canonical/raw/EOF/window/backpressure/lease/hangup PASS',
+     'C8: PTY line discipline and lifecycle contract'),
+    (b'C8_GUI_TERMINAL: headless PTY PASS',
+     'C8: compositor terminal exercised the PTY data path'),
+    (b'C8_SHELL_JOBS: foreground/background terminal control PASS',
+     'C8: shell owns and restores its foreground process group'),
+    (b'C8_TTY_RESTART: foreground authority restored PASS',
+     'C8: ttyd restart woke the session and restored foreground authority'),
+    (b'C8_TTY_AUTHORITY: rights/type/generation rejection PASS',
+     'C8: terminal foreground authority rejects attenuation and staleness'),
 ]
 
 if VM_FAILURE_TEST:
@@ -478,6 +490,12 @@ class QemuSession:
         """Send a command followed by newline."""
         if self.proc and self.proc.stdin:
             self.proc.stdin.write((cmd + '\n').encode())
+            self.proc.stdin.flush()
+
+    def send_raw(self, data):
+        """Send terminal bytes without appending a line delimiter."""
+        if self.proc and self.proc.stdin:
+            self.proc.stdin.write(data)
             self.proc.stdin.flush()
 
     def kill(self):
@@ -646,6 +664,67 @@ def run_tests():
                 print(f"         output: {decoded[-1000:]}")
             failed += 1
             results.append((test_name, False, f"missing: {missing}"))
+
+    # Exercise the real UART line discipline rather than a shell-only signal
+    # shortcut: stop a foreground job with ^Z, inspect it, resume it in the
+    # background, then foreground and interrupt it with ^C.  Keep explicit
+    # --only runs scoped to their requested command tests.
+    if ONLY is None:
+        print("\n--- C8 Terminal Job Control ---")
+        command_start = len(session.output)
+        session.send('shell c8-job-probe')
+        if session.read_until(b'shell c8-job-probe', timeout=5,
+                              start_offset=command_start):
+            time.sleep(0.2)
+            session.send_raw(b'\x1a')
+        stopped = session.read_until(
+            PROMPT, timeout=5, start_offset=command_start,
+        ) and b'[1] stopped shell' in session.output[command_start:]
+        print(f"  [{'PASS' if stopped else 'FAIL'}] c8_ctrl_z_stop")
+        passed += int(stopped)
+        failed += int(not stopped)
+
+        jobs_start = len(session.output)
+        session.send('jobs')
+        jobs_ok = session.read_until(
+            PROMPT, timeout=5, start_offset=jobs_start,
+        ) and b'[1] stopped shell' in session.output[jobs_start:]
+        print(f"  [{'PASS' if jobs_ok else 'FAIL'}] c8_jobs_builtin")
+        passed += int(jobs_ok)
+        failed += int(not jobs_ok)
+
+        bg_start = len(session.output)
+        session.send('bg 1')
+        bg_ok = session.read_until(
+            PROMPT, timeout=5, start_offset=bg_start,
+        ) and b'[1] running shell' in session.output[bg_start:]
+        print(f"  [{'PASS' if bg_ok else 'FAIL'}] c8_background_resume")
+        passed += int(bg_ok)
+        failed += int(not bg_ok)
+
+        read_start = len(session.output)
+        session.send('jobs')
+        background_read_stopped = session.read_until(
+            PROMPT, timeout=5, start_offset=read_start,
+        ) and b'[1] stopped shell' in session.output[read_start:]
+        print(
+            f"  [{'PASS' if background_read_stopped else 'FAIL'}] "
+            "c8_background_read_sigttin"
+        )
+        passed += int(background_read_stopped)
+        failed += int(not background_read_stopped)
+
+        fg_start = len(session.output)
+        session.send('fg 1')
+        if session.read_until(b'fg 1', timeout=5, start_offset=fg_start):
+            time.sleep(0.2)
+            session.send_raw(b'\x03')
+        interrupted = session.read_until(
+            PROMPT, timeout=5, start_offset=fg_start,
+        )
+        print(f"  [{'PASS' if interrupted else 'FAIL'}] c8_ctrl_c_interrupt")
+        passed += int(interrupted)
+        failed += int(not interrupted)
 
     # Clean exit
     print("\n--- Cleanup ---")

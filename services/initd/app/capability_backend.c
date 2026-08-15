@@ -5,6 +5,7 @@
 #include "device_service.h"
 #include "filesystem_service.h"
 #include "named.h"
+#include "tty.h"
 
 #define INITD_CONTROL_READY 1U
 #define INITD_CONTROL_WATCHDOG 2U
@@ -263,30 +264,40 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
             || unit_executable_is(manifest, unit, "netd")
             || unit_executable_is(manifest, unit, "blockd")
             || unit_executable_is(manifest, unit, "fsd")
-            || unit_executable_is(manifest, unit, "vfsd")) {
+            || unit_executable_is(manifest, unit, "vfsd")
+            || unit_executable_is(manifest, unit, "ttyd")) {
             int is_blockd = unit_executable_is(manifest, unit, "blockd");
             int is_fsd = unit_executable_is(manifest, unit, "fsd");
             int is_vfsd = unit_executable_is(manifest, unit, "vfsd");
             int is_netd = unit_executable_is(manifest, unit, "netd");
             int is_authd = unit_executable_is(manifest, unit, "authd");
+            int is_ttyd = unit_executable_is(manifest, unit, "ttyd");
             uint64_t interface_id = is_blockd ? NEVA_BLOCK_VOLUME_INTERFACE_ID
                 : is_fsd ? NEVA_MOUNT_PROVIDER_INTERFACE_ID
                 : is_vfsd ? NEVA_NAMESPACE_INTERFACE_ID
                 : is_netd ? NEVA_NET_DRIVER_INTERFACE_ID
                 : is_authd ? NEVA_AUTH_INTERFACE_ID
+                : is_ttyd ? NEVA_TTY_CONTROLLER_INTERFACE_ID
                 : NEVA_ACTIVATION_INTERFACE_BASE + unit + 1U;
             context->activation_port[unit] = create_port(
                 context->factory, interface_id,
                 NEVA_SERVICE_PORT_FLAG_ACTIVATABLE, 8, 8);
             context->activation_remote[unit] =
-                (is_blockd || is_fsd || is_vfsd || is_netd)
+                (is_blockd || is_fsd || is_vfsd || is_netd || is_ttyd)
                 ? mint_remote_v2(
                       context->activation_port[unit],
-                      is_fsd ? NEVA_OBJECT_TYPE_MOUNT_PROVIDER
+                      is_ttyd ? NEVA_OBJECT_TYPE_TTY_CONTROLLER
+                      : is_fsd ? NEVA_OBJECT_TYPE_MOUNT_PROVIDER
                              : is_vfsd ? NEVA_OBJECT_TYPE_NAMESPACE_VIEW
                                        : NEVA_OBJECT_TYPE_REMOTE_OBJECT,
                       interface_id, 1,
-                      is_netd
+                      is_ttyd
+                          ? neva_tty_method_mask(TTY_CONTROLLER_RPC_QUERY)
+                                | neva_tty_method_mask(
+                                      TTY_CONTROLLER_RPC_OPEN_UART)
+                                | neva_tty_method_mask(
+                                      TTY_CONTROLLER_RPC_CREATE_PTY)
+                      : is_netd
                           ? (1U << (NET_DRIVER_RPC_QUERY - 1U))
                                 | (1U << (NET_DRIVER_RPC_OPEN_RING - 1U))
                                 | (1U << (NET_DRIVER_RPC_KICK - 1U))
@@ -349,7 +360,8 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
         if (definition->kind != INIT_UNIT_SERVICE) {
             continue;
         }
-        if (unit_executable_is(manifest, unit, "netd")) {
+        if (unit_executable_is(manifest, unit, "netd")
+            || unit_executable_is(manifest, unit, "ttyd")) {
             // Root=empty with no filesystem rules is represented by absence of
             // a namespace capability. This also avoids retaining a useless
             // initd handle across driver restarts.
@@ -429,6 +441,24 @@ static int provider_handle(InitCapabilityBackend* context,
         *handle = NEVA_INVALID_HANDLE;
         for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
             if (unit_executable_is(manifest, unit, "authd")) {
+                *handle = context->activation_remote[unit];
+                break;
+            }
+        }
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "tty.service")) {
+        *handle = NEVA_INVALID_HANDLE;
+        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
+            if (unit_executable_is(manifest, unit, "ttyd")) {
+                *handle = context->activation_remote[unit];
+                break;
+            }
+        }
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "compositor.service")) {
+        *handle = NEVA_INVALID_HANDLE;
+        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
+            if (unit_executable_is(manifest, unit, "compositord")) {
                 *handle = context->activation_remote[unit];
                 break;
             }

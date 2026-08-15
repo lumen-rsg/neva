@@ -74,7 +74,7 @@ static int verify_bundle_object(void) {
         (uint64_t)(uintptr_t)&info, sizeof(info));
     if (status != NEVA_STATUS_OK || info.magic != NEVA_BOOT_INFO_MAGIC
         || info.version != NEVA_SERVICE_ABI_VERSION || info.size != sizeof(info)
-        || info.flags != 0 || info.artifact_count != 17 || info.bundle_id == 0
+        || info.flags != 0 || info.artifact_count != 19 || info.bundle_id == 0
         || info.rollback_index != 0) {
         return -1;
     }
@@ -916,6 +916,45 @@ static int verify_b7_driver_restarts(void) {
     return 0;
 }
 
+static int verify_tty_restart(void) {
+    int ttyd = init_manifest_find_unit(&g_manifest, "ttyd.service");
+    if (ttyd < 0 || !g_backend.activation_remote[ttyd]) return -1;
+    uint64_t deadline = now_ms() + 5000U;
+    int foreground = 0;
+    while (!foreground && now_ms() < deadline) {
+        NevaServiceResult opened = sys_service_call(
+            g_backend.activation_remote[ttyd], TTY_CONTROLLER_RPC_OPEN_UART,
+            0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+        NevaServiceResult query = opened.handle ? sys_service_call(
+            opened.handle, PTY_SLAVE_RPC_QUERY,
+            0, 0, 0, 0, NEVA_DEADLINE_INFINITE)
+            : (NevaServiceResult){ .status = NEVA_STATUS_BAD_HANDLE };
+        if (opened.handle) (void)sys_handle_close(opened.handle);
+        foreground = query.status > 0
+            && ((uint64_t)query.status & NEVA_TTY_STATE_FOREGROUND) != 0;
+        if (!foreground) sys_sleep(1);
+    }
+    if (!foreground || terminate_and_restart(ttyd) < 0) return -1;
+    deadline = now_ms() + 5000U;
+    foreground = 0;
+    while (!foreground && now_ms() < deadline) {
+        NevaServiceResult opened = sys_service_call(
+            g_backend.activation_remote[ttyd], TTY_CONTROLLER_RPC_OPEN_UART,
+            0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+        NevaServiceResult query = opened.handle ? sys_service_call(
+            opened.handle, PTY_SLAVE_RPC_QUERY,
+            0, 0, 0, 0, NEVA_DEADLINE_INFINITE)
+            : (NevaServiceResult){ .status = NEVA_STATUS_BAD_HANDLE };
+        if (opened.handle) (void)sys_handle_close(opened.handle);
+        foreground = query.status > 0
+            && ((uint64_t)query.status & NEVA_TTY_STATE_FOREGROUND) != 0;
+        if (!foreground) sys_sleep(1);
+    }
+    if (!foreground) return -1;
+    neva_println("C8_TTY_RESTART: foreground authority restored PASS");
+    return 0;
+}
+
 static int run_vm_failure_service(void) {
     if ((int64_t)sys_rpc(
             g_backend.system, SYSTEM_RPC_VM_FAILURE_STATE, 0, 0) < 0) {
@@ -1034,6 +1073,10 @@ void main(void) {
         sys_exit(1);
     }
     neva_println("B7_DRIVER_RESTART: reset/ring/consumer PASS");
+    if (verify_tty_restart() < 0) {
+        neva_println("C8_TTY_RESTART: FAIL");
+        sys_exit(1);
+    }
     if (run_vm_failure_service() < 0) {
         neva_println("VM_FAILURE_TEST: service transaction FAIL");
         sys_exit(1);
