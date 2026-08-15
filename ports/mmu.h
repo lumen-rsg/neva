@@ -266,6 +266,7 @@ _Static_assert((USER_CODE_BASE % USER_PAGE_SIZE) == 0
                && (USER_IPCBUF_BASE % USER_PAGE_SIZE) == 0
                && (USER_SIGTRAMP_BASE % USER_PAGE_SIZE) == 0
                && (USER_ARGV_BASE % USER_PAGE_SIZE) == 0
+               && (USER_EXEC_INFO_BASE % USER_PAGE_SIZE) == 0
                && (USER_TRAMPOLINE_BASE % USER_PAGE_SIZE) == 0
                && (USER_STARTUP_INFO_BASE % USER_PAGE_SIZE) == 0
                && (USER_MMAP_BASE % USER_PAGE_SIZE) == 0
@@ -280,7 +281,8 @@ _Static_assert(USER_CODE_BASE < USER_IMAGE_LIMIT
                && USER_SHM_TOP == USER_IPCBUF_BASE
                && USER_IPCBUF_BASE < USER_SIGTRAMP_BASE
                && USER_SIGTRAMP_BASE < USER_ARGV_BASE
-               && USER_ARGV_BASE < USER_TRAMPOLINE_BASE
+               && USER_ARGV_BASE < USER_EXEC_INFO_BASE
+               && USER_EXEC_INFO_BASE < USER_TRAMPOLINE_BASE
                && USER_TRAMPOLINE_BASE < USER_STARTUP_INFO_BASE
                && USER_STARTUP_INFO_BASE < USER_MMAP_BASE
                && USER_MMAP_BASE < USER_MMAP_TOP

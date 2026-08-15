@@ -181,6 +181,14 @@ An invalid token, wrong object family, attenuated right, unreadable argument
 buffer, malformed ELF, or allocation failure leaves the running image and its
 close-on-exec set unchanged. Successful commit applies close-on-exec normally.
 
+`SYS_EXEC_IMAGE=67` is the append-only Silt extension of this transaction. In
+addition to the executable and argument vector, `x4` and `x5` select at most one
+page of caller-owned handoff bytes. Neva treats the bytes as opaque, copies them
+before commit, and maps the result read-only at `USER_EXEC_INFO_BASE`. Silt owns
+the versioned contents used to reconstruct environment and descriptor state.
+An absent or invalid handoff leaves the old image intact; successful commit
+publishes argv, the handoff page, and the close-on-exec result together.
+
 `neva_exec_path_compat` remains source compatibility for non-production test
 applications, but B9 removed its global VFS authority source and both kernel
 pathname-spawn syscalls. Production consumers ask the remote file for its

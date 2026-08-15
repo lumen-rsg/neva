@@ -141,6 +141,8 @@ Every kernel object follows this pattern:
 | IPC_ENDPOINT_CREATE | 39 | Create a transferable send endpoint for the calling process |
 | CREDENTIAL_MINT | 40 | Mint a PID-bound credential token (requires the private auth authority) |
 | CREDENTIAL_APPLY | 41 | Consume a credential token in its bound process |
+| WAIT_CAPABILITY | 66 | Wait through a retained Process or ProcessGroup capability |
+| EXEC_IMAGE | 67 | Replace from an executable capability with an opaque personality handoff page |
 
 ### Handle Table
 

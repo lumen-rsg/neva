@@ -825,7 +825,10 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
         case SYS_FORK: { // FORK
                 NevaThread* parent = scheduler_current_thread();
-                if (!parent || !parent->address_space) {
+                uint32_t fork_flags = (uint32_t)frame->x[0];
+                if (!parent || !parent->address_space
+                    || frame->x[0] > UINT32_MAX
+                    || (fork_flags & ~NEVA_FORK_FLAGS_MASK) != 0) {
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
@@ -966,7 +969,9 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
                 neva_handle_t child_process_handle = NEVA_INVALID_HANDLE;
                 NevaStatus fork_status = service_process_prepare_fork(
-                    parent, child, &child_process_handle);
+                    parent, child,
+                    (fork_flags & NEVA_FORK_START_SUSPENDED) != 0,
+                    &child_process_handle);
                 if (fork_status != NEVA_STATUS_OK) {
                     process_handle_release_all(child);
                     destroy_process_address_space(child_as);
@@ -983,7 +988,9 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 kmalloc_track(child_kstack, child);
 
                 // Add child to scheduler
-                if (scheduler_add_thread(child) < 0) {
+                if (scheduler_add_thread_mode(
+                        child, (fork_flags & NEVA_FORK_START_SUSPENDED) != 0)
+                    < 0) {
                     service_process_abort_fork(
                         parent, child, child_process_handle);
                     process_handle_release_all(child);
@@ -1000,7 +1007,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 break;
         }
 
-        case SYS_EXEC: { // EXEC(executable, argv_buf, argv_len, argument_count)
+        case SYS_EXEC:
+        case SYS_EXEC_IMAGE: { // EXEC(executable, argv, length, count[, info, length])
                 NevaThread* current = scheduler_current_thread();
                 if (!current || !current->address_space) {
                     frame->x[0] = (uint64_t)-1;
@@ -1042,6 +1050,17 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     break;
                 }
                 uint16_t argument_count = (uint16_t)argument_count_raw;
+                uintptr_t exec_info = (uintptr_t)frame->x[4];
+                size_t exec_info_length = (size_t)frame->x[5];
+                if (syscall_nr == SYS_EXEC
+                    || exec_info_length == 0) {
+                    exec_info = 0;
+                    exec_info_length = 0;
+                } else if (!exec_info || exec_info_length > USER_PAGE_SIZE) {
+                    object_release(executable);
+                    frame->x[0] = (uint64_t)-1;
+                    break;
+                }
                 char argv_buf[SYSCALL_ARGV_MAX];
                 if (copy_syscall_argv(current, (uintptr_t)frame->x[1], argv_len,
                                          argv_buf, sizeof(argv_buf)) < 0) {
@@ -1083,7 +1102,11 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                             argument_count, &actual_argc)) < 0
                     || process_copy_startup_info(
                         new_as, current->address_space, current->id,
-                        current->capability_sandboxed) < 0) {
+                        current->capability_sandboxed) < 0
+                    || (exec_info_length != 0
+                        && process_copy_exec_info(
+                            new_as, current->address_space, exec_info,
+                            exec_info_length) < 0)) {
                     if (load_status < 0) {
                         LOG_ERROR_U("EXEC: image load failed type=", executable->type);
                     }
@@ -1164,6 +1187,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 frame->lr = USER_TRAMPOLINE_BASE;
                 frame->x[0] = (uint64_t)actual_argc;
                 frame->x[1] = (actual_argc > 0) ? USER_ARGV_BASE : 0;
+                frame->x[2] = exec_info_length ? USER_EXEC_INFO_BASE : 0;
                 break;
         }
 

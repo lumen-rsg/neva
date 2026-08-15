@@ -90,7 +90,8 @@ static uint32_t mint_catalog(uint32_t port) {
             | neva_session_control_method_mask(SESSION_CONTROL_RPC_KILLPG)
             | neva_session_control_method_mask(SESSION_CONTROL_RPC_CREATE_JOB)
             | neva_session_control_method_mask(
-                  SESSION_CONTROL_RPC_DUP_OWN_GROUP),
+                  SESSION_CONTROL_RPC_DUP_OWN_GROUP)
+            | neva_session_control_method_mask(SESSION_CONTROL_RPC_JOIN_JOB),
         .interface_id = NEVA_USER_CATALOG_INTERFACE_BASE + neva_geteuid(),
     };
     int64_t remote = (int64_t)sys_rpc(
@@ -196,6 +197,44 @@ static int valid_session_caller(const NevaServiceInvocation* call,
         && call->second_handle == 0;
 }
 
+static int valid_session_member(const NevaServiceInvocation* call,
+                                uint32_t job_control,
+                                const NevaProcessGroupInfoV1* group_info) {
+    if (!call || !job_control || !group_info || call->caller_pid == 0
+        || call->payload_length != 0) {
+        return 0;
+    }
+    int64_t member_group = (int64_t)sys_rpc(
+        job_control, JOB_CONTROL_RPC_DUP_MEMBER_GROUP,
+        call->caller_pid, group_info->session_id);
+    if (member_group <= 0 || member_group > UINT32_MAX) return 0;
+    (void)sys_handle_close((uint32_t)member_group);
+    return 1;
+}
+
+static uint32_t duplicate_member_group_admin(
+        uint32_t job_control, uint32_t process_id, uint64_t session_id,
+        NevaProcessGroupInfoV1* info) {
+    if (!job_control || !process_id || !session_id || !info) return 0;
+    int64_t selected = (int64_t)sys_rpc(
+        job_control, JOB_CONTROL_RPC_DUP_MEMBER_GROUP,
+        process_id, session_id);
+    if (selected <= 0 || selected > UINT32_MAX) return 0;
+    uint32_t inspect = (uint32_t)selected;
+    if ((NevaStatus)(int64_t)sys_rpc(
+            inspect, PROCESS_GROUP_RPC_QUERY,
+            (uint64_t)(uintptr_t)info, sizeof(*info)) != NEVA_STATUS_OK) {
+        (void)sys_handle_close(inspect);
+        return 0;
+    }
+    int64_t recovered = (int64_t)sys_rpc(
+        job_control, JOB_CONTROL_RPC_RECOVER_GROUP,
+        inspect, info->generation);
+    (void)sys_handle_close(inspect);
+    return recovered > 0 && recovered <= UINT32_MAX
+        ? (uint32_t)recovered : 0;
+}
+
 static uint32_t duplicate_tty_state_event(uint32_t tty) {
     NevaServiceResult result = sys_service_call(
         tty, PTY_SLAVE_RPC_DUP_STATE_EVENT, 0, 0, 0, 0,
@@ -253,7 +292,7 @@ static int serve_catalog(uint32_t binding, uint32_t catalog, uint32_t system,
         return 0;
     }
     if (call.method == SESSION_CONTROL_RPC_CREATE_JOB) {
-        NevaStatus status = call.caller_pid == process_info->process_id
+        NevaStatus status = valid_session_member(&call, job_control, group_info)
                 && call.payload_length == 0 && call.handle
                 && call.second_handle == 0
             ? NEVA_STATUS_OK : NEVA_STATUS_ACCESS_DENIED;
@@ -263,24 +302,33 @@ static int serve_catalog(uint32_t binding, uint32_t catalog, uint32_t system,
                     call.handle, PROCESS_RPC_QUERY,
                     (uint64_t)(uintptr_t)&child_info, sizeof(child_info))
                     != NEVA_STATUS_OK
-                || child_info.parent_process_id != process_info->process_id
-                || child_info.state != NEVA_PROCESS_STOPPED)) {
+                || child_info.parent_process_id != call.caller_pid
+                || (child_info.state != NEVA_PROCESS_STOPPED
+                    && child_info.state != NEVA_PROCESS_SUSPENDED))) {
             status = NEVA_STATUS_ACCESS_DENIED;
         }
+        NevaProcessGroupInfoV1 inherited_info;
+        uint32_t inherited = status == NEVA_STATUS_OK
+            ? duplicate_member_group_admin(
+                  job_control, child_info.process_id,
+                  group_info->session_id, &inherited_info)
+            : NEVA_INVALID_HANDLE;
+        if (!inherited) status = NEVA_STATUS_BAD_STATE;
         if (status == NEVA_STATUS_OK) {
             NevaProcessGroupMemberV1 leave = {
                 .magic = NEVA_PROCESS_GROUP_MEMBER_MAGIC,
                 .version = NEVA_JOB_CONTROL_ABI_VERSION,
                 .size = sizeof(leave),
                 .process_handle = call.handle,
-                .group_handle = group,
+                .group_handle = inherited,
                 .expected_process_generation = child_info.generation,
-                .expected_group_generation = group_info->generation,
+                .expected_group_generation = inherited_info.generation,
             };
             status = (NevaStatus)(int64_t)sys_rpc(
                 job_control, JOB_CONTROL_RPC_LEAVE,
                 (uint64_t)(uintptr_t)&leave, sizeof(leave));
         }
+        if (inherited) (void)sys_handle_close(inherited);
         uint32_t job_group = NEVA_INVALID_HANDLE;
         if (status == NEVA_STATUS_OK) {
             NevaProcessGroupCreateV1 create = {
@@ -304,6 +352,71 @@ static int serve_catalog(uint32_t binding, uint32_t catalog, uint32_t system,
         if (job_group && reply != NEVA_STATUS_OK) {
             (void)sys_handle_close(job_group);
         }
+        return 0;
+    }
+    if (call.method == SESSION_CONTROL_RPC_JOIN_JOB) {
+        NevaStatus status = valid_session_member(&call, job_control, group_info)
+                && call.payload_length == 0 && call.handle
+                && !call.second_handle && call.arg0 > 0
+                && call.arg0 <= UINT32_MAX && call.arg1 == 0
+            ? NEVA_STATUS_OK : NEVA_STATUS_ACCESS_DENIED;
+        NevaProcessInfoV1 child_info;
+        NevaProcessGroupInfoV1 target_info;
+        uint32_t target_group = status == NEVA_STATUS_OK
+            ? duplicate_member_group_admin(
+                  job_control, (uint32_t)call.arg0,
+                  group_info->session_id, &target_info)
+            : NEVA_INVALID_HANDLE;
+        if (status == NEVA_STATUS_OK
+            && ((NevaStatus)(int64_t)sys_rpc(
+                    call.handle, PROCESS_RPC_QUERY,
+                    (uint64_t)(uintptr_t)&child_info, sizeof(child_info))
+                    != NEVA_STATUS_OK
+                || child_info.parent_process_id != call.caller_pid
+                || child_info.state != NEVA_PROCESS_SUSPENDED
+                || !target_group
+                || target_info.session_id != group_info->session_id)) {
+            status = NEVA_STATUS_ACCESS_DENIED;
+        }
+        NevaProcessGroupInfoV1 inherited_info;
+        uint32_t inherited = status == NEVA_STATUS_OK
+            ? duplicate_member_group_admin(
+                  job_control, child_info.process_id,
+                  group_info->session_id, &inherited_info)
+            : NEVA_INVALID_HANDLE;
+        if (!inherited) status = NEVA_STATUS_BAD_STATE;
+        if (status == NEVA_STATUS_OK) {
+            NevaProcessGroupMemberV1 leave = {
+                .magic = NEVA_PROCESS_GROUP_MEMBER_MAGIC,
+                .version = NEVA_JOB_CONTROL_ABI_VERSION,
+                .size = sizeof(leave),
+                .process_handle = call.handle,
+                .group_handle = inherited,
+                .expected_process_generation = child_info.generation,
+                .expected_group_generation = inherited_info.generation,
+            };
+            status = (NevaStatus)(int64_t)sys_rpc(
+                job_control, JOB_CONTROL_RPC_LEAVE,
+                (uint64_t)(uintptr_t)&leave, sizeof(leave));
+        }
+        if (inherited) (void)sys_handle_close(inherited);
+        if (status == NEVA_STATUS_OK) {
+            NevaProcessGroupMemberV1 join = {
+                .magic = NEVA_PROCESS_GROUP_MEMBER_MAGIC,
+                .version = NEVA_JOB_CONTROL_ABI_VERSION,
+                .size = sizeof(join),
+                .process_handle = call.handle,
+                .group_handle = target_group,
+                .expected_process_generation = child_info.generation,
+                .expected_group_generation = target_info.generation,
+            };
+            status = (NevaStatus)(int64_t)sys_rpc(
+                job_control, JOB_CONTROL_RPC_JOIN,
+                (uint64_t)(uintptr_t)&join, sizeof(join));
+        }
+        if (target_group) (void)sys_handle_close(target_group);
+        (void)sys_service_reply(
+            binding, call.invocation, (uint64_t)(int64_t)status, 0);
         return 0;
     }
     if (call.method >= SESSION_CONTROL_RPC_GETPGRP

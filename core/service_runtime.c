@@ -2606,6 +2606,7 @@ static void job_control_detach_exit(NevaProcessObject* process) {
 
 NevaStatus service_process_prepare_fork(NevaThread* parent,
                                         NevaThread* child,
+                                        int start_suspended,
                                         neva_handle_t* parent_process_handle) {
     if (!parent || !child || !parent_process_handle) {
         return NEVA_STATUS_INVALID_ARGUMENT;
@@ -2617,7 +2618,8 @@ NevaStatus service_process_prepare_fork(NevaThread* parent,
     NevaProcessObject* parent_process = parent->service_process;
     NevaServiceDomain* domain = parent->service_domain;
     NevaProcessObject* process = process_object_create(
-        child, domain, NEVA_PROCESS_RUNNING);
+        child, domain, start_suspended
+            ? NEVA_PROCESS_SUSPENDED : NEVA_PROCESS_RUNNING);
     if (!process) return NEVA_STATUS_NO_MEMORY;
     object_acquire(&process->base); // Unpublished fork transaction ownership.
     process->parent_process_id = parent->id;

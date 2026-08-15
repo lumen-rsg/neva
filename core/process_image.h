@@ -14,6 +14,10 @@ int process_setup_user_address_space_vector(AddressSpace* as,
                                             size_t argument_length,
                                             uint16_t argument_count,
                                             int* out_argc);
+// Copy an opaque, read-only OS-personality handoff page into a replacement
+// image. Neva validates only the bounded memory contract; Silt owns its format.
+int process_copy_exec_info(AddressSpace* destination, AddressSpace* source,
+                           uintptr_t user_source, size_t length);
 // Reconstruct immutable startup-capability metadata across fork/exec.
 int process_copy_startup_info(AddressSpace* destination,
                               AddressSpace* source,

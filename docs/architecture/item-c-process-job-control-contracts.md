@@ -47,6 +47,7 @@ mirrors are forbidden.
 | Syscall | Number | Contract |
 | --- | ---: | --- |
 | `WAIT_CAPABILITY` | 66 | Wait for a child selected by a Process or ProcessGroup capability. |
+| `EXEC_IMAGE` | 67 | Commit an executable plus one opaque OS-personality handoff page. |
 
 `WAIT_CAPABILITY(selector, options, absolute_deadline_ns)` returns status in
 `x0`, display PID in `x1`, transition status in `x2`, and `WaitKind` in `x3`.
@@ -351,13 +352,16 @@ queries through the EL0 manager. The initial subset omits:
 
 These omissions are visible status results, not silent approximations.
 
-The manager service uses append-only methods 16 through 21 for `getpgrp`,
-`getpgid`, `getsid`, `setpgid`, `setsid`, and `killpg`. It authorizes an exact
+The manager service uses append-only methods 16 through 24 for `getpgrp`,
+`getpgid`, `getsid`, `setpgid`, `setsid`, `killpg`, job creation, own-group
+duplication, and suspended-child group join. It authorizes an exact
 caller Process identity carried by the service invocation and validates the
 retained Process/ProcessGroup capabilities before answering or mutating state.
-The current single-job subset permits the existing session leader's idempotent
-`setpgid`, rejects `setsid` for that leader, and requires the exact live group
-identity for `killpg`; broader pipeline policy remains an EL0 C8 concern.
+The current subset permits the existing session leader's idempotent `setpgid`,
+rejects `setsid` for that leader, and requires exact retained group authority
+for `killpg`. Silt creates one group per D3 pipeline: `fork` requests
+`NEVA_FORK_START_SUSPENDED`, sessiond moves every child into that group, and
+only then does Silt consume each child's one-shot `PROCESS_RPC_RESUME`.
 
 ## Validation and closure matrix
 

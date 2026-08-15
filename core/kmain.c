@@ -387,6 +387,39 @@ int process_setup_user_address_space_vector(AddressSpace* as,
         as, argument_bytes, argument_length, argument_count, 1, out_argc);
 }
 
+int process_copy_exec_info(AddressSpace* destination, AddressSpace* source,
+                           uintptr_t user_source, size_t length) {
+    if (!destination || !source || !user_source || length == 0
+        || length > USER_PAGE_SIZE) {
+        return -1;
+    }
+    uintptr_t physical = pmm_alloc_committed_page();
+    if (!physical) return -1;
+    uint8_t* page = (uint8_t*)physical;
+    for (size_t index = 0; index < USER_PAGE_SIZE; index++) page[index] = 0;
+    if (copy_from_user(source, page, user_source, length) < 0) {
+        pmm_free_page(physical);
+        return -1;
+    }
+    VmAreaSpec info = {
+        .start = USER_EXEC_INFO_BASE,
+        .end = USER_EXEC_INFO_BASE + USER_PAGE_SIZE,
+        .prot = VM_PROT_READ,
+        .max_prot = VM_PROT_READ,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_DONTFORK,
+        .attributes = VM_AREA_RESERVED,
+        .kind = VM_AREA_ANONYMOUS,
+        .owner_id = VM_OWNER_EXEC_INFO,
+    };
+    if (process_publish_area(destination, &info) < 0
+        || mmu_map_page(destination, USER_EXEC_INFO_BASE, physical,
+                        PTE_USER_PRIVATE_RO) < 0) {
+        pmm_free_page(physical);
+        return -1;
+    }
+    return 0;
+}
+
 #ifndef NEVA_B2_RECOVERY_TEST
 static int setup_user_thread(NevaThread* t, uintptr_t entry_point,
                              AddressSpace* as, uint8_t* k_stack,

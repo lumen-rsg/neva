@@ -1189,6 +1189,18 @@ static inline NevaForkResult sys_fork_capability(void) {
     };
 }
 
+static inline NevaForkResult sys_fork_capability_flags(uint32_t flags) {
+    register uint64_t x0 __asm__("x0") = flags;
+    register uint64_t x1 __asm__("x1") = 0;
+    register uint64_t x8 __asm__("x8") = SYS_FORK;
+    __asm__ volatile("svc #0" : "+r"(x0), "+r"(x1)
+        : "r"(x8) : "memory");
+    return (NevaForkResult){
+        .child_pid = (int64_t)x0,
+        .child_process_handle = x0 > 0 && x1 <= UINT32_MAX ? (uint32_t)x1 : 0,
+    };
+}
+
 // Compatibility fork returns only the display PID. Capability-aware callers
 // use sys_fork_capability(); this wrapper closes the otherwise unobserved
 // Process capability so repeated legacy forks do not leak authority.
@@ -1235,6 +1247,27 @@ static inline int sys_exec_handle_vector(uint32_t executable,
     __asm__ volatile(
         "svc #0" : "+r"(x0)
         : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory");
+    return (int)x0;
+}
+
+// Replace the current image and map one bounded, read-only personality-owned
+// handoff record at USER_EXEC_INFO_BASE. The kernel treats the record as
+// opaque and commits it atomically with argv and close-on-exec handles.
+static inline int sys_exec_image(uint32_t executable, const char* argv_buf,
+                                 size_t argv_len, uint16_t argument_count,
+                                 const void* exec_info,
+                                 size_t exec_info_length) {
+    register uint64_t x0 __asm__("x0") = executable;
+    register uint64_t x1 __asm__("x1") = (uint64_t)argv_buf;
+    register uint64_t x2 __asm__("x2") = (uint64_t)argv_len;
+    register uint64_t x3 __asm__("x3") = argument_count;
+    register uint64_t x4 __asm__("x4") = (uint64_t)exec_info;
+    register uint64_t x5 __asm__("x5") = exec_info_length;
+    register uint64_t x8 __asm__("x8") = SYS_EXEC_IMAGE;
+    __asm__ volatile(
+        "svc #0" : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
+        : "memory");
     return (int)x0;
 }
 

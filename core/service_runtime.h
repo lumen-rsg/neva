@@ -47,6 +47,7 @@ uint64_t service_process_record_transition(NevaThread* thread,
 void service_process_signal_state(NevaThread* thread);
 NevaStatus service_process_prepare_fork(NevaThread* parent,
                                         NevaThread* child,
+                                        int start_suspended,
                                         neva_handle_t* parent_process_handle);
 void service_process_abort_fork(NevaThread* parent, NevaThread* child,
                                 neva_handle_t parent_process_handle);

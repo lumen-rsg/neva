@@ -135,16 +135,20 @@ static int scheduler_add_thread_locked(NevaThread* thread,
 }
 
 int scheduler_add_thread(NevaThread* thread) {
+    return scheduler_add_thread_mode(thread, 0);
+}
+
+int scheduler_add_thread_mode(NevaThread* thread, int start_suspended) {
     if (!thread) return -1;
     if (g_scheduler_active) scheduler_reap_deferred();
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
-    int result = scheduler_add_thread_locked(thread, 0);
+    int result = scheduler_add_thread_locked(thread, start_suspended);
     if (result < 0) LOG_ERROR0("sched: no thread slots!\n");
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
 
     // Wake any idle secondary CPUs so they can pick up the new thread
-    if (result == 0) __asm__ volatile("sev" ::: "memory");
+    if (result == 0 && !start_suspended) __asm__ volatile("sev" ::: "memory");
     return result;
 }
 

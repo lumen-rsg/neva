@@ -218,6 +218,7 @@ typedef struct NevaThread {
 // Scheduler Contract
 // Publishes a constructed thread, or returns -1 without taking ownership.
 int scheduler_add_thread(NevaThread* thread);
+int scheduler_add_thread_mode(NevaThread* thread, int start_suspended);
 // Reserve publication capacity before an all-or-nothing spawn commit. A
 // successful reservation must be consumed or cancelled exactly once.
 int scheduler_reserve_thread(void);
