@@ -137,7 +137,9 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
     case NEVA_OBJECT_PROCESS:
         switch (method) {
         case PROCESS_RPC_QUERY:
+        case PROCESS_RPC_QUERY_JOB_CONTROL:
         case PROCESS_RPC_DUP_EXIT_EVENT:
+        case PROCESS_RPC_DUP_STATE_EVENT:
             return HANDLE_RIGHT_INSPECT;
         case PROCESS_RPC_SIGNAL:
         case PROCESS_RPC_TERMINATE:

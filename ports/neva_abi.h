@@ -96,6 +96,7 @@ typedef enum {
 #define SYS_VMO_INVALIDATE        63
 #define SYS_MSYNC                 64
 #define SYS_PAGER_MARK_CLEAN      65
+#define SYS_WAIT_CAPABILITY       66
 
 #define NEVA_SERVICE_TRANSFER_MAX 2U
 
@@ -158,6 +159,8 @@ typedef enum {
 #define NEVA_OBJECT_TYPE_VM_OBJECT 35U
 #define NEVA_OBJECT_TYPE_PAGER 36U
 #define NEVA_OBJECT_TYPE_FRAME_GRANT 37U
+#define NEVA_OBJECT_TYPE_JOB_CONTROL 38U
+#define NEVA_OBJECT_TYPE_PROCESS_GROUP 39U
 
 #define USER_PAGE_SIZE           0x00001000ULL
 #define USER_CODE_BASE           0x00010000ULL
@@ -254,3 +257,6 @@ _Static_assert(NEVA_OBJECT_TYPE_NAMESPACE_VIEW == 29U
 _Static_assert(NEVA_OBJECT_TYPE_VM_OBJECT == 35U
                && NEVA_OBJECT_TYPE_FRAME_GRANT == 37U,
                "Item C6 object type allocation changed");
+_Static_assert(NEVA_OBJECT_TYPE_JOB_CONTROL == 38U
+               && NEVA_OBJECT_TYPE_PROCESS_GROUP == 39U,
+               "Item C7 object type allocation changed");

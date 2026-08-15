@@ -1,8 +1,9 @@
 # Audit Item C: Virtual Memory and Process Primitives
 
-Status: implementation active; C0-C5 closed and C6a-C6p implemented as of
-2026-08-15; C0-C5 foundation contracts frozen v1 on 2026-08-09 and C6
-pager/VMO contracts frozen v1 on 2026-08-14
+Status: implementation active; C0-C6 closed and C7a implemented as of
+2026-08-15; C0-C5 foundation contracts frozen v1 on 2026-08-09, C6
+pager/VMO contracts frozen v1 on 2026-08-14, and C7 process/job-control
+contracts frozen v1 on 2026-08-15
 
 Audit source: `AUDIT.md`, architectural roadmap Item C
 
@@ -11,6 +12,8 @@ Architecture source: `docs/architecture/kernel-model.md`
 Frozen contract source: `docs/architecture/item-c-foundation-contracts.md`
 
 C6 contract source: `docs/architecture/item-c-pager-vmo-contracts.md`
+
+C7 contract source: `docs/architecture/item-c-process-job-control-contracts.md`
 
 ## Goal
 
@@ -81,9 +84,11 @@ The plan is based on the current tree, not only on the audit sentence:
 - `HandleEntry` stores rights, generation, and process-local close-on-exec flags.
   Fork preserves flags, ordinary transfer clears them, and successful exec
   atomically detaches flagged handles after replacement-image preparation.
-- A `NevaThread` is currently both the schedulable entity and the process. There
-  is no process group, session, stopped state, controlling terminal, or stable
-  process capability.
+- A `NevaThread` is currently both the schedulable entity and the process. Item
+  B already supplies stable typed Process capabilities for capability-native
+  spawn; C7a adds their generation- and sequence-qualified job-control query.
+  There is still no ProcessGroup, stopped state, or controlling terminal, and
+  fork has not yet been migrated to publish a child Process capability.
 - Console `GETC` is polled; `neva_readline()` sleeps for 8 ms when no byte is
   available. The GUI terminal uses an IPC console proxy rather than a TTY/PTY
   protocol.
@@ -126,9 +131,11 @@ The normative C0-C5 values and observable semantics are frozen in
 `docs/architecture/item-c-foundation-contracts.md`. This section is a roadmap
 summary; if it is less specific than the frozen contract, the frozen contract
 governs. The Pager/VMO wire protocol is frozen in
-`docs/architecture/item-c-pager-vmo-contracts.md`. Process-manager/group and
-TTY/PTY wire protocols remain explicitly unfrozen and require versioned
-amendments before milestones C7-C8 begin production implementation.
+`docs/architecture/item-c-pager-vmo-contracts.md`. The C7 process/job-control
+protocol is frozen in
+`docs/architecture/item-c-process-job-control-contracts.md`. TTY/PTY wire
+protocols remain explicitly unfrozen and require a versioned amendment before
+milestone C8 begins production implementation.
 
 ### 1. User virtual-address layout
 
@@ -964,6 +971,22 @@ Verification gate:
   verified through real filesystem-service and QEMU block-device paths.
 
 ### Milestone C7: Process groups, sessions, and job-control signals
+
+Status: C7a implemented on 2026-08-15. The complete version-1 process and
+job-control mechanism contract is frozen in
+`docs/architecture/item-c-process-job-control-contracts.md`. C7a allocates
+`WAIT_CAPABILITY=66`, `JobControl=38`, and `ProcessGroup=39`, freezes bounded
+records and later method/signal values, and implements
+`Process.QUERY_JOB_CONTROL=6`. The real capability-native shell Process reports
+its stable Process generation, nonzero state sequence, exact running state,
+and an explicitly unattached job-control identity. Unsupported group, event,
+and capability-wait operations remain fail-closed without PID fallback. C7
+remains open; JobControl authority creation and ProcessGroup lifecycle are next.
+The C7a gate passes the warning-clean build, all 31 host suites, all eight
+sanitizer-backed fuzz domains, reproducibility across 106 artifacts, and full
+QEMU regression at 1/4/8 vCPUs with 75/78/82 checks. Two consecutive full
+SMP-8 runs pass. The production probe also rejects a short record and nonzero
+reserved argument before accepting the exact query.
 
 Production work:
 

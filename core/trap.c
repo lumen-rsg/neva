@@ -234,6 +234,13 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
+        case SYS_WAIT_CAPABILITY:
+            // C7a reserves the capability-selected blocking ABI. Process and
+            // ProcessGroup report queues arrive with the later state-machine
+            // slice; no PID fallback or partial wait is permitted here.
+            frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+            break;
+
         case SYS_SBRK: {
             frame->x[0] = sys_vm_sbrk(scheduler_current_thread(),
                                       (int64_t)frame->x[0]);

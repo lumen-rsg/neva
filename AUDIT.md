@@ -903,9 +903,10 @@ Progress:
   `docs/architecture/item-c-foundation-contracts.md`: address layout, VM/status
   ABI, VMA transactions and quotas, PTE/TLB rules, counter events, blocking
   child wait, and close-on-exec flags. The C6 Pager/VMO contract is also frozen
-  and implemented through its bounded policy-bearing EL0 page cache. Process-
-  manager/group and TTY/PTY protocols remain deliberately unfrozen until their
-  milestone dependencies are ready.
+  and implemented through its bounded policy-bearing EL0 page cache. The C7
+  process/job-control contract is frozen as v1 in
+  `docs/architecture/item-c-process-job-control-contracts.md`; TTY/PTY remains
+  deliberately unfrozen until its milestone dependencies are ready.
 - [x] C0 established typed bounded VMAs, the frozen user layout and guards,
   non-global EL0 mappings, kernel W^X/EL0-XN, ASID-qualified invalidation, and
   exact page ownership. Host, fuzz, and 1/4/8-vCPU fault/isolation gates are
@@ -1402,6 +1403,25 @@ Progress:
   QEMU coverage proves cross-mapping cache reuse, a real stable-key FIFO
   eviction, quota enforcement, exact counters, and preservation of the existing
   shared-dirty/writeback path. C6 is closed; C7 is next.
+- [x] C7a freezes the complete v1 process/job-control mechanism contract and
+  establishes the first production boundary on the existing stable typed
+  Process capability. Syscall 66 and object types 38-39 are append-only
+  allocations for capability-selected wait, JobControl, and ProcessGroup;
+  group creation and wait remain explicit `NOT_SUPPORTED` boundaries.
+  `Process.QUERY_JOB_CONTROL=6` requires `INSPECT`, validates the exact output
+  record size and reserved argument, and reports a stable Process generation,
+  nonzero monotonic state sequence, exact last transition, and opaque
+  job-control identities that never authorize an operation. Normal publication
+  starts running at sequence one, suspended resume advances to running, and
+  exit advances to a terminal report under the Process lock. The production
+  session manager
+  queries the real shell Process and proves its exact running state plus zero
+  unattached JobControl/session/group identity, while short-record and nonzero
+  reserved calls fail before output. The warning-clean build, all 31 host
+  suites, all eight sanitizer-backed fuzz domains, and reproducibility across
+  106 artifacts pass. Full QEMU regression passes 75/78/82 checks at 1/4/8
+  vCPUs with two consecutive clean SMP-8 runs. C7 remains open; JobControl
+  authority creation and ProcessGroup lifecycle are next.
 
 ## Observed verification baseline
 
@@ -1414,13 +1434,14 @@ Progress:
 - All 31 host suites pass. Sanitizer-backed libFuzzer harnesses eight domains for
   5,000 ELF, DTB, filesystem, init-manifest, boot-bundle, filesystem-service,
   service-format, and network-protocol inputs without a finding.
-- Full QEMU runs pass 74 checks at 1 vCPU, 77 at 4 vCPUs, and 81 at 8 vCPUs,
+- Full QEMU runs pass 75 checks at 1 vCPU, 78 at 4 vCPUs, and 82 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
   hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
-  close-on-exec commit/rollback behavior, C6 typed pager lifecycle, VMA
-  ownership, and return-handoff behavior, the Item B baseline, and SMP stress.
-  Two consecutive full 8-vCPU runs pass on the C6x implementation. The earlier
+  close-on-exec commit/rollback behavior, C6 typed pager lifecycle, C7a Process
+  identity/state queries, VMA ownership and return-handoff behavior, the Item B
+  baseline, and SMP stress.
+  Two consecutive full 8-vCPU runs pass on the C7a implementation. The earlier
   C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
   passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.

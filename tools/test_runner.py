@@ -382,6 +382,8 @@ BOOT_CHECKS = [
      'B8: child sees only its UID catalog and no manager authority'),
     (b'B8_SESSION_FILESYSTEM: passwd visible/shadow denied PASS',
      'B8: user session cannot resolve authentication secrets'),
+    (b'C7_PROCESS_CAPABILITY: generation/sequence query PASS',
+     'C7a: typed Process query exposes stable identity and state sequence'),
 ]
 
 if VM_FAILURE_TEST:

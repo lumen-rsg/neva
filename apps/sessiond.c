@@ -254,10 +254,33 @@ void main(void) {
     int64_t exit_result = (int64_t)sys_rpc(
         process, PROCESS_RPC_DUP_EXIT_EVENT, 0, 0);
     NevaProcessInfoV1 info;
+    NevaProcessJobInfoV1 job_info;
     if (exit_result <= 0 || exit_result > UINT32_MAX
+        || (NevaStatus)(int64_t)sys_rpc(
+               process, PROCESS_RPC_QUERY_JOB_CONTROL,
+               (uint64_t)(uintptr_t)&job_info, sizeof(job_info) - 1U)
+               != NEVA_STATUS_INVALID_ARGUMENT
+        || (NevaStatus)(int64_t)sys_rpc5(
+               process, PROCESS_RPC_QUERY_JOB_CONTROL,
+               (uint64_t)(uintptr_t)&job_info, sizeof(job_info), 1)
+               != NEVA_STATUS_INVALID_ARGUMENT
         || (NevaStatus)(int64_t)sys_rpc(
                process, PROCESS_RPC_QUERY, (uint64_t)(uintptr_t)&info,
                sizeof(info)) != NEVA_STATUS_OK
+        || (NevaStatus)(int64_t)sys_rpc(
+               process, PROCESS_RPC_QUERY_JOB_CONTROL,
+               (uint64_t)(uintptr_t)&job_info, sizeof(job_info))
+               != NEVA_STATUS_OK
+        || job_info.magic != NEVA_PROCESS_JOB_INFO_MAGIC
+        || job_info.version != NEVA_JOB_CONTROL_ABI_VERSION
+        || job_info.size != sizeof(job_info)
+        || job_info.process_id != info.process_id
+        || job_info.process_generation != info.generation
+        || job_info.state != info.state || job_info.state_sequence == 0
+        || job_info.last_transition != NEVA_PROCESS_TRANSITION_RUNNING
+        || job_info.job_control_id != 0 || job_info.session_id != 0
+        || job_info.process_group_id != 0
+        || job_info.process_group_generation != 0 || job_info.flags != 0
         || info.euid != 1000) {
         neva_println("B8_SESSION_MANAGER: FAIL child identity");
         sys_exit(1);
@@ -265,6 +288,7 @@ void main(void) {
     uint32_t exit_event = (uint32_t)exit_result;
     neva_println("B8_FACTORY_SCOPE: non-root/owned-domain limits PASS");
     neva_println("B8_SESSION_READY: uid-scoped manager/catalog PASS");
+    neva_println("C7_PROCESS_CAPABILITY: generation/sequence query PASS");
 
     while (sys_event_wait(exit_event, 0, EVENT_WAIT_NONBLOCK)
            == NEVA_STATUS_WOULD_BLOCK) {

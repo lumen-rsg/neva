@@ -10,6 +10,7 @@
 #include "neva_abi.h"
 #include "named.h"
 #include "pager.h"
+#include "job_control.h"
 #include "service.h"
 
 // ============================================================================
@@ -167,7 +168,7 @@ static inline NevaStatus neva_startup_find(const char* name,
             || record->name_offset > info->string_bytes
             || record->name_length > info->string_bytes - record->name_offset
             || record->object_type == 0
-            || record->object_type > NEVA_OBJECT_TYPE_FRAME_GRANT) {
+            || record->object_type > NEVA_OBJECT_TYPE_PROCESS_GROUP) {
             return NEVA_STATUS_BAD_STATE;
         }
         int match = record->name_length == wanted;
@@ -501,6 +502,25 @@ static inline NevaWaitResult sys_wait_raw(uint32_t selector, uint32_t options,
     register uint64_t x2 __asm__("x2") = deadline_ns;
     register uint64_t x3 __asm__("x3") = 0;
     register uint64_t x8 __asm__("x8") = SYS_WAIT;
+    __asm__ volatile("svc #0"
+        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+        : "r"(x8) : "memory");
+    NevaWaitResult result = {
+        .status = (NevaStatus)(int64_t)x0,
+        .child_pid = (uint32_t)x1,
+        .exit_status = (int32_t)x2,
+        .kind = (WaitKind)x3,
+    };
+    return result;
+}
+
+static inline NevaWaitResult sys_wait_capability(
+    uint32_t selector, uint32_t options, uint64_t deadline_ns) {
+    register uint64_t x0 __asm__("x0") = selector;
+    register uint64_t x1 __asm__("x1") = options;
+    register uint64_t x2 __asm__("x2") = deadline_ns;
+    register uint64_t x3 __asm__("x3") = 0;
+    register uint64_t x8 __asm__("x8") = SYS_WAIT_CAPABILITY;
     __asm__ volatile("svc #0"
         : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
         : "r"(x8) : "memory");

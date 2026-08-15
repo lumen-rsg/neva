@@ -8,6 +8,7 @@
 #include "filesystem_service.h"
 #include "handle.h"
 #include "ipc_buffer.h"
+#include "job_control.h"
 #include "mmu.h"
 #include "pmm.h"
 #include "process_image.h"
@@ -265,7 +266,14 @@ struct NevaProcessObject {
     uint32_t parent_process_id;
     uint32_t generation;
     uint32_t state;
+    uint32_t last_transition;
     int32_t exit_status;
+    uint64_t state_sequence;
+    uint64_t job_control_id;
+    uint64_t session_id;
+    uint64_t process_group_id;
+    uint32_t process_group_generation;
+    uint32_t job_flags;
     uint16_t uid;
     uint16_t gid;
     uint16_t euid;
@@ -477,6 +485,9 @@ static NevaProcessObject* process_object_create(NevaThread* thread,
     process->parent_process_id = 0;
     process->generation = next_nonzero(&g_next_process_generation);
     process->state = initial_state;
+    process->last_transition = initial_state == NEVA_PROCESS_RUNNING
+        ? NEVA_PROCESS_TRANSITION_RUNNING : NEVA_PROCESS_TRANSITION_CREATED;
+    process->state_sequence = 1;
     process->uid = thread->uid;
     process->gid = thread->gid;
     process->euid = thread->euid;
@@ -1006,7 +1017,7 @@ static NevaStatus factory_spawn(NevaProcessFactory* factory,
 
     NevaProcessObject* process = process_object_create(
         child, domain, (view.header.flags & NEVA_SPAWN_FLAG_START_SUSPENDED)
-                           ? NEVA_PROCESS_SUSPENDED : NEVA_PROCESS_CREATED);
+                           ? NEVA_PROCESS_SUSPENDED : NEVA_PROCESS_RUNNING);
     if (!process) {
         domain_release_reservation(domain, &child_quota, child_handle_count,
                                    child->id);
@@ -1294,6 +1305,34 @@ static uint64_t process_rpc(NevaObject* object, const NevaMessage* message) {
                            sizeof(info)) < 0
             ? (uint64_t)(int64_t)NEVA_STATUS_FAULT : NEVA_STATUS_OK;
     }
+    if (message->method == PROCESS_RPC_QUERY_JOB_CONTROL) {
+        if (message->arg1 != sizeof(NevaProcessJobInfoV1)
+            || message->arg2 != 0) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        NevaProcessJobInfoV1 info;
+        uint64_t flags = spinlock_acquire_irqsave(&process->lock);
+        info = (NevaProcessJobInfoV1){
+            .magic = NEVA_PROCESS_JOB_INFO_MAGIC,
+            .version = NEVA_JOB_CONTROL_ABI_VERSION,
+            .size = sizeof(info),
+            .process_id = process->process_id,
+            .process_generation = process->generation,
+            .state = process->state,
+            .last_transition = process->last_transition,
+            .state_sequence = process->state_sequence,
+            .job_control_id = process->job_control_id,
+            .session_id = process->session_id,
+            .process_group_id = process->process_group_id,
+            .process_group_generation = process->process_group_generation,
+            .flags = process->job_flags,
+        };
+        spinlock_release(&process->lock);
+        spinlock_irq_restore(flags);
+        return copy_to_rpc(message, (uintptr_t)message->arg0, &info,
+                           sizeof(info)) < 0
+            ? (uint64_t)(int64_t)NEVA_STATUS_FAULT : NEVA_STATUS_OK;
+    }
     if (message->method == PROCESS_RPC_SIGNAL) {
         NevaThread* target = scheduler_find_by_pid(process->process_id);
         if (!target) return (uint64_t)(int64_t)NEVA_STATUS_BAD_STATE;
@@ -1358,6 +1397,9 @@ static uint64_t process_rpc(NevaObject* object, const NevaMessage* message) {
         }
         flags = spinlock_acquire_irqsave(&process->lock);
         process->state = NEVA_PROCESS_RUNNING;
+        process->last_transition = NEVA_PROCESS_TRANSITION_RUNNING;
+        process->state_sequence++;
+        if (process->state_sequence == 0) process->state_sequence = 1;
         spinlock_release(&process->lock);
         spinlock_irq_restore(flags);
         return NEVA_STATUS_OK;
@@ -1517,7 +1559,7 @@ int service_bootstrap_init_process(NevaThread* thread,
     NevaServiceDomain* domain = domain_create(&g_root_factory, &limits);
     if (!domain) return -1;
     NevaProcessObject* process = process_object_create(
-        thread, domain, NEVA_PROCESS_CREATED);
+        thread, domain, NEVA_PROCESS_RUNNING);
     if (!process) return -1;
 
     NevaObject* console = handle_acquire(1);
@@ -1661,6 +1703,9 @@ void service_process_stopped(NevaThread* thread, int exit_status) {
     uint64_t flags = spinlock_acquire_irqsave(&process->lock);
     if (process->state != NEVA_PROCESS_EXITED) {
         process->state = NEVA_PROCESS_EXITED;
+        process->last_transition = NEVA_PROCESS_TRANSITION_EXITED;
+        process->state_sequence++;
+        if (process->state_sequence == 0) process->state_sequence = 1;
         process->exit_status = exit_status;
         process->thread = NULL;
     }
