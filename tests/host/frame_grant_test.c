@@ -22,6 +22,7 @@ static int fail_next_frame;
 static int fail_next_map;
 static uintptr_t mapped_address;
 static uintptr_t mapped_physical;
+static uint32_t instruction_syncs;
 static pthread_mutex_t frame_barrier_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t frame_barrier_condition = PTHREAD_COND_INITIALIZER;
 static int block_next_frame;
@@ -326,6 +327,10 @@ int mmu_map_page(AddressSpace* address_space, uintptr_t virtual,
     mapped_address = virtual;
     mapped_physical = physical;
     return 0;
+}
+
+void mmu_sync_instruction_page(uintptr_t physical) {
+    if (physical == (uintptr_t)fake_frame) instruction_syncs++;
 }
 
 uintptr_t mmu_unmap_page(AddressSpace* address_space, uintptr_t virtual) {
@@ -1354,7 +1359,9 @@ int main(void) {
                      "last VMO release drops cache frame and Pager charge");
 
     NevaPagerVmObjectCreateV1 truncate_create = request;
-    truncate_create.flags = VM_OBJECT_FLAG_RESIZABLE;
+    truncate_create.flags = VM_OBJECT_FLAG_RESIZABLE
+        | VM_OBJECT_FLAG_EXECUTABLE;
+    truncate_create.max_prot = VM_PROT_READ | VM_PROT_EXEC;
     truncate_create.stable_object_id++;
     truncate_create.size_bytes = 3 * USER_PAGE_SIZE;
     VmObject* truncate_object = vm_object_create_pager(
@@ -1372,8 +1379,8 @@ int main(void) {
     VmAreaSpec truncate_area = {
         .start = USER_MMAP_BASE,
         .end = USER_MMAP_BASE + USER_PAGE_SIZE,
-        .prot = VM_PROT_READ,
-        .max_prot = VM_PROT_READ,
+        .prot = VM_PROT_READ | VM_PROT_EXEC,
+        .max_prot = VM_PROT_READ | VM_PROT_EXEC,
         .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
         .kind = VM_AREA_VM_OBJECT,
         .object = truncate_object,
@@ -1388,12 +1395,12 @@ int main(void) {
     PagerRequestSnapshot truncate_supply = { 0 };
     PagerRequestWaiter* truncate_supply_waiter = NULL;
     failed += expect(pager_request_begin(
-                         pager, truncate_object, 2, PAGER_ACCESS_READ,
+                         pager, truncate_object, 2, PAGER_ACCESS_EXECUTE,
                          &truncate_supply) == NEVA_STATUS_OK
                      && pager_request_waiter_enqueue_blocked(
                             &truncate_supply, &first_fault_thread,
                             &first_fault_space, USER_MMAP_BASE,
-                            PAGER_ACCESS_READ, &truncate_supply_waiter)
+                            PAGER_ACCESS_EXECUTE, &truncate_supply_waiter)
                             == NEVA_STATUS_OK
                      && pager_request_publish(&truncate_supply)
                             == NEVA_STATUS_OK,
@@ -1410,8 +1417,9 @@ int main(void) {
                      && mapped_address == USER_MMAP_BASE
                      && truncate_object->resident_pages == 1
                      && pager->resident_pages == 1
-                     && fake_frame_references == 2,
-                     "truncate suffix is resident and mapped");
+                     && fake_frame_references == 2
+                     && instruction_syncs == 1,
+                     "executable supply synchronizes and maps the suffix RX");
 
     truncate_threads[0] = &first_fault_thread;
     evicted_pages = 0;

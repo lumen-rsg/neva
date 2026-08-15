@@ -1367,25 +1367,42 @@ Progress:
   constructing one would require a test-only authority path absent from the
   production service graph. Executed-instruction paging and deterministic EL0
   victim selection remain open.
+- C6w closes executed-instruction demand paging. After a provider's writable
+  FrameGrant is revoked and its frame ownership is transferred, executable VMO
+  supply cleans every data-cache line to the point of unification and
+  invalidates every instruction-cache line using the CTR_EL0 line sizes before
+  any RX leaf is published. The production NevFS probe locates a fixed
+  position-independent leaf in the ordinary `/bin/true` file image, creates a
+  fresh executable VMO, maps only the containing page RX, closes the VMO handle,
+  and forks without reading the mapping. The child's first instruction fetch
+  therefore produces an execute-class translation fault; EL0 supplies the page,
+  the kernel performs cache maintenance, and the child resumes to return the
+  exact sentinel before exiting successfully. Focused host coverage confirms
+  executable supply performs one instruction synchronization and installs the
+  RX object-backed mapping. The warning-clean build, all 31 host suites, and all
+  eight sanitizer-backed fuzz domains pass. Canonical clean-media QEMU
+  regression passes 73/76/80 checks at 1/4/8 vCPUs, including two consecutive
+  clean 80-check SMP-8 runs. Deterministic EL0 victim selection is the remaining
+  C6 objective.
 
 ## Observed verification baseline
 
 - The pinned Arm GNU 15.3.Rel1 toolchain completes the warning-clean cross-build;
   an immediate incremental build is a no-op, and generated dependency records
   track kernel and userspace headers.
-- Two isolated builds produce identical SHA-256 digests for all 95 shipped
+- Two isolated builds produce identical SHA-256 digests for all 106 shipped
   kernel, application, runtime, and filesystem artifacts. Kernel ELF load
   segments are independently checked as RX, R, and RW.
 - All 31 host suites pass. Sanitizer-backed libFuzzer harnesses eight domains for
   5,000 ELF, DTB, filesystem, init-manifest, boot-bundle, filesystem-service,
   service-format, and network-protocol inputs without a finding.
-- Full QEMU runs pass 72 checks at 1 vCPU, 75 at 4 vCPUs, and 79 at 8 vCPUs,
+- Full QEMU runs pass 73 checks at 1 vCPU, 76 at 4 vCPUs, and 80 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
   hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
   close-on-exec commit/rollback behavior, C6 typed pager lifecycle, VMA
   ownership, and return-handoff behavior, the Item B baseline, and SMP stress.
-  Two consecutive full 8-vCPU runs pass on the C6v implementation. The earlier
+  Two consecutive full 8-vCPU runs pass on the C6w implementation. The earlier
   C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
   passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.

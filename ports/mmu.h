@@ -162,6 +162,10 @@ int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent);
 // ownership of an unpublished address space.
 int mmu_map_page(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr, uint64_t flags);
 
+// Make one identity-mapped physical page written through the data cache visible
+// to subsequent instruction fetches before an executable leaf is published.
+void mmu_sync_instruction_page(uintptr_t paddr);
+
 // Remap a single page under the same VM-lock/VMA precondition.
 int mmu_remap_page(AddressSpace* as, uintptr_t vaddr, uint64_t flags);
 

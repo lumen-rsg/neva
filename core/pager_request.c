@@ -643,6 +643,9 @@ NevaStatus pager_request_complete_supply(
     for (uint64_t offset = valid_bytes; offset < USER_PAGE_SIZE; offset++) {
         bytes[offset] = 0;
     }
+    if ((request->object->flags & VM_OBJECT_FLAG_EXECUTABLE) != 0) {
+        mmu_sync_instruction_page(physical_address);
+    }
 
     uint32_t mapped_count = 0;
     for (uint32_t index = 0; index < waiter_count; index++) {

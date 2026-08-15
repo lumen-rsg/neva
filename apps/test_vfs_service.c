@@ -74,6 +74,52 @@ static int file_read(uint32_t file, uint8_t* output, uint32_t capacity,
     return status == NEVA_STATUS_OK ? (int)length : -1;
 }
 
+static int64_t find_pager_exec_probe(uint32_t file, uint64_t file_size) {
+    static const uint8_t instructions[] = {
+        0x20, 0xDC, 0x98, 0xD2, // movz x0, #0xc6e1
+        0xA0, 0x47, 0xAB, 0xF2, // movk x0, #0x5a3d, lsl #16
+        0xC0, 0x03, 0x5F, 0xD6, // ret
+    };
+    uint32_t shm = file ? sys_shm_create(TEST_SHM_BYTES) : 0;
+    uint8_t* mapping = shm ? (uint8_t*)sys_shm_map(shm) : NULL;
+    int64_t found = -1;
+    for (uint64_t offset = 0;
+         mapping && mapping != (void*)-1 && offset < file_size;
+         offset += TEST_SHM_BYTES) {
+        uint32_t transfer = sys_handle_dup(
+            shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
+        if (!transfer) break;
+        uint32_t length = file_size - offset < TEST_SHM_BYTES
+            ? (uint32_t)(file_size - offset) : TEST_SHM_BYTES;
+        NevaFileIoV1 io = {
+            .magic = NEVA_FILE_IO_MAGIC,
+            .version = NEVA_FILESYSTEM_ABI_VERSION,
+            .size = sizeof(io),
+            .data_region_handle = transfer,
+            .offset = offset,
+            .data_length = length,
+        };
+        NevaStatus read_status = sys_service_call(
+            file, REMOTE_FILE_RPC_READ_AT,
+            (uint64_t)(uintptr_t)&io, 0, transfer, sizeof(io),
+            NEVA_DEADLINE_INFINITE).status;
+        if (read_status != NEVA_STATUS_OK) {
+            break;
+        }
+        for (uint32_t index = 0;
+             index + sizeof(instructions) <= length; index++) {
+            if (memcmp(mapping + index, instructions, sizeof(instructions)) == 0) {
+                found = (int64_t)(offset + index);
+                break;
+            }
+        }
+        if (found >= 0) break;
+    }
+    if (mapping && mapping != (void*)-1) (void)sys_shm_unmap(shm);
+    if (shm) (void)sys_handle_close(shm);
+    return found;
+}
+
 static int expect_path(uint32_t namespace_handle, const char* path,
                        const char* expected) {
     NevaStatus status;
@@ -293,6 +339,8 @@ static int test_pager(uint32_t namespace_handle) {
     uint8_t bytes[4];
     NevaRemoteFileInfoV1 file_info;
     int length = file ? file_read(file, bytes, sizeof(bytes), &file_info) : -1;
+    int64_t probe_offset = length >= 0
+        ? find_pager_exec_probe(file, file_info.byte_size) : -1;
     NevaServiceResult opened = file ? sys_service_call(
         file, REMOTE_FILE_RPC_OPEN_PAGER, 0, 0, 0, 0,
         NEVA_DEADLINE_INFINITE) : (NevaServiceResult){ .status = status };
@@ -309,6 +357,35 @@ static int test_pager(uint32_t namespace_handle) {
     NevaStatus vmo_query = vmo.handle ? (NevaStatus)(int64_t)sys_rpc(
         vmo.handle, VM_OBJECT_RPC_QUERY, (uint64_t)(uintptr_t)&vmo_info,
         sizeof(vmo_info)) : NEVA_STATUS_BAD_HANDLE;
+    NevaServiceResult exec_vmo = opened.handle && probe_offset >= 0
+        ? sys_service_call(
+              opened.handle, PAGER_FILE_RPC_CREATE_VM_OBJECT,
+              0, 0, 0, 0, NEVA_DEADLINE_INFINITE)
+        : (NevaServiceResult){ .status = NEVA_STATUS_BAD_STATE };
+    uint64_t probe_page_offset = probe_offset >= 0
+        ? (uint64_t)probe_offset & ~((uint64_t)USER_PAGE_SIZE - 1U) : 0;
+    uint64_t probe_page_delta = probe_offset >= 0
+        ? (uint64_t)probe_offset - probe_page_offset : 0;
+    int64_t exec_map = exec_vmo.handle ? sys_mmap_raw(
+        NULL, USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_EXEC,
+        VM_MAP_PRIVATE | VM_MAP_INHERIT, exec_vmo.handle, probe_page_offset)
+        : NEVA_STATUS_BAD_HANDLE;
+    NevaStatus exec_vmo_close = exec_vmo.handle
+        ? sys_handle_close(exec_vmo.handle) : NEVA_STATUS_BAD_HANDLE;
+    int64_t exec_child = exec_map >= (int64_t)USER_MMAP_BASE
+            && exec_vmo_close == NEVA_STATUS_OK
+        ? sys_fork() : -1;
+    if (exec_child == 0) {
+        typedef uint64_t (*PagerExecProbe)(void);
+        PagerExecProbe probe = (PagerExecProbe)(uintptr_t)(
+            (uint64_t)exec_map + probe_page_delta);
+        sys_exit(probe() == 0x5A3DC6E1ULL ? 0 : 126);
+    }
+    int exec_child_status = exec_child > 0
+        ? sys_wait((uint32_t)exec_child) : -1;
+    NevaStatus exec_unmap = exec_map >= (int64_t)USER_MMAP_BASE
+        ? sys_munmap((void*)(uintptr_t)exec_map, USER_PAGE_SIZE)
+        : NEVA_STATUS_BAD_HANDLE;
     uint32_t vmo_admin = vmo.handle ? sys_handle_dup(
         vmo.handle, HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC
             | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_ADMIN
@@ -432,6 +509,25 @@ static int test_pager(uint32_t namespace_handle) {
     if (vmo_admin) (void)sys_handle_close(vmo_admin);
     if (opened.handle) (void)sys_handle_close(opened.handle);
     if (file) (void)sys_handle_close(file);
+    if (probe_offset < 0) {
+        neva_println("C6_EXEC_FAULT: FAIL probe scan");
+    } else if (exec_vmo.status != NEVA_STATUS_OK) {
+        neva_print("C6_EXEC_FAULT: FAIL VMO status=");
+        neva_print_int((uint64_t)(int64_t)exec_vmo.status);
+        neva_println("");
+    } else if (exec_map < (int64_t)USER_MMAP_BASE) {
+        neva_print("C6_EXEC_FAULT: FAIL mmap status=");
+        neva_print_int((uint64_t)exec_map);
+        neva_println("");
+    } else if (exec_child_status != 0) {
+        neva_print("C6_EXEC_FAULT: FAIL child status=");
+        neva_print_int((uint64_t)(int64_t)exec_child_status);
+        neva_println("");
+    } else if (exec_unmap != NEVA_STATUS_OK) {
+        neva_print("C6_EXEC_FAULT: FAIL unmap status=");
+        neva_print_int((uint64_t)(int64_t)exec_unmap);
+        neva_println("");
+    }
     return status == NEVA_STATUS_OK && length == 4
             && bytes[0] == 0x7FU && bytes[1] == 'E'
             && bytes[2] == 'L' && bytes[3] == 'F'
@@ -452,6 +548,10 @@ static int test_pager(uint32_t namespace_handle) {
             && vmo_info.size_bytes >= pager_info.byte_size
             && (vmo_info.size_bytes & (USER_PAGE_SIZE - 1U)) == 0
             && vmo_info.resident_pages == 0 && vmo_info.pager_id != 0
+            && probe_offset >= 0 && exec_vmo.status == NEVA_STATUS_OK
+            && exec_map >= (int64_t)USER_MMAP_BASE
+            && exec_vmo_close == NEVA_STATUS_OK && exec_child_status == 0
+            && exec_unmap == NEVA_STATUS_OK
             && vmo_write == NEVA_STATUS_ACCESS_DENIED
             && vmo_past_end == NEVA_STATUS_INVALID_ARGUMENT
             && vmo_map >= (int64_t)USER_MMAP_BASE
@@ -1044,6 +1144,7 @@ void main(void) {
     neva_println("B5_PAGER: executable capability/PagerFile PASS");
     neva_println(
         "C6_PAGER_VMO: supply/cache/invalidate/truncate/refill/lifecycle PASS");
+    neva_println("C6_EXEC_FAULT: instruction fetch/resume PASS");
     neva_println("B6_REMOTE_EXEC: PagerFile snapshot to SYS_EXEC PASS");
     if (test_unit_boundaries() < 0) {
         neva_println("B6_UNIT_BOUNDARIES: FAIL");

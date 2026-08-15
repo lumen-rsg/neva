@@ -338,6 +338,8 @@ BOOT_CHECKS = [
      'C6t: synchronous writeback evicted and refaulted clean ranges'),
     (b'C6_ASYNC_BATCH: nonblocking two-page admission/join PASS',
      'C6u: asynchronous batch returned before durable completion'),
+    (b'C6_EXEC_FAULT: instruction fetch/resume PASS',
+     'C6w: executed instruction demand fault resumed in EL0'),
     (b'B5_MUTATION: create/write/rename/link/unlink PASS',
      'B5: writable provider mutation transaction'),
     (b'B5_MUTATION_FAILURE: conflict rollback PASS',

@@ -86,9 +86,12 @@ image validation; and bounded system observability required to enforce those
 boundaries. Filesystem parsing, path and mount policy, service inventory, block
 queue policy, device protocols, and session/authentication policy do not execute
 in EL1. Item C C6 now has reply-decoupled kernel-to-pager fault delivery,
-authorized terminal failure, and a scheduler-to-signal checkpoint before EL0
-return. Production VMA fault admission, page supply, cache residency, and the
-EL0 page cache remain responsible for replacing eager executable snapshots.
+generation-qualified clean and dirty residency, bounded range writeback and
+invalidation, dependency-cycle rejection, and executed-instruction demand
+paging. Executable page supply completes ARM64 data-to-instruction cache
+maintenance before publishing an RX leaf. Deterministic eviction policy remains
+the responsibility of the bounded EL0 page cache; eager executable snapshots
+remain only as the capability-native exec handoff until that policy is complete.
 
 ## Performance policy
 

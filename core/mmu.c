@@ -1008,6 +1008,24 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
 // TLB Maintenance
 // ============================================================================
 
+void mmu_sync_instruction_page(uintptr_t paddr) {
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    uintptr_t data_line_bytes = 4ULL << ((ctr >> 16) & 0xFULL);
+    uintptr_t instruction_line_bytes = 4ULL << (ctr & 0xFULL);
+    uintptr_t end = paddr + MMU_PAGE_SIZE;
+    uintptr_t line = paddr & ~(data_line_bytes - 1U);
+    for (; line < end; line += data_line_bytes) {
+        __asm__ volatile("dc cvau, %0" : : "r"(line) : "memory");
+    }
+    __asm__ volatile("dsb ish" ::: "memory");
+    line = paddr & ~(instruction_line_bytes - 1U);
+    for (; line < end; line += instruction_line_bytes) {
+        __asm__ volatile("ic ivau, %0" : : "r"(line) : "memory");
+    }
+    __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+}
+
 void mmu_tlb_invalidate_all(void) {
     __asm__ volatile(
         "dsb ishst\n"
