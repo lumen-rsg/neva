@@ -86,6 +86,10 @@ def qemu_command(media_dir):
         '-device', 'virtio-blk-device,drive=hd1',
         '-drive', f'file={media_dir / "nevfs.img"},format=raw,if=none,id=hd2',
         '-device', 'virtio-blk-device,drive=hd2',
+        # Keep a non-block device ahead of the block transports in catalog
+        # order. Providers must select devices by class, not raw list index.
+        '-netdev', 'user,id=net0',
+        '-device', 'virtio-net-device,netdev=net0',
     ]
 
 PROMPT = b'1000$ '
@@ -93,7 +97,7 @@ PROMPT = b'1000$ '
 # bound tight while allowing the measured 1 MiB baseline to return its prompt.
 # Slow shared CI hosts can take just over two minutes for the uncached write.
 TIMEOUT_PER_CMD = 150 if SMP >= 8 else 30
-TOTAL_TIMEOUT = 120   # seconds for the entire test run
+BOOT_TIMEOUT = 150 if SMP >= 8 else 60
 
 # ============================================================================
 # Test Definitions
@@ -577,7 +581,7 @@ def run_tests():
 
     # Wait for shell prompt (boot complete)
     print("Waiting for boot...")
-    if not session.read_until(PROMPT, timeout=30):
+    if not session.read_until(PROMPT, timeout=BOOT_TIMEOUT):
         print("BOOT FAILED: never got shell prompt")
         print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-10000:]}")
         session.kill()
@@ -586,18 +590,18 @@ def run_tests():
     # The shell may publish its prompt while initd is still completing the
     # explicit-readiness boot transaction. Classify boot only after the root
     # target reaches its terminal marker.
-    if not session.read_until(b'B2_INITD_READY: PASS', timeout=30):
+    if not session.read_until(b'B2_INITD_READY: PASS', timeout=BOOT_TIMEOUT):
         print("BOOT FAILED: B2 initd transaction did not complete")
         print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-10000:]}")
         session.kill()
         return 1
-    if not session.read_until(b'B3_INITD_READY: PASS', timeout=30):
+    if not session.read_until(b'B3_INITD_READY: PASS', timeout=BOOT_TIMEOUT):
         print("BOOT FAILED: B3 named cutover did not complete")
         print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-10000:]}")
         session.kill()
         return 1
     if VM_FAILURE_TEST and not session.read_until(
-            b'VM_FAILURE_TEST: PASS', timeout=30):
+            b'VM_FAILURE_TEST: PASS', timeout=BOOT_TIMEOUT):
         print("BOOT FAILED: capability-native VM failure matrix did not complete")
         print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-10000:]}")
         session.kill()

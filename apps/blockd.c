@@ -412,7 +412,7 @@ static int submit(BlockDevice* device, uint32_t type, uint64_t sector,
     return -1;
 }
 
-static int open_typed_device(BlockDevice* block, uint32_t device_index) {
+static int open_typed_device(BlockDevice* block, uint32_t block_index) {
     uint32_t catalog = startup_handle(
         "devices", NEVA_OBJECT_TYPE_DEVICE_CATALOG);
     if (!catalog) return fail_stage("catalog-handle");
@@ -420,9 +420,8 @@ static int open_typed_device(BlockDevice* block, uint32_t device_index) {
     if ((NevaStatus)(int64_t)sys_rpc(
             catalog, DEVICE_CATALOG_RPC_QUERY,
             (uint64_t)(uintptr_t)&catalog_info, sizeof(catalog_info))
-            != NEVA_STATUS_OK
-        || catalog_info.device_count <= device_index) {
-        return 1;
+            != NEVA_STATUS_OK) {
+        return fail_stage("catalog-query");
     }
     struct {
         NevaDeviceCatalogListV1 header;
@@ -441,15 +440,24 @@ static int open_typed_device(BlockDevice* block, uint32_t device_index) {
             (uint64_t)(uintptr_t)&listing, sizeof(listing)) != NEVA_STATUS_OK) {
         return fail_stage("catalog-list");
     }
-    NevaDeviceCatalogEntryV1* entry =
-        &listing.entries[device_index];
+    int selected = -1;
+    uint32_t blocks_seen = 0;
+    for (uint16_t index = 0; index < listing.header.entry_count; index++) {
+        if (listing.entries[index].device_class != NEVA_DEVICE_BLOCK) continue;
+        if (blocks_seen++ == block_index) {
+            selected = index;
+            break;
+        }
+    }
+    if (selected < 0) return 1;
+    NevaDeviceCatalogEntryV1* entry = &listing.entries[selected];
     NevaDeviceCatalogOpenV1 open = {
         .magic = NEVA_DEVICE_CATALOG_OPEN_MAGIC,
         .version = NEVA_DEVICE_ABI_VERSION,
         .size = sizeof(open),
         .expected_device_id = entry->device_id,
         .expected_generation = catalog_info.generation,
-        .entry_index = device_index,
+        .entry_index = (uint16_t)selected,
         .requested_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
             | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_ADMIN
             | HANDLE_RIGHT_TRANSFER,
@@ -467,7 +475,11 @@ static int open_typed_device(BlockDevice* block, uint32_t device_index) {
             sizeof(device_info)) != NEVA_STATUS_OK) {
         return fail_stage("device-query");
     }
+    if (device_info.device_class != NEVA_DEVICE_BLOCK) {
+        return fail_stage("device-class");
+    }
     if (device_info.irq_count != 1) return fail_stage("irq-count");
+    if (device_info.mmio_count != 1) return fail_stage("mmio-count");
     block->reset_generation = device_info.reset_generation;
     NevaDeviceResourceOpenV1 open_irq = {
         .magic = NEVA_DEVICE_RESOURCE_OPEN_MAGIC,

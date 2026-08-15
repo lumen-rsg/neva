@@ -15,6 +15,7 @@
 #define SYSTEM_RPC_VM_FAILURE_ARM 0xF100U
 #define SYSTEM_RPC_VM_FAILURE_STATE 0xF101U
 #define AUTH_LOGIN 1U
+#define INITD_SCRATCH_BLOCK_INDEX 3U
 
 #define INITD_MANIFEST_BUFFER_SIZE (128U * 1024U)
 
@@ -501,8 +502,7 @@ static int open_scratch_device(uint32_t* device, uint32_t* reset_generation,
     };
     if ((NevaStatus)(int64_t)sys_rpc(
             g_backend.devices, DEVICE_CATALOG_RPC_QUERY,
-            (uint64_t)(uintptr_t)&info, sizeof(info)) != NEVA_STATUS_OK
-        || info.device_count < 4) {
+            (uint64_t)(uintptr_t)&info, sizeof(info)) != NEVA_STATUS_OK) {
         return -1;
     }
     listing.header.expected_generation = info.generation;
@@ -511,13 +511,24 @@ static int open_scratch_device(uint32_t* device, uint32_t* reset_generation,
             (uint64_t)(uintptr_t)&listing, sizeof(listing)) != NEVA_STATUS_OK) {
         return -1;
     }
+    int selected = -1;
+    uint32_t blocks_seen = 0;
+    for (uint16_t index = 0; index < listing.header.entry_count; index++) {
+        if (listing.entries[index].device_class != NEVA_DEVICE_BLOCK) continue;
+        if (blocks_seen++ == INITD_SCRATCH_BLOCK_INDEX) {
+            selected = index;
+            break;
+        }
+    }
+    if (selected < 0) return -1;
+    NevaDeviceCatalogEntryV1* entry = &listing.entries[selected];
     NevaDeviceCatalogOpenV1 open = {
         .magic = NEVA_DEVICE_CATALOG_OPEN_MAGIC,
         .version = NEVA_DEVICE_ABI_VERSION,
         .size = sizeof(open),
-        .expected_device_id = listing.entries[3].device_id,
+        .expected_device_id = entry->device_id,
         .expected_generation = info.generation,
-        .entry_index = 3,
+        .entry_index = (uint16_t)selected,
         .requested_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
             | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_ADMIN,
     };
@@ -529,7 +540,8 @@ static int open_scratch_device(uint32_t* device, uint32_t* reset_generation,
     if ((NevaStatus)(int64_t)sys_rpc(
             (uint32_t)opened, DEVICE_RPC_QUERY,
             (uint64_t)(uintptr_t)&device_info, sizeof(device_info))
-        != NEVA_STATUS_OK) {
+            != NEVA_STATUS_OK
+        || device_info.device_class != NEVA_DEVICE_BLOCK) {
         (void)sys_handle_close((uint32_t)opened);
         return -1;
     }
