@@ -7,6 +7,7 @@
 //
 
 #include "libneva.h"
+#include "filesystem_service.h"
 
 // ============================================================================
 // String Functions
@@ -96,6 +97,337 @@ uint32_t neva_tty_handle(void) {
 
 static uint32_t g_neva_tty_event;
 static uint32_t g_neva_tty_group;
+static uint32_t g_neva_console_event;
+
+typedef struct {
+    uint8_t ident[16];
+    uint16_t type;
+    uint16_t machine;
+    uint32_t version;
+    uint64_t entry;
+    uint64_t phoff;
+    uint64_t shoff;
+    uint32_t flags;
+    uint16_t ehsize;
+    uint16_t phentsize;
+    uint16_t phnum;
+    uint16_t shentsize;
+    uint16_t shnum;
+    uint16_t shstrndx;
+} NevaExecElfHeader;
+
+typedef struct {
+    uint32_t type;
+    uint32_t flags;
+    uint64_t offset;
+    uint64_t vaddr;
+    uint64_t paddr;
+    uint64_t filesz;
+    uint64_t memsz;
+    uint64_t align;
+} NevaExecProgramHeader;
+
+#define NEVA_EXEC_PT_LOAD 1U
+#define NEVA_EXEC_PF_WRITE 2U
+#define NEVA_EXEC_MAX_PROGRAM_HEADERS 64U
+
+static int exec_touch_vmo_page(uint32_t executable, uint64_t offset) {
+    int64_t mapping = sys_mmap_raw(
+        NULL, USER_PAGE_SIZE, VM_PROT_READ,
+        VM_MAP_PRIVATE | VM_MAP_DONTFORK, executable, offset);
+    if (mapping < (int64_t)USER_MMAP_BASE) return -1;
+    (void)*(const volatile uint8_t*)(uintptr_t)mapping;
+    return sys_munmap((void*)(uintptr_t)mapping, USER_PAGE_SIZE)
+        == NEVA_STATUS_OK ? 0 : -1;
+}
+
+int neva_prepare_exec_vmo(uint32_t executable) {
+    NevaVmObjectInfoV1 info = { 0 };
+    NevaStatus queried = (NevaStatus)(int64_t)sys_rpc(
+        executable, VM_OBJECT_RPC_QUERY,
+        (uint64_t)(uintptr_t)&info, sizeof(info));
+    if (queried != NEVA_STATUS_OK || info.magic != NEVA_VM_OBJECT_INFO_MAGIC) {
+        return -1;
+    }
+    if ((info.flags & (VM_OBJECT_FLAG_PAGER_BACKED
+                          | VM_OBJECT_FLAG_EXECUTABLE))
+            != (VM_OBJECT_FLAG_PAGER_BACKED | VM_OBJECT_FLAG_EXECUTABLE)
+        || info.size_bytes < USER_PAGE_SIZE) {
+        return -1;
+    }
+
+    int64_t mapping = sys_mmap_raw(
+        NULL, USER_PAGE_SIZE, VM_PROT_READ,
+        VM_MAP_PRIVATE | VM_MAP_DONTFORK, executable, 0);
+    if (mapping < (int64_t)USER_MMAP_BASE) return -1;
+    const uint8_t* metadata = (const uint8_t*)(uintptr_t)mapping;
+    NevaExecElfHeader header;
+    memcpy(&header, metadata, sizeof(header));
+    NevaExecProgramHeader segments[NEVA_EXEC_MAX_PROGRAM_HEADERS];
+    int valid = header.ident[0] == 0x7FU && header.ident[1] == 'E'
+        && header.ident[2] == 'L' && header.ident[3] == 'F'
+        && header.phentsize == sizeof(NevaExecProgramHeader)
+        && header.phnum > 0 && header.phnum <= NEVA_EXEC_MAX_PROGRAM_HEADERS
+        && header.phoff <= USER_PAGE_SIZE
+        && (uint64_t)header.phnum * sizeof(NevaExecProgramHeader)
+            <= USER_PAGE_SIZE - header.phoff;
+    if (valid) {
+        memcpy(segments, metadata + header.phoff,
+               (size_t)header.phnum * sizeof(NevaExecProgramHeader));
+    }
+    NevaStatus unmapped = sys_munmap(
+        (void*)(uintptr_t)mapping, USER_PAGE_SIZE);
+    if (!valid || unmapped != NEVA_STATUS_OK) return -1;
+
+    for (uint16_t index = 0; index < header.phnum; index++) {
+        const NevaExecProgramHeader* segment = &segments[index];
+        if (segment->type != NEVA_EXEC_PT_LOAD
+            || (segment->flags & NEVA_EXEC_PF_WRITE) == 0
+            || segment->filesz == 0) {
+            continue;
+        }
+        if (((segment->offset | segment->vaddr)
+                & (USER_PAGE_SIZE - 1U)) != 0
+            || segment->offset > info.size_bytes
+            || segment->filesz > info.size_bytes - segment->offset) {
+            return -1;
+        }
+        uint64_t page_end = segment->filesz > UINT64_MAX - (USER_PAGE_SIZE - 1U)
+            ? UINT64_MAX
+            : (segment->filesz + USER_PAGE_SIZE - 1U)
+                & ~(uint64_t)(USER_PAGE_SIZE - 1U);
+        if (page_end == UINT64_MAX) return -1;
+        for (uint64_t delta = 0; delta < page_end;
+             delta += USER_PAGE_SIZE) {
+            if (exec_touch_vmo_page(executable, segment->offset + delta) < 0) {
+                return -1;
+            }
+        }
+    }
+    // Metadata is touched last so the kernel never parses an evicted page.
+    return exec_touch_vmo_page(executable, 0);
+}
+
+static uint32_t c9_open_exec_vmo(uint32_t root) {
+    static const char path[] = "/bin/true";
+    uint8_t payload[sizeof(NevaFsResolveV1) + sizeof(path) - 1U] = { 0 };
+    NevaFsResolveV1* request = (NevaFsResolveV1*)payload;
+    *request = (NevaFsResolveV1){
+        .magic = NEVA_RESOLVE_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(*request),
+        .path_offset = sizeof(*request),
+        .path_length = sizeof(path) - 1U,
+        .requested_rights = HANDLE_RIGHT_READ_DATA
+            | HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_EXECUTE_MAP,
+        .expected_namespace_generation = 1,
+    };
+    memcpy(payload + sizeof(*request), path, sizeof(path) - 1U);
+    NevaServiceResult file = sys_service_call(
+        root, NAMESPACE_RPC_RESOLVE, (uint64_t)(uintptr_t)payload,
+        0, 0, sizeof(payload), NEVA_DEADLINE_INFINITE);
+    NevaServiceResult pager = file.handle ? sys_service_call(
+        file.handle, REMOTE_FILE_RPC_OPEN_PAGER,
+        0, 0, 0, 0, NEVA_DEADLINE_INFINITE)
+        : (NevaServiceResult){ .status = file.status };
+    NevaServiceResult vmo = pager.handle ? sys_service_call(
+        pager.handle, PAGER_FILE_RPC_CREATE_VM_OBJECT,
+        0, 0, 0, 0, NEVA_DEADLINE_INFINITE)
+        : (NevaServiceResult){ .status = pager.status };
+    if (pager.handle) (void)sys_handle_close(pager.handle);
+    if (file.handle) (void)sys_handle_close(file.handle);
+    return vmo.status == NEVA_STATUS_OK ? vmo.handle : NEVA_INVALID_HANDLE;
+}
+
+int neva_item_c_benchmark(uint32_t root) {
+    enum { pages = 8, event_rounds = 32, tty_bytes = 32 };
+    NevaStartupHandleV1 system_record;
+    if (neva_startup_find("system", &system_record) != NEVA_STATUS_OK) return -1;
+    uint32_t system = system_record.handle;
+    NevaItemCDiagnosticsV1 before = { 0 };
+    if ((NevaStatus)(int64_t)sys_rpc(
+            system, SYSTEM_RPC_ITEM_C_DIAGNOSTICS,
+            (uint64_t)(uintptr_t)&before, sizeof(before)) != NEVA_STATUS_OK
+        || before.magic != NEVA_ITEM_C_DIAGNOSTICS_MAGIC) {
+        return -1;
+    }
+    uint8_t* source = (uint8_t*)sys_mmap(
+        NULL, pages * USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT, 0, 0);
+    uint8_t* destination = (uint8_t*)sys_mmap(
+        NULL, pages * USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT, 0, 0);
+    if (source == (uint8_t*)NEVA_MAP_FAILED
+        || destination == (uint8_t*)NEVA_MAP_FAILED) {
+        if (source != (uint8_t*)NEVA_MAP_FAILED) {
+            (void)sys_munmap(source, pages * USER_PAGE_SIZE);
+        }
+        if (destination != (uint8_t*)NEVA_MAP_FAILED) {
+            (void)sys_munmap(destination, pages * USER_PAGE_SIZE);
+        }
+        return -1;
+    }
+
+    uint64_t start = sys_rpc(system, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+    for (uint32_t page = 0; page < pages; page++) {
+        source[page * USER_PAGE_SIZE] = (uint8_t)(page + 1U);
+    }
+    uint64_t first_touch = sys_rpc(
+        system, SYSTEM_RPC_COUNTER_TICKS, 0, 0) - start;
+    start = sys_rpc(system, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+    for (uint32_t page = 0; page < pages; page++) {
+        memcpy(destination + page * USER_PAGE_SIZE,
+               source + page * USER_PAGE_SIZE, USER_PAGE_SIZE);
+    }
+    uint64_t eager_copy = sys_rpc(
+        system, SYSTEM_RPC_COUNTER_TICKS, 0, 0) - start;
+    start = sys_rpc(system, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+    int64_t child = sys_fork();
+    if (child == 0) {
+        for (uint32_t page = 0; page < pages; page++) {
+            source[page * USER_PAGE_SIZE] ^= 0x5AU;
+        }
+        sys_exit(0);
+    }
+    int child_status = child > 0 ? sys_wait((uint32_t)child) : -1;
+    uint64_t cow = sys_rpc(system, SYSTEM_RPC_COUNTER_TICKS, 0, 0) - start;
+
+    int64_t created = sys_event_create(0, 1);
+    uint32_t event = created > 0 && created <= UINT32_MAX
+        ? (uint32_t)created : NEVA_INVALID_HANDLE;
+    start = sys_rpc(system, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+    int event_ok = event != NEVA_INVALID_HANDLE;
+    for (uint32_t round = 0; event_ok && round < event_rounds; round++) {
+        event_ok = sys_event_signal(event, 1) == NEVA_STATUS_OK
+            && sys_event_wait(event, NEVA_DEADLINE_INFINITE, 0)
+                == NEVA_STATUS_OK;
+    }
+    uint64_t event_ticks = sys_rpc(
+        system, SYSTEM_RPC_COUNTER_TICKS, 0, 0) - start;
+    if (event) (void)sys_handle_close(event);
+
+    uint32_t pager_vmo = c9_open_exec_vmo(root);
+    NevaVmObjectInfoV1 pager_info = { 0 };
+    NevaStatus pager_query = pager_vmo ? (NevaStatus)(int64_t)sys_rpc(
+        pager_vmo, VM_OBJECT_RPC_QUERY,
+        (uint64_t)(uintptr_t)&pager_info, sizeof(pager_info))
+        : NEVA_STATUS_BAD_HANDLE;
+    // The executable probe earlier in the boot touches the header and entry
+    // pages. The bounded two-page cache therefore cannot retain this tail page.
+    uint64_t pager_offset = 5U * USER_PAGE_SIZE;
+    int pager_shape_ok = pager_query == NEVA_STATUS_OK
+        && pager_info.size_bytes >= pager_offset + USER_PAGE_SIZE;
+    start = sys_rpc(system, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+    int64_t pager_miss_map = pager_shape_ok ? sys_mmap_raw(
+        NULL, USER_PAGE_SIZE, VM_PROT_READ,
+        VM_MAP_PRIVATE | VM_MAP_DONTFORK, pager_vmo, pager_offset)
+        : NEVA_STATUS_BAD_HANDLE;
+    if (pager_miss_map >= (int64_t)USER_MMAP_BASE) {
+        (void)*(const volatile uint8_t*)(uintptr_t)pager_miss_map;
+    }
+    uint64_t pager_miss_ticks = sys_rpc(
+        system, SYSTEM_RPC_COUNTER_TICKS, 0, 0) - start;
+    start = sys_rpc(system, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+    int64_t pager_hit_map = pager_shape_ok ? sys_mmap_raw(
+        NULL, USER_PAGE_SIZE, VM_PROT_READ,
+        VM_MAP_PRIVATE | VM_MAP_DONTFORK, pager_vmo, pager_offset)
+        : NEVA_STATUS_BAD_HANDLE;
+    if (pager_hit_map >= (int64_t)USER_MMAP_BASE) {
+        (void)*(const volatile uint8_t*)(uintptr_t)pager_hit_map;
+    }
+    uint64_t pager_hit_ticks = sys_rpc(
+        system, SYSTEM_RPC_COUNTER_TICKS, 0, 0) - start;
+    if (pager_vmo) (void)sys_handle_close(pager_vmo);
+    int pager_ok = pager_miss_map >= (int64_t)USER_MMAP_BASE
+        && pager_hit_map >= (int64_t)USER_MMAP_BASE;
+    if (pager_miss_map >= (int64_t)USER_MMAP_BASE) {
+        (void)sys_munmap((void*)(uintptr_t)pager_miss_map, USER_PAGE_SIZE);
+    }
+    if (pager_hit_map >= (int64_t)USER_MMAP_BASE) {
+        (void)sys_munmap((void*)(uintptr_t)pager_hit_map, USER_PAGE_SIZE);
+    }
+
+    start = sys_rpc(system, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+    for (uint32_t index = 0; index < tty_bytes; index++) neva_putc('.');
+    neva_putc('\n');
+    uint64_t tty_ticks = sys_rpc(
+        system, SYSTEM_RPC_COUNTER_TICKS, 0, 0) - start;
+
+    NevaItemCDiagnosticsV1 after = { 0 };
+    int diagnostics_ok = (NevaStatus)(int64_t)sys_rpc(
+            system, SYSTEM_RPC_ITEM_C_DIAGNOSTICS,
+            (uint64_t)(uintptr_t)&after, sizeof(after)) == NEVA_STATUS_OK
+        && after.magic == NEVA_ITEM_C_DIAGNOSTICS_MAGIC
+        && after.version == NEVA_ITEM_C_DIAGNOSTICS_VERSION
+        && after.minor_faults >= before.minor_faults + pages * 2U
+        && after.cow_faults >= before.cow_faults + pages
+        && after.pager_faults >= before.pager_faults + 2U
+        && after.pager_cache_misses >= before.pager_cache_misses + 1U
+        && after.pager_cache_hits >= before.pager_cache_hits + 1U;
+    (void)sys_munmap(source, pages * USER_PAGE_SIZE);
+    (void)sys_munmap(destination, pages * USER_PAGE_SIZE);
+
+    neva_print("C9_BASELINE: qemu_relative=1 pages=8 first_touch_ticks=");
+    neva_print_int(first_touch);
+    neva_print(" eager_copy_ticks=");
+    neva_print_int(eager_copy);
+    neva_print(" cow_write_wait_ticks=");
+    neva_print_int(cow);
+    neva_print(" event_roundtrip_ticks=");
+    neva_print_int(event_ticks);
+    neva_print(" pager_miss_ticks=");
+    neva_print_int(pager_miss_ticks);
+    neva_print(" pager_hit_ticks=");
+    neva_print_int(pager_hit_ticks);
+    neva_print(" tty_32b_ticks=");
+    neva_print_int(tty_ticks);
+    neva_println("");
+    neva_print("C9_DIAGNOSTICS: minor/cow/pager/cache-hit/miss/evict/quota=");
+    neva_print_int(after.minor_faults);
+    neva_print("/"); neva_print_int(after.cow_faults);
+    neva_print("/"); neva_print_int(after.pager_faults);
+    neva_print("/"); neva_print_int(after.pager_cache_hits);
+    neva_print("/"); neva_print_int(after.pager_cache_misses);
+    neva_print("/"); neva_print_int(after.pager_cache_evictions);
+    neva_print("/"); neva_print_int(after.quota_rejects);
+    neva_println("");
+    if (!pager_ok || !diagnostics_ok) {
+        neva_print("C9_PAGER_DETAIL: root/vmo/query/size/maps=");
+        neva_print_int(root);
+        neva_print("/"); neva_print_int(pager_vmo);
+        neva_print("/"); neva_print_int((uint64_t)(int64_t)pager_query);
+        neva_print("/"); neva_print_int(pager_info.size_bytes);
+        neva_print("/"); neva_print_int((uint64_t)pager_miss_map);
+        neva_print("/"); neva_print_int((uint64_t)pager_hit_map);
+        neva_print(" before_pager/hit/miss=");
+        neva_print_int(before.pager_faults);
+        neva_print("/"); neva_print_int(before.pager_cache_hits);
+        neva_print("/"); neva_print_int(before.pager_cache_misses);
+        neva_println("");
+    }
+    if (child_status != 0 || !event_ok || !pager_ok || !diagnostics_ok) return -1;
+    neva_println("C9_DIAGNOSTICS: versioned pointer-free counters PASS");
+    neva_println("C9_BASELINE: QEMU-relative VM/event/TTY baseline PASS");
+    return 0;
+}
+
+static void neva_console_wait(void) {
+    if (!g_neva_console_event) {
+        uint64_t duplicated = sys_rpc(
+            neva_console_handle(), CONSOLE_RPC_DUP_READ_EVENT, 0, 0);
+        if (duplicated > 0 && duplicated <= UINT32_MAX) {
+            g_neva_console_event = (uint32_t)duplicated;
+        }
+    }
+    if (g_neva_console_event) {
+        NevaStatus status = sys_event_wait(
+            g_neva_console_event, NEVA_DEADLINE_INFINITE, 0);
+        if (status != NEVA_STATUS_OK) {
+            (void)sys_handle_close(g_neva_console_event);
+            g_neva_console_event = NEVA_INVALID_HANDLE;
+        }
+    }
+}
 
 static uint32_t neva_tty_group(void) {
     if (!g_neva_tty_group) {
@@ -295,7 +627,7 @@ int neva_readline(char* buf, int max) {
     while (pos < max - 1) {
         char c = neva_getc();
         if (c == 0) {
-            sys_sleep(8);
+            neva_console_wait();
             continue;
         }
         if (c == '\r' || c == '\n') {
@@ -387,7 +719,7 @@ int neva_readline_mask(char* buf, int max, char mask) {
     while (pos < max - 1) {
         char c = neva_getc();
         if (c == 0) {
-            sys_sleep(8);
+            neva_console_wait();
             continue;
         }
         if (c == '\r' || c == '\n') {

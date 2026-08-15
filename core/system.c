@@ -15,6 +15,7 @@
 #include "vm_failure.h"
 #include "mmu.h"
 #include "timekeeping.h"
+#include "audit_metrics.h"
 #include <stdint.h>
 
 // Process info entry: 24 bytes
@@ -133,6 +134,17 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
     }
     if (msg->method == SYSTEM_RPC_COUNTER_TICKS) {
         return timekeeping_monotonic_ticks();
+    }
+    if (msg->method == SYSTEM_RPC_ITEM_C_DIAGNOSTICS) {
+        if (msg->arg1 != sizeof(NevaItemCDiagnosticsV1) || msg->arg2 != 0) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        NevaItemCDiagnosticsV1 diagnostics;
+        audit_metrics_snapshot(&diagnostics);
+        return system_copy_to_caller(
+                   msg, (uintptr_t)msg->arg0,
+                   &diagnostics, sizeof(diagnostics)) == 0
+            ? NEVA_STATUS_OK : (uint64_t)(int64_t)NEVA_STATUS_FAULT;
     }
     return (uint64_t)-1;
 }

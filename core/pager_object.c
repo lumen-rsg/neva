@@ -4,6 +4,9 @@
 
 #include "handle.h"
 #include "user_access.h"
+#ifndef NEVA_HOST_TEST
+#include "audit_metrics.h"
+#endif
 
 extern void* kmalloc(size_t size);
 extern void kfree(void* pointer);
@@ -59,6 +62,9 @@ void pager_object_record_cache_hit(PagerObject* pager) {
     if (pager->cache_hits != UINT64_MAX) pager->cache_hits++;
     spinlock_release(&pager->lock);
     spinlock_irq_restore(irq_state);
+#ifndef NEVA_HOST_TEST
+    audit_metric_add(AUDIT_METRIC_PAGER_CACHE_HIT, 1);
+#endif
 }
 
 void pager_object_record_cache_miss(PagerObject* pager) {
@@ -67,6 +73,9 @@ void pager_object_record_cache_miss(PagerObject* pager) {
     if (pager->cache_misses != UINT64_MAX) pager->cache_misses++;
     spinlock_release(&pager->lock);
     spinlock_irq_restore(irq_state);
+#ifndef NEVA_HOST_TEST
+    audit_metric_add(AUDIT_METRIC_PAGER_CACHE_MISS, 1);
+#endif
 }
 
 static uint64_t pager_object_rpc(NevaObject* base,

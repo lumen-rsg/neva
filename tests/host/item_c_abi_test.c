@@ -6,6 +6,7 @@
 #include "job_control.h"
 #include "service.h"
 #include "session_control.h"
+#include "system.h"
 #include "tty.h"
 
 #include <stddef.h>
@@ -227,12 +228,17 @@ ABI_ASSERT(NEVA_TTY_ABI_VERSION == 1U);
 ABI_ASSERT(TTY_CONTROLLER_RPC_CREATE_PTY == 3);
 ABI_ASSERT(PTY_MASTER_RPC_DUP_STATE_EVENT == 8);
 ABI_ASSERT(PTY_SLAVE_RPC_HANGUP == 9);
+ABI_ASSERT(PTY_MASTER_RPC_QUERY_STATS == 9);
+ABI_ASSERT(PTY_SLAVE_RPC_QUERY_STATS == 10);
 ABI_ASSERT(NEVA_TTY_MAX_PAIRS == 8U);
 ABI_ASSERT(NEVA_TTY_INPUT_CAPACITY == 256U);
 ABI_ASSERT(NEVA_TTY_OUTPUT_CAPACITY == 512U);
 ABI_ASSERT(sizeof(NevaTtyInfoV1) == 64U);
 ABI_ASSERT(sizeof(NevaTtyAttributesV1) == 40U);
 ABI_ASSERT(sizeof(NevaTtyForegroundV1) == 32U);
+ABI_ASSERT(SYSTEM_RPC_ITEM_C_DIAGNOSTICS == 9);
+ABI_ASSERT(NEVA_ITEM_C_DIAGNOSTICS_VERSION == 1U);
+ABI_ASSERT(sizeof(NevaItemCDiagnosticsV1) == 152U);
 
 int main(void) {
     puts("item_c_abi_test: PASS");

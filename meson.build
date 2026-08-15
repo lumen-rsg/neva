@@ -81,6 +81,7 @@ kernel_sources = files(
     'core/lib.c',
     'core/memory.c',
     'core/system.c',
+    'core/audit_metrics.c',
     'adapters/arm64_gicv3.c',
     'adapters/arm64_generic_timer.c',
     'adapters/arm64_psci.c',

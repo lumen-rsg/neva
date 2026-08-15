@@ -178,6 +178,11 @@ TESTS = [
     ('c7-manager-test', [b'C7_MANAGER_SURFACE: restart-stable calls PASS'],
      'c7_manager_surface'),
 
+    ('c9bench', [
+        b'C9_DIAGNOSTICS: versioned pointer-free counters PASS',
+        b'C9_BASELINE: QEMU-relative VM/event/TTY baseline PASS',
+    ], 'item_c_observability'),
+
     # C1: transactional split/remap, holes, exact frame release, and
     # ASID-scoped stale-TLB removal after per-process CPU migration.
     ('test_munmap', MUNMAP_EXPECTED, 'transactional_munmap'),
@@ -369,8 +374,8 @@ BOOT_CHECKS = [
      'B6: auth login consumer reads through the account view after restart'),
     (b'B6_UNIT_BOUNDARIES: manifest grants/private tmp/ambient deny PASS',
      'B6: manifest grants, private tmp, and ambient lookup denial'),
-    (b'B6_REMOTE_EXEC: PagerFile snapshot to SYS_EXEC PASS',
-     'B6: remote executable reached capability-only exec without EL1 VFS'),
+    (b'C9_PAGER_EXEC: PagerFile VMO to SYS_EXEC PASS',
+     'C9: remote executable demand-paged without EL1 VFS'),
     (b'B6_PROVISION_VIEW: remote account grant/no bootstrap VFS PASS',
      'B6: provisioning uses only its manifest-derived account grant'),
     (b'B7_DRIVER_RESTART: reset/ring/consumer PASS',
@@ -602,7 +607,7 @@ def run_tests():
     print("\n--- Shell Tests ---")
     cutover_tests = {
         'help', 'cat_hello_txt', 'cat_test_txt', 'pager_vmo_object',
-        'c7_manager_surface',
+        'c7_manager_surface', 'item_c_observability',
     }
     selected_tests = [
         test for test in TESTS
@@ -650,10 +655,13 @@ def run_tests():
 
         if all_pass:
             print(f"  [PASS] {test_name}")
-            if test_name == 'item_b_performance_baseline':
+            if test_name in {
+                    'item_b_performance_baseline', 'item_c_observability'}:
                 decoded = cmd_output.decode('utf-8', errors='replace')
                 for line in decoded.splitlines():
-                    if line.startswith('ITEM_B_BASELINE:') and 'PASS' not in line:
+                    if ((line.startswith('ITEM_B_BASELINE:')
+                         or line.startswith('C9_BASELINE:'))
+                            and 'PASS' not in line):
                         print(f"         {line}")
             passed += 1
             results.append((test_name, True, ""))

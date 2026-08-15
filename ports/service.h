@@ -76,7 +76,7 @@ typedef enum {
     SERVICE_PORT_RPC_BIND = 2,
     SERVICE_PORT_RPC_QUERY = 3,
     SERVICE_PORT_RPC_MINT_REMOTE_V2 = 4,
-    SERVICE_PORT_RPC_MINT_EXECUTABLE_SNAPSHOT = 5,
+    SERVICE_PORT_RPC_RESERVED_EXECUTABLE_SNAPSHOT = 5,
 } ServicePortRpc;
 
 typedef enum {
@@ -318,9 +318,8 @@ typedef struct {
     uint64_t reserved1;
 } NevaRemoteMintV2;
 
-// A provider holding the administrative service port may seal bytes into an
-// immutable eager-exec File. This is the B6 bridge; C6 replaces it with a
-// demand-paged VmObject without changing PagerFile identity.
+// Retained only to freeze the removed eager-snapshot ABI layout. Method 5 is
+// reserved and providers must use PagerFile VMOs for ordinary execution.
 typedef struct {
     uint32_t magic;
     uint16_t version;

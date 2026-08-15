@@ -656,8 +656,10 @@ static int vm_area_spec_valid(const VmAreaSpec* spec) {
         case VM_AREA_PAGER:
             return layout == VM_LAYOUT_MMAP_ARENA && spec->object;
         case VM_AREA_VM_OBJECT:
-            return layout == VM_LAYOUT_MMAP_ARENA && spec->object
-                && spec->accounting
+            return (layout == VM_LAYOUT_MMAP_ARENA
+                    || (layout == VM_LAYOUT_IMAGE_HEAP
+                        && (spec->attributes & VM_AREA_RESERVED) != 0))
+                && spec->object && spec->accounting
                 && (spec->map_flags & VM_MAP_ANONYMOUS) == 0;
     }
     return 1;

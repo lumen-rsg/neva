@@ -6,7 +6,6 @@
 #define INITD_CONTROL_READY 1U
 #define FSD_QUEUE_DEPTH 8U
 #define FSD_DATA_BYTES 4096U
-#define FSD_EXECUTABLE_MAX (64U * 1024U)
 #define FSD_DIRECTORY_OBJECT_OFFSET 0x100ULL
 #define FSD_FILE_OBJECT_OFFSET 0x200ULL
 #define FSD_PAGER_OBJECT_OFFSET 0x300ULL
@@ -123,7 +122,6 @@ typedef struct {
     uint64_t page_cache_sequence;
     uint64_t page_cache_policy_evictions;
     uint64_t page_cache_busy_victims;
-    uint8_t executable[FSD_EXECUTABLE_MAX];
 } FsdState;
 
 static inline void barrier(void) {
@@ -1435,11 +1433,8 @@ static NevaStatus serve_file(FsdState* state, uint32_t port,
         *reply_handle = mint_object(
             port, NEVA_OBJECT_TYPE_PAGER_FILE, NEVA_PAGER_FILE_INTERFACE_ID,
             state->provider_id + FSD_PAGER_OBJECT_OFFSET + node,
-            method_mask(
-                PAGER_FILE_RPC_QUERY,
-                node == 5U
-                    ? PAGER_FILE_RPC_CREATE_EXECUTABLE_SNAPSHOT
-                    : PAGER_FILE_RPC_CREATE_VM_OBJECT)
+            method_mask(PAGER_FILE_RPC_QUERY,
+                        PAGER_FILE_RPC_CREATE_VM_OBJECT)
                 | (1U << (PAGER_FILE_RPC_QUERY_CACHE - 1U)));
         return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
     }
@@ -1836,41 +1831,6 @@ static NevaStatus serve_pager(FsdState* state, uint32_t port,
             return NEVA_STATUS_NO_MEMORY;
         }
         *reply_handle = duplicate;
-        return NEVA_STATUS_OK;
-    }
-    if (call->method == PAGER_FILE_RPC_CREATE_EXECUTABLE_SNAPSHOT
-        && call->payload_length == 0 && node == 5U) {
-        if (byte_size == 0 || byte_size > FSD_EXECUTABLE_MAX) {
-            return NEVA_STATUS_LIMIT_REACHED;
-        }
-        uint64_t copied = 0;
-        while (copied < byte_size) {
-            uint32_t sector_count = (uint32_t)((byte_size - copied + 511U) / 512U);
-            if (sector_count > 8U) sector_count = 8U;
-            if (block_submit(state, state->nodes[5].start_sector + copied / 512U,
-                             sector_count, state->data) < 0) {
-                return NEVA_STATUS_IO;
-            }
-            uint32_t chunk = sector_count * 512U;
-            if (chunk > byte_size - copied) chunk = (uint32_t)(byte_size - copied);
-            memcpy(state->executable + copied, state->data, chunk);
-            copied += chunk;
-        }
-        NevaExecutableSnapshotV1 request = {
-            .magic = NEVA_EXECUTABLE_SNAPSHOT_MAGIC,
-            .version = NEVA_SERVICE_ABI_VERSION,
-            .size = sizeof(request),
-            .data_address = (uint64_t)(uintptr_t)state->executable,
-            .byte_size = byte_size,
-            .volume_id = state->volume_id,
-            .object_id = state->provider_id + FSD_FILE_OBJECT_OFFSET + 5U,
-            .object_generation = state->nodes[5].generation,
-        };
-        int64_t minted = (int64_t)sys_rpc(
-            port, SERVICE_PORT_RPC_MINT_EXECUTABLE_SNAPSHOT,
-            (uint64_t)(uintptr_t)&request, sizeof(request));
-        if (minted <= 0 || minted > UINT32_MAX) return (NevaStatus)minted;
-        *reply_handle = (uint32_t)minted;
         return NEVA_STATUS_OK;
     }
     return NEVA_STATUS_NOT_SUPPORTED;

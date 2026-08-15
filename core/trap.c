@@ -1007,12 +1007,21 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     break;
                 }
                 neva_handle_t executable_handle = (neva_handle_t)frame->x[0];
-                NevaObject* executable = process_handle_acquire_typed(
+                uint32_t executable_rights = 0;
+                NevaObject* executable = process_handle_acquire(
                     current, executable_handle,
-                    HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_EXECUTE
-                        | HANDLE_RIGHT_EXECUTE_MAP,
-                    NEVA_OBJECT_FILE, NULL);
-                if (!executable) {
+                    HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC,
+                    &executable_rights);
+                int file_executable = executable
+                    && executable->type == NEVA_OBJECT_FILE
+                    && (executable_rights
+                        & (HANDLE_RIGHT_EXECUTE | HANDLE_RIGHT_EXECUTE_MAP))
+                        == (HANDLE_RIGHT_EXECUTE | HANDLE_RIGHT_EXECUTE_MAP);
+                int vmo_executable = executable
+                    && executable->type == NEVA_OBJECT_VM_OBJECT
+                    && (executable_rights & HANDLE_RIGHT_EXECUTE_MAP) != 0;
+                if (!file_executable && !vmo_executable) {
+                    object_release(executable);
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
@@ -1027,34 +1036,45 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
 
                 void* code_mem = NULL;
                 uint32_t file_size = 0;
-                if (service_read_executable(
+                if (file_executable && service_read_boot_image(
                         executable, &code_mem, &file_size) != NEVA_STATUS_OK) {
                     object_release(executable);
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
-                object_release(executable);
 
                 // Prepare the complete replacement in an unpublished address
                 // space. Until this succeeds, the running image is untouched.
                 AddressSpace* new_as = mmu_create_address_space();
                 ElfLoadResult elf_result;
                 int actual_argc = 0;
+                int load_status = -1;
+                if (new_as && mmu_copy_kernel_mapping(new_as) == 0) {
+                    load_status = vmo_executable
+                        ? elf_load_vmo(new_as, (VmObject*)executable, 0,
+                                       &elf_result)
+                        : elf_load(new_as, code_mem, file_size, 0,
+                                   &elf_result);
+                }
                 if (!new_as
-                    || mmu_copy_kernel_mapping(new_as) < 0
-                    || elf_load(new_as, code_mem, file_size, 0, &elf_result) < 0
+                    || load_status < 0
                     || process_setup_user_address_space(
                         new_as, argv_len > 0 ? argv_buf : NULL,
                         argv_len, &actual_argc) < 0
                     || process_copy_startup_info(
                         new_as, current->address_space, current->id,
                         current->capability_sandboxed) < 0) {
+                    if (load_status < 0) {
+                        LOG_ERROR_U("EXEC: image load failed type=", executable->type);
+                    }
                     kfree(code_mem);
+                    object_release(executable);
                     destroy_process_address_space(new_as);
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
                 kfree(code_mem);
+                object_release(executable);
 
                 // Point of no return. Release external mappings while the old
                 // address space is still active, then switch TTBR0 before

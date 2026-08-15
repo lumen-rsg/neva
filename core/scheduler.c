@@ -19,6 +19,7 @@
 #include "event.h"
 #include "service_runtime.h"
 #include "device_resource.h"
+#include "audit_metrics.h"
 
 #include <stdint.h>
 
@@ -480,6 +481,9 @@ void scheduler_tick(void) {
             wait_cancel_locked(thread, NEVA_STATUS_OK, 1);
         } else if (thread->wait.reason == BLOCK_REASON_EVENT
                    || thread->wait.reason == BLOCK_REASON_CHILD) {
+            if (thread->wait.reason == BLOCK_REASON_EVENT) {
+                audit_metric_add(AUDIT_METRIC_EVENT_WAKE_TIMED_OUT, 1);
+            }
             wait_cancel_locked(thread, NEVA_STATUS_TIMED_OUT, 1);
         } else if (thread->wait.reason == BLOCK_REASON_IPC_CALL
                    || thread->wait.reason == BLOCK_REASON_IPC_ASYNC) {
@@ -582,6 +586,7 @@ NevaStatus scheduler_event_signal(NevaEvent* event, uint64_t count) {
     }
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
+    audit_metric_add(AUDIT_METRIC_EVENT_WAKE_SIGNALED, delivered);
     if (delivered != 0) __asm__ volatile("sev" ::: "memory");
     return NEVA_STATUS_OK;
 }
@@ -596,13 +601,14 @@ NevaStatus scheduler_event_complete(NevaEvent* event, NevaStatus status) {
     }
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     NevaStatus result = event_state_mark_completed(event, status);
-    int woke = 0;
+    uint64_t woke = 0;
     while (result == NEVA_STATUS_OK && event->wait_head) {
         event_complete_locked(event->wait_head, status);
-        woke = 1;
+        woke++;
     }
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
+    audit_metric_add(AUDIT_METRIC_EVENT_WAKE_COMPLETED, woke);
     if (woke) __asm__ volatile("sev" ::: "memory");
     return result;
 }
@@ -633,6 +639,7 @@ NevaStatus scheduler_event_wait(NevaEvent* event, NevaThread* thread,
     } else if (status == NEVA_STATUS_WOULD_BLOCK
                && signal_is_deliverable_locked(thread)) {
         status = NEVA_STATUS_INTERRUPTED;
+        audit_metric_add(AUDIT_METRIC_EVENT_WAKE_INTERRUPTED, 1);
     } else if (status == NEVA_STATUS_WOULD_BLOCK
                && deadline_ns != NEVA_DEADLINE_INFINITE
                && timekeeping_monotonic_ns() >= deadline_ns) {
@@ -657,13 +664,14 @@ void scheduler_event_destroy(NevaEvent* event) {
     if (!event) return;
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     event_state_mark_destroyed(event);
-    int woke = 0;
+    uint64_t woke = 0;
     while (event->wait_head) {
         event_complete_locked(event->wait_head, NEVA_STATUS_PEER_CLOSED);
-        woke = 1;
+        woke++;
     }
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
+    audit_metric_add(AUDIT_METRIC_EVENT_WAKE_REVOKED, woke);
     if (woke) __asm__ volatile("sev" ::: "memory");
 }
 
@@ -677,6 +685,7 @@ void scheduler_event_capability_removed(NevaEvent* event,
             event_complete_locked(waiter, NEVA_STATUS_PEER_CLOSED);
             spinlock_release(&g_sched_lock);
             spinlock_irq_restore(flags);
+            audit_metric_add(AUDIT_METRIC_EVENT_WAKE_REVOKED, 1);
             __asm__ volatile("sev" ::: "memory");
             return;
         }
@@ -1078,6 +1087,9 @@ int scheduler_signal_thread(NevaThread* thread, int signal_number) {
                 && thread->wait.reason != BLOCK_REASON_NONE))) {
         if (thread->wait.reason == BLOCK_REASON_EVENT
             || thread->wait.reason == BLOCK_REASON_CHILD) {
+            if (thread->wait.reason == BLOCK_REASON_EVENT) {
+                audit_metric_add(AUDIT_METRIC_EVENT_WAKE_INTERRUPTED, 1);
+            }
             pager_waiter = wait_cancel_locked(
                 thread, NEVA_STATUS_INTERRUPTED, 1);
         } else {

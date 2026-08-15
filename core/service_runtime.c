@@ -21,6 +21,7 @@
 #include "vfs.h"
 #include "vm.h"
 #include "device_resource.h"
+#include "audit_metrics.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -36,7 +37,6 @@ typedef struct NevaJobControl NevaJobControl;
 typedef struct NevaProcessGroup NevaProcessGroup;
 
 #define PROCESS_EXIT_WAITER_MAX 32U
-#define EXECUTABLE_SNAPSHOT_MAX_BYTES (8U * 1024U * 1024U)
 
 typedef enum {
     SERVICE_CALL_FREE = 0,
@@ -105,117 +105,6 @@ struct NevaRemoteObject {
     uint32_t method_rights;
     uint32_t flags;
 };
-
-typedef struct {
-    IFile interface;
-    uint8_t* bytes;
-    uint32_t byte_size;
-    uint32_t offset;
-    uint64_t volume_id;
-    uint64_t object_id;
-    uint32_t object_generation;
-} NevaExecutableSnapshot;
-
-static void executable_snapshot_destroy(NevaObject* object) {
-    NevaExecutableSnapshot* snapshot = (NevaExecutableSnapshot*)object;
-    kfree(snapshot->bytes);
-    kfree(snapshot);
-}
-
-static uint64_t executable_snapshot_rpc(NevaObject* object,
-                                        const NevaMessage* message) {
-    NevaExecutableSnapshot* snapshot = (NevaExecutableSnapshot*)object;
-    if (!message) return (uint64_t)-1;
-    if (message->method == FILE_RPC_SIZE) return snapshot->byte_size;
-    if (message->method == FILE_RPC_SEEK) {
-        if (message->arg0 > snapshot->byte_size) return (uint64_t)-1;
-        snapshot->offset = (uint32_t)message->arg0;
-        return snapshot->offset;
-    }
-    if (message->method != FILE_RPC_READ) return (uint64_t)-1;
-    uint32_t count = (uint32_t)message->arg1;
-    if (count > FILE_RPC_IO_MAX) count = FILE_RPC_IO_MAX;
-    if (count > snapshot->byte_size - snapshot->offset) {
-        count = snapshot->byte_size - snapshot->offset;
-    }
-    if (count == 0) return 0;
-    const uint8_t* source = snapshot->bytes + snapshot->offset;
-    if (message->caller) {
-        if (!rpc_range_accessible(message, (uintptr_t)message->arg0, count, 1)
-            || copy_to_rpc(message, (uintptr_t)message->arg0,
-                           source, count) < 0) {
-            return (uint64_t)-1;
-        }
-    } else {
-        uint8_t* destination = (uint8_t*)(uintptr_t)message->arg0;
-        if (!destination) return (uint64_t)-1;
-        for (uint32_t index = 0; index < count; index++) {
-            destination[index] = source[index];
-        }
-    }
-    snapshot->offset += count;
-    return count;
-}
-
-static const IFileVTable executable_snapshot_vtable = {
-    .base_vtable = {
-        .rpc = executable_snapshot_rpc,
-        .get_type = NULL,
-        .destroy = executable_snapshot_destroy,
-    },
-};
-
-static uint64_t executable_snapshot_mint(const NevaMessage* message) {
-    if (message->arg1 != sizeof(NevaExecutableSnapshotV1)) {
-        return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
-    }
-    NevaExecutableSnapshotV1 request;
-    if (copy_from_rpc(message, &request, (uintptr_t)message->arg0,
-                      sizeof(request)) < 0) {
-        return (uint64_t)(int64_t)NEVA_STATUS_FAULT;
-    }
-    if (request.magic != NEVA_EXECUTABLE_SNAPSHOT_MAGIC
-        || request.version != NEVA_SERVICE_ABI_VERSION
-        || request.size != sizeof(request) || request.flags != 0
-        || request.reserved0 != 0 || request.reserved1 != 0
-        || request.data_address == 0 || request.byte_size == 0
-        || request.byte_size > EXECUTABLE_SNAPSHOT_MAX_BYTES
-        || request.volume_id == 0 || request.object_id == 0
-        || request.object_generation == 0) {
-        return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
-    }
-    uint8_t* bytes = (uint8_t*)kmalloc((size_t)request.byte_size);
-    if (!bytes) return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
-    NevaExecutableSnapshot* snapshot =
-        (NevaExecutableSnapshot*)kmalloc(sizeof(*snapshot));
-    if (!snapshot) {
-        kfree(bytes);
-        return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
-    }
-    if (copy_from_rpc(message, bytes, (uintptr_t)request.data_address,
-                      (size_t)request.byte_size) < 0) {
-        kfree(bytes);
-        kfree(snapshot);
-        return (uint64_t)(int64_t)NEVA_STATUS_FAULT;
-    }
-    object_init_typed(&snapshot->interface.base,
-                      (const INevaObjectVTable*)&executable_snapshot_vtable,
-                      NEVA_OBJECT_FILE);
-    snapshot->bytes = bytes;
-    snapshot->byte_size = (uint32_t)request.byte_size;
-    snapshot->volume_id = request.volume_id;
-    snapshot->object_id = request.object_id;
-    snapshot->object_generation = request.object_generation;
-    neva_handle_t handle = process_handle_register(
-        message->caller, &snapshot->interface.base,
-        HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_EXECUTE
-            | HANDLE_RIGHT_EXECUTE_MAP | HANDLE_RIGHT_TRANSFER);
-    if (handle == NEVA_INVALID_HANDLE) {
-        executable_snapshot_destroy(&snapshot->interface.base);
-        return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
-    }
-    return handle;
-}
 
 static int remote_type_matches_interface(uint32_t type, uint64_t interface_id) {
     switch (type) {
@@ -632,6 +521,7 @@ static NevaStatus domain_reserve_process(NevaServiceDomain* domain,
                       > domain->limits.max_pinned_pages
                             - domain->quota.pinned_pages) {
         status = NEVA_STATUS_QUOTA_EXCEEDED;
+        audit_metric_add(AUDIT_METRIC_QUOTA_REJECT, 1);
     } else {
         domain->process_count++;
         domain->handle_count += handles;
@@ -670,6 +560,7 @@ static NevaStatus domain_quota_charge(void* context, const VmQuota* delta) {
                       > domain->limits.max_pinned_pages
                             - domain->quota.pinned_pages) {
         status = NEVA_STATUS_QUOTA_EXCEEDED;
+        audit_metric_add(AUDIT_METRIC_QUOTA_REJECT, 1);
     } else {
         domain->quota.reserved_pages += delta->reserved_pages;
         domain->quota.committed_private_pages +=
@@ -719,6 +610,7 @@ NevaStatus service_domain_reserve_handles(NevaThread* thread, uint32_t count) {
         status = NEVA_STATUS_BAD_STATE;
     } else if (count > domain->limits.max_handles - domain->handle_count) {
         status = NEVA_STATUS_QUOTA_EXCEEDED;
+        audit_metric_add(AUDIT_METRIC_QUOTA_REJECT, 1);
     } else {
         domain->handle_count += count;
     }
@@ -925,7 +817,7 @@ static NevaStatus map_startup_page(
     return status;
 }
 
-NevaStatus service_read_executable(NevaObject* object, void** output,
+NevaStatus service_read_boot_image(NevaObject* object, void** output,
                                    uint32_t* output_size) {
     if (!object || object->type != NEVA_OBJECT_FILE || !output || !output_size
         || !object->vtable || !object->vtable->rpc) {
@@ -1078,7 +970,7 @@ static NevaStatus factory_spawn(NevaProcessFactory* factory,
 
     void* image = NULL;
     uint32_t image_size = 0;
-    status = service_read_executable(executable, &image, &image_size);
+    status = service_read_boot_image(executable, &image, &image_size);
     if (status != NEVA_STATUS_OK) goto release_pins;
     status = factory_authorize_user(factory, message->caller, 1);
     if (status != NEVA_STATUS_OK) {
@@ -3458,9 +3350,6 @@ static uint64_t port_rpc(NevaObject* object, const NevaMessage* message) {
             return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
         }
         return handle;
-    }
-    if (message->method == SERVICE_PORT_RPC_MINT_EXECUTABLE_SNAPSHOT) {
-        return executable_snapshot_mint(message);
     }
     if (message->method == SERVICE_PORT_RPC_BIND) {
         if (message->arg1 != sizeof(NevaServicePortBindV1)) {

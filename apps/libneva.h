@@ -12,6 +12,7 @@
 #include "pager.h"
 #include "job_control.h"
 #include "service.h"
+#include "system.h"
 #include "session_control.h"
 #include "tty.h"
 
@@ -39,16 +40,8 @@
 #define NEVA_KEY_LEFT  0x82
 #define NEVA_KEY_RIGHT 0x83
 
-// System RPC methods (ports/system.h)
-#define SYSTEM_RPC_GET_CPU_ID  1  // returns current CPU ID
-#define SYSTEM_RPC_UPTIME      2  // returns milliseconds since boot
-#define SYSTEM_RPC_PROC_LIST   3  // arg0 = buf, arg1 = size -> count
-#define SYSTEM_RPC_MEM_INFO    4  // arg0 = uint64_t[4] out
-#define SYSTEM_RPC_INPUT_STATS 5  // arg0 = uint64_t[8] out -> pointer-free input counters
+// System diagnostics shape is canonical in ports/system.h.
 #define SYSTEM_INPUT_STATS_WORDS 8
-#define SYSTEM_RPC_RANDOM      6  // returns prng_next()
-#define SYSTEM_RPC_COUNTER_FREQUENCY 7 // returns architectural counter Hz
-#define SYSTEM_RPC_COUNTER_TICKS 8 // returns monotonic architectural ticks
 
 // Framebuffer device RPC methods (ports/fb.h)
 #define FB_RPC_GET_INFO  1   // returns (width << 32) | height
@@ -1206,7 +1199,12 @@ static inline int64_t sys_fork(void) {
     return result.child_pid;
 }
 
-// Replace the current image from an execute-authorized file capability.
+// Prefault the bounded metadata and writable initializer pages required by the
+// kernel's executable-VMO commit transaction.
+int neva_prepare_exec_vmo(uint32_t executable);
+int neva_item_c_benchmark(uint32_t root);
+
+// Replace the current image from an execute-authorized capability.
 // Returns -1 on error and does not return on success. Path resolution, when
 // needed by a compatibility caller, happens in EL0 before this syscall.
 static inline int sys_exec_handle(uint32_t executable, const char* argv_buf,

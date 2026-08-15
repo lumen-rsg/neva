@@ -17,7 +17,7 @@ app_c_args = [
 ]
 app_asm_args = ['-march=armv8-a', '-ffreestanding']
 app_link_args = [
-    '-n',
+    '-z', 'max-page-size=4096',
     '-T', source_root / 'apps/user.ld',
     '-nostdlib',
     '-static',

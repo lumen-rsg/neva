@@ -9,6 +9,7 @@
 #include "vm.h"
 #include "vm_failure.h"
 #include "vm_object.h"
+#include "audit_metrics.h"
 
 extern void* kmalloc(size_t size);
 extern void kfree(void* pointer);
@@ -49,6 +50,7 @@ static int area_is_lazy_private(const VmArea* area) {
     return area && (area->map_flags & VM_MAP_PRIVATE) != 0
         && (area->max_prot & VM_PROT_WRITE) != 0
         && (area->kind == VM_AREA_ANONYMOUS
+            || area->kind == VM_AREA_IMAGE
             || area->kind == VM_AREA_HEAP
             || area->kind == VM_AREA_STACK);
 }
@@ -338,6 +340,7 @@ unlock:
         (void)pmm_frame_release(cached_physical);
         if (status == NEVA_STATUS_OK) {
             pager_object_record_cache_hit(object->pager);
+            audit_metric_add(AUDIT_METRIC_PAGER_FAULT, 1);
         }
         goto out;
     }
@@ -399,6 +402,9 @@ unlock:
 
     status = pager_request_admit_blocked(
         &snapshot, thread, as, virtual_page, pager_access, blocked_out);
+    if (status == NEVA_STATUS_OK) {
+        audit_metric_add(AUDIT_METRIC_PAGER_FAULT, 1);
+    }
 
 out:
     if (dependency_admitted && !*blocked_out) {
@@ -438,6 +444,7 @@ VmFaultResult vm_fault_resolve(AddressSpace* as, uintptr_t address,
                 as, virtual_page, cow_source, 0) == 0;
             vm_address_unlock(&as->vm, irq_state);
             vm_address_unpin(&as->vm);
+            if (resolved) audit_metric_add(AUDIT_METRIC_COW_FAULT, 1);
             return resolved ? VM_FAULT_RESOLVED : VM_FAULT_INVALID;
         }
 
@@ -461,6 +468,7 @@ VmFaultResult vm_fault_resolve(AddressSpace* as, uintptr_t address,
                         as, virtual_page, cow_source, 0) == 0;
                 vm_address_unlock(&as->vm, irq_state);
                 vm_address_unpin(&as->vm);
+                if (resolved) audit_metric_add(AUDIT_METRIC_COW_FAULT, 1);
                 return resolved ? VM_FAULT_RESOLVED : VM_FAULT_INVALID;
             }
             vm_address_unlock(&as->vm, irq_state);
@@ -497,6 +505,9 @@ VmFaultResult vm_fault_resolve(AddressSpace* as, uintptr_t address,
         vm_address_unlock(&as->vm, irq_state);
         vm_address_unpin(&as->vm);
         if (replacement != 0) pmm_free_page(replacement);
+        if (result == VM_FAULT_RESOLVED) {
+            audit_metric_add(AUDIT_METRIC_COW_FAULT, 1);
+        }
         return result;
     }
 
@@ -547,6 +558,9 @@ VmFaultResult vm_fault_resolve(AddressSpace* as, uintptr_t address,
     vm_address_unlock(&as->vm, irq_state);
     vm_address_unpin(&as->vm);
     if (physical != 0) pmm_free_page(physical);
+    if (result == VM_FAULT_RESOLVED) {
+        audit_metric_add(AUDIT_METRIC_MINOR_FAULT, 1);
+    }
     return result;
 }
 

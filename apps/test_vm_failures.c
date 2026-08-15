@@ -25,8 +25,20 @@ static int read_memory_info(uint64_t info[4]) {
 
 static int memory_unchanged(const uint64_t before[4]) {
     uint64_t after[4] = { 0, 0, 0, 0 };
-    return read_memory_info(after) == 0
+    int unchanged = read_memory_info(after) == 0
         && after[0] == before[0] && after[2] == before[2];
+    if (!unchanged) {
+        neva_print("VM_MEMORY_DIAG: heap=");
+        neva_print_int(before[0]);
+        neva_putc('/');
+        neva_print_int(after[0]);
+        neva_print(" free=");
+        neva_print_int(before[2]);
+        neva_putc('/');
+        neva_print_int(after[2]);
+        neva_putc('\n');
+    }
+    return unchanged;
 }
 
 static int arm_failure(uint32_t kind, uint32_t fail_on_match) {
@@ -317,6 +329,8 @@ static void test_exec_failures(void) {
         VM_FAILURE_PAGE_TABLE,
         VM_FAILURE_METADATA,
     };
+    uint64_t exec_baseline[4] = { 0, 0, 0, 0 };
+    if (read_memory_info(exec_baseline) < 0) fail("exec baseline");
     for (size_t i = 0; i < sizeof(failure_kinds) / sizeof(failure_kinds[0]);
          i++) {
         uint32_t executable = g_executable;
@@ -354,6 +368,12 @@ static void test_exec_failures(void) {
             neva_print_int(retained_size);
             neva_putc('\n');
             fail("exec preparation preserves handles");
+        }
+        if (!memory_unchanged(exec_baseline)) {
+            neva_print("VM_EXEC_LEAK_KIND: ");
+            neva_print_int(failure_kinds[i]);
+            neva_putc('\n');
+            fail("exec failure accounting");
         }
     }
 

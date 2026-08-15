@@ -9,6 +9,7 @@
 
 // Forward declaration — full definition is in mmu.h
 typedef struct AddressSpace AddressSpace;
+typedef struct VmObject VmObject;
 
 // ELF identification
 #define EI_NIDENT   16
@@ -78,3 +79,8 @@ typedef struct {
 // Returns 0 on success, -1 on error.
 int elf_load(AddressSpace* as, const void* image, size_t image_size,
              uintptr_t load_bias, ElfLoadResult* result);
+
+// Load a page-congruent executable VMO. Immutable segments remain pager-backed;
+// writable initial data is copied into private pages already supplied by EL0.
+int elf_load_vmo(AddressSpace* as, VmObject* object,
+                 uintptr_t load_bias, ElfLoadResult* result);

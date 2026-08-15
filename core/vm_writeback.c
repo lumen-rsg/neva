@@ -1,4 +1,5 @@
 #include "vm_writeback.h"
+#include "audit_metrics.h"
 
 #include <stddef.h>
 
@@ -611,6 +612,11 @@ static NevaStatus pager_writeback_complete_attempt(
     spinlock_irq_restore(object_irq_state);
     object_release(&object->base);
     if (result == NEVA_STATUS_OK) {
+        audit_metric_add(
+            status == NEVA_STATUS_OK
+                ? AUDIT_METRIC_PAGER_WRITEBACK_COMPLETED
+                : AUDIT_METRIC_PAGER_WRITEBACK_FAILED,
+            1);
         (void)event_complete(
             record->completion_event,
             status == NEVA_STATUS_OK ? NEVA_STATUS_OK : NEVA_STATUS_IO);
@@ -809,6 +815,7 @@ retry_snapshot:
         resident->dirty_generation = 0;
         record->next = pager->writebacks;
         pager->writebacks = record;
+        audit_metric_add(AUDIT_METRIC_PAGER_WRITEBACK_STARTED, 1);
     }
     spinlock_release(&pager->lock);
     spinlock_irq_restore(pager_irq_state);
@@ -1117,6 +1124,7 @@ static NevaStatus vm_writeback_start_batch(
                     record, &batch->members[index], batch);
             }
         }
+        audit_metric_add(AUDIT_METRIC_PAGER_WRITEBACK_STARTED, new_pages);
     }
     spinlock_release(&pager->lock);
     spinlock_irq_restore(pager_irq_state);

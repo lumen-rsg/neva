@@ -37,6 +37,7 @@ typedef enum {
     PTY_MASTER_RPC_HANGUP = 6,
     PTY_MASTER_RPC_HEARTBEAT = 7,
     PTY_MASTER_RPC_DUP_STATE_EVENT = 8,
+    PTY_MASTER_RPC_QUERY_STATS = 9,
 } NevaPtyMasterRpc;
 
 typedef enum {
@@ -49,7 +50,16 @@ typedef enum {
     PTY_SLAVE_RPC_GET_WINDOW = 7,
     PTY_SLAVE_RPC_SET_FOREGROUND = 8,
     PTY_SLAVE_RPC_HANGUP = 9,
+    PTY_SLAVE_RPC_QUERY_STATS = 10,
 } NevaPtySlaveRpc;
+
+// QUERY_STATS returns two saturating backpressure counters without exposing
+// service addresses: input rejects in the high word, output rejects in low.
+#define NEVA_TTY_STATS_PACK(input_rejects, output_rejects) \
+    (((uint64_t)(uint32_t)(input_rejects) << 32) \
+     | (uint64_t)(uint32_t)(output_rejects))
+#define NEVA_TTY_STATS_INPUT(value) ((uint32_t)((value) >> 32))
+#define NEVA_TTY_STATS_OUTPUT(value) ((uint32_t)(value))
 
 #define NEVA_TTY_FLAG_CANONICAL (1U << 0)
 #define NEVA_TTY_FLAG_ECHO      (1U << 1)

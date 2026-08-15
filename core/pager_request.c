@@ -11,6 +11,7 @@
 #include "thread.h"
 #include "vm.h"
 #include "vm_object.h"
+#include "audit_metrics.h"
 
 extern void* kmalloc(size_t size);
 extern void kfree(void* pointer);
@@ -257,6 +258,7 @@ NevaStatus pager_request_begin(PagerObject* pager, VmObject* object,
         if (pager->resident_pages >= limit
             || pager->in_flight_requests >= limit - pager->resident_pages) {
             status = NEVA_STATUS_QUOTA_EXCEEDED;
+            audit_metric_add(AUDIT_METRIC_QUOTA_REJECT, 1);
         } else {
             candidate->object_id = object->object_id;
             candidate->object_generation = object->generation;

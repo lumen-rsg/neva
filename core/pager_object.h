@@ -5,6 +5,9 @@
 #include "object.h"
 #include "pager.h"
 #include "spinlock.h"
+#ifndef NEVA_HOST_TEST
+#include "audit_metrics.h"
+#endif
 
 struct PagerRequestRecord;
 struct PagerWritebackRecord;
@@ -45,4 +48,7 @@ static inline void pager_object_record_evictions_locked(
     if (!pager || pages == 0) return;
     pager->cache_evictions = UINT64_MAX - pager->cache_evictions < pages
         ? UINT64_MAX : pager->cache_evictions + pages;
+#ifndef NEVA_HOST_TEST
+    audit_metric_add(AUDIT_METRIC_PAGER_CACHE_EVICTION, pages);
+#endif
 }

@@ -342,20 +342,23 @@ static int shell_exec(uint32_t root, const char* name,
     NevaServiceResult pager = !use_self && file ? sys_service_call(
         file, REMOTE_FILE_RPC_OPEN_PAGER, 0, 0, 0, 0,
         NEVA_DEADLINE_INFINITE) : (NevaServiceResult){ 0 };
-    NevaServiceResult snapshot = use_self
+    NevaServiceResult executable = use_self
         ? (NevaServiceResult){
               .status = NEVA_STATUS_OK,
               .handle = self_record.handle,
           }
         : pager.handle ? sys_service_call(
-              pager.handle, PAGER_FILE_RPC_CREATE_EXECUTABLE_SNAPSHOT,
+              pager.handle, PAGER_FILE_RPC_CREATE_VM_OBJECT,
               0, 0, 0, 0, NEVA_DEADLINE_INFINITE)
           : (NevaServiceResult){ 0 };
-    NevaForkResult fork_result = snapshot.handle
+    NevaForkResult fork_result = executable.handle
         ? sys_fork_capability() : (NevaForkResult){ .child_pid = -1 };
     if (fork_result.child_pid == 0) {
         (void)sys_kill(sys_getpid(), SIGSTOP);
-        sys_exec_handle(snapshot.handle, arguments, argument_length);
+        if (!use_self && neva_prepare_exec_vmo(executable.handle) < 0) {
+            sys_exit(127);
+        }
+        sys_exec_handle(executable.handle, arguments, argument_length);
         sys_exit(127);
     }
     int result = -1;
@@ -414,7 +417,7 @@ static int shell_exec(uint32_t root, const char* name,
             (void)sys_handle_close(fork_result.child_process_handle);
         }
     }
-    if (!use_self && snapshot.handle) (void)sys_handle_close(snapshot.handle);
+    if (!use_self && executable.handle) (void)sys_handle_close(executable.handle);
     if (pager.handle) (void)sys_handle_close(pager.handle);
     if (file) (void)sys_handle_close(file);
     return result;
@@ -470,6 +473,13 @@ static int shell_test_fork_exec(void) {
         && child_after.process_group_id == child_before.process_group_id
         && child_after.process_group_generation
                == child_before.process_group_generation;
+    if (!preserved) {
+        neva_print("C7_FORK_EXEC_DETAIL: wait=");
+        neva_print_int((uint64_t)(int64_t)waited.status);
+        neva_print(" exit=");
+        neva_print_int((uint64_t)(int64_t)waited.exit_status);
+        neva_println("");
+    }
     (void)sys_handle_close(fork_result.child_process_handle);
     return preserved ? 0 : -1;
 }
@@ -576,7 +586,7 @@ void main(int argc, char* argv[]) {
 
         if (strcmp(tokens[0], "help") == 0) {
             neva_println("Built-ins: help, about, ls [path], cat <file>, chmod, mkdir, chown,");
-            neva_println("  jobs, fg <job>, bg <job>, kbdstat, vmo-test, exit");
+            neva_println("  jobs, fg <job>, bg <job>, kbdstat, vmo-test, c9bench, exit");
             neva_println("External: cp, rm, mv, touch, ln, ps, meminfo, kmsg, uname, sleep,");
             neva_println("  hostname, id, whoami, passwd, su, adduser, echo, ...");
         }
@@ -658,6 +668,11 @@ void main(int argc, char* argv[]) {
             neva_println(shell_check_session_manager() == 0
                 ? "C7_MANAGER_SURFACE: restart-stable calls PASS"
                 : "C7_MANAGER_SURFACE: FAIL");
+        }
+        else if (strcmp(tokens[0], "c9bench") == 0) {
+            if (neva_item_c_benchmark(root) < 0) {
+                neva_println("C9_DIAGNOSTICS: FAIL workload");
+            }
         }
         else {
             // Fallback: try to spawn as external binary via /bin/<name>

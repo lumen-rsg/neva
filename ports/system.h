@@ -18,7 +18,41 @@ typedef enum {
     SYSTEM_RPC_RANDOM     = 6,  // returns prng_next()
     SYSTEM_RPC_COUNTER_FREQUENCY = 7, // returns architectural counter Hz
     SYSTEM_RPC_COUNTER_TICKS = 8, // returns system-wide monotonic counter ticks
+    SYSTEM_RPC_ITEM_C_DIAGNOSTICS = 9, // arg0=NevaItemCDiagnosticsV1*, arg1=size
 } SystemRpc;
+
+#define NEVA_ITEM_C_DIAGNOSTICS_MAGIC 0x3144434EU // "NCD1"
+#define NEVA_ITEM_C_DIAGNOSTICS_VERSION 1U
+
+// Pointer-free, monotonic Item C observability plus the two live VM gauges.
+// Values intentionally expose no kernel or physical address.
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t flags;
+    uint32_t reserved;
+    uint64_t minor_faults;
+    uint64_t cow_faults;
+    uint64_t pager_faults;
+    uint64_t resident_pages;
+    uint64_t committed_private_pages;
+    uint64_t quota_rejects;
+    uint64_t pager_cache_hits;
+    uint64_t pager_cache_misses;
+    uint64_t pager_cache_evictions;
+    uint64_t pager_writebacks_started;
+    uint64_t pager_writebacks_completed;
+    uint64_t pager_writebacks_failed;
+    uint64_t event_wake_signaled;
+    uint64_t event_wake_completed;
+    uint64_t event_wake_timed_out;
+    uint64_t event_wake_interrupted;
+    uint64_t event_wake_revoked;
+} NevaItemCDiagnosticsV1;
+
+_Static_assert(sizeof(NevaItemCDiagnosticsV1) == 152,
+               "NevaItemCDiagnosticsV1 layout changed");
 
 // Initialize the global system object
 NevaObject* system_init(void);

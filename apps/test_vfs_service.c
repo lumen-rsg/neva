@@ -442,16 +442,6 @@ static int test_pager(uint32_t namespace_handle) {
         && supplied_bytes[2] == 'L' && supplied_bytes[3] == 'F'
         && memcmp(supplied_bytes, cached_bytes, sizeof(supplied_bytes)) == 0;
     (void)sys_sigaction(SIGBUS, prior_sigbus);
-    NevaServiceResult snapshot = opened.handle ? sys_service_call(
-        opened.handle, PAGER_FILE_RPC_CREATE_EXECUTABLE_SNAPSHOT,
-        0, 0, 0, 0, NEVA_DEADLINE_INFINITE)
-        : (NevaServiceResult){ .status = NEVA_STATUS_BAD_HANDLE };
-    int64_t child = snapshot.handle ? sys_fork() : -1;
-    if (child == 0) {
-        sys_exec_handle(snapshot.handle, NULL, 0);
-        sys_exit(127);
-    }
-    int child_status = child > 0 ? sys_wait((uint32_t)child) : -1;
     NevaStatus truncate_status = vmo_admin ? sys_vmo_invalidate(
         vmo_admin, truncate_size, USER_PAGE_SIZE, truncate_size,
         vmo_info.generation, PAGER_INVALIDATE_TRUNCATE)
@@ -507,12 +497,33 @@ static int test_pager(uint32_t namespace_handle) {
     NevaStatus refill_unmap = refill_map >= 0
         ? sys_munmap((void*)(uintptr_t)refill_map, USER_PAGE_SIZE)
         : NEVA_STATUS_BAD_HANDLE;
+    // Execute after the cache-policy mappings drain. This test freezes a
+    // two-page cache, and busy mappings must fail closed instead of being
+    // displaced for an unrelated exec probe.
+    NevaServiceResult exec_image = opened.handle ? sys_service_call(
+        opened.handle, PAGER_FILE_RPC_CREATE_VM_OBJECT,
+        0, 0, 0, 0, NEVA_DEADLINE_INFINITE)
+        : (NevaServiceResult){ .status = NEVA_STATUS_BAD_HANDLE };
+    int64_t child = exec_image.handle ? sys_fork() : -1;
+    if (child == 0) {
+        if (neva_prepare_exec_vmo(exec_image.handle) < 0) sys_exit(127);
+        sys_exec_handle(exec_image.handle, NULL, 0);
+        sys_exit(127);
+    }
+    int child_status = child > 0 ? sys_wait((uint32_t)child) : -1;
     NevaPagerCacheInfoV1 cache_after = { 0 };
     NevaStatus cache_after_query = opened.handle ? sys_service_call(
         opened.handle, PAGER_FILE_RPC_QUERY_CACHE,
         (uint64_t)(uintptr_t)&cache_after, 0, 0, sizeof(cache_after),
         NEVA_DEADLINE_INFINITE).status : NEVA_STATUS_BAD_HANDLE;
-    if (snapshot.handle) (void)sys_handle_close(snapshot.handle);
+    if (exec_image.status != NEVA_STATUS_OK || child_status != 0) {
+        neva_print("C9_PAGER_EXEC_DETAIL: create=");
+        neva_print_int((uint64_t)(int64_t)exec_image.status);
+        neva_print(" exit=");
+        neva_print_int((uint64_t)(int64_t)child_status);
+        neva_println("");
+    }
+    if (exec_image.handle) (void)sys_handle_close(exec_image.handle);
     if (vmo.handle && vmo_close != NEVA_STATUS_OK) {
         (void)sys_handle_close(vmo.handle);
     }
@@ -606,7 +617,7 @@ static int test_pager(uint32_t namespace_handle) {
             && cache_after.cache_hits >= 1
             && cache_after.cache_misses >= 3
             && cache_after.cache_evictions >= 2
-            && snapshot.status == NEVA_STATUS_OK && child_status == 0
+            && exec_image.status == NEVA_STATUS_OK && child_status == 0
         ? 0 : -1;
 }
 
@@ -1210,7 +1221,7 @@ void main(void) {
     neva_println(
         "C6_PAGER_VMO: supply/cache/invalidate/truncate/refill/lifecycle PASS");
     neva_println("C6_EXEC_FAULT: instruction fetch/resume PASS");
-    neva_println("B6_REMOTE_EXEC: PagerFile snapshot to SYS_EXEC PASS");
+    neva_println("C9_PAGER_EXEC: PagerFile VMO to SYS_EXEC PASS");
     if (test_unit_boundaries() < 0) {
         neva_println("B6_UNIT_BOUNDARIES: FAIL");
         sys_exit(1);

@@ -1,7 +1,20 @@
 #include "vm.h"
 
 #ifndef NEVA_HOST_TEST
+#include "audit_metrics.h"
 #include "pmm.h"
+#define RECORD_QUOTA_REJECT() \
+    audit_metric_add(AUDIT_METRIC_QUOTA_REJECT, 1)
+#define RECORD_COMMIT_ADD(pages) audit_metric_commit_add(pages)
+#define RECORD_COMMIT_RELEASE(pages) audit_metric_commit_release(pages)
+#define RECORD_RESIDENT_ADD(pages) audit_metric_resident_add(pages)
+#define RECORD_RESIDENT_RELEASE(pages) audit_metric_resident_release(pages)
+#else
+#define RECORD_QUOTA_REJECT() ((void)0)
+#define RECORD_COMMIT_ADD(pages) ((void)(pages))
+#define RECORD_COMMIT_RELEASE(pages) ((void)(pages))
+#define RECORD_RESIDENT_ADD(pages) ((void)(pages))
+#define RECORD_RESIDENT_RELEASE(pages) ((void)(pages))
 #endif
 
 static int g_quota_ready;
@@ -59,12 +72,14 @@ static NevaStatus reserve_global_commit(uint64_t pages) {
     if (pages == 0 || !g_quota_ready) return NEVA_STATUS_OK;
 #ifdef NEVA_HOST_TEST
     if (pages > g_host_commit_capacity - g_host_lazy_commit) {
+        RECORD_QUOTA_REJECT();
         return NEVA_STATUS_QUOTA_EXCEEDED;
     }
     g_host_lazy_commit += pages;
     return NEVA_STATUS_OK;
 #else
     if (pages > SIZE_MAX || pmm_commit_reserve((size_t)pages) < 0) {
+        RECORD_QUOTA_REJECT();
         return NEVA_STATUS_QUOTA_EXCEEDED;
     }
     return NEVA_STATUS_OK;
@@ -138,6 +153,7 @@ NevaStatus vm_quota_area_charge(VmQuota* quota, const VmAreaSpec* spec) {
                          VM_LIMIT_SHARED_MAPPED_PAGES)
         || add_overflows(quota->pinned_pages, pinned,
                          VM_LIMIT_PINNED_PAGES)) {
+        RECORD_QUOTA_REJECT();
         return NEVA_STATUS_QUOTA_EXCEEDED;
     }
     VmQuota delta = {
@@ -147,7 +163,10 @@ NevaStatus vm_quota_area_charge(VmQuota* quota, const VmAreaSpec* spec) {
         .pinned_pages = pinned,
     };
     NevaStatus status = parent_charge(quota, &delta);
-    if (status != NEVA_STATUS_OK) return status;
+    if (status != NEVA_STATUS_OK) {
+        if (status == NEVA_STATUS_QUOTA_EXCEEDED) RECORD_QUOTA_REJECT();
+        return status;
+    }
     status = reserve_global_commit(committed);
     if (status != NEVA_STATUS_OK) {
         parent_release(quota, &delta);
@@ -159,6 +178,7 @@ NevaStatus vm_quota_area_charge(VmQuota* quota, const VmAreaSpec* spec) {
     quota->lazy_committed_pages += committed;
     quota->shared_mapped_pages += shared;
     quota->pinned_pages += pinned;
+    RECORD_COMMIT_ADD(committed);
     return NEVA_STATUS_OK;
 }
 
@@ -193,6 +213,7 @@ void vm_quota_area_release(VmQuota* quota, const VmArea* area,
     quota->lazy_committed_pages -= committed;
     quota->shared_mapped_pages -= shared;
     quota->pinned_pages -= pinned;
+    RECORD_COMMIT_RELEASE(committed);
     VmQuota delta = {
         .reserved_pages = reserved,
         .committed_private_pages = committed,
@@ -231,18 +252,24 @@ void vm_quota_set_parent(VmAddressState* state, void* context,
 NevaStatus vm_quota_resident_acquire(VmAddressState* state) {
     if (!state) return NEVA_STATUS_INVALID_ARGUMENT;
     if (state->quota.resident_pages >= VM_LIMIT_RESIDENT_PAGES) {
+        RECORD_QUOTA_REJECT();
         return NEVA_STATUS_QUOTA_EXCEEDED;
     }
     VmQuota delta = { .resident_pages = 1 };
     NevaStatus status = parent_charge(&state->quota, &delta);
-    if (status != NEVA_STATUS_OK) return status;
+    if (status != NEVA_STATUS_OK) {
+        if (status == NEVA_STATUS_QUOTA_EXCEEDED) RECORD_QUOTA_REJECT();
+        return status;
+    }
     state->quota.resident_pages++;
+    RECORD_RESIDENT_ADD(1);
     return NEVA_STATUS_OK;
 }
 
 void vm_quota_resident_release(VmAddressState* state) {
     if (state && state->quota.resident_pages > 0) {
         state->quota.resident_pages--;
+        RECORD_RESIDENT_RELEASE(1);
         VmQuota delta = { .resident_pages = 1 };
         parent_release(&state->quota, &delta);
     }
@@ -251,12 +278,16 @@ void vm_quota_resident_release(VmAddressState* state) {
 NevaStatus vm_quota_pin_acquire(VmAddressState* state, uint64_t pages) {
     if (!state || add_overflows(state->quota.pinned_pages, pages,
                                 VM_LIMIT_PINNED_PAGES)) {
+        if (state) RECORD_QUOTA_REJECT();
         return state ? NEVA_STATUS_QUOTA_EXCEEDED
                      : NEVA_STATUS_INVALID_ARGUMENT;
     }
     VmQuota delta = { .pinned_pages = pages };
     NevaStatus status = parent_charge(&state->quota, &delta);
-    if (status != NEVA_STATUS_OK) return status;
+    if (status != NEVA_STATUS_OK) {
+        if (status == NEVA_STATUS_QUOTA_EXCEEDED) RECORD_QUOTA_REJECT();
+        return status;
+    }
     state->quota.pinned_pages += pages;
     return NEVA_STATUS_OK;
 }

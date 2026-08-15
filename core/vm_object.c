@@ -8,6 +8,9 @@
 #include "pmm.h"
 #include "user_access.h"
 #include "vm.h"
+#ifndef NEVA_HOST_TEST
+#include "audit_metrics.h"
+#endif
 
 extern void* kmalloc(size_t size);
 extern void kfree(void* pointer);
@@ -163,6 +166,9 @@ NevaStatus vm_object_resident_commit_owned(VmObject* object,
                || object->pager->resident_pages
                       >= object->pager->cache_limit_pages) {
         status = NEVA_STATUS_QUOTA_EXCEEDED;
+#ifndef NEVA_HOST_TEST
+        audit_metric_add(AUDIT_METRIC_QUOTA_REJECT, 1);
+#endif
     } else {
         for (VmObjectResidentPage* existing = object->resident;
              existing; existing = existing->next) {

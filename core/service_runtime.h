@@ -21,7 +21,7 @@ NevaStatus service_bootstrap_catalog_publish(NevaThread* thread,
                                              uint32_t rights);
 NevaObject* service_bootstrap_catalog_lookup(uint32_t* rights);
 void service_bootstrap_catalog_release_owner(uint32_t process_id);
-NevaStatus service_read_executable(NevaObject* object, void** output,
+NevaStatus service_read_boot_image(NevaObject* object, void** output,
                                    uint32_t* output_size);
 
 // Scheduler lifecycle hooks. They never retain a scheduler pointer after the

@@ -41,6 +41,8 @@ typedef struct {
     OutputQueue output;
     uint8_t edit[TTY_EDIT_CAPACITY];
     uint16_t edit_length;
+    uint32_t input_queue_rejects;
+    uint32_t output_queue_rejects;
 } TtyState;
 
 static uint32_t g_port;
@@ -67,7 +69,12 @@ static void state_changed(void) {
 }
 
 static int input_push(TtyState* tty, uint8_t byte) {
-    if (tty->input.count >= NEVA_TTY_INPUT_CAPACITY) return -1;
+    if (tty->input.count >= NEVA_TTY_INPUT_CAPACITY) {
+        if (tty->input_queue_rejects != UINT32_MAX) {
+            tty->input_queue_rejects++;
+        }
+        return -1;
+    }
     uint16_t tail = (uint16_t)((tty->input.head + tty->input.count)
                                % NEVA_TTY_INPUT_CAPACITY);
     tty->input.bytes[tail] = byte;
@@ -85,7 +92,12 @@ static int input_pop(TtyState* tty, uint8_t* byte) {
 }
 
 static int output_push(TtyState* tty, const uint8_t* bytes, uint32_t count) {
-    if (count > NEVA_TTY_OUTPUT_CAPACITY - tty->output.count) return -1;
+    if (count > NEVA_TTY_OUTPUT_CAPACITY - tty->output.count) {
+        if (tty->output_queue_rejects != UINT32_MAX) {
+            tty->output_queue_rejects++;
+        }
+        return -1;
+    }
     for (uint32_t i = 0; i < count; i++) {
         uint16_t tail = (uint16_t)((tty->output.head + tty->output.count)
                                    % NEVA_TTY_OUTPUT_CAPACITY);
@@ -301,7 +313,7 @@ static uint32_t mint_remote(uint32_t type, uint64_t interface_id,
 static uint32_t mint_slave(uint64_t object_id) {
     uint32_t methods = 0;
     for (uint32_t method = PTY_SLAVE_RPC_QUERY;
-         method <= PTY_SLAVE_RPC_HANGUP; method++) {
+         method <= PTY_SLAVE_RPC_QUERY_STATS; method++) {
         methods |= neva_tty_method_mask(method);
     }
     return mint_remote(NEVA_OBJECT_TYPE_PTY_SLAVE,
@@ -311,7 +323,7 @@ static uint32_t mint_slave(uint64_t object_id) {
 static uint32_t mint_master(uint64_t object_id) {
     uint32_t methods = 0;
     for (uint32_t method = PTY_MASTER_RPC_QUERY;
-         method <= PTY_MASTER_RPC_DUP_STATE_EVENT; method++) {
+         method <= PTY_MASTER_RPC_QUERY_STATS; method++) {
         methods |= neva_tty_method_mask(method);
     }
     return mint_remote(NEVA_OBJECT_TYPE_PTY_MASTER,
@@ -419,6 +431,11 @@ static void serve_master(const NevaServiceInvocation* call) {
                                              : NEVA_STATUS_OK, 0);
     } else if (call->method == PTY_MASTER_RPC_DUP_STATE_EVENT) {
         reply_state_event(call);
+    } else if (call->method == PTY_MASTER_RPC_QUERY_STATS) {
+        (void)sys_service_reply(
+            g_binding, call->invocation,
+            NEVA_TTY_STATS_PACK(tty->input_queue_rejects,
+                                tty->output_queue_rejects), 0);
     } else {
         (void)sys_service_reply(g_binding, call->invocation,
                                 (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED, 0);
@@ -553,6 +570,11 @@ static void serve_slave(const NevaServiceInvocation* call) {
         tty_hangup(tty);
         (void)sys_service_reply(g_binding, call->invocation,
                                 NEVA_STATUS_OK, 0);
+    } else if (call->method == PTY_SLAVE_RPC_QUERY_STATS) {
+        (void)sys_service_reply(
+            g_binding, call->invocation,
+            NEVA_TTY_STATS_PACK(tty->input_queue_rejects,
+                                tty->output_queue_rejects), 0);
     } else {
         (void)sys_service_reply(g_binding, call->invocation,
                                 (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED, 0);
