@@ -185,6 +185,8 @@ typedef struct NevaThread {
     struct NevaServiceDomain* service_domain;
     void* service_binding;
     uint64_t service_invocation_id;
+    // Nonzero only while dispatching a kernel-origin pager service call.
+    uint64_t service_pager_id;
     neva_handle_t service_borrowed_handles[NEVA_SERVICE_TRANSFER_MAX];
     neva_handle_t service_durable_handles[NEVA_SERVICE_TRANSFER_MAX];
 } NevaThread;

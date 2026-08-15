@@ -1940,6 +1940,7 @@ NevaStatus service_port_cancel_pager_fault(NevaObject* object,
         abort_received_handles(server);
         server->service_binding = NULL;
         server->service_invocation_id = 0;
+        server->service_pager_id = 0;
     }
     notify_kernel_completion(&cancelled, NEVA_STATUS_CANCELLED, server);
     release_call_resources(port, &cancelled);
@@ -1997,6 +1998,7 @@ static void service_cancel_calls(uint32_t process_id) {
                 abort_received_handles(server);
                 server->service_binding = NULL;
                 server->service_invocation_id = 0;
+                server->service_pager_id = 0;
                 scheduler_thread_release(server);
             }
         }
@@ -2153,6 +2155,7 @@ static void retire_binding(NevaServiceBinding* binding) {
         abort_received_handles(server);
         server->service_binding = NULL;
         server->service_invocation_id = 0;
+        server->service_pager_id = 0;
     }
     for (uint32_t i = 0; i < wake_count; i++) {
         notify_kernel_completion(&completed_sync[i], wake_status[i], server);
@@ -2871,6 +2874,8 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
             }
             server->service_binding = binding;
             server->service_invocation_id = delivered.invocation_id;
+            server->service_pager_id = delivered.pager_delivery
+                ? delivered.object_id : 0;
             for (uint32_t j = 0; j < NEVA_SERVICE_TRANSFER_MAX; j++) {
                 if ((delivered.durable_transfer_mask & (1U << j)) != 0) {
                     server->service_durable_handles[j] = received[j];
@@ -2957,6 +2962,7 @@ int service_syscall_reply(TrapFrame* frame, NevaThread* server) {
     ipc_window_unmap(server);
     server->service_binding = NULL;
     server->service_invocation_id = 0;
+    server->service_pager_id = 0;
     release_borrowed_handles(server);
     forget_durable_handles(server);
 
@@ -3186,6 +3192,7 @@ int service_wait_timed_out(NevaThread* caller, BlockReason reason) {
                 abort_received_handles(server);
                 server->service_binding = NULL;
                 server->service_invocation_id = 0;
+                server->service_pager_id = 0;
             }
             if (server) scheduler_thread_release(server);
         }

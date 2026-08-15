@@ -80,6 +80,20 @@ event_state_test = executable(
 )
 test('event-state', event_state_test, suite: 'host')
 
+pager_dependency_test = executable(
+    'pager_dependency_test',
+    files(
+        '../../core/pager_dependency.c',
+        '../../core/spinlock.c',
+        'pager_dependency_test.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST'],
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('pager-dependency', pager_dependency_test, suite: 'host')
+
 signal_return_test = executable(
     'signal_return_test',
     files('../../core/signal.c', 'signal_return_test.c'),
@@ -155,6 +169,7 @@ frame_grant_test = executable(
     files(
         '../../core/frame_grant.c',
         '../../core/pager_request.c',
+        '../../core/pager_dependency.c',
         '../../core/pager_wait.c',
         '../../core/pager_object.c',
         '../../core/vm_object.c',

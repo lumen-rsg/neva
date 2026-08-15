@@ -13,6 +13,7 @@
 #include "shm.h"
 #include "frame_grant.h"
 #include "pager_request.h"
+#include "pager_dependency.h"
 #include "pager_wait.h"
 #include "gic.h"
 #include "event.h"
@@ -354,6 +355,7 @@ NevaStatus scheduler_pager_wait_complete(PagerRequestWaiter* waiter,
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
     if (status == NEVA_STATUS_OK) {
+        pager_dependency_release(waiter->thread);
         pager_request_waiter_unpin(waiter);
         __asm__ volatile("sev" ::: "memory");
     }

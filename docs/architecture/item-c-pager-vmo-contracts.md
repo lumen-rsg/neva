@@ -87,7 +87,7 @@ remain unsupported. C6r adds one-page synchronous waiting with absolute
 deadlines and exact terminal error observation. C6s batches bounded synchronous
 ranges. C6t implements synchronous `MSYNC | INVALIDATE` for the same bounded
 one-to-eight-page range. C6u extends `NEVA_MSYNC_ASYNC` to bounded multi-page
-ranges.
+ranges. C6v closes dependency-chain recursion detection.
 
 The register ABI is:
 
@@ -182,6 +182,21 @@ by its own pager, or a dependency chain returning to an active
 `(pager, object, page)` request, receives `SIGBUS`; EL1 emits no recursive
 request. The scheduler, capability, VM, PMM, and service-port locks are never
 held while waiting for pager work.
+
+C6v stamps each thread with the pager identity of its currently dispatched
+kernel-origin pager call. Before that servicing thread can block on a missing
+page owned by another pager, EL1 attempts to add one thread-owned edge from the
+source pager to the target pager in an allocation-free graph bounded by
+`NEVA_MAX_THREADS`. Because each bound service has one active receiver, graph
+nodes are conservatively pager identities: any path from the proposed target
+back to the source would strand the source receiver and is rejected as
+`BAD_STATE` before request creation. The lower-EL trap converts that result to
+synchronous `SIGBUS`, increments the target's bounded recursion-reject counter,
+and emits no recursive delivery. Pager terminal wake, scheduler cancellation,
+and every pre-block rollback remove the exact owner edge; unrelated acyclic
+chains remain admitted. Graph traversal holds only its private IRQ-safe lock and
+never waits or nests a Pager, VM, scheduler, capability, PMM, or service-port
+lock.
 
 ## Fault request and frame grant
 
@@ -556,6 +571,14 @@ refaults `A0`/`A1`; provider and vfsd restart preserve those bytes. Invalid
 three-page asynchronous admission leaves both dirty charges unchanged, and a
 clean absent async range is an immediate no-op. Dependency recursion,
 execution-backed demand paging, and deterministic EL0 victim selection remain.
+
+C6v adds no new userspace ABI. Focused host coverage builds three active edges,
+rejects both a multi-hop cycle and a direct cycle, rejects a second edge from one
+servicing thread, removes a middle edge, and proves the formerly cyclic edge and
+released owner can be reused. The production QEMU matrix is regression evidence
+for the integrated dispatch stamp and wake/cancel cleanup; it does not fabricate
+a cross-provider cycle in the deployed service graph. Executed-instruction
+demand paging and deterministic EL0 victim selection remain.
 
 ## Transactions, locks, and accounting
 

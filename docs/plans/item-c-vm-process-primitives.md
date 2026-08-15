@@ -874,9 +874,20 @@ The warning-clean build, all 30 host suites, and all eight sanitizer-backed fuzz
 domains pass. Canonical clean-media QEMU regression passes 72/75/79 checks at
 1/4/8 vCPUs, including two consecutive clean 79-check SMP-8 runs.
 
-Dependency-chain
-recursion detection, executed-instruction demand paging, and deterministic EL0
-victim selection remain C6 work. Syscall 63 implements clean discard and aligned
+C6v implements allocation-free dependency-cycle detection over at most
+`NEVA_MAX_THREADS` active pager-service edges. Dispatch records the source pager
+identity on the servicing thread; a missing target page is admitted only when
+the proposed source-to-target edge cannot reach its source. Terminal wake,
+cancellation, and rollback release the thread-owned edge. Focused host coverage
+proves multi-hop/direct rejection and edge cleanup/reuse; the full QEMU matrix
+regresses the integrated dispatch and lifecycle paths without claiming an
+executed cross-provider cycle. The warning-clean build, all 31 host suites, and
+all eight sanitizer-backed fuzz domains pass. Canonical clean-media QEMU
+regression remains 72/75/79 checks at 1/4/8 vCPUs, including two consecutive
+clean 79-check SMP-8 runs.
+
+Executed-instruction demand paging and deterministic EL0 victim selection remain
+C6 work. Syscall 63 implements clean discard and aligned
 shrink truncate; syscalls 64-65 implement the bounded C6q-C6u writeback boundary.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable

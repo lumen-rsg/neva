@@ -5,6 +5,7 @@
 #include "frame_grant.h"
 #include "handle.h"
 #include "pager_object.h"
+#include "pager_dependency.h"
 #include "pmm.h"
 #include "service_runtime.h"
 #include "thread.h"
@@ -941,6 +942,7 @@ NevaStatus pager_request_waiter_wake(PagerRequestWaiter* waiter) {
 NevaStatus pager_request_waiter_finish_scheduler_cancel(
         PagerRequestWaiter* waiter, NevaThread* mapped_thread) {
     if (!waiter) return NEVA_STATUS_INVALID_ARGUMENT;
+    pager_dependency_release(waiter->thread);
     NevaStatus status = waiter_cancel(waiter, mapped_thread);
     // Drop the SchedulerWaitRecord owner transferred by pager_wait_state_cancel.
     pager_request_waiter_unpin(waiter);

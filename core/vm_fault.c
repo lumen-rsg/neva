@@ -1,6 +1,7 @@
 #include "vm_fault.h"
 
 #include "pager_object.h"
+#include "pager_dependency.h"
 #include "pager_request.h"
 #include "pmm.h"
 #include "service_runtime.h"
@@ -261,6 +262,7 @@ NevaStatus vm_fault_admit_pager(NevaThread* thread, uintptr_t address,
     VmAreaBacking* backing = NULL;
     VmObject* object = NULL;
     uint64_t page_index = 0;
+    int dependency_admitted = 0;
     uint64_t irq_state = vm_address_lock(&as->vm);
     const VmArea* area = vm_area_find(&as->vm.areas, address);
     if (!area || area->kind != VM_AREA_VM_OBJECT) {
@@ -352,6 +354,21 @@ unlock:
         goto out;
     }
 
+    if (thread->service_pager_id != 0) {
+        status = pager_dependency_admit(
+            thread, thread->service_pager_id, pager->pager_id);
+        if (status == NEVA_STATUS_BAD_STATE) {
+            uint64_t pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
+            if (pager->recursion_rejects != UINT64_MAX) {
+                pager->recursion_rejects++;
+            }
+            spinlock_release(&pager->lock);
+            spinlock_irq_restore(pager_irq_state);
+        }
+        if (status != NEVA_STATUS_OK) goto out;
+        dependency_admitted = 1;
+    }
+
     PagerAccess pager_access = pager_access_from_vm(access);
     PagerRequestSnapshot snapshot = { 0 };
     status = pager_request_begin(
@@ -380,6 +397,9 @@ unlock:
         &snapshot, thread, as, virtual_page, pager_access, blocked_out);
 
 out:
+    if (dependency_admitted && !*blocked_out) {
+        pager_dependency_release(thread);
+    }
     vm_area_backing_release(backing);
     vm_address_unpin(&as->vm);
     vm_area_backing_reap_deferred();
