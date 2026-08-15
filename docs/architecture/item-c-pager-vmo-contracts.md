@@ -1,6 +1,6 @@
 # Item C Pager and Memory-Object Contracts
 
-Status: frozen v1, 2026-08-14
+Status: frozen v1, append-only C6x extension, 2026-08-15
 
 Applies to: milestone C6 in
 `docs/plans/item-c-vm-process-primitives.md`
@@ -87,7 +87,9 @@ remain unsupported. C6r adds one-page synchronous waiting with absolute
 deadlines and exact terminal error observation. C6s batches bounded synchronous
 ranges. C6t implements synchronous `MSYNC | INVALIDATE` for the same bounded
 one-to-eight-page range. C6u extends `NEVA_MSYNC_ASYNC` to bounded multi-page
-ranges. C6v closes dependency-chain recursion detection.
+ranges. C6v closes dependency-chain recursion detection. C6w adds mandatory
+ARM64 instruction-cache synchronization for executable supply. C6x adds
+read-only Pager statistics and the bounded deterministic EL0 cache policy.
 
 The register ABI is:
 
@@ -113,8 +115,11 @@ reject nonzero upper bits. Fault request values are `PAGE_IN=1`, `DIRTY=2`, and
 
 `VmObject.QUERY=1` requires `RPC | INSPECT` and writes one exact
 `NevaVmObjectInfoV1`. `Pager.QUERY=1` has the same authority rule and writes one
-exact `NevaPagerInfoV1`. `FrameGrant.QUERY=1` requires `RPC | INSPECT`, `MAP=2`
-requires `RPC | WRITE`, and `UNMAP=3` requires `RPC | ADMIN`.
+exact `NevaPagerInfoV1`; append-only `Pager.QUERY_STATS=2` writes one exact
+`NevaPagerStatsV1` with the immutable Pager identity/generation and monotonic
+cache-hit, cache-miss, invalidation, and recursion-reject counters.
+`FrameGrant.QUERY=1` requires `RPC | INSPECT`, `MAP=2` requires `RPC | WRITE`,
+and `UNMAP=3` requires `RPC | ADMIN`.
 `FrameGrant.QUERY` uses `(record_ptr, record_size, reserved=0)`; `MAP` and
 `UNMAP` require all three message arguments to be zero. `MAP` returns the wired
 user address, while `UNMAP` returns a status.
@@ -379,6 +384,21 @@ not cache identity. EL1 accounts cache frames against the pager cache quota;
 the pager chooses deterministic clean victims and requests invalidation. A frame
 with PTE, request, grant, private-COW, or writeback references is not evictable.
 
+C6x instantiates that policy in `fsd` with a dedicated two-page metadata quota.
+The provider retains one canonical administrative VMO handle per bounded backing
+entry and returns rights-derived duplicates, so independent opens and mappings
+of the same filesystem/object/generation/size reuse one kernel residency. Each
+successful supply receives a monotonic FIFO sequence. Before supplying a miss
+over quota, the service selects the lowest-sequence clean entry and requests
+generation-qualified `DISCARD_CLEAN`; dirty entries are never candidates,
+`BUSY` candidates are counted and skipped, stale metadata is removed, and no
+evictable entry causes terminal `NO_MEMORY`. `PagerFile.QUERY_CACHE=4` requires
+`RPC | INSPECT` and one exact `NevaPagerCacheInfoV1`; it reports stable identity,
+quota/residency, the Pager counters, policy evictions, and busy victims without
+granting mutation authority. A delivered pager record and its mapped payload are
+borrowed through terminal `PAGER_SUPPLY` or `PAGER_FAIL` only. Provider cache
+bookkeeping must snapshot all required identity fields before that call.
+
 Shared writable support adds a dirty generation per page. The first write trap
 transitions clean to dirty once and emits `DIRTY`; further writes do not duplicate
 the notification. In the fixed v1 request record, `DIRTY` uses `fault_cookie` as
@@ -580,6 +600,18 @@ for the integrated dispatch stamp and wake/cancel cleanup; it does not fabricate
 a cross-provider cycle in the deployed service graph. Executed-instruction
 demand paging and deterministic EL0 victim selection remain.
 
+C6w completes executed-instruction demand paging. Successful executable supply
+cleans the supplied range to the point of unification, invalidates the matching
+instruction-cache range using CTR_EL0 line sizes, and synchronizes before any RX
+leaf becomes visible. The production child takes a genuine instruction-fetch
+fault and resumes at the provider-supplied instruction to return an exact
+sentinel.
+
+C6x completes the stable-key, quota-bounded deterministic cache described above.
+The production probe proves two cross-mapping kernel cache hits, more misses than
+the two-entry quota can retain, a real EL0 FIFO clean eviction, exact observable
+counters, and continued shared-dirty/writeback behavior. C6 is closed.
+
 ## Transactions, locks, and accounting
 
 Fault publication, supply, invalidation, and truncate are prepare/commit
@@ -602,32 +634,27 @@ released exactly once on every success, cancellation, death, and OOM path.
 
 ## Acceptance
 
-C6 is complete only when the production behavior and verification gate in the
-Item C plan pass. The C6a-C6p foundation proves only ABI layout, typed
-VMO/Pager/FrameGrant lifecycle, immutable query fields, active service-domain
-binding, nontransferable Pager authority, provider-derived stable VMO
-identity/protection, zeroed grant-frame ownership, one quota-bounded wired pager
-mapping, bounded internal request reservation and active-request coalescing,
-monotonic cookies, bounded FIFO waiter lifetime ownership, atomic scheduler
-block registration, race-safe terminal `SIGBUS` wake and cancellation, atomic
-last-waiter cancellation, one-shot reply-decoupled service delivery, durable
-receiver-local grant ownership, binding-death cancellation, terminal grant
-revocation and waiter draining, ADMIN-authorized one-shot failure completion,
-single-checkpoint synchronous signal delivery before EL0 return, typed
-pager-backed VMA publication with mapping-owned references, invalid-input
-rejection, production VMA fault admission and trap-path blocking, validated
-FrameGrant delivery, terminal service-reply propagation, synchronous
-failure-to-signal handoff, clean tested teardown, and transactional shrink
-invalidation. C6p additionally proves an authorized first-write dirty
-generation, one frame-less `DIRTY` notification, shared-leaf write enablement,
-observable dirty accounting, and dirty discard refusal. It is not evidence for
-`MSYNC`, durable writeback/clean completion,
-dependency-chain recursion detection, or demand paging an executed instruction
-stream. The C6m
-NevFS probe does prove one block-backed clean-page supply and a later kernel
-residency hit. C6n additionally proves generation-qualified unused-page discard,
-mapped/pinned/request-busy rejection, exact frame/counter release, and refill;
-it is not evidence for dirty/writeback coherence or a policy-bearing EL0 page
-cache. C6o additionally proves prefix preservation/retagging, mapped clean
-suffix removal, exact generation/size publication, beyond-EOF request draining,
-and post-truncate refill; it is not evidence for growth or dirty truncate.
+C6 is closed by the combined C6a-C6x evidence. The implementation provides the
+frozen typed ABI, immutable Pager/VMO identity and authorization, bounded wired
+FrameGrant delivery, coalesced fault requests and FIFO waiters, race-safe
+blocking/cancellation/death teardown, one-shot terminal supply/failure, mapped
+clean residency and reuse, generation-qualified invalidation/truncate, shared
+dirty transitions, asynchronous and synchronous bounded-range writeback,
+invalidate-after-sync, exact error/deadline observation, dependency-cycle
+rejection, and executable instruction-fetch demand paging with required ARM64
+cache maintenance.
+
+The final C6x acceptance adds the previously missing policy-bearing cache:
+stable-key canonical VMO reuse, a dedicated two-page EL0 quota, deterministic
+oldest-clean FIFO invalidation, dirty and busy victim protection, fail-closed
+non-evictable exhaustion, and exact Pager/PagerFile statistics. Host ABI and
+object tests cover record layout and counter behavior. The production NevFS
+probe exercises cross-mapping hits, block-backed misses, an actual policy
+eviction, quota/residency bounds, exact query sizing, writable coherence, and
+provider-visible counters. The full warning-clean build, host and fuzz suites,
+reproducibility comparison, and 1/4/8-vCPU QEMU matrix including two consecutive
+clean SMP-8 runs are the closure gate recorded in `AUDIT.md`.
+
+This closure does not claim later process-manager/group, session, TTY/PTY, or
+final eager-executable-snapshot retirement work. Those remain C7 and later Item
+C milestones.

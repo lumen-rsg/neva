@@ -8,6 +8,7 @@
 
 #define NEVA_VM_OBJECT_INFO_MAGIC 0x314F4D56U // "VMO1"
 #define NEVA_PAGER_INFO_MAGIC     0x31524750U // "PGR1"
+#define NEVA_PAGER_STATS_MAGIC    0x31545350U // "PST1"
 #define NEVA_FRAME_GRANT_MAGIC    0x314D5246U // "FRM1"
 #define NEVA_PAGER_FAULT_MAGIC    0x31544650U // "PFT1"
 #define NEVA_PAGER_VMO_CREATE_MAGIC 0x31434D56U // "VMC1"
@@ -22,6 +23,7 @@ typedef enum {
 
 typedef enum {
     PAGER_RPC_QUERY = 1,
+    PAGER_RPC_QUERY_STATS = 2,
 } PagerRpc;
 
 typedef enum {
@@ -109,6 +111,20 @@ typedef struct {
     uint16_t size;
     uint32_t flags;
     uint32_t reserved0;
+    uint64_t pager_id;
+    uint64_t generation;
+    uint64_t cache_hits;
+    uint64_t cache_misses;
+    uint64_t cache_evictions;
+    uint64_t recursion_rejects;
+} NevaPagerStatsV1;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t flags;
+    uint32_t reserved0;
     uint64_t frame_id;
     uint64_t fault_cookie;
     uint64_t object_id;
@@ -152,6 +168,8 @@ _Static_assert(sizeof(NevaVmObjectInfoV1) == 64,
                "NevaVmObjectInfoV1 layout changed");
 _Static_assert(sizeof(NevaPagerInfoV1) == 56,
                "NevaPagerInfoV1 layout changed");
+_Static_assert(sizeof(NevaPagerStatsV1) == 64,
+               "NevaPagerStatsV1 layout changed");
 _Static_assert(sizeof(NevaFrameGrantInfoV1) == 56,
                "NevaFrameGrantInfoV1 layout changed");
 _Static_assert(sizeof(NevaPagerVmObjectCreateV1) == 80,

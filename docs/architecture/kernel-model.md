@@ -89,9 +89,12 @@ in EL1. Item C C6 now has reply-decoupled kernel-to-pager fault delivery,
 generation-qualified clean and dirty residency, bounded range writeback and
 invalidation, dependency-cycle rejection, and executed-instruction demand
 paging. Executable page supply completes ARM64 data-to-instruction cache
-maintenance before publishing an RX leaf. Deterministic eviction policy remains
-the responsibility of the bounded EL0 page cache; eager executable snapshots
-remain only as the capability-native exec handoff until that policy is complete.
+maintenance before publishing an RX leaf. The bounded EL0 filesystem page cache
+uses stable filesystem/object/generation/page identity, canonical VMO reuse, and
+a deterministic clean FIFO policy under a dedicated quota. Dirty or kernel-busy
+entries are not discarded, and kernel/EL0 counters make hits, misses,
+invalidations, and policy decisions observable. Eager executable snapshots remain
+only as the capability-native exec handoff during later loader migration.
 
 ## Performance policy
 

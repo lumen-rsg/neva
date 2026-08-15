@@ -336,11 +336,15 @@ unlock:
         spinlock_release(&object->lock);
         spinlock_irq_restore(object_irq_state);
         (void)pmm_frame_release(cached_physical);
+        if (status == NEVA_STATUS_OK) {
+            pager_object_record_cache_hit(object->pager);
+        }
         goto out;
     }
     if (status != NEVA_STATUS_NOT_FOUND) goto out;
 
     PagerObject* pager = object->pager;
+    pager_object_record_cache_miss(pager);
     if (!pager || pager->service_domain == (NevaObject*)thread->service_domain) {
         if (pager) {
             uint64_t pager_irq_state = spinlock_acquire_irqsave(&pager->lock);

@@ -412,6 +412,7 @@ static NevaStatus writeback_invalidate_clean_range(
         }
         object->resident_pages -= evicted_pages;
         object->pager->resident_pages -= evicted_pages;
+        pager_object_record_evictions_locked(object->pager, evicted_pages);
     } else {
         writeback_invalidate_counts_reset(object);
         status = NEVA_STATUS_BUSY;

@@ -120,6 +120,24 @@ int main(void) {
                          "initial query state");
         failed += expect(first->service_port_generation == 7,
                          "service port generation captured");
+        pager_object_record_cache_hit(first);
+        pager_object_record_cache_miss(first);
+        uint64_t irq_state = spinlock_acquire_irqsave(&first->lock);
+        pager_object_record_evictions_locked(first, 2);
+        first->recursion_rejects = 1;
+        spinlock_release(&first->lock);
+        spinlock_irq_restore(irq_state);
+        NevaPagerStatsV1 stats = { 0 };
+        pager_object_get_stats(first, &stats);
+        failed += expect(stats.magic == NEVA_PAGER_STATS_MAGIC
+                         && stats.version == NEVA_PAGER_ABI_VERSION
+                         && stats.size == sizeof(stats) && stats.flags == 0
+                         && stats.pager_id == info.pager_id
+                         && stats.generation == info.generation
+                         && stats.cache_hits == 1 && stats.cache_misses == 1
+                         && stats.cache_evictions == 2
+                         && stats.recursion_rejects == 1,
+                         "cache statistics are monotonic and queryable");
 
         NevaPagerVmObjectCreateV1 create = {
             .magic = NEVA_PAGER_VMO_CREATE_MAGIC,

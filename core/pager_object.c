@@ -35,22 +35,69 @@ void pager_object_get_info(PagerObject* pager, NevaPagerInfoV1* info) {
     spinlock_irq_restore(irq_state);
 }
 
+void pager_object_get_stats(PagerObject* pager, NevaPagerStatsV1* stats) {
+    if (!pager || !stats) return;
+    uint64_t irq_state = spinlock_acquire_irqsave(&pager->lock);
+    *stats = (NevaPagerStatsV1){
+        .magic = NEVA_PAGER_STATS_MAGIC,
+        .version = NEVA_PAGER_ABI_VERSION,
+        .size = sizeof(*stats),
+        .pager_id = pager->pager_id,
+        .generation = pager->generation,
+        .cache_hits = pager->cache_hits,
+        .cache_misses = pager->cache_misses,
+        .cache_evictions = pager->cache_evictions,
+        .recursion_rejects = pager->recursion_rejects,
+    };
+    spinlock_release(&pager->lock);
+    spinlock_irq_restore(irq_state);
+}
+
+void pager_object_record_cache_hit(PagerObject* pager) {
+    if (!pager) return;
+    uint64_t irq_state = spinlock_acquire_irqsave(&pager->lock);
+    if (pager->cache_hits != UINT64_MAX) pager->cache_hits++;
+    spinlock_release(&pager->lock);
+    spinlock_irq_restore(irq_state);
+}
+
+void pager_object_record_cache_miss(PagerObject* pager) {
+    if (!pager) return;
+    uint64_t irq_state = spinlock_acquire_irqsave(&pager->lock);
+    if (pager->cache_misses != UINT64_MAX) pager->cache_misses++;
+    spinlock_release(&pager->lock);
+    spinlock_irq_restore(irq_state);
+}
+
 static uint64_t pager_object_rpc(NevaObject* base,
                                  const NevaMessage* message) {
     if (!base || !message || !message->caller) {
         return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
     }
-    if (message->method != PAGER_RPC_QUERY) {
-        return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
-    }
-    if (message->arg1 != sizeof(NevaPagerInfoV1) || message->arg2 != 0) {
+    if (message->arg2 != 0) {
         return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
     }
-    NevaPagerInfoV1 info;
-    pager_object_get_info((PagerObject*)base, &info);
-    return copy_to_rpc(message, (uintptr_t)message->arg0,
-                       &info, sizeof(info)) == 0
-        ? NEVA_STATUS_OK : (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+    if (message->method == PAGER_RPC_QUERY) {
+        if (message->arg1 != sizeof(NevaPagerInfoV1)) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        NevaPagerInfoV1 info;
+        pager_object_get_info((PagerObject*)base, &info);
+        return copy_to_rpc(message, (uintptr_t)message->arg0,
+                           &info, sizeof(info)) == 0
+            ? NEVA_STATUS_OK : (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+    }
+    if (message->method == PAGER_RPC_QUERY_STATS) {
+        if (message->arg1 != sizeof(NevaPagerStatsV1)) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        NevaPagerStatsV1 stats;
+        pager_object_get_stats((PagerObject*)base, &stats);
+        return copy_to_rpc(message, (uintptr_t)message->arg0,
+                           &stats, sizeof(stats)) == 0
+            ? NEVA_STATUS_OK : (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+    }
+    return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
 }
 
 static const INevaObjectVTable pager_object_vtable = {

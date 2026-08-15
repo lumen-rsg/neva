@@ -264,6 +264,7 @@ NevaStatus vm_object_invalidate_clean(VmObject* object, uint64_t offset,
         }
         object->resident_pages -= evicted_pages;
         object->pager->resident_pages -= evicted_pages;
+        pager_object_record_evictions_locked(object->pager, evicted_pages);
     }
     spinlock_release(&object->pager->lock);
     spinlock_irq_restore(pager_irq_state);

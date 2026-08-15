@@ -165,7 +165,9 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
     case NEVA_OBJECT_VM_OBJECT:
         return method == VM_OBJECT_RPC_QUERY ? HANDLE_RIGHT_INSPECT : 0;
     case NEVA_OBJECT_PAGER:
-        return method == PAGER_RPC_QUERY ? HANDLE_RIGHT_INSPECT : 0;
+        return method == PAGER_RPC_QUERY
+                || method == PAGER_RPC_QUERY_STATS
+            ? HANDLE_RIGHT_INSPECT : 0;
     case NEVA_OBJECT_FRAME_GRANT:
         if (method == FRAME_GRANT_RPC_QUERY) return HANDLE_RIGHT_INSPECT;
         if (method == FRAME_GRANT_RPC_MAP) return HANDLE_RIGHT_WRITE;

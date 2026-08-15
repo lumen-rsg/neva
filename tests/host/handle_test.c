@@ -282,6 +282,24 @@ int main(void) {
     failed += expect(rejected_file == NULL,
                      "read-only file capability rejects write method");
     object_release(rejected_file);
+    NevaObject pager_object;
+    object_init_typed(&pager_object, &test_vtable, NEVA_OBJECT_PAGER);
+    neva_handle_t opaque_pager = process_handle_register(
+        &transfer_source, &pager_object, HANDLE_RIGHT_RPC);
+    neva_handle_t inspect_pager = process_handle_register(
+        &transfer_source, &pager_object,
+        HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT);
+    NevaObject* rejected_stats = process_handle_acquire_rpc(
+        &transfer_source, opaque_pager, PAGER_RPC_QUERY_STATS, NULL);
+    NevaObject* authorized_stats = process_handle_acquire_rpc(
+        &transfer_source, inspect_pager, PAGER_RPC_QUERY_STATS, NULL);
+    failed += expect(opaque_pager != NEVA_INVALID_HANDLE
+                     && inspect_pager != NEVA_INVALID_HANDLE
+                     && rejected_stats == NULL
+                     && authorized_stats == &pager_object,
+                     "Pager statistics require inspect authority");
+    object_release(rejected_stats);
+    object_release(authorized_stats);
     NevaObject* wrong_type = process_handle_acquire_typed(
         &transfer_source, read_only_file, HANDLE_RIGHT_READ,
         NEVA_OBJECT_VFS, NULL);

@@ -886,9 +886,27 @@ all eight sanitizer-backed fuzz domains pass. Canonical clean-media QEMU
 regression remains 72/75/79 checks at 1/4/8 vCPUs, including two consecutive
 clean 79-check SMP-8 runs.
 
-Executed-instruction demand paging and deterministic EL0 victim selection remain
-C6 work. Syscall 63 implements clean discard and aligned
-shrink truncate; syscalls 64-65 implement the bounded C6q-C6u writeback boundary.
+C6w completes executed-instruction demand paging. Executable page supply performs
+ARM64 data-to-instruction cache maintenance before publishing any RX leaf, and a
+production child takes a genuine execute-class translation fault, receives one
+NevFS-backed page, resumes at the supplied instruction, and returns the expected
+sentinel. Canonical regression passes 73/76/80 checks at 1/4/8 vCPUs.
+
+C6x completes deterministic EL0 victim selection and closes C6. Fsd owns a
+dedicated two-page cache keyed by stable filesystem/object identity, backing
+generation, and page index. It retains one bounded canonical VMO authority per
+backing entry so separate opens reuse the same clean residency, assigns monotonic
+FIFO sequence numbers, and asks EL1 to invalidate the oldest clean candidate
+before admitting a miss over quota. Dirty entries are protected, `BUSY` victims
+are skipped, and a full non-evictable cache fails the fault with `NO_MEMORY`.
+Append-only Pager and PagerFile queries expose hit, miss, invalidation, policy-
+eviction, and busy-victim counters. The production probe proves cross-mapping
+hits, a real FIFO eviction, the two-page bound, and the existing writable
+coherence path. Pager delivery payloads are borrowed only until the terminal
+`PAGER_SUPPLY`/`PAGER_FAIL` call; the provider snapshots the stable identity
+needed for its bookkeeping before that call. Syscall 63 implements clean discard
+and aligned shrink truncate; syscalls 64-65 implement the bounded C6q-C6u
+writeback boundary. C7 is the next Item C milestone.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

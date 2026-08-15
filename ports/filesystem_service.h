@@ -48,6 +48,7 @@
 #define NEVA_MOUNT_PROVIDER_MAGIC 0x31504D4EU // "NMP1"
 #define NEVA_MOUNT_HEALTH_MAGIC 0x31484D4EU // "NMH1"
 #define NEVA_PAGER_FILE_MAGIC 0x3146504EU // "NPF1"
+#define NEVA_PAGER_CACHE_INFO_MAGIC 0x3143504EU // "NPC1"
 
 #define NEVA_FS_PATH_MAX 1024U
 #define NEVA_FS_COMPONENT_MAX 255U
@@ -114,6 +115,7 @@ typedef enum {
     PAGER_FILE_RPC_QUERY = 1,
     PAGER_FILE_RPC_CREATE_VM_OBJECT = 2,
     PAGER_FILE_RPC_CREATE_EXECUTABLE_SNAPSHOT = 3,
+    PAGER_FILE_RPC_QUERY_CACHE = 4,
 } PagerFileRpc;
 
 typedef enum {
@@ -350,6 +352,23 @@ typedef struct {
     uint64_t reserved1;
 } NevaPagerFileInfoV1;
 
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t flags;
+    uint32_t quota_pages;
+    uint64_t volume_id;
+    uint64_t object_id;
+    uint64_t object_generation;
+    uint64_t resident_entries;
+    uint64_t cache_hits;
+    uint64_t cache_misses;
+    uint64_t cache_evictions;
+    uint64_t policy_evictions;
+    uint64_t busy_victims;
+} NevaPagerCacheInfoV1;
+
 _Static_assert(sizeof(NevaNamespaceInfoV1) == 64,
                "NevaNamespaceInfoV1 layout changed");
 _Static_assert(sizeof(NevaFsResolveV1) == 56,
@@ -376,3 +395,5 @@ _Static_assert(sizeof(NevaMountHealthV1) == 48,
                "NevaMountHealthV1 layout changed");
 _Static_assert(sizeof(NevaPagerFileInfoV1) == 64,
                "NevaPagerFileInfoV1 layout changed");
+_Static_assert(sizeof(NevaPagerCacheInfoV1) == 88,
+               "NevaPagerCacheInfoV1 layout changed");

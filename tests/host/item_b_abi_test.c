@@ -251,6 +251,7 @@ ABI_ASSERT(FILE_DESCRIPTION_RPC_SYNC == 5);
 ABI_ASSERT(MOUNT_PROVIDER_RPC_PREPARE_UNMOUNT == 6);
 ABI_ASSERT(PAGER_FILE_RPC_CREATE_VM_OBJECT == 2);
 ABI_ASSERT(PAGER_FILE_RPC_CREATE_EXECUTABLE_SNAPSHOT == 3);
+ABI_ASSERT(PAGER_FILE_RPC_QUERY_CACHE == 4);
 ABI_ASSERT(sizeof(NevaExecutableSnapshotV1) == 56U);
 ABI_ASSERT(sizeof(NevaNamespaceInfoV1) == 64U);
 ABI_ASSERT(sizeof(NevaFsResolveV1) == 56U);
@@ -265,6 +266,7 @@ ABI_ASSERT(sizeof(NevaFileResizeV1) == 32U);
 ABI_ASSERT(sizeof(NevaMountProviderInfoV1) == 64U);
 ABI_ASSERT(sizeof(NevaMountHealthV1) == 48U);
 ABI_ASSERT(sizeof(NevaPagerFileInfoV1) == 64U);
+ABI_ASSERT(sizeof(NevaPagerCacheInfoV1) == 88U);
 ABI_ASSERT(sizeof(NevaDeviceRemoveV1) == 32U);
 ABI_ASSERT(sizeof(NevaBlockQueueStatsV1) == 48U);
 

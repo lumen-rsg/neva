@@ -344,6 +344,11 @@ static int test_pager(uint32_t namespace_handle) {
     NevaServiceResult opened = file ? sys_service_call(
         file, REMOTE_FILE_RPC_OPEN_PAGER, 0, 0, 0, 0,
         NEVA_DEADLINE_INFINITE) : (NevaServiceResult){ .status = status };
+    NevaPagerCacheInfoV1 cache_before = { 0 };
+    NevaStatus cache_before_query = opened.handle ? sys_service_call(
+        opened.handle, PAGER_FILE_RPC_QUERY_CACHE,
+        (uint64_t)(uintptr_t)&cache_before, 0, 0, sizeof(cache_before),
+        NEVA_DEADLINE_INFINITE).status : NEVA_STATUS_BAD_HANDLE;
     NevaPagerFileInfoV1 pager_info;
     NevaStatus queried = opened.handle ? sys_service_call(
         opened.handle, PAGER_FILE_RPC_QUERY,
@@ -502,6 +507,11 @@ static int test_pager(uint32_t namespace_handle) {
     NevaStatus refill_unmap = refill_map >= 0
         ? sys_munmap((void*)(uintptr_t)refill_map, USER_PAGE_SIZE)
         : NEVA_STATUS_BAD_HANDLE;
+    NevaPagerCacheInfoV1 cache_after = { 0 };
+    NevaStatus cache_after_query = opened.handle ? sys_service_call(
+        opened.handle, PAGER_FILE_RPC_QUERY_CACHE,
+        (uint64_t)(uintptr_t)&cache_after, 0, 0, sizeof(cache_after),
+        NEVA_DEADLINE_INFINITE).status : NEVA_STATUS_BAD_HANDLE;
     if (snapshot.handle) (void)sys_handle_close(snapshot.handle);
     if (vmo.handle && vmo_close != NEVA_STATUS_OK) {
         (void)sys_handle_close(vmo.handle);
@@ -534,6 +544,12 @@ static int test_pager(uint32_t namespace_handle) {
             && (file_info.mode & 0111U) != 0
             && (file_info.rights & HANDLE_RIGHT_EXECUTE_MAP) != 0
             && opened.status == NEVA_STATUS_OK
+            && cache_before_query == NEVA_STATUS_OK
+            && cache_before.magic == NEVA_PAGER_CACHE_INFO_MAGIC
+            && cache_before.quota_pages == 2
+            && cache_before.cache_hits == 0
+            && cache_before.cache_misses == 0
+            && cache_before.policy_evictions == 0
             && queried == NEVA_STATUS_OK
             && (pager_info.maximum_protection & NEVA_PAGER_FLAG_EXECUTE) != 0
             && vmo.status == NEVA_STATUS_OK && vmo.handle != 0
@@ -581,6 +597,13 @@ static int test_pager(uint32_t namespace_handle) {
             && memcmp(refill_bytes, supplied_bytes,
                       sizeof(refill_bytes)) == 0
             && refill_unmap == NEVA_STATUS_OK
+            && cache_after_query == NEVA_STATUS_OK
+            && cache_after.magic == NEVA_PAGER_CACHE_INFO_MAGIC
+            && cache_after.quota_pages == cache_before.quota_pages
+            && cache_after.resident_entries <= cache_after.quota_pages
+            && cache_after.cache_hits >= 2
+            && cache_after.cache_misses >= 3
+            && cache_after.cache_evictions >= 2
             && snapshot.status == NEVA_STATUS_OK && child_status == 0
         ? 0 : -1;
 }
@@ -984,6 +1007,42 @@ static int test_shared_dirty(uint32_t namespace_handle) {
     return valid ? 0 : -1;
 }
 
+static int test_cache_policy(uint32_t namespace_handle) {
+    NevaStatus status;
+    uint32_t file = resolve_path(
+        namespace_handle, "nevfs/state.link", 0,
+        HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_WRITE_DATA
+            | HANDLE_RIGHT_METADATA_READ, &status);
+    NevaServiceResult opened = file ? sys_service_call(
+        file, REMOTE_FILE_RPC_OPEN_PAGER, 0, 0, 0, 0,
+        NEVA_DEADLINE_INFINITE) : (NevaServiceResult){ .status = status };
+    NevaPagerCacheInfoV1 info = { 0 };
+    NevaStatus queried = opened.handle ? sys_service_call(
+        opened.handle, PAGER_FILE_RPC_QUERY_CACHE,
+        (uint64_t)(uintptr_t)&info, 0, 0, sizeof(info),
+        NEVA_DEADLINE_INFINITE).status : NEVA_STATUS_BAD_HANDLE;
+    NevaStatus short_query = opened.handle ? sys_service_call(
+        opened.handle, PAGER_FILE_RPC_QUERY_CACHE,
+        (uint64_t)(uintptr_t)&info, 0, 0, sizeof(info) - 1U,
+        NEVA_DEADLINE_INFINITE).status : NEVA_STATUS_BAD_HANDLE;
+    if (opened.handle) (void)sys_handle_close(opened.handle);
+    if (file) (void)sys_handle_close(file);
+    return status == NEVA_STATUS_OK && opened.status == NEVA_STATUS_OK
+            && queried == NEVA_STATUS_OK
+            && info.magic == NEVA_PAGER_CACHE_INFO_MAGIC
+            && info.version == NEVA_FILESYSTEM_ABI_VERSION
+            && info.size == sizeof(info) && info.flags == 0
+            && info.quota_pages == 2
+            && info.volume_id != 0 && info.object_id != 0
+            && info.object_generation != 0
+            && info.resident_entries <= info.quota_pages
+            && info.cache_hits >= 2 && info.cache_misses >= 3
+            && info.cache_evictions >= 2
+            && info.policy_evictions >= 1
+            && short_query == NEVA_STATUS_INVALID_ARGUMENT
+        ? 0 : -1;
+}
+
 static int test_system_ro_namespace(void) {
     NevaStartupHandleV1 record;
     uint32_t root = neva_startup_find("fs.root", &record) == NEVA_STATUS_OK
@@ -1167,6 +1226,11 @@ void main(void) {
     neva_println("C6_BATCH_WRITEBACK: two-page atomic admission/refill PASS");
     neva_println("C6_SYNC_INVALIDATE: clean eviction/refault PASS");
     neva_println("C6_ASYNC_BATCH: nonblocking two-page admission/join PASS");
+    if (test_cache_policy(namespace_handle) < 0) {
+        neva_println("C6_EL0_CACHE: FAIL");
+        sys_exit(1);
+    }
+    neva_println("C6_EL0_CACHE: stable-key quota/FIFO/counters PASS");
     if (test_system_ro_namespace() < 0) {
         neva_println("B6_SYSTEM_RO_NAMESPACE: FAIL");
         sys_exit(1);

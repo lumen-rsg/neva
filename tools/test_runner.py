@@ -340,6 +340,8 @@ BOOT_CHECKS = [
      'C6u: asynchronous batch returned before durable completion'),
     (b'C6_EXEC_FAULT: instruction fetch/resume PASS',
      'C6w: executed instruction demand fault resumed in EL0'),
+    (b'C6_EL0_CACHE: stable-key quota/FIFO/counters PASS',
+     'C6x: bounded EL0 cache selected and evicted deterministic victims'),
     (b'B5_MUTATION: create/write/rename/link/unlink PASS',
      'B5: writable provider mutation transaction'),
     (b'B5_MUTATION_FAILURE: conflict rollback PASS',

@@ -15,6 +15,7 @@
 #define FSD_OVERLAY_PAGE_COUNT 2U
 #define FSD_OVERLAY_DATA_MAX (FSD_OVERLAY_PAGE_COUNT * USER_PAGE_SIZE)
 #define FSD_PAGER_BINDING_MAX 8U
+#define FSD_PAGE_CACHE_LIMIT 2U
 #define FSD_JOURNAL_HEADER_SECTOR 24ULL
 #define FSD_JOURNAL_PAYLOAD_SECTOR 25ULL
 #define FSD_OVERLAY_SECTORS 17U
@@ -69,12 +70,27 @@ typedef struct {
 typedef struct {
     uint64_t object_id;
     uint64_t object_generation;
+    uint64_t backing_generation;
+    uint64_t size_bytes;
     uint64_t dirty_generation[FSD_OVERLAY_PAGE_COUNT];
+    uint32_t vmo_control;
     uint32_t node;
     uint8_t writeback_error_injected;
     uint8_t writeback_delay_injected;
     uint8_t async_batch_delay_injected;
 } FsdPagerBinding;
+
+typedef struct {
+    uint64_t filesystem_id;
+    uint64_t stable_object_id;
+    uint64_t backing_generation;
+    uint64_t vmo_object_id;
+    uint64_t vmo_generation;
+    uint64_t page_index;
+    uint64_t sequence;
+    uint8_t dirty;
+    uint8_t valid;
+} FsdPageCacheEntry;
 
 _Static_assert(sizeof(FsdOverlay) == FSD_OVERLAY_SECTORS * 512U,
                "FsdOverlay layout changed");
@@ -103,6 +119,10 @@ typedef struct {
     FsdOverlay journal_payload;
     FsdOverlay journal_home;
     FsdPagerBinding pager_bindings[FSD_PAGER_BINDING_MAX];
+    FsdPageCacheEntry page_cache[FSD_PAGE_CACHE_LIMIT];
+    uint64_t page_cache_sequence;
+    uint64_t page_cache_policy_evictions;
+    uint64_t page_cache_busy_victims;
     uint8_t executable[FSD_EXECUTABLE_MAX];
 } FsdState;
 
@@ -1415,10 +1435,12 @@ static NevaStatus serve_file(FsdState* state, uint32_t port,
         *reply_handle = mint_object(
             port, NEVA_OBJECT_TYPE_PAGER_FILE, NEVA_PAGER_FILE_INTERFACE_ID,
             state->provider_id + FSD_PAGER_OBJECT_OFFSET + node,
-            method_mask(PAGER_FILE_RPC_QUERY,
-                        node == 5U
-                            ? PAGER_FILE_RPC_CREATE_EXECUTABLE_SNAPSHOT
-                            : PAGER_FILE_RPC_CREATE_VM_OBJECT));
+            method_mask(
+                PAGER_FILE_RPC_QUERY,
+                node == 5U
+                    ? PAGER_FILE_RPC_CREATE_EXECUTABLE_SNAPSHOT
+                    : PAGER_FILE_RPC_CREATE_VM_OBJECT)
+                | (1U << (PAGER_FILE_RPC_QUERY_CACHE - 1U)));
         return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
     }
     if (call->method == REMOTE_FILE_RPC_RESIZE && node == FSD_OVERLAY_NODE
@@ -1504,13 +1526,49 @@ static FsdPagerBinding* pager_binding_find(FsdState* state,
     return NULL;
 }
 
+static FsdPagerBinding* pager_binding_find_reusable(
+        FsdState* state, uint32_t node, uint64_t backing_generation,
+        uint64_t size_bytes) {
+    if (!state || backing_generation == 0 || size_bytes == 0) return NULL;
+    for (uint32_t index = 0; index < FSD_PAGER_BINDING_MAX; index++) {
+        FsdPagerBinding* binding = &state->pager_bindings[index];
+        if (!binding->vmo_control || binding->node != node
+            || binding->backing_generation != backing_generation
+            || binding->size_bytes != size_bytes) {
+            continue;
+        }
+        NevaVmObjectInfoV1 info = { 0 };
+        NevaStatus status = (NevaStatus)(int64_t)sys_rpc(
+            binding->vmo_control, VM_OBJECT_RPC_QUERY,
+            (uint64_t)(uintptr_t)&info, sizeof(info));
+        if (status == NEVA_STATUS_OK && info.object_id == binding->object_id
+            && info.generation == binding->object_generation
+            && info.size_bytes == size_bytes) {
+            return binding;
+        }
+    }
+    return NULL;
+}
+
+static uint32_t pager_vmo_rights(uint32_t node) {
+    uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC
+        | HANDLE_RIGHT_TRANSFER | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_ADMIN;
+    if (node == FSD_OVERLAY_NODE) rights |= HANDLE_RIGHT_WRITE;
+    if (node == 5U) rights |= HANDLE_RIGHT_EXECUTE_MAP;
+    return rights;
+}
+
 static NevaStatus pager_binding_record(FsdState* state, uint32_t vmo,
-                                       uint32_t node) {
+                                       uint32_t node,
+                                       uint64_t backing_generation,
+                                       uint64_t size_bytes,
+                                       FsdPagerBinding** binding_out) {
+    if (!binding_out || *binding_out) return NEVA_STATUS_INVALID_ARGUMENT;
     NevaVmObjectInfoV1 info = { 0 };
     NevaStatus status = (NevaStatus)(int64_t)sys_rpc(
         vmo, VM_OBJECT_RPC_QUERY, (uint64_t)(uintptr_t)&info, sizeof(info));
     if (status != NEVA_STATUS_OK || info.object_id == 0
-        || info.generation == 0) {
+        || info.generation == 0 || info.size_bytes != size_bytes) {
         return status == NEVA_STATUS_OK ? NEVA_STATUS_BAD_STATE : status;
     }
     for (uint32_t index = 0; index < FSD_PAGER_BINDING_MAX; index++) {
@@ -1519,12 +1577,130 @@ static NevaStatus pager_binding_record(FsdState* state, uint32_t vmo,
             *binding = (FsdPagerBinding){
                 .object_id = info.object_id,
                 .object_generation = info.generation,
+                .backing_generation = backing_generation,
+                .size_bytes = size_bytes,
+                .vmo_control = vmo,
                 .node = node,
             };
+            *binding_out = binding;
             return NEVA_STATUS_OK;
         }
     }
     return NEVA_STATUS_LIMIT_REACHED;
+}
+
+static FsdPageCacheEntry* page_cache_find(
+        FsdState* state, uint64_t vmo_object_id, uint64_t page_index) {
+    if (!state || vmo_object_id == 0) return NULL;
+    for (uint32_t index = 0; index < FSD_PAGE_CACHE_LIMIT; index++) {
+        FsdPageCacheEntry* entry = &state->page_cache[index];
+        if (entry->valid && entry->vmo_object_id == vmo_object_id
+            && entry->page_index == page_index) {
+            return entry;
+        }
+    }
+    return NULL;
+}
+
+static uint64_t page_cache_resident_entries(const FsdState* state) {
+    uint64_t resident = 0;
+    if (!state) return 0;
+    for (uint32_t index = 0; index < FSD_PAGE_CACHE_LIMIT; index++) {
+        if (state->page_cache[index].valid) resident++;
+    }
+    return resident;
+}
+
+static void page_cache_remove(FsdPageCacheEntry* entry) {
+    if (entry) *entry = (FsdPageCacheEntry){ 0 };
+}
+
+static NevaStatus page_cache_prepare_supply(
+        FsdState* state, FsdPagerBinding* binding,
+        const NevaPagerFaultV1* fault) {
+    if (!state || !binding || !fault) return NEVA_STATUS_INVALID_ARGUMENT;
+    FsdPageCacheEntry* stale = page_cache_find(
+        state, binding->object_id, fault->page_index);
+    if (stale) page_cache_remove(stale);
+    if (page_cache_resident_entries(state) < FSD_PAGE_CACHE_LIMIT) {
+        return NEVA_STATUS_OK;
+    }
+
+    uint32_t attempted = 0;
+    while (attempted != (1U << FSD_PAGE_CACHE_LIMIT) - 1U) {
+        uint32_t victim_index = FSD_PAGE_CACHE_LIMIT;
+        uint64_t victim_sequence = UINT64_MAX;
+        for (uint32_t index = 0; index < FSD_PAGE_CACHE_LIMIT; index++) {
+            FsdPageCacheEntry* entry = &state->page_cache[index];
+            if ((attempted & (1U << index)) == 0 && entry->valid
+                && !entry->dirty && entry->sequence < victim_sequence) {
+                victim_index = index;
+                victim_sequence = entry->sequence;
+            }
+        }
+        if (victim_index == FSD_PAGE_CACHE_LIMIT) break;
+        attempted |= 1U << victim_index;
+        FsdPageCacheEntry* victim = &state->page_cache[victim_index];
+        FsdPagerBinding* victim_binding = pager_binding_find(
+            state, victim->vmo_object_id);
+        if (!victim_binding || !victim_binding->vmo_control) {
+            page_cache_remove(victim);
+            return NEVA_STATUS_OK;
+        }
+        NevaStatus status = sys_vmo_invalidate(
+            victim_binding->vmo_control,
+            victim->page_index * USER_PAGE_SIZE, USER_PAGE_SIZE, 0,
+            victim->vmo_generation, PAGER_INVALIDATE_DISCARD_CLEAN);
+        if (status == NEVA_STATUS_OK) {
+            page_cache_remove(victim);
+            if (state->page_cache_policy_evictions != UINT64_MAX) {
+                state->page_cache_policy_evictions++;
+            }
+            if (state->page_cache_policy_evictions == 1) {
+                neva_println("C6_EL0_CACHE: stable-key FIFO eviction PASS");
+            }
+            return NEVA_STATUS_OK;
+        }
+        if (status == NEVA_STATUS_STALE) {
+            page_cache_remove(victim);
+            return NEVA_STATUS_OK;
+        }
+        if (status == NEVA_STATUS_BUSY) {
+            if (state->page_cache_busy_victims != UINT64_MAX) {
+                state->page_cache_busy_victims++;
+            }
+            continue;
+        }
+        return status;
+    }
+    return NEVA_STATUS_NO_MEMORY;
+}
+
+static NevaStatus page_cache_commit_supply(
+        FsdState* state, const FsdPagerBinding* binding,
+        uint64_t vmo_generation, uint64_t page_index) {
+    if (!state || !binding || vmo_generation == 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    for (uint32_t index = 0; index < FSD_PAGE_CACHE_LIMIT; index++) {
+        FsdPageCacheEntry* entry = &state->page_cache[index];
+        if (entry->valid) continue;
+        state->page_cache_sequence++;
+        if (state->page_cache_sequence == 0) state->page_cache_sequence = 1;
+        *entry = (FsdPageCacheEntry){
+            .filesystem_id = state->volume_id,
+            .stable_object_id = state->provider_id
+                + FSD_FILE_OBJECT_OFFSET + binding->node,
+            .backing_generation = binding->backing_generation,
+            .vmo_object_id = binding->object_id,
+            .vmo_generation = vmo_generation,
+            .page_index = page_index,
+            .sequence = state->page_cache_sequence,
+            .valid = 1,
+        };
+        return NEVA_STATUS_OK;
+    }
+    return NEVA_STATUS_BAD_STATE;
 }
 
 static NevaStatus serve_pager(FsdState* state, uint32_t port,
@@ -1568,6 +1744,45 @@ static NevaStatus serve_pager(FsdState* state, uint32_t port,
         };
         return NEVA_STATUS_OK;
     }
+    if (call->method == PAGER_FILE_RPC_QUERY_CACHE) {
+        if (call->payload_length != sizeof(NevaPagerCacheInfoV1)) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        NevaPagerStatsV1 stats = { 0 };
+        NevaPagerInfoV1 pager_info = { 0 };
+        NevaStatus status = (NevaStatus)(int64_t)sys_rpc(
+            state->pager, PAGER_RPC_QUERY_STATS,
+            (uint64_t)(uintptr_t)&stats, sizeof(stats));
+        NevaStatus info_status = (NevaStatus)(int64_t)sys_rpc(
+            state->pager, PAGER_RPC_QUERY,
+            (uint64_t)(uintptr_t)&pager_info, sizeof(pager_info));
+        if (status != NEVA_STATUS_OK
+            || info_status != NEVA_STATUS_OK
+            || stats.magic != NEVA_PAGER_STATS_MAGIC
+            || pager_info.magic != NEVA_PAGER_INFO_MAGIC) {
+            if (status != NEVA_STATUS_OK) return status;
+            if (info_status != NEVA_STATUS_OK) return info_status;
+            return NEVA_STATUS_BAD_STATE;
+        }
+        NevaPagerCacheInfoV1* info =
+            (NevaPagerCacheInfoV1*)(uintptr_t)call->arg0;
+        *info = (NevaPagerCacheInfoV1){
+            .magic = NEVA_PAGER_CACHE_INFO_MAGIC,
+            .version = NEVA_FILESYSTEM_ABI_VERSION,
+            .size = sizeof(*info),
+            .quota_pages = FSD_PAGE_CACHE_LIMIT,
+            .volume_id = state->volume_id,
+            .object_id = state->provider_id + FSD_FILE_OBJECT_OFFSET + node,
+            .object_generation = backing_generation,
+            .resident_entries = pager_info.resident_pages,
+            .cache_hits = stats.cache_hits,
+            .cache_misses = stats.cache_misses,
+            .cache_evictions = stats.cache_evictions,
+            .policy_evictions = state->page_cache_policy_evictions,
+            .busy_victims = state->page_cache_busy_victims,
+        };
+        return NEVA_STATUS_OK;
+    }
     if (call->method == PAGER_FILE_RPC_CREATE_VM_OBJECT
         && call->payload_length == 0 && state->pager != 0) {
         if (byte_size == 0 || byte_size > NEVA_VMO_MAX_SIZE
@@ -1576,6 +1791,15 @@ static NevaStatus serve_pager(FsdState* state, uint32_t port,
         }
         uint64_t rounded_size = (byte_size + USER_PAGE_SIZE - 1U)
             & ~(uint64_t)(USER_PAGE_SIZE - 1U);
+        FsdPagerBinding* reusable = pager_binding_find_reusable(
+            state, node, backing_generation, rounded_size);
+        if (reusable) {
+            uint32_t duplicate = sys_handle_dup(
+                reusable->vmo_control, pager_vmo_rights(node));
+            if (!duplicate) return NEVA_STATUS_NO_MEMORY;
+            *reply_handle = duplicate;
+            return NEVA_STATUS_OK;
+        }
         NevaPagerVmObjectCreateV1 request = {
             .magic = NEVA_PAGER_VMO_CREATE_MAGIC,
             .version = NEVA_PAGER_ABI_VERSION,
@@ -1596,13 +1820,22 @@ static NevaStatus serve_pager(FsdState* state, uint32_t port,
         if (created <= 0 || created > UINT32_MAX) {
             return (NevaStatus)created;
         }
+        FsdPagerBinding* binding = NULL;
         NevaStatus binding_status = pager_binding_record(
-            state, (uint32_t)created, node);
+            state, (uint32_t)created, node, backing_generation,
+            rounded_size, &binding);
         if (binding_status != NEVA_STATUS_OK) {
             (void)sys_handle_close((uint32_t)created);
             return binding_status;
         }
-        *reply_handle = (uint32_t)created;
+        uint32_t duplicate = sys_handle_dup(
+            (uint32_t)created, pager_vmo_rights(node));
+        if (!duplicate) {
+            *binding = (FsdPagerBinding){ 0 };
+            (void)sys_handle_close((uint32_t)created);
+            return NEVA_STATUS_NO_MEMORY;
+        }
+        *reply_handle = duplicate;
         return NEVA_STATUS_OK;
     }
     if (call->method == PAGER_FILE_RPC_CREATE_EXECUTABLE_SNAPSHOT
@@ -1676,6 +1909,14 @@ static NevaStatus serve_page_fault(FsdState* state,
             || binding->dirty_generation[fault->page_index] != 0) {
             return NEVA_STATUS_BAD_STATE;
         }
+        FsdPageCacheEntry* cache_entry = page_cache_find(
+            state, binding->object_id, fault->page_index);
+        if (!cache_entry
+            || cache_entry->vmo_generation != fault->object_generation
+            || cache_entry->dirty) {
+            return NEVA_STATUS_BAD_STATE;
+        }
+        cache_entry->dirty = 1;
         binding->dirty_generation[fault->page_index] = fault->fault_cookie;
         neva_println("C6_DIRTY_NOTIFY: generation-qualified PASS");
         return NEVA_STATUS_OK;
@@ -1759,6 +2000,9 @@ static NevaStatus serve_page_fault(FsdState* state,
         if (status == NEVA_STATUS_OK && duplicate == NEVA_STATUS_STALE) {
             if (durable == NEVA_STATUS_OK) {
                 binding->dirty_generation[fault->page_index] = 0;
+                FsdPageCacheEntry* cache_entry = page_cache_find(
+                    state, binding->object_id, fault->page_index);
+                if (cache_entry) cache_entry->dirty = 0;
                 neva_println("C6_WRITEBACK: durable exact-generation PASS");
                 return NEVA_STATUS_OK;
             }
@@ -1808,6 +2052,16 @@ static NevaStatus serve_page_fault(FsdState* state,
     }
     uint64_t valid_bytes = file_size - file_offset;
     if (valid_bytes > USER_PAGE_SIZE) valid_bytes = USER_PAGE_SIZE;
+    NevaStatus cache_status = page_cache_prepare_supply(
+        state, binding, fault);
+    if (cache_status != NEVA_STATUS_OK) {
+        (void)sys_pager_fail(
+            state->pager, fault->fault_cookie,
+            cache_status == NEVA_STATUS_NO_MEMORY
+                ? NEVA_STATUS_NO_MEMORY : NEVA_STATUS_IO);
+        (void)sys_handle_close(call->handle);
+        return cache_status;
+    }
     int64_t mapping = (int64_t)sys_rpc(
         call->handle, FRAME_GRANT_RPC_MAP, 0, 0);
     if (mapping < (int64_t)USER_MMAP_BASE
@@ -1836,6 +2090,8 @@ static NevaStatus serve_page_fault(FsdState* state,
     }
     memset((uint8_t*)(uintptr_t)mapping + valid_bytes, 0,
            USER_PAGE_SIZE - valid_bytes);
+    uint64_t supplied_generation = fault->object_generation;
+    uint64_t supplied_page_index = fault->page_index;
     NevaStatus status = sys_pager_supply(
         state->pager, fault->fault_cookie, call->handle, valid_bytes);
     if (status != NEVA_STATUS_OK) {
@@ -1844,8 +2100,10 @@ static NevaStatus serve_page_fault(FsdState* state,
             status == NEVA_STATUS_NO_MEMORY
                 ? NEVA_STATUS_NO_MEMORY : NEVA_STATUS_IO);
         (void)sys_handle_close(call->handle);
+        return status;
     }
-    return status;
+    return page_cache_commit_supply(
+        state, binding, supplied_generation, supplied_page_index);
 }
 
 void main(int argc, char* argv[]) {

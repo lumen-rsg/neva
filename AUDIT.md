@@ -902,9 +902,10 @@ Progress:
 - C0-C5 foundation contracts are frozen as v1 in
   `docs/architecture/item-c-foundation-contracts.md`: address layout, VM/status
   ABI, VMA transactions and quotas, PTE/TLB rules, counter events, blocking
-  child wait, and close-on-exec flags. This is a design gate, not implementation
-  or runtime evidence. Pager/VMO, process-manager/group, and TTY/PTY protocols
-  remain deliberately unfrozen until their milestone dependencies are ready.
+  child wait, and close-on-exec flags. The C6 Pager/VMO contract is also frozen
+  and implemented through its bounded policy-bearing EL0 page cache. Process-
+  manager/group and TTY/PTY protocols remain deliberately unfrozen until their
+  milestone dependencies are ready.
 - [x] C0 established typed bounded VMAs, the frozen user layout and guards,
   non-global EL0 mappings, kernel W^X/EL0-XN, ASID-qualified invalidation, and
   exact page ownership. Host, fuzz, and 1/4/8-vCPU fault/isolation gates are
@@ -1384,6 +1385,23 @@ Progress:
   regression passes 73/76/80 checks at 1/4/8 vCPUs, including two consecutive
   clean 80-check SMP-8 runs. Deterministic EL0 victim selection is the remaining
   C6 objective.
+- [x] C6x closes C6 with a bounded policy-bearing page cache in EL0 `fsd`.
+  Cache entries use `(filesystem ID, stable object ID, backing generation, page
+  index)` rather than paths or transient handles. The provider retains one
+  canonical administrative VMO capability per bounded backing entry and returns
+  attenuated duplicates, so independent opens and mappings of the same backing
+  identity share the same clean kernel residency. A dedicated two-page quota
+  admits a miss only after deterministically invalidating the oldest clean FIFO
+  entry; dirty entries are never selected, `BUSY` candidates are counted and
+  skipped, and exhaustion fails the current request with `NO_MEMORY`. Kernel
+  Pager statistics count successful cache hits, admitted misses, invalidations,
+  and recursion rejects; the append-only `PagerFile.QUERY_CACHE` record exposes
+  them together with the EL0 quota, resident-entry count, policy evictions, and
+  busy victims. The service snapshots borrowed fault identity before terminal
+  `PAGER_SUPPLY`, after which the delivery payload is no longer valid. Production
+  QEMU coverage proves cross-mapping cache reuse, a real stable-key FIFO
+  eviction, quota enforcement, exact counters, and preservation of the existing
+  shared-dirty/writeback path. C6 is closed; C7 is next.
 
 ## Observed verification baseline
 
@@ -1396,13 +1414,13 @@ Progress:
 - All 31 host suites pass. Sanitizer-backed libFuzzer harnesses eight domains for
   5,000 ELF, DTB, filesystem, init-manifest, boot-bundle, filesystem-service,
   service-format, and network-protocol inputs without a finding.
-- Full QEMU runs pass 73 checks at 1 vCPU, 76 at 4 vCPUs, and 80 at 8 vCPUs,
+- Full QEMU runs pass 74 checks at 1 vCPU, 77 at 4 vCPUs, and 81 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
   hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
   close-on-exec commit/rollback behavior, C6 typed pager lifecycle, VMA
   ownership, and return-handoff behavior, the Item B baseline, and SMP stress.
-  Two consecutive full 8-vCPU runs pass on the C6w implementation. The earlier
+  Two consecutive full 8-vCPU runs pass on the C6x implementation. The earlier
   C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
   passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.

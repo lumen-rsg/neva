@@ -286,6 +286,7 @@ NevaStatus vm_object_truncate(VmObject* object, uint64_t offset,
         }
         object->resident_pages -= evicted_pages;
         object->pager->resident_pages -= evicted_pages;
+        pager_object_record_evictions_locked(object->pager, evicted_pages);
         object->size_bytes = new_size;
         object->generation = new_generation;
     } else {

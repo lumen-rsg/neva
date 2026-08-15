@@ -19,6 +19,9 @@ typedef struct PagerObject {
     uint64_t cache_limit_pages;
     uint64_t resident_pages;
     uint64_t in_flight_requests;
+    uint64_t cache_hits;
+    uint64_t cache_misses;
+    uint64_t cache_evictions;
     uint64_t recursion_rejects;
     uint64_t next_writeback_id;
     struct PagerRequestRecord* requests;
@@ -33,3 +36,13 @@ PagerObject* pager_object_create(NevaObject* service_port,
                                  uint32_t service_port_generation,
                                  uint64_t cache_limit_pages);
 void pager_object_get_info(PagerObject* pager, NevaPagerInfoV1* info);
+void pager_object_get_stats(PagerObject* pager, NevaPagerStatsV1* stats);
+void pager_object_record_cache_hit(PagerObject* pager);
+void pager_object_record_cache_miss(PagerObject* pager);
+// The caller holds pager->lock while updating an eviction transaction.
+static inline void pager_object_record_evictions_locked(
+        PagerObject* pager, uint64_t pages) {
+    if (!pager || pages == 0) return;
+    pager->cache_evictions = UINT64_MAX - pager->cache_evictions < pages
+        ? UINT64_MAX : pager->cache_evictions + pages;
+}

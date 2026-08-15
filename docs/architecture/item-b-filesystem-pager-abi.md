@@ -199,10 +199,14 @@ call. This eager bridge is bounded migration machinery, not a C6 page cache.
 | pager 1 | query stable file/pager identity | `INSPECT` |
 | pager 2 | create C6 `VmObject` | `EXECUTE_MAP` and requested protection |
 | pager 3 | create immutable eager executable snapshot | `EXECUTE_MAP` |
+| pager 4 | query bounded C6 cache policy and counters | `INSPECT` |
 
-`CREATE_VM_OBJECT` returns `NOT_SUPPORTED` until C6 freezes and implements its
-versioned protocol. The failure is explicit; it never invokes the EL1 VFS or
-eagerly opens the path as a fallback.
+`CREATE_VM_OBJECT` uses the frozen C6 Pager/VMO protocol. It never invokes the
+EL1 VFS or eagerly opens the path as a fallback. `QUERY_CACHE` accepts exactly
+one `NevaPagerCacheInfoV1` record and reports the stable backing identity,
+dedicated quota, current resident-entry count, Pager hit/miss/invalidation
+counters, deterministic policy evictions, and skipped busy victims. The method
+is observational and cannot widen the PagerFile's mapping authority.
 
 ## Wire and transport rules
 
