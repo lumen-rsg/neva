@@ -114,11 +114,11 @@ static NevaStatus truncate_space_suffix(
                 status = NEVA_STATUS_BAD_STATE;
                 break;
             }
-            if (resident->truncate_mappings == UINT32_MAX) {
+            if (resident->eviction_mappings == UINT32_MAX) {
                 status = NEVA_STATUS_LIMIT_REACHED;
                 break;
             }
-            resident->truncate_mappings++;
+            resident->eviction_mappings++;
         }
         if (commit && first < area->end) {
             mmu_prune_empty_user_tables(address_space, first, area->end);
@@ -132,7 +132,7 @@ static NevaStatus truncate_space_suffix(
 static void truncate_mapping_counts_reset(VmObject* object) {
     for (VmObjectResidentPage* page = object->resident;
          page; page = page->next) {
-        page->truncate_mappings = 0;
+        page->eviction_mappings = 0;
     }
 }
 
@@ -222,7 +222,7 @@ NevaStatus vm_object_truncate(VmObject* object, uint64_t offset,
                 break;
             }
             if (page->page_index < new_page_count) continue;
-            uint64_t expected_references = 1U + page->truncate_mappings;
+            uint64_t expected_references = 1U + page->eviction_mappings;
             if (page->dirty_generation != 0
                 || page->pending_dirty_generation != 0
                 || page->writeback_generation != 0
@@ -274,7 +274,7 @@ NevaStatus vm_object_truncate(VmObject* object, uint64_t offset,
         VmObjectResidentPage** link = &object->resident;
         while (*link) {
             VmObjectResidentPage* page = *link;
-            page->truncate_mappings = 0;
+            page->eviction_mappings = 0;
             if (page->page_index >= new_page_count) {
                 *link = page->next;
                 page->next = evicted;

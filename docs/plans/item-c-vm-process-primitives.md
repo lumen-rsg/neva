@@ -851,10 +851,22 @@ warning-clean build, all 30 host suites, and all eight sanitizer-backed fuzz
 domains pass. Canonical clean-media QEMU regression passes 70/73/77 checks at
 1/4/8 vCPUs, including two consecutive clean 77-check SMP-8 runs.
 
-Asynchronous multi-page `MSYNC`, invalidate-after-sync, dependency-chain
+C6t implements synchronous `MSYNC | INVALIDATE` across the same bounded
+one-to-eight-page range. Its aggregate completion runs clean eviction only after
+every exact writeback generation succeeds, removes all matching live PTEs while
+preserving VMAs, and returns only after the range is nonresident. I/O failure or
+new dirtiness preserves residency; timeout leaves the admitted transaction and
+eventual eviction live. The production one-page and two-page probes observe zero
+dirty/resident pages and refault byte-identical persisted data through their
+original mappings. The warning-clean build, all 30 host suites, and all eight
+sanitizer-backed fuzz domains pass. Canonical clean-media QEMU regression passes
+71/74/78 checks at 1/4/8 vCPUs, including two consecutive clean 78-check SMP-8
+runs.
+
+Asynchronous multi-page `MSYNC`, dependency-chain
 recursion detection, executed-instruction demand paging, and deterministic EL0
 victim selection remain C6 work. Syscall 63 implements clean discard and aligned
-shrink truncate; syscalls 64-65 implement the bounded C6q-C6s writeback boundary.
+shrink truncate; syscalls 64-65 implement the bounded C6q-C6t writeback boundary.
 
 The Item B dependency is satisfied: the B5/B6 service boundary provides stable
 EL0 `PagerFile` entries, and B9 removed the transitional in-kernel VFS from the

@@ -126,6 +126,12 @@ int main(void) {
                             == NEVA_STATUS_PEER_CLOSED,
                      "terminal completion retains its exact result");
 
+    NevaEvent busy = { .maximum = 1 };
+    failed += expect(event_state_mark_completed(
+                         &busy, NEVA_STATUS_BUSY) == NEVA_STATUS_OK
+                     && event_state_consume(&busy) == NEVA_STATUS_BUSY,
+                     "terminal completion retains invalidate busy");
+
     if (failed) return 1;
     puts("event_state_test: PASS");
     return 0;

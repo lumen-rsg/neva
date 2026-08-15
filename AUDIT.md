@@ -1314,6 +1314,24 @@ Progress:
   including two consecutive clean 77-check SMP-8 runs. Asynchronous multi-page
   ranges, invalidate-after-sync, dependency recursion, executed-instruction
   paging, and deterministic EL0 victim selection remain open.
+- C6t implements synchronous `MSYNC | INVALIDATE` for the complete bounded
+  one-to-eight-page C6r/C6s range. One aggregate completion owns the post-sync
+  action: only after every exact generation succeeds does EL1 lifecycle-pin all
+  live address spaces, revalidate the VMO/Pager generation and every frame
+  reference, remove matching PTEs with ASID-qualified invalidation, and release
+  clean resident owners while preserving the VMAs. Clean or absent ranges evict
+  immediately. I/O failure retains the dirty resident page; a newer dirty
+  generation or other eviction conflict returns `BUSY` without partial eviction.
+  Timeout removes only the caller, so admitted writeback and eventual eviction
+  remain live. The production probe exercises one-page timeout/join, injected
+  durability failure, final one-page eviction, and two-page eviction; each
+  successful path observes zero residency and refaults persisted bytes through
+  the original mapping. The warning-clean build, all 30 host suites, and all
+  eight sanitizer-backed fuzz domains pass. Canonical clean-media QEMU
+  regression passes 71/74/78 checks at 1/4/8 vCPUs, including two consecutive
+  clean 78-check SMP-8 runs. Asynchronous multi-page ranges, dependency
+  recursion, executed-instruction paging, and deterministic EL0 victim
+  selection remain open.
 
 ## Observed verification baseline
 
@@ -1326,13 +1344,13 @@ Progress:
 - All 30 host suites pass. Sanitizer-backed libFuzzer harnesses eight domains for
   5,000 ELF, DTB, filesystem, init-manifest, boot-bundle, filesystem-service,
   service-format, and network-protocol inputs without a finding.
-- Full QEMU runs pass 70 checks at 1 vCPU, 73 at 4 vCPUs, and 77 at 8 vCPUs,
+- Full QEMU runs pass 71 checks at 1 vCPU, 74 at 4 vCPUs, and 78 at 8 vCPUs,
   including exact IPC pairing, real TCC output execution, revocation identity,
   hostile pointers, handle exhaustion, transactional C1 VM operations, C2 quota
   and demand-fault behavior, C3 COW fork, C4 event/blocking-wait behavior, C5
   close-on-exec commit/rollback behavior, C6 typed pager lifecycle, VMA
   ownership, and return-handoff behavior, the Item B baseline, and SMP stress.
-  Two consecutive full 8-vCPU runs pass on the C6s implementation. The earlier
+  Two consecutive full 8-vCPU runs pass on the C6t implementation. The earlier
   C4 lifecycle handoff
   also passed five consecutive 8-vCPU runs. The injected VM kernel separately
   passes 14/14, 17/17, and 21/21 checks at 1, 4, and 8 vCPUs.

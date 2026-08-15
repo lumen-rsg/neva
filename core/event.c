@@ -40,7 +40,8 @@ NevaStatus event_signal(NevaEvent* event, uint64_t count) {
 }
 
 NevaStatus event_complete(NevaEvent* event, NevaStatus status) {
-    if (!event || (status != NEVA_STATUS_OK && status != NEVA_STATUS_IO)) {
+    if (!event || (status != NEVA_STATUS_OK && status != NEVA_STATUS_IO
+                   && status != NEVA_STATUS_BUSY)) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     return scheduler_event_complete(event, status);

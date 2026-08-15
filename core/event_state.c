@@ -61,7 +61,8 @@ void event_state_mark_destroyed(NevaEvent* event) {
 }
 
 NevaStatus event_state_mark_completed(NevaEvent* event, NevaStatus status) {
-    if (!event || (status != NEVA_STATUS_OK && status != NEVA_STATUS_IO)) {
+    if (!event || (status != NEVA_STATUS_OK && status != NEVA_STATUS_IO
+                   && status != NEVA_STATUS_BUSY)) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     if (event->destroyed) return NEVA_STATUS_STALE;

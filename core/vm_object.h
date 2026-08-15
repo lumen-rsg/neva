@@ -17,7 +17,7 @@ typedef struct VmObjectResidentPage {
     uint64_t pending_dirty_generation;
     uint64_t writeback_generation;
     NevaStatus dirty_error;
-    uint32_t truncate_mappings;
+    uint32_t eviction_mappings;
     struct VmObjectResidentPage* next;
 } VmObjectResidentPage;
 

@@ -334,6 +334,8 @@ BOOT_CHECKS = [
      'C6r: synchronous writeback honored deadline and terminal result'),
     (b'C6_BATCH_WRITEBACK: two-page atomic admission/refill PASS',
      'C6s: multi-page sync admitted and durably refilled the full range'),
+    (b'C6_SYNC_INVALIDATE: clean eviction/refault PASS',
+     'C6t: synchronous writeback evicted and refaulted clean ranges'),
     (b'B5_MUTATION: create/write/rename/link/unlink PASS',
      'B5: writable provider mutation transaction'),
     (b'B5_MUTATION_FAILURE: conflict rollback PASS',

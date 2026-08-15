@@ -85,7 +85,8 @@ C6q implements one-page asynchronous writeback and exact-generation clean
 completion; synchronous deadlines, multi-page ranges, and invalidate-after-sync
 remain unsupported. C6r adds one-page synchronous waiting with absolute
 deadlines and exact terminal error observation. C6s batches bounded synchronous
-ranges.
+ranges. C6t implements synchronous `MSYNC | INVALIDATE` for the same bounded
+one-to-eight-page range.
 
 The register ABI is:
 
@@ -420,11 +421,27 @@ unlinks only the range waiter and leaves every admitted transaction live. Invali
 alignment, overflow, range size, VMA boundary, protection, or backing identity
 fails before mutation. Asynchronous multi-page ranges remain unsupported.
 
+C6t accepts `NEVA_MSYNC_INVALIDATE` only on a synchronous one-to-eight-page
+range accepted by C6r/C6s; combining it with `NEVA_MSYNC_ASYNC` is invalid. Each
+request owns an aggregate completion even for one page. After every attached
+generation completes successfully, EL1 lifecycle-pins every live address space,
+revalidates the VMO and Pager generation, proves that the range has no dirty,
+pending-dirty, writeback, request, pin, or unexplained frame reference, removes
+every matching VMO PTE with ASID-qualified invalidation, and releases the clean
+resident owners. The VMAs remain intact, so later access faults and refills the
+same object pages. A clean or absent range performs that eviction immediately.
+An I/O failure skips invalidation and retains the dirty resident page. A newer
+dirty generation or other eviction conflict completes the invalidate aggregate
+with `BUSY` and leaves the whole range resident. Caller timeout unlinks only the
+waiter: admitted writeback and its eventual clean eviction continue.
+
 Invalidation is page-aligned and generation-qualified. Clean unused pages may be
-discarded. Truncate first advances object generation and size, cancels requests
-beyond EOF, removes affected PTEs with ASID-qualified invalidation, and then
-wakes faults. A partial final page is zeroed past EOF. Dirty-page discard is
-rejected as `BUSY` unless the completed writeback generation matches.
+discarded; synchronous invalidate-after-writeback may also remove matching live
+PTEs while preserving their VMAs. Truncate first advances object generation and
+size, cancels requests beyond EOF, removes affected PTEs with ASID-qualified
+invalidation, and then wakes faults. A partial final page is zeroed past EOF.
+Dirty-page discard is rejected as `BUSY` unless the completed writeback
+generation matches.
 
 C6n implements only the clean-unused discard boundary. The syscall requires an
 exact typed VMO capability with `ADMIN`, a page-aligned nonempty range, zero
@@ -506,6 +523,15 @@ both generation-qualified provider transactions complete.
 Both `M0` and page-one `M1` survive clean discard, pager refill, provider restart,
 and vfsd restart. Bounded synchronous batching is therefore implemented;
 asynchronous multi-page ranges, invalidate-after-sync, dependency recursion,
+execution-backed demand paging, and deterministic EL0 victim selection remain.
+
+C6t changes the final one-page and two-page production writebacks to synchronous
+`MSYNC | INVALIDATE`. An expired one-page waiter leaves its admitted transaction
+and eviction action live; a joining invalidate waiter observes completion. The
+probe then observes zero dirty and resident pages while retaining the original
+VMA, and direct access refaults `T6`, `S6`, `M0`, and `M1` byte-identically. The
+injected `E6` durability failure proves that failed invalidate-after-sync keeps
+one dirty resident page. Asynchronous multi-page writeback, dependency recursion,
 execution-backed demand paging, and deterministic EL0 victim selection remain.
 
 ## Transactions, locks, and accounting

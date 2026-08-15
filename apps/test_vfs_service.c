@@ -555,7 +555,9 @@ static int test_shared_dirty(uint32_t namespace_handle) {
         vmo.handle, VM_OBJECT_RPC_QUERY, (uint64_t)(uintptr_t)&after,
         sizeof(after)) : NEVA_STATUS_BAD_HANDLE;
     NevaStatus expired_sync = mapped >= (int64_t)USER_MMAP_BASE
-        ? sys_msync((void*)(uintptr_t)mapped, USER_PAGE_SIZE, 0, 1)
+        ? sys_msync(
+              (void*)(uintptr_t)mapped, USER_PAGE_SIZE,
+              NEVA_MSYNC_INVALIDATE, 1)
         : NEVA_STATUS_BAD_HANDLE;
     NevaStatus invalid_flags = mapped >= (int64_t)USER_MMAP_BASE
         ? sys_msync((void*)(uintptr_t)mapped, USER_PAGE_SIZE, 1U << 31, 0)
@@ -565,10 +567,16 @@ static int test_shared_dirty(uint32_t namespace_handle) {
               (void*)(uintptr_t)mapped, USER_PAGE_SIZE,
               NEVA_MSYNC_ASYNC, 1)
         : NEVA_STATUS_BAD_HANDLE;
+    NevaStatus invalid_async_invalidate = mapped
+            >= (int64_t)USER_MMAP_BASE
+        ? sys_msync(
+              (void*)(uintptr_t)mapped, USER_PAGE_SIZE,
+              NEVA_MSYNC_ASYNC | NEVA_MSYNC_INVALIDATE, 0)
+        : NEVA_STATUS_BAD_HANDLE;
     NevaStatus joined_sync = mapped >= (int64_t)USER_MMAP_BASE
         ? sys_msync(
               (void*)(uintptr_t)mapped, USER_PAGE_SIZE,
-              0, NEVA_DEADLINE_INFINITE)
+              NEVA_MSYNC_INVALIDATE, NEVA_DEADLINE_INFINITE)
         : NEVA_STATUS_BAD_HANDLE;
     NevaVmObjectInfoV1 clean = { 0 };
     NevaStatus clean_query = NEVA_STATUS_BUSY;
@@ -580,19 +588,9 @@ static int test_shared_dirty(uint32_t namespace_handle) {
         if (clean_query == NEVA_STATUS_OK && clean.dirty_pages == 0) break;
         sys_sleep(1);
     }
-    NevaStatus unmapped = mapped >= (int64_t)USER_MMAP_BASE
-        ? sys_munmap((void*)(uintptr_t)mapped, USER_PAGE_SIZE)
-        : NEVA_STATUS_BAD_HANDLE;
-    NevaStatus clean_invalidate = vmo.handle && clean_query == NEVA_STATUS_OK
-        ? sys_vmo_invalidate(
-              vmo.handle, 0, USER_PAGE_SIZE, 0, clean.generation,
-              PAGER_INVALIDATE_DISCARD_CLEAN)
-        : NEVA_STATUS_BAD_HANDLE;
-    int64_t refilled = clean_invalidate == NEVA_STATUS_OK
-        ? sys_mmap_raw(
-              NULL, USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
-              VM_MAP_SHARED | VM_MAP_INHERIT, vmo.handle, 0)
-        : NEVA_STATUS_BAD_STATE;
+    int64_t refilled = clean_query == NEVA_STATUS_OK
+            && clean.resident_pages == 0
+        ? mapped : NEVA_STATUS_BAD_STATE;
     int persisted = 0;
     if (refilled >= (int64_t)USER_MMAP_BASE
         && refilled < (int64_t)USER_MMAP_TOP) {
@@ -614,7 +612,13 @@ static int test_shared_dirty(uint32_t namespace_handle) {
     NevaStatus failed_sync = refilled >= (int64_t)USER_MMAP_BASE
         ? sys_msync(
               (void*)(uintptr_t)refilled, USER_PAGE_SIZE,
-              0, NEVA_DEADLINE_INFINITE)
+              NEVA_MSYNC_INVALIDATE, NEVA_DEADLINE_INFINITE)
+        : NEVA_STATUS_BAD_HANDLE;
+    NevaVmObjectInfoV1 failed_state = { 0 };
+    NevaStatus failed_query = vmo.handle
+        ? (NevaStatus)(int64_t)sys_rpc(
+              vmo.handle, VM_OBJECT_RPC_QUERY,
+              (uint64_t)(uintptr_t)&failed_state, sizeof(failed_state))
         : NEVA_STATUS_BAD_HANDLE;
     NevaStatus observed_error = refilled >= (int64_t)USER_MMAP_BASE
         ? sys_msync(
@@ -646,7 +650,7 @@ static int test_shared_dirty(uint32_t namespace_handle) {
     NevaStatus successful_sync = refilled >= (int64_t)USER_MMAP_BASE
         ? sys_msync(
               (void*)(uintptr_t)refilled, USER_PAGE_SIZE,
-              0, NEVA_DEADLINE_INFINITE)
+              NEVA_MSYNC_INVALIDATE, NEVA_DEADLINE_INFINITE)
         : NEVA_STATUS_BAD_HANDLE;
     NevaVmObjectInfoV1 synchronized = { 0 };
     NevaStatus synchronized_query = vmo.handle
@@ -654,31 +658,17 @@ static int test_shared_dirty(uint32_t namespace_handle) {
               vmo.handle, VM_OBJECT_RPC_QUERY,
               (uint64_t)(uintptr_t)&synchronized, sizeof(synchronized))
         : NEVA_STATUS_BAD_HANDLE;
-    NevaStatus refill_unmapped = refilled >= (int64_t)USER_MMAP_BASE
-        ? sys_munmap((void*)(uintptr_t)refilled, USER_PAGE_SIZE)
-        : NEVA_STATUS_BAD_HANDLE;
-    NevaStatus synchronized_invalidate = vmo.handle
-            && synchronized_query == NEVA_STATUS_OK
-        ? sys_vmo_invalidate(
-              vmo.handle, 0, USER_PAGE_SIZE, 0, synchronized.generation,
-              PAGER_INVALIDATE_DISCARD_CLEAN)
-        : NEVA_STATUS_BAD_HANDLE;
-    int64_t synchronized_refill = synchronized_invalidate == NEVA_STATUS_OK
-        ? sys_mmap_raw(
-              NULL, USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
-              VM_MAP_SHARED | VM_MAP_INHERIT, vmo.handle, 0)
-        : NEVA_STATUS_BAD_STATE;
     int synchronized_bytes = 0;
-    if (synchronized_refill >= (int64_t)USER_MMAP_BASE
-        && synchronized_refill < (int64_t)USER_MMAP_TOP) {
+    if (successful_sync == NEVA_STATUS_OK
+        && synchronized.resident_pages == 0
+        && refilled >= (int64_t)USER_MMAP_BASE
+        && refilled < (int64_t)USER_MMAP_TOP) {
         volatile const uint8_t* bytes =
-            (volatile const uint8_t*)(uintptr_t)synchronized_refill;
+            (volatile const uint8_t*)(uintptr_t)refilled;
         synchronized_bytes = bytes[0] == 'S' && bytes[1] == '6';
     }
-    NevaStatus synchronized_unmap =
-        synchronized_refill >= (int64_t)USER_MMAP_BASE
-        ? sys_munmap(
-              (void*)(uintptr_t)synchronized_refill, USER_PAGE_SIZE)
+    NevaStatus synchronized_unmap = refilled >= (int64_t)USER_MMAP_BASE
+        ? sys_munmap((void*)(uintptr_t)refilled, USER_PAGE_SIZE)
         : NEVA_STATUS_BAD_HANDLE;
     NevaStatus resized = resize_file(file, 2U * USER_PAGE_SIZE);
     NevaServiceResult batch_vmo = resized == NEVA_STATUS_OK
@@ -727,7 +717,7 @@ static int test_shared_dirty(uint32_t namespace_handle) {
     NevaStatus batch_sync = batch_mapping >= (int64_t)USER_MMAP_BASE
         ? sys_msync(
               (void*)(uintptr_t)batch_mapping, 2U * USER_PAGE_SIZE,
-              0, NEVA_DEADLINE_INFINITE)
+              NEVA_MSYNC_INVALIDATE, NEVA_DEADLINE_INFINITE)
         : NEVA_STATUS_BAD_HANDLE;
     NevaVmObjectInfoV1 batch_clean = { 0 };
     NevaStatus batch_clean_query = batch_vmo.handle
@@ -741,34 +731,19 @@ static int test_shared_dirty(uint32_t namespace_handle) {
               (void*)(uintptr_t)batch_mapping, 2U * USER_PAGE_SIZE,
               0, 1)
         : NEVA_STATUS_BAD_HANDLE;
-    NevaStatus batch_unmap = batch_mapping >= (int64_t)USER_MMAP_BASE
-        ? sys_munmap(
-              (void*)(uintptr_t)batch_mapping, 2U * USER_PAGE_SIZE)
-        : NEVA_STATUS_BAD_HANDLE;
-    NevaStatus batch_invalidate = batch_vmo.handle
-            && batch_clean_query == NEVA_STATUS_OK
-        ? sys_vmo_invalidate(
-              batch_vmo.handle, 0, 2U * USER_PAGE_SIZE, 0,
-              batch_clean.generation, PAGER_INVALIDATE_DISCARD_CLEAN)
-        : NEVA_STATUS_BAD_HANDLE;
-    int64_t batch_refill = batch_invalidate == NEVA_STATUS_OK
-        ? sys_mmap_raw(
-              NULL, 2U * USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
-              VM_MAP_SHARED | VM_MAP_INHERIT, batch_vmo.handle, 0)
-        : NEVA_STATUS_BAD_STATE;
     int batch_bytes = 0;
-    if (batch_refill >= (int64_t)USER_MMAP_BASE
-        && batch_refill < (int64_t)USER_MMAP_TOP - USER_PAGE_SIZE) {
+    if (batch_sync == NEVA_STATUS_OK && batch_clean.resident_pages == 0
+        && batch_mapping >= (int64_t)USER_MMAP_BASE
+        && batch_mapping < (int64_t)USER_MMAP_TOP - USER_PAGE_SIZE) {
         volatile const uint8_t* first =
-            (volatile const uint8_t*)(uintptr_t)batch_refill;
+            (volatile const uint8_t*)(uintptr_t)batch_mapping;
         volatile const uint8_t* second = first + USER_PAGE_SIZE;
         batch_bytes = first[0] == 'M' && first[1] == '0'
             && second[0] == 'M' && second[1] == '1';
     }
-    NevaStatus batch_refill_unmap = batch_refill
-            >= (int64_t)USER_MMAP_BASE
+    NevaStatus batch_unmap = batch_mapping >= (int64_t)USER_MMAP_BASE
         ? sys_munmap(
-              (void*)(uintptr_t)batch_refill, 2U * USER_PAGE_SIZE)
+              (void*)(uintptr_t)batch_mapping, 2U * USER_PAGE_SIZE)
         : NEVA_STATUS_BAD_HANDLE;
     int valid = status == NEVA_STATUS_OK && opened.status == NEVA_STATUS_OK
             && vmo.status == NEVA_STATUS_OK && before_query == NEVA_STATUS_OK
@@ -781,14 +756,17 @@ static int test_shared_dirty(uint32_t namespace_handle) {
             && expired_sync == NEVA_STATUS_TIMED_OUT
             && invalid_flags == NEVA_STATUS_INVALID_ARGUMENT
             && invalid_deadline == NEVA_STATUS_INVALID_ARGUMENT
+            && invalid_async_invalidate == NEVA_STATUS_INVALID_ARGUMENT
             && joined_sync == NEVA_STATUS_OK
             && clean_query == NEVA_STATUS_OK
-            && clean.dirty_pages == 0 && unmapped == NEVA_STATUS_OK
-            && clean_invalidate == NEVA_STATUS_OK
+            && clean.dirty_pages == 0 && clean.resident_pages == 0
             && refilled >= (int64_t)USER_MMAP_BASE
             && refilled < (int64_t)USER_MMAP_TOP && persisted
             && clean_noop == NEVA_STATUS_OK
             && failed_sync == NEVA_STATUS_IO
+            && failed_query == NEVA_STATUS_OK
+            && failed_state.dirty_pages == 1
+            && failed_state.resident_pages == 1
             && observed_error == NEVA_STATUS_IO
             && retry_async == NEVA_STATUS_OK
             && retry_query == NEVA_STATUS_OK
@@ -796,10 +774,7 @@ static int test_shared_dirty(uint32_t namespace_handle) {
             && successful_sync == NEVA_STATUS_OK
             && synchronized_query == NEVA_STATUS_OK
             && synchronized.dirty_pages == 0
-            && refill_unmapped == NEVA_STATUS_OK
-            && synchronized_invalidate == NEVA_STATUS_OK
-            && synchronized_refill >= (int64_t)USER_MMAP_BASE
-            && synchronized_refill < (int64_t)USER_MMAP_TOP
+            && synchronized.resident_pages == 0
             && synchronized_bytes
             && synchronized_unmap == NEVA_STATUS_OK
             && resized == NEVA_STATUS_OK
@@ -815,12 +790,10 @@ static int test_shared_dirty(uint32_t namespace_handle) {
             && batch_sync == NEVA_STATUS_OK
             && batch_clean_query == NEVA_STATUS_OK
             && batch_clean.dirty_pages == 0
+            && batch_clean.resident_pages == 0
             && batch_clean_noop == NEVA_STATUS_OK
             && batch_unmap == NEVA_STATUS_OK
-            && batch_invalidate == NEVA_STATUS_OK
-            && batch_refill >= (int64_t)USER_MMAP_BASE
-            && batch_refill < (int64_t)USER_MMAP_TOP - USER_PAGE_SIZE
-            && batch_bytes && batch_refill_unmap == NEVA_STATUS_OK;
+            && batch_bytes;
     if (!valid) {
         neva_print("C6_SHARED_DIRTY_DIAG: expired=");
         neva_print_int((uint64_t)(int64_t)expired_sync);
@@ -1023,6 +996,7 @@ void main(void) {
     neva_println("C6_ASYNC_WRITEBACK: durable refill/clean PASS");
     neva_println("C6_SYNC_WRITEBACK: deadline/error/durable refill PASS");
     neva_println("C6_BATCH_WRITEBACK: two-page atomic admission/refill PASS");
+    neva_println("C6_SYNC_INVALIDATE: clean eviction/refault PASS");
     if (test_system_ro_namespace() < 0) {
         neva_println("B6_SYSTEM_RO_NAMESPACE: FAIL");
         sys_exit(1);

@@ -2009,10 +2009,6 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 break;
             }
             uint32_t flags = (uint32_t)frame->x[2];
-            if ((flags & NEVA_MSYNC_INVALIDATE) != 0) {
-                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
-                break;
-            }
             NevaThread* current = scheduler_current_thread();
             NevaStatus status;
             int blocked = 0;
