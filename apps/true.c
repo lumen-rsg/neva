@@ -21,5 +21,16 @@ __asm__(
 );
 
 void main(void) {
-    sys_exit(0);
+    uint64_t low;
+    uint64_t high;
+    uint64_t fpcr;
+    uint64_t fpsr;
+    __asm__ volatile(
+        "umov %0, v31.d[0]\n"
+        "umov %1, v31.d[1]\n"
+        "mrs %2, fpcr\n"
+        "mrs %3, fpsr\n"
+        : "=r"(low), "=r"(high), "=r"(fpcr), "=r"(fpsr)
+    );
+    sys_exit(low == 0 && high == 0 && fpcr == 0 && fpsr == 0 ? 0 : 125);
 }

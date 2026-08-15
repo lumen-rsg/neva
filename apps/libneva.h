@@ -1141,6 +1141,7 @@ void neva_print_int(uint64_t val);
 typedef void (*sighandler_t)(int sig);
 #define SIG_DFL  ((sighandler_t)0)
 #define SIG_IGN  ((sighandler_t)1)
+#define SIG_ERR  ((sighandler_t)-1)
 
 static inline sighandler_t sys_sigaction(int sig, sighandler_t handler) {
     register uint64_t x0 __asm__("x0") = (uint64_t)sig;

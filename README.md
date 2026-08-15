@@ -174,8 +174,11 @@ meson compile -C build-meson <target>
 ## Development
 
 Neva is compiled with `-Wall -Wextra -Wpedantic -Werror`. Kernel and userspace
-code must remain freestanding, avoid floating-point instructions, and preserve
-the capability and EL1/EL0 boundaries described by the architecture contracts.
+code must remain freestanding and preserve the capability and EL1/EL0 boundaries
+described by the architecture contracts. Kernel C remains restricted to general
+registers. EL0 applications may use Armv8-A floating-point and Advanced SIMD;
+Neva eagerly preserves Q0-Q31, FPSR, and FPCR across scheduling and signals,
+inherits that state across `fork`, and starts replacement images with clean state.
 
 See [`AGENTS.md`](AGENTS.md) for the project conventions, object implementation
 pattern, memory rules, syscall ABI, and build-system guidance.

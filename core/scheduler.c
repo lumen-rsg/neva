@@ -1444,52 +1444,6 @@ int scheduler_resume_thread(uint32_t pid) {
     return result;
 }
 
-static void fp_state_save(NevaThread* thread) {
-    uint64_t* fp = thread->fp_regs;
-    __asm__ volatile(
-        "stp q0, q1, [%0, #0]\n"
-        "stp q2, q3, [%0, #32]\n"
-        "stp q4, q5, [%0, #64]\n"
-        "stp q6, q7, [%0, #96]\n"
-        "stp q8, q9, [%0, #128]\n"
-        "stp q10, q11, [%0, #160]\n"
-        "stp q12, q13, [%0, #192]\n"
-        "stp q14, q15, [%0, #224]\n"
-        "stp q16, q17, [%0, #256]\n"
-        "stp q18, q19, [%0, #288]\n"
-        "stp q20, q21, [%0, #320]\n"
-        "stp q22, q23, [%0, #352]\n"
-        "stp q24, q25, [%0, #384]\n"
-        "stp q26, q27, [%0, #416]\n"
-        "stp q28, q29, [%0, #448]\n"
-        "stp q30, q31, [%0, #480]\n"
-        : : "r"(fp) : "memory"
-    );
-}
-
-static void fp_state_restore(const NevaThread* thread) {
-    const uint64_t* fp = thread->fp_regs;
-    __asm__ volatile(
-        "ldp q0, q1, [%0, #0]\n"
-        "ldp q2, q3, [%0, #32]\n"
-        "ldp q4, q5, [%0, #64]\n"
-        "ldp q6, q7, [%0, #96]\n"
-        "ldp q8, q9, [%0, #128]\n"
-        "ldp q10, q11, [%0, #160]\n"
-        "ldp q12, q13, [%0, #192]\n"
-        "ldp q14, q15, [%0, #224]\n"
-        "ldp q16, q17, [%0, #256]\n"
-        "ldp q18, q19, [%0, #288]\n"
-        "ldp q20, q21, [%0, #320]\n"
-        "ldp q22, q23, [%0, #352]\n"
-        "ldp q24, q25, [%0, #384]\n"
-        "ldp q26, q27, [%0, #416]\n"
-        "ldp q28, q29, [%0, #448]\n"
-        "ldp q30, q31, [%0, #480]\n"
-        : : "r"(fp) : "memory"
-    );
-}
-
 // This is called by the Trap Handler and IRQ Handler!
 uint64_t scheduler_switch(uint64_t current_sp) {
     scheduler_reap_deferred();
@@ -1525,7 +1479,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
             previous->running_cpu = THREAD_CPU_NONE;
         }
 
-        fp_state_save(previous);
+        fp_context_save(&previous->fp_state);
     }
 
     // Find the highest-priority alive thread (round-robin)
@@ -1561,7 +1515,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     // Switch TTBR0 if the new thread has its own address space
     switch_ttbr0(cl->current_thread->address_space);
 
-    fp_state_restore(cl->current_thread);
+    fp_context_restore(&cl->current_thread->fp_state);
 
     spinlock_release(&g_sched_lock);
     ipc_rendezvous_release();
@@ -1601,7 +1555,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         cl->current_thread->state = THREAD_RUNNING;
         cl->current_thread->running_cpu = cl->cpu_id;
         switch_ttbr0(cl->current_thread->address_space);
-        fp_state_restore(cl->current_thread);
+        fp_context_restore(&cl->current_thread->fp_state);
         target_sp = cl->current_thread->kernel_sp;
     } else {
         cl->current_thread = NULL;
@@ -1651,7 +1605,7 @@ void scheduler_start(void) {
 
         // Switch TTBR0 if the first thread has its own address space
         switch_ttbr0(cl->current_thread->address_space);
-        fp_state_restore(cl->current_thread);
+        fp_context_restore(&cl->current_thread->fp_state);
 
         spinlock_release(&g_sched_lock);
         // NOTE: do NOT restore IRQs here. Keep DAIF.I set so the timer
@@ -1697,7 +1651,7 @@ void scheduler_idle(void) {
                 cl->current_thread->running_cpu = cl->cpu_id;
 
                 switch_ttbr0(cl->current_thread->address_space);
-                fp_state_restore(cl->current_thread);
+                fp_context_restore(&cl->current_thread->fp_state);
                 uint64_t target_sp = cl->current_thread->kernel_sp;
                 spinlock_release(&g_sched_lock);
 

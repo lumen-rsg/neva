@@ -9,6 +9,7 @@ _start:
     mrs     x0, cpacr_el1
     orr     x0, x0, #(3 << 20)
     msr     cpacr_el1, x0
+    isb
     /* 2. Set up stack pointer */
     ldr     x0, =_stack_top
     mov     sp, x0

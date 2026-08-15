@@ -39,6 +39,13 @@ This distinction is intentional:
 layout or the use of vtables. Moving code between folders without moving it to an
 isolated address space does not satisfy the target model.
 
+Architecture-specific context management includes eager Armv8-A FP/Advanced
+SIMD switching. Each thread owns Q0-Q31, FPSR, and FPCR state; `fork` snapshots
+the live parent state, caught signals restore the interrupted state at
+`sigreturn`, and `exec` publishes a zeroed state with the replacement image.
+Kernel C remains compiled with `-mgeneral-regs-only`, while EL0 applications may
+use the hardware floating-point and vector instruction set.
+
 ## Boundary rule
 
 New EL1 functionality must pass both tests:

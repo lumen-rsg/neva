@@ -76,6 +76,7 @@ kernel_sources = files(
     'core/ipc_endpoint.c',
     'adapters/arm64_pl011_uart.c',
     'adapters/arm64_fault_access.c',
+    'adapters/arm64_fp_context.c',
     'core/scheduler.c',
     'core/timekeeping.c',
     'core/lib.c',

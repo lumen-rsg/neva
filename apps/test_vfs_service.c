@@ -1,9 +1,99 @@
 #include "libneva.h"
 
 static volatile uint32_t g_pager_sigbus_count;
+static volatile int g_fp_signal_received;
+
+#define FPCR_PARENT (1UL << 22)
+#define FPCR_HANDLER (2UL << 22)
+#define FPSR_PARENT (1UL << 4)
+#define FPSR_HANDLER (1UL << 3)
+#define FP_PARENT_LOW 0x1122334455667788ULL
+#define FP_PARENT_HIGH 0x99AABBCCDDEEFF00ULL
+#define FP_CHILD_LOW 0x0F1E2D3C4B5A6978ULL
+#define FP_CHILD_HIGH 0x8796A5B4C3D2E1F0ULL
 
 static void pager_sigbus_handler(int signal) {
     if (signal == SIGBUS) g_pager_sigbus_count++;
+}
+
+static inline void fp_write_state(uint64_t low, uint64_t high,
+                                  uint64_t fpcr, uint64_t fpsr) {
+    __asm__ volatile(
+        "ins v31.d[0], %0\n"
+        "ins v31.d[1], %1\n"
+        "msr fpcr, %2\n"
+        "msr fpsr, %3\n"
+        :
+        : "r"(low), "r"(high), "r"(fpcr), "r"(fpsr)
+        : "memory", "v31"
+    );
+}
+
+static inline int fp_state_matches(uint64_t expected_low,
+                                   uint64_t expected_high,
+                                   uint64_t expected_fpcr,
+                                   uint64_t expected_fpsr) {
+    uint64_t low;
+    uint64_t high;
+    uint64_t fpcr;
+    uint64_t fpsr;
+    __asm__ volatile(
+        "umov %0, v31.d[0]\n"
+        "umov %1, v31.d[1]\n"
+        "mrs %2, fpcr\n"
+        "mrs %3, fpsr\n"
+        : "=r"(low), "=r"(high), "=r"(fpcr), "=r"(fpsr)
+    );
+    return low == expected_low && high == expected_high
+        && fpcr == expected_fpcr && fpsr == expected_fpsr;
+}
+
+static void fp_signal_handler(int signal) {
+    g_fp_signal_received = signal;
+    fp_write_state(FP_CHILD_LOW, FP_CHILD_HIGH, FPCR_HANDLER, FPSR_HANDLER);
+}
+
+static int test_fp_context(void) {
+    volatile double left = 1.5;
+    volatile double right = 2.25;
+    volatile double result = left * right + 0.625;
+    if (result != 4.0) return -1;
+
+    fp_write_state(FP_PARENT_LOW, FP_PARENT_HIGH, FPCR_PARENT, FPSR_PARENT);
+    if (sys_sigaction(SIGUSR1, fp_signal_handler) == SIG_ERR
+        || sys_kill(sys_getpid(), SIGUSR1) != 0
+        || g_fp_signal_received != SIGUSR1
+        || !fp_state_matches(FP_PARENT_LOW, FP_PARENT_HIGH,
+                             FPCR_PARENT, FPSR_PARENT)) {
+        return -1;
+    }
+
+    int64_t child = sys_fork();
+    if (child == 0) {
+        if (!fp_state_matches(FP_PARENT_LOW, FP_PARENT_HIGH,
+                              FPCR_PARENT, FPSR_PARENT)) {
+            sys_exit(2);
+        }
+        fp_write_state(FP_CHILD_LOW, FP_CHILD_HIGH, FPCR_HANDLER, FPSR_HANDLER);
+        for (int iteration = 0; iteration < 128; iteration++) {
+            sys_yield();
+            if (!fp_state_matches(FP_CHILD_LOW, FP_CHILD_HIGH,
+                                  FPCR_HANDLER, FPSR_HANDLER)) {
+                sys_exit(3);
+            }
+        }
+        sys_exit(0);
+    }
+    if (child < 0) return -1;
+
+    for (int iteration = 0; iteration < 128; iteration++) {
+        sys_yield();
+        if (!fp_state_matches(FP_PARENT_LOW, FP_PARENT_HIGH,
+                              FPCR_PARENT, FPSR_PARENT)) {
+            return -1;
+        }
+    }
+    return sys_wait((uint32_t)child) == 0 ? 0 : -1;
 }
 
 #include "filesystem_service.h"
@@ -506,6 +596,8 @@ static int test_pager(uint32_t namespace_handle) {
         : (NevaServiceResult){ .status = NEVA_STATUS_BAD_HANDLE };
     int64_t child = exec_image.handle ? sys_fork() : -1;
     if (child == 0) {
+        fp_write_state(FP_CHILD_LOW, FP_CHILD_HIGH,
+                       FPCR_HANDLER, FPSR_HANDLER);
         if (neva_prepare_exec_vmo(exec_image.handle) < 0) sys_exit(127);
         sys_exec_handle(exec_image.handle, NULL, 0);
         sys_exit(127);
@@ -1177,6 +1269,12 @@ static int test_unit_boundaries(void) {
 }
 
 void main(void) {
+    if (test_fp_context() < 0) {
+        neva_println("FP_CONTEXT_TEST: FAIL");
+        sys_exit(1);
+    }
+    neva_println("FP_CONTEXT_TEST: PASS");
+
     NevaStartupHandleV1 record;
     uint32_t namespace_handle = neva_startup_find("namespace", &record)
             == NEVA_STATUS_OK ? record.handle : 0;
@@ -1222,6 +1320,7 @@ void main(void) {
         "C6_PAGER_VMO: supply/cache/invalidate/truncate/refill/lifecycle PASS");
     neva_println("C6_EXEC_FAULT: instruction fetch/resume PASS");
     neva_println("C9_PAGER_EXEC: PagerFile VMO to SYS_EXEC PASS");
+    neva_println("FP_EXEC_TEST: clean replacement state PASS");
     if (test_unit_boundaries() < 0) {
         neva_println("B6_UNIT_BOUNDARIES: FAIL");
         sys_exit(1);

@@ -778,6 +778,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             for (size_t i = 0; i < sizeof(TrapFrame); i++) {
                 dst[i] = src[i];
             }
+            current->fp_state = current->signals.saved_fp_state;
+            fp_context_restore(&current->fp_state);
             current->signals.in_signal = 0;
             break;
         }
@@ -873,6 +875,12 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 const uint8_t* src = (const uint8_t*)frame;
                 for (size_t i = 0; i < sizeof(TrapFrame); i++) dst[i] = src[i];
                 child_frame->x[0] = 0;  // Child returns 0 from fork()
+
+                // The live register bank is newer than the parent's saved
+                // scheduler image while the parent is executing this syscall.
+                // Snapshot it at the fork point before cloning child state.
+                fp_context_save(&parent->fp_state);
+                child->fp_state = parent->fp_state;
 
                 // Initialize child thread struct
                 object_init(&child->base, NULL);
@@ -1128,10 +1136,12 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     current->shm_mappings[i].page_count = 0;
                 }
 
-                // A replacement image must not inherit register contents from
-                // the old program through the lazy FP/NEON state buffer.
-                for (size_t i = 0; i < 64; i++) current->fp_regs[i] = 0;
-                current->fp_used = 0;
+                // A replacement image starts with a clean architectural FP
+                // environment. Clear the live bank as well as the scheduler
+                // image because this exec path may return without switching.
+                uint8_t* fp_state = (uint8_t*)&current->fp_state;
+                for (size_t i = 0; i < sizeof(NevaFpState); i++) fp_state[i] = 0;
+                fp_context_restore(&current->fp_state);
 
                 // Forge new TrapFrame on current kernel stack
                 uint8_t* fp = (uint8_t*)frame;

@@ -30,3 +30,4 @@ typedef void (*sighandler_t)(int sig);
 // Special handler values
 #define SIG_DFL  ((sighandler_t)0)   // Default action (terminate)
 #define SIG_IGN  ((sighandler_t)1)   // Ignore signal
+#define SIG_ERR  ((sighandler_t)-1)  // Failed handler operation

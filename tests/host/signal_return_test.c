@@ -9,6 +9,18 @@ static jmp_buf g_fatal_return;
 static int g_fatal_exit_code;
 static int g_safe_points;
 
+void fp_context_save(NevaFpState* state) {
+    *state = (NevaFpState){
+        .registers = { 0xF00DFACE },
+        .fpsr = 0x10,
+        .fpcr = 0x400000,
+    };
+}
+
+void fp_context_restore(const NevaFpState* state) {
+    (void)state;
+}
+
 NevaThread* scheduler_current_thread(void) {
     return g_current_thread;
 }
@@ -72,6 +84,10 @@ int main(void) {
                      && thread.signals.synchronous == 0
                      && thread.signals.in_signal
                      && thread.signals.saved_frame.x[0] == 0x1234
+                     && thread.signals.saved_fp_state.registers[0]
+                            == 0xF00DFACE
+                     && thread.signals.saved_fp_state.fpsr == 0x10
+                     && thread.signals.saved_fp_state.fpcr == 0x400000
                      && thread.signals.saved_frame.elr_el1 == 0x4004,
                      "handled pager failure skips the fault after sigreturn");
 

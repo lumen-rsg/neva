@@ -2,7 +2,6 @@ app_c_args = [
     '-march=armv8-a',
     '-ffreestanding',
     '-nostdlib',
-    '-mgeneral-regs-only',
     '-O2',
     '-Wall',
     '-std=c2x',

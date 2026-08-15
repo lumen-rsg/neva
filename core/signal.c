@@ -51,6 +51,7 @@ uint64_t signal_deliver(TrapFrame* frame, int sig, NevaThread* t) {
     for (size_t i = 0; i < sizeof(TrapFrame); i++) {
         dst[i] = src[i];
     }
+    fp_context_save(&t->signals.saved_fp_state);
 
     t->signals.in_signal = 1;
     t->signals.pending &= ~(1U << sig);

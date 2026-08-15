@@ -2,6 +2,7 @@
 #include "mmu.h"
 #include "object.h"
 #include "handle.h"
+#include "fp_context.h"
 #include "job_control.h"
 #include "signal.h"
 #include "shm.h"
@@ -44,6 +45,7 @@ typedef struct {
     uint32_t     blocked;            // Bitmask of blocked signals
     uint32_t     synchronous;        // Pending faults tied to the saved EL0 frame
     TrapFrame    saved_frame;        // Saved frame for sigreturn
+    NevaFpState  saved_fp_state;     // Interrupted FP/SIMD state for sigreturn
     int          in_signal;          // 1 = currently in signal handler
 } SignalState;
 
@@ -161,9 +163,8 @@ typedef struct NevaThread {
     // Signal handling
     SignalState signals;         // Signal state (handlers, pending, saved frame)
 
-    // FP/NEON register state (32 × 128-bit = 512 bytes)
-    uint64_t fp_regs[64];        // Q0-Q31 saved here (2 × uint64_t per Q register)
-    uint8_t  fp_used;            // 1 = this thread has used FP registers
+    // Eagerly switched FP/Advanced SIMD registers plus FPCR and FPSR.
+    NevaFpState fp_state;
 
     // Shared memory mapping tracking
     ShmMapping shm_mappings[SHM_MAX_MAPPINGS]; // Active SHM mappings
