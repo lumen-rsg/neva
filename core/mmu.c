@@ -7,6 +7,7 @@
 //
 
 #include "mmu.h"
+#include "asid.h"
 #include "vm.h"
 #include "pmm.h"
 #include "debug.h"
@@ -61,28 +62,6 @@
 // ============================================================================
 
 static AddressSpace kernel_as = { 0 };
-static SpinLock g_asid_lock;
-static uint16_t next_asid = 1;
-static uint32_t asid_generation = 1;
-
-static void ensure_current_asid(AddressSpace* as) {
-    if (!as || as == &kernel_as) return;
-    uint64_t irq_state = spinlock_acquire_irqsave(&g_asid_lock);
-    if (as->asid_generation != asid_generation) {
-        if (next_asid == 0 || next_asid > UINT8_MAX) {
-            // TCR_EL1.AS=0 selects the architectural 8-bit ASID space. Flush
-            // globally before reusing any tag and advance the software epoch.
-            mmu_tlb_invalidate_all();
-            asid_generation++;
-            if (asid_generation == 0) asid_generation = 1;
-            next_asid = 1;
-        }
-        as->asid = next_asid++;
-        as->asid_generation = asid_generation;
-    }
-    spinlock_release(&g_asid_lock);
-    spinlock_irq_restore(irq_state);
-}
 
 static int enable_pan_if_supported(void) {
     uint64_t mmfr1;
@@ -615,18 +594,17 @@ AddressSpace* mmu_create_address_space(void) {
     vm_address_state_init(&as->vm);
 
     as->pgd = alloc_table();
-    if (!as->pgd) {
+    if (!as->pgd || asid_allocate(as) != NEVA_STATUS_OK) {
         extern void kfree(void* ptr);
+        if (as->pgd) pmm_free_page((uintptr_t)as->pgd);
         (void)vm_address_begin_destroy(&as->vm);
         (void)vm_address_finish_destroy(&as->vm);
         kfree(as);
         return NULL;
     }
 
-    as->asid = 0;
     as->user_base = 0;
     as->user_size = 0;
-    as->asid_generation = 0;
 
     return as;
 }
@@ -729,6 +707,13 @@ NevaStatus mmu_destroy_address_space(AddressSpace* as) {
     if (!as || as == &kernel_as) return NEVA_STATUS_INVALID_ARGUMENT;
     NevaStatus status = vm_address_begin_destroy(&as->vm);
     if (status != NEVA_STATUS_OK) return status;
+
+    // A tag cannot be recycled while installed remotely, even if a caller
+    // violates the scheduler's detach-before-destroy contract.
+    if (as->asid != 0) {
+        status = asid_retire(as);
+        if (status != NEVA_STATUS_OK) return status;
+    }
 
     // Destruction exclusion must precede both data-frame and page-table reuse.
     mmu_destroy_user_mapping(as);
@@ -1048,26 +1033,20 @@ void mmu_tlb_invalidate_page(AddressSpace* as, uintptr_t vaddr) {
         return;
     }
 
-    uint64_t irq_state = spinlock_acquire_irqsave(&g_asid_lock);
-    if (as->asid != 0 && as->asid_generation == asid_generation) {
-        uint64_t val = ((as->asid & UINT8_MAX) << 48)
-            | ((vaddr >> MMU_PAGE_SHIFT) & 0xFFFFFFFFFFFFULL);
+    (void)asid_invalidate_page(as, vaddr);
+}
+
+void asid_arch_invalidate(uint16_t tag, uintptr_t address, int whole_space) {
+    uint64_t val = (uint64_t)tag << 48;
+    if (!whole_space) {
+        val |= (address >> MMU_PAGE_SHIFT) & 0xFFFFFFFFFFFFULL;
         __asm__ volatile(
             "dsb ishst\n"
             "tlbi vae1is, %0\n"
             "dsb ish\n"
             "isb\n"
             : : "r"(val) : "memory");
-    }
-    spinlock_release(&g_asid_lock);
-    spinlock_irq_restore(irq_state);
-}
-
-void mmu_tlb_invalidate_address_space(AddressSpace* as) {
-    if (!as || as == &kernel_as) return;
-    uint64_t irq_state = spinlock_acquire_irqsave(&g_asid_lock);
-    if (as->asid != 0 && as->asid_generation == asid_generation) {
-        uint64_t val = (as->asid & UINT8_MAX) << 48;
+    } else {
         __asm__ volatile(
             "dsb ishst\n"
             "tlbi aside1is, %0\n"
@@ -1075,8 +1054,10 @@ void mmu_tlb_invalidate_address_space(AddressSpace* as) {
             "isb\n"
             : : "r"(val) : "memory");
     }
-    spinlock_release(&g_asid_lock);
-    spinlock_irq_restore(irq_state);
+}
+
+void mmu_tlb_invalidate_address_space(AddressSpace* as) {
+    if (as && as != &kernel_as) (void)asid_invalidate_space(as);
 }
 
 // ============================================================================
@@ -1169,8 +1150,15 @@ AddressSpace* mmu_kernel_address_space(void) {
 
 void mmu_activate_address_space(AddressSpace* as) {
     if (!as) as = &kernel_as;
-    ensure_current_asid(as);
-    uint64_t ttbr0 = ((as->asid & UINT8_MAX) << 48) | (uintptr_t)as->pgd;
+    CpuLocal* cpu = cpulocal_get();
+    if (!cpu || asid_activate(as, cpu->cpu_id) != NEVA_STATUS_OK) {
+        panic_now("invalid-asid-activation");
+    }
+}
+
+void asid_arch_activate(uint32_t cpu, uint16_t tag, uint64_t* pgd) {
+    (void)cpu;
+    uint64_t ttbr0 = ((uint64_t)tag << 48) | (uintptr_t)pgd;
     __asm__ volatile(
         "dsb ish\n"
         "msr ttbr0_el1, %0\n"
@@ -1184,10 +1172,8 @@ void mmu_activate_address_space(AddressSpace* as) {
 // ============================================================================
 
 void mmu_init(uintptr_t ram_base, size_t ram_size) {
-    spinlock_init(&g_asid_lock);
+    asid_pool_init(&kernel_as);
     vm_area_pool_init();
-    next_asid = 1;
-    asid_generation = 1;
     // Allocate the kernel PGD
     kernel_as.pgd = alloc_table();
     if (!kernel_as.pgd) {
@@ -1198,7 +1184,6 @@ void mmu_init(uintptr_t ram_base, size_t ram_size) {
     kernel_as.asid = 0;
     kernel_as.user_base = 0;
     kernel_as.user_size = 0;
-    kernel_as.asid_generation = asid_generation;
     vm_address_state_init(&kernel_as.vm);
 
     // Map RAM writable and execute-never first, then grant execute only to text.

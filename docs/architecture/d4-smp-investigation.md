@@ -162,3 +162,14 @@ and logs. This adds repeated runtime evidence for the retry change, but not
 deterministic coverage of every admission interleaving or fault-time attribution
 of the historical fork-epilogue abort. The investigation above records the
 earlier diagnostic state. Next is ASID lifetime safety; D4 remains open.
+
+
+## ASID lifetime follow-up, 2026-09-13
+
+The [ASID lifetime correction](d4-asid-lifetime.md) replaces generation rollover
+with unique tags retained until every CPU detaches and broadcast invalidation
+completes. Native ownership/TLB-model regression, normal and allocation-failure
+1/4/8-CPU matrices, and the final rootfs 1/4/8/8/8/8 matrix pass. The rootfs runs
+include 272 transient child lifetimes beside long-lived private address spaces.
+The linked record retains earlier fixture failures, exact artifact identities,
+and the QEMU-only evidence boundary. Broader D4 job/trap conformance is next.

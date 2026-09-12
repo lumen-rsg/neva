@@ -7,6 +7,17 @@ host_test_args = [
 host_include_dirs = include_directories('../../ports', '../../core')
 thread_dependency = dependency('threads', native: true)
 
+asid_test = executable(
+    'asid_test',
+    files('../../core/asid.c', '../../core/spinlock.c', 'asid_test.c'),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST', '-UNDEBUG'],
+    include_directories: host_include_dirs,
+    dependencies: thread_dependency,
+    install: false,
+)
+test('asid-lifetime', asid_test, suite: 'host')
+
 process_exit_notification_test = executable(
     'process_exit_notification_test',
     files('process_exit_notification_test.c'),

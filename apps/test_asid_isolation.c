@@ -1,5 +1,5 @@
 //
-// Reuse one virtual address across enough fork lifetimes to roll the ASID epoch.
+// Reuse one virtual address across enough fork lifetimes to recycle ASID tags.
 // Parent and child continuously verify that their private physical pages never
 // observe the peer's pattern while the scheduler migrates them across CPUs.
 //

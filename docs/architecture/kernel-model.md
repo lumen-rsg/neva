@@ -113,6 +113,12 @@ processing and bounded PTYs; `sessiond` and the shell own foreground policy.
 The expanded supervised graph is bounded at 48 threads and 128 process-local
 handle slots. These are compile-time limits, not dynamically growing tables.
 
+User address spaces retain unique ASIDs for their entire lifetime. The bounded
+255-tag pool fails allocation when exhausted; it does not reuse a live owner's
+tag. Retirement requires drained VM pins, no installed CPU reference and a
+completed broadcast invalidation before reuse. This isolation mechanism is
+documented in [D4 ASID lifetime](d4-asid-lifetime.md).
+
 ## Performance policy
 
 D4's anonymous byte stream protects a bounded IPC ring and separate directional

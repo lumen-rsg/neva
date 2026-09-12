@@ -348,11 +348,20 @@ single PTE constructor. They never assemble arbitrary user leaf flags.
 Normal address-space invalidation uses inner-shareable, ASID-qualified
 operations. A single-page invalidation uses `VAE1IS` with both the target ASID
 and virtual page number; a whole-address-space invalidation uses `ASIDE1IS`.
-`VAAE1IS` and `VMALLE1IS` are reserved for explicit all-ASID or generation-rollover
+`VAAE1IS` and `VMALLE1IS` are reserved for explicit all-ASID or bootstrap
 paths. The helpers include the required store barrier, TLBI, completion barrier,
 and instruction synchronization. Output-address or memory-type replacement uses
 Arm break-before-make. Address-space destruction completes shootdown on all
 participating CPUs before page-table or data frames become reusable.
+
+Each user address space owns a unique eight-bit ASID from allocation through
+retirement, including unpublished fork/exec candidates. Tag zero is reserved for
+the kernel. Pool exhaustion fails address-space creation; live tags are never
+reassigned through an epoch rollover. One IRQ-safe lock serializes tag ownership,
+TTBR0 installation, per-CPU active-space publication, invalidation and retirement.
+After VM pins drain, retirement rejects any installed CPU reference and completes
+an inner-shareable ASID shootdown before returning the tag to the pool. See
+[D4 ASID lifetime](d4-asid-lifetime.md) for the protocol and evidence boundary.
 
 Kernel-only access permissions are not a substitute for `PTE_UXN`; Arm defines
 data access (`AP`) and EL0 execution (`UXN`) as separate descriptor attributes in

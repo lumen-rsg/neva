@@ -89,6 +89,7 @@ kernel_sources = files(
     'adapters/arm64_psci.c',
     'core/pmm.c',
     'core/mmu.c',
+    'core/asid.c',
     'core/vm.c',
     'core/vm_quota.c',
     'core/vm_failure.c',

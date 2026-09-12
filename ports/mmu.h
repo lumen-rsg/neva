@@ -126,10 +126,9 @@ _Static_assert((PTE_USER_PRIVATE_RW & PTE_NG) != 0
 
 typedef struct AddressSpace {
     uint64_t* pgd;          // Root page table (PGD) — 512 entries
-    uint64_t  asid;         // Address Space ID for TLB tagging
+    uint64_t  asid;         // Lifetime-owned TLB tag; zero only for kernel/retired spaces
     uintptr_t user_base;    // Start of user-mapped region
     size_t    user_size;    // Size of user-mapped region
-    uint32_t  asid_generation;
     VmAddressState vm;        // Bounded VMA map, lock, and lifetime pin
 } AddressSpace;
 
@@ -141,12 +140,14 @@ typedef struct AddressSpace {
 // ram_base/ram_size: the physical RAM range to identity-map.
 void mmu_init(uintptr_t ram_base, size_t ram_size);
 
-// Create a new empty address space (allocates a PGD)
+// Create a new empty address space with a PGD and a lifetime-owned 8-bit ASID.
+// NULL also reports exhaustion of the 255 user tags; live tags are never stolen.
 AddressSpace* mmu_create_address_space(void);
 
 // Close an address space to new pins, destroy all user mappings and page tables,
-// and release its VMA state. BUSY leaves the closed address space allocated so
-// the caller can retry after outstanding pins drain.
+// and release its VMA state/tag. Callers must first detach the space from every
+// CPU and exclude future activation. BUSY preserves the closed space and tag
+// while VM pins or an installed TTBR0 reference remain.
 NevaStatus mmu_destroy_address_space(AddressSpace* as);
 
 // Clear all EL0 mappings, release private frames, and free unshared page tables.

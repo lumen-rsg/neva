@@ -173,7 +173,7 @@ TESTS = [
     # Phase 2/9: address space isolation
     ('test_isolation', [b'ISOLATION_TEST: PASS'], 'isolation_test'),
 
-    # C0: same-VA private mappings survive migration and an ASID epoch rollover.
+    # C0: same-VA private mappings survive migration and lifetime-safe ASID reuse.
     ('test_asid_isolation', ASID_ISOLATION_EXPECTED, 'asid_isolation'),
 
     # C1: anonymous-private mmap ABI, placement, zero-fill, fork isolation,
@@ -250,7 +250,7 @@ TESTS = [
                    b'CLOEXEC_TEST: PASS'],
      'exec_transaction'),
 
-    # P0.4: >256 process lifetimes force ASID rollover while exit, remote
+    # P0.4: >256 process lifetimes force ASID reuse while exit, remote
     # SIGKILL, fault, wait, and orphan cleanup race across active CPUs.
     ('test_lifecycle_stress', [b'LIFECYCLE_STRESS_TEST: PASS'],
      'lifecycle_stress'),
