@@ -8,6 +8,7 @@
 
 #include "libneva.h"
 #include "filesystem_service.h"
+#include "session_control.h"
 
 // ============================================================================
 // String Functions
@@ -559,8 +560,24 @@ NevaStatus neva_tty_set_foreground(uint32_t tty, uint32_t group) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     uint32_t transfer = sys_handle_dup(
-        group, HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_TRANSFER);
+        group, HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_INSPECT
+            | HANDLE_RIGHT_TRANSFER);
     if (!transfer) return NEVA_STATUS_ACCESS_DENIED;
+    // UART foreground changes pass through the session manager so it retains
+    // the exact group authority needed if ttyd restarts. Sessiond itself has
+    // no startup catalog and uses the direct terminal operation below.
+    NevaStartupHandleV1 catalog;
+    NevaServiceResult query = sys_service_call(
+        tty, PTY_SLAVE_RPC_QUERY, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+    if ((int64_t)query.value >= 0 && (query.value & NEVA_TTY_STATE_UART)
+        && neva_startup_find("catalog", &catalog) == NEVA_STATUS_OK) {
+        NevaServiceResult changed = sys_service_call(
+            catalog.handle, SESSION_CONTROL_RPC_SET_FOREGROUND,
+            info.generation, info.session_id, transfer, 0,
+            NEVA_DEADLINE_INFINITE);
+        (void)sys_handle_close(transfer);
+        return changed.status;
+    }
     NevaTtyForegroundV1 request = {
         .magic = NEVA_TTY_CONTROL_MAGIC,
         .version = NEVA_TTY_ABI_VERSION,

@@ -644,8 +644,8 @@ void pmm_frame_share_rollback(uintptr_t paddr, int committed_private) {
     uint16_t claims = valid && page_cow_claim_map[idx] != 0 ? 1U : 0U;
     if (valid && page_ref_map[idx] > claims) {
         uint16_t mappings_after = page_ref_map[idx] - claims - 1U;
-        uint16_t desired_credits = mappings_after > claims
-            ? (uint16_t)(mappings_after - claims - 1U) : 0U;
+        uint16_t desired_credits = mappings_after > 0
+            ? (uint16_t)(mappings_after - 1U) : 0U;
         if (committed_private
             && page_cow_credit_map[idx] > desired_credits) {
             page_cow_credit_map[idx]--;
@@ -671,8 +671,12 @@ int pmm_frame_mapping_release(uintptr_t paddr) {
             result = -1;
         } else {
             uint16_t mappings_after = page_ref_map[idx] - claims - 1U;
-            uint16_t desired_credits = mappings_after > claims
-                ? (uint16_t)(mappings_after - claims - 1U) : 0U;
+            // The claim's extra reference is already excluded above. Its
+            // mapping may be the one being removed by COW publication; do not
+            // subtract it again and steal a remaining mapper's credit. Keep
+            // conservative credit until the outstanding claim finishes.
+            uint16_t desired_credits = mappings_after > 0
+                ? (uint16_t)(mappings_after - 1U) : 0U;
             uint16_t released = page_cow_credit_map[idx] > desired_credits
                 ? (uint16_t)(page_cow_credit_map[idx] - desired_credits) : 0U;
             if (released > committed_pages) {
@@ -744,7 +748,9 @@ void pmm_cow_claim_abort(uintptr_t paddr) {
     if (valid) {
         page_cow_claim_map[idx] = 0;
         page_ref_map[idx]--;
-        if (page_ref_map[idx] > 1) {
+        uint16_t desired_credits = page_ref_map[idx] > 0
+            ? (uint16_t)(page_ref_map[idx] - 1U) : 0U;
+        if (page_cow_credit_map[idx] < desired_credits) {
             page_cow_credit_map[idx]++;
         } else if (committed_pages > 0) {
             committed_pages--;

@@ -22,6 +22,10 @@
 #define NEVA_TTY_IO_MAX 512U
 #define NEVA_TTY_MASTER_LEASE_MS 500U
 
+// OPEN_UART arg0: the session manager retains control and delegates a client
+// remote without direct SET_FOREGROUND rights to its shell and descendants.
+#define NEVA_TTY_OPEN_CLIENT 1U
+
 typedef enum {
     TTY_CONTROLLER_RPC_QUERY = 1,
     TTY_CONTROLLER_RPC_OPEN_UART = 2,
@@ -51,6 +55,9 @@ typedef enum {
     PTY_SLAVE_RPC_SET_FOREGROUND = 8,
     PTY_SLAVE_RPC_HANGUP = 9,
     PTY_SLAVE_RPC_QUERY_STATS = 10,
+    PTY_SLAVE_RPC_GET_FOREGROUND = 11,
+    // Copies the retained owner's generation-stamped ProcessGroup info.
+    PTY_SLAVE_RPC_GET_FOREGROUND_INFO = 12,
 } NevaPtySlaveRpc;
 
 // QUERY_STATS returns two saturating backpressure counters without exposing

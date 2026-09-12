@@ -89,7 +89,7 @@ static void run_allocator_checks(void) {
         (void)value;
         sys_exit(9);
     }
-    if (fault < 0 || sys_wait((uint32_t)fault) != 1
+    if (fault < 0 || sys_wait((uint32_t)fault) != 128 + SIGSEGV
         || mappings[0][0] != 0x5a) {
         fail("DONTFORK mapping");
     }

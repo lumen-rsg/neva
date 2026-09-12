@@ -65,7 +65,7 @@ static void expect_segv_execute(void) {
 static int child_faults(void (*probe)(void)) {
     int64_t child = sys_fork();
     if (child == 0) probe();
-    return child > 0 && sys_wait((uint32_t)child) == 1 ? 0 : -1;
+    return child > 0 && sys_wait((uint32_t)child) == 128 + SIGSEGV ? 0 : -1;
 }
 
 static void probe_guard(void) {

@@ -8,6 +8,9 @@ Applies to: milestone C7 in
 Dependencies: Item C foundation contract v1, Item B capability-native process
 objects, and the Item B8 user-session policy contract
 
+The append-only Silt signal syscalls and wait x4 result extension are specified
+in `docs/architecture/silt-signal-extensions.md`.
+
 ## Decision and boundary
 
 This document freezes the C7 EL1 mechanism and EL0 process-manager contract.
@@ -311,6 +314,13 @@ internally retained JobControl. This fail-closed path prevents reconstruction
 from numeric identities or acquisition over unrelated processes.
 
 ## Locking and teardown
+
+Capability child-wait matching and stop transitions may take the Process lock
+while holding the scheduler lock. The reverse order is forbidden: Process
+state and exit-waiter Events must be signaled after releasing the Process lock.
+The reaper detaches the exit-waiter list under that lock, then notifies and
+releases the retained Events outside it. See the
+[D4 deadlock regression](d4-process-exit-deadlock.md) for captured SMP evidence.
 
 The ordinary mutation lock order is:
 

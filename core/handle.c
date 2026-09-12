@@ -97,6 +97,10 @@ static HandleEntry* process_handle_entry_locked(NevaThread* t,
 
 static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
     switch (type) {
+    case NEVA_OBJECT_BYTE_STREAM_READER:
+        return HANDLE_RIGHT_READ;
+    case NEVA_OBJECT_BYTE_STREAM_WRITER:
+        return HANDLE_RIGHT_WRITE;
     case NEVA_OBJECT_CONSOLE:
     case NEVA_OBJECT_IPC_CONSOLE:
         switch (method) {
@@ -166,6 +170,7 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
                 || method == PROCESS_GROUP_RPC_VALIDATE_SIGNAL_AUTHORITY
                 || method == PROCESS_GROUP_RPC_CONTAINS_PROCESS
                 || method == PROCESS_GROUP_RPC_SIGNAL_IF_MEMBER
+                || method == PROCESS_GROUP_RPC_SIGNAL_IF_MEMBER_UNMASKED
             ? HANDLE_RIGHT_SIGNAL : 0;
     case NEVA_OBJECT_SERVICE_DOMAIN:
         return method == SERVICE_DOMAIN_RPC_QUERY

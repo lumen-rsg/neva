@@ -10,6 +10,7 @@
 // Signal numbers
 #define SIGHUP    1
 #define SIGINT    2
+#define SIGILL    4
 #define SIGBUS    7
 #define SIGKILL   9
 #define SIGSEGV   11

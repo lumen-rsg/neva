@@ -8,6 +8,8 @@
 #include "irq.h"
 #include "gic.h"
 #include "signal.h"
+#include "signal_runtime.h"
+#include "arm64_fault.h"
 #include "cpulocal.h"
 #include "elf.h"
 #include "fb.h"
@@ -26,6 +28,7 @@
 #include "vm_fault.h"
 #include "vm_writeback.h"
 #include "event.h"
+#include "byte_stream.h"
 #include "service_runtime.h"
 #include "device_resource.h"
 #include "vm_object.h"
@@ -48,8 +51,6 @@ static int syscall_service_name_is_named(const char* name) {
 // Forward declarations
 extern void timer_rearm(void);
 extern IConsole* g_console;
-extern int signal_check_pending(NevaThread* t);
-extern uint64_t signal_deliver(TrapFrame* frame, int sig, NevaThread* t);
 extern void* kmalloc(size_t size);
 extern void kfree(void* ptr);
 extern NevaObject* ipc_console_create(uint32_t server_pid);
@@ -738,7 +739,42 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         // Signals: SIGACTION / SIGRETURN / KILL
         // ====================================================================
 
-        case SYS_SIGACTION: { // SIGACTION(sig, handler)
+        case SYS_SIGNAL_MASK: {
+            if (frame->x[0] > 3 || frame->x[1] > UINT32_MAX) {
+                frame->x[0] = UINT64_MAX;
+                break;
+            }
+            frame->x[0] = scheduler_signal_mask(scheduler_current_thread(),
+                (int)frame->x[0], (uint32_t)frame->x[1]);
+            frame->x[1] = scheduler_current_thread()->signals.delivery_epoch;
+            break;
+        }
+        case SYS_SIGNAL_UNWIND: {
+            NevaThread* current = scheduler_current_thread();
+            uint64_t flags = scheduler_signal_state_lock();
+            if (current->signals.in_signal
+                && frame->x[0] >= current->signals.saved_frame.sp_el0
+                && frame->x[0] <= USER_STACK_TOP) {
+                current->signals.in_signal = 0;
+                current->signals.blocked = current->signals.saved_mask;
+            }
+            frame->x[0] = 0;
+            scheduler_signal_state_unlock(flags);
+            break;
+        }
+        case SYS_SIGNAL_SUSPEND: {
+            if (frame->x[0] > UINT32_MAX) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+                break;
+            }
+            if (scheduler_signal_suspend(scheduler_current_thread(),
+                    (uint32_t)frame->x[0], frame)) {
+                return scheduler_switch((uint64_t)frame);
+            }
+            break;
+        }
+        case SYS_SIGNAL_ACTION:
+        case SYS_SIGACTION: { // Extended action supports query-only and an action mask.
             NevaThread* current = scheduler_current_thread();
             int sig = (int)frame->x[0];
             sighandler_t new_handler = (sighandler_t)frame->x[1];
@@ -747,29 +783,34 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
-            if (sig == SIGKILL || sig == SIGSTOP) {
+            int update = syscall_nr == SYS_SIGACTION || frame->x[3] != 0;
+            if ((update && (sig == SIGKILL || sig == SIGSTOP))
+                || (syscall_nr == SYS_SIGNAL_ACTION
+                    && (frame->x[2] > UINT32_MAX || frame->x[3] > 1))) {
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
             uintptr_t handler_address = (uintptr_t)new_handler;
-            if (new_handler != SIG_DFL && new_handler != SIG_IGN
-                && ((handler_address & 3U) != 0
-                    || !mmu_user_executable(current->address_space,
-                                            handler_address))) {
+            if (update && new_handler != SIG_DFL && new_handler != SIG_IGN
+                && (!current->address_space || (handler_address & 3U) != 0
+                    || !vm_address_executable(&current->address_space->vm,
+                                              handler_address))) {
                 frame->x[0] = (uint64_t)-1;
                 break;
             }
 
-            sighandler_t old = current->signals.handlers[sig];
-            current->signals.handlers[sig] = new_handler;
-            frame->x[0] = (uint64_t)old;
+            scheduler_signal_action(current, sig, new_handler,
+                syscall_nr == SYS_SIGNAL_ACTION ? (uint32_t)frame->x[2] : 0,
+                update, frame);
             break;
         }
 
         case SYS_SIGRETURN: { // SIGRETURN — restore saved frame
             NevaThread* current = scheduler_current_thread();
+            uint64_t signal_flags = scheduler_signal_state_lock();
             if (!current->signals.in_signal) {
                 frame->x[0] = (uint64_t)-1;
+                scheduler_signal_state_unlock(signal_flags);
                 break;
             }
             // Restore saved frame
@@ -781,6 +822,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             current->fp_state = current->signals.saved_fp_state;
             fp_context_restore(&current->fp_state);
             current->signals.in_signal = 0;
+            current->signals.blocked = current->signals.saved_mask;
+            scheduler_signal_state_unlock(signal_flags);
             break;
         }
 
@@ -813,8 +856,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             // DYING on its owning CPU after a reschedule IPI.
             if (sig == SIGKILL) {
                 scheduler_thread_release(target);
-                frame->x[0] = (uint64_t)scheduler_request_kill(
-                    target_pid, 128 + SIGKILL);
+                frame->x[0] = (uint64_t)scheduler_request_signal_kill(target_pid, SIGKILL);
                 break;
             }
 
@@ -946,14 +988,13 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     child->shm_mappings[i].handle = 0;
                 }
 
-                // Copy signal handlers only (not pending/blocked/in_signal/saved_frame)
-                for (int sig = 0; sig < NSIG; sig++) {
-                    child->signals.handlers[sig] = parent->signals.handlers[sig];
-                }
+                // A fork from a handler must also be able to return through
+                // its copied signal frame. Pending signals are not inherited.
+                uint64_t signal_flags = scheduler_signal_state_lock();
+                child->signals = parent->signals;
                 child->signals.pending = 0;
-                child->signals.blocked = 0;
                 child->signals.synchronous = 0;
-                child->signals.in_signal = 0;
+                scheduler_signal_state_unlock(signal_flags);
 
                 // Inherit credentials from parent
                 child->uid = parent->uid;
@@ -1139,9 +1180,26 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                                                                    new_as);
                 destroy_process_address_space(old_as);
 
-                // Reset signal state
+                // Exec preserves ignored dispositions, pending signals, and the mask.
+                uint64_t signal_flags = scheduler_signal_state_lock();
+                uint32_t inherited_mask = current->signals.blocked;
+                uint32_t inherited_pending = current->signals.pending;
+                uint32_t ignored = 0;
+                for (int signal_number = 1; signal_number < NSIG; signal_number++) {
+                    if (current->signals.handlers[signal_number] == SIG_IGN) {
+                        ignored |= 1U << signal_number;
+                    }
+                }
                 uint8_t* sig = (uint8_t*)&current->signals;
                 for (size_t i = 0; i < sizeof(SignalState); i++) sig[i] = 0;
+                current->signals.blocked = inherited_mask;
+                current->signals.pending = inherited_pending;
+                for (int signal_number = 1; signal_number < NSIG; signal_number++) {
+                    if (ignored & (1U << signal_number)) {
+                        current->signals.handlers[signal_number] = SIG_IGN;
+                    }
+                }
+                scheduler_signal_state_unlock(signal_flags);
 
                 // Reset IPC state
                 current->ipc_peer = 0;
@@ -1814,6 +1872,19 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             break;
         }
 
+        case SYS_BYTE_STREAM_CREATE: {
+            neva_handle_t reader = 0;
+            neva_handle_t writer = 0;
+            NevaStatus status = NEVA_STATUS_INVALID_ARGUMENT;
+            if (frame->x[0] == 0 && frame->x[1] == 0 && frame->x[2] == 0) {
+                status = byte_stream_create(scheduler_current_thread(), &reader, &writer);
+            }
+            frame->x[0] = (uint64_t)(int64_t)status;
+            frame->x[1] = reader;
+            frame->x[2] = writer;
+            break;
+        }
+
         case SYS_EVENT_CREATE: {
             uint64_t initial_count = frame->x[0];
             uint64_t maximum_count = frame->x[1];
@@ -2213,7 +2284,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
     } else {
         // Fault in current thread
         NevaThread* current = scheduler_current_thread();
-        int fault_signal = SIGSEGV;
+        int fault_signal = arm64_fault_signal(esr);
 
         if (current && current->address_space
             && (exception_class == 0x20 || exception_class == 0x24)) {
@@ -2261,23 +2332,6 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             }
         }
 
-        // Deliver a typed memory signal when the process installed a handler.
-        if (current && current->address_space
-            && current->signals.handlers[fault_signal] != SIG_DFL
-            && current->signals.handlers[fault_signal] != SIG_IGN
-            && !current->signals.in_signal) {
-            current->signals.pending |= (1U << fault_signal);
-            int sig = signal_check_pending(current);
-            if (sig > 0) {
-                uint64_t new_sp = signal_deliver(frame, sig, current);
-                // Advance saved ELR past the faulting instruction so sigreturn
-                // resumes at the next instruction instead of re-faulting.
-                current->signals.saved_frame.elr_el1 += 4;
-                return new_sp;
-            }
-        }
-
-        // No handler — kill the faulting thread
         uint64_t fault_address;
         __asm__ volatile("mrs %0, far_el1" : "=r"(fault_address));
         LOG_ERROR0("Thread fault\n");
@@ -2286,33 +2340,19 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         LOG_ERROR_X("  FAR=", fault_address);
         LOG_ERROR_X("  ELR=", frame->elr_el1);
 
-        scheduler_kill_current(1);
-    }
-
-    // Check for pending signals on return to userspace
-    {
-        NevaThread* current = scheduler_current_thread();
-        if (current && current->address_space) {
-            int sig = signal_check_pending(current);
-            if (sig > 0) {
-                // If default action and no handler, kill
-                if (current->signals.handlers[sig] == SIG_DFL
-                    && (sig == SIGCHLD || sig == SIGCONT)) {
-                    current->signals.pending &= ~(1U << sig);
-                    return (uint64_t)frame;
-                }
-                if (current->signals.handlers[sig] == SIG_DFL) {
-                    LOG_INFO_U("Signal ", sig);
-                    LOG_INFO0(" (default) — terminating\n");
-                    current->signals.pending &= ~(1U << sig);
-                    scheduler_kill_current(128 + sig);
-                }
-                return signal_deliver(frame, sig, current);
-            }
+        if (!current || !current->address_space) {
+            panic_from_trap("missing-el0-fault-owner", frame, esr, fault_address);
         }
+        // Use the same locked return path as deferred pager faults. A direct
+        // pending scan could select an unrelated signal and skip its PC; a
+        // plain exit would also discard the typed termination cause.
+        uint64_t flags = scheduler_signal_state_lock();
+        current->signals.pending |= 1U << fault_signal;
+        current->signals.synchronous |= 1U << fault_signal;
+        scheduler_signal_state_unlock(flags);
     }
 
-    return (uint64_t)frame;
+    return signal_prepare_user_return(frame);
 }
 
 // ============================================================================

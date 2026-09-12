@@ -88,30 +88,22 @@ static int shell_test_tty_authority(uint32_t tty, uint32_t group) {
             (uint64_t)(uintptr_t)&info, sizeof(info)) != NEVA_STATUS_OK) {
         return -1;
     }
-    NevaTtyForegroundV1 request = {
-        .magic = NEVA_TTY_CONTROL_MAGIC,
-        .version = NEVA_TTY_ABI_VERSION,
-        .size = sizeof(request),
-        .expected_group_generation = info.generation,
-        .session_id = info.session_id,
-    };
+    if (sys_service_call(tty, PTY_SLAVE_RPC_SET_FOREGROUND,
+            0, 0, 0, 0, NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_ACCESS_DENIED) return -1;
     uint32_t no_signal = sys_handle_dup(
         group, HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER);
-    request.process_group_handle = no_signal;
     NevaServiceResult denied = no_signal ? sys_service_call(
-        tty, PTY_SLAVE_RPC_SET_FOREGROUND,
-        (uint64_t)(uintptr_t)&request, 0, no_signal, sizeof(request),
+        shell_catalog(), SESSION_CONTROL_RPC_SET_FOREGROUND,
+        info.generation, info.session_id, no_signal, 0,
         NEVA_DEADLINE_INFINITE)
         : (NevaServiceResult){ .status = NEVA_STATUS_BAD_HANDLE };
     if (no_signal) (void)sys_handle_close(no_signal);
 
     uint32_t stale_group = sys_handle_dup(
-        group, HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_TRANSFER);
-    request.process_group_handle = stale_group;
-    request.expected_group_generation = info.generation + 1U;
+        group, HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER);
     NevaServiceResult stale = stale_group ? sys_service_call(
-        tty, PTY_SLAVE_RPC_SET_FOREGROUND,
-        (uint64_t)(uintptr_t)&request, 0, stale_group, sizeof(request),
+        shell_catalog(), SESSION_CONTROL_RPC_SET_FOREGROUND,
+        info.generation + 1U, info.session_id, stale_group, 0,
         NEVA_DEADLINE_INFINITE)
         : (NevaServiceResult){ .status = NEVA_STATUS_BAD_HANDLE };
     if (stale_group) (void)sys_handle_close(stale_group);
@@ -535,6 +527,8 @@ void main(int argc, char* argv[]) {
         for (;;) (void)neva_getc();
     }
     NevaStartupHandleV1 root_record;
+    // A job-control shell must reclaim the terminal while it is background.
+    (void)sys_sigaction(SIGTTOU, SIG_IGN);
     NevaStartupHandleV1 system_record;
     uint32_t root = neva_startup_find("fs.root", &root_record) == NEVA_STATUS_OK
         ? root_record.handle : NEVA_INVALID_HANDLE;

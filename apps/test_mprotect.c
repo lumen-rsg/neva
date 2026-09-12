@@ -118,7 +118,7 @@ static void run_mprotect_checks(void) {
         mapping[USER_PAGE_SIZE] = 0x99;
         sys_exit(9);
     }
-    if (write_fault < 0 || sys_wait((uint32_t)write_fault) != 1) {
+    if (write_fault < 0 || sys_wait((uint32_t)write_fault) != 128 + SIGSEGV) {
         fail("read-only write fault");
     }
 
@@ -138,7 +138,7 @@ static void run_mprotect_checks(void) {
         (void)value;
         sys_exit(9);
     }
-    if (none_fault < 0 || sys_wait((uint32_t)none_fault) != 1) {
+    if (none_fault < 0 || sys_wait((uint32_t)none_fault) != 128 + SIGSEGV) {
         fail("PROT_NONE access");
     }
     int64_t retained_child = sys_fork();
@@ -207,7 +207,7 @@ static void run_mprotect_checks(void) {
     for (int worker = 0; worker < MIGRATION_WORKERS; worker++) {
         int64_t child = sys_fork();
         if (child == 0) stale_permission_worker(stale_address);
-        if (child < 0 || sys_wait((uint32_t)child) != 1) {
+        if (child < 0 || sys_wait((uint32_t)child) != 128 + SIGSEGV) {
             fail("stale permission");
         }
     }

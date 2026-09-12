@@ -10,7 +10,8 @@ limited to mechanisms that establish isolation and safely multiplex hardware:
 - boot, exception entry, and architecture-specific context management;
 - address spaces, physical memory ownership, and mapping enforcement;
 - scheduling, thread lifecycle, and minimal time primitives;
-- IPC, notifications, shared-memory grants, and capability transfer;
+- IPC (including bounded anonymous byte streams), notifications, shared-memory
+  grants, and capability transfer;
 - capability validation, revocation, and authority enforcement;
 - IRQ routing and narrowly scoped DMA/MMIO delegation;
 - fault containment, panic capture, and the minimal early-boot console.
@@ -113,6 +114,11 @@ The expanded supervised graph is bounded at 48 threads and 128 process-local
 handle slots. These are compile-time limits, not dynamically growing tables.
 
 ## Performance policy
+
+D4's anonymous byte stream protects a bounded IPC ring and separate directional
+capability lifetimes. It has no pathname, descriptor, POSIX signal, or terminal
+policy. See `docs/architecture/d4-byte-stream-lifetime.md` for the protection
+boundary, readiness protocol, and Silt-owned semantics.
 
 Neva will optimize communication before expanding the EL1 trust boundary.
 Expected techniques include:

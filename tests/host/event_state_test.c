@@ -49,6 +49,24 @@ static void* consumer(void* opaque) {
 
 int main(void) {
     int failed = 0;
+    NevaEvent observed = { .maximum = 1, .counter = 1 };
+    for (int i = 0; i < 160; i++) {
+        failed += expect(event_state_peek(&observed) == NEVA_STATUS_OK
+            && observed.counter == 1 && observed.wait_head == NULL,
+            "lifecycle observers cannot steal the reader's readiness");
+    }
+    failed += expect(event_state_consume(&observed) == NEVA_STATUS_OK
+        && event_state_peek(&observed) == NEVA_STATUS_WOULD_BLOCK,
+        "reader owns the token after repeated observation");
+    failed += expect(event_state_mark_completed(&observed, NEVA_STATUS_PEER_RESTARTED) == NEVA_STATUS_OK
+        && event_state_peek(&observed) == NEVA_STATUS_PEER_RESTARTED
+        && event_state_peek(&observed) == NEVA_STATUS_PEER_RESTARTED
+        && event_state_consume(&observed) == NEVA_STATUS_PEER_RESTARTED,
+        "restart completion remains visible to observers and waiters");
+    NevaEvent destroyed = { .maximum = 1 };
+    event_state_mark_destroyed(&destroyed);
+    failed += expect(event_state_peek(&destroyed) == NEVA_STATUS_PEER_CLOSED
+        && event_state_peek(NULL) == NEVA_STATUS_INVALID_ARGUMENT, "peek closed/null");
     NevaThread first = { 0 };
     NevaThread second = { 0 };
     NevaThread third = { 0 };

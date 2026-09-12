@@ -87,6 +87,27 @@ static int pager_area_matches(const VmArea* area, uintptr_t virtual_page,
         && (area->backing_offset + delta) / USER_PAGE_SIZE == page_index;
 }
 
+static NevaStatus pager_retry_if_mapping_current(
+        AddressSpace* as, uintptr_t address, uintptr_t virtual_page,
+        VmAreaBacking* backing, VmObject* object, uint64_t page_index,
+        VmAccessType access, NevaStatus terminal_status) {
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    const VmArea* area = vm_area_find(&as->vm.areas, address);
+    int current = pager_area_matches(
+        area, virtual_page, backing, object, page_index, access)
+        && vm_retained_find(&as->vm, virtual_page) == 0;
+    uintptr_t mapped_physical = current
+        ? mmu_get_physical(as, virtual_page) : 0;
+    vm_address_unlock(&as->vm, irq_state);
+    if (!current) return terminal_status;
+    // A matching request can be PREPARING on another CPU, or can complete
+    // between snapshot acquisition and waiter attachment. Yield without
+    // holding VM/pager locks; the retry either joins the ACTIVE request, maps
+    // its resident page, or observes an authoritative mapping change.
+    return mapped_physical != 0
+        ? NEVA_STATUS_OK : NEVA_STATUS_WOULD_BLOCK;
+}
+
 typedef struct {
     VmObject* object;
     uint64_t page_index;
@@ -380,6 +401,12 @@ unlock:
     PagerRequestSnapshot snapshot = { 0 };
     status = pager_request_begin(
         pager, object, page_index, pager_access, &snapshot);
+    if (status == NEVA_STATUS_BUSY) {
+        status = pager_retry_if_mapping_current(
+            as, address, virtual_page, backing, object, page_index,
+            access, status);
+        goto out;
+    }
     if (status != NEVA_STATUS_OK) goto out;
 
     irq_state = vm_address_lock(&as->vm);
@@ -402,6 +429,11 @@ unlock:
 
     status = pager_request_admit_blocked(
         &snapshot, thread, as, virtual_page, pager_access, blocked_out);
+    if (status == NEVA_STATUS_STALE) {
+        status = pager_retry_if_mapping_current(
+            as, address, virtual_page, backing, object, page_index,
+            access, status);
+    }
     if (status == NEVA_STATUS_OK) {
         audit_metric_add(AUDIT_METRIC_PAGER_FAULT, 1);
     }

@@ -239,6 +239,71 @@ int main(void) {
         return fail("COW claim commit");
     }
 
+    // Three mappings need two successive COW copies. Completing the first
+    // must not consume the second mapping's frame-owned reservation.
+    cow_source = pmm_alloc_page();
+    if (!cow_source || pmm_commit_reserve(2) < 0
+        || pmm_frame_share(cow_source, 1) < 0
+        || pmm_frame_share(cow_source, 1) < 0) return fail("COW three-way setup");
+    for (unsigned copy = 0; copy < 2; copy++) {
+        if (pmm_cow_claim(cow_source) != 0) return fail("COW three-way claim");
+        cow_replacement = pmm_alloc_committed_page();
+        if (!cow_replacement || pmm_frame_mapping_release(cow_source) < 0) {
+            return fail("COW three-way replacement");
+        }
+        pmm_cow_claim_commit(cow_source);
+        if (pmm_frame_mapping_release(cow_replacement) < 0) return fail("COW replacement cleanup");
+    }
+    if (pmm_frame_mapping_release(cow_source) < 0
+        || pmm_commit_reserved_count() != 0 || pmm_free_count() != cow_free
+        || pmm_check_invariants() < 0) return fail("COW three-way cleanup");
+
+    // A fork can roll back its added mapping while a different mapper owns a
+    // COW claim. Both completing and aborting that claim must release all credit.
+    for (unsigned abort_copy = 0; abort_copy < 2; abort_copy++) {
+        cow_source = pmm_alloc_page();
+        if (!cow_source || pmm_commit_reserve(1) < 0
+            || pmm_frame_share(cow_source, 1) < 0 || pmm_cow_claim(cow_source) != 0
+            || pmm_commit_reserve(1) < 0 || pmm_frame_share(cow_source, 1) < 0) {
+            return fail("COW fork rollback setup");
+        }
+        pmm_frame_share_rollback(cow_source, 1);
+        pmm_commit_release(1); // Rolled-back child's restored VMA reservation.
+        if (abort_copy) {
+            pmm_cow_claim_abort(cow_source);
+            if (pmm_commit_reserved_count() != 1
+                || pmm_frame_mapping_release(cow_source) < 0) return fail("COW rollback abort");
+        } else {
+            cow_replacement = pmm_alloc_committed_page();
+            if (!cow_replacement || pmm_frame_mapping_release(cow_source) < 0) {
+                return fail("COW rollback replacement");
+            }
+            pmm_cow_claim_commit(cow_source);
+            if (pmm_frame_mapping_release(cow_replacement) < 0) return fail("COW rollback copy cleanup");
+        }
+        if (pmm_frame_mapping_release(cow_source) < 0
+            || pmm_commit_reserved_count() != 0 || pmm_free_count() != cow_free
+            || pmm_check_invariants() < 0) return fail("COW fork rollback cleanup");
+    }
+
+    // An unrelated mapper can die while a copy is claimed. Aborting afterward
+    // must return only the credit still needed, not over-reserve the frame.
+    cow_source = pmm_alloc_page();
+    if (!cow_source || pmm_commit_reserve(2) < 0
+        || pmm_frame_share(cow_source, 1) < 0
+        || pmm_frame_share(cow_source, 1) < 0
+        || pmm_cow_claim(cow_source) != 0
+        || pmm_frame_mapping_release(cow_source) < 0) return fail("COW concurrent death setup");
+    pmm_cow_claim_abort(cow_source);
+    if (pmm_commit_reserved_count() != 1 || pmm_cow_claim(cow_source) != 0) {
+        return fail("COW abort after mapper death");
+    }
+    pmm_cow_claim_abort(cow_source);
+    if (pmm_frame_mapping_release(cow_source) < 0
+        || pmm_frame_mapping_release(cow_source) < 0
+        || pmm_commit_reserved_count() != 0 || pmm_free_count() != cow_free
+        || pmm_check_invariants() < 0) return fail("COW concurrent death cleanup");
+
     cow_source = pmm_alloc_page();
     if (cow_source == 0 || pmm_commit_reserve(1) < 0
         || pmm_frame_share(cow_source, 1) < 0

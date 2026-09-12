@@ -1,0 +1,196 @@
+// Exercise the actual transport with deterministic allocation/publication
+// failures. QEMU covers real handle inheritance, scheduler waits, and death.
+#include "../../core/byte_stream.c"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static NevaObject* g_handles[16];
+static uint32_t g_rights[16];
+static int g_allocations;
+static int g_fail_alloc = -1;
+static int g_fail_handle = -1;
+static int g_locked;
+static int g_copy_fault;
+
+void* kmalloc(size_t size) {
+    if (g_fail_alloc == 0) return NULL;
+    if (g_fail_alloc > 0) g_fail_alloc--;
+    void* result = calloc(1, size);
+    if (result) g_allocations++;
+    return result;
+}
+
+void kfree(void* pointer) {
+    if (pointer) g_allocations--;
+    free(pointer);
+}
+
+uint64_t spinlock_acquire_irqsave(SpinLock* lock) {
+    assert(!lock->lock && !g_locked);
+    lock->lock = 1;
+    g_locked++;
+    return 0;
+}
+
+void spinlock_release(SpinLock* lock) {
+    assert(lock->lock && g_locked == 1);
+    lock->lock = 0;
+    g_locked--;
+}
+
+void spinlock_irq_restore(uint64_t flags) { (void)flags; }
+
+NevaObject* object_acquire(NevaObject* object) {
+    object->ref_count++;
+    return object;
+}
+
+void object_release(NevaObject* object) {
+    assert(object->ref_count);
+    if (--object->ref_count == 0) object->vtable->destroy(object);
+}
+
+neva_handle_t process_handle_register(NevaThread* caller, NevaObject* object, uint32_t rights) {
+    (void)caller;
+    if (g_fail_handle == 0) return 0;
+    if (g_fail_handle > 0) g_fail_handle--;
+    for (uint32_t i = 1; i < 16; i++) {
+        if (g_handles[i]) continue;
+        g_handles[i] = object_acquire(object);
+        g_rights[i] = rights;
+        return i;
+    }
+    return 0;
+}
+
+int process_handle_release(NevaThread* caller, neva_handle_t handle) {
+    (void)caller;
+    assert(handle < 16 && g_handles[handle]);
+    NevaObject* object = g_handles[handle];
+    g_handles[handle] = NULL;
+    object_release(object);
+    return 0;
+}
+
+static void test_event_destroy(NevaObject* object) { kfree(object); }
+static const INevaObjectVTable test_event_vtable = { .destroy = test_event_destroy };
+
+NevaEvent* event_create(uint64_t initial, uint64_t maximum) {
+    assert(!initial && maximum == 1);
+    NevaEvent* event = kmalloc(sizeof(*event));
+    if (event) object_init_typed(&event->base, &test_event_vtable, NEVA_OBJECT_EVENT);
+    return event;
+}
+
+NevaStatus event_complete(NevaEvent* event, NevaStatus status) {
+    assert(!g_locked && status == NEVA_STATUS_OK && !event->completed);
+    event->completed = 1;
+    return NEVA_STATUS_OK;
+}
+
+int rpc_range_accessible(const NevaMessage* msg, uintptr_t address, size_t size, int write) {
+    (void)msg; (void)size; (void)write;
+    assert(!g_locked);
+    return address != 0;
+}
+
+int copy_from_rpc(const NevaMessage* msg, void* destination, uintptr_t source, size_t size) {
+    (void)msg;
+    assert(!g_locked);
+    if (!source) return -1;
+    memcpy(destination, (void*)source, size);
+    return 0;
+}
+
+int mmu_translate_user(AddressSpace* as, uintptr_t address, int write, uintptr_t* physical) {
+    (void)as; (void)write;
+    assert(!g_locked);
+    *physical = address;
+    return 0;
+}
+
+int fault_access_store_u8(uint8_t* destination, uint8_t value) {
+    assert(g_locked);
+    if (g_copy_fault) return -1;
+    *destination = value;
+    return 0;
+}
+
+static int64_t call(uint32_t handle, uint32_t method, void* buffer, uint64_t size) {
+    NevaThread caller = { 0 };
+    NevaMessage msg = { .method = method, .arg0 = (uintptr_t)buffer, .arg1 = size, .caller = &caller };
+    return (int64_t)stream_rpc(g_handles[handle], &msg);
+}
+
+int main(void) {
+    uint32_t reader, writer;
+    for (int fail = 0; fail < 3; fail++) {
+        g_fail_alloc = fail;
+        assert(byte_stream_create(NULL, &reader, &writer) == NEVA_STATUS_NO_MEMORY);
+        assert(!reader && !writer && !g_allocations);
+    }
+    g_fail_alloc = -1;
+    for (int fail = 0; fail < 2; fail++) {
+        g_fail_handle = fail;
+        assert(byte_stream_create(NULL, &reader, &writer) == NEVA_STATUS_NO_MEMORY);
+        assert(!reader && !writer && !g_allocations);
+    }
+    g_fail_handle = -1;
+    assert(byte_stream_create(NULL, &reader, &writer) == NEVA_STATUS_OK);
+    assert(g_rights[reader] == (HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER));
+    assert(g_rights[writer] == (HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER));
+    uint8_t bytes[NEVA_BYTE_STREAM_IO_MAX];
+    memset(bytes, 0x5a, sizeof(bytes));
+    assert(call(reader, BYTE_STREAM_RPC_WRITE, bytes, 1) == NEVA_STATUS_NOT_SUPPORTED);
+    assert(call(writer, BYTE_STREAM_RPC_WRITE, bytes, sizeof(bytes) + 1) == NEVA_STATUS_INVALID_ARGUMENT);
+    assert(call(reader, BYTE_STREAM_RPC_READ, NULL, 1) == NEVA_STATUS_FAULT);
+    assert(call(reader, BYTE_STREAM_RPC_READ, bytes, 1) == NEVA_STATUS_WOULD_BLOCK);
+    g_fail_alloc = 0;
+    assert(call(reader, BYTE_STREAM_RPC_DUP_CHANGE_EVENT, NULL, 0) == NEVA_STATUS_NO_MEMORY);
+    g_fail_alloc = -1;
+    uint32_t event1 = (uint32_t)call(reader, BYTE_STREAM_RPC_DUP_CHANGE_EVENT, NULL, 0);
+    uint32_t event2 = (uint32_t)call(reader, BYTE_STREAM_RPC_DUP_CHANGE_EVENT, NULL, 0);
+    assert(event1 && event2 && g_handles[event1] == g_handles[event2]);
+    assert(g_rights[event1] == HANDLE_RIGHT_READ);
+    assert(call(writer, BYTE_STREAM_RPC_WRITE, bytes, sizeof(bytes)) == sizeof(bytes));
+    assert(((NevaEvent*)g_handles[event1])->completed);
+    process_handle_release(NULL, event1);
+    process_handle_release(NULL, event2);
+    g_copy_fault = 1;
+    assert(call(reader, BYTE_STREAM_RPC_READ, bytes, sizeof(bytes)) == NEVA_STATUS_FAULT);
+    g_copy_fault = 0;
+    assert(call(reader, BYTE_STREAM_RPC_READ, bytes, sizeof(bytes)) == sizeof(bytes));
+    for (int i = 0; i < 8; i++) {
+        assert(call(writer, BYTE_STREAM_RPC_WRITE, bytes, sizeof(bytes)) == sizeof(bytes));
+    }
+    assert(call(writer, BYTE_STREAM_RPC_WRITE, bytes, 1) == NEVA_STATUS_WOULD_BLOCK);
+    assert(call(reader, BYTE_STREAM_RPC_READ, bytes, 1) == 1);
+    assert(call(writer, BYTE_STREAM_RPC_WRITE, bytes, 2) == NEVA_STATUS_WOULD_BLOCK);
+    uint32_t duplicate = process_handle_register(NULL, g_handles[writer], g_rights[writer]);
+    process_handle_release(NULL, writer);
+    assert(call(writer = duplicate, BYTE_STREAM_RPC_WRITE, bytes, 1) == 1);
+    event1 = (uint32_t)call(reader, BYTE_STREAM_RPC_DUP_CHANGE_EVENT, NULL, 0);
+    process_handle_release(NULL, writer);
+    assert(((NevaEvent*)g_handles[event1])->completed);
+    for (int i = 0; i < 8; i++) {
+        assert(call(reader, BYTE_STREAM_RPC_READ, bytes, sizeof(bytes)) == sizeof(bytes));
+    }
+    assert(call(reader, BYTE_STREAM_RPC_READ, bytes, 1) == 0);
+    process_handle_release(NULL, reader);
+    assert(g_allocations == 1); // Event outlives both endpoints without retaining either.
+    process_handle_release(NULL, event1);
+    assert(!g_allocations);
+    assert(byte_stream_create(NULL, &reader, &writer) == NEVA_STATUS_OK);
+    event1 = (uint32_t)call(writer, BYTE_STREAM_RPC_DUP_CHANGE_EVENT, NULL, 0);
+    process_handle_release(NULL, reader);
+    assert(((NevaEvent*)g_handles[event1])->completed);
+    assert(call(writer, BYTE_STREAM_RPC_WRITE, bytes, 1) == NEVA_STATUS_PEER_CLOSED);
+    process_handle_release(NULL, event1);
+    process_handle_release(NULL, writer);
+    assert(!g_allocations);
+    puts("Byte stream lifetime, readiness, atomic I/O, rollback: PASS");
+    return 0;
+}

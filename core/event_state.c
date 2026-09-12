@@ -2,13 +2,18 @@
 
 #include <stddef.h>
 
-NevaStatus event_state_consume(NevaEvent* event) {
+NevaStatus event_state_peek(const NevaEvent* event) {
     if (!event) return NEVA_STATUS_INVALID_ARGUMENT;
     if (event->completed) return event->completion_status;
     if (event->destroyed) return NEVA_STATUS_PEER_CLOSED;
     if (event->counter == 0) return NEVA_STATUS_WOULD_BLOCK;
-    event->counter--;
     return NEVA_STATUS_OK;
+}
+
+NevaStatus event_state_consume(NevaEvent* event) {
+    NevaStatus status = event_state_peek(event);
+    if (status == NEVA_STATUS_OK && !event->completed) event->counter--;
+    return status;
 }
 
 NevaStatus event_state_prepare_signal(NevaEvent* event, uint64_t count,

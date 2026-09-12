@@ -91,7 +91,7 @@ static void run_fault_probe(FaultProbe probe, uintptr_t heap_guard) {
 static int expect_fault(FaultProbe probe, uintptr_t heap_guard) {
     int64_t child = sys_fork();
     if (child == 0) run_fault_probe(probe, heap_guard);
-    return child > 0 && sys_wait((uint32_t)child) == 1 ? 0 : -1;
+    return child > 0 && sys_wait((uint32_t)child) == 128 + SIGSEGV ? 0 : -1;
 }
 
 void main(void) {

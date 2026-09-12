@@ -96,7 +96,7 @@ static void test_counter_contract(void) {
         }
     }
     if (sys_event_signal(event, 0) != NEVA_STATUS_INVALID_ARGUMENT
-        || sys_event_wait(event, 0, 2U) != NEVA_STATUS_INVALID_ARGUMENT
+        || sys_event_wait(event, 0, 4U) != NEVA_STATUS_INVALID_ARGUMENT
         || event_wait_raw(event, 0, 1ULL << 32) != NEVA_STATUS_INVALID_ARGUMENT
         || event_wait_raw((1ULL << 32) | event, 0, EVENT_WAIT_NONBLOCK)
             != NEVA_STATUS_BAD_HANDLE

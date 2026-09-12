@@ -50,6 +50,10 @@ typedef enum {
     PROCESS_GROUP_RPC_VALIDATE_SIGNAL_AUTHORITY = 4,
     PROCESS_GROUP_RPC_CONTAINS_PROCESS = 5,
     PROCESS_GROUP_RPC_SIGNAL_IF_MEMBER = 6,
+    // As method 6, but atomically suppress generation for the whole group
+    // when the named member blocks or ignores the signal. WOULD_BLOCK means
+    // suppressed (no pending signal); OK means generated. SIGKILL is invalid.
+    PROCESS_GROUP_RPC_SIGNAL_IF_MEMBER_UNMASKED = 7,
 } ProcessGroupRpc;
 
 typedef enum {

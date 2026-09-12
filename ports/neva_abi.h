@@ -98,6 +98,11 @@ typedef enum {
 #define SYS_PAGER_MARK_CLEAN      65
 #define SYS_WAIT_CAPABILITY       66
 #define SYS_EXEC_IMAGE            67
+#define SYS_SIGNAL_ACTION         68
+#define SYS_SIGNAL_MASK           69
+#define SYS_SIGNAL_SUSPEND        70
+#define SYS_SIGNAL_UNWIND         71
+#define SYS_BYTE_STREAM_CREATE    72
 
 #define NEVA_FORK_START_SUSPENDED (1U << 0)
 #define NEVA_FORK_FLAGS_MASK      NEVA_FORK_START_SUSPENDED
@@ -168,6 +173,8 @@ typedef enum {
 #define NEVA_OBJECT_TYPE_TTY_CONTROLLER 40U
 #define NEVA_OBJECT_TYPE_PTY_MASTER 41U
 #define NEVA_OBJECT_TYPE_PTY_SLAVE 42U
+#define NEVA_OBJECT_TYPE_BYTE_STREAM_READER 43U
+#define NEVA_OBJECT_TYPE_BYTE_STREAM_WRITER 44U
 
 #define USER_PAGE_SIZE           0x00001000ULL
 #define USER_CODE_BASE           0x00010000ULL
@@ -220,7 +227,11 @@ typedef enum {
 
 #define NEVA_DEADLINE_INFINITE UINT64_MAX
 #define EVENT_WAIT_NONBLOCK    (1U << 0)
-#define EVENT_WAIT_FLAGS_MASK  EVENT_WAIT_NONBLOCK
+#define EVENT_WAIT_SIGNAL_EPOCH (1U << 1)
+// Read-only readiness/completion observation. Requires NONBLOCK; never reserves
+// a token or joins the wait queue. A later consuming wait can see new state.
+#define EVENT_WAIT_PEEK        (1U << 2)
+#define EVENT_WAIT_FLAGS_MASK  (EVENT_WAIT_NONBLOCK | EVENT_WAIT_SIGNAL_EPOCH | EVENT_WAIT_PEEK)
 
 #define WAIT_REPORT_EXITED    (1U << 0)
 #define WAIT_REPORT_STOPPED   (1U << 1)

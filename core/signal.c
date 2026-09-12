@@ -12,6 +12,11 @@
 #include <stdint.h>
 #include <stddef.h>
 
+int signal_generation_suppressed(const SignalState* state, int sig) {
+    return state && sig > 0 && sig < NSIG
+        && (state->handlers[sig] == SIG_IGN || (state->blocked & (1U << sig)) != 0);
+}
+
 // Check if a signal is pending and not blocked.
 // Returns the lowest pending signal number, or 0 if none.
 int signal_check_pending(NevaThread* t) {
@@ -54,6 +59,11 @@ uint64_t signal_deliver(TrapFrame* frame, int sig, NevaThread* t) {
     fp_context_save(&t->signals.saved_fp_state);
 
     t->signals.in_signal = 1;
+    t->signals.delivery_epoch++;
+    t->signals.saved_mask = t->signals.suspended_mask
+        ? t->signals.suspend_mask : t->signals.blocked;
+    t->signals.suspended_mask = 0;
+    t->signals.blocked |= t->signals.handler_masks[sig] | (1U << sig);
     t->signals.pending &= ~(1U << sig);
     t->signals.synchronous &= ~(1U << sig);
 
@@ -98,20 +108,28 @@ int signal_prepare_user_frame(TrapFrame* frame, NevaThread* thread) {
         }
         thread->signals.synchronous &= ~bit;
         (void)signal_deliver(frame, sig, thread);
-        // This signal completes a failed synchronous memory access. Returning
-        // to the same instruction after sigreturn would recreate the fault.
+        // Neva's legacy handler-return extension skips one A64 instruction.
+        // Portable fault handlers must escape or terminate instead of relying
+        // on this (in particular for invalid PC/SP faults).
         thread->signals.saved_frame.elr_el1 += 4;
         return 0;
     }
 
-    sig = signal_check_pending(thread);
-    if (sig <= 0) return 0;
-    if (thread->signals.handlers[sig] == SIG_DFL
-        && (sig == SIGCHLD || sig == SIGCONT)) {
-        thread->signals.pending &= ~(1U << sig);
-        return 0;
+    for (;;) {
+        sig = signal_check_pending(thread);
+        if (sig <= 0) return 0;
+        if (thread->signals.handlers[sig] == SIG_IGN
+            || (thread->signals.handlers[sig] == SIG_DFL
+                && (sig == SIGCHLD || sig == SIGCONT))) {
+            thread->signals.pending &= ~(1U << sig);
+            continue;
+        }
+        break;
     }
     if (thread->signals.handlers[sig] == SIG_DFL) {
+        if (sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU) {
+            return -sig;
+        }
         thread->signals.pending &= ~(1U << sig);
         return sig;
     }
@@ -120,9 +138,26 @@ int signal_prepare_user_frame(TrapFrame* frame, NevaThread* thread) {
 }
 
 uint64_t signal_prepare_user_return(TrapFrame* frame) {
+    uint64_t flags = scheduler_signal_state_lock();
+    NevaThread* current = scheduler_current_thread();
+    if (current && (frame->spsr_el1 & 0xFU) == 0 && current->state == THREAD_STOPPED) {
+        scheduler_signal_state_unlock(flags);
+        return scheduler_switch((uint64_t)frame);
+    }
     int fatal_signal = signal_prepare_user_frame(
-        frame, scheduler_current_thread());
+        frame, current);
+    scheduler_signal_state_unlock(flags);
+    if (fatal_signal < 0) {
+        // A mask change (including sigsuspend) can expose a pending stop.
+        // Stop it through the scheduler; it is never a default-fatal signal.
+        (void)scheduler_signal_thread(current, -fatal_signal);
+        if (current->signals.suspended_mask) {
+            (void)scheduler_signal_suspend(current, current->signals.blocked, frame);
+        }
+        return scheduler_switch((uint64_t)frame);
+    }
     if (fatal_signal > 0) {
+        scheduler_current_thread()->exit_signal = (uint32_t)fatal_signal;
         scheduler_return_safe_point();
         scheduler_kill_current(128 + fatal_signal);
     }

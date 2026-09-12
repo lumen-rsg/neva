@@ -490,6 +490,7 @@ typedef struct {
     uint32_t child_pid;
     int32_t exit_status;
     WaitKind kind;
+    uint32_t termination_signal;
 } NevaWaitResult;
 
 static inline NevaWaitResult sys_wait_raw(uint32_t selector, uint32_t options,
@@ -498,15 +499,17 @@ static inline NevaWaitResult sys_wait_raw(uint32_t selector, uint32_t options,
     register uint64_t x1 __asm__("x1") = options;
     register uint64_t x2 __asm__("x2") = deadline_ns;
     register uint64_t x3 __asm__("x3") = 0;
+    register uint64_t x4 __asm__("x4") = 0;
     register uint64_t x8 __asm__("x8") = SYS_WAIT;
     __asm__ volatile("svc #0"
-        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4)
         : "r"(x8) : "memory");
     NevaWaitResult result = {
         .status = (NevaStatus)(int64_t)x0,
         .child_pid = (uint32_t)x1,
         .exit_status = (int32_t)x2,
         .kind = (WaitKind)x3,
+        .termination_signal = (uint32_t)x4,
     };
     return result;
 }
@@ -517,15 +520,17 @@ static inline NevaWaitResult sys_wait_capability(
     register uint64_t x1 __asm__("x1") = options;
     register uint64_t x2 __asm__("x2") = deadline_ns;
     register uint64_t x3 __asm__("x3") = 0;
+    register uint64_t x4 __asm__("x4") = 0;
     register uint64_t x8 __asm__("x8") = SYS_WAIT_CAPABILITY;
     __asm__ volatile("svc #0"
-        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4)
         : "r"(x8) : "memory");
     NevaWaitResult result = {
         .status = (NevaStatus)(int64_t)x0,
         .child_pid = (uint32_t)x1,
         .exit_status = (int32_t)x2,
         .kind = (WaitKind)x3,
+        .termination_signal = (uint32_t)x4,
     };
     return result;
 }
@@ -534,6 +539,17 @@ static inline int sys_wait(uint32_t pid) {
     NevaWaitResult result = sys_wait_raw(
         pid, WAIT_REPORT_EXITED, NEVA_DEADLINE_INFINITE);
     return result.status == NEVA_STATUS_OK ? result.exit_status : result.status;
+}
+
+static inline NevaStatus sys_byte_stream_create(uint32_t* reader, uint32_t* writer) {
+    register uint64_t x0 __asm__("x0") = 0;
+    register uint64_t x1 __asm__("x1") = 0;
+    register uint64_t x2 __asm__("x2") = 0;
+    register uint64_t x8 __asm__("x8") = SYS_BYTE_STREAM_CREATE;
+    __asm__ volatile("svc #0" : "+r"(x0), "+r"(x1), "+r"(x2) : "r"(x8) : "memory");
+    if (reader) *reader = (uint32_t)x1;
+    if (writer) *writer = (uint32_t)x2;
+    return (NevaStatus)(int64_t)x0;
 }
 
 static inline int64_t sys_event_create(uint64_t initial_count,
@@ -563,6 +579,18 @@ static inline NevaStatus sys_event_wait(uint32_t handle, uint64_t deadline_ns,
     register uint64_t x8 __asm__("x8") = SYS_EVENT_WAIT;
     __asm__ volatile("svc #0" : "+r"(x0)
         : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    return (NevaStatus)(int64_t)x0;
+}
+
+static inline NevaStatus sys_event_wait_epoch(uint32_t handle, uint64_t deadline_ns,
+                                              uint64_t epoch) {
+    register uint64_t x0 __asm__("x0") = handle;
+    register uint64_t x1 __asm__("x1") = deadline_ns;
+    register uint64_t x2 __asm__("x2") = EVENT_WAIT_SIGNAL_EPOCH;
+    register uint64_t x3 __asm__("x3") = epoch;
+    register uint64_t x8 __asm__("x8") = SYS_EVENT_WAIT;
+    __asm__ volatile("svc #0" : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory");
     return (NevaStatus)(int64_t)x0;
 }
 
@@ -1125,6 +1153,7 @@ void neva_print_int(uint64_t val);
 
 #define SIGHUP    1
 #define SIGINT    2
+#define SIGILL    4
 #define SIGBUS    7
 #define SIGKILL   9
 #define SIGSEGV   11
@@ -1187,6 +1216,43 @@ static inline NevaForkResult sys_fork_capability(void) {
         .child_pid = (int64_t)x0,
         .child_process_handle = x0 > 0 && x1 <= UINT32_MAX ? (uint32_t)x1 : 0,
     };
+}
+
+static inline uint64_t sys_signal_mask(uint32_t operation, uint32_t mask) {
+    register uint64_t x0 __asm__("x0") = operation;
+    register uint64_t x1 __asm__("x1") = mask;
+    register uint64_t x8 __asm__("x8") = SYS_SIGNAL_MASK;
+    __asm__ volatile("svc #0" : "+r"(x0), "+r"(x1) : "r"(x8) : "memory");
+    return x0;
+}
+
+static inline uint64_t sys_signal_epoch(void) {
+    register uint64_t x0 __asm__("x0") = 3;
+    register uint64_t x1 __asm__("x1") = 0;
+    register uint64_t x8 __asm__("x8") = SYS_SIGNAL_MASK;
+    __asm__ volatile("svc #0" : "+r"(x0), "+r"(x1) : "r"(x8) : "memory");
+    return x1;
+}
+
+static inline NevaStatus sys_signal_suspend(uint32_t mask) {
+    register uint64_t x0 __asm__("x0") = mask;
+    register uint64_t x8 __asm__("x8") = SYS_SIGNAL_SUSPEND;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+    return (NevaStatus)(int64_t)x0;
+}
+
+static inline sighandler_t sys_signal_action(int sig, sighandler_t handler,
+                                             uint32_t mask, int update,
+                                             uint32_t* old_mask) {
+    register uint64_t x0 __asm__("x0") = (uint64_t)sig;
+    register uint64_t x1 __asm__("x1") = (uintptr_t)handler;
+    register uint64_t x2 __asm__("x2") = mask;
+    register uint64_t x3 __asm__("x3") = (uint64_t)update;
+    register uint64_t x8 __asm__("x8") = SYS_SIGNAL_ACTION;
+    __asm__ volatile("svc #0" : "+r"(x0), "+r"(x1)
+        : "r"(x2), "r"(x3), "r"(x8) : "memory");
+    if (old_mask) *old_mask = (uint32_t)x1;
+    return (sighandler_t)(uintptr_t)x0;
 }
 
 static inline NevaForkResult sys_fork_capability_flags(uint32_t flags) {

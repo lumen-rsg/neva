@@ -108,7 +108,7 @@ static void run_munmap_checks(void) {
         (void)value;
         sys_exit(9);
     }
-    if (fault < 0 || sys_wait((uint32_t)fault) != 1) {
+    if (fault < 0 || sys_wait((uint32_t)fault) != 128 + SIGSEGV) {
         fail("use after unmap");
     }
 
@@ -134,7 +134,7 @@ static void run_munmap_checks(void) {
     for (int worker = 0; worker < MIGRATION_WORKERS; worker++) {
         int64_t child = sys_fork();
         if (child == 0) stale_tlb_worker(stale_address);
-        if (child < 0 || sys_wait((uint32_t)child) != 1) {
+        if (child < 0 || sys_wait((uint32_t)child) != 128 + SIGSEGV) {
             fail("stale TLB");
         }
     }

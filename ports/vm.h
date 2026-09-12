@@ -278,6 +278,9 @@ NevaStatus vm_area_remove_owned(VmAreaMap* map, uintptr_t start, uintptr_t end,
 NevaStatus vm_area_clone_inheritable(VmAreaMap* destination,
                                      const VmAreaMap* source);
 const VmArea* vm_area_find(const VmAreaMap* map, uintptr_t address);
+// Authoritative execute permission, independent of resident page-table state.
+// Pins the address space and takes its VM lock; does not fault pages in.
+int vm_address_executable(VmAddressState* state, uintptr_t address);
 
 NevaStatus vm_area_protect_prepare(VmAreaMap* map, uintptr_t start,
                                    uintptr_t end, VmProt prot,

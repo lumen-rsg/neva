@@ -9,6 +9,10 @@
 
 #define AUTH_SESSION_AUTOLOGIN 2U
 
+// Kept separately from the initial session leader. A pipeline or dash may own
+// the UART while nsh waits; restoring nsh would steal that job's terminal.
+static uint32_t g_foreground_group;
+
 static uint32_t startup_handle(const char* name, uint32_t type) {
     NevaStartupHandleV1 record;
     if (neva_startup_find(name, &record) != NEVA_STATUS_OK
@@ -91,7 +95,8 @@ static uint32_t mint_catalog(uint32_t port) {
             | neva_session_control_method_mask(SESSION_CONTROL_RPC_CREATE_JOB)
             | neva_session_control_method_mask(
                   SESSION_CONTROL_RPC_DUP_OWN_GROUP)
-            | neva_session_control_method_mask(SESSION_CONTROL_RPC_JOIN_JOB),
+            | neva_session_control_method_mask(SESSION_CONTROL_RPC_JOIN_JOB)
+            | neva_session_control_method_mask(SESSION_CONTROL_RPC_SET_FOREGROUND),
         .interface_id = NEVA_USER_CATALOG_INTERFACE_BASE + neva_geteuid(),
     };
     int64_t remote = (int64_t)sys_rpc(
@@ -242,31 +247,87 @@ static uint32_t duplicate_tty_state_event(uint32_t tty) {
     return result.status == NEVA_STATUS_OK ? result.handle : 0;
 }
 
-static int restore_tty_after_restart(uint32_t tty, uint32_t group,
+static int restore_tty_after_restart(uint32_t tty,
                                      uint32_t* state_event) {
-    if (!state_event || !*state_event) return -1;
-    NevaStatus status = sys_event_wait(*state_event, 0, EVENT_WAIT_NONBLOCK);
+    if (!state_event) return -1;
+    NevaStatus status = *state_event
+        ? sys_event_wait(*state_event, 0, EVENT_WAIT_NONBLOCK | EVENT_WAIT_PEEK)
+        : NEVA_STATUS_PEER_RESTARTED;
+    // This is a lifecycle observer, not a terminal reader. Consuming a shared
+    // readiness token here can strand input between the reader's query/wait.
     if (status == NEVA_STATUS_OK || status == NEVA_STATUS_WOULD_BLOCK) return 0;
     if (status != NEVA_STATUS_PEER_RESTARTED
         && status != NEVA_STATUS_PEER_CLOSED
         && status != NEVA_STATUS_CANCELLED) return -1;
-    (void)sys_handle_close(*state_event);
+    if (*state_event) (void)sys_handle_close(*state_event);
     *state_event = 0;
-    if (neva_tty_set_foreground(tty, group) != NEVA_STATUS_OK) return -1;
+    status = neva_tty_set_foreground(tty, g_foreground_group);
+    // If the old foreground exited, allow the queued shell request to return
+    // ownership to its live group. Keep the UART closed until that succeeds.
+    if (status == NEVA_STATUS_STALE || status == NEVA_STATUS_INVALID_ARGUMENT
+        || status == NEVA_STATUS_PEER_RESTARTED) return 0;
+    if (status != NEVA_STATUS_OK) return -1;
     *state_event = duplicate_tty_state_event(tty);
     if (!*state_event) return -1;
     neva_println("C8_TTY_RESTART: foreground authority restored PASS");
     return 1;
 }
 
+static NevaStatus foreground_change_access(uint32_t job_control, uint64_t session_id, uint32_t pid) {
+    NevaProcessGroupInfoV1 foreground;
+    if (g_foreground_group
+        && (NevaStatus)(int64_t)sys_rpc(g_foreground_group, PROCESS_GROUP_RPC_QUERY,
+               (uintptr_t)&foreground, sizeof(foreground)) == NEVA_STATUS_OK
+        && (NevaStatus)(int64_t)sys_rpc(g_foreground_group, PROCESS_GROUP_RPC_CONTAINS_PROCESS,
+               pid, foreground.generation) == NEVA_STATUS_OK) return NEVA_STATUS_OK;
+    int64_t own = (int64_t)sys_rpc(job_control, JOB_CONTROL_RPC_DUP_MEMBER_GROUP, pid, session_id);
+    if (own <= 0 || own > UINT32_MAX) return NEVA_STATUS_ACCESS_DENIED;
+    NevaStatus status = (NevaStatus)(int64_t)sys_rpc((uint32_t)own,
+        PROCESS_GROUP_RPC_SIGNAL_IF_MEMBER_UNMASKED, pid, SIGTTOU);
+    (void)sys_handle_close((uint32_t)own);
+    return status == NEVA_STATUS_WOULD_BLOCK ? NEVA_STATUS_OK
+        : status == NEVA_STATUS_OK ? NEVA_STATUS_INTERRUPTED : status;
+}
+
 static int serve_catalog(uint32_t binding, uint32_t catalog, uint32_t system,
-                         uint32_t group, uint32_t job_control,
+                         uint32_t group, uint32_t job_control, uint32_t tty,
                          const NevaProcessInfoV1* process_info,
                          const NevaProcessGroupInfoV1* group_info) {
     uint64_t now = sys_rpc(system, SYSTEM_RPC_UPTIME, 0, 0);
     NevaServiceInvocation call = sys_service_recv(
         binding, (now + 1U) * 1000000ULL);
     if (call.status != NEVA_STATUS_OK) return 0;
+    if (call.method == SESSION_CONTROL_RPC_SET_FOREGROUND) {
+        NevaProcessGroupInfoV1 target;
+        NevaStatus status = valid_session_member(&call, job_control, group_info)
+            && call.handle && !call.second_handle && call.arg0 > 0 && call.arg0 <= UINT32_MAX
+            && call.arg1 == group_info->session_id
+            ? (NevaStatus)(int64_t)sys_rpc(call.handle, PROCESS_GROUP_RPC_VALIDATE_SIGNAL_AUTHORITY,
+                  call.arg0, call.arg1) : NEVA_STATUS_ACCESS_DENIED;
+        if (status == NEVA_STATUS_OK) status = (NevaStatus)(int64_t)sys_rpc(
+            call.handle, PROCESS_GROUP_RPC_QUERY, (uint64_t)(uintptr_t)&target, sizeof(target));
+        if (status == NEVA_STATUS_OK
+            && (target.generation != call.arg0 || target.session_id != group_info->session_id
+                || target.job_control_id != group_info->job_control_id)) status = NEVA_STATUS_ACCESS_DENIED;
+        if (status == NEVA_STATUS_OK) {
+            status = foreground_change_access(job_control, group_info->session_id, call.caller_pid);
+        }
+        int64_t recovered = status == NEVA_STATUS_OK ? (int64_t)sys_rpc(
+            job_control, JOB_CONTROL_RPC_RECOVER_GROUP, call.handle, target.generation) : 0;
+        uint32_t retained = recovered > 0 && recovered <= UINT32_MAX ? (uint32_t)recovered : 0;
+        if (status == NEVA_STATUS_OK && !retained) status = NEVA_STATUS_ACCESS_DENIED;
+        if (status == NEVA_STATUS_OK) status = neva_tty_set_foreground(tty, retained);
+        if (status == NEVA_STATUS_OK) {
+            if (g_foreground_group) (void)sys_handle_close(g_foreground_group);
+            g_foreground_group = retained;
+            retained = 0;
+        }
+        if (retained) (void)sys_handle_close(retained);
+        if (call.handle) (void)sys_handle_close(call.handle);
+        if (call.second_handle) (void)sys_handle_close(call.second_handle);
+        (void)sys_service_reply(binding, call.invocation, (uint64_t)(int64_t)status, 0);
+        return 0;
+    }
     if (call.method == NAMED_RPC_COUNT) {
         (void)sys_service_reply(binding, call.invocation, 1, 0);
         return 0;
@@ -476,13 +537,13 @@ static int serve_catalog(uint32_t binding, uint32_t catalog, uint32_t system,
 
 static int recover_live_session(uint32_t job_control, uint32_t manager_domain,
                                 uint32_t system, uint32_t tty) {
-    NevaJobControlEnumerateEntryV1 entries[4] = { 0 };
+    NevaJobControlEnumerateEntryV1 entries[NEVA_PROCESS_GROUP_MAX_MEMBERS] = { 0 };
     NevaJobControlEnumerateV1 enumeration = {
         .magic = NEVA_JOB_CONTROL_ENUMERATE_MAGIC,
         .version = NEVA_JOB_CONTROL_ABI_VERSION,
         .size = sizeof(enumeration),
         .entries_address = (uint64_t)(uintptr_t)entries,
-        .capacity = 4,
+        .capacity = NEVA_PROCESS_GROUP_MAX_MEMBERS,
     };
     if ((NevaStatus)(int64_t)sys_rpc(
             job_control, JOB_CONTROL_RPC_ENUMERATE,
@@ -564,7 +625,21 @@ static int recover_live_session(uint32_t job_control, uint32_t manager_domain,
                != NEVA_STATUS_OK) {
         return -1;
     }
-    if (neva_tty_set_foreground(tty, group) != NEVA_STATUS_OK) return -1;
+    NevaProcessGroupInfoV1 foreground;
+    NevaServiceResult owner = sys_service_call(tty, PTY_SLAVE_RPC_GET_FOREGROUND_INFO,
+        (uint64_t)(uintptr_t)&foreground, 0, 0, sizeof(foreground), NEVA_DEADLINE_INFINITE);
+    if (owner.status != NEVA_STATUS_OK) return -1;
+    for (uint32_t i = 0; i < enumeration.count; i++) {
+        if (entries[i].process_group_id != foreground.process_group_id
+            || entries[i].process_group_generation != foreground.generation
+            || foreground.session_id != group_info.session_id
+            || foreground.job_control_id != group_info.job_control_id) continue;
+        int64_t recovered = (int64_t)sys_rpc(job_control, JOB_CONTROL_RPC_RECOVER_GROUP,
+            entries[i].group_handle, foreground.generation);
+        if (recovered > 0 && recovered <= UINT32_MAX) g_foreground_group = (uint32_t)recovered;
+        break;
+    }
+    if (!g_foreground_group) return -1;
     uint32_t tty_state_event = duplicate_tty_state_event(tty);
     if (!tty_state_event) return -1;
     int64_t event_result = (int64_t)sys_rpc(
@@ -582,9 +657,9 @@ static int recover_live_session(uint32_t job_control, uint32_t manager_domain,
                 exit_event, 0, EVENT_WAIT_NONBLOCK))
            == NEVA_STATUS_WOULD_BLOCK) {
         if (restore_tty_after_restart(
-                tty, group, &tty_state_event) < 0) return -1;
+                tty, &tty_state_event) < 0) return -1;
         (void)serve_catalog(
-            binding, catalog, system, group, job_control,
+            binding, catalog, system, group, job_control, tty,
             &process_info, &group_info);
     }
     (void)sys_handle_close(exit_event);
@@ -625,16 +700,6 @@ void main(void) {
         sys_exit(1);
     }
 
-    NevaDomainLimitsV1 critical = session_limits(NEVA_DOMAIN_FLAG_CRITICAL);
-    int64_t critical_result = sys_factory_create_domain(factory, &critical);
-    int64_t domain_result = sys_factory_create_domain(factory, &limits);
-    if (critical_result != NEVA_STATUS_INVALID_ARGUMENT
-        || domain_result <= 0 || domain_result > UINT32_MAX
-        || foreign_domain_probe(factory, executable, manager_domain)
-               != NEVA_STATUS_ACCESS_DENIED) {
-        neva_println("B8_SESSION_MANAGER: FAIL factory scope");
-        sys_exit(1);
-    }
     NevaServiceResult tty_result = sys_service_call(
         tty_control, TTY_CONTROLLER_RPC_OPEN_UART, 0, 0, 0, 0,
         NEVA_DEADLINE_INFINITE);
@@ -649,6 +714,21 @@ void main(void) {
         neva_println("C7_MANAGER_RESTART: FAIL");
         sys_exit(1);
     }
+    // A recovered session already owns its child domain. Do not allocate an
+    // unused domain every time its manager is replaced.
+    NevaDomainLimitsV1 critical = session_limits(NEVA_DOMAIN_FLAG_CRITICAL);
+    int64_t critical_result = sys_factory_create_domain(factory, &critical);
+    int64_t domain_result = sys_factory_create_domain(factory, &limits);
+    if (critical_result != NEVA_STATUS_INVALID_ARGUMENT
+        || domain_result <= 0 || domain_result > UINT32_MAX
+        || foreign_domain_probe(factory, executable, manager_domain)
+               != NEVA_STATUS_ACCESS_DENIED) {
+        neva_println("B8_SESSION_MANAGER: FAIL factory scope");
+        sys_exit(1);
+    }
+    NevaServiceResult client_tty = sys_service_call(tty_control, TTY_CONTROLLER_RPC_OPEN_UART,
+        NEVA_TTY_OPEN_CLIENT, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+    if (client_tty.status != NEVA_STATUS_OK || !client_tty.handle) sys_exit(1);
     uint32_t domain = (uint32_t)domain_result;
     uint32_t port = create_catalog(factory);
     uint32_t binding = port ? bind_catalog(port, manager_domain, 1) : 0;
@@ -668,7 +748,8 @@ void main(void) {
     }
     uint32_t empty_event = (uint32_t)empty_result;
     int64_t process_result = spawn_shell(
-        factory, executable, domain, console, system, root, catalog, tty);
+        factory, executable, domain, console, system, root, catalog, client_tty.handle);
+    (void)sys_handle_close(client_tty.handle);
     if (process_result <= 0 || process_result > UINT32_MAX) {
         neva_println("B8_SESSION_MANAGER: FAIL shell spawn");
         sys_exit(1);
@@ -724,6 +805,9 @@ void main(void) {
         sys_exit(1);
     }
     uint32_t group = (uint32_t)group_result;
+    g_foreground_group = sys_handle_dup(group,
+        HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER);
+    if (!g_foreground_group) sys_exit(1);
     NevaProcessGroupInfoV1 group_info;
     int64_t process_state_event = (int64_t)sys_rpc(
         process, PROCESS_RPC_DUP_STATE_EVENT, 0, 0);
@@ -917,12 +1001,12 @@ void main(void) {
            && sys_event_wait(exit_event, 0, EVENT_WAIT_NONBLOCK)
                   == NEVA_STATUS_WOULD_BLOCK) {
         if (restore_tty_after_restart(
-                tty, group, &tty_state_event) < 0) {
+                tty, &tty_state_event) < 0) {
             neva_println("C8_SESSION_TTY: FAIL restart recovery");
             sys_exit(1);
         }
         restart_manager = serve_catalog(
-            binding, catalog, system, group, job_control, &info, &group_info);
+            binding, catalog, system, group, job_control, tty, &info, &group_info);
     }
     if (restart_manager) sys_exit(77);
     (void)sys_handle_close(tty_state_event);

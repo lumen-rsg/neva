@@ -30,6 +30,7 @@ void event_capability_removed(NevaEvent* event, uint32_t holder_pid);
 // Counter and intrusive-queue primitives require caller-provided locking. The
 // scheduler uses its global lock; host tests exercise the same transitions.
 NevaStatus event_state_consume(NevaEvent* event);
+NevaStatus event_state_peek(const NevaEvent* event);
 NevaStatus event_state_prepare_signal(NevaEvent* event, uint64_t count,
                                       uint64_t* wake_count);
 void event_state_enqueue(NevaEvent* event, NevaThread* thread);

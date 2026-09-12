@@ -1002,6 +1002,40 @@ static int test_fault_claim_cancellation(void) {
     return failed;
 }
 
+static int test_executable_address_policy(void) {
+    vm_area_pool_init();
+    VmAddressState state;
+    vm_address_state_init(&state);
+    VmAreaSpec image = {
+        .start = USER_CODE_BASE, .end = USER_CODE_BASE + USER_PAGE_SIZE,
+        .prot = VM_PROT_READ | VM_PROT_EXEC, .max_prot = VM_PROT_READ | VM_PROT_EXEC,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
+        .kind = VM_AREA_IMAGE, .attributes = VM_AREA_RESERVED,
+    };
+    int failed = expect(vm_area_insert(&state.areas, &image) == NEVA_STATUS_OK,
+                        "insert nonresident executable image policy");
+    failed += expect(vm_address_executable(&state, image.start)
+        && vm_address_executable(&state, image.end - 1)
+        && !vm_address_executable(&state, image.end)
+        && !vm_address_executable(&state, 0)
+        && !vm_address_executable(&state, USER_STACK_TOP),
+        "execute permission uses VMA bounds without a resident PTE");
+    VmAreaSpec non_executable = image;
+    non_executable.start = image.end;
+    non_executable.end += USER_PAGE_SIZE;
+    non_executable.prot = VM_PROT_READ;
+    failed += expect(vm_area_insert(&state.areas, &non_executable) == NEVA_STATUS_OK,
+                     "insert NX image with an RX maximum");
+    failed += expect(!vm_address_executable(&state, non_executable.start),
+                     "current NX overrides maximum RX");
+    failed += expect(vm_address_begin_destroy(&state) == NEVA_STATUS_OK,
+                     "execute query releases its address-space pin");
+    failed += expect(!vm_address_executable(&state, image.start), "dying address space denies execute");
+    vm_area_map_destroy(&state.areas);
+    failed += expect(vm_address_finish_destroy(&state) == NEVA_STATUS_OK, "finish query fixture teardown");
+    return failed;
+}
+
 int main(void) {
     int failed = 0;
     failed += test_range_and_layout();
@@ -1018,6 +1052,7 @@ int main(void) {
     failed += test_fork_clone_pool_rollback();
     failed += test_randomized_reference_model();
     failed += test_fault_claim_cancellation();
+    failed += test_executable_address_policy();
     if (failed == 0) puts("vm_test: PASS");
     return failed == 0 ? 0 : 1;
 }

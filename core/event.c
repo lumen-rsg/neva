@@ -54,7 +54,8 @@ NevaStatus event_wait(NevaEvent* event, NevaThread* thread,
                       uint64_t deadline_ns, uint32_t flags,
                       TrapFrame* frame, int* blocked_out) {
     if (!event || !thread || !frame || !blocked_out
-        || (flags & ~EVENT_WAIT_FLAGS_MASK) != 0) {
+        || (flags & ~EVENT_WAIT_FLAGS_MASK) != 0
+        || ((flags & EVENT_WAIT_PEEK) && !(flags & EVENT_WAIT_NONBLOCK))) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     return scheduler_event_wait(event, thread, deadline_ns, flags, frame,

@@ -143,6 +143,11 @@ Every kernel object follows this pattern:
 | CREDENTIAL_APPLY | 41 | Consume a credential token in its bound process |
 | WAIT_CAPABILITY | 66 | Wait through a retained Process or ProcessGroup capability |
 | EXEC_IMAGE | 67 | Replace from an executable capability with an opaque personality handoff page |
+| SIGNAL_ACTION | 68 | Query/update a handler and its delivery mask |
+| SIGNAL_MASK | 69 | Query/update the blocked mask and report the delivery epoch |
+| SIGNAL_SUSPEND | 70 | Atomically install a temporary mask and wait for a caught signal |
+| SIGNAL_UNWIND | 71 | Abandon a handler frame when libc jumps outside its stack frame |
+| BYTE_STREAM_CREATE | 72 | Create anonymous reader/writer endpoints (status x0, handles x1/x2) |
 
 ### Handle Table
 

@@ -69,6 +69,7 @@ kernel_sources = files(
     'core/service_queue.c',
     'core/handle.c',
     'core/event.c',
+    'core/byte_stream.c',
     'core/event_state.c',
     'core/trap.c',
     'core/ipc_console.c',

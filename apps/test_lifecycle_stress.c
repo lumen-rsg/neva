@@ -41,7 +41,7 @@ static int exercise_fault(void) {
         *invalid = 1;
         sys_exit(99);
     }
-    return child > 0 && sys_wait((uint32_t)child) == 1 ? 0 : -1;
+    return child > 0 && sys_wait((uint32_t)child) == 128 + SIGSEGV ? 0 : -1;
 }
 
 static int exercise_orphan(void) {

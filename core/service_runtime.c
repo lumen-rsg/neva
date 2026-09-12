@@ -1726,8 +1726,9 @@ static uint64_t process_group_rpc(NevaObject* object,
         spinlock_irq_restore(flags);
         return (uint64_t)(int64_t)status;
     }
-    int signal_if_member =
-        message->method == PROCESS_GROUP_RPC_SIGNAL_IF_MEMBER;
+    int conditional_signal = message->method == PROCESS_GROUP_RPC_SIGNAL_IF_MEMBER_UNMASKED;
+    int signal_if_member = conditional_signal
+        || message->method == PROCESS_GROUP_RPC_SIGNAL_IF_MEMBER;
     if (message->method != PROCESS_GROUP_RPC_SIGNAL && !signal_if_member) {
         return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
     }
@@ -1735,6 +1736,7 @@ static uint64_t process_group_rpc(NevaObject* object,
         ? (uint32_t)message->arg1 : (uint32_t)message->arg0;
     uint32_t member_pid = signal_if_member ? (uint32_t)message->arg0 : 0;
     if (signal_number == 0 || signal_number >= NEVA_SIGNAL_COUNT
+        || (conditional_signal && signal_number == SIGKILL)
         || (signal_if_member && message->arg1 > UINT32_MAX)
         || (signal_if_member && (message->arg0 == 0
                                  || message->arg0 > UINT32_MAX))
@@ -1789,7 +1791,7 @@ static uint64_t process_group_rpc(NevaObject* object,
     }
     if (status == NEVA_STATUS_OK) {
         status = scheduler_signal_process_group(
-            members, count, (int)signal_number);
+            members, count, (int)signal_number, conditional_signal ? member_pid : 0);
     }
     for (uint32_t i = 0; i < pinned; i++) {
         scheduler_thread_release(members[i]);
@@ -2702,13 +2704,7 @@ void service_process_abort_fork(NevaThread* parent, NevaThread* child,
     }
 }
 
-void service_process_resources_released(NevaThread* thread) {
-    if (!thread || !thread->service_process || !thread->service_domain) return;
-    NevaProcessObject* process = thread->service_process;
-    int bootstrap_init_died = process == g_bootstrap_init_process;
-    device_resource_domain_released((NevaObject*)thread->service_domain);
-    service_cancel_calls(thread->id);
-    job_control_detach_exit(process);
+static void process_notify_exit(NevaProcessObject* process) {
     NevaEvent* waiters[PROCESS_EXIT_WAITER_MAX] = { 0 };
     uint64_t flags = spinlock_acquire_irqsave(&process->lock);
     uint32_t waiter_count = process->exit_waiter_count;
@@ -2716,14 +2712,27 @@ void service_process_resources_released(NevaThread* thread) {
         waiters[i] = process->exit_waiters[i];
         process->exit_waiters[i] = NULL;
     }
-    (void)event_signal(process->state_event, 1);
     process->exit_waiter_count = 0;
     spinlock_release(&process->lock);
     spinlock_irq_restore(flags);
+    // Capability child-wait matching nests scheduler -> Process. Event
+    // notification takes the scheduler lock, so publish only after dropping
+    // the Process lock. The reaper's process reference retains state_event.
+    (void)event_signal(process->state_event, 1);
     for (uint32_t i = 0; i < waiter_count; i++) {
         (void)event_signal(waiters[i], 1);
         object_release(&waiters[i]->base);
     }
+}
+
+void service_process_resources_released(NevaThread* thread) {
+    if (!thread || !thread->service_process || !thread->service_domain) return;
+    NevaProcessObject* process = thread->service_process;
+    int bootstrap_init_died = process == g_bootstrap_init_process;
+    device_resource_domain_released((NevaObject*)thread->service_domain);
+    service_cancel_calls(thread->id);
+    job_control_detach_exit(process);
+    process_notify_exit(process);
     domain_release_reservation(thread->service_domain,
                                &process->reserved_quota,
                                process->reserved_handles, thread->id);

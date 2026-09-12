@@ -44,6 +44,11 @@ typedef struct {
     uint32_t     pending;            // Bitmask of pending signals
     uint32_t     blocked;            // Bitmask of blocked signals
     uint32_t     synchronous;        // Pending faults tied to the saved EL0 frame
+    uint32_t     handler_masks[NSIG];
+    uint32_t     saved_mask;
+    uint32_t     suspend_mask;
+    uint64_t     delivery_epoch;
+    int          suspended_mask;
     TrapFrame    saved_frame;        // Saved frame for sigreturn
     NevaFpState  saved_fp_state;     // Interrupted FP/SIMD state for sigreturn
     int          in_signal;          // 1 = currently in signal handler
@@ -77,6 +82,7 @@ typedef enum {
     BLOCK_REASON_EVENT,
     BLOCK_REASON_CHILD,
     BLOCK_REASON_PAGER,
+    BLOCK_REASON_SIGNAL,
 } BlockReason;
 
 struct NevaThread;
@@ -117,6 +123,7 @@ typedef struct NevaThread {
     uint32_t parent_pid;         // 0 = kernel-spawned
     ThreadState state;
     int32_t exit_code;            // Exit code (set by sys_exit, read by sys_wait)
+    uint32_t exit_signal;         // Zero for ordinary exit, otherwise the fatal signal.
     ThreadPriority priority;
     HandleEntry* handles;        // Per-process handle table (NULL = use global)
     uint32_t handle_count;       // Next free slot in handles[]
@@ -255,11 +262,16 @@ int scheduler_commit_current_block(NevaThread* t);
 void scheduler_cancel_current_block(NevaThread* t);
 NevaThread* scheduler_get_thread(int idx);
 int scheduler_request_kill(uint32_t pid, int exit_code);
+int scheduler_request_signal_kill(uint32_t pid, int signal_number);
 int scheduler_resume_thread(uint32_t pid);
 int scheduler_signal_thread(NevaThread* thread, int signal_number);
+void scheduler_signal_action(NevaThread* thread, int sig, sighandler_t handler,
+                             uint32_t mask, int update, TrapFrame* frame);
+uint32_t scheduler_signal_mask(NevaThread* thread, int operation, uint32_t mask);
+int scheduler_signal_suspend(NevaThread* thread, uint32_t mask, TrapFrame* frame);
 NevaStatus scheduler_signal_process_group(NevaThread* const* members,
                                           uint32_t member_count,
-                                          int signal_number);
+                                          int signal_number, uint32_t unmasked_member_pid);
 
 // Blocking syscalls prepare their saved TrapFrame before switching away.
 NevaStatus scheduler_wait_child(NevaThread* parent, uint32_t child_selector,

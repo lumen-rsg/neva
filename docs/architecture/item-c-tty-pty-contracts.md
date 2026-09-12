@@ -8,6 +8,9 @@ Applies to: milestone C8 in
 Dependencies: the Item C event and C7 process/job-control contracts, plus the
 Item B restart-stable service runtime
 
+The appended foreground-leader query and control-character query selector are
+specified in `docs/architecture/silt-signal-extensions.md`.
+
 ## Decision and boundary
 
 This document freezes the C8 terminal ABI. Numeric values, record layouts,
@@ -125,14 +128,41 @@ generation, and nonzero session identity before replacing the old foreground
 authority. The session manager and shell retain policy ownership; ttyd retains
 only the attenuated group handle and opaque session metadata.
 
-Reads from a process outside the foreground group return `ACCESS_DENIED` after
-signalling `SIGTTIN` through the caller's transferred group capability. With
-`TOSTOP`, a background write similarly signals `SIGTTOU` and returns
-`INTERRUPTED`; otherwise writes remain permitted. The UID-scoped session
+For the UART, controller `OPEN_UART` accepts `NEVA_TTY_OPEN_CLIENT` in arg0
+to mint a slave without direct `SET_FOREGROUND` method authority. Sessiond
+retains the control remote and gives the client remote to nsh and descendants.
+Libneva routes their foreground changes through session catalog method 25,
+`SET_FOREGROUND(generation, session, transferred_group)`. Sessiond validates
+the caller's live membership and the target's signal authority, generation,
+session and JobControl identity, then retains the group on successful handoff.
+Private PTY masters retain their existing direct-control behavior.
+
+Slave method 12, `GET_FOREGROUND_INFO`, copies the retained owner's
+`NevaProcessGroupInfoV1`; it returns metadata, not new signal authority. A
+replacement sessiond matches that exact group/generation against JobControl
+enumeration and recovers it through its existing administration capability.
+Enumeration covers the full bounded 40-member snapshot instead of four entries.
+Neither recovery path selects the initial nsh group merely because it is the
+session leader. A restarted UART blocks reads/writes until ownership is restored
+and discards input received while no owner exists.
+
+See [D4 active-job recovery](d4-active-job-recovery.md) for the crash-injection
+tests and the deliberately narrower ownership-continuity contract.
+
+Reads from a process outside the foreground group return `ACCESS_DENIED`.
+ProcessGroup RPC 7 conditionally generates the group signal only when the
+authenticated member neither blocks nor ignores it. Suppressed SIGTTIN still
+denies input, without stopping peers. With `TOSTOP`, a background write sends
+SIGTTOU and returns `INTERRUPTED`, or proceeds without generating a signal if
+the caller blocks/ignores SIGTTOU. SET_ATTRIBUTES applies that rule regardless
+of TOSTOP; sessiond applies it to client UART foreground handoffs. The UID-scoped session
 manager resolves `DUP_OWN_GROUP` through its JobControl authority and the
 kernel-authenticated caller PID; ttyd never gains ambient PID signal authority.
 The session manager provides a scoped terminal Remote or changes foreground
 authority at job transition boundaries.
+
+See [D4 background terminal policy](d4-background-terminal-policy.md) for
+the supported UART profile, authority checks, and stop/continue/EINTR tests.
 
 ## Bounds, backpressure, and teardown
 

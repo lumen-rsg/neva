@@ -7,6 +7,17 @@ host_test_args = [
 host_include_dirs = include_directories('../../ports', '../../core')
 thread_dependency = dependency('threads', native: true)
 
+process_exit_notification_test = executable(
+    'process_exit_notification_test',
+    files('process_exit_notification_test.c'),
+    native: true,
+    c_args: host_test_args + ['-UNDEBUG', '-ffunction-sections', '-fdata-sections'],
+    link_args: ['-Wl,--gc-sections'],
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('process-exit-notification', process_exit_notification_test, suite: 'host')
+
 item_c_abi_test = executable(
     'item_c_abi_test',
     files('item_c_abi_test.c'),
@@ -385,3 +396,13 @@ parser_boundary_test = executable(
     install: false,
 )
 test('parser-boundaries', parser_boundary_test, suite: 'host')
+
+byte_stream_test = executable(
+    'byte_stream_test',
+    files('byte_stream_test.c'),
+    native: true,
+    c_args: host_test_args + ['-UNDEBUG'],
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('byte-stream', byte_stream_test, suite: 'host')

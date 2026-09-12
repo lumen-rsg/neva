@@ -125,7 +125,7 @@ void main(void) {
 
     child = sys_fork();
     if (child == 0) write_read_only_image();
-    if (child < 0 || sys_wait((uint32_t)child) != 1) {
+    if (child < 0 || sys_wait((uint32_t)child) != 128 + SIGSEGV) {
         fail("read-only image became writable");
     }
 

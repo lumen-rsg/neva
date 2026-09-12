@@ -45,6 +45,14 @@ typedef struct {
     uint32_t output_queue_rejects;
 } TtyState;
 
+// Read-only QEMU snapshots inspect these scalars without shipping EL0 DWARF.
+// Keep the diagnostic layout in tools/qemu_snapshot.py synchronized.
+_Static_assert(sizeof(TtyState) == 1008 && offsetof(TtyState, flags) == 4
+    && offsetof(TtyState, foreground_group) == 16 && offsetof(TtyState, foreground_generation) == 20
+    && offsetof(TtyState, session_id) == 24 && offsetof(TtyState, edit_length) == 992
+    && offsetof(TtyState, input.head) == 344 && offsetof(TtyState, input.count) == 346
+    && offsetof(TtyState, output.count) == 862, "update QEMU terminal snapshot layout");
+
 static uint32_t g_port;
 static uint32_t g_binding;
 static uint32_t g_console;
@@ -310,12 +318,13 @@ static uint32_t mint_remote(uint32_t type, uint64_t interface_id,
     return result > 0 && result <= UINT32_MAX ? (uint32_t)result : 0;
 }
 
-static uint32_t mint_slave(uint64_t object_id) {
+static uint32_t mint_slave(uint64_t object_id, int client) {
     uint32_t methods = 0;
     for (uint32_t method = PTY_SLAVE_RPC_QUERY;
-         method <= PTY_SLAVE_RPC_QUERY_STATS; method++) {
+         method <= PTY_SLAVE_RPC_GET_FOREGROUND_INFO; method++) {
         methods |= neva_tty_method_mask(method);
     }
+    if (client) methods &= ~neva_tty_method_mask(PTY_SLAVE_RPC_SET_FOREGROUND);
     return mint_remote(NEVA_OBJECT_TYPE_PTY_SLAVE,
                        NEVA_PTY_SLAVE_INTERFACE_ID, object_id, methods);
 }
@@ -355,7 +364,15 @@ static void serve_controller(const NevaServiceInvocation* call) {
         return;
     }
     if (call->method == TTY_CONTROLLER_RPC_OPEN_UART) {
-        reply_handle(call, mint_slave(TTY_UART_OBJECT_ID));
+        if (call->arg0 > NEVA_TTY_OPEN_CLIENT || call->arg1 || call->payload_length
+            || call->handle || call->second_handle) {
+            if (call->handle) (void)sys_handle_close(call->handle);
+            if (call->second_handle) (void)sys_handle_close(call->second_handle);
+            (void)sys_service_reply(g_binding, call->invocation,
+                                    (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+        } else {
+            reply_handle(call, mint_slave(TTY_UART_OBJECT_ID, call->arg0 == NEVA_TTY_OPEN_CLIENT));
+        }
         return;
     }
     if (call->method == TTY_CONTROLLER_RPC_CREATE_PTY) {
@@ -390,7 +407,7 @@ static void serve_master(const NevaServiceInvocation* call) {
             | ((uint64_t)tty->input.count << 16) | tty->output.count;
         (void)sys_service_reply(g_binding, call->invocation, packed, 0);
     } else if (call->method == PTY_MASTER_RPC_OPEN_SLAVE) {
-        reply_handle(call, mint_slave(tty->terminal_id));
+        reply_handle(call, mint_slave(tty->terminal_id, 0));
     } else if (call->method == PTY_MASTER_RPC_WRITE_INPUT) {
         NevaStatus status = call->payload_length > 0
             ? tty_input(tty, (const uint8_t*)(uintptr_t)USER_IPCBUF_BASE,
@@ -449,6 +466,21 @@ static int foreground_contains(const TtyState* tty, uint32_t pid) {
         pid, tty->foreground_generation) == NEVA_STATUS_OK;
 }
 
+static NevaStatus background_access(const NevaServiceInvocation* call, int foreground, int sig) {
+    if (foreground) return NEVA_STATUS_OK;
+    if (!call->handle) return NEVA_STATUS_ACCESS_DENIED;
+    NevaStatus status = (NevaStatus)(int64_t)sys_rpc(call->handle,
+        PROCESS_GROUP_RPC_SIGNAL_IF_MEMBER_UNMASKED, call->caller_pid, (uint64_t)sig);
+    // Suppression must not stop peers or leave a pending signal in the caller.
+    if (status == NEVA_STATUS_WOULD_BLOCK) {
+        return sig == SIGTTIN ? NEVA_STATUS_ACCESS_DENIED : NEVA_STATUS_OK;
+    }
+    if (status == NEVA_STATUS_OK) {
+        return sig == SIGTTIN ? NEVA_STATUS_ACCESS_DENIED : NEVA_STATUS_INTERRUPTED;
+    }
+    return status;
+}
+
 static void serve_slave(const NevaServiceInvocation* call) {
     TtyState* tty = tty_for_invocation(call, 0);
     if (!tty) {
@@ -458,6 +490,16 @@ static void serve_slave(const NevaServiceInvocation* call) {
     }
     int foreground = !tty->foreground_group
         || foreground_contains(tty, call->caller_pid);
+    // A restarted UART has no owner until sessiond restores its retained
+    // authority. Do not temporarily grant input/output to every session job.
+    if (tty->uart && !tty->foreground_group
+        && (call->method == PTY_SLAVE_RPC_READ || call->method == PTY_SLAVE_RPC_WRITE
+            || call->method == PTY_SLAVE_RPC_SET_ATTRIBUTES)) {
+        (void)sys_service_reply(g_binding, call->invocation,
+                                (uint64_t)(int64_t)NEVA_STATUS_WOULD_BLOCK, 0);
+        if (call->handle) (void)sys_handle_close(call->handle);
+        return;
+    }
     if (call->method == PTY_SLAVE_RPC_QUERY) {
         uint64_t packed = ((uint64_t)tty->flags << 32)
             | (tty->hung_up ? NEVA_TTY_STATE_HUNG_UP : 0)
@@ -468,11 +510,8 @@ static void serve_slave(const NevaServiceInvocation* call) {
         // The service invocation supplies the kernel-authenticated caller PID,
         // but only the caller's transferred ProcessGroup capability authorizes
         // stopping the complete background job.
-        NevaStatus background_signal = foreground ? NEVA_STATUS_OK
-            : call->handle ? (NevaStatus)(int64_t)sys_rpc(
-                  call->handle, PROCESS_GROUP_RPC_SIGNAL_IF_MEMBER,
-                  call->caller_pid, SIGTTIN)
-            : NEVA_STATUS_ACCESS_DENIED;
+        NevaStatus background_signal = tty->hung_up ? NEVA_STATUS_PEER_CLOSED
+            : background_access(call, foreground, SIGTTIN);
         uint8_t byte;
         int64_t result = tty->hung_up ? NEVA_STATUS_PEER_CLOSED
             : !foreground && background_signal != NEVA_STATUS_OK
@@ -487,14 +526,10 @@ static void serve_slave(const NevaServiceInvocation* call) {
     } else if (call->method == PTY_SLAVE_RPC_WRITE) {
         int stopped_write = !foreground
             && (tty->flags & NEVA_TTY_FLAG_TOSTOP) != 0;
-        NevaStatus background_signal = stopped_write && call->handle
-            ? (NevaStatus)(int64_t)sys_rpc(
-                  call->handle, PROCESS_GROUP_RPC_SIGNAL_IF_MEMBER,
-                  call->caller_pid, SIGTTOU)
-            : stopped_write ? NEVA_STATUS_ACCESS_DENIED : NEVA_STATUS_OK;
+        NevaStatus background_signal = tty->hung_up ? NEVA_STATUS_PEER_CLOSED
+            : background_access(call, !stopped_write, SIGTTOU);
         NevaStatus status = tty->hung_up ? NEVA_STATUS_PEER_CLOSED
-            : stopped_write && background_signal == NEVA_STATUS_OK
-            ? NEVA_STATUS_INTERRUPTED : stopped_write ? background_signal
+            : background_signal != NEVA_STATUS_OK ? background_signal
             : call->payload_length == 0 ? NEVA_STATUS_INVALID_ARGUMENT
             : tty_write_output(
                   tty, (const uint8_t*)(uintptr_t)USER_IPCBUF_BASE,
@@ -504,7 +539,27 @@ static void serve_slave(const NevaServiceInvocation* call) {
     } else if (call->method == PTY_SLAVE_RPC_DUP_STATE_EVENT) {
         reply_state_event(call);
     } else if (call->method == PTY_SLAVE_RPC_GET_ATTRIBUTES) {
-        (void)sys_service_reply(g_binding, call->invocation, tty->flags, 0);
+        uint64_t controls = tty->attributes.erase
+            | ((uint64_t)tty->attributes.kill << 8)
+            | ((uint64_t)tty->attributes.eof << 16)
+            | ((uint64_t)tty->attributes.intr << 24)
+            | ((uint64_t)tty->attributes.susp << 32);
+        (void)sys_service_reply(g_binding, call->invocation,
+            call->arg0 == 1 ? controls : tty->flags, 0);
+    } else if (call->method == PTY_SLAVE_RPC_GET_FOREGROUND) {
+        NevaProcessGroupInfoV1 info;
+        NevaStatus status = tty->foreground_group ? (NevaStatus)(int64_t)sys_rpc(
+            tty->foreground_group, PROCESS_GROUP_RPC_QUERY,
+            (uint64_t)(uintptr_t)&info, sizeof(info)) : NEVA_STATUS_NOT_FOUND;
+        (void)sys_service_reply(g_binding, call->invocation,
+            status == NEVA_STATUS_OK ? info.leader_process_id : (uint64_t)(int64_t)status, 0);
+    } else if (call->method == PTY_SLAVE_RPC_GET_FOREGROUND_INFO) {
+        NevaStatus status = call->payload_length != sizeof(NevaProcessGroupInfoV1)
+            || call->handle || call->second_handle ? NEVA_STATUS_INVALID_ARGUMENT
+            : !tty->foreground_group ? NEVA_STATUS_NOT_FOUND
+            : (NevaStatus)(int64_t)sys_rpc(tty->foreground_group, PROCESS_GROUP_RPC_QUERY,
+                  USER_IPCBUF_BASE, sizeof(NevaProcessGroupInfoV1));
+        (void)sys_service_reply(g_binding, call->invocation, (uint64_t)(int64_t)status, 0);
     } else if (call->method == PTY_SLAVE_RPC_SET_ATTRIBUTES) {
         NevaTtyAttributesV1* attributes =
             (NevaTtyAttributesV1*)(uintptr_t)USER_IPCBUF_BASE;
@@ -516,6 +571,10 @@ static void serve_slave(const NevaServiceInvocation* call) {
                 || attributes->reserved[0] != 0
                 || attributes->reserved[1] != 0
             ? NEVA_STATUS_INVALID_ARGUMENT : NEVA_STATUS_OK;
+        if (status == NEVA_STATUS_OK) {
+            status = tty->hung_up ? NEVA_STATUS_PEER_CLOSED
+                : background_access(call, foreground, SIGTTOU);
+        }
         if (status == NEVA_STATUS_OK) {
             tty->attributes = *attributes;
             tty->flags = attributes->flags;
@@ -546,8 +605,11 @@ static void serve_slave(const NevaServiceInvocation* call) {
                   foreground_request->session_id);
         uint32_t durable_group = status == NEVA_STATUS_OK
             ? sys_handle_dup(call->handle,
-                             HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL)
+                             HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_INSPECT)
             : NEVA_INVALID_HANDLE;
+        if (status == NEVA_STATUS_OK && !durable_group) {
+            durable_group = sys_handle_dup(call->handle, HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL);
+        }
         if (status == NEVA_STATUS_OK && !durable_group) {
             status = NEVA_STATUS_NO_MEMORY;
         }
@@ -620,6 +682,8 @@ static void drain_uart(void) {
     for (;;) {
         uint8_t byte = (uint8_t)sys_rpc(g_console, CONSOLE_RPC_GETC, 0, 0);
         if (byte == 0) break;
+        // Bytes received in the recovery gap have no authenticated owner.
+        if (!g_uart.foreground_group) continue;
         (void)tty_input_byte(&g_uart, byte);
     }
 }

@@ -1229,6 +1229,16 @@ const VmArea* vm_area_find(const VmAreaMap* map, uintptr_t address) {
     return NULL;
 }
 
+int vm_address_executable(VmAddressState* state, uintptr_t address) {
+    if (!state || address >= USER_STACK_TOP || vm_address_pin(state) != NEVA_STATUS_OK) return 0;
+    uint64_t flags = vm_address_lock(state);
+    const VmArea* area = vm_area_find(&state->areas, address);
+    int executable = area && area->kind != VM_AREA_GUARD && (area->prot & VM_PROT_EXEC) != 0;
+    vm_address_unlock(state, flags);
+    vm_address_unpin(state);
+    return executable;
+}
+
 int vm_area_check_invariants(const VmAreaMap* map) {
     if (!map || map->area_count > VM_MAX_AREAS_PER_PROCESS) return -1;
     uint32_t count = 0;

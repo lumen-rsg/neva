@@ -372,6 +372,8 @@ successful signals accumulate and successful waits consume exactly one token.
 ```c
 #define NEVA_DEADLINE_INFINITE UINT64_MAX
 #define EVENT_WAIT_NONBLOCK    (1U << 0)
+#define EVENT_WAIT_SIGNAL_EPOCH (1U << 1)
+#define EVENT_WAIT_PEEK        (1U << 2)
 
 #define WAIT_REPORT_EXITED     (1U << 0)
 #define WAIT_REPORT_STOPPED    (1U << 1)
@@ -407,6 +409,17 @@ nonzero counter and a nonempty waiter queue are never simultaneously published.
 A deadline is an absolute monotonic nanosecond value;
 `NEVA_DEADLINE_INFINITE` means no timeout. A nonblocking wait ignores the deadline
 and returns `NEVA_STATUS_WOULD_BLOCK` if no token is available.
+
+The appended `EVENT_WAIT_PEEK` flag requires `EVENT_WAIT_NONBLOCK`. Under the
+same scheduler lock it observes readiness or sticky completion without consuming
+a token, reserving readiness, or joining the wait queue. It requires the same
+READ right as a consuming wait. A later wait may observe different state. Unknown
+flags and a blocking peek return `NEVA_STATUS_INVALID_ARGUMENT`. When combined
+with `EVENT_WAIT_SIGNAL_EPOCH`, the caught-signal epoch check in x3 still takes
+precedence and can return `NEVA_STATUS_INTERRUPTED` without consuming anything.
+This permits lifecycle observers such as sessiond to detect terminal-service
+replacement without stealing a reader's readiness notification. See
+`d4-terminal-observer-wakeup.md` for the reproduced failure and acceptance.
 
 One locked state transition chooses the winner among signal, timeout,
 deliverable-signal interruption, cancellation, revocation, and object death.
