@@ -7,7 +7,9 @@ a bootable ARM64 Image, EL1 entry, polling UART, bounded DTB parsing,
 4 KiB MMU mappings with caches and W^X, controlled protection-fault tests,
 GICv3 initialization, per-CPU 100 Hz timers, eight-core PSCI bring-up, and a reservation-aware
 physical page allocator with an all-usable-RAM diagnostic. It uses Neva's cross toolchain,
-shared DTB parser and freestanding library. A boot-only port in
+shared DTB parser, production ASID lifetime code, translation adapter and freestanding library.
+An all-core VM diagnostic exercises dynamic mappings in private test address spaces.
+A boot-only port in
 `ports/early_console.h` separates diagnostic core logic from UART adapters.
 It does not enter the full kernel's `kmain` or start Silt/Dash/Coreutils.
 
@@ -225,6 +227,7 @@ NEVA_DIAG_READY: h=help, t=counter, e=exception test; other bytes echo
 
 Entry at EL1 is also supported. `h` prints help, `t` reads the counter again,
 `i` reports primary timer/unexpected IRQ counts, `s` repeats the SMP test,
+`v` repeats the ASID/TLB test,
 `m` runs the all-usable-RAM test,
 and ordinary bytes echo.
 **`e` deliberately executes BRK and halts** after printing
@@ -357,11 +360,75 @@ Image SHA-256 is
 See the [SMP evidence record](evidence/2026-09-13-orangepi-5-ultra-smp/verification.json).
 
 These results qualify bootstrap SMP, shared-memory coherency and allocator locking.
-The page tables remain immutable: dynamic mapping changes/TLB shootdowns, full
-scheduler migration, EL0, CPU hotplug and heterogeneous performance/power policy
-remain separate milestones. The secondary GIC split and affinity-based discovery
+The shared bootstrap page tables remain immutable. The subsequent VM milestone
+below exercises private test mappings; full scheduler migration, EL0, CPU hotplug
+and heterogeneous performance/power policy remain separate milestones.
+The secondary GIC split and affinity-based discovery
 follow the same resource ownership model as
 [Linux's GICv3 driver](https://github.com/torvalds/linux/blob/v6.18/drivers/irqchip/irq-gic-v3.c).
+
+## Production ASIDs and broadcast TLB invalidation
+
+The full kernel and diagnostic now share `adapters/arm64_address_space.c` through
+`ports/address_space_arch.h`. It contains the existing TTBR0 activation and
+synchronous ARM64 broadcast invalidations: VA+ASID (`VAE1IS`), whole ASID
+(`ASIDE1IS`), VA across ASIDs including global leaves (`VAAE1IS`), and all EL1
+translations (`VMALLE1IS`). Each invalidation publishes page-table stores with
+`DSB ISHST`, completes with `DSB ISH`, and executes `ISB`. ARM's broadcast supplies
+remote completion; this path does not require an SGI acknowledgement protocol.
+`core/asid.c` continues to own tag allocation, activation and retirement under
+its IRQ-safe lock. The full kernel's VM wrappers call this shared adapter.
+
+`core/bringup_vm.c` is a diagnostic client of that production boundary. It creates
+two private four-level roots, borrowing the immutable bootstrap mappings and
+adding a test subtree at VA `0x8000000000`. Only its eight table pages and five
+data pages are owned by the test. These are EL1-only test leaves with the
+bootstrap MAIR attributes; this does not exercise EL0 permission checks or the
+full process VM/VMA/pager implementation.
+
+Each `v` run performs 255 mapping rounds on every online core:
+
+* Two address spaces map the same VA to different physical pages and use distinct
+  production ASIDs. Every CPU activates and reads both mappings.
+* The CPU issuing mutations rotates each round. With all CPUs holding A active,
+  retirement must return `BUSY`. A physical replacement follows
+  break-before-make: invalidate the leaf, complete broadcast TLBI, then publish
+  the replacement. Every CPU must observe the new physical page.
+* A cached writable mapping is downgraded to read-only using whole-ASID
+  invalidation. Every core must take a qualified write permission fault. After
+  unmap, each must take a translation fault while B's separate mapping remains
+  readable.
+* A global leaf shared consistently by both roots is replaced through
+  all-ASID VA invalidation, then removed through full invalidation. Every core
+  checks the replacement and takes the expected fault after removal.
+* All cores return to the bootstrap root before either tag or owned storage is
+  released. Free-page accounting and production PMM invariants must be restored.
+
+A separate 510-lifetime phase alternates two immutable roots at the same VA.
+It wraps the 255-tag pool twice and checks 255 reused tags against the new
+physical mapping. Retirement is the **only** invalidation in this phase, so
+the preceding broad-flush tests cannot mask its results. Every core's local
+timer must also advance, and unexpected IRQ counters must remain zero.
+
+The Image runs `s` and `v` automatically before its interactive prompt. The
+QEMU suite covers 1/4/8 CPUs, EL1/EL2 entry, relocation and high RAM. Four separate
+negative controls patch copies of the QEMU Image to substitute local-only TLBI
+for each broadcast operation. Each copy must fail during the VM test. These
+mutated copies are never used for hardware qualification.
+
+On the Orange Pi, the initial run, 20 consecutive repeats, and one post-RAM run
+all passed: 22 VM runs, 5,610 mapping rounds, and 134,640 expected per-core data
+faults. The separate retirement phase checked 5,610 reused tags. The following
+SMP allocator and whole-usable-RAM regressions also passed, restoring all
+4,183,124 pages. The final Image SHA-256 is
+`c0103b94d1fb10451c9a9fb96c85dd348e1533731972b30db5517e831f212893`
+(CRC32 `14975811`; 40,984 file bytes; 1,560,576 reserved Image bytes).
+
+The physical-board record, including the exact Image, repeated VM runs and
+subsequent SMP/RAM regressions, is in
+[the ASID/TLB evidence](evidence/2026-09-14-orangepi-5-ultra-vm/verification.json).
+Scheduler context switching, EL0 execution, instruction-side invalidation and
+concurrent VM syscalls remain unqualified on RK3588.
 
 ## Verification and next stages
 
@@ -377,7 +444,9 @@ The diagnostic suite checks page-table permissions/bounds/exhaustion, ARM64
 header/footprint and movable relocations, then
 boots at EL1, EL2, and a second physical address (`0x42000000`).
 The EL1/EL2 cases run the RAM test twice. Additional 4/8-CPU EL2 and 8-CPU EL1
-boots repeat the SMP check and verify every secondary protection marker. A separate 4 GiB QEMU case exercises
+boots repeat the SMP and VM checks and verify every secondary protection marker.
+Four additional negative-control boots reject local-only invalidations.
+A separate 4 GiB QEMU case exercises
 real memory accesses through 5 GiB physical address space. It exercises RX,
 MMU protections, counter progress, timer IRQ delivery/masking/rearming and BRK
 exception reporting. The relocated test has no DTB and omits GIC setup. QEMU does
@@ -392,6 +461,10 @@ The remaining port work is explicit:
 1. **Full-kernel memory integration:** the production PMM and its ownership APIs
    are now exercised on this board. Carry the complete map into the full kernel
    entry and process-VM mappings; that path still assumes the QEMU platform.
+   In particular, RK3588 RAM starts at 2 MiB and overlaps the existing user VA
+   layout below `0x40000000`; copying all physical RAM as TTBR0 identity mappings
+   into process roots would conflict with that ABI. Establish a kernel mapping
+   and physical-access contract before enabling the full process VM.
 2. **Platform resources:** extract QEMU constants from full-kernel console/panic,
    MMU mappings, GIC discovery and service device catalog. Bind resources through
    compatible strings and chosen-console resolution, not loose node-name matches.
@@ -399,9 +472,10 @@ The remaining port work is explicit:
    the allocator, kernel panic path and scheduler-backed adapters. The diagnostic
    now uses GICD `0xFE600000` and the boot CPU's GICR `0xFE680000`; delegated SPI
    delivery, timer-driven scheduling and the full process VM remain unqualified.
-4. **Full-kernel SMP:** integrate scheduler/per-CPU state and dynamic TLB
-   shootdowns. PSCI startup, A55/A76 cache handoff, per-CPU timers and concurrent
-   PMM use are verified in the bootstrap; hotplug and scheduler migration are not.
+4. **Full-kernel SMP:** integrate scheduler/per-CPU state with the verified ASID
+   and broadcast-TLBI boundary. PSCI startup, A55/A76 cache handoff, per-CPU timers,
+   concurrent PMM use and EL1 test-address-space transitions are verified in the
+   bootstrap; hotplug, scheduler migration and full process-VM lifetime races are not.
 5. **Service boot:** supply a board-specific BootBundle/manifest and an interrupt
    driven console. Start initd and a minimal RAM-backed session before storage.
 6. **Drivers in EL0:** introduce real RK3588 devices through the existing typed

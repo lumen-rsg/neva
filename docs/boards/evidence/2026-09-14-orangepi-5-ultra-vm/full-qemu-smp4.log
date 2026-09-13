@@ -1,0 +1,113 @@
+
+=== Launching QEMU ===
+Waiting for boot...
+
+--- Boot Log Checks ---
+  [PASS] Phase 1: kernel init
+  [PASS] Phase 2: MMU enabled
+  [PASS] Phase 6: GICv3
+  [PASS] Phase 1: timer
+  [PASS] B4/B5: kernel storage cutover
+  [PASS] B7: normal-runtime devices delegated out of EL1
+  [PASS] B9: production kernel excludes retired service implementations
+  [PASS] B9: fixed catalog bootstrap and no pathname-spawn boundary
+  [PASS] P1.6: authentication service ready
+  [PASS] B2: embedded bundle provenance
+  [PASS] B2: initd-only kernel cutover
+  [PASS] B2: real initd spawn
+  [PASS] B2: BootBundle object methods
+  [PASS] B2: explicit readiness transaction
+  [PASS] B3: supervised EL0 named ready
+  [PASS] B3: queued caller survived service restart
+  [PASS] B3: named cutover complete
+  [PASS] B4: EL0 typed-resource block I/O
+  [PASS] B4: delegated IRQ delivery
+  [PASS] B4: BlockVolume and BlockQueue consumer
+  [PASS] B4: invalid block descriptors fail closed
+  [PASS] B4: remote write and recovery flush ordering
+  [PASS] B4: caller left a live queue for death reclamation
+  [PASS] B4: caller death reclaimed queue mappings and charges
+  [PASS] B4: reset raced an admitted device operation
+  [PASS] B4: reset staleness and driver restart
+  [PASS] B4: device removal withdrew catalog and resources
+  [PASS] B5: EL0 filesystem providers
+  [PASS] B5: vfsd namespace and direct data path
+  [PASS] B5: normalized traversal and bounded enumeration
+  [PASS] B5: immutable read-only capability ceiling
+  [PASS] B5: synthetic device and process providers
+  [PASS] B5: executable capability and PagerFile entry
+  [PASS] C6b: service-bound nontransferable Pager administration
+  [PASS] C6o: truncate invalidation and refill lifecycle
+  [PASS] C6p: EL0 received one generation-qualified dirty notification
+  [PASS] C6p: shared first-write transition and dirty accounting
+  [PASS] C6q: provider durably completed the exact writeback generation
+  [PASS] C6q: async writeback cleaned and refilled persisted bytes
+  [PASS] C6r: failed writeback remained dirty and observable
+  [PASS] C6r: synchronous writeback honored deadline and terminal result
+  [PASS] C6s: multi-page sync admitted and durably refilled the full range
+  [PASS] C6t: synchronous writeback evicted and refaulted clean ranges
+  [PASS] C6u: asynchronous batch returned before durable completion
+  [PASS] C6w: executed instruction demand fault resumed in EL0
+  [PASS] C6x: bounded EL0 cache selected and evicted deterministic victims
+  [PASS] B5: writable provider mutation transaction
+  [PASS] B5: failed mutation preserved the prior namespace
+  [PASS] B5: committed journal replay after provider death
+  [PASS] B5: provider queue recovered after blockd restart
+  [PASS] B5: provider and namespace restart recovery
+  [PASS] B6: Root=system-ro limits resolution to its sealed provider view
+  [PASS] B6: authd uses only the manifest-derived account filesystem view
+  [PASS] B6: empty view identity and denial survive vfsd restart
+  [PASS] B6: system read-only identity and ceiling survive vfsd restart
+  [PASS] B6: auth account view survives vfsd restart without widening
+  [PASS] B6: auth login consumer reads through the account view after restart
+  [PASS] B6: manifest grants, private tmp, and ambient lookup denial
+  [PASS] C9: remote executable demand-paged without EL1 VFS
+  [PASS] FP: arithmetic, signal, fork, and scheduler context
+  [PASS] FP: exec clears the architectural state
+  [PASS] B6: provisioning uses only its manifest-derived account grant
+  [PASS] B7: driver and consumer restart reconstruction
+  [PASS] B8: authd accepted only the explicit session proof
+  [PASS] B8: user factory is non-root and domain-owned
+  [PASS] B8: supervised user manager created the session
+  [PASS] B8: child sees only its UID catalog and no manager authority
+  [PASS] B8: user session cannot resolve authentication secrets
+  [PASS] C7a: typed Process query exposes stable identity and state sequence
+  [PASS] C7: capability-backed groups, transitions, wait, and recovery
+  [PASS] C7: libsilt uses the scoped EL0 session manager
+  [PASS] C7: fork and exec preserve process-group membership
+  [PASS] C7: replacement manager recovers the retained JobControl generation
+  [PASS] C8: supervised EL0 terminal service
+  [PASS] C8: PTY line discipline and lifecycle contract
+  [PASS] C8: compositor terminal exercised the PTY data path
+  [PASS] C8: shell owns and restores its foreground process group
+  [PASS] C8: ttyd restart woke the session and restored foreground authority
+  [PASS] C8: terminal foreground authority rejects attenuation and staleness
+  [PASS] P1.5: DTB discovered 4 CPUs
+  [PASS] P1.5: 4 CPUs online
+  [PASS] P1.5: CPU 0 timer interrupt
+  [PASS] P1.5: CPU 1 timer interrupt
+  [PASS] P1.5: CPU 2 timer interrupt
+  [PASS] P1.5: CPU 3 timer interrupt
+
+--- Shell Tests ---
+  [PASS] help
+  [PASS] cat_hello_txt
+  [PASS] cat_test_txt
+  [PASS] pager_vmo_object
+  [PASS] c7_manager_surface
+  [PASS] item_c_observability
+         C9_BASELINE: qemu_relative=1 pages=8 first_touch_ticks=12677 eager_copy_ticks=13982 cow_write_wait_ticks=2389781 event_roundtrip_ticks=191036 pager_miss_ticks=1898273 pager_hit_ticks=30125 tty_32b_ticks=6673300
+
+--- C8 Terminal Job Control ---
+  [PASS] c8_ctrl_z_stop
+  [PASS] c8_jobs_builtin
+  [PASS] c8_background_resume
+  [PASS] c8_background_read_sigttin
+  [PASS] c8_ctrl_c_interrupt
+
+--- Cleanup ---
+  [PASS] B8 session teardown
+
+==================================================
+RESULTS: 97 passed, 0 failed
+==================================================

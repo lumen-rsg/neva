@@ -1,0 +1,228 @@
+{
+  "recorded_at_utc": "2026-09-13T20:08:32.589117+00:00",
+  "scope": "Eight-core EL1 test-address-space transitions using production ASID lifetime code and the translation adapter shared with the full kernel",
+  "source_base_commit": "8cc3438",
+  "board": "Xunlong Orange Pi 5 Ultra",
+  "soc": "RK3588",
+  "firmware": "U-Boot 2026.07",
+  "artifact": {
+    "path": "build-rk3588/qualified/c0103b94d1fb10451c9a9fb96c85dd348e1533731972b30db5517e831f212893/neva-Image",
+    "sha256": "c0103b94d1fb10451c9a9fb96c85dd348e1533731972b30db5517e831f212893",
+    "crc32": "14975811",
+    "bytes": 40984,
+    "reserved_bytes": 1560576,
+    "load_address": "0x02000000",
+    "board_crc32_matched": true
+  },
+  "physical_results": {
+    "entry_el": 2,
+    "current_el": 1,
+    "online_cpus": 8,
+    "secondary_protection_checks": 7,
+    "bootstrap_tables_immutable": true,
+    "shared_production_code": [
+      "core/asid.c",
+      "adapters/arm64_address_space.c",
+      "core/pmm.c",
+      "core/spinlock.c"
+    ],
+    "test_scope": "EL1-only private diagnostic roots, bootstrap MAIR, explicit cooperative rendezvous; no scheduler or EL0 execution",
+    "vm_runs": 22,
+    "initial_vm_runs": 1,
+    "consecutive_repeat_vm_runs": 20,
+    "post_ram_vm_runs": 1,
+    "mapping_rounds_per_run": 255,
+    "mapping_rounds_total": 5610,
+    "mapping_mutator": "rotates across all online CPUs",
+    "mapping_phase_reused_tags_per_run": 255,
+    "checks": [
+      "same-VA distinct-ASID physical isolation",
+      "active-owner retirement returns BUSY",
+      "remote break-before-make physical replacement",
+      "remote RW-to-RO permission revocation",
+      "remote unmap translation fault",
+      "other ASID mapping remains readable",
+      "global physical replacement across both roots",
+      "global removal with full broadcast",
+      "tag retirement after all CPUs detach",
+      "exact allocator restoration and PMM invariants",
+      "timer progress and zero unexpected IRQs on each CPU"
+    ],
+    "test_virtual_address": "0x8000000000",
+    "global_test_virtual_address": "0x8000001000",
+    "expected_faults_per_cpu_per_mapping_round": 3,
+    "mapping_faults_across_vm_runs": 134640,
+    "retirement_only_phase": {
+      "lifetimes_per_run": 510,
+      "lifetimes_total": 11220,
+      "reused_tags_per_run": 255,
+      "reused_tags_total": 5610,
+      "invalidation": "ASID retirement only; no page/all flush in this phase",
+      "mapping": "255-tag pool wrap alternates two immutable roots mapping different physical pages at the same VA"
+    },
+    "private_table_pages_per_run": 8,
+    "private_data_pages_per_run": 5,
+    "all_owned_pages_released": true,
+    "free_pages": 4183124,
+    "unexpected_irqs": 0,
+    "counter_frequency": 24000000,
+    "final_cpu_timer_counts": [
+      22204,
+      22666,
+      22666,
+      22665,
+      22665,
+      22665,
+      22665,
+      22665
+    ],
+    "final_vm_counter_ticks": 6294071,
+    "smp_allocator_rounds": 2,
+    "smp_allocator_regression_after_vm": true,
+    "whole_ram_regression": {
+      "all_cpus_online": true,
+      "worker_cpu": 0,
+      "nominal_ram_bytes": 17179869184,
+      "banks": [
+        {
+          "base": "0x0000000000200000",
+          "size": 4024434688
+        },
+        {
+          "base": "0x0000000100000000",
+          "size": 4294967296
+        },
+        {
+          "base": "0x00000002f0000000",
+          "size": 268435456
+        },
+        {
+          "base": "0x0000000400000000",
+          "size": 8589934592
+        }
+      ],
+      "advertised_bytes": 17177772032,
+      "tested_pages": 4183124,
+      "tested_bytes": 17134075904,
+      "all_pages_held": true,
+      "exhaustion_and_reuse": true,
+      "full_patterns": 2,
+      "counter_ticks": 1475405169,
+      "counter_seconds": 61.475215375,
+      "timer_irqs": 6082,
+      "metadata_base": "0x217d000",
+      "metadata_bytes": 41943040,
+      "image_reserved_bytes": 1560576,
+      "dtb_reserved_bytes": 192512
+    },
+    "final_state": "Eight CPUs in interactive diagnostic, VM runs returned to bootstrap root, all owned test pages released, serial released"
+  },
+  "tests": {
+    "host": "38/38",
+    "rk3588_image_and_native": "3/3",
+    "diagnostic": "5/5 twice consecutively; seven positive QEMU boots plus four local-only TLBI negative controls per suite",
+    "full_kernel_qemu_smp1": "94/94",
+    "full_kernel_qemu_smp4": "97/97",
+    "full_kernel_qemu_smp8": "101/101 twice consecutively"
+  },
+  "negative_controls": {
+    "vae1is": {
+      "local_only_replacement_rejected": true,
+      "mutated_qemu_image_sha256": "6dc46343114d859738f96538ec8cc9001eca6e0b2466988b6e8b277f74b1f0b8",
+      "physical_board_booted": false
+    },
+    "aside1is": {
+      "local_only_replacement_rejected": true,
+      "mutated_qemu_image_sha256": "4a10d3f3e6f017db4d1b34a07dd2f13607ca22a64a07e9ccff06c2ee84a44860",
+      "physical_board_booted": false
+    },
+    "vaae1is": {
+      "local_only_replacement_rejected": true,
+      "mutated_qemu_image_sha256": "8791aebf437740336ceb18a18f65c32a65fc665fcdcdff8fe3ebefe7ed9b1029",
+      "physical_board_booted": false
+    },
+    "vmalle1is": {
+      "local_only_replacement_rejected": true,
+      "mutated_qemu_image_sha256": "51c1ec17ea6ae687d38ff3c50b3aee04cd0e621b5471779ca178472e3efb8e77",
+      "physical_board_booted": false
+    }
+  },
+  "not_qualified": [
+    "Full-kernel RK3588 entry, scheduler, process VM/VMA/pager and EL0",
+    "Instruction-side invalidation and EL0 permission enforcement",
+    "Concurrent VM syscalls and scheduler migration",
+    "CPU hotplug, DMA, peripherals and prolonged memory retention",
+    "Cold boot of this exact Image"
+  ],
+  "next_integration_boundary": "Separate kernel physical-memory access from user TTBR0 VA space: RK3588 low RAM overlaps the existing user ABI below 0x40000000; full-kernel resources still use QEMU constants",
+  "source_files_sha256": {
+    "adapters/arm64_address_space.c": "b0c65851f409f7977922e1aea3f68ac5635e761f314f1786dece1c780dfa2c31",
+    "adapters/arm64_boot_gic.c": "b1e6ce3c44dd8a01e1d38eb11d0ba527ef351dc93a370f7175b08811f3aa6a31",
+    "adapters/arm64_boot_mmu.c": "35e8b91d31a869b5f45ce4ed30ac4ab46c4ce4da7b2bc3fddc7d910900c90993",
+    "adapters/arm64_psci.c": "71d7e257174dc0c09337e1c85a3bbc4eeb3f4504ca595d1c5e4e350ac7dc6e95",
+    "adapters/early_dw_apb_uart.c": "6d18945cd769a455fc6ce5bb6e6050a1139dc24bb27c63d23bf71aca8e555ebd",
+    "boot/diagnostic.S": "be4f5f86b51cc5e0f10dc596bbbb856561852c3a790f4d94f3076ab8b9d733ae",
+    "core/asid.c": "38a4e3063add6a3a96f54f3c02e863dd0a65af93f5b0ca783d56e3a0d2462f19",
+    "core/asid.h": "e6a6692faab59c432e776a034be9c69ad37ebb96050d88f4f3d51bc52ffccb35",
+    "core/boot_pmm.c": "3423cb12acbe4e7679993de9b8cc20b612e456953e02bb8a464c99b495558ed2",
+    "core/bringup.c": "b16b62ed931a7049c6be338b257d49badb5fff2f88c37db3dcff2917c3bf5d8f",
+    "core/bringup_vm.c": "a900b52d7eba9b428606769179cc92435aed179a374ed1e0f1d80511f76e3571",
+    "core/dtb.c": "1cb01ab106cef32441c6e2757f41e337712d2d771601ddc8b600ec45d7d3d1bb",
+    "core/lib.c": "db9fb8e33419dbe35639e8f9a167103897c3a93e50543e1e2a22d2bf7e5b1686",
+    "core/mmu.c": "a5cd3c45a23f02418c7ab512cb01f491ea9c47ca4304749120a24fbf5e8e8ff5",
+    "core/pmm.c": "d92a290bba315fd428fb387b5b0e1989d9400450077d3d784908f3899c37fd60",
+    "core/spinlock.c": "62153353641e984c46c2343ff2b6327e573ff3cb6df0cf6e26d3399d664ff546",
+    "meson.build": "c6a8c8b3a4ce5aa63d5b8daab70dd8d77da1f7ce1d60ad3ea7a6c7ff077d413f",
+    "meson.options": "12d41a8799165b6da89cfe6ff3a4b89e718a4bf172bafb176e4774f195f4a314",
+    "platforms/diagnostic/linker.ld": "2633c3a987b0e54f4e0cfa59e532340a743a21acd4a2e6acb52938e6567fa020",
+    "platforms/diagnostic/meson.build": "5fe3701f954cb9cf87da0482c8154bafeb15a118b86dac3f38bd9a96121e5e63",
+    "ports/address_space_arch.h": "17c52a391ec66d28b2239a23aa8cf14c15f4b3b4f336dc2c040274c51f345437",
+    "ports/boot_irq.h": "4d7335f979accbc5f20804ab98d4da068dbfedaf49f2cc84899f72931a72ed6d",
+    "ports/boot_memory.h": "e36e7280ed0d4bc1aeae7c5971062fe27f12247849f63322151c4ac2ba7d3e3d",
+    "ports/boot_mmu.h": "90130c9be3c125c328a3a1609d5c518e79f7a78edb39c1f098e0795549d647ac",
+    "ports/boot_pmm.h": "42dc092ab81e13eaec2f6caa794d290efd5a4dcaf8aa7a7388380983e1fc4af9",
+    "ports/boot_vm.h": "be36ff32b4aa2df600b961d1232bb0bb9c660b64048acf9b80f24bc25b8c0c04",
+    "ports/dtb.h": "7be53580d42dfa005696ffc130acb78dde9e7828ea9ee65f572a45ff9b5b5dee",
+    "ports/early_console.h": "5b179de00569d0a16a2a503ed42c32bb0dded88b5544a7f4182c5206aab00330",
+    "ports/pmm.h": "b4aa10e1e248d92efc77ed2f6c4c8b8186714bf9755b29b2b68b0aba2f3019d0",
+    "ports/psci.h": "395ed3813f8238f2df6c63d8f2e875176298fdb6934796c4d327a99ac319c3f2",
+    "ports/spinlock.h": "7dd4a9979b6d3e1fb2a342a67c377d1e184da249c3513ae9c230cb5e89a938a2",
+    "tests/host/asid_test.c": "57545dbd162094b3963b4921a25029080b5c3cfa7868049c04213124a79ca347",
+    "tests/host/boot_mmu_test.c": "6f6cff9edc28f789326d74396a70ec7912e5885946bf9991a49fd5b5198d57a2",
+    "tests/host/boot_pmm_test.c": "6697f9fa8005a131ff3916bdfbf33212cb4cfce36a1e11388e0c5efb16314390",
+    "tests/host/dtb_test.c": "ebd351e8068fdf3dbc7375c69eb052d3f5b5511c888d07a462dfe0490704e7d1",
+    "tests/host/pmm_test.c": "5dfaffcb116f2b5daba7e88517e88da25b567f7dd9149fd7b6ce039324ea119d",
+    "tools/check_diagnostic_image.py": "44d29b8e69e9add3c19dcf275f397d33f3a5f388c629897a7e060f8ebaacbd1a",
+    "tools/test_diagnostic_boot.py": "6ebe0db8a5ce6c78aec276cfb5e96612018a240150e92cc13d2f908cc05dbf42",
+    "tools/test_diagnostic_tlb_negative.py": "540090e912636add9f2d9f2aaf0d8aff150736fccd17945c0697caccd38284b1"
+  },
+  "logs": {
+    "diagnostic-first-run.log": "cc4d2d481e8ac2fe892feeaab28eb125d01fa3e25f4b04ee1f6dce7923dee4b5",
+    "diagnostic-repeat-run.log": "419d07863ffc9899d2c193d771b8569f990d89a895e11724a9b4c283fe9abca0",
+    "diagnostic-tests.log": "02a6f700af0a742fb025d9249da8ab3f36545f1b9594c4566e6a6103ca8f6a4a",
+    "full-qemu-smp1.log": "9f892d8960a61262e5078109cfa8bb7f80ddbecfd96fdaf33bd2264ee466e559",
+    "full-qemu-smp4.log": "391b8081614a4252b0062c0c128b344d400da036e603e9e6ea5d2dae6082f5b6",
+    "full-qemu-smp8-repeat.log": "e1f03d0b24ab007163bd63d9f8aa913c963be26d6015bfbc424883449d22d10f",
+    "full-qemu-smp8.log": "f145575fbeb64591e2962a49f5623c7e1eb17707a165ec7fe0bdf713cb5cf5b0",
+    "hardware-boot.log": "ac4fa00215564f502e368a411c80f48119eda62e6598fd24bdf27f3414396eae",
+    "hardware-ram.log": "c8ba3dcab18334748c244d950839b67bd96e743336c6715baf2106841e237fd3",
+    "hardware-smp-after-vm.log": "00c48765fd71ec062d1ab69d29fa6ec50348f374cfc6a6a425d0719287da7d28",
+    "hardware-vm-after-ram.log": "9621001c5f4dbc52068c9062f19674201b7230117b9ad6c83bad561086cdcc3c",
+    "hardware-vm-repeat.log": "00198ec921ed4c11219b466e07a2b1ace34eaa2df1087aefdd963c0ad4bc7b6b",
+    "host-tests.log": "c891bcceb4529231b9f0d3ef021238e14d1e5350217cb98f35849783292a84fb",
+    "image-tests.log": "fac59ec4f7172875645d2fd836ae03c68b2d8b872b99d121c4b5c8bf28af1cf3",
+    "negative-aside1is.log": "126781ad966a2ef77502857ee53f087d3a438445e8c65336c4c39a7cc05b2a14",
+    "negative-vaae1is.log": "e5e36e343714ca43fd5e049f509234a8f689917c055fe1ce9ebf56ad9bb30b1b",
+    "negative-vae1is.log": "0f68fb5e715f41e9d95a31d68cc9e073ce69598057fed2d3ca6405c66aec247f",
+    "negative-vmalle1is.log": "a9a54a9d20afcbbd7541435f488b4646ca91d99e73a90ddc295e939780997203",
+    "qemu-el1.log": "a17a4f2aabb109be5f8cc8f95d4c6a64887035b9f8efaf80371cc30e3eff03ca",
+    "qemu-el2.log": "67cd39633a4db4fd1d80aacbe7cd5fe6a90b01bbc8e2060c6251041d7b437f90",
+    "qemu-high-ram.log": "c68ed1a311b5955d2fbb6a97535f1a8edda65f0915f17b4ad2346c06456d8292",
+    "qemu-relocated.log": "f054b7b48f978a7b63600068f697ba64ac7f3a77f20546f2c404d4d6fda48262",
+    "qemu-smp4-el2.log": "045034d91f8994614842ca87c96824340406b4cfe9796f0b5ad1b571dbef6d49",
+    "qemu-smp8-el1.log": "67dfb59bfccadb2849404b973029403ab3dc36fa44a48b985cd1294a02fdba37",
+    "qemu-smp8-el2.log": "8fcb794c6b0a57eaa81a7027a60edd7a57b53a5cfa875f9798c16550317fe169",
+    "transfer-check.log": "091b875df43256c27bf2e047827fcbcb9b327531cf8493e06573c97ac5a67496",
+    "uboot-probe.log": "623b17fb59078b36359345395f70f144d70e42a2cfffcc93824c46c676b40811"
+  }
+}

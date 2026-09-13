@@ -121,3 +121,7 @@ int boot_mmu_join(void) {
     if (!g_enabled) return -1;
     return enable_local();
 }
+
+const uint64_t* boot_mmu_root(void) {
+    return g_enabled ? g_tables[0] : NULL;
+}

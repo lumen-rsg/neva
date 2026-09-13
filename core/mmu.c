@@ -8,6 +8,7 @@
 
 #include "mmu.h"
 #include "asid.h"
+#include "address_space_arch.h"
 #include "vm.h"
 #include "pmm.h"
 #include "debug.h"
@@ -1012,48 +1013,16 @@ void mmu_sync_instruction_page(uintptr_t paddr) {
 }
 
 void mmu_tlb_invalidate_all(void) {
-    __asm__ volatile(
-        "dsb ishst\n"
-        "tlbi vmalle1is\n"   // Invalidate all non-global TLB entries (EL1, inner shareable)
-        "dsb ish\n"          // Data Synchronization Barrier (inner shareable)
-        "isb\n"              // Instruction Synchronization Barrier
-    ::: "memory");
+    address_space_arch_invalidate_all();
 }
 
 void mmu_tlb_invalidate_page(AddressSpace* as, uintptr_t vaddr) {
     if (!as) return;
     if (as == &kernel_as) {
-        uint64_t val = (vaddr >> MMU_PAGE_SHIFT) & 0xFFFFFFFFFFFFULL;
-        __asm__ volatile(
-            "dsb ishst\n"
-            "tlbi vaae1is, %0\n"
-            "dsb ish\n"
-            "isb\n"
-            : : "r"(val) : "memory");
+        address_space_arch_invalidate_global_page(vaddr);
         return;
     }
-
     (void)asid_invalidate_page(as, vaddr);
-}
-
-void asid_arch_invalidate(uint16_t tag, uintptr_t address, int whole_space) {
-    uint64_t val = (uint64_t)tag << 48;
-    if (!whole_space) {
-        val |= (address >> MMU_PAGE_SHIFT) & 0xFFFFFFFFFFFFULL;
-        __asm__ volatile(
-            "dsb ishst\n"
-            "tlbi vae1is, %0\n"
-            "dsb ish\n"
-            "isb\n"
-            : : "r"(val) : "memory");
-    } else {
-        __asm__ volatile(
-            "dsb ishst\n"
-            "tlbi aside1is, %0\n"
-            "dsb ish\n"
-            "isb\n"
-            : : "r"(val) : "memory");
-    }
 }
 
 void mmu_tlb_invalidate_address_space(AddressSpace* as) {
@@ -1154,17 +1123,6 @@ void mmu_activate_address_space(AddressSpace* as) {
     if (!cpu || asid_activate(as, cpu->cpu_id) != NEVA_STATUS_OK) {
         panic_now("invalid-asid-activation");
     }
-}
-
-void asid_arch_activate(uint32_t cpu, uint16_t tag, uint64_t* pgd) {
-    (void)cpu;
-    uint64_t ttbr0 = ((uint64_t)tag << 48) | (uintptr_t)pgd;
-    __asm__ volatile(
-        "dsb ish\n"
-        "msr ttbr0_el1, %0\n"
-        "isb\n"
-        : : "r"(ttbr0) : "memory"
-    );
 }
 
 // ============================================================================

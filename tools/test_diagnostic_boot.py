@@ -43,6 +43,10 @@ def run(image: Path, output: Path, virtualization: bool, relocated: bool = False
                 process.stdin.flush()
                 phase = 1
             if phase == 1 and smp > 1 and transcript.count(b"NEVA_DIAG_SMP_TEST_OK") == 2:
+                process.stdin.write(b"v")
+                process.stdin.flush()
+                phase = 4
+            if phase == 4 and transcript.count(b"NEVA_DIAG_VM_TEST_OK") == 2:
                 process.stdin.write(b"Zt")
                 process.stdin.flush()
                 phase = 3
@@ -80,6 +84,8 @@ def run(image: Path, output: Path, virtualization: bool, relocated: bool = False
         b"NEVA_DIAG_GIC_READY", b"NEVA_DIAG_TIMER_MASK_OK", b"NEVA_DIAG_TIMER_IRQ_OK"]
     if not relocated:
         required += [b"NEVA_DIAG_SMP_TEST_OK", b"NEVA_DIAG_SMP_SGI_OK",
+                     b"NEVA_DIAG_VM_TEST_OK", b"VM_reused_ASIDs=0x00000000000000ff",
+                     b"VM_retirement_reused_ASIDs=0x00000000000000ff",
                      f"SMP_online_CPUs=0x{smp:016x}".encode()]
         if smp == 1: required += [b"NEVA_DIAG_RAM_TEST_OK", b"NEVA_DIAG_RAM_EXHAUSTION_OK"]
     if high_ram:

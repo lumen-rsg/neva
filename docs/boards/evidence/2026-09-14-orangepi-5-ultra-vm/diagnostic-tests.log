@@ -1,0 +1,67 @@
+Log of Meson test suite run on 2026-09-14T00:03:01.416427
+
+[Inherited host environment omitted]
+
+==================================== 1/5 =====================================
+test:         neva-microkernel:boot-mmu-tables
+start time:   20:03:01
+duration:     0.02s
+result:       exit status 0
+command:      UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=191 MESON_TEST_ITERATION=1 ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /home/cv2/CLionProjects/neva-microkernel/build-qemu-diagnostic/platforms/diagnostic/boot_mmu_test
+----------------------------------- stdout -----------------------------------
+boot_mmu_test: PASS (permissions, overlap, guards, bounds, exhaustion)
+==============================================================================
+
+==================================== 2/5 =====================================
+test:         neva-microkernel:arm64-diagnostic-image
+start time:   20:03:01
+duration:     0.05s
+result:       exit status 0
+command:      UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MESON_TEST_ITERATION=1 MALLOC_PERTURB_=25 ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /usr/bin/python3 /home/cv2/CLionProjects/neva-microkernel/build-qemu-diagnostic/../platforms/diagnostic/../../tools/check_diagnostic_image.py platforms/diagnostic/neva-Image --elf platforms/diagnostic/neva-diagnostic.elf
+----------------------------------- stdout -----------------------------------
+ARM64 Image: PASS (40984 file bytes, 1560576 reserved bytes)
+PC-relative executable/data relocations: PASS (1046)
+==============================================================================
+
+==================================== 3/5 =====================================
+test:         neva-microkernel:boot-pmm
+start time:   20:03:01
+duration:     0.18s
+result:       exit status 0
+command:      MALLOC_PERTURB_=73 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MESON_TEST_ITERATION=1 ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /home/cv2/CLionProjects/neva-microkernel/build-qemu-diagnostic/platforms/diagnostic/boot_pmm_test
+----------------------------------- stdout -----------------------------------
+boot_pmm_test: PASS (holes, reservations, exhaustion, frees, full 16 GiB topology)
+==============================================================================
+
+==================================== 4/5 =====================================
+test:         neva-microkernel:arm64-diagnostic-tlb-negative
+start time:   20:03:01
+duration:     2.18s
+result:       exit status 0
+command:      MALLOC_PERTURB_=144 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MESON_TEST_ITERATION=1 ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /usr/bin/python3 /home/cv2/CLionProjects/neva-microkernel/build-qemu-diagnostic/../platforms/diagnostic/../../tools/test_diagnostic_tlb_negative.py platforms/diagnostic/neva-Image --output /home/cv2/CLionProjects/neva-microkernel/build-qemu-diagnostic/platforms/diagnostic/evidence
+----------------------------------- stdout -----------------------------------
+vae1is: PASS (local-only negative control rejected)
+aside1is: PASS (local-only negative control rejected)
+vaae1is: PASS (local-only negative control rejected)
+vmalle1is: PASS (local-only negative control rejected)
+==============================================================================
+
+==================================== 5/5 =====================================
+test:         neva-microkernel:arm64-diagnostic-boot
+start time:   20:03:01
+duration:     23.35s
+result:       exit status 0
+command:      UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=63 MESON_TEST_ITERATION=1 ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /usr/bin/python3 /home/cv2/CLionProjects/neva-microkernel/build-qemu-diagnostic/../platforms/diagnostic/../../tools/test_diagnostic_boot.py platforms/diagnostic/neva-Image --output /home/cv2/CLionProjects/neva-microkernel/build-qemu-diagnostic/platforms/diagnostic/evidence
+----------------------------------- stdout -----------------------------------
+el1: PASS
+el2: PASS
+relocated: PASS
+high-ram: PASS
+smp4-el2: PASS
+smp8-el2: PASS
+smp8-el1: PASS
+==============================================================================
+
+
+Ok:                5   
+Fail:              0   

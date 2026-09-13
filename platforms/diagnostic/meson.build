@@ -10,7 +10,8 @@ diagnostic = executable(
     'neva-diagnostic',
     files('../../boot/diagnostic.S', '../../core/bringup.c', '../../core/dtb.c',
           '../../core/lib.c', '../../core/boot_pmm.c', '../../core/pmm.c', '../../core/spinlock.c', '../../adapters/arm64_boot_mmu.c',
-          '../../adapters/arm64_boot_gic.c', '../../adapters/arm64_psci.c', diagnostic_uart),
+          '../../adapters/arm64_boot_gic.c', '../../adapters/arm64_psci.c', '../../adapters/arm64_address_space.c',
+          '../../core/asid.c', '../../core/bringup_vm.c', diagnostic_uart),
     name_suffix: 'elf',
     pie: false,
     include_directories: include_directories('../../ports'),
@@ -43,6 +44,9 @@ if get_option('platform') == 'qemu-virt' and qemu.found()
     test('arm64-diagnostic-boot', python,
          args: [files('../../tools/test_diagnostic_boot.py'), diagnostic_image,
                 '--output', meson.current_build_dir() / 'evidence'], timeout: 180)
+    test('arm64-diagnostic-tlb-negative', python,
+         args: [files('../../tools/test_diagnostic_tlb_negative.py'), diagnostic_image,
+                '--output', meson.current_build_dir() / 'evidence'], timeout: 60)
 endif
 summary({'Platform': get_option('platform'), 'Boot profile': 'MMU/GIC diagnostic (no EL0 services)',
          'Image': meson.current_build_dir() / 'neva-Image'}, section: 'Neva target')

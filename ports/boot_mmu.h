@@ -20,3 +20,7 @@ int boot_mmu_enable(void);
 
 // Secondary CPU joins immutable, PoC-published tables; it never rebuilds them.
 int boot_mmu_join(void);
+
+// Read-only root view for diagnostic address spaces that share the immutable
+// bootstrap mappings. Borrowed tables must never be modified or freed.
+const uint64_t* boot_mmu_root(void);

@@ -6,6 +6,7 @@
 #include "pmm.h"
 #include "boot_pmm.h"
 #include "psci.h"
+#include "boot_vm.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -321,7 +322,7 @@ static BootIrqResources g_smp_irq;
 static uint64_t g_cpu_mpidr[BOOT_IRQ_CPUS], g_cpu_midr[BOOT_IRQ_CPUS], g_cpu_sctlr[BOOT_IRQ_CPUS];
 static uintptr_t g_shared_pages[BOOT_IRQ_CPUS];
 static uint32_t g_cpu_state[BOOT_IRQ_CPUS], g_cpu_stage[BOOT_IRQ_CPUS];
-static uint32_t g_cpu_count = 1, g_epoch;
+static uint32_t g_cpu_count = 1, g_epoch, g_vm_work;
 static_assert(BOOT_IRQ_CPUS == 8, "secondary stack layout and entry bounds");
 
 static uint32_t load_word(uint32_t* value) { return __atomic_load_n(value, __ATOMIC_ACQUIRE); }
@@ -408,7 +409,7 @@ _Noreturn void bringup_secondary(uint64_t cpu) {
         uint32_t next = load_word(&g_epoch);
         if (next != epoch) {
             epoch = next;
-            int result = smp_work(cpu);
+            int result = g_vm_work ? boot_vm_run((uint32_t)cpu, probe) : smp_work(cpu);
             store_word(&g_cpu_state[cpu], result < 0 ? 3 : 2);
         }
         uint64_t received = boot_irq_cpu_sgis((uint32_t)cpu);
@@ -421,6 +422,7 @@ _Noreturn void bringup_secondary(uint64_t cpu) {
 }
 
 static int test_smp(void) {
+    g_vm_work = 0;
     uint64_t frequency;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
     // Serialize round trips: SGIs are notifications and may coalesce, so do not
@@ -467,6 +469,40 @@ static int test_smp(void) {
     return 0;
 }
 
+static int test_vm(void) {
+    if (!g_ram_ready || !g_irq_ready || boot_vm_prepare(g_cpu_count) < 0) return -1;
+    uint64_t ticks[BOOT_IRQ_CPUS], frequency;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    for (uint32_t cpu = 0; cpu < g_cpu_count; cpu++) {
+        if (load_word(&g_cpu_state[cpu]) == 3) return -1;
+        ticks[cpu] = boot_irq_cpu_ticks(cpu);
+        store_word(&g_cpu_state[cpu], 1);
+    }
+    g_vm_work = 1;
+    uint64_t begin = counter();
+    print("NEVA_DIAG_VM_TEST_BEGIN\n");
+    store_word(&g_epoch, load_word(&g_epoch) + 1);
+    if (boot_vm_run(0, probe) < 0) return -1;
+    store_word(&g_cpu_state[0], 2);
+    for (uint32_t cpu = 0; cpu < g_cpu_count; cpu++) {
+        while (load_word(&g_cpu_state[cpu]) != 2 || boot_irq_cpu_ticks(cpu) < ticks[cpu] + 8) {
+            if (load_word(&g_cpu_state[cpu]) == 3 || counter() - begin > frequency * 20) return -1;
+            __asm__ volatile("yield");
+        }
+        if (boot_irq_cpu_unexpected(cpu)) return -1;
+        print_hex("VM_CPU=", cpu);
+        print_hex("VM_timer_IRQs=", boot_irq_cpu_ticks(cpu));
+    }
+    if (boot_vm_finish() < 0) return -1;
+    print_hex("VM_rounds=", boot_vm_rounds());
+    print_hex("VM_reused_ASIDs=", boot_vm_reused_tags());
+    print_hex("VM_retirement_reused_ASIDs=", boot_vm_retire_reused_tags());
+    print_hex("VM_free_pages=", pmm_free_count());
+    print_hex("VM_counter_ticks=", counter() - begin);
+    print("NEVA_DIAG_VM_TEST_OK: ASIDs, remote BBM, permissions, unmap, global TLBI, retirement\n");
+    return 0;
+}
+
 static int start_smp(const DtbInfo* info) {
     if (!info || !g_irq_ready || !info->cpu_count || info->cpu_count > BOOT_IRQ_CPUS) return -1;
     uint64_t primary;
@@ -508,7 +544,8 @@ static int start_smp(const DtbInfo* info) {
         print("NEVA_DIAG_SECONDARY_PROTECTION_OK\n");
     }
     print_hex("SMP_online_CPUs=", g_cpu_count);
-    return test_smp();
+    if (test_smp() < 0) return -1;
+    return test_vm();
 }
 
 static int test_ram(void) {
@@ -647,18 +684,21 @@ _Noreturn void bringup_main(uintptr_t dtb, uint64_t entry_el, uintptr_t image_ba
         print("NEVA_DIAG_SMP_FAIL\n");
         halt();
     }
-    print("NEVA_DIAG_READY: h=help, s=SMP test, m=all-RAM test, t=counter, e=exception test; other bytes echo\n");
+    print("NEVA_DIAG_READY: h=help, s=SMP test, v=VM test, m=all-RAM test, "
+          "t=counter, e=exception test; other bytes echo\n");
     for (;;) {
         int value = early_console_getc();
         if (value < 0) {
             __asm__ volatile("yield");
         } else if (value == 'h' || value == '?') {
-            print("MMU active; s=SMP test, m=all-RAM test, t=counter, i=IRQ count, "
+            print("MMU active; s=SMP test, v=VM test, m=all-RAM test, t=counter, i=IRQ count, "
                   "e=BRK and halt; reset returns to U-Boot\n");
         } else if (value == 't') {
             show_counter();
         } else if (value == 's') {
             if (test_smp() < 0) { print("NEVA_DIAG_SMP_FAIL\n"); halt(); }
+        } else if (value == 'v') {
+            if (test_vm() < 0) { print("NEVA_DIAG_VM_TEST_FAIL\n"); halt(); }
         } else if (value == 'm') {
             if (test_ram() < 0) {
                 print("NEVA_DIAG_RAM_TEST_FAIL\n");

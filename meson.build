@@ -102,6 +102,7 @@ kernel_sources = files(
     'core/pmm.c',
     'core/mmu.c',
     'core/asid.c',
+    'adapters/arm64_address_space.c',
     'core/vm.c',
     'core/vm_quota.c',
     'core/vm_failure.c',
