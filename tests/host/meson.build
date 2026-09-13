@@ -439,3 +439,15 @@ gic_distributor_test = executable(
     install: false,
 )
 test('gic-distributor', gic_distributor_test, suite: 'host')
+
+cow_copyout_test = executable(
+    'cow_copyout_test',
+    files('cow_copyout_test.c', '../../core/user_access.c', '../../core/vm.c',
+          '../../core/vm_quota.c', '../../core/spinlock.c'),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST', '-UNDEBUG', '-ffunction-sections', '-fdata-sections'],
+    link_args: ['-Wl,--gc-sections'],
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('cow-copyout', cow_copyout_test, suite: 'host')

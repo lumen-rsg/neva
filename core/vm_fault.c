@@ -635,6 +635,11 @@ NevaStatus vm_user_range_prepare(AddressSpace* as, uintptr_t address,
         if (mmu_translate_user(as, page, write_access, &translated) < 0) {
             VmFaultResult result = vm_fault_resolve(
                 as, page, write_access ? VM_ACCESS_WRITE : VM_ACCESS_READ);
+            // A peer CPU may own the shared frame's COW claim. Its bounded
+            // allocation/copy commits without sleeping; no VM or PMM lock is
+            // held here. Recheck the mapping instead of reporting EFAULT for
+            // a valid syscall output buffer. The pin prevents teardown.
+            if (result == VM_FAULT_RETRY) continue;
             if (result != VM_FAULT_RESOLVED) {
                 vm_address_unpin(&as->vm);
                 return result == VM_FAULT_NO_MEMORY
