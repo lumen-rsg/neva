@@ -1,0 +1,11 @@
+ninja: Entering directory `/home/cv2/CLionProjects/neva-microkernel/build-qemu-diagnostic'
+ninja: no work to do.
+1/4 neva-microkernel:boot-mmu-tables        OK               0.01s
+2/4 neva-microkernel:arm64-diagnostic-image OK               0.04s
+3/4 neva-microkernel:boot-pmm               OK               0.12s
+4/4 neva-microkernel:arm64-diagnostic-boot  OK              19.13s
+
+Ok:                4   
+Fail:              0   
+
+Full log written to /home/cv2/CLionProjects/neva-microkernel/build-qemu-diagnostic/meson-logs/testlog.txt

@@ -5,7 +5,7 @@
 The `orangepi-5-ultra` platform currently builds Neva's **early diagnostic profile**:
 a bootable ARM64 Image, EL1 entry, polling UART, bounded DTB parsing,
 4 KiB MMU mappings with caches and W^X, controlled protection-fault tests,
-GICv3 boot-CPU initialization, a 100 Hz timer interrupt, and a reservation-aware
+GICv3 initialization, per-CPU 100 Hz timers, eight-core PSCI bring-up, and a reservation-aware
 physical page allocator with an all-usable-RAM diagnostic. It uses Neva's cross toolchain,
 shared DTB parser and freestanding library. A boot-only port in
 `ports/early_console.h` separates diagnostic core logic from UART adapters.
@@ -224,7 +224,8 @@ NEVA_DIAG_READY: h=help, t=counter, e=exception test; other bytes echo
 ```
 
 Entry at EL1 is also supported. `h` prints help, `t` reads the counter again,
-`i` reports live timer/unexpected IRQ counts, `m` runs the all-usable-RAM test,
+`i` reports primary timer/unexpected IRQ counts, `s` repeats the SMP test,
+`m` runs the all-usable-RAM test,
 and ordinary bytes echo.
 **`e` deliberately executes BRK and halts** after printing
 the vector, ESR, ELR and FAR. This fatal BRK test passed in QEMU; the six
@@ -309,6 +310,59 @@ advertised, unreserved memory available to the kernel. Firmware must quiesce DMA
 before handoff. The DT reservation rules are defined in the
 [Devicetree specification](https://devicetree-specification.readthedocs.io/en/stable/devicenodes.html).
 
+## SMP bootstrap
+
+The Image starts the enabled DTB CPUs using the shared PSCI CPU_ON adapter and
+validated full MPIDR affinities. Logical CPU 0 is always the already-running CPU;
+up to seven secondaries receive distinct context IDs in TPIDR_EL1. Missing primary
+affinity, unsupported enable methods, failed CPU_ON, and startup timeouts fail
+closed. This profile supports at most eight CPUs.
+
+Each secondary has a reserved 32 KiB Image slot: a 4 KiB unmapped guard, 16 KiB
+main stack, another 4 KiB guard, and an 8 KiB exception stack. It enters through a
+separate assembly label that never clears shared BSS. EL2 normalization matches
+the primary entry, and each CPU joins the immutable identity page tables after the
+primary cleans the startup Image and tables to PoC. Boot also verifies that even
+an identical mapping request is rejected after table activation. Every secondary verifies
+SCTLR M/C/I/WXN and takes six qualified faults: text/rodata writes, data execution,
+null and both private guards. Fault recovery state is per CPU.
+
+Only CPU 0 initializes the shared GIC distributor. Every CPU finds its own
+redistributor by affinity, enables its local timer PPI and SGI 0, and maintains
+separate interrupt counters. Each `s` command first performs serialized SGI round
+trips from CPU 0 to every secondary and back. Serializing the exchange avoids
+assuming that repeated simultaneous SGIs cannot coalesce.
+
+A release/acquire epoch then dispatches the same worker to every CPU. Each worker
+performs 2,000 rounds holding four buddy allocations (orders 0–3), writes and
+checks every word, and releases the blocks. All CPUs additionally run 32 rounds of
+cache-line handoff through page-sized buffers: each publishes its pattern and
+checks its neighbour's pattern, with release/acquire barriers between writing and
+reading. Completion requires timer progress on every CPU, zero unexpected IRQs,
+exact restoration of the free-page count and production PMM invariants. The
+bootstrap runs this test once automatically; `s` repeats it. Secondary CPUs remain
+in the diagnostic worker loop with local timers active. `m` remains a primary-CPU
+whole-memory test while the other CPUs service interrupts.
+
+On the physical Orange Pi, all eight CPUs came online through PSCI SMC: MPIDRs
+`0x000`–`0x300` reported MIDR `0x412fd050`, and `0x400`–`0x700` reported
+`0x414fd0b0`. All seven secondary protection checks passed. The initial SMP round
+and 20 consecutive UART-triggered rounds passed with 4,183,125 free pages restored
+at each completion. A full usable-RAM two-pattern test and another SMP round
+then passed with all eight cores online: 22 SMP rounds in total, exercising
+1,408,000 buddy allocations without leaks. The exact
+Image SHA-256 is
+`6885daefb73b617b96f77235ec209e60138ee1140c3e4a9dc51010b9ec8c6953`
+(CRC32 `bfc18e98`; 36,888 file bytes; 1,556,480 reserved Image bytes).
+See the [SMP evidence record](evidence/2026-09-13-orangepi-5-ultra-smp/verification.json).
+
+These results qualify bootstrap SMP, shared-memory coherency and allocator locking.
+The page tables remain immutable: dynamic mapping changes/TLB shootdowns, full
+scheduler migration, EL0, CPU hotplug and heterogeneous performance/power policy
+remain separate milestones. The secondary GIC split and affinity-based discovery
+follow the same resource ownership model as
+[Linux's GICv3 driver](https://github.com/torvalds/linux/blob/v6.18/drivers/irqchip/irq-gic-v3.c).
+
 ## Verification and next stages
 
 The same diagnostic core/entry can run through the QEMU PL011 adapter:
@@ -322,7 +376,8 @@ meson test -C build-meson --print-errorlogs
 The diagnostic suite checks page-table permissions/bounds/exhaustion, ARM64
 header/footprint and movable relocations, then
 boots at EL1, EL2, and a second physical address (`0x42000000`).
-The EL1/EL2 cases run the RAM test twice. A separate 4 GiB QEMU case exercises
+The EL1/EL2 cases run the RAM test twice. Additional 4/8-CPU EL2 and 8-CPU EL1
+boots repeat the SMP check and verify every secondary protection marker. A separate 4 GiB QEMU case exercises
 real memory accesses through 5 GiB physical address space. It exercises RX,
 MMU protections, counter progress, timer IRQ delivery/masking/rearming and BRK
 exception reporting. The relocated test has no DTB and omits GIC setup. QEMU does
@@ -344,8 +399,9 @@ The remaining port work is explicit:
    the allocator, kernel panic path and scheduler-backed adapters. The diagnostic
    now uses GICD `0xFE600000` and the boot CPU's GICR `0xFE680000`; delegated SPI
    delivery, timer-driven scheduling and the full process VM remain unqualified.
-4. **SMP:** use the DTB's PSCI SMC conduit and actual MPIDR affinities, then qualify
-   A55/A76 coherency, per-CPU timers, TLB invalidation and repeated lifecycle tests.
+4. **Full-kernel SMP:** integrate scheduler/per-CPU state and dynamic TLB
+   shootdowns. PSCI startup, A55/A76 cache handoff, per-CPU timers and concurrent
+   PMM use are verified in the bootstrap; hotplug and scheduler migration are not.
 5. **Service boot:** supply a board-specific BootBundle/manifest and an interrupt
    driven console. Start initd and a minimal RAM-backed session before storage.
 6. **Drivers in EL0:** introduce real RK3588 devices through the existing typed

@@ -17,3 +17,6 @@ int boot_mmu_map(uintptr_t start, size_t length, BootMapKind kind);
 uint64_t boot_mmu_descriptor(uintptr_t address);
 size_t boot_mmu_table_count(void);
 int boot_mmu_enable(void);
+
+// Secondary CPU joins immutable, PoC-published tables; it never rebuilds them.
+int boot_mmu_join(void);

@@ -5,6 +5,7 @@
 #include "thread.h"
 #include "pmm.h"
 #include "boot_pmm.h"
+#include "psci.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -12,6 +13,7 @@
 // Keep stack guards active even before random entropy becomes available.
 uintptr_t __stack_chk_guard = 0x9E3779B97F4A7C15ULL;
 
+extern char __diagnostic_secondary_stacks[], __diagnostic_image_end[], diagnostic_secondary_entry[];
 extern char _start[], __diagnostic_text_end[], __diagnostic_rodata_end[];
 extern char __diagnostic_rw_end[], __diagnostic_stack_bottom[], __diagnostic_stack_top[];
 extern char __diagnostic_exception_stack_bottom[], __diagnostic_exception_stack_top[];
@@ -21,8 +23,8 @@ extern int diagnostic_probe_load(uintptr_t address);
 extern int diagnostic_probe_store(uintptr_t address);
 extern int diagnostic_probe_exec(uintptr_t address);
 static uint32_t g_nx_code[2] = {0xD65F03C0, 0xD503201F}; // RET, NOP in writable, NX data.
-static uintptr_t g_probe_pc, g_probe_resume, g_probe_far;
-static uint64_t g_probe_ec, g_probe_fsc_class, g_probe_write;
+static uintptr_t g_probe_pc[BOOT_IRQ_CPUS], g_probe_resume[BOOT_IRQ_CPUS], g_probe_far[BOOT_IRQ_CPUS];
+static uint64_t g_probe_ec[BOOT_IRQ_CPUS], g_probe_fsc_class[BOOT_IRQ_CPUS], g_probe_write[BOOT_IRQ_CPUS];
 static int g_irq_ready;
 static BootMemoryMap g_memory, g_production_memory;
 static uintptr_t g_pmm_metadata;
@@ -68,6 +70,7 @@ _Noreturn void __stack_chk_fail(void) {
 
 _Noreturn void bringup_exception(uint64_t slot, uint64_t esr, uint64_t elr, uint64_t far) {
     print("NEVA_DIAG_EXCEPTION\n");
+    print_hex("CPU=", boot_irq_cpu_index());
     print_hex("vector=", slot);
     print_hex("ESR=", esr);
     print_hex("ELR=", elr);
@@ -76,33 +79,36 @@ _Noreturn void bringup_exception(uint64_t slot, uint64_t esr, uint64_t elr, uint
 }
 
 void bringup_sync(TrapFrame* frame) {
+    uint32_t cpu = boot_irq_cpu_index();
     uint64_t esr, far;
     __asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
     __asm__ volatile("mrs %0, far_el1" : "=r"(far));
-    if (g_probe_pc && frame->elr_el1 == g_probe_pc && far == g_probe_far
-        && (esr >> 26) == g_probe_ec && (esr & 0x3CU) == g_probe_fsc_class
-        && !(esr & (1U << 10)) && ((esr >> 6) & 1U) == g_probe_write) {
-        frame->elr_el1 = g_probe_resume;
-        g_probe_pc = 0;
+    if (cpu < BOOT_IRQ_CPUS && g_probe_pc[cpu] && frame->elr_el1 == g_probe_pc[cpu] && far == g_probe_far[cpu]
+        && (esr >> 26) == g_probe_ec[cpu] && (esr & 0x3CU) == g_probe_fsc_class[cpu]
+        && !(esr & (1U << 10)) && ((esr >> 6) & 1U) == g_probe_write[cpu]) {
+        frame->elr_el1 = g_probe_resume[cpu];
+        g_probe_pc[cpu] = 0;
         return;
     }
     bringup_exception(4, esr, frame->elr_el1, far);
 }
 
 static int probe(uintptr_t address, int kind) {
-    g_probe_far = address;
-    g_probe_ec = kind == 2 ? 0x21 : 0x25;
-    g_probe_write = kind == 1;
-    g_probe_fsc_class = kind == 0 ? 4 : 12;
-    g_probe_pc = kind == 0 ? (uintptr_t)diagnostic_load_fault
+    uint32_t cpu = boot_irq_cpu_index();
+    if (cpu >= BOOT_IRQ_CPUS) return -1;
+    g_probe_far[cpu] = address;
+    g_probe_ec[cpu] = kind == 2 ? 0x21 : 0x25;
+    g_probe_write[cpu] = kind == 1;
+    g_probe_fsc_class[cpu] = kind == 0 ? 4 : 12;
+    g_probe_pc[cpu] = kind == 0 ? (uintptr_t)diagnostic_load_fault
         : kind == 1 ? (uintptr_t)diagnostic_store_fault : address;
-    g_probe_resume = kind == 0 ? (uintptr_t)diagnostic_load_resume
+    g_probe_resume[cpu] = kind == 0 ? (uintptr_t)diagnostic_load_resume
         : kind == 1 ? (uintptr_t)diagnostic_store_resume : (uintptr_t)diagnostic_exec_resume;
     __asm__ volatile("dsb sy" ::: "memory");
     int result = kind == 0 ? diagnostic_probe_load(address)
         : kind == 1 ? diagnostic_probe_store(address) : diagnostic_probe_exec(address);
-    int trapped = !g_probe_pc;
-    g_probe_pc = 0;
+    int trapped = !g_probe_pc[cpu];
+    g_probe_pc[cpu] = 0;
     return result == -1 && trapped ? 0 : -1;
 }
 
@@ -131,6 +137,11 @@ static int start_mmu(uintptr_t dtb, const DtbInfo* info) {
             || boot_mmu_map(info->gicd_base, info->gicd_size, BOOT_MAP_DEVICE) < 0
             || boot_mmu_map(info->gicr_base, info->gicr_size, BOOT_MAP_DEVICE) < 0) return -1;
     }
+    for (size_t cpu = 1; cpu < BOOT_IRQ_CPUS; cpu++) {
+        uintptr_t slot = (uintptr_t)__diagnostic_secondary_stacks + (cpu - 1) * 0x8000;
+        if (boot_mmu_map(slot + 0x1000, 0x4000, BOOT_MAP_RW) < 0
+            || boot_mmu_map(slot + 0x6000, 0x2000, BOOT_MAP_RW) < 0) return -1;
+    }
     if (g_ram_ready) {
         if (boot_mmu_map(g_pmm_metadata, g_pmm_metadata_bytes, BOOT_MAP_RW) < 0) return -1;
         for (size_t i = 0; i < g_pmm.count; i++) {
@@ -140,6 +151,9 @@ static int start_mmu(uintptr_t dtb, const DtbInfo* info) {
     }
     print_hex("MMU_tables=", boot_mmu_table_count());
     if (boot_mmu_enable() < 0) return -1;
+    // Even an identical mapping must be rejected once the tables are live.
+    if (boot_mmu_map((uintptr_t)_start, 4096, BOOT_MAP_RX) >= 0) return -1;
+    print("NEVA_DIAG_MMU_IMMUTABLE_OK\n");
     uint64_t control;
     __asm__ volatile("mrs %0, sctlr_el1" : "=r"(control));
     print_hex("MMU_SCTLR_EL1=", control);
@@ -238,7 +252,7 @@ static int prepare_ram(uintptr_t dtb, DtbInfo* info) {
     // U-Boot transfers ownership of all advertised, unreserved RAM at booti.
     // Retain the entire Image footprint (including guards/metadata) and FDT.
     if (boot_memory_reserve(&g_memory, (uintptr_t)_start,
-                           __diagnostic_exception_stack_top - _start) < 0
+                           __diagnostic_image_end - _start) < 0
         || boot_memory_reserve(&g_memory, dtb, info->dtb_size) < 0
         || boot_pmm_init(&g_pmm, &g_memory, g_page_bitmap, sizeof(g_page_bitmap)) < 0) return -1;
     g_production_memory = g_memory;
@@ -301,6 +315,200 @@ static int test_production_ownership(void) {
     if (pmm_check_invariants() < 0) return -1;
     print("NEVA_DIAG_PMM_OWNERSHIP_OK: refs pins kinds COW credits orders 0..10\n");
     return 0;
+}
+
+static BootIrqResources g_smp_irq;
+static uint64_t g_cpu_mpidr[BOOT_IRQ_CPUS], g_cpu_midr[BOOT_IRQ_CPUS], g_cpu_sctlr[BOOT_IRQ_CPUS];
+static uintptr_t g_shared_pages[BOOT_IRQ_CPUS];
+static uint32_t g_cpu_state[BOOT_IRQ_CPUS], g_cpu_stage[BOOT_IRQ_CPUS];
+static uint32_t g_cpu_count = 1, g_epoch;
+static_assert(BOOT_IRQ_CPUS == 8, "secondary stack layout and entry bounds");
+
+static uint32_t load_word(uint32_t* value) { return __atomic_load_n(value, __ATOMIC_ACQUIRE); }
+static void store_word(uint32_t* value, uint32_t next) { __atomic_store_n(value, next, __ATOMIC_RELEASE); }
+
+static int stage_barrier(uint32_t stage) {
+    uint64_t frequency;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    uint64_t start = counter();
+    for (;;) {
+        int ready = 1;
+        for (uint32_t cpu = 0; cpu < g_cpu_count; cpu++) {
+            if (load_word(&g_cpu_state[cpu]) == 3) return -1;
+            if (load_word(&g_cpu_stage[cpu]) < stage) ready = 0;
+        }
+        if (ready) return 0;
+        if (counter() - start > frequency * 10) return -1;
+        __asm__ volatile("yield");
+    }
+}
+
+static int smp_work(uint32_t cpu) {
+    // Hold several independently allocated blocks concurrently on every CPU.
+    for (uint32_t round = 0; round < 2000; round++) {
+        uintptr_t held[4] = {0};
+        for (uint32_t slot = 0; slot < 4; slot++) {
+            held[slot] = pmm_alloc_pages(slot);
+            if (!held[slot]) return -1;
+            uint64_t pattern = ((uint64_t)cpu << 56) ^ ((uint64_t)round << 24) ^ held[slot];
+            volatile uint64_t* words = (volatile uint64_t*)held[slot];
+            for (size_t word = 0; word < (PAGE_SIZE / 8U) << slot; word++) words[word] = pattern ^ word;
+        }
+        for (uint32_t slot = 0; slot < 4; slot++) {
+            uint64_t pattern = ((uint64_t)cpu << 56) ^ ((uint64_t)round << 24) ^ held[slot];
+            volatile uint64_t* words = (volatile uint64_t*)held[slot];
+            for (size_t word = 0; word < (PAGE_SIZE / 8U) << slot; word++)
+                if (words[word] != (pattern ^ word)) return -1;
+            pmm_free_pages(held[slot], slot);
+        }
+    }
+    // Release/acquire handoff makes each CPU verify its neighbour's cache lines.
+    for (uint32_t round = 0; round < 32; round++) {
+        volatile uint64_t* own = (volatile uint64_t*)g_shared_pages[cpu];
+        for (size_t word = 0; word < PAGE_SIZE / 8U; word++)
+            own[word] = ((uint64_t)cpu << 48) | ((uint64_t)round << 16) | word;
+        store_word(&g_cpu_stage[cpu], round * 2 + 1);
+        if (stage_barrier(round * 2 + 1) < 0) return -1;
+        uint32_t neighbour = (cpu + 1) % g_cpu_count;
+        volatile uint64_t* other = (volatile uint64_t*)g_shared_pages[neighbour];
+        for (size_t word = 0; word < PAGE_SIZE / 8U; word++) {
+            uint64_t expected = ((uint64_t)neighbour << 48) | ((uint64_t)round << 16) | word;
+            if (other[word] != expected) return -1;
+        }
+        store_word(&g_cpu_stage[cpu], round * 2 + 2);
+        if (stage_barrier(round * 2 + 2) < 0) return -1;
+    }
+    return 0;
+}
+
+_Noreturn void bringup_secondary(uint64_t cpu) {
+    // No shared-state atomics until translation/cacheability matches the primary.
+    if (cpu == 0 || cpu >= BOOT_IRQ_CPUS || boot_mmu_join() < 0) halt();
+    uint64_t affinity;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(affinity));
+    __asm__ volatile("mrs %0, midr_el1" : "=r"(g_cpu_midr[cpu]));
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(g_cpu_sctlr[cpu]));
+    uintptr_t stack = (uintptr_t)__diagnostic_secondary_stacks + (cpu - 1) * 0x8000;
+    if ((g_cpu_sctlr[cpu] & 0x81005) != 0x81005
+        || probe((uintptr_t)_start, 1) < 0 || probe((uintptr_t)__diagnostic_text_end, 1) < 0
+        || probe((uintptr_t)g_nx_code, 2) < 0 || probe(0, 0) < 0
+        || probe(stack, 0) < 0 || probe(stack + 0x5000, 0) < 0) {
+        store_word(&g_cpu_state[cpu], 3);
+        halt();
+    }
+    if ((affinity & 0xFF00FFFFFFULL) != g_cpu_mpidr[cpu] || boot_irq_init(&g_smp_irq) < 0) {
+        store_word(&g_cpu_state[cpu], 3);
+        halt();
+    }
+    boot_timer_start();
+    store_word(&g_cpu_state[cpu], 1);
+    uint32_t epoch = 0;
+    uint64_t last_sgi = 0;
+    for (;;) {
+        uint32_t next = load_word(&g_epoch);
+        if (next != epoch) {
+            epoch = next;
+            int result = smp_work(cpu);
+            store_word(&g_cpu_state[cpu], result < 0 ? 3 : 2);
+        }
+        uint64_t received = boot_irq_cpu_sgis((uint32_t)cpu);
+        if (received != last_sgi) {
+            last_sgi = received;
+            if (boot_irq_send_sgi(g_cpu_mpidr[0]) < 0) store_word(&g_cpu_state[cpu], 3);
+        }
+        __asm__ volatile("yield");
+    }
+}
+
+static int test_smp(void) {
+    uint64_t frequency;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    // Serialize round trips: SGIs are notifications and may coalesce, so do not
+    // mistake one pending interrupt for an exact counter of concurrent sends.
+    for (uint32_t cpu = 0; cpu < g_cpu_count; cpu++) {
+        uint64_t before_target = boot_irq_cpu_sgis(cpu), before_primary = boot_irq_cpu_sgis(0);
+        if (boot_irq_send_sgi(g_cpu_mpidr[cpu]) < 0) return -1;
+        uint64_t begin = counter();
+        while (boot_irq_cpu_sgis(cpu) <= before_target || boot_irq_cpu_sgis(0) <= before_primary) {
+            if (counter() - begin > frequency) return -1;
+            __asm__ volatile("yield");
+        }
+    }
+    print("NEVA_DIAG_SMP_SGI_OK\n");
+    size_t before = pmm_free_count();
+    uint64_t ticks[BOOT_IRQ_CPUS];
+    for (uint32_t cpu = 0; cpu < g_cpu_count; cpu++) {
+        if (load_word(&g_cpu_state[cpu]) == 3) return -1;
+        ticks[cpu] = boot_irq_cpu_ticks(cpu);
+        g_shared_pages[cpu] = pmm_alloc_page();
+        if (!g_shared_pages[cpu]) return -1;
+        store_word(&g_cpu_stage[cpu], 0);
+        store_word(&g_cpu_state[cpu], 1);
+    }
+    uint64_t begin = counter();
+    store_word(&g_epoch, load_word(&g_epoch) + 1);
+    if (smp_work(0) < 0) { store_word(&g_cpu_state[0], 3); return -1; }
+    store_word(&g_cpu_state[0], 2);
+    for (uint32_t cpu = 0; cpu < g_cpu_count; cpu++) {
+        while (load_word(&g_cpu_state[cpu]) != 2 || boot_irq_cpu_ticks(cpu) < ticks[cpu] + 8) {
+            if (load_word(&g_cpu_state[cpu]) == 3 || counter() - begin > frequency * 20) return -1;
+            __asm__ volatile("yield");
+        }
+        if (boot_irq_cpu_unexpected(cpu)) return -1;
+        if (pmm_frame_release(g_shared_pages[cpu]) < 0) return -1;
+        print_hex("SMP_CPU=", cpu);
+        print_hex("SMP_timer_IRQs=", boot_irq_cpu_ticks(cpu));
+        print_hex("SMP_SGIs=", boot_irq_cpu_sgis(cpu));
+    }
+    if (pmm_free_count() != before || pmm_check_invariants() < 0) return -1;
+    print_hex("SMP_free_pages=", before);
+    print_hex("SMP_test_counter_ticks=", counter() - begin);
+    print("NEVA_DIAG_SMP_TEST_OK: concurrent buddy allocation, cache handoff, timers\n");
+    return 0;
+}
+
+static int start_smp(const DtbInfo* info) {
+    if (!info || !g_irq_ready || !info->cpu_count || info->cpu_count > BOOT_IRQ_CPUS) return -1;
+    uint64_t primary;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(primary));
+    g_cpu_mpidr[0] = primary & 0xFF00FFFFFFULL;
+    g_smp_irq = (BootIrqResources){info->gicd_base, info->gicd_size,
+        info->gicr_base, info->gicr_size, info->timer_intid};
+    for (uint32_t i = 0; i < info->cpu_count; i++) {
+        if (info->cpu_mpidr[i] == g_cpu_mpidr[0]) continue;
+        if (info->cpu_enable_method[i] != DTB_CPU_ENABLE_PSCI || g_cpu_count >= BOOT_IRQ_CPUS) return -1;
+        g_cpu_mpidr[g_cpu_count++] = info->cpu_mpidr[i];
+    }
+    if (g_cpu_count != info->cpu_count) return -1;
+    store_word(&g_cpu_state[0], 1);
+    // CPU_ON begins with caches disabled. Publish every dirty Image cache line,
+    // including the immutable tables and startup topology, before releasing CPUs.
+    uint64_t ctr, frequency;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    size_t line = 4UL << ((ctr >> 16) & 15U);
+    for (uintptr_t address = (uintptr_t)_start; address < (uintptr_t)__diagnostic_image_end; address += line) {
+        if (boot_mmu_descriptor(address)) __asm__ volatile("dc cvac, %0" : : "r"(address) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (uint32_t cpu = 1; cpu < g_cpu_count; cpu++) {
+        int64_t result = psci_cpu_on((PsciConduit)info->psci_conduit, g_cpu_mpidr[cpu],
+                                     (uintptr_t)diagnostic_secondary_entry, cpu);
+        print_hex("SMP_CPU_ON_MPIDR=", g_cpu_mpidr[cpu]);
+        print_hex("SMP_CPU_ON_result=", (uint64_t)result);
+        if (result != PSCI_SUCCESS) return -1;
+        uint64_t begin = counter();
+        while (load_word(&g_cpu_state[cpu]) == 0) {
+            if (counter() - begin > frequency * 3) return -1;
+            __asm__ volatile("yield");
+        }
+        if (load_word(&g_cpu_state[cpu]) != 1) return -1;
+        print_hex("SMP_MIDR=", g_cpu_midr[cpu]);
+        print_hex("SMP_SCTLR=", g_cpu_sctlr[cpu]);
+        print("NEVA_DIAG_SECONDARY_PROTECTION_OK\n");
+    }
+    print_hex("SMP_online_CPUs=", g_cpu_count);
+    return test_smp();
 }
 
 static int test_ram(void) {
@@ -435,15 +643,22 @@ _Noreturn void bringup_main(uintptr_t dtb, uint64_t entry_el, uintptr_t image_ba
         print("NEVA_DIAG_PMM_OWNERSHIP_FAIL\n");
         halt();
     }
-    print("NEVA_DIAG_READY: h=help, m=all-RAM test, t=counter, e=exception test; other bytes echo\n");
+    if (g_ram_ready && start_smp(&info) < 0) {
+        print("NEVA_DIAG_SMP_FAIL\n");
+        halt();
+    }
+    print("NEVA_DIAG_READY: h=help, s=SMP test, m=all-RAM test, t=counter, e=exception test; other bytes echo\n");
     for (;;) {
         int value = early_console_getc();
         if (value < 0) {
             __asm__ volatile("yield");
         } else if (value == 'h' || value == '?') {
-            print("MMU active; m=all-RAM test, t=counter, i=IRQ count, e=BRK and halt; reset returns to U-Boot\n");
+            print("MMU active; s=SMP test, m=all-RAM test, t=counter, i=IRQ count, "
+                  "e=BRK and halt; reset returns to U-Boot\n");
         } else if (value == 't') {
             show_counter();
+        } else if (value == 's') {
+            if (test_smp() < 0) { print("NEVA_DIAG_SMP_FAIL\n"); halt(); }
         } else if (value == 'm') {
             if (test_ram() < 0) {
                 print("NEVA_DIAG_RAM_TEST_FAIL\n");

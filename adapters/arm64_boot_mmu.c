@@ -81,7 +81,7 @@ size_t boot_mmu_table_count(void) {
     return g_table_count;
 }
 
-int boot_mmu_enable(void) {
+static int enable_local(void) {
 #ifdef NEVA_HOST_TEST
     return -1;
 #else
@@ -89,7 +89,7 @@ int boot_mmu_enable(void) {
     __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(features));
     __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
     // Require 4 KiB translation granules and a clean MMU-off entry.
-    if (g_enabled || !g_table_count || (sctlr & 1U) || ((features >> 28) & 15U) == 15U) return -1;
+    if (!g_table_count || (sctlr & 1U) || ((features >> 28) & 15U) == 15U) return -1;
     uint64_t ips = features & 15U;
     if (ips > 5) ips = 5; // Four-level tables encode at most 48 PA bits.
     const unsigned int pa_bits[] = {32, 36, 40, 42, 44, 48};
@@ -107,7 +107,17 @@ int boot_mmu_enable(void) {
     sctlr |= 1U | (1U << 2) | (1U << 12) | (1U << 19); // M, C, I, WXN.
     __asm__ volatile("ic iallu\ndsb sy\nisb\nmsr sctlr_el1, %0\nisb"
                      : : "r"(sctlr) : "memory");
-    g_enabled = 1;
     return 0;
 #endif
+}
+
+int boot_mmu_enable(void) {
+    if (g_enabled || enable_local() < 0) return -1;
+    g_enabled = 1;
+    return 0;
+}
+
+int boot_mmu_join(void) {
+    if (!g_enabled) return -1;
+    return enable_local();
 }

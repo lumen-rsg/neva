@@ -12,6 +12,8 @@ _start:
 
 .L_entry:
     msr     daifset, #15            // No interrupts before controller ownership
+    mov     x22, #0                 // Primary entry clears BSS
+    msr     tpidr_el1, xzr          // Logical boot CPU 0
     mov     x19, x0                 // Preserve firmware DTB
     mrs     x20, CurrentEL          // Preserve entry exception level for the log
     adr     x21, _start             // Runtime load address, no absolute literals
@@ -19,6 +21,7 @@ _start:
     adrp    x0, __diagnostic_stack_top
     add     x0, x0, :lo12:__diagnostic_stack_top
     mov     sp, x0
+.L_setup_el:
     adr     x0, diagnostic_vectors
     cmp     x20, #8
     b.eq    .L_from_el2
@@ -58,6 +61,7 @@ _start:
 
 .L_el1:
     isb
+    cbnz    x22, .L_secondary_c
     adrp    x0, __bss_start
     add     x0, x0, :lo12:__bss_start
     adrp    x1, __bss_end
@@ -74,6 +78,32 @@ _start:
     bl      bringup_main
 .L_park:
     wfe
+    b       .L_park
+
+// PSCI CPU_ON passes the validated logical CPU id in x0. Private stacks and
+// the immutable table arena have been cleaned to PoC by the primary CPU.
+.global diagnostic_secondary_entry
+diagnostic_secondary_entry:
+    msr     daifset, #15
+    cbz     x0, .L_park
+    cmp     x0, #8
+    b.hs    .L_park
+    mov     x19, x0
+    mov     x22, #1
+    mrs     x20, CurrentEL
+    adr     x21, _start
+    msr     spsel, #1
+    adrp    x1, __diagnostic_secondary_stacks
+    add     x1, x1, :lo12:__diagnostic_secondary_stacks
+    sub     x2, x19, #1
+    add     x1, x1, x2, lsl #15     // 32 KiB slot, private guards and exception stack
+    add     x1, x1, #0x5000
+    mov     sp, x1
+    msr     tpidr_el1, x19
+    b       .L_setup_el
+.L_secondary_c:
+    mov     x0, x19
+    bl      bringup_secondary
     b       .L_park
 
 // Fatal diagnostic vectors use a separate stack; there is no trap return.
@@ -96,6 +126,14 @@ diagnostic_vectors:
     msr     daifset, #15
     adrp    x4, __diagnostic_exception_stack_top
     add     x4, x4, :lo12:__diagnostic_exception_stack_top
+    mrs     x5, tpidr_el1
+    cbz     x5, .L_fatal_stack_ready
+    cmp     x5, #8
+    b.hs    .L_park
+    adrp    x4, __diagnostic_secondary_stacks
+    add     x4, x4, :lo12:__diagnostic_secondary_stacks
+    add     x4, x4, x5, lsl #15     // Exception top is the end of each slot
+.L_fatal_stack_ready:
     mov     sp, x4
     mrs     x4, CurrentEL
     cmp     x4, #8

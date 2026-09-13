@@ -31,6 +31,9 @@ SECTIONS
         __diagnostic_exception_stack_bottom = .;
         . += 0x4000;
         __diagnostic_exception_stack_top = .;
+        __diagnostic_secondary_stacks = .;
+        . += 7 * 0x8000;
+        __diagnostic_image_end = .;
     } :data
     __image_size = .;
     .forbidden : { *(.got .got.* .rela.* .rel.* .plt .plt.*) } :data
