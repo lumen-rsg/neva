@@ -18,6 +18,17 @@ asid_test = executable(
 )
 test('asid-lifetime', asid_test, suite: 'host')
 
+session_transition_test = executable(
+    'session_transition_test',
+    files('session_transition_test.c'),
+    native: true,
+    c_args: host_test_args + ['-UNDEBUG', '-ffunction-sections', '-fdata-sections'],
+    link_args: ['-Wl,--gc-sections'],
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('session-transition', session_transition_test, suite: 'host')
+
 process_exit_notification_test = executable(
     'process_exit_notification_test',
     files('process_exit_notification_test.c'),

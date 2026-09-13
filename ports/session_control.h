@@ -16,10 +16,11 @@ typedef enum {
     SESSION_CONTROL_RPC_DUP_OWN_GROUP = 23,
     SESSION_CONTROL_RPC_JOIN_JOB = 24,
     SESSION_CONTROL_RPC_SET_FOREGROUND = 25,
+    SESSION_CONTROL_RPC_DUP_TTY_CONTROLLER = 26,
 } SessionControlRpc;
 
 static inline uint32_t neva_session_control_method_mask(uint32_t method) {
     return method < SESSION_CONTROL_RPC_GETPGRP
-            || method > SESSION_CONTROL_RPC_SET_FOREGROUND
+            || method > SESSION_CONTROL_RPC_DUP_TTY_CONTROLLER
         ? 0U : 1U << (method - 1U);
 }

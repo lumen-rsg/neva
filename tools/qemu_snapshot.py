@@ -65,7 +65,7 @@ if tty_pid is not None:
         # apps/ttyd.c statically asserts this diagnostic-only scalar layout.
         layout = {'flags': (4, 4), 'foreground_group': (16, 4),
                   'foreground_generation': (20, 4), 'session_id': (24, 8),
-                  'edit_length': (992, 2), 'input.head': (344, 2),
+                  'edit_length': (1120, 2), 'input.head': (344, 2),
                   'input.count': (346, 2), 'output.count': (862, 2)}
         for path, (offset, size) in layout.items():
             address = int(gdb.parse_and_eval('&g_uart')) + offset

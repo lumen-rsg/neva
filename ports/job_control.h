@@ -54,6 +54,8 @@ typedef enum {
     // when the named member blocks or ignores the signal. WOULD_BLOCK means
     // suppressed (no pending signal); OK means generated. SIGKILL is invalid.
     PROCESS_GROUP_RPC_SIGNAL_IF_MEMBER_UNMASKED = 7,
+    PROCESS_GROUP_RPC_DUP_SESSION_LEADER = 8,
+    PROCESS_GROUP_RPC_DUP_MEMBER_PROCESS = 9,
 } ProcessGroupRpc;
 
 typedef enum {

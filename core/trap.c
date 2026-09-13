@@ -832,14 +832,15 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             uint32_t target_pid = (uint32_t)frame->x[0];
             int sig = (int)frame->x[1];
 
-            if (sig <= 0 || sig >= NSIG) {
-                frame->x[0] = (uint64_t)-1;
+            if (frame->x[0] > UINT32_MAX || !target_pid || frame->x[1] >= NSIG) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
                 break;
             }
 
             NevaThread* target = scheduler_find_by_pid(target_pid);
             if (!target || target->state >= THREAD_DYING) {
-                frame->x[0] = (uint64_t)-1;
+                if (target) scheduler_thread_release(target);
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_FOUND;
                 break;
             }
 
@@ -848,7 +849,12 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             // or saved target UID. Self-signals are always authorized.
             if (!process_may_signal(current, target)) {
                 scheduler_thread_release(target);
-                frame->x[0] = (uint64_t)-1;
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED;
+                break;
+            }
+            if (sig == 0) {
+                scheduler_thread_release(target);
+                frame->x[0] = NEVA_STATUS_OK;
                 break;
             }
 
@@ -1159,6 +1165,8 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 }
                 kfree(code_mem);
                 object_release(executable);
+
+                service_process_exec_committed(current);
 
                 // Point of no return. Release external mappings while the old
                 // address space is still active, then switch TTBR0 before

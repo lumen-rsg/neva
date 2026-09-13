@@ -25,11 +25,20 @@
 // OPEN_UART arg0: the session manager retains control and delegates a client
 // remote without direct SET_FOREGROUND rights to its shell and descendants.
 #define NEVA_TTY_OPEN_CLIENT 1U
+#define NEVA_TTY_CREATE_POSIX 1U
+#define NEVA_TTY_OPEN_NOCTTY 1U
+#define NEVA_TTY_OPEN_READ 2U
+#define NEVA_TTY_OPEN_WRITE 4U
+#define NEVA_TTY_OPEN_FLAGS_MASK 7U
 
 typedef enum {
     TTY_CONTROLLER_RPC_QUERY = 1,
     TTY_CONTROLLER_RPC_OPEN_UART = 2,
     TTY_CONTROLLER_RPC_CREATE_PTY = 3,
+    TTY_CONTROLLER_RPC_DUP_CLIENT = 4,
+    TTY_CONTROLLER_RPC_OPEN_SLAVE = 5,
+    TTY_CONTROLLER_RPC_OPEN_CONTROLLING = 6,
+    TTY_CONTROLLER_RPC_STAT_SLAVE = 7,
 } NevaTtyControllerRpc;
 
 typedef enum {
@@ -42,6 +51,10 @@ typedef enum {
     PTY_MASTER_RPC_HEARTBEAT = 7,
     PTY_MASTER_RPC_DUP_STATE_EVENT = 8,
     PTY_MASTER_RPC_QUERY_STATS = 9,
+    PTY_MASTER_RPC_GRANT = 10,
+    PTY_MASTER_RPC_UNLOCK = 11,
+    PTY_MASTER_RPC_GET_SLAVE_ID = 12,
+    PTY_MASTER_RPC_GET_METADATA = 13,
 } NevaPtyMasterRpc;
 
 typedef enum {
@@ -58,6 +71,12 @@ typedef enum {
     PTY_SLAVE_RPC_GET_FOREGROUND = 11,
     // Copies the retained owner's generation-stamped ProcessGroup info.
     PTY_SLAVE_RPC_GET_FOREGROUND_INFO = 12,
+    // POSIX client call transfers caller and target group capabilities.
+    PTY_SLAVE_RPC_SET_FOREGROUND_CLIENT = 13,
+    PTY_SLAVE_RPC_DRAIN = 14,
+    PTY_SLAVE_RPC_FLUSH = 15,
+    PTY_SLAVE_RPC_SET_ATTRIBUTES_V2 = 16,
+    PTY_SLAVE_RPC_GET_METADATA = 17,
 } NevaPtySlaveRpc;
 
 // QUERY_STATS returns two saturating backpressure counters without exposing
@@ -72,8 +91,19 @@ typedef enum {
 #define NEVA_TTY_FLAG_ECHO      (1U << 1)
 #define NEVA_TTY_FLAG_SIGNALS   (1U << 2)
 #define NEVA_TTY_FLAG_TOSTOP    (1U << 3)
+#define NEVA_TTY_FLAG_NOFLSH    (1U << 4)
+#define NEVA_TTY_FLAG_ECHO_ERASE (1U << 5)
+#define NEVA_TTY_FLAG_ECHO_KILL (1U << 6)
+#define NEVA_TTY_FLAG_ECHO_NEWLINE (1U << 7)
+#define NEVA_TTY_INPUT_CR_TO_NL (1U << 0)
+#define NEVA_TTY_INPUT_NL_TO_CR (1U << 1)
+#define NEVA_TTY_INPUT_IGNORE_CR (1U << 2)
+#define NEVA_TTY_INPUT_STRIP (1U << 3)
+#define NEVA_TTY_INPUT_FLAGS_MASK 15U
 #define NEVA_TTY_FLAGS_MASK (NEVA_TTY_FLAG_CANONICAL | NEVA_TTY_FLAG_ECHO \
-                             | NEVA_TTY_FLAG_SIGNALS | NEVA_TTY_FLAG_TOSTOP)
+                             | NEVA_TTY_FLAG_SIGNALS | NEVA_TTY_FLAG_TOSTOP | NEVA_TTY_FLAG_NOFLSH \
+                             | NEVA_TTY_FLAG_ECHO_ERASE | NEVA_TTY_FLAG_ECHO_KILL \
+                             | NEVA_TTY_FLAG_ECHO_NEWLINE)
 
 #define NEVA_TTY_STATE_HUNG_UP (1U << 0)
 #define NEVA_TTY_STATE_UART    (1U << 1)
@@ -89,8 +119,23 @@ typedef enum {
 
 // READ and READ_OUTPUT encode a byte as value+1. Zero is canonical EOF;
 // WOULD_BLOCK means wait on DUP_STATE_EVENT and retry.
+#define NEVA_TTY_READ_RECORD_END (1U << 16)
+#define NEVA_TTY_FLUSH_INPUT 1U
+#define NEVA_TTY_FLUSH_OUTPUT 2U
+#define NEVA_TTY_FLUSH_BOTH 3U
+
 #define NEVA_TTY_BYTE_ENCODE(value) ((uint32_t)(uint8_t)(value) + 1U)
 #define NEVA_TTY_BYTE_DECODE(value) ((uint8_t)((value) - 1U))
+
+typedef struct {
+    uint64_t terminal_id;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t mode;
+    uint32_t reserved;
+} NevaTtyMetadataV1;
+
+_Static_assert(sizeof(NevaTtyMetadataV1) == 24, "TTY metadata layout changed");
 
 typedef struct {
     uint32_t magic;
@@ -123,6 +168,17 @@ typedef struct {
 } NevaTtyAttributesV1;
 
 typedef struct {
+    NevaTtyAttributesV1 base;
+    uint8_t minimum;
+    uint8_t timeout_deciseconds;
+    uint8_t quit;
+    uint8_t input_flags;
+    uint8_t reserved[4];
+} NevaTtyAttributesV2;
+
+_Static_assert(sizeof(NevaTtyAttributesV2) == 48, "TTY attributes v2 changed");
+
+typedef struct {
     uint32_t magic;
     uint16_t version;
     uint16_t size;
@@ -131,6 +187,22 @@ typedef struct {
     uint64_t session_id;
     uint64_t reserved;
 } NevaTtyForegroundV1;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t caller_group_handle;
+    uint32_t target_group_handle;
+    uint32_t target_generation;
+    uint32_t reserved;
+    uint64_t session_id;
+} NevaTtyForegroundClientV1;
+
+_Static_assert(sizeof(NevaTtyForegroundClientV1) == 32
+    && __builtin_offsetof(NevaTtyForegroundClientV1, caller_group_handle) == 8
+    && __builtin_offsetof(NevaTtyForegroundClientV1, target_group_handle) == 12,
+    "TTY pair transfer header changed");
 
 static inline uint32_t neva_tty_method_mask(uint32_t method) {
     return method == 0 || method > 32 ? 0U : 1U << (method - 1U);

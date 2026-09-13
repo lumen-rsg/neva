@@ -1,5 +1,9 @@
 # Item C Process and Job-Control Contracts
 
+Current D4 implementation: [sessions and POSIX PTYs](d4-session-pty-closure.md).
+The session-refusal and heartbeat-only descriptions below are historical contracts
+for the earlier profile; the linked record defines the extended personality.
+
 Status: frozen v1, C7 implemented, 2026-08-15
 
 Applies to: milestone C7 in

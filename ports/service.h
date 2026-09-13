@@ -63,6 +63,13 @@ typedef enum {
     PROCESS_RPC_RESUME = 5,
     PROCESS_RPC_QUERY_JOB_CONTROL = 6,
     PROCESS_RPC_DUP_STATE_EVENT = 7,
+    // GETSID/GETPGID arg0 optionally names a credential-checked PID through self.
+    // DUP_GROUP arg0 optionally selects a group in self's current session.
+    PROCESS_RPC_GETSID = 8,
+    PROCESS_RPC_SETSID = 9,
+    PROCESS_RPC_GETPGID = 10,
+    PROCESS_RPC_SETPGID = 11,
+    PROCESS_RPC_DUP_GROUP = 12,
 } ProcessRpc;
 
 typedef enum {
@@ -77,11 +84,17 @@ typedef enum {
     SERVICE_PORT_RPC_QUERY = 3,
     SERVICE_PORT_RPC_MINT_REMOTE_V2 = 4,
     SERVICE_PORT_RPC_RESERVED_EXECUTABLE_SNAPSHOT = 5,
+    // Provider-only lifetime query: arg0 object identity, arg1 object type.
+    SERVICE_PORT_RPC_COUNT_REMOTE = 6,
 } ServicePortRpc;
 
 typedef enum {
     REMOTE_OBJECT_RPC_QUERY = 1,
+    REMOTE_OBJECT_RPC_GET_OPEN_FLAGS = 2,
+    REMOTE_OBJECT_RPC_SET_OPEN_FLAGS = 3,
 } RemoteObjectRpc;
+
+#define NEVA_REMOTE_OPEN_NONBLOCK 1U
 
 typedef enum {
     SERVICE_BINDING_RPC_UNBIND = 1,

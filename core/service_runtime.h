@@ -27,6 +27,8 @@ NevaStatus service_read_boot_image(NevaObject* object, void** output,
 // Scheduler lifecycle hooks. They never retain a scheduler pointer after the
 // resource-release hook drops the kernel's Process reference.
 void service_process_stopped(NevaThread* thread, int exit_status);
+void service_process_exec_committed(NevaThread* thread);
+void service_process_refresh_job_control(NevaThread* thread);
 void service_process_resources_released(NevaThread* thread);
 int service_process_identity_matches(const NevaThread* thread,
                                      uint32_t process_generation,

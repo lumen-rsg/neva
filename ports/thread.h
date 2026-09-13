@@ -203,7 +203,8 @@ typedef struct NevaThread {
     ThreadState stop_resume_state;
     uint8_t child_report_head;
     uint8_t child_report_count;
-    ChildStateReport child_reports[NEVA_PROCESS_REPORT_MAX];
+    // Reserve one report for mandatory orphan continuation after normal admission fills.
+    ChildStateReport child_reports[NEVA_PROCESS_REPORT_MAX + 1U];
 
     // Capability-native lifecycle ownership. These are kernel-held object
     // references, never user-visible pointers or ambient PID authority.
@@ -212,6 +213,7 @@ typedef struct NevaThread {
     uint32_t service_process_generation;
     uint64_t service_process_group_id;
     uint32_t service_process_group_generation;
+    uint8_t service_group_orphaned;
     struct NevaServiceDomain* service_domain;
     void* service_binding;
     uint64_t service_invocation_id;
@@ -265,13 +267,15 @@ int scheduler_request_kill(uint32_t pid, int exit_code);
 int scheduler_request_signal_kill(uint32_t pid, int signal_number);
 int scheduler_resume_thread(uint32_t pid);
 int scheduler_signal_thread(NevaThread* thread, int signal_number);
+void scheduler_signal_orphaned(NevaThread* thread);
 void scheduler_signal_action(NevaThread* thread, int sig, sighandler_t handler,
                              uint32_t mask, int update, TrapFrame* frame);
 uint32_t scheduler_signal_mask(NevaThread* thread, int operation, uint32_t mask);
 int scheduler_signal_suspend(NevaThread* thread, uint32_t mask, TrapFrame* frame);
 NevaStatus scheduler_signal_process_group(NevaThread* const* members,
                                           uint32_t member_count,
-                                          int signal_number, uint32_t unmasked_member_pid);
+                                          int signal_number, uint32_t unmasked_member_pid,
+                                          int orphaned_terminal_access);
 
 // Blocking syscalls prepare their saved TrapFrame before switching away.
 NevaStatus scheduler_wait_child(NevaThread* parent, uint32_t child_selector,

@@ -6,6 +6,7 @@
 
 #include "signal.h"
 #include "signal_runtime.h"
+#include "service_runtime.h"
 #include "thread.h"
 #include "mmu.h"
 #include "debug.h"
@@ -118,7 +119,10 @@ int signal_prepare_user_frame(TrapFrame* frame, NevaThread* thread) {
     for (;;) {
         sig = signal_check_pending(thread);
         if (sig <= 0) return 0;
-        if (thread->signals.handlers[sig] == SIG_IGN
+        if ((thread->signals.handlers[sig] == SIG_DFL
+                && (sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU)
+                && __atomic_load_n(&thread->service_group_orphaned, __ATOMIC_ACQUIRE))
+            || thread->signals.handlers[sig] == SIG_IGN
             || (thread->signals.handlers[sig] == SIG_DFL
                 && (sig == SIGCHLD || sig == SIGCONT))) {
             thread->signals.pending &= ~(1U << sig);
@@ -138,6 +142,7 @@ int signal_prepare_user_frame(TrapFrame* frame, NevaThread* thread) {
 }
 
 uint64_t signal_prepare_user_return(TrapFrame* frame) {
+    service_process_refresh_job_control(scheduler_current_thread());
     uint64_t flags = scheduler_signal_state_lock();
     NevaThread* current = scheduler_current_thread();
     if (current && (frame->spsr_el1 & 0xFU) == 0 && current->state == THREAD_STOPPED) {

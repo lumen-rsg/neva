@@ -297,6 +297,7 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                                       TTY_CONTROLLER_RPC_OPEN_UART)
                                 | neva_tty_method_mask(
                                       TTY_CONTROLLER_RPC_CREATE_PTY)
+                                | neva_tty_method_mask(TTY_CONTROLLER_RPC_DUP_CLIENT)
                       : is_netd
                           ? (1U << (NET_DRIVER_RPC_QUERY - 1U))
                                 | (1U << (NET_DRIVER_RPC_OPEN_RING - 1U))

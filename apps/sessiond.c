@@ -79,6 +79,8 @@ static uint32_t bind_catalog(uint32_t port, uint32_t manager_domain,
     return binding > 0 && binding <= UINT32_MAX ? (uint32_t)binding : 0;
 }
 
+static uint32_t g_tty_controller;
+
 static uint32_t mint_catalog(uint32_t port) {
     NevaRemoteMintV1 mint = {
         .magic = NEVA_REMOTE_MINT_MAGIC,
@@ -96,7 +98,8 @@ static uint32_t mint_catalog(uint32_t port) {
             | neva_session_control_method_mask(
                   SESSION_CONTROL_RPC_DUP_OWN_GROUP)
             | neva_session_control_method_mask(SESSION_CONTROL_RPC_JOIN_JOB)
-            | neva_session_control_method_mask(SESSION_CONTROL_RPC_SET_FOREGROUND),
+            | neva_session_control_method_mask(SESSION_CONTROL_RPC_SET_FOREGROUND)
+            | neva_session_control_method_mask(SESSION_CONTROL_RPC_DUP_TTY_CONTROLLER),
         .interface_id = NEVA_USER_CATALOG_INTERFACE_BASE + neva_geteuid(),
     };
     int64_t remote = (int64_t)sys_rpc(
@@ -297,6 +300,24 @@ static int serve_catalog(uint32_t binding, uint32_t catalog, uint32_t system,
     NevaServiceInvocation call = sys_service_recv(
         binding, (now + 1U) * 1000000ULL);
     if (call.status != NEVA_STATUS_OK) return 0;
+    if (call.method == SESSION_CONTROL_RPC_DUP_TTY_CONTROLLER) {
+        NevaProcessGroupInfoV1 own;
+        NevaStatus status = call.handle && !call.second_handle && !call.payload_length
+            && !call.arg0 && !call.arg1 ? (NevaStatus)(int64_t)sys_rpc(call.handle,
+                PROCESS_GROUP_RPC_QUERY, (uintptr_t)&own, sizeof(own)) : NEVA_STATUS_INVALID_ARGUMENT;
+        if (status == NEVA_STATUS_OK) status = own.job_control_id == group_info->job_control_id
+            ? (NevaStatus)(int64_t)sys_rpc(call.handle, PROCESS_GROUP_RPC_CONTAINS_PROCESS,
+                call.caller_pid, own.generation) : NEVA_STATUS_ACCESS_DENIED;
+        NevaServiceResult result = status == NEVA_STATUS_OK
+            ? sys_service_call(g_tty_controller, TTY_CONTROLLER_RPC_DUP_CLIENT,
+                0, 0, 0, 0, NEVA_DEADLINE_INFINITE) : (NevaServiceResult){ .status = status };
+        status = sys_service_reply(binding, call.invocation, (uint64_t)(int64_t)result.status,
+            result.handle);
+        if (status != NEVA_STATUS_OK && result.handle) (void)sys_handle_close(result.handle);
+        if (call.handle) (void)sys_handle_close(call.handle);
+        if (call.second_handle) (void)sys_handle_close(call.second_handle);
+        return 0;
+    }
     if (call.method == SESSION_CONTROL_RPC_SET_FOREGROUND) {
         NevaProcessGroupInfoV1 target;
         NevaStatus status = valid_session_member(&call, job_control, group_info)
@@ -708,6 +729,7 @@ void main(void) {
         sys_exit(1);
     }
     uint32_t tty = tty_result.handle;
+    g_tty_controller = tty_control;
     int recovery = recover_live_session(
         job_control, manager_domain, system, tty);
     if (recovery < 0) {

@@ -10,6 +10,8 @@ static jmp_buf g_fatal_return;
 static int g_fatal_exit_code;
 static int g_safe_points;
 
+void service_process_refresh_job_control(NevaThread* thread) { (void)thread; }
+
 uint64_t scheduler_signal_state_lock(void) { return 0; }
 void scheduler_signal_state_unlock(uint64_t flags) { (void)flags; }
 uint64_t scheduler_switch(uint64_t frame) { return frame; }
@@ -186,6 +188,25 @@ int main(void) {
     failed += expect(signal_prepare_user_frame(&frame, &thread) == -SIGTSTP
         && thread.signals.pending == (1U << SIGTSTP),
         "unmasked pending stop is scheduled rather than made fatal");
+
+    thread.service_group_orphaned = 1;
+    const int stops[] = { SIGTSTP, SIGTTIN, SIGTTOU };
+    for (unsigned i = 0; i < sizeof(stops) / sizeof(stops[0]); i++) {
+        reset_signal(&thread, &frame, stops[i], SIG_DFL);
+        thread.signals.synchronous = 0;
+        failed += expect(signal_prepare_user_frame(&frame, &thread) == 0
+            && !thread.signals.pending, "orphan discards a default terminal stop");
+        reset_signal(&thread, &frame, stops[i], test_handler);
+        thread.signals.synchronous = 0;
+        failed += expect(signal_prepare_user_frame(&frame, &thread) == 0
+            && thread.signals.in_signal && frame.x[0] == (uint64_t)stops[i],
+            "orphan still delivers caught terminal signals");
+    }
+    reset_signal(&thread, &frame, SIGSTOP, SIG_DFL);
+    thread.signals.synchronous = 0;
+    failed += expect(signal_prepare_user_frame(&frame, &thread) == -SIGSTOP,
+        "orphan still honors unconditional SIGSTOP");
+    thread.service_group_orphaned = 0;
 
     reset_signal(&thread, &frame, SIGBUS, SIG_DFL);
     g_current_thread = &thread;

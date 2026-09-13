@@ -13,6 +13,7 @@
 #include "mmu.h"
 #include "pmm.h"
 #include "process_image.h"
+#include "process_authority.h"
 #include "prng.h"
 #include "service_queue.h"
 #include "service_format.h"
@@ -95,10 +96,13 @@ struct NevaServicePort {
     uint16_t inflight_calls;
     uint32_t payload_bytes;
     ServiceCall* calls;
+    NevaRemoteObject* remotes; // Weak list; remote destruction unlinks under port lock.
 };
 
 struct NevaRemoteObject {
     NevaObject base;
+    NevaRemoteObject* next;
+    uint32_t open_flags;
     NevaServicePort* port;
     uint64_t interface_id;
     uint64_t object_id;
@@ -190,6 +194,7 @@ struct NevaProcessObject {
     uint16_t euid;
     uint16_t egid;
     uint8_t resume_consumed;
+    uint8_t exec_committed;
     uint8_t exit_waiter_count;
     uint32_t reserved_handles;
     VmQuota reserved_quota;
@@ -207,6 +212,7 @@ struct NevaProcessGroup {
     uint32_t generation;
     uint32_t leader_process_id;
     uint32_t leader_process_generation;
+    uint32_t session_leader_process_id;
     uint32_t member_count;
     uint32_t flags;
     uint8_t retired;
@@ -215,6 +221,7 @@ struct NevaProcessGroup {
 
 struct NevaJobControl {
     NevaObject base;
+    uint32_t orphan_dirty;
     SpinLock lock;
     uint64_t job_control_id;
     uint32_t generation;
@@ -267,6 +274,7 @@ static uint32_t g_next_job_control_id = 1;
 static uint32_t g_next_job_control_generation = 1;
 static uint32_t g_next_process_group_id = 1;
 static uint32_t g_next_process_group_generation = 1;
+static uint32_t g_next_session_identity = 1;
 static NevaProcessObject* g_bootstrap_init_process;
 static void (*g_init_recovery_handler)(void);
 static uint8_t g_runtime_ready;
@@ -1157,6 +1165,82 @@ static int process_state_live(uint32_t state) {
         && state != NEVA_PROCESS_EXITED;
 }
 
+typedef struct {
+    uint32_t count;
+    NevaProcessObject* members[NEVA_PROCESS_GROUP_MAX_MEMBERS];
+} OrphanNotice;
+
+static int group_orphaned_locked(NevaJobControl* job, NevaProcessGroup* group) {
+    for (uint32_t i = 0; i < group->member_count; i++) {
+        NevaProcessObject* member = group->members[i];
+        uint32_t parent_pid = member->parent_process_id;
+        for (uint32_t j = 0; j < job->group_count; j++) {
+            NevaProcessGroup* parents = job->groups[j];
+            if (parents == group || parents->session_id != group->session_id) continue;
+            for (uint32_t k = 0; k < parents->member_count; k++) {
+                NevaProcessObject* parent = parents->members[k];
+                if (parent->process_id != parent_pid) continue;
+                uint64_t flags = spinlock_acquire_irqsave(&parent->lock);
+                int live = process_state_live(parent->state);
+                spinlock_release(&parent->lock);
+                spinlock_irq_restore(flags);
+                if (live) return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+// Membership is protected by JobControl; state observations take Process
+// locks. Scheduler notifications and final releases happen after both locks.
+static void job_collect_orphans_locked(NevaJobControl* job, OrphanNotice* notice) {
+    // A concurrent exit after this store leaves dirty set for the next
+    // observer; clearing at the end could erase that lifecycle transition.
+    __atomic_store_n(&job->orphan_dirty, 0, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < job->group_count; i++) {
+        NevaProcessGroup* group = job->groups[i];
+        int orphaned = group_orphaned_locked(job, group);
+        int became_orphaned = orphaned && !(group->flags & NEVA_PROCESS_GROUP_FLAG_ORPHANED);
+        group->flags = orphaned ? NEVA_PROCESS_GROUP_FLAG_ORPHANED : 0;
+        int stopped = 0;
+        for (uint32_t j = 0; j < group->member_count; j++) {
+            NevaProcessObject* member = group->members[j];
+            uint64_t flags = spinlock_acquire_irqsave(&member->lock);
+            stopped |= member->state == NEVA_PROCESS_STOPPED;
+            if (member->thread) __atomic_store_n(&member->thread->service_group_orphaned,
+                                                 orphaned, __ATOMIC_RELEASE);
+            spinlock_release(&member->lock);
+            spinlock_irq_restore(flags);
+        }
+        if (!became_orphaned || !stopped) continue;
+        for (uint32_t j = 0; j < group->member_count; j++) {
+            // Groups partition at most max_members Processes in this job.
+            KASSERT(notice->count < NEVA_PROCESS_GROUP_MAX_MEMBERS, "orphan notice overflow");
+            notice->members[notice->count++] = (NevaProcessObject*)object_acquire(&group->members[j]->base);
+        }
+    }
+}
+
+static void job_refresh_orphans(NevaJobControl* job) {
+    if (!job || !__atomic_load_n(&job->orphan_dirty, __ATOMIC_ACQUIRE)) return;
+    OrphanNotice notice = { 0 };
+    uint64_t flags = spinlock_acquire_irqsave(&job->lock);
+    if (__atomic_load_n(&job->orphan_dirty, __ATOMIC_ACQUIRE)) job_collect_orphans_locked(job, &notice);
+    spinlock_release(&job->lock);
+    spinlock_irq_restore(flags);
+    // Retained Process identities select the membership at the orphaning
+    // transition, even if a member changes group before signal delivery.
+    for (uint32_t i = 0; i < notice.count; i++) {
+        NevaProcessObject* process = notice.members[i];
+        NevaThread* thread = scheduler_find_by_pid(process->process_id);
+        if (thread && service_process_generation(thread) == process->generation) {
+            scheduler_signal_orphaned(thread);
+        }
+        if (thread) scheduler_thread_release(thread);
+    }
+    for (uint32_t i = 0; i < notice.count; i++) object_release(&notice.members[i]->base);
+}
+
 static void group_remove_from_job_locked(NevaJobControl* job,
                                          NevaProcessGroup* group) {
     for (uint32_t i = 0; i < job->group_count; i++) {
@@ -1165,9 +1249,10 @@ static void group_remove_from_job_locked(NevaJobControl* job,
             job->groups[j - 1U] = job->groups[j];
         }
         job->groups[--job->group_count] = NULL;
+        __atomic_store_n(&job->orphan_dirty, 1, __ATOMIC_RELEASE);
+        // Group objects are never reused. Preserve their identity for retained
+        // wait selectors after the last member exits; retired gates mutation.
         group->retired = 1;
-        group->generation++;
-        if (group->generation == 0) group->generation = 1;
         group->state_sequence++;
         if (group->state_sequence == 0) group->state_sequence = 1;
         break;
@@ -1204,6 +1289,7 @@ static NevaStatus group_attach_locked(NevaJobControl* job,
         process->process_group_id = group->process_group_id;
         process->process_group_generation = group->generation;
         process->job_flags = NEVA_PROCESS_JOB_FLAG_ATTACHED | process_flags;
+        __atomic_store_n(&job->orphan_dirty, 1, __ATOMIC_RELEASE);
         if (process->thread) {
             process->thread->service_process_group_id = group->process_group_id;
             process->thread->service_process_group_generation = group->generation;
@@ -1278,10 +1364,14 @@ static uint64_t job_control_create_group(NevaJobControl* job,
         for (uint32_t i = 0; i < job->group_count; i++) {
             if (job->groups[i]->session_id == create.session_id) {
                 session_exists = 1;
+                group->session_leader_process_id = job->groups[i]->session_leader_process_id;
                 break;
             }
         }
-        if (!session_exists) leader_flags |= NEVA_PROCESS_JOB_FLAG_SESSION_LEADER;
+        if (!session_exists) {
+            leader_flags |= NEVA_PROCESS_JOB_FLAG_SESSION_LEADER;
+            group->session_leader_process_id = leader->process_id;
+        }
         status = group_attach_locked(job, group, leader, leader_flags);
         if (status == NEVA_STATUS_OK) {
             job->groups[job->group_count++] = group;
@@ -1297,8 +1387,183 @@ static uint64_t job_control_create_group(NevaJobControl* job,
         (void)process_handle_release(message->caller, handle);
         return (uint64_t)(int64_t)status;
     }
+    job_refresh_orphans(job);
     (void)event_signal(group->state_event, 1);
     return handle;
+}
+
+// A membership may now move while another CPU inspects it. Pin under the
+// Process lock; the group keeps its JobControl alive until the pin is released.
+static NevaProcessGroup* process_group_pin(NevaProcessObject* process) {
+    uint64_t flags = spinlock_acquire_irqsave(&process->lock);
+    NevaProcessGroup* group = process->job_group;
+    if (group) object_acquire(&group->base);
+    spinlock_release(&process->lock);
+    spinlock_irq_restore(flags);
+    return group;
+}
+
+void service_process_refresh_job_control(NevaThread* thread) {
+    if (!thread || !thread->service_process) return;
+    NevaProcessGroup* group = process_group_pin(thread->service_process);
+    if (!group) return;
+    job_refresh_orphans(group->job_control);
+    object_release(&group->base);
+}
+
+static NevaProcessGroup* process_group_prepare(NevaJobControl* job,
+                                              NevaProcessObject* leader) {
+    NevaEvent* event = event_create(0, UINT64_MAX);
+    NevaProcessGroup* group = (NevaProcessGroup*)kmalloc(sizeof(*group));
+    if (!event || !group) {
+        if (event) event->base.vtable->destroy(&event->base);
+        if (group) kfree(group);
+        return NULL;
+    }
+    object_init_typed(&group->base, &process_group_vtable, NEVA_OBJECT_PROCESS_GROUP);
+    object_acquire(&group->base); // Unpublished transaction ownership.
+    object_acquire(&event->base);
+    object_acquire(&job->base);
+    group->state_event = event;
+    group->job_control = job;
+    group->job_control_id = job->job_control_id;
+    group->process_group_id = next_nonzero(&g_next_process_group_id);
+    group->generation = next_nonzero(&g_next_process_group_generation);
+    group->state_sequence = 1;
+    group->leader_process_id = leader->process_id;
+    group->leader_process_generation = leader->generation;
+    return group;
+}
+
+// Called with JobControl then target Process locked. No allocation, scheduler
+// calls or final releases occur here. A refused move leaves both groups intact.
+static NevaStatus process_group_move_locked(NevaJobControl* job, NevaProcessObject* process,
+                                            NevaThread* caller, uint32_t pgid, int new_session,
+                                            NevaProcessGroup* prepared,
+                                            NevaProcessGroup** old_out,
+                                            NevaProcessGroup** new_out,
+                                            NevaProcessGroup** retired_out) {
+    NevaProcessGroup* old = process->job_group;
+    if (!old || old->job_control != job || old->retired || job->terminating
+        || !process_state_live(process->state)) return NEVA_STATUS_NOT_FOUND;
+    if (caller->id != process->process_id) {
+        if (new_session || process->parent_process_id != caller->id
+            || !caller->service_process) return NEVA_STATUS_ACCESS_DENIED;
+        NevaProcessObject* parent = caller->service_process;
+        uint64_t flags = spinlock_acquire_irqsave(&parent->lock);
+        int same_session = parent->job_group && parent->job_group->job_control == job
+            && parent->session_id == process->session_id;
+        spinlock_release(&parent->lock);
+        spinlock_irq_restore(flags);
+        if (!same_session) return NEVA_STATUS_ACCESS_DENIED;
+        if (process->exec_committed) return NEVA_STATUS_BUSY;
+    }
+    if (process->job_flags & NEVA_PROCESS_JOB_FLAG_SESSION_LEADER) {
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+    NevaProcessGroup* target = NULL;
+    for (uint32_t i = 0; i < job->group_count; i++) {
+        NevaProcessGroup* group = job->groups[i];
+        if (new_session && group->leader_process_id == process->process_id) {
+            return NEVA_STATUS_ACCESS_DENIED;
+        }
+        if (!new_session && group->leader_process_id == pgid) target = group;
+    }
+    if (target && target->session_id != old->session_id) return NEVA_STATUS_ACCESS_DENIED;
+    if (target == old) return NEVA_STATUS_OK;
+    if (!target) {
+        if (!new_session && pgid != process->process_id) return NEVA_STATUS_ACCESS_DENIED;
+        if (job->group_count >= job->max_groups && old->member_count != 1) {
+            return NEVA_STATUS_LIMIT_REACHED;
+        }
+        if (!prepared) return NEVA_STATUS_NO_MEMORY;
+        target = prepared;
+    } else if (target->member_count >= job->max_members) {
+        return NEVA_STATUS_LIMIT_REACHED;
+    }
+    uint32_t index = 0;
+    while (index < old->member_count && old->members[index] != process) index++;
+    if (index == old->member_count) return NEVA_STATUS_BAD_STATE;
+
+    if (target == prepared) {
+        target->session_id = new_session
+            ? (1ULL << 63) | next_nonzero(&g_next_session_identity) : old->session_id;
+        target->session_leader_process_id = new_session
+            ? process->process_id : old->session_leader_process_id;
+    }
+    // The Process's membership reference transfers between member arrays.
+    // Only its reference to the selected group needs a new owner.
+    object_acquire(&target->base);
+    for (uint32_t i = index + 1; i < old->member_count; i++) old->members[i - 1] = old->members[i];
+    old->members[--old->member_count] = NULL;
+    old->state_sequence++;
+    if (old->member_count == 0) {
+        group_remove_from_job_locked(job, old);
+        *retired_out = old;
+    }
+    if (target == prepared) {
+        object_acquire(&target->base); // Registry ownership, after admission.
+        job->groups[job->group_count++] = target;
+    }
+    target->members[target->member_count++] = process;
+    target->state_sequence++;
+    process->job_group = target;
+    process->session_id = target->session_id;
+    process->established_session_id = target->session_id;
+    process->process_group_id = target->process_group_id;
+    process->process_group_generation = target->generation;
+    process->job_flags = NEVA_PROCESS_JOB_FLAG_ATTACHED
+        | (target->leader_process_id == process->process_id ? NEVA_PROCESS_JOB_FLAG_GROUP_LEADER : 0)
+        | (new_session ? NEVA_PROCESS_JOB_FLAG_SESSION_LEADER : 0);
+    if (process->thread) {
+        process->thread->service_process_group_id = target->process_group_id;
+        process->thread->service_process_group_generation = target->generation;
+    }
+    __atomic_store_n(&job->orphan_dirty, 1, __ATOMIC_RELEASE);
+    *old_out = old;
+    *new_out = target;
+    object_acquire(&target->base); // Post-unlock notification pin.
+    return NEVA_STATUS_OK;
+}
+
+static uint64_t process_change_group(NevaProcessObject* process, const NevaMessage* message,
+                                     int new_session) {
+    if (message->arg0 > INT32_MAX || message->arg1 || message->arg2
+        || (new_session && message->arg0)) return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+    NevaProcessGroup* pinned = process_group_pin(process);
+    if (!pinned) return (uint64_t)(int64_t)NEVA_STATUS_NOT_FOUND;
+    NevaJobControl* job = pinned->job_control;
+    NevaProcessGroup* prepared = NULL;
+    NevaProcessGroup* old = NULL;
+    NevaProcessGroup* target = NULL;
+    NevaProcessGroup* retired = NULL;
+    NevaStatus status;
+    for (unsigned int attempt = 0; ; attempt++) {
+        uint64_t flags = spinlock_acquire_irqsave(&job->lock);
+        uint64_t process_flags = spinlock_acquire_irqsave(&process->lock);
+        status = process_group_move_locked(job, process, message->caller,
+            message->arg0 ? (uint32_t)message->arg0 : process->process_id, new_session,
+            prepared, &old, &target, &retired);
+        spinlock_release(&process->lock);
+        spinlock_irq_restore(process_flags);
+        spinlock_release(&job->lock);
+        spinlock_irq_restore(flags);
+        if (status != NEVA_STATUS_NO_MEMORY || attempt != 0) break;
+        prepared = process_group_prepare(job, process);
+        if (!prepared) break;
+    }
+    job_refresh_orphans(job);
+    if (target) {
+        (void)event_signal(old->state_event, 1);
+        (void)event_signal(target->state_event, 1);
+        object_release(&old->base); // Replaced Process membership ownership.
+        object_release(&target->base); // Notification pin.
+    }
+    if (retired) object_release(&retired->base);
+    if (prepared) object_release(&prepared->base);
+    object_release(&pinned->base);
+    return status == NEVA_STATUS_OK && new_session
+        ? process->process_id : (uint64_t)(int64_t)status;
 }
 
 static uint64_t job_control_change_member(NevaJobControl* job,
@@ -1374,6 +1639,7 @@ static uint64_t job_control_change_member(NevaJobControl* job,
                 process->process_group_id = 0;
                 process->process_group_generation = 0;
                 process->job_flags = 0;
+                __atomic_store_n(&job->orphan_dirty, 1, __ATOMIC_RELEASE);
                 release_process = process;
                 release_group = group;
                 if (group->member_count == 0) {
@@ -1387,6 +1653,7 @@ static uint64_t job_control_change_member(NevaJobControl* job,
     }
     spinlock_release(&job->lock);
     spinlock_irq_restore(flags);
+    job_refresh_orphans(job);
     if (status == NEVA_STATUS_OK) (void)event_signal(group->state_event, 1);
     if (joining && status != NEVA_STATUS_OK) {
         object_release(&process->base);
@@ -1655,6 +1922,36 @@ static uint64_t process_group_rpc(NevaObject* object,
         return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
     }
     NevaJobControl* job = group->job_control;
+    job_refresh_orphans(job);
+    if (message->method == PROCESS_GROUP_RPC_DUP_SESSION_LEADER
+        || message->method == PROCESS_GROUP_RPC_DUP_MEMBER_PROCESS) {
+        int leader = message->method == PROCESS_GROUP_RPC_DUP_SESSION_LEADER;
+        if (message->arg1 || message->arg2 || message->arg0 > UINT32_MAX
+            || (leader ? message->arg0 != 0 : message->arg0 == 0)) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        NevaProcessObject* selected = NULL;
+        uint64_t flags = spinlock_acquire_irqsave(&job->lock);
+        uint32_t pid = leader ? group->session_leader_process_id : (uint32_t)message->arg0;
+        for (uint32_t i = 0; !group->retired && i < job->group_count && !selected; i++) {
+            NevaProcessGroup* candidate = job->groups[i];
+            if (candidate->session_id != group->session_id || (!leader && candidate != group)) continue;
+            for (uint32_t j = 0; j < candidate->member_count; j++) {
+                if (candidate->members[j]->process_id == pid) {
+                    selected = (NevaProcessObject*)object_acquire(&candidate->members[j]->base);
+                    break;
+                }
+            }
+        }
+        spinlock_release(&job->lock);
+        spinlock_irq_restore(flags);
+        if (!selected) return (uint64_t)(int64_t)NEVA_STATUS_NOT_FOUND;
+        neva_handle_t handle = process_handle_register(message->caller, &selected->base,
+            HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER
+                | (leader ? HANDLE_RIGHT_SIGNAL : 0));
+        object_release(&selected->base);
+        return handle ? handle : (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+    }
     if (message->method == PROCESS_GROUP_RPC_DUP_STATE_EVENT) {
         neva_handle_t handle = process_handle_register(
             message->caller, &group->state_event->base, HANDLE_RIGHT_READ);
@@ -1735,7 +2032,7 @@ static uint64_t process_group_rpc(NevaObject* object,
     uint32_t signal_number = signal_if_member
         ? (uint32_t)message->arg1 : (uint32_t)message->arg0;
     uint32_t member_pid = signal_if_member ? (uint32_t)message->arg0 : 0;
-    if (signal_number == 0 || signal_number >= NEVA_SIGNAL_COUNT
+    if ((signal_if_member && signal_number == 0) || signal_number >= NEVA_SIGNAL_COUNT
         || (conditional_signal && signal_number == SIGKILL)
         || (signal_if_member && message->arg1 > UINT32_MAX)
         || (signal_if_member && (message->arg0 == 0
@@ -1767,6 +2064,13 @@ static uint64_t process_group_rpc(NevaObject* object,
         return (uint64_t)(int64_t)(member_found ? NEVA_STATUS_STALE
                                                : NEVA_STATUS_ACCESS_DENIED);
     }
+    if (signal_number == 0) {
+        NevaStatus status = group->member_count ? NEVA_STATUS_OK : NEVA_STATUS_NOT_FOUND;
+        spinlock_release(&job->lock);
+        spinlock_irq_restore(flags);
+        return (uint64_t)(int64_t)status;
+    }
+    int orphaned = (group->flags & NEVA_PROCESS_GROUP_FLAG_ORPHANED) != 0;
     uint32_t group_generation = group->generation;
     uint32_t count = group->member_count;
     for (uint32_t i = 0; i < count; i++) {
@@ -1785,13 +2089,15 @@ static uint64_t process_group_rpc(NevaObject* object,
             || !service_process_identity_matches(
                    members[pinned], generations[pinned],
                    group->process_group_id, group_generation)) {
+            if (members[pinned]) scheduler_thread_release(members[pinned]);
             status = NEVA_STATUS_STALE;
             break;
         }
     }
     if (status == NEVA_STATUS_OK) {
         status = scheduler_signal_process_group(
-            members, count, (int)signal_number, conditional_signal ? member_pid : 0);
+            members, count, (int)signal_number, conditional_signal ? member_pid : 0,
+            conditional_signal && orphaned);
     }
     for (uint32_t i = 0; i < pinned; i++) {
         scheduler_thread_release(members[i]);
@@ -2012,6 +2318,68 @@ static uint64_t factory_rpc(NevaObject* object, const NevaMessage* message) {
 static uint64_t process_rpc(NevaObject* object, const NevaMessage* message) {
     NevaProcessObject* process = (NevaProcessObject*)object;
     if (!message || !message->caller) return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+    if (message->method == PROCESS_RPC_SETSID || message->method == PROCESS_RPC_SETPGID) {
+        return process_change_group(process, message, message->method == PROCESS_RPC_SETSID);
+    }
+    if (message->method == PROCESS_RPC_GETSID || message->method == PROCESS_RPC_GETPGID
+        || message->method == PROCESS_RPC_DUP_GROUP) {
+        if (message->arg0 > UINT32_MAX || message->arg1 || message->arg2) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        if (message->arg0 && message->caller->id != process->process_id) {
+            return (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED;
+        }
+        if (message->arg0 && message->method != PROCESS_RPC_DUP_GROUP) {
+            // Discovery is authorized by the caller's own Process capability
+            // and the same credential policy as System process inspection.
+            NevaThread* target = scheduler_find_by_pid((uint32_t)message->arg0);
+            if (!target) return (uint64_t)(int64_t)NEVA_STATUS_NOT_FOUND;
+            uint64_t result = (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED;
+            if (process_may_inspect(message->caller, target)) {
+                NevaProcessGroup* peer = target->service_process
+                    ? process_group_pin(target->service_process) : NULL;
+                result = peer ? message->method == PROCESS_RPC_GETSID
+                    ? peer->session_leader_process_id : peer->leader_process_id
+                    : (uint64_t)(int64_t)NEVA_STATUS_NOT_FOUND;
+                if (peer) object_release(&peer->base);
+            }
+            scheduler_thread_release(target);
+            return result;
+        }
+        NevaProcessGroup* group = process_group_pin(process);
+        if (group && message->arg0) {
+            NevaProcessGroup* selected = NULL;
+            NevaJobControl* job = group->job_control;
+            uint64_t flags = spinlock_acquire_irqsave(&job->lock);
+            for (uint32_t i = 0; i < job->group_count; i++) {
+                NevaProcessGroup* candidate = job->groups[i];
+                if (!candidate->retired && candidate->session_id == group->session_id
+                    && candidate->leader_process_id == message->arg0) {
+                    selected = (NevaProcessGroup*)object_acquire(&candidate->base);
+                    break;
+                }
+            }
+            spinlock_release(&job->lock);
+            spinlock_irq_restore(flags);
+            object_release(&group->base);
+            group = selected;
+        }
+        if (!group) return (uint64_t)(int64_t)NEVA_STATUS_NOT_FOUND;
+        uint64_t result = message->method == PROCESS_RPC_GETSID
+            ? group->session_leader_process_id : group->leader_process_id;
+        if (message->method == PROCESS_RPC_DUP_GROUP) {
+            // ADMIN over one's own or a direct child's Process scopes group
+            // discovery; an inspect-only Process is never a signal delegation.
+            result = (message->caller->id == process->process_id
+                || message->caller->id == process->parent_process_id)
+                ? process_handle_register(message->caller, &group->base,
+                    HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_TRANSFER)
+                : (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED;
+            if (!result) result = (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+        }
+        object_release(&group->base);
+        return result;
+    }
     if (message->method == PROCESS_RPC_QUERY) {
         NevaProcessInfoV1 info;
         uint64_t flags = spinlock_acquire_irqsave(&process->lock);
@@ -2065,6 +2433,12 @@ static uint64_t process_rpc(NevaObject* object, const NevaMessage* message) {
             ? (uint64_t)(int64_t)NEVA_STATUS_FAULT : NEVA_STATUS_OK;
     }
     if (message->method == PROCESS_RPC_SIGNAL) {
+        if (message->arg0 >= NEVA_SIGNAL_COUNT || message->arg1 || message->arg2) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        // A retained Process capability is the identity and signal authority,
+        // including the exited child whose wait status has not been consumed.
+        if (message->arg0 == 0) return NEVA_STATUS_OK;
         NevaThread* target = scheduler_find_by_pid(process->process_id);
         if (!target) return (uint64_t)(int64_t)NEVA_STATUS_BAD_STATE;
         int result = scheduler_signal_thread(target, (int)message->arg0);
@@ -2547,6 +2921,15 @@ int service_bootstrap_init_process(NevaThread* thread,
     return 0;
 }
 
+void service_process_exec_committed(NevaThread* thread) {
+    if (!thread || !thread->service_process) return;
+    NevaProcessObject* process = thread->service_process;
+    uint64_t flags = spinlock_acquire_irqsave(&process->lock);
+    process->exec_committed = 1;
+    spinlock_release(&process->lock);
+    spinlock_irq_restore(flags);
+}
+
 void service_process_stopped(NevaThread* thread, int exit_status) {
     if (!thread || !thread->service_process) return;
     device_resource_domain_stopped((NevaObject*)thread->service_domain);
@@ -2554,6 +2937,8 @@ void service_process_stopped(NevaThread* thread, int exit_status) {
     uint64_t flags = spinlock_acquire_irqsave(&process->lock);
     if (process->state != NEVA_PROCESS_EXITED) {
         process->state = NEVA_PROCESS_EXITED;
+        if (process->job_group) __atomic_store_n(&process->job_group->job_control->orphan_dirty,
+                                                1, __ATOMIC_RELEASE);
         process->last_transition = NEVA_PROCESS_TRANSITION_EXITED;
         process->state_sequence++;
         if (process->state_sequence == 0) process->state_sequence = 1;
@@ -2566,12 +2951,11 @@ void service_process_stopped(NevaThread* thread, int exit_status) {
 
 static void job_control_detach_exit(NevaProcessObject* process) {
     if (!process) return;
-    uint64_t process_flags = spinlock_acquire_irqsave(&process->lock);
-    NevaProcessGroup* group = process->job_group;
-    NevaJobControl* job = group ? group->job_control : NULL;
-    spinlock_release(&process->lock);
-    spinlock_irq_restore(process_flags);
-    if (!group || !job) return;
+    NevaProcessGroup* group = process_group_pin(process);
+    if (!group) return;
+    NevaJobControl* job = group->job_control;
+    uint64_t process_flags;
+    int detached = 0;
 
     NevaProcessGroup* release_registry = NULL;
     uint64_t flags = spinlock_acquire_irqsave(&job->lock);
@@ -2590,6 +2974,7 @@ static void job_control_detach_exit(NevaProcessObject* process) {
             group->state_sequence++;
             if (group->state_sequence == 0) group->state_sequence = 1;
             process->job_group = NULL;
+            detached = 1;
             if (group->member_count == 0) {
                 group_remove_from_job_locked(job, group);
                 release_registry = group;
@@ -2600,9 +2985,13 @@ static void job_control_detach_exit(NevaProcessObject* process) {
     spinlock_irq_restore(process_flags);
     spinlock_release(&job->lock);
     spinlock_irq_restore(flags);
-    (void)event_signal(group->state_event, 1);
-    object_release(&process->base); // Group membership ownership.
-    object_release(&group->base);   // Process membership ownership.
+    job_refresh_orphans(job);
+    if (detached) {
+        (void)event_signal(group->state_event, 1);
+        object_release(&process->base); // Group membership ownership.
+        object_release(&group->base);   // Process membership ownership.
+    }
+    object_release(&group->base); // Inspection pin.
     if (release_registry) object_release(&release_registry->base);
 }
 
@@ -2640,11 +3029,9 @@ NevaStatus service_process_prepare_fork(NevaThread* parent,
     }
     domain_published = 1;
 
-    uint64_t parent_flags = spinlock_acquire_irqsave(&parent_process->lock);
-    NevaProcessGroup* group = parent_process->job_group;
+    NevaProcessGroup* group = process_group_pin(parent_process);
     NevaJobControl* job = group ? group->job_control : NULL;
-    spinlock_release(&parent_process->lock);
-    spinlock_irq_restore(parent_flags);
+    uint64_t parent_flags;
     int attached = 0;
     if (group && job) {
         object_acquire(&process->base);
@@ -2659,6 +3046,7 @@ NevaStatus service_process_prepare_fork(NevaThread* parent,
                         : NEVA_STATUS_STALE;
         spinlock_release(&job->lock);
         spinlock_irq_restore(flags);
+        object_release(&group->base); // Inspection pin.
         if (status != NEVA_STATUS_OK) {
             object_release(&process->base);
             object_release(&group->base);
@@ -3289,6 +3677,24 @@ static uint64_t port_rpc(NevaObject* object, const NevaMessage* message) {
                            sizeof(info)) < 0
             ? (uint64_t)(int64_t)NEVA_STATUS_FAULT : NEVA_STATUS_OK;
     }
+    if (message->method == SERVICE_PORT_RPC_COUNT_REMOTE) {
+        // The ServicePort authority belongs to its provider, not its clients.
+        // Dup/fork share remote objects. Pending calls keep the logical endpoint
+        // live until their operation finishes, even if its last handle closes.
+        uint64_t count = 0;
+        uint64_t flags = spinlock_acquire_irqsave(&port->lock);
+        for (NevaRemoteObject* remote = port->remotes; remote; remote = remote->next) {
+            if (remote->object_id == message->arg0 && remote->base.type == message->arg1) count++;
+        }
+        for (uint32_t i = 0; i < port->inflight_limit; i++) {
+            ServiceCall* call = &port->calls[i];
+            if (call->state != SERVICE_CALL_FREE && call->object_id == message->arg0
+                && call->remote_object_type == message->arg1) count++;
+        }
+        spinlock_release(&port->lock);
+        spinlock_irq_restore(flags);
+        return count;
+    }
     if (message->method == SERVICE_PORT_RPC_MINT_REMOTE) {
         if (message->arg1 != sizeof(NevaRemoteMintV1)) {
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
@@ -3314,6 +3720,11 @@ static uint64_t port_rpc(NevaObject* object, const NevaMessage* message) {
         remote->object_id = 0;
         remote->method_rights = mint.rights;
         remote->flags = mint.flags;
+        uint64_t flags = spinlock_acquire_irqsave(&port->lock);
+        remote->next = port->remotes;
+        port->remotes = remote;
+        spinlock_release(&port->lock);
+        spinlock_irq_restore(flags);
         uint32_t rights = HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
             | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER;
         neva_handle_t handle = process_handle_register(message->caller,
@@ -3352,6 +3763,11 @@ static uint64_t port_rpc(NevaObject* object, const NevaMessage* message) {
         remote->object_id = mint.object_id;
         remote->method_rights = mint.rights;
         remote->flags = mint.flags;
+        uint64_t flags = spinlock_acquire_irqsave(&port->lock);
+        remote->next = port->remotes;
+        port->remotes = remote;
+        spinlock_release(&port->lock);
+        spinlock_irq_restore(flags);
         uint32_t rights = HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
             | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER;
         neva_handle_t handle = process_handle_register(message->caller,
@@ -3445,6 +3861,19 @@ static uint64_t port_rpc(NevaObject* object, const NevaMessage* message) {
 
 static uint64_t remote_rpc(NevaObject* object, const NevaMessage* message) {
     NevaRemoteObject* remote = (NevaRemoteObject*)object;
+    if (message && message->caller && (message->method == REMOTE_OBJECT_RPC_GET_OPEN_FLAGS
+        || message->method == REMOTE_OBJECT_RPC_SET_OPEN_FLAGS)) {
+        if ((remote->base.type != NEVA_OBJECT_PTY_MASTER && remote->base.type != NEVA_OBJECT_PTY_SLAVE)
+            || message->arg1 || message->arg2 || (message->arg0 & ~NEVA_REMOTE_OPEN_NONBLOCK)) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        uint64_t flags = spinlock_acquire_irqsave(&remote->port->lock);
+        if (message->method == REMOTE_OBJECT_RPC_SET_OPEN_FLAGS) remote->open_flags = (uint32_t)message->arg0;
+        uint32_t result = remote->open_flags;
+        spinlock_release(&remote->port->lock);
+        spinlock_irq_restore(flags);
+        return result;
+    }
     if (!message || !message->caller || message->method != REMOTE_OBJECT_RPC_QUERY) {
         return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
     }
@@ -3560,7 +3989,19 @@ static void port_destroy(NevaObject* object) {
 
 static void remote_destroy(NevaObject* object) {
     NevaRemoteObject* remote = (NevaRemoteObject*)object;
-    object_release(&remote->port->base);
+    NevaServicePort* port = remote->port;
+    NevaEvent* event = NULL;
+    uint64_t flags = spinlock_acquire_irqsave(&port->lock);
+    NevaRemoteObject** link = &port->remotes;
+    while (*link && *link != remote) link = &(*link)->next;
+    if (*link) *link = remote->next;
+    if (port->current_binding && port->current_binding->receive_event) {
+        event = (NevaEvent*)object_acquire(&port->current_binding->receive_event->base);
+    }
+    spinlock_release(&port->lock);
+    spinlock_irq_restore(flags);
+    if (event) { (void)event_signal(event, 1); object_release(&event->base); }
+    object_release(&port->base);
     kfree(remote);
 }
 

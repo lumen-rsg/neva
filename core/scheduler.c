@@ -846,7 +846,7 @@ static int find_child_report_locked(NevaThread* parent,
         if (matching_children) *matching_children = 1;
         for (uint32_t report = 0; report < child->child_report_count; report++) {
             uint32_t slot = (child->child_report_head + report)
-                % NEVA_PROCESS_REPORT_MAX;
+                % (NEVA_PROCESS_REPORT_MAX + 1U);
             ChildStateReport* candidate = &child->child_reports[slot];
             if (!report_kind_requested(options, candidate->kind)) continue;
             if (!selected || !selected->child
@@ -878,7 +878,7 @@ static void consume_nonterminal_report_locked(NevaThread* parent,
                                               uint32_t report_index,
                                               int make_runnable) {
     uint32_t slot = (child->child_report_head + report_index)
-        % NEVA_PROCESS_REPORT_MAX;
+        % (NEVA_PROCESS_REPORT_MAX + 1U);
     ChildStateReport report = child->child_reports[slot];
     TrapFrame* frame = (TrapFrame*)parent->kernel_sp;
     if (frame) {
@@ -891,9 +891,9 @@ static void consume_nonterminal_report_locked(NevaThread* parent,
     for (uint32_t index = report_index + 1U;
          index < child->child_report_count; index++) {
         uint32_t from = (child->child_report_head + index)
-            % NEVA_PROCESS_REPORT_MAX;
+            % (NEVA_PROCESS_REPORT_MAX + 1U);
         uint32_t to = (child->child_report_head + index - 1U)
-            % NEVA_PROCESS_REPORT_MAX;
+            % (NEVA_PROCESS_REPORT_MAX + 1U);
         child->child_reports[to] = child->child_reports[from];
     }
     child->child_report_count--;
@@ -1097,8 +1097,9 @@ static void enqueue_transition_report_locked(NevaThread* thread,
                                              uint64_t sequence) {
     NevaThread* parent = parent_thread_locked(thread);
     if (!parent) return;
+    KASSERT(thread->child_report_count < NEVA_PROCESS_REPORT_MAX + 1U, "child report overflow");
     uint32_t slot = (thread->child_report_head + thread->child_report_count)
-        % NEVA_PROCESS_REPORT_MAX;
+        % (NEVA_PROCESS_REPORT_MAX + 1U);
     thread->child_reports[slot] = (ChildStateReport){
         .order = next_wait_sequence++,
         .sequence = sequence,
@@ -1153,6 +1154,11 @@ static NevaStatus apply_job_signal_locked(NevaThread* thread,
         return NEVA_STATUS_OK;
     }
     if (signal_stops_by_default(thread, signal_number)) {
+        if (signal_number != SIGSTOP
+            && __atomic_load_n(&thread->service_group_orphaned, __ATOMIC_ACQUIRE)) {
+            thread->signals.pending &= ~(1U << signal_number);
+            return NEVA_STATUS_OK;
+        }
         thread->signals.pending &= ~(1U << SIGCONT);
         if (thread->state == THREAD_STOPPED) return NEVA_STATUS_OK;
         if (!capacity_checked && !transition_report_capacity_locked(thread)) {
@@ -1177,7 +1183,7 @@ static NevaStatus apply_job_signal_locked(NevaThread* thread,
     return NEVA_STATUS_OK;
 }
 
-int scheduler_signal_thread(NevaThread* thread, int signal_number) {
+static int scheduler_signal_thread_mode(NevaThread* thread, int signal_number, int mandatory) {
     if (!thread || signal_number <= 0 || signal_number >= NSIG) return -1;
     if (signal_number == SIGKILL) return scheduler_request_signal_kill(thread->id, signal_number);
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
@@ -1188,7 +1194,7 @@ int scheduler_signal_thread(NevaThread* thread, int signal_number) {
     }
     int changed = 0;
     NevaStatus status = apply_job_signal_locked(
-        thread, signal_number, 0, &changed);
+        thread, signal_number, mandatory, &changed);
     PagerRequestWaiter* pager_waiter = NULL;
     int ordinary = !signal_stops_by_default(thread, signal_number);
     int deliverable = deliverable_signal_locked(thread);
@@ -1229,9 +1235,23 @@ int scheduler_signal_thread(NevaThread* thread, int signal_number) {
     return (int)status;
 }
 
+int scheduler_signal_thread(NevaThread* thread, int signal_number) {
+    return scheduler_signal_thread_mode(thread, signal_number, 0);
+}
+
+void scheduler_signal_orphaned(NevaThread* thread) {
+    // Orphan continuation is a lifecycle obligation, not a fallible request.
+    // A stopped thread has at most MAX queued reports: the stop that produced
+    // its state passed normal admission. The extra slot cannot be used by
+    // ordinary signals, and a second continuation cannot transition it again.
+    (void)scheduler_signal_thread_mode(thread, SIGHUP, 0);
+    (void)scheduler_signal_thread_mode(thread, SIGCONT, 1);
+}
+
 NevaStatus scheduler_signal_process_group(NevaThread* const* members,
                                           uint32_t member_count,
-                                          int signal_number, uint32_t unmasked_member_pid) {
+                                          int signal_number, uint32_t unmasked_member_pid,
+                                          int orphaned_terminal_access) {
     if ((member_count > 0 && !members) || member_count > MAX_THREADS
         || signal_number <= 0 || signal_number >= NSIG
         || (unmasked_member_pid && signal_number == SIGKILL)) {
@@ -1256,6 +1276,7 @@ NevaStatus scheduler_signal_process_group(NevaThread* const* members,
                 ? NEVA_STATUS_WOULD_BLOCK : NEVA_STATUS_OK;
             break;
         }
+        if (status == NEVA_STATUS_OK && orphaned_terminal_access) status = NEVA_STATUS_IO;
         if (status != NEVA_STATUS_OK) {
             spinlock_release(&g_sched_lock);
             spinlock_irq_restore(flags);
@@ -1271,7 +1292,9 @@ NevaStatus scheduler_signal_process_group(NevaThread* const* members,
         int transitions = signal_number == SIGCONT
             ? thread->state == THREAD_STOPPED
             : signal_stops_by_default(thread, signal_number)
-                  && thread->state != THREAD_STOPPED;
+                  && thread->state != THREAD_STOPPED
+                  && (signal_number == SIGSTOP
+                      || !__atomic_load_n(&thread->service_group_orphaned, __ATOMIC_ACQUIRE));
         if (transitions && !transition_report_capacity_locked(thread)) {
             status = NEVA_STATUS_LIMIT_REACHED;
             break;

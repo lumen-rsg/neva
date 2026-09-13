@@ -148,11 +148,16 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
         case PROCESS_RPC_QUERY_JOB_CONTROL:
         case PROCESS_RPC_DUP_EXIT_EVENT:
         case PROCESS_RPC_DUP_STATE_EVENT:
+        case PROCESS_RPC_GETSID:
+        case PROCESS_RPC_GETPGID:
             return HANDLE_RIGHT_INSPECT;
         case PROCESS_RPC_SIGNAL:
         case PROCESS_RPC_TERMINATE:
             return HANDLE_RIGHT_SIGNAL;
         case PROCESS_RPC_RESUME:
+        case PROCESS_RPC_SETSID:
+        case PROCESS_RPC_SETPGID:
+        case PROCESS_RPC_DUP_GROUP:
             return HANDLE_RIGHT_ADMIN;
         default:
             return 0;
@@ -163,7 +168,8 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
             ? HANDLE_RIGHT_INSPECT : HANDLE_RIGHT_ADMIN;
     case NEVA_OBJECT_PROCESS_GROUP:
         if (method == PROCESS_GROUP_RPC_QUERY
-            || method == PROCESS_GROUP_RPC_DUP_STATE_EVENT) {
+            || method == PROCESS_GROUP_RPC_DUP_STATE_EVENT
+            || method == PROCESS_GROUP_RPC_DUP_MEMBER_PROCESS) {
             return HANDLE_RIGHT_INSPECT;
         }
         return method == PROCESS_GROUP_RPC_SIGNAL
@@ -171,6 +177,7 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
                 || method == PROCESS_GROUP_RPC_CONTAINS_PROCESS
                 || method == PROCESS_GROUP_RPC_SIGNAL_IF_MEMBER
                 || method == PROCESS_GROUP_RPC_SIGNAL_IF_MEMBER_UNMASKED
+                || method == PROCESS_GROUP_RPC_DUP_SESSION_LEADER
             ? HANDLE_RIGHT_SIGNAL : 0;
     case NEVA_OBJECT_SERVICE_DOMAIN:
         return method == SERVICE_DOMAIN_RPC_QUERY
@@ -189,7 +196,7 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
     case NEVA_OBJECT_TTY_CONTROLLER:
     case NEVA_OBJECT_PTY_MASTER:
     case NEVA_OBJECT_PTY_SLAVE:
-        return HANDLE_RIGHT_INSPECT;
+        return method == REMOTE_OBJECT_RPC_SET_OPEN_FLAGS ? HANDLE_RIGHT_WRITE : HANDLE_RIGHT_INSPECT;
     case NEVA_OBJECT_VM_OBJECT:
         return method == VM_OBJECT_RPC_QUERY ? HANDLE_RIGHT_INSPECT : 0;
     case NEVA_OBJECT_PAGER:
