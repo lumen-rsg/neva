@@ -37,6 +37,10 @@ typedef struct {
 typedef struct {
     const char* name;
     size_t name_length;
+    int is_reserved;
+    uint32_t address_cells, size_cells;
+    int empty_ranges;
+    int memory_type;
     int is_psci;
     int is_cpus;
     int is_cpu;
@@ -173,7 +177,27 @@ static int validate_reservation_map(const uint8_t* blob, uint32_t offset,
     return -1;
 }
 
-int dtb_parse_sized(uintptr_t dtb_base, size_t available, DtbInfo* info) {
+static int memory_reg(BootMemoryMap* map, const NodeState* node, uint32_t ac, uint32_t sc, int reserved) {
+    if ((ac != 1 && ac != 2) || (sc != 1 && sc != 2)) return -1;
+    uint32_t stride = (ac + sc) * 4;
+    if (!node->reg_length || node->reg_length % stride) return -1;
+    for (uint32_t offset = 0; offset < node->reg_length; offset += stride) {
+        const uint8_t* data = node->reg_data + offset;
+        uint64_t base = ac == 2 ? be64(data) : be32(data);
+        uint64_t size = sc == 2 ? be64(data + ac * 4) : be32(data + ac * 4);
+        if (!size || size > UINT64_MAX - base) return -1;
+        if (reserved) {
+            if (map->reserved_count == BOOT_RAM_RESERVATIONS) return -1;
+            map->reserved[map->reserved_count++] = (BootRamRange){base, size};
+        } else {
+            if (map->bank_count == BOOT_RAM_BANKS) return -1;
+            map->banks[map->bank_count++] = (BootRamRange){base, size};
+        }
+    }
+    return 0;
+}
+
+static int parse(uintptr_t dtb_base, size_t available, DtbInfo* info, BootMemoryMap* map) {
     if (dtb_base == 0 || !info || available < FDT_HEADER_SIZE
         || dtb_base > UINTPTR_MAX - FDT_HEADER_SIZE) return -1;
 
@@ -212,6 +236,14 @@ int dtb_parse_sized(uintptr_t dtb_base, size_t available, DtbInfo* info) {
     }
 
     for (size_t i = 0; i < sizeof(*info); i++) ((uint8_t*)info)[i] = 0;
+    if (map) {
+        *map = (BootMemoryMap){0};
+        for (uint32_t i = reserve_offset; i + 16 < reserve_offset + reserve_size; i += 16) {
+            uint64_t base = be64(blob + i), size = be64(blob + i + 8);
+            if (!size || size > UINT64_MAX - base || map->reserved_count == BOOT_RAM_RESERVATIONS) return -1;
+            map->reserved[map->reserved_count++] = (BootRamRange){base, size};
+        }
+    }
     info->dtb_size = total;
     info->boot_cpuid_phys = be32(&header->boot_cpuid_phys);
 
@@ -252,6 +284,10 @@ int dtb_parse_sized(uintptr_t dtb_base, size_t available, DtbInfo* info) {
             node->name = (const char*)structure + position;
             node->name_length = name_length;
             node->cpu_enabled = 1;
+            node->address_cells = 2;
+            node->size_cells = 1;
+            node->is_reserved = depth == 1 && node_name_matches(node, "reserved-memory");
+            if (depth > 0) node->resource_disabled = stack[depth - 1].resource_disabled;
             if (depth > 0) node->interrupt_parent = stack[depth - 1].interrupt_parent;
             node->is_psci = depth == 1 && node_name_matches(node, "psci");
             node->is_cpus = depth == 1 && string_equals(node->name, name_length, "cpus");
@@ -270,6 +306,20 @@ int dtb_parse_sized(uintptr_t dtb_base, size_t available, DtbInfo* info) {
             if (depth == 0) return -1;
             NodeState* node = &stack[depth - 1];
             if (node->is_cpu && add_cpu(info, node) < 0) return -1;
+            if (map && !node->resource_disabled) {
+                if (node->memory_type && depth != 2) return -1;
+                if (depth == 2 && (node_name_matches(node, "memory") || node->memory_type)) {
+                    if (!node->memory_type || memory_reg(map, node, root_address_cells, root_size_cells, 0) < 0)
+                        return -1;
+                }
+                if (depth == 3 && stack[depth - 2].is_reserved) {
+                    NodeState* parent = &stack[depth - 2];
+                    if (!parent->empty_ranges || parent->address_cells != root_address_cells
+                        || parent->size_cells != root_size_cells
+                        || memory_reg(map, node, parent->address_cells, parent->size_cells, 1) < 0) return -1;
+                }
+                if (depth > 3 && stack[1].is_reserved) return -1;
+            }
             // Deliberately support only untranslated root-bus resources here.
             if (depth == 2 && node->is_gic_v3 && !node->resource_disabled
                 && root_address_cells == 2 && root_size_cells == 2) {
@@ -311,6 +361,17 @@ int dtb_parse_sized(uintptr_t dtb_base, size_t available, DtbInfo* info) {
             const uint8_t* data = structure + position;
             NodeState* node = &stack[depth - 1];
 
+            if (string_equals(property_name, property_name_length, "#address-cells")) {
+                if (property_length != 4) return -1;
+                node->address_cells = be32(data);
+            } else if (string_equals(property_name, property_name_length, "#size-cells")) {
+                if (property_length != 4) return -1;
+                node->size_cells = be32(data);
+            } else if (string_equals(property_name, property_name_length, "ranges")) {
+                node->empty_ranges = property_length == 0;
+            } else if (string_equals(property_name, property_name_length, "device_type")) {
+                node->memory_type = property_string_equals(data, property_length, "memory");
+            }
             if (depth == 1 && property_length == 4) {
                 if (string_equals(property_name, property_name_length, "#address-cells")) {
                     root_address_cells = be32(data);
@@ -337,8 +398,9 @@ int dtb_parse_sized(uintptr_t dtb_base, size_t available, DtbInfo* info) {
                        && property_length == 4) {
                 node->interrupt_parent = be32(data);
             } else if (string_equals(property_name, property_name_length, "status")) {
-                node->resource_disabled = !property_string_equals(data, property_length, "okay")
-                    && !property_string_equals(data, property_length, "ok");
+                node->resource_disabled = (depth > 1 && stack[depth - 2].resource_disabled)
+                    || (!property_string_equals(data, property_length, "okay")
+                        && !property_string_equals(data, property_length, "ok"));
             }
 
             // These are diagnostic labels, never authority for MMIO or allocation.
@@ -476,4 +538,15 @@ int dtb_parse(uintptr_t dtb_base, DtbInfo* info) {
     const FdtHeader* header = (const FdtHeader*)dtb_base;
     uint32_t total = be32(&header->totalsize);
     return dtb_parse_sized(dtb_base, total, info);
+}
+
+int dtb_parse_sized(uintptr_t base, size_t available, DtbInfo* info) {
+    return parse(base, available, info, NULL);
+}
+
+int dtb_parse_memory(uintptr_t base, size_t available, DtbInfo* info, BootMemoryMap* map) {
+    if (!map) return -1;
+    int result = parse(base, available, info, map);
+    if (result < 0) *map = (BootMemoryMap){0};
+    return result;
 }

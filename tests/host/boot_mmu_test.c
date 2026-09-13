@@ -24,6 +24,14 @@ int main(void) {
     assert(boot_mmu_map(UINTPTR_MAX - 4095, 8192, BOOT_MAP_RW) < 0);
     assert(boot_mmu_descriptor(1ULL << 48) == 0);
     boot_mmu_reset();
+    assert(!boot_mmu_map(0x400000000, 0x200000000, BOOT_MAP_RW));
+    uint64_t high = boot_mmu_descriptor(0x5FFFFF000);
+    assert((high & 3U) == 1 && (high & (1ULL << 53)));
+    assert((high & 0x0000FFFFFFFFF000ULL) == 0x5FFE00000);
+    assert(boot_mmu_table_count() == 10);
+    assert(boot_mmu_map(0x400001000, 4096, BOOT_MAP_RX) < 0);
+    assert(!boot_mmu_descriptor(0x3FFFFF000) && !boot_mmu_descriptor(0x600000000));
+    boot_mmu_reset();
     int exhausted = 0;
     for (size_t i = 0; i < 40; i++) {
         if (boot_mmu_map((i + 1) << 39, 4096, BOOT_MAP_RW) < 0) {

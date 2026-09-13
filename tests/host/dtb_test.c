@@ -13,6 +13,7 @@
 #define FDT_PROP       3U
 #define FDT_END        9U
 
+static int g_memory_case;
 static uint32_t g_test_interrupt_cells = 4;
 static uint32_t g_test_timer_parent = 1;
 
@@ -67,7 +68,7 @@ static void append_string_property(Buffer* structure, uint32_t name_offset,
 static size_t build_dtb(uint8_t* blob, int duplicate_cpu, int include_psci_method) {
     static const char strings[] =
         "method\0#address-cells\0reg\0enable-method\0device_type\0interrupts\0"
-        "model\0compatible\0stdout-path\0#size-cells\0#interrupt-cells\0phandle\0interrupt-parent\0";
+        "model\0compatible\0stdout-path\0#size-cells\0#interrupt-cells\0phandle\0interrupt-parent\0status\0ranges\0size\0";
     enum {
         NAME_METHOD = 0,
         NAME_ADDRESS_CELLS = 7,
@@ -82,6 +83,7 @@ static size_t build_dtb(uint8_t* blob, int duplicate_cpu, int include_psci_metho
         NAME_INTERRUPT_CELLS = 104,
         NAME_PHANDLE = 121,
         NAME_INTERRUPT_PARENT = 129,
+        NAME_STATUS = 146, NAME_RANGES = 153, NAME_SIZE = 160,
     };
 
     Buffer structure = {0};
@@ -95,6 +97,31 @@ static size_t build_dtb(uint8_t* blob, int duplicate_cpu, int include_psci_metho
     append_property(&structure, NAME_SIZE_CELLS, cells, 4);
     put_be32(cells, 1);
     append_property(&structure, NAME_INTERRUPT_PARENT, cells, 4);
+    append_node(&structure, "memory@200000");
+    uint8_t ram[32] = {0};
+    put_be32(ram + 4, 0x200000);
+    put_be32(ram + 12, 0xefe00000);
+    put_be32(ram + 16, 4);
+    put_be32(ram + 24, 2);
+    append_property(&structure, NAME_REG, ram, g_memory_case == 1 ? 31 : sizeof(ram));
+    append_string_property(&structure, NAME_DEVICE_TYPE, "memory");
+    if (g_memory_case == 2) append_string_property(&structure, NAME_STATUS, "disabled");
+    append_u32(&structure, FDT_END_NODE);
+    append_node(&structure, "reserved-memory");
+    put_be32(cells, 2);
+    append_property(&structure, NAME_ADDRESS_CELLS, cells, 4);
+    append_property(&structure, NAME_SIZE_CELLS, cells, 4);
+    if (g_memory_case != 3) append_property(&structure, NAME_RANGES, cells, 0);
+    append_node(&structure, "firmware@300000");
+    uint8_t reservation[16] = {0};
+    put_be32(reservation + 4, 0x300000);
+    put_be32(reservation + 12, 0x1800);
+    if (g_memory_case == 4 || g_memory_case == 5) {
+        append_property(&structure, NAME_SIZE, reservation + 8, 8);
+        if (g_memory_case == 5) append_string_property(&structure, NAME_STATUS, "disabled");
+    } else append_property(&structure, NAME_REG, reservation, sizeof(reservation));
+    append_u32(&structure, FDT_END_NODE);
+    append_u32(&structure, FDT_END_NODE);
     append_node(&structure, "chosen");
     append_string_property(&structure, NAME_STDOUT_PATH, "serial2:1500000n8");
     append_u32(&structure, FDT_END_NODE);
@@ -167,9 +194,11 @@ static size_t build_dtb(uint8_t* blob, int duplicate_cpu, int include_psci_metho
 
     memset(blob, 0, TEST_BLOB_SIZE);
     const uint32_t reserve_offset = 40;
-    const uint32_t structure_offset = reserve_offset + 16;
+    const uint32_t structure_offset = reserve_offset + 32;
     const uint32_t strings_offset = structure_offset + (uint32_t)structure.length;
     const uint32_t total = strings_offset + sizeof(strings);
+    put_be32(blob + reserve_offset + 4, 0x400000);
+    put_be32(blob + reserve_offset + 12, 0x2000);
     memcpy(blob + structure_offset, structure.data, structure.length);
     memcpy(blob + strings_offset, strings, sizeof(strings));
 
@@ -220,7 +249,7 @@ int main(void) {
                        && info.timer_intid == 30, "did not decode root GICv3 and four-cell timer PPI");
 
     // The first root property is model; do not scan past its declared bounds.
-    uint32_t structure_offset = 56;
+    uint32_t structure_offset = 72;
     blob[structure_offset + 20 + sizeof("Xunlong Orange Pi 5 Ultra") - 1] = 'x';
     failures += expect(dtb_parse_sized((uintptr_t)blob, total, &info) < 0,
                        "accepted an unterminated model property");
@@ -257,6 +286,28 @@ int main(void) {
     failures += expect(dtb_parse_sized((uintptr_t)blob, total - 1, &info) < 0,
                        "accepted a DTB larger than its mapped input");
 
+    BootMemoryMap memory;
+    total = build_dtb(blob, 0, 1);
+    failures += expect(dtb_parse_memory((uintptr_t)blob, total, &info, &memory) == 0
+        && memory.bank_count == 2 && memory.banks[1].base == 0x400000000
+        && memory.banks[1].size == 0x200000000 && memory.reserved_count == 2
+        && memory.reserved[0].base == 0x400000 && memory.reserved[1].size == 0x1800,
+        "lost high RAM tuple or reservation source");
+    for (g_memory_case = 1; g_memory_case <= 5; g_memory_case++) {
+        total = build_dtb(blob, 0, 1);
+        int result = dtb_parse_memory((uintptr_t)blob, total, &info, &memory);
+        if (g_memory_case == 2) failures += expect(result == 0 && !memory.bank_count,
+                                                  "allocated disabled RAM");
+        else if (g_memory_case == 5) failures += expect(result == 0 && memory.reserved_count == 1,
+                                                       "rejected disabled dynamic reservation");
+        else failures += expect(result < 0 && !memory.bank_count && !memory.reserved_count,
+                                "accepted malformed or unsupported memory map");
+    }
+    g_memory_case = 0;
+    total = build_dtb(blob, 0, 1);
+    memset(blob + 40, 0xff, 8);
+    failures += expect(dtb_parse_memory((uintptr_t)blob, total, &info, &memory) < 0,
+                       "accepted overflowing firmware reservation");
     if (failures != 0) return 1;
     puts("dtb_test: PASS");
     return 0;

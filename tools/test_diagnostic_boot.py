@@ -9,11 +9,11 @@ import subprocess
 import time
 
 
-def run(image: Path, output: Path, virtualization: bool, relocated: bool = False):
-    name = "relocated" if relocated else ("el2" if virtualization else "el1")
+def run(image: Path, output: Path, virtualization: bool, relocated: bool = False, high_ram: bool = False):
+    name = "high-ram" if high_ram else ("relocated" if relocated else ("el2" if virtualization else "el1"))
     command = ["qemu-system-aarch64", "-M",
                "virt,gic-version=3,virtualization=" + ("on" if virtualization else "off"),
-               "-cpu", "cortex-a72", "-m", "128M", "-smp", "1",
+               "-cpu", "cortex-a72", "-m", "4G" if high_ram else "128M", "-smp", "1",
                "-display", "none", "-serial", "stdio", "-monitor", "none"]
     if relocated:
         command += ["-device", f"loader,file={image},addr=0x42000000,force-raw=on",
@@ -26,7 +26,8 @@ def run(image: Path, output: Path, virtualization: bool, relocated: bool = False
     selector = selectors.DefaultSelector()
     selector.register(process.stdout, selectors.EVENT_READ)
     phase = 0
-    deadline = time.monotonic() + 15
+    ram_runs = 0
+    deadline = time.monotonic() + 45
     try:
         while time.monotonic() < deadline:
             if selector.select(0.1):
@@ -37,10 +38,15 @@ def run(image: Path, output: Path, virtualization: bool, relocated: bool = False
             if len(transcript) > 65536:
                 raise RuntimeError("unbounded diagnostic output")
             if phase == 0 and b"NEVA_DIAG_READY:" in transcript:
-                process.stdin.write(b"Zt")
+                process.stdin.write(b"Zt" if relocated else b"m")
                 process.stdin.flush()
                 phase = 1
-            if phase == 1 and transcript.count(b"NEVA_DIAG_COUNTER_OK") == 2:
+            if phase == 1 and not relocated and transcript.count(b"NEVA_DIAG_RAM_TEST_OK") > ram_runs:
+                ram_runs += 1
+                process.stdin.write(b"Zt" if ram_runs == (1 if high_ram else 2) else b"m")
+                process.stdin.flush()
+                if ram_runs == (1 if high_ram else 2): phase = 3
+            if phase in (1, 3) and transcript.count(b"NEVA_DIAG_COUNTER_OK") == 2:
                 process.stdin.write(b"e")
                 process.stdin.flush()
                 phase = 2
@@ -65,7 +71,10 @@ def run(image: Path, output: Path, virtualization: bool, relocated: bool = False
                 b"ESR=0x00000000f2003588"]
     required += [b"Image=0x0000000042000000", b"NEVA_DIAG_DTB_FAIL"] if relocated else [
         b"NEVA_DIAG_DTB_OK", b"NEVA_DIAG_DTB_AFTER_MMU_OK",
+        b"NEVA_DIAG_RAM_TEST_OK", b"NEVA_DIAG_RAM_EXHAUSTION_OK",
         b"NEVA_DIAG_GIC_READY", b"NEVA_DIAG_TIMER_MASK_OK", b"NEVA_DIAG_TIMER_IRQ_OK"]
+    if high_ram:
+        required += [b"RAM_bank_bytes=0x0000000100000000", b"RAM_verified_end=0x0000000140000000"]
     if any(marker not in transcript for marker in required) or phase != 2:
         raise RuntimeError(f"{name}: missing diagnostic marker; see {output / (name + '.log')}")
     if transcript.count(b"NEVA_DIAG_EXCEPTION") != 1:
@@ -81,3 +90,4 @@ if __name__ == "__main__":
     run(args.image.resolve(), args.output, False)
     run(args.image.resolve(), args.output, True)
     run(args.image.resolve(), args.output, True, True)
+    run(args.image.resolve(), args.output, True, high_ram=True)

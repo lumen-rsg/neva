@@ -9,7 +9,7 @@ endif
 diagnostic = executable(
     'neva-diagnostic',
     files('../../boot/diagnostic.S', '../../core/bringup.c', '../../core/dtb.c',
-          '../../core/lib.c', '../../adapters/arm64_boot_mmu.c',
+          '../../core/lib.c', '../../core/boot_pmm.c', '../../adapters/arm64_boot_mmu.c',
           '../../adapters/arm64_boot_gic.c', diagnostic_uart),
     name_suffix: 'elf',
     pie: false,
@@ -46,3 +46,10 @@ if get_option('platform') == 'qemu-virt' and qemu.found()
 endif
 summary({'Platform': get_option('platform'), 'Boot profile': 'MMU/GIC diagnostic (no EL0 services)',
          'Image': meson.current_build_dir() / 'neva-Image'}, section: 'Neva target')
+
+boot_pmm_test = executable(
+    'boot_pmm_test', files('../../core/boot_pmm.c', '../../tests/host/boot_pmm_test.c'),
+    native: true, c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Werror', '-UNDEBUG'],
+    include_directories: include_directories('../../ports'), install: false,
+)
+test('boot-pmm', boot_pmm_test)

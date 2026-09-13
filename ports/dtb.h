@@ -43,3 +43,8 @@ int dtb_parse(uintptr_t dtb_base, DtbInfo* info);
 // Length-aware entry point for bootloaders and host fuzz harnesses that know
 // the mapped input extent.
 int dtb_parse_sized(uintptr_t dtb_base, size_t available, DtbInfo* info);
+
+// Allocation discovery includes all RAM tuples, FDT memreserve and enabled
+// static /reserved-memory children. Unsupported dynamic reservations fail closed.
+#include "boot_pmm.h"
+int dtb_parse_memory(uintptr_t base, size_t available, DtbInfo* info, BootMemoryMap* map);

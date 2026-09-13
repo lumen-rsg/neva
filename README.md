@@ -110,7 +110,8 @@ manifest and BootBundle, and the filesystem images used by QEMU.
 Use `make menuconfig` (or `python3 tools/menuconfig.py`) to select the platform and
 boot profile. QEMU virt remains the default full-kernel target. The
 [Orange Pi 5 Ultra / RK3588 target](docs/boards/orangepi-5-ultra.md) builds a
-U-Boot-loadable MMU/GIC diagnostic Image for hardware bring-up.
+U-Boot-loadable diagnostic Image with MMU/GIC support and a page allocator
+verified across the board’s usable 16 GiB RAM.
 
 ### Run targets
 

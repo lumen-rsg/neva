@@ -5,7 +5,8 @@
 The `orangepi-5-ultra` platform currently builds Neva's **early diagnostic profile**:
 a bootable ARM64 Image, EL1 entry, polling UART, bounded DTB parsing,
 4 KiB MMU mappings with caches and W^X, controlled protection-fault tests,
-GICv3 boot-CPU initialization and a 100 Hz timer interrupt. It uses Neva's cross toolchain,
+GICv3 boot-CPU initialization, a 100 Hz timer interrupt, and a reservation-aware
+physical page allocator with an all-usable-RAM diagnostic. It uses Neva's cross toolchain,
 shared DTB parser and freestanding library. A boot-only port in
 `ports/early_console.h` separates diagnostic core logic from UART adapters.
 It does not enter the full kernel's `kmain` or start Silt/Dash/Coreutils.
@@ -21,6 +22,19 @@ See [the MMU/GIC evidence record](evidence/2026-09-13-orangepi-5-ultra-mmu-gic/v
 and [hardware transcript](evidence/2026-09-13-orangepi-5-ultra-mmu-gic/hardware-boot.log).
 The [first UART-only boot record](evidence/2026-09-13-orangepi-5-ultra/verification.json)
 and its exact binary are retained separately.
+
+The subsequent RAM Image allocated and tested **4,193,425 pages / 17,176,268,800
+bytes (15.99665 GiB)** across all four banks, including the 8 GiB bank at
+`0x400000000`. Both full-byte patterns passed in 63.163 counter seconds, with
+6,316 timer interrupts and zero unexpected IRQs. Exhaustion, free, second
+exhaustion and final release passed; UART remained responsive. The 3.434 MiB
+excluded from nominal 16 GiB comprises 2 MiB unadvertised low memory, the 1.25 MiB
+Image footprint and the 188 KiB DTB. See the
+[RAM evidence record](evidence/2026-09-13-orangepi-5-ultra-ram/verification.json)
+and [physical RAM transcript](evidence/2026-09-13-orangepi-5-ultra-ram/hardware-ram.log).
+The byte-identical hardware-tested Image is retained under
+`build-rk3588/qualified/3f4e202e4ca1750b1060bea2280b2c34e2478213a91ae9af53e017a0d6c9621b/`;
+its CRC32 is `626e1094` and file size is 24,592 bytes.
 
 ## Build and configure
 
@@ -67,7 +81,8 @@ Only the following identity mappings exist:
 | Read-only data and DTB | EL1 read-only, execute-never |
 | Writable data, tables and stacks | EL1 read/write, execute-never |
 | UART, GIC distributor and redistributor region | Device-nGnRnE, execute-never |
-| Null, stack guard pages, other RAM and devices | Unmapped |
+| Allocator-owned RAM | EL1 read/write, execute-never; 2 MiB blocks / 4 KiB boundaries |
+| Null, stack guards, reserved RAM, physical holes and other devices | Unmapped |
 
 MAIR, TCR and TTBR0 are configured before enabling SCTLR M/C/I/WXN; TTBR1 walks
 are disabled. Cacheable walks use inner-shareable normal write-back memory.
@@ -196,7 +211,8 @@ NEVA_DIAG_READY: h=help, t=counter, e=exception test; other bytes echo
 ```
 
 Entry at EL1 is also supported. `h` prints help, `t` reads the counter again,
-`i` reports live timer/unexpected IRQ counts, and ordinary bytes echo.
+`i` reports live timer/unexpected IRQ counts, `m` runs the all-usable-RAM test,
+and ordinary bytes echo.
 **`e` deliberately executes BRK and halts** after printing
 the vector, ESR, ELR and FAR. This fatal BRK test passed in QEMU; the six
 recoverable protection tests passed on both QEMU and hardware. The physical board
@@ -211,6 +227,52 @@ after `Starting kernel` points first to UART state, wrong Image/load address, or
 an invalid firmware entry state. Recheck the live U-Boot console before changing
 SoC clocks or pinmux.
 
+## RAM allocation and whole-memory diagnostic
+
+The boot profile uses a single-CPU bitmap page allocator in `core/boot_pmm.c`,
+behind `ports/boot_pmm.h`. It allocates 4 KiB physical pages, rejects foreign,
+unaligned and double frees, and reports exhaustion without touching a reserved
+page. This is separate from the production buddy allocator and its COW/frame
+ownership machinery; no scheduler or EL0 integration is implied.
+
+`dtb_parse_memory` collects every tuple of enabled root memory nodes, both FDT
+reservation-map entries and enabled static `/reserved-memory` children. It handles
+one- and two-cell addresses/sizes, rejects malformed or overflowing ranges, and
+fails closed on enabled dynamic reservations or translated reserved-memory buses.
+Disabled dynamic CMA nodes are ignored. The legacy `DtbInfo` single-range fields
+remain for existing full-kernel callers. Allocation additionally reserves the
+entire Image footprint (including metadata, both stacks and their guards), the
+handoff DTB and page zero. Reservation unions are subtracted before page alignment;
+partially reserved pages are unavailable. Overlapping banks, too many extents,
+and insufficient bitmap storage fail initialization.
+
+The bounded Image-owned bitmap supports up to 32 GiB of usable pages using 1 MiB
+of metadata; physical address holes cost no bitmap storage. Identity mappings use
+2 MiB RW/NX blocks for wholly usable aligned ranges and 4 KiB pages at boundaries.
+The protected Image and DTB mappings retain their permissions, and firmware
+reservations and physical holes stay unmapped. The table builder checks the CPU's
+physical-address width before enabling translation.
+
+At the UART prompt, send `m`. It holds every usable page simultaneously, checks
+that one more allocation fails, writes an address-dependent 64-bit word to every
+word in every extent, cleans/invalidates local data cache lines to PoC, and verifies
+after all banks have been written. A second pass complements the pattern. It then
+frees all pages, rejects representative invalid frees, exhausts the allocator again,
+and releases everything. Timer interrupts continue throughout. Look for
+`NEVA_DIAG_RAM_TEST_OK`, the exact `RAM_held_pages` / `RAM_free_pages` counts and
+both `RAM_pattern_pass` markers. The command can be repeated. A mismatch reports
+its physical address and expected/actual values, then halts; allocated pages are
+retained on failure for diagnosis.
+
+This exercises every usable byte with two patterns; it is not a prolonged DRAM
+stress or retention test. Firmware, the running Image, DTB and partial pages are
+excluded, so the tested count must be smaller than the module's nominal capacity.
+U-Boot's transient LMB loader restrictions are not the kernel ownership map: the
+[ARM64 handoff contract](https://docs.kernel.org/arch/arm64/booting.html) makes
+advertised, unreserved memory available to the kernel. Firmware must quiesce DMA
+before handoff. The DT reservation rules are defined in the
+[Devicetree specification](https://devicetree-specification.readthedocs.io/en/stable/devicenodes.html).
+
 ## Verification and next stages
 
 The same diagnostic core/entry can run through the QEMU PL011 adapter:
@@ -223,7 +285,9 @@ meson test -C build-meson --print-errorlogs
 
 The diagnostic suite checks page-table permissions/bounds/exhaustion, ARM64
 header/footprint and movable relocations, then
-boots at EL1, EL2, and a second physical address (`0x42000000`). It exercises RX,
+boots at EL1, EL2, and a second physical address (`0x42000000`).
+The EL1/EL2 cases run the RAM test twice. A separate 4 GiB QEMU case exercises
+real memory accesses through 5 GiB physical address space. It exercises RX,
 MMU protections, counter progress, timer IRQ delivery/masking/rearming and BRK
 exception reporting. The relocated test has no DTB and omits GIC setup. QEMU does
 not emulate RK3588 hardware; separate physical evidence covers this board's boot
@@ -232,10 +296,10 @@ also passed 38 host tests and its 94-check single-CPU runtime suite after this c
 
 The remaining port work is explicit:
 
-1. **General memory discovery and ownership:** collect every RAM bank, FDT reservation
-   and `/reserved-memory` range; reserve firmware, DTB, image and stacks before
-   PMM initialization. The current DTB parser reports one RAM tuple, not a usable
-   memory map. The lab board has four discontiguous banks, including RAM above 4 GiB.
+1. **Production PMM integration:** the diagnostic now discovers all RAM and
+   reservations and allocates individual pages through `BootPmm`. Carry that
+   ownership map into the production buddy allocator, frame references, COW
+   accounting and SMP locking before booting the full kernel on this board.
 2. **Platform resources:** extract QEMU constants from full-kernel console/panic,
    MMU mappings, GIC discovery and service device catalog. Bind resources through
    compatible strings and chosen-console resolution, not loose node-name matches.

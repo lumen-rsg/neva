@@ -22,6 +22,11 @@ static uint32_t g_nx_code[2] = {0xD65F03C0, 0xD503201F}; // RET, NOP in writable
 static uintptr_t g_probe_pc, g_probe_resume, g_probe_far;
 static uint64_t g_probe_ec, g_probe_fsc_class, g_probe_write;
 static int g_irq_ready;
+static BootMemoryMap g_memory;
+static BootPmm g_pmm;
+// One bit per usable page; bounded capacity 32 GiB, independent of physical holes.
+static uint8_t g_page_bitmap[1024 * 1024];
+static int g_ram_ready;
 static_assert(sizeof(TrapFrame) == 272, "diagnostic assembly frame size");
 
 static _Noreturn void halt(void) {
@@ -122,6 +127,12 @@ static int start_mmu(uintptr_t dtb, const DtbInfo* info) {
             || boot_mmu_map(info->gicd_base, info->gicd_size, BOOT_MAP_DEVICE) < 0
             || boot_mmu_map(info->gicr_base, info->gicr_size, BOOT_MAP_DEVICE) < 0) return -1;
     }
+    if (g_ram_ready) {
+        for (size_t i = 0; i < g_pmm.count; i++) {
+            BootRamRange r = g_pmm.usable[i];
+            if (boot_mmu_map(r.base, r.size, BOOT_MAP_RW) < 0) return -1;
+        }
+    }
     print_hex("MMU_tables=", boot_mmu_table_count());
     if (boot_mmu_enable() < 0) return -1;
     uint64_t control;
@@ -205,6 +216,106 @@ static void show_counter(void) {
     print(frequency && second > first ? "NEVA_DIAG_COUNTER_OK\n" : "NEVA_DIAG_COUNTER_FAIL\n");
 }
 
+static int prepare_ram(uintptr_t dtb, DtbInfo* info) {
+    if (dtb_parse_memory(dtb, info->dtb_size, info, &g_memory) < 0) return -1;
+    uint64_t total = 0;
+    for (size_t i = 0; i < g_memory.bank_count; i++) {
+        BootRamRange r = g_memory.banks[i];
+        print_hex("RAM_bank_base=", r.base);
+        print_hex("RAM_bank_bytes=", r.size);
+        if (r.size > UINT64_MAX - total) return -1;
+        total += r.size;
+    }
+    for (size_t i = 0; i < g_memory.reserved_count; i++) {
+        print_hex("RAM_firmware_reserved_base=", g_memory.reserved[i].base);
+        print_hex("RAM_firmware_reserved_bytes=", g_memory.reserved[i].size);
+    }
+    // U-Boot transfers ownership of all advertised, unreserved RAM at booti.
+    // Retain the entire Image footprint (including guards/metadata) and FDT.
+    if (boot_memory_reserve(&g_memory, (uintptr_t)_start,
+                           __diagnostic_exception_stack_top - _start) < 0
+        || boot_memory_reserve(&g_memory, dtb, info->dtb_size) < 0
+        || boot_pmm_init(&g_pmm, &g_memory, g_page_bitmap, sizeof(g_page_bitmap)) < 0) return -1;
+    print_hex("RAM_advertised_bytes=", total);
+    print_hex("RAM_usable_bytes=", g_pmm.pages * BOOT_PAGE_SIZE);
+    print_hex("RAM_excluded_bytes=", total - g_pmm.pages * BOOT_PAGE_SIZE);
+    print_hex("RAM_usable_pages=", g_pmm.pages);
+    for (size_t i = 0; i < g_pmm.count; i++) {
+        print_hex("RAM_usable_base=", g_pmm.usable[i].base);
+        print_hex("RAM_usable_extent_bytes=", g_pmm.usable[i].size);
+    }
+    g_ram_ready = 1;
+    print("NEVA_DIAG_RAM_READY\n");
+    return 0;
+}
+
+static int test_ram(void) {
+    if (!g_ram_ready || g_pmm.free_pages != g_pmm.pages) return -1;
+    uint64_t started = counter(), interrupts = boot_timer_count();
+    print("NEVA_DIAG_RAM_TEST_BEGIN\n");
+    for (size_t i = 0; i < g_pmm.pages; i++) {
+        if (boot_pmm_alloc(&g_pmm) != boot_pmm_address(&g_pmm, i)) return -1;
+    }
+    if (boot_pmm_alloc(&g_pmm) || g_pmm.free_pages) return -1;
+    print_hex("RAM_held_pages=", g_pmm.pages);
+    print("NEVA_DIAG_RAM_EXHAUSTION_OK\n");
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    size_t line = 4UL << ((ctr >> 16) & 15U);
+    // All pages remain allocated for both passes. Address-dependent words
+    // distinguish physical aliases; complement pass toggles every tested bit.
+    for (unsigned int pass = 0; pass < 2; pass++) {
+        uint64_t salt = pass ? 0x5A5AA5A596966969ULL : 0xA5A55A5A69699696ULL;
+        for (size_t extent = 0; extent < g_pmm.count; extent++) {
+            BootRamRange r = g_pmm.usable[extent];
+            for (uintptr_t address = r.base; address < r.base + r.size; address += 8) {
+                *(volatile uint64_t*)address = address ^ salt;
+            }
+            // Force writeback and invalidate CPU cache copies before readback.
+            for (uintptr_t address = r.base; address < r.base + r.size; address += line)
+                __asm__ volatile("dc civac, %0" : : "r"(address) : "memory");
+            __asm__ volatile("dsb sy" ::: "memory");
+            print_hex("RAM_written_extent=", r.base);
+        }
+        // Verify only after writing ALL banks so aliases across banks fail.
+        for (size_t extent = 0; extent < g_pmm.count; extent++) {
+            BootRamRange r = g_pmm.usable[extent];
+            for (uintptr_t address = r.base; address < r.base + r.size; address += 8) {
+                uint64_t actual = *(volatile uint64_t*)address;
+                if (actual != (address ^ salt)) {
+                    print_hex("RAM_bad_address=", address);
+                    print_hex("RAM_expected=", address ^ salt);
+                    print_hex("RAM_actual=", actual);
+                    return -1;
+                }
+            }
+            print_hex("RAM_verified_extent=", r.base);
+            print_hex("RAM_verified_end=", r.base + r.size);
+        }
+        print_hex("RAM_pattern_pass=", pass + 1);
+    }
+    for (size_t i = g_pmm.pages; i-- > 0;) {
+        if (boot_pmm_free(&g_pmm, boot_pmm_address(&g_pmm, i)) < 0) return -1;
+    }
+    if (g_pmm.free_pages != g_pmm.pages
+        || boot_pmm_free(&g_pmm, boot_pmm_address(&g_pmm, 0)) == 0
+        || boot_pmm_free(&g_pmm, (uintptr_t)_start) == 0) return -1;
+    // Reset next-fit order by returning the first page, then exhaust a second time.
+    uintptr_t first = boot_pmm_alloc(&g_pmm);
+    if (!first || boot_pmm_free(&g_pmm, first) < 0) return -1;
+    for (size_t i = 0; i < g_pmm.pages; i++) if (!boot_pmm_alloc(&g_pmm)) return -1;
+    if (boot_pmm_alloc(&g_pmm)) return -1;
+    for (size_t i = g_pmm.pages; i-- > 0;)
+        if (boot_pmm_free(&g_pmm, boot_pmm_address(&g_pmm, i)) < 0) return -1;
+    print_hex("RAM_test_counter_ticks=", counter() - started);
+    print_hex("RAM_test_timer_IRQs=", boot_timer_count() - interrupts);
+    print_hex("RAM_free_pages=", g_pmm.free_pages);
+    if (g_pmm.free_pages != g_pmm.pages || boot_irq_unexpected_count()
+        || (g_irq_ready && boot_timer_count() == interrupts)) return -1;
+    print("NEVA_DIAG_RAM_TEST_OK: two full-byte patterns, exhaustion, free, reallocation\n");
+    return 0;
+}
+
 _Noreturn void bringup_main(uintptr_t dtb, uint64_t entry_el, uintptr_t image_base) {
     early_console_init();
     uint64_t current_el, midr, mpidr, sctlr;
@@ -236,7 +347,7 @@ _Noreturn void bringup_main(uintptr_t dtb, uint64_t entry_el, uintptr_t image_ba
         print("compatible="); print(info.primary_compatible); print("\n");
         print("stdout-path="); print(info.stdout_path); print("\n");
         print_hex("DTB_size=", info.dtb_size);
-        // The existing parser reports only one tuple, not allocatable RAM.
+        // Legacy kernel fields describe the first tuple; allocation uses the full map.
         print_hex("RAM_first_bank_base=", info.ram_base);
         print_hex("RAM_first_bank_size=", info.ram_size);
         print_hex("PSCI_conduit=", info.psci_conduit);
@@ -245,20 +356,29 @@ _Noreturn void bringup_main(uintptr_t dtb, uint64_t entry_el, uintptr_t image_ba
         }
         print("NEVA_DIAG_DTB_OK\n");
     }
+    if (dtb_valid && prepare_ram(dtb, &info) < 0) {
+        print("NEVA_DIAG_RAM_MAP_FAIL\n");
+        halt();
+    }
     if (start_mmu(dtb, dtb_valid ? &info : NULL) < 0) {
         print("NEVA_DIAG_MMU_FAIL\n");
         halt();
     }
     if (start_interrupts(dtb_valid ? &info : NULL) < 0) print("NEVA_DIAG_GIC_TIMER_FAIL\n");
-    print("NEVA_DIAG_READY: h=help, t=counter, e=exception test; other bytes echo\n");
+    print("NEVA_DIAG_READY: h=help, m=all-RAM test, t=counter, e=exception test; other bytes echo\n");
     for (;;) {
         int value = early_console_getc();
         if (value < 0) {
             __asm__ volatile("yield");
         } else if (value == 'h' || value == '?') {
-            print("MMU active; t=counter, i=IRQ count, e=BRK and halt; reset returns to U-Boot\n");
+            print("MMU active; m=all-RAM test, t=counter, i=IRQ count, e=BRK and halt; reset returns to U-Boot\n");
         } else if (value == 't') {
             show_counter();
+        } else if (value == 'm') {
+            if (test_ram() < 0) {
+                print("NEVA_DIAG_RAM_TEST_FAIL\n");
+                halt();
+            }
         } else if (value == 'e') {
             __asm__ volatile("brk #0x3588");
         } else if (value == 'i') {

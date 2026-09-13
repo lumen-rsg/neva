@@ -1,0 +1,135 @@
+{
+  "recorded_at_utc": "2026-09-13T19:07:03.771017+00:00",
+  "scope": "Single boot CPU: all usable physical RAM allocation and two full-byte patterns on Orange Pi 5 Ultra; boot PMM only",
+  "board": "Xunlong Orange Pi 5 Ultra",
+  "soc": "RK3588",
+  "firmware": "U-Boot 2026.07",
+  "artifact": {
+    "path": "build-rk3588/qualified/3f4e202e4ca1750b1060bea2280b2c34e2478213a91ae9af53e017a0d6c9621b/neva-Image",
+    "sha256": "3f4e202e4ca1750b1060bea2280b2c34e2478213a91ae9af53e017a0d6c9621b",
+    "crc32": "626e1094",
+    "bytes": 24592,
+    "reserved_bytes": 1310720,
+    "load_address": "0x02000000",
+    "board_crc32_matched": true
+  },
+  "physical_results": {
+    "entry_el": 2,
+    "current_el": 1,
+    "boot_cpu_midr": "0x412fd050",
+    "nominal_ram_bytes": 17179869184,
+    "banks": [
+      {
+        "base": "0x200000",
+        "size": 4024434688
+      },
+      {
+        "base": "0x100000000",
+        "size": 4294967296
+      },
+      {
+        "base": "0x2f0000000",
+        "size": 268435456
+      },
+      {
+        "base": "0x400000000",
+        "size": 8589934592
+      }
+    ],
+    "advertised_bytes": 17177772032,
+    "allocated_and_tested_bytes": 17176268800,
+    "allocated_and_tested_pages": 4193425,
+    "excluded_from_nominal_bytes": 3600384,
+    "exclusions": {
+      "unadvertised_low_memory_bytes": 2097152,
+      "image_including_bitmap_tables_stacks_guards_bytes": 1310720,
+      "dtb_bytes": 192512,
+      "firmware_static_reserved_outside_advertised_ram": {
+        "base": "0x10f000",
+        "size": 256
+      }
+    },
+    "bitmap_reserved_bytes": 1048576,
+    "bitmap_capacity_gib": 32,
+    "page_table_pages_used": 23,
+    "page_table_arena_pages": 32,
+    "largest_physical_end_exclusive": "0x600000000",
+    "all_pages_held_simultaneously": true,
+    "extra_allocation_failed": true,
+    "full_byte_patterns": [
+      "physical address xor 0xA5A55A5A69699696",
+      "physical address xor 0x5A5AA5A596966969"
+    ],
+    "cache_maintenance": "dc civac at CTR_EL0 DminLine stride, dsb sy after every written extent; all banks written before verification",
+    "patterns_passed": 2,
+    "free_and_double_free_rejection": true,
+    "second_exhaustion_and_release": true,
+    "final_free_pages": 4193425,
+    "counter_ticks": 1515906588,
+    "counter_frequency": 24000000,
+    "elapsed_counter_seconds": 63.1627745,
+    "timer_irqs_during_test": 6316,
+    "unexpected_irqs": 0,
+    "uart_counter_irq_queries_after_test": true,
+    "final_state": "Interactive diagnostic with all usable pages free; MMU/caches/timer enabled; serial released"
+  },
+  "tests": {
+    "host": "38/38 including DTB memory tuples/reservations/malformed rejection",
+    "boot_pmm": "reservations, holes, alignment, exhaustion, invalid frees, capacity, overflow, full 16 GiB board topology",
+    "boot_mmu": "permissions, guards, conflicts, 8 GiB high-bank blocks, bounded arena",
+    "image": "ARM64 header/footprint and relocation gate passed",
+    "qemu_diagnostic": [
+      "EL1, two consecutive RAM tests",
+      "EL2, two consecutive RAM tests",
+      "Relocated Image without DTB",
+      "4 GiB RAM with accesses through physical address 0x140000000",
+      "MMU protection faults, GIC/timer, UART and fatal BRK"
+    ],
+    "full_kernel_qemu_smp1": "94/94"
+  },
+  "not_qualified": [
+    "production buddy PMM integration, COW/frame references and commit accounting",
+    "SMP allocation or secondary CPU coherency",
+    "scheduler, full kernel service graph and EL0 on this board",
+    "prolonged DRAM stress/retention or DMA tests",
+    "firmware and live-image reserved memory contents",
+    "cold boot of this exact image"
+  ],
+  "source_base_commit": "3bd982f",
+  "source_files_sha256": {
+    "core/boot_pmm.c": "3423cb12acbe4e7679993de9b8cc20b612e456953e02bb8a464c99b495558ed2",
+    "core/bringup.c": "31440ac9cbe880796f82cb23660c447e84705c892309fa8061bd9a24bdaceca5",
+    "core/dtb.c": "1cb01ab106cef32441c6e2757f41e337712d2d771601ddc8b600ec45d7d3d1bb",
+    "core/lib.c": "db9fb8e33419dbe35639e8f9a167103897c3a93e50543e1e2a22d2bf7e5b1686",
+    "ports/boot_pmm.h": "59c34dc65b688157c7de55304c3306780ca3263c05ef3cf7f3a46847b27460a8",
+    "ports/dtb.h": "73a7339b00f8a95dc167f924336409dbc0d3459da520978c8807cdfe8f009cad",
+    "ports/boot_mmu.h": "badf59ee735bcaca92a5135878f1de3316229023e58d3f9a8bf7882e3b7fb88f",
+    "ports/boot_irq.h": "fd9a9affe5b0417ae9844a36c903659162f4ec0dad23fdad440595af72a773a1",
+    "ports/early_console.h": "5b179de00569d0a16a2a503ed42c32bb0dded88b5544a7f4182c5206aab00330",
+    "boot/diagnostic.S": "402c54dfd02a8f396ffd4ba8cc5a8257a9295431acb2ad29afd014252ef2d0f8",
+    "adapters/arm64_boot_mmu.c": "1be167a151b72df5396da0454e86ce02ef8c4207554466f41ca8da9faf76b717",
+    "adapters/arm64_boot_gic.c": "4211518c1017bc7ab5f9711b900d2c8a416920214a52cf5c8754179a7965405c",
+    "adapters/early_dw_apb_uart.c": "6d18945cd769a455fc6ce5bb6e6050a1139dc24bb27c63d23bf71aca8e555ebd",
+    "platforms/diagnostic/linker.ld": "12416d677daa9288319992aba5d5abb26f7a1e33fb8fcb094ae592c8b3051161",
+    "platforms/diagnostic/meson.build": "8d1e40d8686280a5c499d69d089a9adfd37ff7161cc980e6546b5a62bed974fe",
+    "tools/test_diagnostic_boot.py": "9132d4a381bac22bc5974fef9feb035537fcf3cc143d0aef994b1b5149ca9990",
+    "tools/check_diagnostic_image.py": "44d29b8e69e9add3c19dcf275f397d33f3a5f388c629897a7e060f8ebaacbd1a",
+    "tests/host/boot_pmm_test.c": "6697f9fa8005a131ff3916bdfbf33212cb4cfce36a1e11388e0c5efb16314390",
+    "tests/host/boot_mmu_test.c": "6f6cff9edc28f789326d74396a70ec7912e5885946bf9991a49fd5b5198d57a2",
+    "tests/host/dtb_test.c": "ebd351e8068fdf3dbc7375c69eb052d3f5b5511c888d07a462dfe0490704e7d1"
+  },
+  "logs": {
+    "diagnostic-tests.log": "20a804363aba4439d05791a086ff19e56128ee24fde6c0e03e062ff430c5fb35",
+    "full-qemu-smp1.log": "9a817044635547b786cbb0d42164be5a7db7cd14754c4ee83e1262bceca8abd3",
+    "hardware-boot.log": "af668a4f3aa0ac0387773c86ae5855e9345222b1e6b7645c1afb36b3abe8a234",
+    "hardware-ram.log": "0865f22a76d7764f43ec2268e128db060c4adb665f5ae2a08172549f34a4574e",
+    "host-tests.log": "6bab915fbedf8911e53be74a2c80fdd4b6310769700cb5fae79ac5b295d7b1a0",
+    "image-tests.log": "4cac10c184fb4bdaa041255ef1d681618806e77ccb65d8488216cc67c595156a",
+    "qemu-el1.log": "41cba923c075b1a84d3d2fdd3072047edca873c0713e27e4624e5aba181299ca",
+    "qemu-el2.log": "c6039bd994519196d6d965a45a3e37c85640e0787f87bbcb4716d44eeeb8e5bb",
+    "qemu-high-ram.log": "5e0ff818b250fa6e1de1078f862b3f9190492568199c34705695fdffa60dac63",
+    "qemu-relocated.log": "588a0b8344060d96f6cc016b7e06dadb053c9eee2a9a26a0c0fed295d794c298",
+    "transfer-check.log": "436d51caed398d7041a20995312c95b8c5a667b4768337c7fbfc65b84d7560dd",
+    "uboot-probe.log": "623b17fb59078b36359345395f70f144d70e42a2cfffcc93824c46c676b40811"
+  }
+}

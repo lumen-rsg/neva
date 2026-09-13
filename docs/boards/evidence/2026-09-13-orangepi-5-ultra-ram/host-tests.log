@@ -1,0 +1,387 @@
+Log of Meson test suite run on 2026-09-13T23:01:47.186928
+
+[Inherited host environment omitted]
+
+==================================== 1/38 ====================================
+test:         host+initd - neva-microkernel:initd-core
+start time:   19:01:47
+duration:     0.03s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=181 /home/cv2/CLionProjects/neva-microkernel/build-meson/services/initd/initd_core_test services/initd/initd.manifest
+----------------------------------- stdout -----------------------------------
+initd_core_test: PASS
+==============================================================================
+
+==================================== 2/38 ====================================
+test:         host - neva-microkernel:asid-lifetime
+start time:   19:01:47
+duration:     0.03s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MALLOC_PERTURB_=32 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/asid_test
+----------------------------------- stdout -----------------------------------
+ASID lifetime: exhaustion, remote refill, reuse, invalidation and SMP stress PASS
+==============================================================================
+
+==================================== 3/38 ====================================
+test:         host - neva-microkernel:session-transition
+start time:   19:01:47
+duration:     0.03s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=92 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/session_transition_test
+----------------------------------- stdout -----------------------------------
+Session/group transactional admission and orphan parent graph: PASS
+==============================================================================
+
+==================================== 4/38 ====================================
+test:         host - neva-microkernel:process-exit-notification
+start time:   19:01:47
+duration:     0.03s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=196 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/process_exit_notification_test
+----------------------------------- stdout -----------------------------------
+Process exit notification lock-order regression: PASS
+==============================================================================
+
+==================================== 5/38 ====================================
+test:         host - neva-microkernel:item-c-abi
+start time:   19:01:47
+duration:     0.03s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 MALLOC_PERTURB_=189 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/item_c_abi_test
+----------------------------------- stdout -----------------------------------
+item_c_abi_test: PASS
+==============================================================================
+
+==================================== 6/38 ====================================
+test:         host - neva-microkernel:item-b-abi
+start time:   19:01:47
+duration:     0.02s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=72 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/item_b_abi_test
+----------------------------------- stdout -----------------------------------
+item_b_abi_test: PASS
+==============================================================================
+
+==================================== 7/38 ====================================
+test:         host - neva-microkernel:filesystem-service-format
+start time:   19:01:47
+duration:     0.02s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=98 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/filesystem_service_format_test
+----------------------------------- stdout -----------------------------------
+filesystem_service_format_test: PASS
+==============================================================================
+
+==================================== 8/38 ====================================
+test:         host - neva-microkernel:service-format
+start time:   19:01:47
+duration:     0.02s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MALLOC_PERTURB_=82 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/service_format_test
+----------------------------------- stdout -----------------------------------
+service_format_test: PASS
+==============================================================================
+
+==================================== 9/38 ====================================
+test:         host - neva-microkernel:service-queue
+start time:   19:01:47
+duration:     0.01s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=170 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/service_queue_test
+----------------------------------- stdout -----------------------------------
+service_queue_test: PASS
+==============================================================================
+
+=================================== 10/38 ====================================
+test:         host - neva-microkernel:boot-bundle
+start time:   19:01:47
+duration:     0.06s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MALLOC_PERTURB_=107 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/boot_bundle_test item-b-boot-bundle.bin item-b-external-boot-bundle.bin
+----------------------------------- stdout -----------------------------------
+boot_bundle_test: PASS
+==============================================================================
+
+=================================== 11/38 ====================================
+test:         host+initd - neva-microkernel:initd-unitc
+start time:   19:01:47
+duration:     0.08s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=133 /usr/bin/python3 /home/cv2/CLionProjects/neva-microkernel/build-meson/../services/initd/tests/test_unitc.py /home/cv2/CLionProjects/neva-microkernel/build-meson/../services/initd/tools/unitc.py /home/cv2/CLionProjects/neva-microkernel/services/initd/units
+----------------------------------- stdout -----------------------------------
+initd_unitc_test: PASS
+==============================================================================
+
+=================================== 12/38 ====================================
+test:         host - neva-microkernel:event-state
+start time:   19:01:47
+duration:     0.06s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=21 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/event_state_test
+----------------------------------- stdout -----------------------------------
+event_state_test: PASS
+==============================================================================
+
+=================================== 13/38 ====================================
+test:         host - neva-microkernel:pager-dependency
+start time:   19:01:47
+duration:     0.05s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MALLOC_PERTURB_=29 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/pager_dependency_test
+----------------------------------- stdout -----------------------------------
+pager_dependency_test: PASS
+==============================================================================
+
+=================================== 14/38 ====================================
+test:         host - neva-microkernel:signal-return
+start time:   19:01:47
+duration:     0.05s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=85 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/signal_return_test
+----------------------------------- stdout -----------------------------------
+signal_return_test: PASS
+==============================================================================
+
+=================================== 15/38 ====================================
+test:         host - neva-microkernel:vm
+start time:   19:01:47
+duration:     0.05s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=249 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/vm_test
+----------------------------------- stdout -----------------------------------
+vm_test: PASS
+==============================================================================
+
+=================================== 16/38 ====================================
+test:         host - neva-microkernel:vm-quota
+start time:   19:01:47
+duration:     0.05s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=182 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/vm_quota_test
+----------------------------------- stdout -----------------------------------
+vm_quota_test: PASS
+==============================================================================
+
+=================================== 17/38 ====================================
+test:         host - neva-microkernel:vm-object
+start time:   19:01:47
+duration:     0.04s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=6 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/vm_object_test
+----------------------------------- stdout -----------------------------------
+vm_object_test: PASS
+==============================================================================
+
+=================================== 18/38 ====================================
+test:         host - neva-microkernel:pager-object
+start time:   19:01:47
+duration:     0.03s
+result:       exit status 0
+command:      MALLOC_PERTURB_=38 ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/pager_object_test
+----------------------------------- stdout -----------------------------------
+pager_object_test: PASS
+==============================================================================
+
+=================================== 19/38 ====================================
+test:         host - neva-microkernel:user-access
+start time:   19:01:47
+duration:     0.03s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=241 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/user_access_test
+----------------------------------- stdout -----------------------------------
+user_access_test: PASS
+==============================================================================
+
+=================================== 20/38 ====================================
+test:         host - neva-microkernel:handles
+start time:   19:01:47
+duration:     0.06s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=236 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/handle_test
+----------------------------------- stdout -----------------------------------
+handle_test: PASS
+==============================================================================
+
+=================================== 21/38 ====================================
+test:         host - neva-microkernel:frame-grant
+start time:   19:01:47
+duration:     0.08s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MALLOC_PERTURB_=188 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/frame_grant_test
+----------------------------------- stdout -----------------------------------
+frame_grant_test: PASS
+==============================================================================
+
+=================================== 22/38 ====================================
+test:         host - neva-microkernel:elf
+start time:   19:01:47
+duration:     0.06s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=94 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/elf_test
+----------------------------------- stdout -----------------------------------
+elf_test: PASS
+==============================================================================
+
+=================================== 23/38 ====================================
+test:         host - neva-microkernel:pmm
+start time:   19:01:47
+duration:     0.06s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=76 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/pmm_test
+----------------------------------- stdout -----------------------------------
+pmm_test: PASS
+==============================================================================
+
+=================================== 24/38 ====================================
+test:         host - neva-microkernel:irq
+start time:   19:01:47
+duration:     0.06s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=90 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/irq_test
+----------------------------------- stdout -----------------------------------
+irq_test: PASS
+==============================================================================
+
+=================================== 25/38 ====================================
+test:         host - neva-microkernel:virtio-mmio
+start time:   19:01:47
+duration:     0.05s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MALLOC_PERTURB_=254 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/virtio_mmio_test
+----------------------------------- stdout -----------------------------------
+virtio_mmio_test: PASS
+==============================================================================
+
+=================================== 26/38 ====================================
+test:         host - neva-microkernel:fs-journal
+start time:   19:01:47
+duration:     0.05s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=196 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/fs_journal_test
+----------------------------------- stdout -----------------------------------
+fs_journal_test: PASS
+==============================================================================
+
+=================================== 27/38 ====================================
+test:         host - neva-microkernel:timekeeping
+start time:   19:01:47
+duration:     0.04s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=105 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/timekeeping_test
+----------------------------------- stdout -----------------------------------
+timekeeping_test: PASS
+==============================================================================
+
+=================================== 28/38 ====================================
+test:         host - neva-microkernel:dtb
+start time:   19:01:47
+duration:     0.04s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=175 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/dtb_test
+----------------------------------- stdout -----------------------------------
+dtb_test: PASS
+==============================================================================
+
+=================================== 29/38 ====================================
+test:         host - neva-microkernel:process-authority
+start time:   19:01:47
+duration:     0.03s
+result:       exit status 0
+command:      MALLOC_PERTURB_=237 ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/process_authority_test
+----------------------------------- stdout -----------------------------------
+process_authority_test: PASS
+==============================================================================
+
+=================================== 30/38 ====================================
+test:         host - neva-microkernel:credential
+start time:   19:01:47
+duration:     0.03s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MALLOC_PERTURB_=186 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/credential_test
+----------------------------------- stdout -----------------------------------
+credential_test: PASS
+==============================================================================
+
+=================================== 31/38 ====================================
+test:         host - neva-microkernel:logging
+start time:   19:01:47
+duration:     0.03s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=179 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/logging_test
+----------------------------------- stdout -----------------------------------
+logging_test: PASS
+==============================================================================
+
+=================================== 32/38 ====================================
+test:         host - neva-microkernel:parser-boundaries
+start time:   19:01:47
+duration:     0.03s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=58 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/parser_boundary_test
+----------------------------------- stdout -----------------------------------
+parser_boundary_test: PASS
+==============================================================================
+
+=================================== 33/38 ====================================
+test:         host - neva-microkernel:byte-stream
+start time:   19:01:47
+duration:     0.03s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MALLOC_PERTURB_=96 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/byte_stream_test
+----------------------------------- stdout -----------------------------------
+Byte stream lifetime, readiness, atomic I/O, rollback: PASS
+==============================================================================
+
+=================================== 34/38 ====================================
+test:         host - neva-microkernel:cow-copyout
+start time:   19:01:47
+duration:     0.02s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MALLOC_PERTURB_=254 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/cow_copyout_test
+----------------------------------- stdout -----------------------------------
+COW copyout: transient claim contention, private bytes, bounds and allocation failure PASS
+==============================================================================
+
+=================================== 35/38 ====================================
+test:         host - neva-microkernel:kernel-layout
+start time:   19:01:47
+duration:     0.06s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=151 /usr/bin/python3 /home/cv2/CLionProjects/neva-microkernel/build-meson/../tools/check_kernel_layout.py ./neva.elf
+----------------------------------- stdout -----------------------------------
+kernel_layout_test: PASS (RX, R, RW)
+==============================================================================
+
+=================================== 36/38 ====================================
+test:         host - neva-microkernel:kernel-service-boundary
+start time:   19:01:47
+duration:     0.08s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=30 /usr/bin/python3 /home/cv2/CLionProjects/neva-microkernel/build-meson/../tools/check_kernel_service_boundary.py --nm /home/cv2/.local/share/toolchains/arm-gnu-toolchain-15.3.rel1-aarch64-aarch64-none-elf/bin/aarch64-none-elf-nm ./neva.elf
+----------------------------------- stdout -----------------------------------
+kernel_service_boundary: PASS
+==============================================================================
+
+=================================== 37/38 ====================================
+test:         host - neva-microkernel:gic-distributor
+start time:   19:01:47
+duration:     0.12s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MALLOC_PERTURB_=48 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/gic_distributor_test
+----------------------------------- stdout -----------------------------------
+GIC distributor: 0 lost shared-word updates in 4000 rounds
+==============================================================================
+
+=================================== 38/38 ====================================
+test:         host - neva-microkernel:memory
+start time:   19:01:47
+duration:     0.30s
+result:       exit status 0
+command:      ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=62 /home/cv2/CLionProjects/neva-microkernel/build-meson/tests/host/memory_test
+----------------------------------- stdout -----------------------------------
+memory_test: PASS
+==============================================================================
+
+
+Ok:                38  
+Fail:              0   
