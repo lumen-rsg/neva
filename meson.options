@@ -1,4 +1,18 @@
 option(
+    'platform',
+    type: 'combo',
+    choices: ['qemu-virt', 'orangepi-5-ultra'],
+    value: 'qemu-virt',
+    description: 'Board target (Orange Pi 5 Ultra: RK3588 diagnostic bring-up)',
+)
+option(
+    'boot_profile',
+    type: 'combo',
+    choices: ['auto', 'kernel', 'diagnostic'],
+    value: 'auto',
+    description: 'auto selects the full QEMU kernel or the RK3588 UART diagnostic',
+)
+option(
     'kernel_log_level',
     type: 'integer',
     min: 0,

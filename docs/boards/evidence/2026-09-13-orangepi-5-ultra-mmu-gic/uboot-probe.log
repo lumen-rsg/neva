@@ -1,0 +1,126 @@
+
+=> version
+U-Boot 2026.07 (Apr 02 2024 - 10:58:58 +0000)
+
+gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+GNU ld (GNU Binutils for Ubuntu) 2.46
+=> bdinfo
+boot_params = 0x0000000000000000
+DRAM bank   = 0x0000000000000000
+-> start    = 0x0000000000200000
+-> size     = 0x00000000efe00000
+DRAM bank   = 0x0000000000000001
+-> start    = 0x0000000100000000
+-> size     = 0x0000000100000000
+DRAM bank   = 0x0000000000000002
+-> start    = 0x00000002f0000000
+-> size     = 0x0000000010000000
+DRAM bank   = 0x0000000000000003
+-> start    = 0x0000000400000000
+-> size     = 0x0000000200000000
+flashstart  = 0x0000000000000000
+flashsize   = 0x0000000000000000
+flashoffset = 0x0000000000000000
+baudrate    = 1500000 bps
+relocaddr   = 0x00000000eff10000
+reloc off   = 0x00000000ef710000
+Build       = 64-bit
+current eth = unknown
+eth-1addr   = (not set)
+IP addr     = <NULL>
+fdt_blob    = 0x00000000edbd1100
+lmb_dump_all:
+ memory.count = 0x4
+ memory[0]	[0x200000-0xefffffff], 0xefe00000 bytes, flags: none
+ memory[1]	[0x100000000-0x1ffffffff], 0x100000000 bytes, flags: none
+ memory[2]	[0x2f0000000-0x2ffffffff], 0x10000000 bytes, flags: none
+ memory[3]	[0x400000000-0x5ffffffff], 0x200000000 bytes, flags: none
+ reserved.count = 0x5
+ reserved[0]	[0xecbce000-0xecbd0fff], 0x3000 bytes, flags: no-notify, no-overwrite
+ reserved[1]	[0xecbd10f0-0xefffffff], 0x342ef10 bytes, flags: no-overwrite
+ reserved[2]	[0x100000000-0x1ffffffff], 0x100000000 bytes, flags: no-overwrite
+ reserved[3]	[0x2f0000000-0x2ffffffff], 0x10000000 bytes, flags: no-overwrite
+ reserved[4]	[0x400000000-0x5ffffffff], 0x200000000 bytes, flags: no-overwrite
+devicetree  = separate
+serial addr = 0x00000000feb50000
+ width      = 0x0000000000000004
+ shift      = 0x0000000000000002
+ offset     = 0x0000000000000000
+ clock      = 0x00000000016e3600
+arch_number = 0x0000000000000000
+TLB addr    = 0x00000000effe0000
+irq_sp      = 0x00000000edbd10f0
+sp start    = 0x00000000edbd10f0
+Early malloc usage: 2a00 / 10000
+=> fdt addr ${fdtcontroladdr}
+Working FDT set to edbd1100
+=> fdt print /interrupt-controller@fe600000
+interrupt-controller@fe600000 {
+	compatible = "arm,gic-v3";
+	reg = <0x00000000 0xfe600000 0x00000000 0x00010000 0x00000000 0xfe680000 0x00000000 0x00100000>;
+	interrupts = <0x00000001 0x00000009 0x00000004 0x00000000>;
+	interrupt-controller;
+	dma-noncoherent;
+	mbi-alias = <0x00000000 0xfe610000>;
+	mbi-ranges = <0x000001a8 0x00000038>;
+	msi-controller;
+	ranges;
+	#address-cells = <0x00000002>;
+	#interrupt-cells = <0x00000004>;
+	#size-cells = <0x00000002>;
+	phandle = <0x00000001>;
+	msi-controller@fe640000 {
+		compatible = "arm,gic-v3-its";
+		reg = <0x00000000 0xfe640000 0x00000000 0x00020000>;
+		dma-noncoherent;
+		msi-controller;
+		#msi-cells = <0x00000001>;
+		phandle = <0x00000085>;
+	};
+	msi-controller@fe660000 {
+		compatible = "arm,gic-v3-its";
+		reg = <0x00000000 0xfe660000 0x00000000 0x00020000>;
+		dma-noncoherent;
+		msi-controller;
+		#msi-cells = <0x00000001>;
+		phandle = <0x00000121>;
+	};
+	ppi-partitions {
+		interrupt-partition-0 {
+			affinity = <0x00000002 0x00000003 0x00000004 0x00000005>;
+			phandle = <0x0000001f>;
+		};
+		interrupt-partition-1 {
+			affinity = <0x00000006 0x00000007 0x00000008 0x00000009>;
+			phandle = <0x00000020>;
+		};
+	};
+};
+=> fdt print /timer
+timer {
+	compatible = "arm,armv8-timer";
+	interrupts = <0x00000001 0x0000000d 0x00000004 0x00000000 0x00000001 0x0000000e 0x00000004 0x00000000 0x00000001 0x0000000b 0x00000004 0x00000000 0x00000001 0x0000000a 0x00000004 0x00000000 0x00000001 0x0000000c 0x00000004 0x00000000>;
+	interrupt-names = "sec-phys", "phys", "virt", "hyp-phys", "hyp-virt";
+};
+=> fdt print /reserved-memory
+reserved-memory {
+	#address-cells = <0x00000002>;
+	#size-cells = <0x00000002>;
+	ranges;
+	shmem@10f000 {
+		compatible = "arm,scmi-shmem";
+		reg = <0x00000000 0x0010f000 0x00000000 0x00000100>;
+		no-map;
+		phandle = <0x0000001c>;
+	};
+	hdmi-receiver-cma {
+		compatible = "shared-dma-pool";
+		alloc-ranges = <0x00000000 0x00000000 0x00000000 0xffffffff>;
+		size = <0x00000000 0x0a000000>;
+		alignment = <0x00000000 0x00040000>;
+		no-map;
+		status = "disabled";
+		phandle = <0x0000011f>;
+	};
+};
+=> 

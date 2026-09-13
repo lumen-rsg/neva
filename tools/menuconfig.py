@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Configure Neva's platform and boot profile with a small terminal menu."""
+from __future__ import annotations
+
+import argparse
+import curses
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+PLATFORMS = ("qemu-virt", "orangepi-5-ultra")
+PROFILES = ("auto", "kernel", "diagnostic")
+LOG_LEVELS = ("0", "1", "2", "3")
+
+
+def menu(screen, values):
+    curses.curs_set(0)
+    selected = 0
+    choices = (PLATFORMS, PROFILES, LOG_LEVELS)
+    labels = ("Platform", "Boot profile", "Kernel log threshold")
+    while True:
+        screen.erase()
+        height, width = screen.getmaxyx()
+        lines = [
+            "Neva target configuration",
+            "Up/Down: select   Left/Right/Space: change   Enter: configure   Q: cancel",
+            "",
+            *(f"{labels[i]}: {values[i]}" for i in range(3)),
+            "",
+            "auto: QEMU = full kernel; Orange Pi 5 Ultra = UART diagnostic",
+            "RK3588 diagnostic: one CPU, MMU/caches, GICv3 timer, UART2.",
+            "No general RAM allocator, scheduler, EL0 services or storage yet.",
+        ]
+        for row, line in enumerate(lines[:max(0, height - 1)]):
+            screen.addnstr(row, 0, line, max(0, width - 1),
+                           curses.A_REVERSE if row == selected + 3 else 0)
+        screen.refresh()
+        key = screen.getch()
+        if key in (ord("q"), ord("Q"), 27):
+            return False
+        if key in (10, 13, curses.KEY_ENTER):
+            return True
+        if key in (curses.KEY_UP, curses.KEY_DOWN):
+            selected = (selected + (1 if key == curses.KEY_DOWN else -1)) % 3
+        if key in (curses.KEY_LEFT, curses.KEY_RIGHT, ord(" ")):
+            options = choices[selected]
+            step = -1 if key == curses.KEY_LEFT else 1
+            values[selected] = options[(options.index(values[selected]) + step) % len(options)]
+            if values[0] == "orangepi-5-ultra" and values[1] == "kernel":
+                values[1] = "diagnostic"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build-dir", type=Path)
+    parser.add_argument("--platform", choices=PLATFORMS)
+    parser.add_argument("--profile", choices=PROFILES)
+    parser.add_argument("--log-level", choices=LOG_LEVELS)
+    parser.add_argument("--non-interactive", action="store_true")
+    args = parser.parse_args()
+    saved = {}
+    if args.build_dir:
+        options_file = args.build_dir / "meson-info" / "intro-buildoptions.json"
+        if options_file.exists():
+            saved = {item["name"]: str(item["value"])
+                     for item in json.loads(options_file.read_text())}
+    values = [args.platform or saved.get("platform", "qemu-virt"),
+              args.profile or saved.get("boot_profile", "auto"),
+              args.log_level or saved.get("kernel_log_level", "1")]
+    if not args.non_interactive:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            parser.error("interactive menu needs a terminal; use --non-interactive")
+        if not curses.wrapper(menu, values):
+            return 0
+    if values[0] == "orangepi-5-ultra" and values[1] == "kernel":
+        parser.error("RK3588 supports only auto/diagnostic at this bring-up stage")
+    default_dir = "build-rk3588" if values[0] == "orangepi-5-ultra" else (
+        "build-qemu-diagnostic" if values[1] == "diagnostic" else "build-meson")
+    build_dir = (args.build_dir or Path(default_dir)).resolve()
+    command = [sys.executable, str(Path(__file__).with_name("setup_meson.py")), str(build_dir),
+               "--", "-Dplatform=" + values[0], "-Dboot_profile=" + values[1],
+               "-Dkernel_log_level=" + values[2]]
+    result = subprocess.call(command)
+    if result == 0:
+        print(f"Configured. Build with: meson compile -C {build_dir}")
+    return result
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

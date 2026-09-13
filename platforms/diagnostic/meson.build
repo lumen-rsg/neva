@@ -1,0 +1,48 @@
+diagnostic_uart = '../../adapters/early_pl011.c'
+diagnostic_platform_args = ['-DNEVA_DIAG_UART_BASE=0x09000000UL', '-DNEVA_DIAG_GICD_BASE=0x08000000UL',
+                           '-DNEVA_DIAG_GICR_BASE=0x080A0000UL']
+if get_option('platform') == 'orangepi-5-ultra'
+    diagnostic_uart = '../../adapters/early_dw_apb_uart.c'
+    diagnostic_platform_args = ['-DNEVA_DIAG_UART_BASE=0xFEB50000UL',
+                               '-DNEVA_DIAG_GICD_BASE=0xFE600000UL', '-DNEVA_DIAG_GICR_BASE=0xFE680000UL']
+endif
+diagnostic = executable(
+    'neva-diagnostic',
+    files('../../boot/diagnostic.S', '../../core/bringup.c', '../../core/dtb.c',
+          '../../core/lib.c', '../../adapters/arm64_boot_mmu.c',
+          '../../adapters/arm64_boot_gic.c', diagnostic_uart),
+    name_suffix: 'elf',
+    pie: false,
+    include_directories: include_directories('../../ports'),
+    c_args: kernel_base_c_args + diagnostic_platform_args + [
+        '-Os', '-mstrict-align', '-fno-pic', '-fno-pie', '-fvisibility=hidden', '-fno-jump-tables',
+        '-DNEVA_PLATFORM="' + get_option('platform') + '"',
+    ],
+    link_args: ['-nostdlib', '-static', '-no-pie', '-Wl,--no-dynamic-linker', '-Wl,--emit-relocs',
+                '-T' + meson.current_source_dir() / 'linker.ld'],
+    link_depends: files('linker.ld'),
+    install: false,
+)
+objcopy = find_program('aarch64-none-elf-objcopy')
+boot_mmu_test = executable(
+    'boot_mmu_test', files('../../adapters/arm64_boot_mmu.c', '../../tests/host/boot_mmu_test.c'),
+    native: true, c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Werror', '-DNEVA_HOST_TEST', '-UNDEBUG'],
+    include_directories: include_directories('../../ports'), install: false,
+)
+test('boot-mmu-tables', boot_mmu_test)
+diagnostic_image = custom_target(
+    'neva-image',
+    input: diagnostic,
+    output: 'neva-Image',
+    command: [objcopy, '-O', 'binary', '@INPUT@', '@OUTPUT@'],
+    build_by_default: true,
+)
+test('arm64-diagnostic-image', python,
+     args: [files('../../tools/check_diagnostic_image.py'), diagnostic_image, '--elf', diagnostic])
+if get_option('platform') == 'qemu-virt' and qemu.found()
+    test('arm64-diagnostic-boot', python,
+         args: [files('../../tools/test_diagnostic_boot.py'), diagnostic_image,
+                '--output', meson.current_build_dir() / 'evidence'], timeout: 60)
+endif
+summary({'Platform': get_option('platform'), 'Boot profile': 'MMU/GIC diagnostic (no EL0 services)',
+         'Image': meson.current_build_dir() / 'neva-Image'}, section: 'Neva target')

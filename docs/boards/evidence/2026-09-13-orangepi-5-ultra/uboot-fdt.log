@@ -1,0 +1,64 @@
+fdt addr ${fdtcontroladdr}
+Working FDT set to edbd1100
+=> fdt header
+magic:			0xd00dfeed
+totalsize:		0x2ec78 (191608)
+off_dt_struct:		0x38
+off_dt_strings:		0x2a690
+off_mem_rsvmap:		0x28
+version:		17
+last_comp_version:	16
+boot_cpuid_phys:	0x0
+size_dt_strings:	0x3faa
+size_dt_struct:		0x2a658
+number mem_rsv:		0x0
+
+=> fdt print / model
+model = "Xunlong Orange Pi 5 Ultra"
+=> fdt print / compatible
+compatible = "xunlong,orangepi-5-ultra", "rockchip,rk3588"
+=> fdt print /chosen
+chosen {
+	bootsource = "/spi@fe2b0000/flash@0";
+	u-boot,spl-boot-device = "/spi@fe2b0000/flash@0";
+	stdout-path = "serial2:1500000n8";
+	u-boot,spl-boot-order = "same-as-spl", "/mmc@fe2c0000", "/mmc@fe2e0000";
+};
+=> fdt print /memory
+memory {
+	reg = <0x00000000 0x00200000 0x00000000 0xefe00000 0x00000001 0x00000000 0x00000001 0x00000000 0x00000002 0xf0000000 0x00000000 0x10000000 0x00000004 0x00000000 0x00000002 0x00000000>;
+	device_type = "memory";
+};
+=> help fdt
+fdt - flattened device tree utility commands
+
+Usage:
+fdt addr [-c] [-q] <addr> [<size>]  - Set the [control] fdt location to <addr>
+fdt apply <addr>                    - Apply overlay to the DT
+fdt move   <fdt> <newaddr> <length> - Copy the fdt to <addr> and make it active
+fdt resize [<extrasize>]            - Resize fdt to size + padding to 4k addr + some optional <extrasize> if needed
+fdt print  <path> [<prop>]          - Recursive print starting at <path>
+fdt list   <path> [<prop>]          - Print one level starting at <path>
+fdt get value <var> <path> <prop> [<index>] - Get <property> and store in <var>
+                                      In case of stringlist property, use optional <index>
+                                      to select string within the stringlist. Default is 0.
+fdt get name <var> <path> <index>   - Get name of node <index> and store in <var>
+fdt get addr <var> <path> <prop>    - Get start address of <property> and store in <var>
+fdt get size <var> <path> [<prop>]  - Get size of [<property>] or num nodes and store in <var>
+fdt set    <path> <prop> [<val>]    - Set <property> [to <val>]
+fdt mknode <path> <node>            - Create a new node after <path>
+fdt rm     <path> [<prop>]          - Delete the node or <property>
+fdt header [get <var> <member>]     - Display header info
+                                      get - get header member <member> and store it in <var>
+fdt bootcpu <id>                    - Set boot cpuid
+fdt memory <addr> <size>            - Add/Update memory node
+fdt rsvmem print                    - Show current mem reserves
+fdt rsvmem add <addr> <size>        - Add a mem reserve
+fdt rsvmem delete <index>           - Delete a mem reserves
+fdt chosen [<start> <size>]         - Add/update the /chosen branch in the tree
+                                        <start>/<size> - initrd start addr/size
+fdt checksign [<addr>]              - check FIT signature
+                                      <addr> - address of key blob
+                                               default gd->fdt_blob
+NOTE: Dereference aliases by omitting the leading '/', e.g. fdt print ethernet0.
+=> 

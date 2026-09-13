@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Exercise diagnostic entry, relocation, MMU protections, GIC/timer and UART in QEMU."""
+import argparse
+import os
+import re
+from pathlib import Path
+import selectors
+import subprocess
+import time
+
+
+def run(image: Path, output: Path, virtualization: bool, relocated: bool = False):
+    name = "relocated" if relocated else ("el2" if virtualization else "el1")
+    command = ["qemu-system-aarch64", "-M",
+               "virt,gic-version=3,virtualization=" + ("on" if virtualization else "off"),
+               "-cpu", "cortex-a72", "-m", "128M", "-smp", "1",
+               "-display", "none", "-serial", "stdio", "-monitor", "none"]
+    if relocated:
+        command += ["-device", f"loader,file={image},addr=0x42000000,force-raw=on",
+                    "-device", "loader,addr=0x42000000,cpu-num=0"]
+    else:
+        command += ["-kernel", str(image)]
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT)
+    transcript = bytearray()
+    selector = selectors.DefaultSelector()
+    selector.register(process.stdout, selectors.EVENT_READ)
+    phase = 0
+    deadline = time.monotonic() + 15
+    try:
+        while time.monotonic() < deadline:
+            if selector.select(0.1):
+                chunk = os.read(process.stdout.fileno(), 8192)
+                if not chunk:
+                    break
+                transcript.extend(chunk)
+            if len(transcript) > 65536:
+                raise RuntimeError("unbounded diagnostic output")
+            if phase == 0 and b"NEVA_DIAG_READY:" in transcript:
+                process.stdin.write(b"Zt")
+                process.stdin.flush()
+                phase = 1
+            if phase == 1 and transcript.count(b"NEVA_DIAG_COUNTER_OK") == 2:
+                process.stdin.write(b"e")
+                process.stdin.flush()
+                phase = 2
+            if phase == 2 and re.search(rb"FAR=0x[0-9a-f]{16}\r\n", transcript):
+                break
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        selector.close()
+        output.mkdir(parents=True, exist_ok=True)
+        (output / (name + ".log")).write_bytes(transcript)
+    expected_entry = 2 if virtualization else 1
+    required = [b"NEVA_DIAG_ENTRY: qemu-virt",
+                f"entry_EL=0x{expected_entry:016x}".encode(),
+                b"current_EL=0x0000000000000001", b"ZCNTFRQ=",
+                b"NEVA_DIAG_MMU_ON", b"NEVA_DIAG_MMU_PROTECTION_OK",
+                b"NEVA_DIAG_EXCEPTION", b"vector=0x0000000000000004",
+                b"ESR=0x00000000f2003588"]
+    required += [b"Image=0x0000000042000000", b"NEVA_DIAG_DTB_FAIL"] if relocated else [
+        b"NEVA_DIAG_DTB_OK", b"NEVA_DIAG_DTB_AFTER_MMU_OK",
+        b"NEVA_DIAG_GIC_READY", b"NEVA_DIAG_TIMER_MASK_OK", b"NEVA_DIAG_TIMER_IRQ_OK"]
+    if any(marker not in transcript for marker in required) or phase != 2:
+        raise RuntimeError(f"{name}: missing diagnostic marker; see {output / (name + '.log')}")
+    if transcript.count(b"NEVA_DIAG_EXCEPTION") != 1:
+        raise RuntimeError(f"{name}: unexpected exception before BRK")
+    print(f"{name}: PASS")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    run(args.image.resolve(), args.output, False)
+    run(args.image.resolve(), args.output, True)
+    run(args.image.resolve(), args.output, True, True)

@@ -1,0 +1,18 @@
+Log of Meson test suite run on 2026-09-13T22:28:18.268606
+
+[Inherited host environment omitted]
+
+==================================== 1/1 =====================================
+test:         neva-microkernel:arm64-diagnostic-image
+start time:   18:28:18
+duration:     0.04s
+result:       exit status 0
+command:      MESON_TEST_ITERATION=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=203 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 /usr/bin/python3 /home/cv2/CLionProjects/neva-microkernel/build-rk3588/../platforms/diagnostic/../../tools/check_diagnostic_image.py platforms/diagnostic/neva-Image --elf platforms/diagnostic/neva-diagnostic.elf
+----------------------------------- stdout -----------------------------------
+ARM64 Image: PASS (16392 file bytes, 98320 reserved bytes)
+PC-relative executable/data relocations: PASS (180)
+==============================================================================
+
+
+Ok:                1   
+Fail:              0   

@@ -11,9 +11,17 @@ typedef enum {
 } DtbCpuEnableMethod;
 
 typedef struct {
+    // Informational root identity; strings are truncated and always terminated.
+    char model[96];
+    char primary_compatible[128];
+    char stdout_path[128];
     uintptr_t uart_base;
     uintptr_t gicd_base;
     uintptr_t gicr_base;
+    // Root-bus GICv3 resources validated by compatible and 2/2 reg cells.
+    size_t gicd_size;
+    size_t gicr_size;
+    uint32_t timer_intid;
     uintptr_t virtio_mmio_base;
     uint32_t  virtio_mmio_count;
     uint32_t  virtio_spi_base;

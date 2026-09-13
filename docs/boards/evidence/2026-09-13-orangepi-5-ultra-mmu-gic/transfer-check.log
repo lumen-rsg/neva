@@ -1,0 +1,30 @@
+SHA256 4fb527faac2ee069cb1c679f22e0cdb06c8bd7d2e471575adf4bd8a6b11495da bytes 20496 CRC32 9968d333
+
+=> 
+loady 0x02000000
+## Ready for binary (ymodem) download to 0x02000000 at 1500000 bps...
+C
+YMODEM transfer complete
+## Total Size      = 0x00005010 = 20496 Bytes
+## Start Addr      = 0x02000000
+=> 
+crc32 0x02000000 5010
+crc32 for 02000000 ... 0200500f ==> 9968d333
+=> 
+fdt move ${fdtcontroladdr} 0x12000000 0x40000
+Working FDT set to 12000000
+=> 
+fdt header
+magic:			0xd00dfeed
+totalsize:		0x40000 (262144)
+off_dt_struct:		0x38
+off_dt_strings:		0x2a690
+off_mem_rsvmap:		0x28
+version:		17
+last_comp_version:	16
+boot_cpuid_phys:	0x0
+size_dt_strings:	0x3faa
+size_dt_struct:		0x2a658
+number mem_rsv:		0x0
+
+=> 

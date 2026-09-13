@@ -1,0 +1,2 @@
+# Preserve byte-exact UART/test captures, including CRLF and terminal spacing.
+docs/boards/evidence/**/*.log -text -whitespace

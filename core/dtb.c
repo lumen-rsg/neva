@@ -45,6 +45,16 @@ typedef struct {
     int cpu_has_reg;
     uint64_t cpu_mpidr;
     DtbCpuEnableMethod cpu_enable_method;
+    int is_gic_v3;
+    int is_arch_timer;
+    const uint8_t* reg_data;
+    uint32_t reg_length;
+    const uint8_t* interrupts;
+    uint32_t interrupts_length;
+    uint32_t interrupt_cells;
+    uint32_t phandle;
+    uint32_t interrupt_parent;
+    int resource_disabled;
 } NodeState;
 
 static uint32_t be32(const void* pointer) {
@@ -105,6 +115,27 @@ static int property_string_equals(const uint8_t* data, uint32_t length,
         return 0;
     }
     return string_equals((const char*)data, string_length, expected);
+}
+
+static int copy_property_string(char* destination, size_t capacity,
+                                 const uint8_t* data, uint32_t length) {
+    size_t string_length;
+    if (bounded_string_length(data, length, &string_length) < 0) return -1;
+    size_t copied = string_length < capacity - 1 ? string_length : capacity - 1;
+    for (size_t i = 0; i < copied; i++) destination[i] = (char)data[i];
+    destination[copied] = '\0';
+    return 0;
+}
+
+static int string_list_contains(const uint8_t* data, uint32_t length, const char* value) {
+    uint32_t position = 0;
+    while (position < length) {
+        size_t item_length;
+        if (bounded_string_length(data + position, length - position, &item_length) < 0) return 0;
+        if (string_equals((const char*)data + position, item_length, value)) return 1;
+        position += (uint32_t)item_length + 1;
+    }
+    return 0;
 }
 
 static int add_cpu(DtbInfo* info, const NodeState* node) {
@@ -190,6 +221,13 @@ int dtb_parse_sized(uintptr_t dtb_base, size_t available, DtbInfo* info) {
     uint32_t depth = 0;
     uint32_t position = 0;
     uint32_t cpu_address_cells = 0;
+    uint32_t root_address_cells = 2;
+    uint32_t root_size_cells = 1;
+    uint32_t gic_interrupt_cells = 0;
+    uint32_t gic_phandle = 0;
+    uint32_t timer_parent = 0;
+    const uint8_t* timer_interrupts = NULL;
+    uint32_t timer_interrupts_length = 0;
     int saw_root = 0;
     int saw_end = 0;
 
@@ -214,6 +252,7 @@ int dtb_parse_sized(uintptr_t dtb_base, size_t available, DtbInfo* info) {
             node->name = (const char*)structure + position;
             node->name_length = name_length;
             node->cpu_enabled = 1;
+            if (depth > 0) node->interrupt_parent = stack[depth - 1].interrupt_parent;
             node->is_psci = depth == 1 && node_name_matches(node, "psci");
             node->is_cpus = depth == 1 && string_equals(node->name, name_length, "cpus");
             node->is_cpu = depth == 2 && stack[depth - 1].is_cpus
@@ -231,6 +270,24 @@ int dtb_parse_sized(uintptr_t dtb_base, size_t available, DtbInfo* info) {
             if (depth == 0) return -1;
             NodeState* node = &stack[depth - 1];
             if (node->is_cpu && add_cpu(info, node) < 0) return -1;
+            // Deliberately support only untranslated root-bus resources here.
+            if (depth == 2 && node->is_gic_v3 && !node->resource_disabled
+                && root_address_cells == 2 && root_size_cells == 2) {
+                if (node->reg_length < 32 || info->gicd_size
+                    || (node->interrupt_cells != 3 && node->interrupt_cells != 4)) return -1;
+                info->gicd_base = (uintptr_t)be64(node->reg_data);
+                info->gicd_size = (size_t)be64(node->reg_data + 8);
+                info->gicr_base = (uintptr_t)be64(node->reg_data + 16);
+                info->gicr_size = (size_t)be64(node->reg_data + 24);
+                gic_interrupt_cells = node->interrupt_cells;
+                gic_phandle = node->phandle;
+            }
+            if (depth == 2 && node->is_arch_timer && !node->resource_disabled) {
+                if (timer_interrupts) return -1;
+                timer_interrupts = node->interrupts;
+                timer_interrupts_length = node->interrupts_length;
+                timer_parent = node->interrupt_parent;
+            }
             depth--;
             continue;
         }
@@ -253,6 +310,55 @@ int dtb_parse_sized(uintptr_t dtb_base, size_t available, DtbInfo* info) {
             const char* property_name = (const char*)strings + name_offset;
             const uint8_t* data = structure + position;
             NodeState* node = &stack[depth - 1];
+
+            if (depth == 1 && property_length == 4) {
+                if (string_equals(property_name, property_name_length, "#address-cells")) {
+                    root_address_cells = be32(data);
+                } else if (string_equals(property_name, property_name_length, "#size-cells")) {
+                    root_size_cells = be32(data);
+                }
+            }
+            if (string_equals(property_name, property_name_length, "compatible")) {
+                node->is_gic_v3 = string_list_contains(data, property_length, "arm,gic-v3");
+                node->is_arch_timer = string_list_contains(data, property_length, "arm,armv8-timer");
+            } else if (string_equals(property_name, property_name_length, "reg")) {
+                node->reg_data = data;
+                node->reg_length = property_length;
+            } else if (string_equals(property_name, property_name_length, "interrupts")) {
+                node->interrupts = data;
+                node->interrupts_length = property_length;
+            } else if (string_equals(property_name, property_name_length, "#interrupt-cells")
+                       && property_length == 4) {
+                node->interrupt_cells = be32(data);
+            } else if (string_equals(property_name, property_name_length, "phandle")
+                       && property_length == 4) {
+                node->phandle = be32(data);
+            } else if (string_equals(property_name, property_name_length, "interrupt-parent")
+                       && property_length == 4) {
+                node->interrupt_parent = be32(data);
+            } else if (string_equals(property_name, property_name_length, "status")) {
+                node->resource_disabled = !property_string_equals(data, property_length, "okay")
+                    && !property_string_equals(data, property_length, "ok");
+            }
+
+            // These are diagnostic labels, never authority for MMIO or allocation.
+            char* label = NULL;
+            size_t label_capacity = 0;
+            if (depth == 1 && string_equals(property_name, property_name_length, "model")) {
+                label = info->model;
+                label_capacity = sizeof(info->model);
+            } else if (depth == 1
+                       && string_equals(property_name, property_name_length, "compatible")) {
+                label = info->primary_compatible;
+                label_capacity = sizeof(info->primary_compatible);
+            } else if (depth == 2 && node_name_matches(node, "chosen")
+                       && string_equals(property_name, property_name_length, "stdout-path")) {
+                label = info->stdout_path;
+                label_capacity = sizeof(info->stdout_path);
+            }
+            if (label && copy_property_string(label, label_capacity, data, property_length) < 0) {
+                return -1;
+            }
 
             if (node->is_psci && string_equals(property_name, property_name_length, "method")) {
                 if (property_string_equals(data, property_length, "hvc")) {
@@ -340,6 +446,17 @@ int dtb_parse_sized(uintptr_t dtb_base, size_t available, DtbInfo* info) {
     }
 
     if (!saw_end || info->cpu_count == 0) return -1;
+    if (timer_interrupts && gic_interrupt_cells) {
+        uint32_t stride = gic_interrupt_cells * 4;
+        if (!gic_phandle || timer_parent != gic_phandle
+            || timer_interrupts_length < 2 * stride || timer_interrupts_length % stride) return -1;
+        // ARM architected timer binding: secure physical, non-secure physical, virtual, ...
+        const uint8_t* physical = timer_interrupts + stride;
+        if (be32(physical) != 1 || be32(physical + 4) > 15
+            || (be32(physical + 8) & 15U) != 4
+            || (gic_interrupt_cells == 4 && be32(physical + 12) != 0)) return -1;
+        info->timer_intid = be32(physical + 4) + 16;
+    }
     for (uint32_t i = 0; i < info->cpu_count; i++) {
         if (info->cpu_enable_method[i] == DTB_CPU_ENABLE_PSCI
             && info->psci_conduit == PSCI_CONDUIT_NONE) {

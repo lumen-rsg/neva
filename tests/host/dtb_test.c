@@ -13,6 +13,9 @@
 #define FDT_PROP       3U
 #define FDT_END        9U
 
+static uint32_t g_test_interrupt_cells = 4;
+static uint32_t g_test_timer_parent = 1;
+
 typedef struct {
     uint8_t data[TEST_BLOB_SIZE];
     size_t length;
@@ -63,7 +66,8 @@ static void append_string_property(Buffer* structure, uint32_t name_offset,
 
 static size_t build_dtb(uint8_t* blob, int duplicate_cpu, int include_psci_method) {
     static const char strings[] =
-        "method\0#address-cells\0reg\0enable-method\0device_type\0interrupts\0";
+        "method\0#address-cells\0reg\0enable-method\0device_type\0interrupts\0"
+        "model\0compatible\0stdout-path\0#size-cells\0#interrupt-cells\0phandle\0interrupt-parent\0";
     enum {
         NAME_METHOD = 0,
         NAME_ADDRESS_CELLS = 7,
@@ -71,14 +75,61 @@ static size_t build_dtb(uint8_t* blob, int duplicate_cpu, int include_psci_metho
         NAME_ENABLE_METHOD = 26,
         NAME_DEVICE_TYPE = 40,
         NAME_INTERRUPTS = 52,
+        NAME_MODEL = 63,
+        NAME_COMPATIBLE = 69,
+        NAME_STDOUT_PATH = 80,
+        NAME_SIZE_CELLS = 92,
+        NAME_INTERRUPT_CELLS = 104,
+        NAME_PHANDLE = 121,
+        NAME_INTERRUPT_PARENT = 129,
     };
 
     Buffer structure = {0};
     append_node(&structure, "");
+    append_string_property(&structure, NAME_MODEL, "Xunlong Orange Pi 5 Ultra");
+    const char compatible[] = "xunlong,orangepi-5-ultra\0rockchip,rk3588";
+    append_property(&structure, NAME_COMPATIBLE, compatible, sizeof(compatible));
+    uint8_t cells[4];
+    put_be32(cells, 2);
+    append_property(&structure, NAME_ADDRESS_CELLS, cells, 4);
+    append_property(&structure, NAME_SIZE_CELLS, cells, 4);
+    put_be32(cells, 1);
+    append_property(&structure, NAME_INTERRUPT_PARENT, cells, 4);
+    append_node(&structure, "chosen");
+    append_string_property(&structure, NAME_STDOUT_PATH, "serial2:1500000n8");
+    append_u32(&structure, FDT_END_NODE);
     append_node(&structure, "psci");
     if (include_psci_method) {
         append_string_property(&structure, NAME_METHOD, "hvc");
     }
+    append_u32(&structure, FDT_END_NODE);
+
+    // Timer before the controller and reg before compatible exercise order independence.
+    append_node(&structure, "timer");
+    append_string_property(&structure, NAME_COMPATIBLE, "arm,armv8-timer");
+    uint8_t timer_interrupts[32] = {0};
+    for (uint32_t i = 0; i < 2; i++) {
+        uint32_t offset = i * g_test_interrupt_cells * 4;
+        put_be32(timer_interrupts + offset, 1);
+        put_be32(timer_interrupts + offset + 4, 13 + i);
+        put_be32(timer_interrupts + offset + 8, 4);
+    }
+    append_property(&structure, NAME_INTERRUPTS, timer_interrupts, g_test_interrupt_cells * 8);
+    put_be32(cells, g_test_timer_parent);
+    append_property(&structure, NAME_INTERRUPT_PARENT, cells, 4);
+    append_u32(&structure, FDT_END_NODE);
+    append_node(&structure, "interrupt-controller@fe600000");
+    uint8_t gic_reg[32] = {0};
+    put_be32(gic_reg + 4, 0xFE600000);
+    put_be32(gic_reg + 12, 0x10000);
+    put_be32(gic_reg + 20, 0xFE680000);
+    put_be32(gic_reg + 28, 0x100000);
+    append_property(&structure, NAME_REG, gic_reg, sizeof(gic_reg));
+    append_string_property(&structure, NAME_COMPATIBLE, "arm,gic-v3");
+    put_be32(cells, g_test_interrupt_cells);
+    append_property(&structure, NAME_INTERRUPT_CELLS, cells, 4);
+    put_be32(cells, 1);
+    append_property(&structure, NAME_PHANDLE, cells, 4);
     append_u32(&structure, FDT_END_NODE);
 
     append_node(&structure, "virtio_mmio@a000000");
@@ -153,6 +204,10 @@ int main(void) {
                        "reported incorrect validated bounds or CPU count");
     failures += expect(info.psci_conduit == PSCI_CONDUIT_HVC,
                        "did not parse the PSCI conduit");
+    failures += expect(strcmp(info.model, "Xunlong Orange Pi 5 Ultra") == 0
+                       && strcmp(info.primary_compatible, "xunlong,orangepi-5-ultra") == 0
+                       && strcmp(info.stdout_path, "serial2:1500000n8") == 0,
+                       "did not preserve root identity, first compatible and chosen stdout");
     failures += expect(info.cpu_mpidr[3] == 3
                        && info.cpu_enable_method[3] == DTB_CPU_ENABLE_PSCI,
                        "did not preserve CPU affinity and enable method");
@@ -160,6 +215,25 @@ int main(void) {
                        && info.virtio_mmio_count == 1
                        && info.virtio_spi_base == 48U,
                        "did not decode the GIC SPI number cell");
+    failures += expect(info.gicd_base == 0xFE600000 && info.gicd_size == 0x10000
+                       && info.gicr_base == 0xFE680000 && info.gicr_size == 0x100000
+                       && info.timer_intid == 30, "did not decode root GICv3 and four-cell timer PPI");
+
+    // The first root property is model; do not scan past its declared bounds.
+    uint32_t structure_offset = 56;
+    blob[structure_offset + 20 + sizeof("Xunlong Orange Pi 5 Ultra") - 1] = 'x';
+    failures += expect(dtb_parse_sized((uintptr_t)blob, total, &info) < 0,
+                       "accepted an unterminated model property");
+    g_test_interrupt_cells = 3;
+    total = build_dtb(blob, 0, 1);
+    failures += expect(dtb_parse_sized((uintptr_t)blob, total, &info) == 0
+                       && info.timer_intid == 30, "rejected three-cell timer PPI");
+    g_test_timer_parent = 2;
+    total = build_dtb(blob, 0, 1);
+    failures += expect(dtb_parse_sized((uintptr_t)blob, total, &info) < 0,
+                       "accepted timer attached to a different controller");
+    g_test_timer_parent = 1;
+    g_test_interrupt_cells = 4;
 
     build_dtb(blob, 1, 1);
     failures += expect(dtb_parse((uintptr_t)blob, &info) < 0,

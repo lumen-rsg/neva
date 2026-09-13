@@ -1,0 +1,28 @@
+Log of Meson test suite run on 2026-09-13T22:42:57.508187
+
+[Inherited host environment omitted]
+
+==================================== 1/2 =====================================
+test:         neva-microkernel:boot-mmu-tables
+start time:   18:42:57
+duration:     0.00s
+result:       exit status 0
+command:      MALLOC_PERTURB_=207 MESON_TEST_ITERATION=1 ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /home/cv2/CLionProjects/neva-microkernel/build-rk3588/platforms/diagnostic/boot_mmu_test
+----------------------------------- stdout -----------------------------------
+boot_mmu_test: PASS (permissions, overlap, guards, bounds, exhaustion)
+==============================================================================
+
+==================================== 2/2 =====================================
+test:         neva-microkernel:arm64-diagnostic-image
+start time:   18:42:57
+duration:     0.04s
+result:       exit status 0
+command:      MESON_TEST_ITERATION=1 ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MALLOC_PERTURB_=161 MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 /usr/bin/python3 /home/cv2/CLionProjects/neva-microkernel/build-rk3588/../platforms/diagnostic/../../tools/check_diagnostic_image.py platforms/diagnostic/neva-Image --elf platforms/diagnostic/neva-diagnostic.elf
+----------------------------------- stdout -----------------------------------
+ARM64 Image: PASS (20496 file bytes, 258048 reserved bytes)
+PC-relative executable/data relocations: PASS (347)
+==============================================================================
+
+
+Ok:                2   
+Fail:              0   

@@ -1,0 +1,92 @@
+{
+  "recorded_at_utc": "2026-09-13T18:28:17.550937+00:00",
+  "scope": "One physical RAM-loaded diagnostic boot; no full-kernel or Silt acceptance",
+  "board": "Xunlong Orange Pi 5 Ultra",
+  "soc": "RK3588",
+  "firmware_banner": "U-Boot 2026.07 (Apr 02 2024 - 10:58:58 +0000)",
+  "serial": {
+    "device": "/dev/ttyUSB0",
+    "baud": 1500000,
+    "mode": "8N1",
+    "flow_control": false
+  },
+  "artifact": {
+    "path": "build-rk3588/qualified/f5123bc4e80ab3718e170f64416bcb45dae57c0e5bea77cf2b799a242ca4321f/neva-Image",
+    "sha256": "f5123bc4e80ab3718e170f64416bcb45dae57c0e5bea77cf2b799a242ca4321f",
+    "bytes": 16392,
+    "crc32": "5fbb24c5",
+    "header_reserved_bytes": 98320,
+    "physical_load_address": "0x02000000",
+    "board_crc32_matched": true
+  },
+  "physical_results": {
+    "entry_el": 2,
+    "current_el": 1,
+    "midr": "0x412fd050",
+    "mpidr": "0x81000000",
+    "counter_frequency_hz": 24000000,
+    "counter_progress": true,
+    "dtb_cpus_enumerated": 8,
+    "secondary_cpus_started": 0,
+    "model_and_stdout_path": true,
+    "help_command": true,
+    "byte_echo": true,
+    "final_state": "Interactive polling diagnostic; serial port released"
+  },
+  "tests": {
+    "host": "38/38 passed",
+    "full_qemu_smp1": "94/94 passed: python3 tools/test_runner.py build-meson --skip-build",
+    "diagnostic_qemu": [
+      "EL1 entry",
+      "EL2 -> EL1",
+      "relocated image at 0x42000000",
+      "absent DTB diagnostic",
+      "UART RX and counter",
+      "BRK fatal vector"
+    ],
+    "artifact": "ARM64 header/footprint and 180 movable relocations checked",
+    "menu": "Curses PTY: changed board and applied configuration; non-interactive configuration passed",
+    "negative_checks": [
+      "truncated Image",
+      "wrong magic",
+      "undersized footprint",
+      "wrong flags",
+      "unsupported RK3588 kernel profile",
+      "unterminated DTB model"
+    ]
+  },
+  "not_tested": [
+    "physical cold boot of this artifact",
+    "physical exception test",
+    "EL1 MMU on RK3588",
+    "GIC and timer interrupts on RK3588",
+    "PSCI CPU_ON and SMP",
+    "EL0 services",
+    "storage, display, network, USB and Silt"
+  ],
+  "logs": {
+    "full-qemu-smp1.log": "28256f03491673c55d97929b49b95c71387dd25245ce44f13b79b7e4f0d0a006",
+    "hardware-boot.log": "79e6e2b170ac96560d750446c2ce66fd59e5ac4f620437295fc8b60b07d5a392",
+    "host-tests.log": "efbc009845237740f0551cae7cc9c47cbefa65cad3bb6c9fead53c3f37339619",
+    "image-tests.log": "25a7712a363da48d04e98bf812471144de4b083113d61bfd02824aeeb57cd6af",
+    "qemu-el1.log": "318d3f854fcdc2b9b25c969289d63cdcd7921aad7a5d7420be7ed7b942db827d",
+    "qemu-el2.log": "a5170a2487027f2607fed500dedbf6f34ab107e827f167efb3d600ae7787411b",
+    "qemu-relocated.log": "4053621e89f0755618f932c4acde1e8153f741d341aeba9928d4bb046b6a7b01",
+    "transfer-check.log": "c55d9673f793a203be8a1747eb47239e99c252ae2801a4ec0414f17d589eb450",
+    "uboot-fdt.log": "632e5f3b790899c52a6f91c0ff52b6de727298c21a12b18b11278b0c9937090e",
+    "uboot-probe.log": "7c1a2bc72711a313fbd8cdc0fb56b0ed4d0ad951508f2a34fd315454c7fdca41"
+  },
+  "source_base_commit": "28831dc7c1265baf0a16099a6c48e02c475f981b",
+  "source_files_sha256": {
+    "boot/diagnostic.S": "905db1037709b5704ef084ab83798f069c73da3c17fe029c7edba30602fdaa08",
+    "core/bringup.c": "aaa09e76478db45971ce56b36c9df21e1b4677769051fd969a4ad8f818c196e5",
+    "core/dtb.c": "b1bd22c5426a52d43b54cdb54b68f20849cd5e4331f3540257d73cf5447b7e00",
+    "core/lib.c": "db9fb8e33419dbe35639e8f9a167103897c3a93e50543e1e2a22d2bf7e5b1686",
+    "ports/dtb.h": "fbbbae1d1d3db9457b11faa61f08fb805342c5a2f380210b2531a94554767425",
+    "ports/early_console.h": "5b179de00569d0a16a2a503ed42c32bb0dded88b5544a7f4182c5206aab00330",
+    "adapters/early_dw_apb_uart.c": "6d18945cd769a455fc6ce5bb6e6050a1139dc24bb27c63d23bf71aca8e555ebd",
+    "platforms/diagnostic/meson.build": "64cbff68d911f9c7a3dcc9be9b45da7840d11af905699dcac44793f31e3b2d81",
+    "platforms/diagnostic/linker.ld": "d31ac1fd97f258aa67fcb915b70c29b235b7af20ed5fbea95aa38efb017c26f5",
+    "tools/check_diagnostic_image.py": "44d29b8e69e9add3c19dcf275f397d33f3a5f388c629897a7e060f8ebaacbd1a"
+  }
+}

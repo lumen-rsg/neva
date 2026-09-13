@@ -50,6 +50,18 @@ kernel_link_args = [
     '-T' + source_root / 'linker.ld',
 ]
 
+boot_profile = get_option('boot_profile')
+if boot_profile == 'auto'
+    boot_profile = get_option('platform') == 'qemu-virt' ? 'kernel' : 'diagnostic'
+endif
+if get_option('platform') != 'qemu-virt' and boot_profile == 'kernel'
+    error('RK3588 currently supports boot_profile=diagnostic only; see docs/boards/orangepi-5-ultra.md')
+endif
+if boot_profile == 'diagnostic'
+    subdir('platforms/diagnostic')
+    subdir_done()
+endif
+
 kernel_include_dirs = [
     include_directories('ports', 'core', 'adapters', 'apps'),
     include_directories('services/initd/include'),
