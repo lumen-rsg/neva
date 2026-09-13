@@ -369,9 +369,9 @@ static void device_irq_handler(uint32_t intid, void* context) {
         event = irq->event
             ? (NevaEvent*)object_acquire(&irq->event->base) : NULL;
     }
+    if (mask) gic_disable_spi(intid);
     spinlock_release(&irq->lock);
     spinlock_irq_restore(irq_state);
-    if (mask) gic_disable_spi(intid);
     if (event) {
         (void)event_signal(event, 1);
         object_release(&event->base);
@@ -383,7 +383,6 @@ void device_resource_domain_stopped(NevaObject* domain) {
     for (uint32_t i = 0; i < g_catalog.device_count; i++) {
         NevaDeviceObject* device = g_catalog.devices[i];
         NevaIrqObject* irq = device->irq;
-        int retired = 0;
         uint64_t device_state = spinlock_acquire_irqsave(&device->lock);
         spinlock_acquire(&irq->lock);
         // A replacement bind drains the prior deferred pair before it can own
@@ -412,12 +411,11 @@ void device_resource_domain_stopped(NevaObject* domain) {
             irq->generation++;
             if (irq->generation == 0) irq->generation++;
             irq->reset_generation = device->reset_generation;
-            retired = 1;
+            gic_disable_spi(irq->intid);
         }
         spinlock_release(&irq->lock);
         spinlock_release(&device->lock);
         spinlock_irq_restore(device_state);
-        if (retired) gic_disable_spi(irq->intid);
     }
 }
 
@@ -506,13 +504,15 @@ static uint64_t irq_rpc(NevaObject* object, const NevaMessage* message) {
         irq->generation++;
         if (irq->generation == 0) irq->generation++;
         uint32_t generation = irq->generation;
+        // Publish hardware and ownership together; an old disable must never
+        // run after a replacement provider has completed its new bind.
+        gic_enable_spi(irq->intid, 0xA0);
         spinlock_release(&irq->lock);
         spinlock_irq_restore(irq_state);
         if (retired_event) object_release(&retired_event->base);
         object_release(retired_domain);
         if (old_event) object_release(&old_event->base);
         object_release(old_domain);
-        gic_enable_spi(irq->intid, 0xA0);
         return generation;
     }
     if (message->method == IRQ_RPC_UNBIND
@@ -555,11 +555,10 @@ static uint64_t irq_rpc(NevaObject* object, const NevaMessage* message) {
             }
             irq->masked = message->method == IRQ_RPC_MASK;
         }
-        int masked = irq->masked;
+        if (irq->masked) gic_disable_spi(irq->intid);
+        else gic_unmask_spi(irq->intid);
         spinlock_release(&irq->lock);
         spinlock_irq_restore(irq_state);
-        if (masked) gic_disable_spi(irq->intid);
-        else gic_enable_spi(irq->intid, 0xA0);
         if (old_event) object_release(&old_event->base);
         object_release(old_domain);
         return NEVA_STATUS_OK;
@@ -578,11 +577,13 @@ static uint64_t irq_rpc(NevaObject* object, const NevaMessage* message) {
             && irq->bound && irq->masked
             && irq->owner_domain
                    == (NevaObject*)message->caller->service_domain;
-        if (valid) irq->masked = 0;
+        if (valid) {
+            irq->masked = 0;
+            gic_unmask_spi(irq->intid);
+        }
         spinlock_release(&irq->lock);
         spinlock_irq_restore(irq_state);
         if (!valid) return NEVA_STATUS_STALE;
-        gic_enable_spi(irq->intid, 0xA0);
         return NEVA_STATUS_OK;
     }
     return NEVA_STATUS_NOT_SUPPORTED;
@@ -941,9 +942,9 @@ static NevaStatus retire_device(NevaDeviceObject* device,
         irq->generation++;
         if (irq->generation == 0) irq->generation++;
         irq->reset_generation = generation;
+        gic_disable_spi(irq->intid);
         spinlock_release(&irq->lock);
         spinlock_irq_restore(irq_state);
-        gic_disable_spi(irq->intid);
     }
     if (old_event) object_release(&old_event->base);
     object_release(old_domain);

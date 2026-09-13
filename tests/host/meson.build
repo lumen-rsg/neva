@@ -417,3 +417,14 @@ byte_stream_test = executable(
     install: false,
 )
 test('byte-stream', byte_stream_test, suite: 'host')
+
+gic_distributor_test = executable(
+    'gic_distributor_test',
+    files('gic_distributor_test.c'),
+    native: true,
+    c_args: host_test_args + ['-UNDEBUG'],
+    include_directories: host_include_dirs,
+    dependencies: thread_dependency,
+    install: false,
+)
+test('gic-distributor', gic_distributor_test, suite: 'host')

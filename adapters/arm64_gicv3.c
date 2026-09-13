@@ -8,6 +8,7 @@
 #include "gic.h"
 #include "cpulocal.h"
 #include "dtb.h"
+#include "spinlock.h"
 #include <stdint.h>
 
 // QEMU virt GICv3 memory map
@@ -24,6 +25,10 @@
 #define GICD_ITARGETSR(n)  ((volatile uint32_t*)(GICD_BASE + 0x0800 + ((n) / 4) * 4))
 #define GICD_IROUTER(n)    ((volatile uint64_t*)(GICD_BASE + 0x6000 + (uint64_t)(n) * 8))
 #define GICD_ICFGR(n)      ((volatile uint32_t*)(GICD_BASE + 0x0C00 + (n) * 4))
+
+// Different SPIs share group/configuration words. All read-modify-write
+// programming must be serialized across independent EL0 device providers.
+static SpinLock g_distributor_lock;
 
 // Non-secure physical timer PPI
 #define TIMER_PPI_ID    30
@@ -115,6 +120,7 @@ void gic_end_of_interrupt(uint32_t intid) {
 }
 
 void gic_enable_spi(uint32_t spi_id, uint8_t priority) {
+    uint64_t flags = spinlock_acquire_irqsave(&g_distributor_lock);
     uint32_t reg_idx = spi_id / 32;
     uint32_t bit = spi_id % 32;
 
@@ -150,6 +156,15 @@ void gic_enable_spi(uint32_t spi_id, uint8_t priority) {
 
     // Enable
     *GICD_ISENABLER(reg_idx) = (1U << bit);
+    __asm__ volatile("dsb sy" ::: "memory");
+    spinlock_release(&g_distributor_lock);
+    spinlock_irq_restore(flags);
+}
+
+void gic_unmask_spi(uint32_t spi_id) {
+    // Rearm an already configured interrupt without clearing an edge that
+    // arrived while masked, or rewriting another provider's shared fields.
+    *GICD_ISENABLER(spi_id / 32U) = 1U << (spi_id % 32U);
     __asm__ volatile("dsb sy" ::: "memory");
 }
 

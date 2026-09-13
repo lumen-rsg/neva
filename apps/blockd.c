@@ -392,6 +392,11 @@ static int submit(BlockDevice* device, uint32_t type, uint64_t sector,
                         return -1;
                     }
                 } else {
+                    neva_print("D4_BLOCK_IRQ: wait="); neva_print_int(wait);
+                    neva_print(" sector="); neva_print_int(sector);
+                    neva_print(" observed="); neva_print_int(device->irq_observed_count);
+                    neva_print(" status="); neva_print_int(reg_read(device, VIRTIO_MMIO_INTERRUPT_STATUS));
+                    neva_putc('\n');
                     return -1;
                 }
             } else {

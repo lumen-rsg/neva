@@ -286,6 +286,12 @@ static int block_transfer(FsdState* state, uint8_t opcode, uint64_t sector,
             state->ring->completion_consumer++;
             return 0;
         }
+        neva_print("D4_BLOCK_READ: status="); neva_print_int(result.status);
+        neva_print(" descriptor="); neva_print_int(descriptors[index].status);
+        neva_print(" bytes="); neva_print_int(descriptors[index].transferred_bytes);
+        neva_print(" expected="); neva_print_int(length);
+        neva_print(" sector="); neva_print_int(sector);
+        neva_print(" volume="); neva_print_int(state->volume_id); neva_putc('\n');
         if (attempt != 0
             || (result.status != NEVA_STATUS_STALE
                 && result.status != NEVA_STATUS_PEER_RESTARTED
