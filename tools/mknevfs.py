@@ -138,7 +138,8 @@ def main():
         print(
             f"Usage: {sys.argv[0]} <output.img> <size_mb> "
             "[--populate <dir>] [--bin-dir <dir> --apps <list>] "
-            "[--extra-app <name> <path>] [--init-manifest <path>]"
+            "[--extra-app <name> <path>] [--init-manifest <path>] "
+            "[--hardlink <source> <destination>] [--executable-path <path>]"
         )
         sys.exit(1)
 
@@ -148,6 +149,8 @@ def main():
     bin_dir = None
     apps_list = []
     extra_apps = []
+    hardlinks = []
+    executable_paths = set()
     init_manifest_path = None
 
     if '--populate' in sys.argv:
@@ -170,6 +173,19 @@ def main():
             if idx + 2 >= len(sys.argv):
                 raise ValueError('--extra-app requires a name and path')
             extra_apps.append((sys.argv[idx + 1], sys.argv[idx + 2]))
+
+    for idx, argument in enumerate(sys.argv):
+        if argument == '--hardlink':
+            if idx + 2 >= len(sys.argv):
+                raise ValueError('--hardlink requires a source and destination')
+            hardlinks.append((sys.argv[idx + 1], sys.argv[idx + 2]))
+        elif argument == '--executable-path':
+            if idx + 1 >= len(sys.argv):
+                raise ValueError('--executable-path requires a staged path')
+            executable_paths.add(sys.argv[idx + 1])
+    for path in [p for pair in hardlinks for p in pair] + sorted(executable_paths):
+        if not path or path.startswith('/') or any(p in ('', '.', '..') for p in path.split('/')):
+            raise ValueError('image paths must be canonical relative paths')
 
     if '--init-manifest' in sys.argv:
         idx = sys.argv.index('--init-manifest')
@@ -287,8 +303,8 @@ def main():
     dotdot = pack_dir_entry(NEVFS_ROOT_INO, '..', 2)
     dotdot_rec_len = NEVFS_BLOCK_SIZE - len(dot)  # ".." spans rest of block
     struct.pack_into('<H', dotdot, 4, dotdot_rec_len)
-    root_dir_block[len(dot):len(dot)+len(dotdot)] = dotdot[:8]  # Only header part
-    # Actually let's just write it cleanly
+    # Use an equal-length slice: assigning an eight-byte header into the full
+    # twelve-byte entry would shrink the directory block and the image by four.
     dotdot2 = bytearray(8)
     struct.pack_into('<I', dotdot2, 0, NEVFS_ROOT_INO)
     struct.pack_into('<H', dotdot2, 4, dotdot_rec_len)
@@ -653,6 +669,8 @@ def main():
 
         return current_ino
 
+    file_inode_cache = {}
+
     def write_path(path, data, mode=0o644, uid=0, gid=0):
         """Write a file at an arbitrary path, creating parent directories as needed."""
         # Split into parent path and filename
@@ -662,7 +680,9 @@ def main():
         else:
             parent_ino = NEVFS_ROOT_INO
             fname = path
-        return write_file_to_fs(fname, data, parent_ino, mode=mode, uid=uid, gid=gid)
+        inode = write_file_to_fs(fname, data, parent_ino, mode=mode, uid=uid, gid=gid)
+        file_inode_cache[path] = inode
+        return inode
 
     # --- Pre-seed default config files ---
     passwd_content = (
@@ -824,8 +844,25 @@ def main():
                 else:
                     full_name = fname
 
-                write_path(full_name, data)
+                write_path(full_name, data, mode=0o755 if full_name in executable_paths else 0o644)
 
+    if executable_paths - file_inode_cache.keys():
+        raise ValueError('executable path missing from image')
+    for source, destination in hardlinks:
+        if source not in file_inode_cache or destination in file_inode_cache or destination in dir_inode_cache:
+            raise ValueError('hardlink requires an existing file and an unused destination')
+        ino = file_inode_cache[source]
+        parent, _, name = destination.rpartition('/')
+        add_dir_entry(ensure_dir(parent) if parent else NEVFS_ROOT_INO, ino, name, 1)
+        group = (ino - 1) // NEVFS_INODES_PER_GROUP
+        index = (ino - 1) % NEVFS_INODES_PER_GROUP
+        offset = groups[group]['inode_table'] * NEVFS_BLOCK_SIZE + index * NEVFS_INODE_SIZE
+        links = struct.unpack_from('<H', img, offset + 34)[0]
+        struct.pack_into('<H', img, offset + 34, links + 1)
+        file_inode_cache[destination] = ino
+
+    # Slice assignments must never change the declared block-device size.
+    assert len(img) == size_mb * 1024 * 1024
     # Write image
     with open(output_path, 'wb') as f:
         f.write(img)

@@ -207,6 +207,9 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
         return INIT_STATUS_BACKEND;
     }
     context->job_control = (uint32_t)job_control;
+    int64_t ready = sys_event_create(0, 1);
+    if (ready <= 0 || ready > UINT32_MAX) return INIT_STATUS_BACKEND;
+    context->boot_ready = (uint32_t)ready;
     int credential_required = 0;
     for (uint16_t index = 0; index < manifest->capability_count; index++) {
         if (init_manifest_string_equals(
@@ -709,6 +712,9 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
         goto fail;
     }
     if (is_sessiond) {
+        if (append_binding(blob, &binding_count, &name_cursor, context->boot_ready,
+                HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER,
+                NEVA_SPAWN_TRANSFER_COPY, "boot.ready", 10) != INIT_STATUS_OK) goto fail;
         static const char shell_name[] = "shell";
         int64_t opened = (int64_t)sys_rpc(
             context->bundle, BOOT_BUNDLE_RPC_OPEN_EXECUTABLE,

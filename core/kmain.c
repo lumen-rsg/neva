@@ -316,7 +316,7 @@ static int process_setup_user_address_space_internal(
             starts[actual_argc] = offset;
             if (nul_separated) {
                 while (offset < argv_len && argv_buf[offset] != 0) offset++;
-                if (offset == argv_len || offset == starts[actual_argc]) return -1;
+                if (offset == argv_len) return -1;
             } else {
                 while (offset < argv_len && argv_buf[offset] != ' ') offset++;
             }

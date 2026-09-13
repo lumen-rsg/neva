@@ -456,12 +456,72 @@ static int shell_exec(uint32_t root, const char* name,
     return result;
 }
 
+// The image may select a session program. This is read-only EL0 policy;
+// failure returns to the already running recovery shell without respawning it.
+static void shell_start_session(uint32_t root, uint32_t group, ShellJob jobs[SHELL_JOB_MAX]) {
+    uint32_t file = shell_resolve(root, "/boot/session", 0,
+        HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ);
+    if (!file) return;
+    char command[128] = { 0 };
+    NevaRemoteFileInfoV1 info;
+    NevaServiceResult query = sys_service_call(file, REMOTE_FILE_RPC_QUERY,
+        (uintptr_t)&info, 0, 0, sizeof(info), NEVA_DEADLINE_INFINITE);
+    uint32_t shm = 0, transfer = 0;
+    void* mapping = (void*)-1;
+    int valid = query.status == NEVA_STATUS_OK && info.magic == NEVA_FILE_INFO_MAGIC
+        && info.version == NEVA_FILESYSTEM_ABI_VERSION && info.size == sizeof(info)
+        && info.uid == 0 && !(info.mode & 022U)
+        && info.byte_size > 0 && info.byte_size < sizeof(command);
+    if (valid) {
+        shm = sys_shm_create(4096);
+        mapping = shm ? sys_shm_map(shm) : (void*)-1;
+        transfer = mapping != (void*)-1 ? sys_handle_dup(shm,
+            HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER) : 0;
+        NevaFileIoV1 request = {
+            .magic = NEVA_FILE_IO_MAGIC, .version = NEVA_FILESYSTEM_ABI_VERSION,
+            .size = sizeof(request), .data_region_handle = transfer,
+            .data_length = (uint32_t)info.byte_size,
+            .expected_change_generation = info.change_generation,
+            .absolute_deadline_ns = NEVA_DEADLINE_INFINITE,
+        };
+        valid = transfer && sys_service_call(file, REMOTE_FILE_RPC_READ_AT,
+            (uintptr_t)&request, 0, transfer, sizeof(request), NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_OK;
+        if (valid) memcpy(command, mapping, (size_t)info.byte_size);
+    }
+    if (transfer) (void)sys_handle_close(transfer);
+    if (mapping != (void*)-1) (void)sys_shm_unmap(shm);
+    else if (shm) (void)sys_handle_close(shm);
+    (void)sys_handle_close(file);
+    if (valid) {
+        for (size_t i = 0; i < info.byte_size; i++) {
+            if (command[i] == '\n' && i == info.byte_size - 1U) command[i] = 0;
+            else if (!command[i] || command[i] == '\n' || command[i] == '\r') valid = 0;
+        }
+    }
+    char* arguments[SHELL_ARGUMENT_MAX];
+    int count = valid ? shell_split_arguments(command, arguments, SHELL_ARGUMENT_MAX) : -1;
+    char bytes[SHELL_ARGUMENT_BYTES_MAX];
+    size_t length = 0;
+    for (int i = 0; i < count; i++) {
+        size_t part = strlen(arguments[i]) + 1U;
+        if (part > sizeof(bytes) - length) { count = -1; break; }
+        memcpy(bytes + length, arguments[i], part);
+        length += part;
+    }
+    if (count <= 0 || shell_exec(root, arguments[0], bytes, length,
+            (uint16_t)count, 0, group, jobs) != 0) {
+        neva_println("nsh: session startup failed; recovery console available");
+    } else {
+        neva_println("nsh: session ended; recovery console available");
+    }
+}
+
 static int shell_test_fork_exec(void) {
     NevaStartupHandleV1 self_record;
     NevaStartupHandleV1 executable_record;
     NevaProcessJobInfoV1 self_info;
     NevaProcessJobInfoV1 child_before;
-    NevaProcessJobInfoV1 child_after;
+    NevaProcessJobInfoV1 child_after = { 0 };
     if (neva_startup_find("process", &self_record) != NEVA_STATUS_OK) return -1;
     if (neva_startup_find("self.exec", &executable_record) != NEVA_STATUS_OK) {
         return -1;
@@ -481,10 +541,10 @@ static int shell_test_fork_exec(void) {
     if (fork_result.child_pid < 0 || !fork_result.child_process_handle) {
         return -1;
     }
-    int inherited = (NevaStatus)(int64_t)sys_rpc(
-            fork_result.child_process_handle, PROCESS_RPC_QUERY_JOB_CONTROL,
-            (uint64_t)(uintptr_t)&child_before, sizeof(child_before))
-            == NEVA_STATUS_OK
+    NevaStatus before_query = (NevaStatus)(int64_t)sys_rpc(
+        fork_result.child_process_handle, PROCESS_RPC_QUERY_JOB_CONTROL,
+        (uint64_t)(uintptr_t)&child_before, sizeof(child_before));
+    int inherited = before_query == NEVA_STATUS_OK
         && child_before.job_control_id == self_info.job_control_id
         && child_before.session_id == self_info.session_id
         && child_before.process_group_id == self_info.process_group_id
@@ -507,10 +567,23 @@ static int shell_test_fork_exec(void) {
         && child_after.process_group_generation
                == child_before.process_group_generation;
     if (!preserved) {
+        if (before_query != NEVA_STATUS_OK) memset(&child_before, 0, sizeof(child_before));
         neva_print("C7_FORK_EXEC_DETAIL: wait=");
         neva_print_int((uint64_t)(int64_t)waited.status);
         neva_print(" exit=");
         neva_print_int((uint64_t)(int64_t)waited.exit_status);
+        neva_print(" query="); neva_print_int((uint64_t)(int64_t)before_query);
+        neva_print(" inherited="); neva_print_int(inherited);
+        neva_print(" state="); neva_print_int(child_after.state);
+        neva_print(" job="); neva_print_int(self_info.job_control_id);
+        neva_putc('/'); neva_print_int(child_before.job_control_id);
+        neva_putc('/'); neva_print_int(child_after.job_control_id);
+        neva_print(" sid="); neva_print_int(self_info.session_id);
+        neva_putc('/'); neva_print_int(child_before.session_id);
+        neva_putc('/'); neva_print_int(child_after.session_id);
+        neva_print(" pgid="); neva_print_int(self_info.process_group_id);
+        neva_putc('/'); neva_print_int(child_before.process_group_id);
+        neva_putc('/'); neva_print_int(child_after.process_group_id);
         neva_println("");
     }
     (void)sys_handle_close(fork_result.child_process_handle);
@@ -534,22 +607,26 @@ void main(int argc, char* argv[]) {
         ? root_record.handle : NEVA_INVALID_HANDLE;
     uint32_t system = neva_startup_find("system", &system_record)
             == NEVA_STATUS_OK ? system_record.handle : NEVA_INVALID_HANDLE;
-    if (shell_check_user_catalog() < 0) {
-        neva_println("B8_USER_CATALOG: FAIL");
-        sys_exit(1);
+    // These assertions describe the initial session leader and BootBundle
+    // executable. An installed nsh is an ordinary child with a pager image.
+    if (argc == 0) {
+        if (shell_check_user_catalog() < 0) {
+            neva_println("B8_USER_CATALOG: FAIL");
+            sys_exit(1);
+        }
+        if (shell_check_session_manager() < 0) {
+            neva_println("C7_LIBSILT_MANAGER: FAIL");
+            sys_exit(1);
+        }
+        neva_println("C7_LIBSILT_MANAGER: scoped POSIX subset PASS");
+        int fork_exec_status = shell_test_fork_exec();
+        if (fork_exec_status < 0) {
+            neva_println("C7_FORK_EXEC: FAIL");
+            sys_exit(1);
+        }
+        neva_println("C7_FORK_EXEC: inherited/preserved membership PASS");
+        neva_println("B8_USER_CATALOG: own-only lookup/no manager authority PASS");
     }
-    if (shell_check_session_manager() < 0) {
-        neva_println("C7_LIBSILT_MANAGER: FAIL");
-        sys_exit(1);
-    }
-    neva_println("C7_LIBSILT_MANAGER: scoped POSIX subset PASS");
-    int fork_exec_status = shell_test_fork_exec();
-    if (fork_exec_status < 0) {
-        neva_println("C7_FORK_EXEC: FAIL");
-        sys_exit(1);
-    }
-    neva_println("C7_FORK_EXEC: inherited/preserved membership PASS");
-    neva_println("B8_USER_CATALOG: own-only lookup/no manager authority PASS");
     uint32_t shell_group = shell_own_group();
     uint32_t shell_tty = neva_tty_handle();
     if (!shell_group || !shell_tty
@@ -575,6 +652,21 @@ void main(int argc, char* argv[]) {
     (void)sys_handle_close(passwd);
     neva_println("B8_SESSION_FILESYSTEM: passwd visible/shadow denied PASS");
 
+    ShellJob jobs[SHELL_JOB_MAX] = { 0 };
+    if (argc == 0) {
+        NevaStartupHandleV1 ready;
+        if (neva_startup_find("boot.ready", &ready) == NEVA_STATUS_OK) {
+            NevaStatus status;
+            do {
+                status = sys_event_wait(ready.handle, NEVA_DEADLINE_INFINITE, 0);
+            } while (status == NEVA_STATUS_INTERRUPTED);
+            // The readiness capability is bootstrap-only, not application state.
+            (void)sys_handle_close(ready.handle);
+            if (status == NEVA_STATUS_OK) shell_start_session(root, shell_group, jobs);
+            else neva_println("nsh: boot readiness failed; recovery console available");
+        }
+    }
+
     neva_print("\n======================\n");
     neva_print("d8b   db .d8888. db   db\n");
     neva_print("888o  88 88'  YP 88   88\n");
@@ -588,7 +680,6 @@ void main(int argc, char* argv[]) {
     neva_println("======================");
 
     char buffer[128];
-    ShellJob jobs[SHELL_JOB_MAX] = { 0 };
     int last_status = 0;
     while (1) {
         shell_jobs_reap(jobs);

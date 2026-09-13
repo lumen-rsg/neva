@@ -42,6 +42,7 @@ typedef struct {
     uint64_t size;
     uint32_t mode;
     uint32_t generation;
+    uint32_t disk_inode;
 } FsdNode;
 
 typedef struct {
@@ -759,6 +760,7 @@ static int nevfs_node_from_inode(FsdState* state, uint32_t inode_table,
              (uint64_t)read_le32(inode + 44) * 8U,
              read_le32(inode + 4), mode & 0777U);
     state->nodes[index].generation = read_le32(inode + 100);
+    state->nodes[index].disk_inode = inode_number;
     return 0;
 }
 
@@ -1196,9 +1198,24 @@ static uint32_t directory_method_mask(const FsdState* state,
     return methods;
 }
 
+// Directory entries retain their names; regular-file capabilities and pager
+// bindings use the first node for the same NevFS inode. Hard links must not
+// consume separate executable bindings or report different file identities.
+static uint32_t node_identity(const FsdState* state, uint32_t node) {
+    uint32_t inode = state->nodes[node].disk_inode;
+    if (state->kind != FSD_NEVFS || !inode
+        || state->nodes[node].kind != NEVA_FS_KIND_FILE) return node;
+    for (uint32_t index = 1; index < node; index++) {
+        if (state->nodes[index].active && state->nodes[index].kind == NEVA_FS_KIND_FILE
+            && state->nodes[index].disk_inode == inode) return index;
+    }
+    return node;
+}
+
 static uint32_t mint_node(FsdState* state, uint32_t port, uint32_t node,
                           uint32_t requested_rights) {
     if (node >= FSD_NODE_MAX || !state->nodes[node].active) return 0;
+    node = node_identity(state, node);
     if (state->nodes[node].kind == NEVA_FS_KIND_DIRECTORY) {
         return mint_object(
             port, NEVA_OBJECT_TYPE_DIRECTORY, NEVA_DIRECTORY_INTERFACE_ID,
@@ -1278,7 +1295,7 @@ static NevaStatus serve_enumerate(FsdState* state, uint32_t parent,
             .object_id = state->provider_id
                 + (state->nodes[node].kind == NEVA_FS_KIND_DIRECTORY
                        ? FSD_DIRECTORY_OBJECT_OFFSET : FSD_FILE_OBJECT_OFFSET)
-                + node,
+                + node_identity(state, node),
             .object_generation = state->nodes[node].generation,
             .kind = state->nodes[node].kind,
             .name_length = (uint16_t)name_length,

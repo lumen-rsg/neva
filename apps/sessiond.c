@@ -131,7 +131,7 @@ static int append_binding(uint8_t* blob, uint16_t index, uint32_t source,
 static int64_t spawn_shell(uint32_t factory, uint32_t executable,
                            uint32_t domain, uint32_t console,
                            uint32_t system, uint32_t root,
-                           uint32_t catalog, uint32_t tty) {
+                           uint32_t catalog, uint32_t tty, uint32_t ready) {
     uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES] = { 0 };
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
     *spec = (NevaSpawnSpecV1){
@@ -142,7 +142,7 @@ static int64_t spawn_shell(uint32_t factory, uint32_t executable,
         .domain_handle = domain,
         .arguments_offset = sizeof(*spec),
         .bindings_offset = sizeof(*spec),
-        .binding_count = 6,
+        .binding_count = 7,
         .flags = NEVA_SPAWN_FLAG_START_SUSPENDED,
         .unit_id = 1,
         .instance_generation = 1,
@@ -172,7 +172,9 @@ static int64_t spawn_shell(uint32_t factory, uint32_t executable,
         || append_binding(blob, 5, tty,
                           HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
                               | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER,
-                          "tty", &cursor) < 0) {
+                          "tty", &cursor) < 0
+        || append_binding(blob, 6, ready, HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC,
+                          "boot.ready", &cursor) < 0) {
         return NEVA_STATUS_BAD_STATE;
     }
     spec->names_length = cursor - spec->names_offset;
@@ -695,6 +697,7 @@ void main(void) {
         "factory", NEVA_OBJECT_TYPE_PROCESS_FACTORY);
     uint32_t executable = startup_handle("session.exec", NEVA_OBJECT_TYPE_FILE);
     uint32_t console = startup_handle("console", 0);
+    uint32_t ready = startup_handle("boot.ready", NEVA_OBJECT_TYPE_EVENT);
     uint32_t system = startup_handle("system", 0);
     uint32_t root = startup_handle(
         "fs.root", NEVA_OBJECT_TYPE_NAMESPACE_VIEW);
@@ -709,7 +712,7 @@ void main(void) {
         "tty.control", NEVA_OBJECT_TYPE_TTY_CONTROLLER);
     NevaStartupHandleV1 forbidden;
     NevaDomainLimitsV1 limits = session_limits(0);
-    if (!factory || !executable || !console || !system || !root || !auth
+    if (!factory || !executable || !console || !system || !root || !auth || !ready
         || !proof || !manager_domain || !job_control || !tty_control
         || neva_startup_find("bundle", &forbidden) != NEVA_STATUS_NOT_FOUND
         || neva_startup_find("credential", &forbidden)
@@ -770,7 +773,7 @@ void main(void) {
     }
     uint32_t empty_event = (uint32_t)empty_result;
     int64_t process_result = spawn_shell(
-        factory, executable, domain, console, system, root, catalog, client_tty.handle);
+        factory, executable, domain, console, system, root, catalog, client_tty.handle, ready);
     (void)sys_handle_close(client_tty.handle);
     if (process_result <= 0 || process_result > UINT32_MAX) {
         neva_println("B8_SESSION_MANAGER: FAIL shell spawn");

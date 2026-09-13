@@ -23,6 +23,6 @@ Credential=factory=session.factory|rpc+admin|move
 [Filesystem]
 Root=empty
 PrivateTmp=yes
-ReadOnly=/bin,/boot,/test.txt,/etc/passwd,/etc/group,/etc/os-release,/etc/motd
+ReadOnly=/bin,/boot,/test.txt,/etc/passwd,/etc/group,/etc/os-release,/etc/motd,/etc/profile
 Directory=/etc
 StateDirectory=/var/lib/shell

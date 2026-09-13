@@ -25,6 +25,7 @@ typedef struct {
     uint32_t user_factory[INITD_MAX_UNITS];
     uint32_t session_autologin;
     uint32_t job_control;
+    uint32_t boot_ready;
     uint32_t unit_namespace[INITD_MAX_UNITS];
     uint32_t block_volume[4];
     uint32_t rescue_process;

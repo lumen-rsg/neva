@@ -447,6 +447,7 @@ if qemu.found()
             '--ext4', ext4_image,
             '--nevfs', nevfs_image,
             '--marker', 'B2_RESCUE_MODE: initd death recovered',
+            '--interactive',
         ],
         depends: [b2_init_death_kernel, fat32_image, ext4_image, nevfs_image],
     )

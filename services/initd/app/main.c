@@ -1094,6 +1094,7 @@ void main(void) {
         sys_exit(1);
     }
     neva_println("B3_INITD_READY: PASS");
+    if (sys_event_signal(g_backend.boot_ready, 1) != NEVA_STATUS_OK) sys_exit(1);
     while (1) {
         uint64_t current = now_ms();
         initd_capability_poll_controls(&g_backend, &g_supervisor, current);
