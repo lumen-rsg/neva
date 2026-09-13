@@ -46,5 +46,5 @@ int dtb_parse_sized(uintptr_t dtb_base, size_t available, DtbInfo* info);
 
 // Allocation discovery includes all RAM tuples, FDT memreserve and enabled
 // static /reserved-memory children. Unsupported dynamic reservations fail closed.
-#include "boot_pmm.h"
+#include "boot_memory.h"
 int dtb_parse_memory(uintptr_t base, size_t available, DtbInfo* info, BootMemoryMap* map);

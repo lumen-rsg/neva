@@ -2,17 +2,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define BOOT_RAM_BANKS 16U
-#define BOOT_RAM_RESERVATIONS 64U
+#include "boot_memory.h"
+
 #define BOOT_RAM_EXTENTS 128U
 #define BOOT_PAGE_SIZE 4096UL
 
-typedef struct { uint64_t base, size; } BootRamRange;
-typedef struct {
-    BootRamRange banks[BOOT_RAM_BANKS];
-    BootRamRange reserved[BOOT_RAM_RESERVATIONS];
-    size_t bank_count, reserved_count;
-} BootMemoryMap;
 typedef struct {
     BootRamRange usable[BOOT_RAM_EXTENTS];
     size_t count, pages, free_pages, cursor;

@@ -3,6 +3,8 @@
 #include "boot_mmu.h"
 #include "boot_irq.h"
 #include "thread.h"
+#include "pmm.h"
+#include "boot_pmm.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -22,7 +24,9 @@ static uint32_t g_nx_code[2] = {0xD65F03C0, 0xD503201F}; // RET, NOP in writable
 static uintptr_t g_probe_pc, g_probe_resume, g_probe_far;
 static uint64_t g_probe_ec, g_probe_fsc_class, g_probe_write;
 static int g_irq_ready;
-static BootMemoryMap g_memory;
+static BootMemoryMap g_memory, g_production_memory;
+static uintptr_t g_pmm_metadata;
+static size_t g_pmm_metadata_bytes;
 static BootPmm g_pmm;
 // One bit per usable page; bounded capacity 32 GiB, independent of physical holes.
 static uint8_t g_page_bitmap[1024 * 1024];
@@ -128,6 +132,7 @@ static int start_mmu(uintptr_t dtb, const DtbInfo* info) {
             || boot_mmu_map(info->gicr_base, info->gicr_size, BOOT_MAP_DEVICE) < 0) return -1;
     }
     if (g_ram_ready) {
+        if (boot_mmu_map(g_pmm_metadata, g_pmm_metadata_bytes, BOOT_MAP_RW) < 0) return -1;
         for (size_t i = 0; i < g_pmm.count; i++) {
             BootRamRange r = g_pmm.usable[i];
             if (boot_mmu_map(r.base, r.size, BOOT_MAP_RW) < 0) return -1;
@@ -236,6 +241,19 @@ static int prepare_ram(uintptr_t dtb, DtbInfo* info) {
                            __diagnostic_exception_stack_top - _start) < 0
         || boot_memory_reserve(&g_memory, dtb, info->dtb_size) < 0
         || boot_pmm_init(&g_pmm, &g_memory, g_page_bitmap, sizeof(g_page_bitmap)) < 0) return -1;
+    g_production_memory = g_memory;
+    g_pmm_metadata_bytes = pmm_metadata_size(&g_production_memory);
+    if (!g_pmm_metadata_bytes) return -1;
+    for (size_t i = 0; i < g_pmm.count; i++) {
+        if (g_pmm.usable[i].size >= g_pmm_metadata_bytes) {
+            g_pmm_metadata = g_pmm.usable[i].base;
+            break;
+        }
+    }
+    if (!g_pmm_metadata || boot_memory_reserve(&g_memory, g_pmm_metadata, g_pmm_metadata_bytes) < 0
+        || boot_pmm_init(&g_pmm, &g_memory, g_page_bitmap, sizeof(g_page_bitmap)) < 0) return -1;
+    print_hex("PMM_metadata_base=", g_pmm_metadata);
+    print_hex("PMM_metadata_bytes=", g_pmm_metadata_bytes);
     print_hex("RAM_advertised_bytes=", total);
     print_hex("RAM_usable_bytes=", g_pmm.pages * BOOT_PAGE_SIZE);
     print_hex("RAM_excluded_bytes=", total - g_pmm.pages * BOOT_PAGE_SIZE);
@@ -249,14 +267,52 @@ static int prepare_ram(uintptr_t dtb, DtbInfo* info) {
     return 0;
 }
 
+static int test_production_ownership(void) {
+    size_t available = pmm_free_count();
+    uintptr_t page = pmm_alloc_page();
+    if (!page || pmm_frame_refcount(page) != 1 || pmm_frame_set_kind(page, PMM_FRAME_SHM) < 0
+        || pmm_frame_acquire(page) < 0 || pmm_frame_pin(page) < 0
+        || pmm_frame_refcount(page) != 2 || pmm_frame_pincount(page) != 1
+        || pmm_frame_kind(page) != PMM_FRAME_SHM
+        || pmm_frame_release(page) < 0 || pmm_frame_release(page) < 0
+        || pmm_free_count() != available - 1 || pmm_frame_unpin(page) < 0
+        || pmm_free_count() != available) return -1;
+    if (pmm_commit_pool_init(64) < 0) return -1;
+    page = pmm_alloc_page();
+    if (!page || pmm_commit_reserve(1) < 0 || pmm_frame_share(page, 1) < 0
+        || pmm_cow_claim(page) != 0 || pmm_cow_claim(page) != 1) return -1;
+    pmm_cow_claim_abort(page);
+    if (pmm_commit_reserved_count() != 1 || pmm_frame_refcount(page) != 2
+        || pmm_cow_claim(page) != 0) return -1;
+    uintptr_t copy = pmm_alloc_committed_page();
+    if (!copy || pmm_frame_mapping_release(page) < 0) return -1;
+    pmm_cow_claim_commit(page);
+    if (pmm_commit_reserved_count() || pmm_frame_refcount(page) != 1
+        || pmm_frame_mapping_release(page) < 0 || pmm_frame_mapping_release(copy) < 0
+        || pmm_free_count() != available) return -1;
+    // Exercise every contiguous allocation order and merge back into the lists.
+    for (int order = 0; order <= BUDDY_MAX_ORDER; order++) {
+        uintptr_t block = pmm_alloc_pages(order);
+        if (!block || (block & ((PAGE_SIZE << order) - 1))
+            || pmm_free_count() != available - (1UL << order)) return -1;
+        pmm_free_pages(block, order);
+        if (pmm_free_count() != available) return -1;
+    }
+    if (pmm_check_invariants() < 0) return -1;
+    print("NEVA_DIAG_PMM_OWNERSHIP_OK: refs pins kinds COW credits orders 0..10\n");
+    return 0;
+}
+
 static int test_ram(void) {
-    if (!g_ram_ready || g_pmm.free_pages != g_pmm.pages) return -1;
+    if (!g_ram_ready || pmm_free_count() != g_pmm.pages) return -1;
     uint64_t started = counter(), interrupts = boot_timer_count();
     print("NEVA_DIAG_RAM_TEST_BEGIN\n");
     for (size_t i = 0; i < g_pmm.pages; i++) {
-        if (boot_pmm_alloc(&g_pmm) != boot_pmm_address(&g_pmm, i)) return -1;
+        if (!pmm_alloc_page()) return -1;
     }
-    if (boot_pmm_alloc(&g_pmm) || g_pmm.free_pages) return -1;
+    if (pmm_alloc_page() || pmm_free_count()) return -1;
+    print_hex("PMM_exhaustion_counter_ticks=", counter() - started);
+    if (pmm_check_invariants() < 0) return -1;
     print_hex("RAM_held_pages=", g_pmm.pages);
     print("NEVA_DIAG_RAM_EXHAUSTION_OK\n");
     uint64_t ctr;
@@ -295,22 +351,23 @@ static int test_ram(void) {
         print_hex("RAM_pattern_pass=", pass + 1);
     }
     for (size_t i = g_pmm.pages; i-- > 0;) {
-        if (boot_pmm_free(&g_pmm, boot_pmm_address(&g_pmm, i)) < 0) return -1;
+        if (pmm_frame_release(boot_pmm_address(&g_pmm, i)) < 0) return -1;
     }
-    if (g_pmm.free_pages != g_pmm.pages
-        || boot_pmm_free(&g_pmm, boot_pmm_address(&g_pmm, 0)) == 0
-        || boot_pmm_free(&g_pmm, (uintptr_t)_start) == 0) return -1;
-    // Reset next-fit order by returning the first page, then exhaust a second time.
-    uintptr_t first = boot_pmm_alloc(&g_pmm);
-    if (!first || boot_pmm_free(&g_pmm, first) < 0) return -1;
-    for (size_t i = 0; i < g_pmm.pages; i++) if (!boot_pmm_alloc(&g_pmm)) return -1;
-    if (boot_pmm_alloc(&g_pmm)) return -1;
+    if (pmm_free_count() != g_pmm.pages
+        || pmm_frame_release(boot_pmm_address(&g_pmm, 0)) == 0
+        || pmm_frame_release((uintptr_t)_start) == 0) return -1;
+    // Exercise another allocation/release before the second exhaustion.
+    uintptr_t first = pmm_alloc_page();
+    if (!first || pmm_frame_release(first) < 0) return -1;
+    for (size_t i = 0; i < g_pmm.pages; i++) if (!pmm_alloc_page()) return -1;
+    if (pmm_alloc_page()) return -1;
     for (size_t i = g_pmm.pages; i-- > 0;)
-        if (boot_pmm_free(&g_pmm, boot_pmm_address(&g_pmm, i)) < 0) return -1;
+        if (pmm_frame_release(boot_pmm_address(&g_pmm, i)) < 0) return -1;
+    if (pmm_check_invariants() < 0) return -1;
     print_hex("RAM_test_counter_ticks=", counter() - started);
     print_hex("RAM_test_timer_IRQs=", boot_timer_count() - interrupts);
-    print_hex("RAM_free_pages=", g_pmm.free_pages);
-    if (g_pmm.free_pages != g_pmm.pages || boot_irq_unexpected_count()
+    print_hex("RAM_free_pages=", pmm_free_count());
+    if (pmm_free_count() != g_pmm.pages || boot_irq_unexpected_count()
         || (g_irq_ready && boot_timer_count() == interrupts)) return -1;
     print("NEVA_DIAG_RAM_TEST_OK: two full-byte patterns, exhaustion, free, reallocation\n");
     return 0;
@@ -364,7 +421,20 @@ _Noreturn void bringup_main(uintptr_t dtb, uint64_t entry_el, uintptr_t image_ba
         print("NEVA_DIAG_MMU_FAIL\n");
         halt();
     }
+    if (g_ram_ready) {
+        if (pmm_init_map(&g_production_memory, g_pmm_metadata, g_pmm_metadata_bytes) < 0
+            || pmm_free_count() != g_pmm.pages || pmm_check_invariants() < 0) {
+            print("NEVA_DIAG_PRODUCTION_PMM_FAIL\n");
+            halt();
+        }
+        pmm_enable_smp(); // Enable the real IRQ-safe lock; only the boot CPU runs here.
+        print("NEVA_DIAG_PRODUCTION_PMM_READY\n");
+    }
     if (start_interrupts(dtb_valid ? &info : NULL) < 0) print("NEVA_DIAG_GIC_TIMER_FAIL\n");
+    if (g_ram_ready && test_production_ownership() < 0) {
+        print("NEVA_DIAG_PMM_OWNERSHIP_FAIL\n");
+        halt();
+    }
     print("NEVA_DIAG_READY: h=help, m=all-RAM test, t=counter, e=exception test; other bytes echo\n");
     for (;;) {
         int value = early_console_getc();

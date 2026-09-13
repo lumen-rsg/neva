@@ -9,7 +9,7 @@ endif
 diagnostic = executable(
     'neva-diagnostic',
     files('../../boot/diagnostic.S', '../../core/bringup.c', '../../core/dtb.c',
-          '../../core/lib.c', '../../core/boot_pmm.c', '../../adapters/arm64_boot_mmu.c',
+          '../../core/lib.c', '../../core/boot_pmm.c', '../../core/pmm.c', '../../core/spinlock.c', '../../adapters/arm64_boot_mmu.c',
           '../../adapters/arm64_boot_gic.c', diagnostic_uart),
     name_suffix: 'elf',
     pie: false,

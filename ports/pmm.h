@@ -7,6 +7,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "boot_memory.h"
 
 #define PAGE_SIZE   4096
 #define PAGE_SHIFT  12
@@ -32,13 +33,22 @@ typedef enum {
 // kernel_end:  first address after kernel image + stack (from __end linker symbol)
 void pmm_init(uintptr_t ram_base, size_t ram_size, uintptr_t kernel_end);
 
+// Boot-only multi-bank initialization. All banks and metadata must be identity
+// mapped RW first. Metadata must fit wholly in unreserved advertised RAM; the
+// allocator reserves it automatically. Reservations exclude partial pages too.
+// Metadata is packed by bank (at most 1023 padding slots between banks), not by
+// physical address span. Buddy blocks never cross banks or reservations.
+// Failure leaves the allocator empty. Do not reinitialize a live allocator.
+size_t pmm_metadata_size(const BootMemoryMap* map);
+int pmm_init_map(const BootMemoryMap* map, uintptr_t metadata, size_t metadata_bytes);
+
 // Allocate a single physical page. Returns physical address, or 0 on failure.
 uintptr_t pmm_alloc_page(void);
 
 // Free a previously allocated physical page.
 void pmm_free_page(uintptr_t paddr);
 
-// Allocate 2^order contiguous physical pages. Returns physical address, or 0 on failure.
+// Allocate 2^order contiguous physical pages aligned to their block size. Returns physical address, or 0 on failure.
 uintptr_t pmm_alloc_pages(int order);
 
 // Free a previously allocated contiguous block of 2^order pages.

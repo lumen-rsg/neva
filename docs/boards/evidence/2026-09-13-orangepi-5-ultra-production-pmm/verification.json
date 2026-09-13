@@ -1,0 +1,155 @@
+{
+  "recorded_at_utc": "2026-09-13T19:23:47.594454+00:00",
+  "scope": "Production core/pmm.c buddy allocator on all four RK3588 RAM banks; boot-CPU physical qualification and full-kernel QEMU 1/4/8 regressions",
+  "board": "Xunlong Orange Pi 5 Ultra",
+  "soc": "RK3588",
+  "firmware": "U-Boot 2026.07",
+  "artifact": {
+    "path": "build-rk3588/qualified/deb1dd568674d5a8b458d2978e024df68a8abf2b3a061eccb0de6ada3b632c0f/neva-Image",
+    "sha256": "deb1dd568674d5a8b458d2978e024df68a8abf2b3a061eccb0de6ada3b632c0f",
+    "crc32": "31f70cf4",
+    "bytes": 32784,
+    "reserved_bytes": 1323008,
+    "load_address": "0x02000000",
+    "board_crc32_matched": true
+  },
+  "physical_results": {
+    "entry_el": 2,
+    "current_el": 1,
+    "boot_cpu_midr": "0x412fd050",
+    "nominal_ram_bytes": 17179869184,
+    "banks": [
+      {
+        "base": "0x200000",
+        "size": 4024434688
+      },
+      {
+        "base": "0x100000000",
+        "size": 4294967296
+      },
+      {
+        "base": "0x2f0000000",
+        "size": 268435456
+      },
+      {
+        "base": "0x400000000",
+        "size": 8589934592
+      }
+    ],
+    "advertised_bytes": 17177772032,
+    "allocated_and_tested_bytes": 17134313472,
+    "allocated_and_tested_pages": 4183182,
+    "excluded_from_nominal_bytes": 45555712,
+    "exclusions": {
+      "unadvertised_low_memory_bytes": 2097152,
+      "image_including_bitmap_tables_stacks_guards_bytes": 1323008,
+      "dtb_bytes": 192512,
+      "firmware_static_reserved_outside_advertised_ram": {
+        "base": "0x10f000",
+        "size": 256
+      },
+      "production_frame_metadata_bytes": 41943040
+    },
+    "bitmap_reserved_bytes": 1048576,
+    "bitmap_capacity_gib": 32,
+    "page_table_pages_used": 24,
+    "page_table_arena_pages": 32,
+    "largest_physical_end_exclusive": "0x600000000",
+    "all_pages_held_simultaneously": true,
+    "extra_allocation_failed": true,
+    "full_byte_patterns": [
+      "physical address xor 0xA5A55A5A69699696",
+      "physical address xor 0x5A5AA5A596966969"
+    ],
+    "cache_maintenance": "dc civac at CTR_EL0 DminLine stride, dsb sy after every written extent; all banks written before verification",
+    "patterns_passed": 2,
+    "free_and_double_free_rejection": true,
+    "second_exhaustion_and_release": true,
+    "final_free_pages": 4183182,
+    "counter_ticks": 1852543259,
+    "counter_frequency": 24000000,
+    "elapsed_counter_seconds": 77.18930245833333,
+    "timer_irqs_during_test": 7652,
+    "unexpected_irqs": 0,
+    "uart_counter_irq_queries_after_test": true,
+    "final_state": "Interactive diagnostic with all usable pages free; MMU/caches/timer enabled; serial released",
+    "allocator": "production core/pmm.c through pmm_init_map",
+    "allocation_counter_ticks": 59897446,
+    "allocation_seconds": 2.4957269166666665,
+    "production_metadata_base": "0x2143000",
+    "production_metadata_bytes": 41943040,
+    "production_irq_safe_lock_enabled": true,
+    "hardware_cpu_count_running": 1,
+    "ownership_tests": [
+      "refcount acquisition and release",
+      "pin defers final release",
+      "frame kind",
+      "COW claim busy/abort/commit and reserved credit accounting",
+      "physically aligned contiguous orders 0 through 10",
+      "all-page exhaustion and release twice",
+      "metadata/free-list invariants at exhaustion and final release"
+    ],
+    "boot_bitmap_role": "mapping and test-extent planner only; all page allocations and frees use production PMM",
+    "timer_note": "Diagnostic invariant scans hold the IRQ-safe PMM lock and defer timer delivery; timer IRQ count is not an allocation benchmark"
+  },
+  "tests": {
+    "host": "38/38",
+    "production_pmm_host": "contiguous and sparse arenas; reservations/holes; physically aligned blocks; exhaustion; ref/pin/kind/COW; four pthreads; packed-index false-merge regression; invalid metadata/overlap/overflow",
+    "diagnostic": "4/4 Meson tests including four QEMU boots: EL1, EL2, relocated, 4 GiB high RAM; repeated production exhaustion/pattern/reuse in EL1 and EL2",
+    "full_kernel_qemu_smp1": "94/94",
+    "full_kernel_qemu_smp4": "97/97",
+    "full_kernel_qemu_smp8": "101/101"
+  },
+  "not_qualified": [
+    "full kernel entry, process VM, scheduler and EL0 on RK3588",
+    "secondary board CPUs, inter-CPU coherency and physical SMP allocation",
+    "prolonged DRAM stress/retention or DMA tests",
+    "firmware/live Image/PMM metadata reserved memory contents",
+    "cold boot of this exact Image"
+  ],
+  "source_base_commit": "0adb98f",
+  "source_files_sha256": {
+    "core/boot_pmm.c": "3423cb12acbe4e7679993de9b8cc20b612e456953e02bb8a464c99b495558ed2",
+    "core/bringup.c": "812601d0476a2eab0d299117feccdf5d9daa714483f33878a641503bbd3191da",
+    "core/dtb.c": "1cb01ab106cef32441c6e2757f41e337712d2d771601ddc8b600ec45d7d3d1bb",
+    "core/lib.c": "db9fb8e33419dbe35639e8f9a167103897c3a93e50543e1e2a22d2bf7e5b1686",
+    "ports/boot_pmm.h": "42dc092ab81e13eaec2f6caa794d290efd5a4dcaf8aa7a7388380983e1fc4af9",
+    "ports/dtb.h": "7be53580d42dfa005696ffc130acb78dde9e7828ea9ee65f572a45ff9b5b5dee",
+    "ports/boot_mmu.h": "badf59ee735bcaca92a5135878f1de3316229023e58d3f9a8bf7882e3b7fb88f",
+    "ports/boot_irq.h": "fd9a9affe5b0417ae9844a36c903659162f4ec0dad23fdad440595af72a773a1",
+    "ports/early_console.h": "5b179de00569d0a16a2a503ed42c32bb0dded88b5544a7f4182c5206aab00330",
+    "boot/diagnostic.S": "402c54dfd02a8f396ffd4ba8cc5a8257a9295431acb2ad29afd014252ef2d0f8",
+    "adapters/arm64_boot_mmu.c": "1be167a151b72df5396da0454e86ce02ef8c4207554466f41ca8da9faf76b717",
+    "adapters/arm64_boot_gic.c": "4211518c1017bc7ab5f9711b900d2c8a416920214a52cf5c8754179a7965405c",
+    "adapters/early_dw_apb_uart.c": "6d18945cd769a455fc6ce5bb6e6050a1139dc24bb27c63d23bf71aca8e555ebd",
+    "platforms/diagnostic/linker.ld": "12416d677daa9288319992aba5d5abb26f7a1e33fb8fcb094ae592c8b3051161",
+    "platforms/diagnostic/meson.build": "6131c014bc89da5527d88f1efe31c086c60213e8dd4003ea4ee9b2fdfa937c57",
+    "tools/test_diagnostic_boot.py": "0c5ee0f7af7c8fc1c638218bbcb6f113a830af5f5dbb5753300bd0db444e937c",
+    "tools/check_diagnostic_image.py": "44d29b8e69e9add3c19dcf275f397d33f3a5f388c629897a7e060f8ebaacbd1a",
+    "tests/host/boot_pmm_test.c": "6697f9fa8005a131ff3916bdfbf33212cb4cfce36a1e11388e0c5efb16314390",
+    "tests/host/boot_mmu_test.c": "6f6cff9edc28f789326d74396a70ec7912e5885946bf9991a49fd5b5198d57a2",
+    "tests/host/dtb_test.c": "ebd351e8068fdf3dbc7375c69eb052d3f5b5511c888d07a462dfe0490704e7d1",
+    "core/pmm.c": "d92a290bba315fd428fb387b5b0e1989d9400450077d3d784908f3899c37fd60",
+    "core/spinlock.c": "62153353641e984c46c2343ff2b6327e573ff3cb6df0cf6e26d3399d664ff546",
+    "ports/pmm.h": "b4aa10e1e248d92efc77ed2f6c4c8b8186714bf9755b29b2b68b0aba2f3019d0",
+    "ports/boot_memory.h": "e36e7280ed0d4bc1aeae7c5971062fe27f12247849f63322151c4ac2ba7d3e3d",
+    "ports/spinlock.h": "7dd4a9979b6d3e1fb2a342a67c377d1e184da249c3513ae9c230cb5e89a938a2",
+    "tests/host/pmm_test.c": "5dfaffcb116f2b5daba7e88517e88da25b567f7dd9149fd7b6ce039324ea119d"
+  },
+  "logs": {
+    "diagnostic-tests.log": "12230d8834e62066ed53834267ed75913e019c0133e3a3b6ca8c5318081172ef",
+    "full-qemu-smp1.log": "8032b4423b8dbc7b6a149fd653a409949aa36835225f6efd18f6a6ee56a52cdc",
+    "full-qemu-smp4.log": "587253987cdb6d8441d5944d2f18df8d424b152f5124a52f7fbeb77515690b00",
+    "full-qemu-smp8.log": "95334d8e0d8e275111d6f90b334d4a9554ac115496f8228e22b6f1e25116d4e9",
+    "hardware-boot.log": "b387ca26c8c5b2f47f1b5c22f3f4d8465d31e2ed095d2dc01d2f2e8f1e6df858",
+    "hardware-ram.log": "030f3721d7645c836a214411a42d7b96039da491daec4a7244628d389d816c6a",
+    "host-tests.log": "a22b9ce05f4636ab346aa952286e29cc9cd3c32737d0744771febcdebfb35770",
+    "image-tests.log": "2f68e4a2dafa28d70aa2725490d2cea9ee84e6881d10d22caf8103c40a4fc1b3",
+    "qemu-el1.log": "79736ff1c319d0f56ffd8606ccd93ecca4479cb9faafb30002d3e6fedee6a637",
+    "qemu-el2.log": "05c9621c1a1cc03ec07855a7008d9ed2fad707128b618c340f169b2b0da16d53",
+    "qemu-high-ram.log": "0b629feceb6e9d21c0617fc52bc4f892cd1ee53c1175b7a095b44dfc2672cf92",
+    "qemu-relocated.log": "088e0cd0dc4357e7dc297be4f3327888b659d4de773680238d603a6968868715",
+    "transfer-check.log": "8e2bcf3339f2001a3649e610c93b394723bd9493eca184fd3bb77f2bd5e71d8a",
+    "uboot-probe.log": "623b17fb59078b36359345395f70f144d70e42a2cfffcc93824c46c676b40811"
+  }
+}

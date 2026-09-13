@@ -42,12 +42,13 @@ static uint16_t* page_cow_credit_map;
 static uint8_t* page_cow_claim_map;
 static uint8_t* page_kind_map;
 
-// Managed range
-static uintptr_t pmm_base = 0;
-static uintptr_t pmm_top = 0;
+// Packed indices preserve physical PFN alignment; merge checks enforce bank boundaries.
+typedef struct { uintptr_t base; size_t pages, first; } PmmBank;
+static PmmBank g_banks[BOOT_RAM_BANKS];
+static size_t g_bank_count, g_physical_pages;
 static size_t total_pages = 0;
 static size_t free_pages = 0;
-static size_t first_managed_page = 0;
+static size_t reserved_pages = 0;
 static size_t rejected_frees = 0;
 static size_t committed_pages = 0;
 static size_t system_reserve_pages = 0;
@@ -165,12 +166,32 @@ size_t pmm_system_reserve_count(void) {
 // Helpers
 // ============================================================================
 
-static inline size_t paddr_to_idx(uintptr_t paddr) {
-    return (paddr - pmm_base) / PAGE_SIZE;
+static size_t paddr_to_idx(uintptr_t paddr) {
+    if (paddr & (PAGE_SIZE - 1)) return SIZE_MAX;
+    for (size_t i = 0; i < g_bank_count; i++) {
+        PmmBank bank = g_banks[i];
+        if (paddr >= bank.base && (paddr - bank.base) / PAGE_SIZE < bank.pages)
+            return bank.first + (paddr - bank.base) / PAGE_SIZE;
+    }
+    return SIZE_MAX;
 }
 
-static inline uintptr_t idx_to_paddr(size_t idx) {
-    return pmm_base + idx * PAGE_SIZE;
+static uintptr_t idx_to_paddr(size_t idx) {
+    for (size_t i = 0; i < g_bank_count; i++) {
+        PmmBank bank = g_banks[i];
+        if (idx >= bank.first && idx - bank.first < bank.pages)
+            return bank.base + (idx - bank.first) * PAGE_SIZE;
+    }
+    return 0;
+}
+
+static int block_in_bank(size_t idx, size_t pages) {
+    for (size_t i = 0; i < g_bank_count; i++) {
+        PmmBank bank = g_banks[i];
+        if (idx >= bank.first && idx - bank.first < bank.pages)
+            return pages <= bank.pages - (idx - bank.first);
+    }
+    return 0;
 }
 
 static inline size_t block_size(int order) {
@@ -189,7 +210,7 @@ static void mark_block(size_t idx, int order, PageState head, PageState tail) {
 static int block_metadata_matches(size_t idx, int order,
                                   PageState head, PageState tail) {
     size_t pages = block_size(order);
-    if (idx >= total_pages || pages > total_pages - idx
+    if (idx >= total_pages || pages > total_pages - idx || !block_in_bank(idx, pages)
         || (idx & (pages - 1)) != 0
         || page_order_map[idx] != (uint8_t)order
         || page_state_map[idx] != (uint8_t)head) {
@@ -341,7 +362,7 @@ static int buddy_free_internal(uintptr_t paddr, int order) {
     if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
 
     int valid = order >= 0 && order <= BUDDY_MAX_ORDER
-        && paddr >= pmm_base && paddr < pmm_top
+        && paddr_to_idx(paddr) != SIZE_MAX
         && (paddr & (PAGE_SIZE - 1)) == 0;
     if (!valid) {
         rejected_frees++;
@@ -372,7 +393,8 @@ static int buddy_free_internal(uintptr_t paddr, int order) {
     int merged_order = order;
     while (merged_order < BUDDY_MAX_ORDER) {
         size_t buddy = merged_idx ^ block_size(merged_order);
-        if (buddy >= total_pages
+        if (!block_in_bank(merged_idx < buddy ? merged_idx : buddy, block_size(merged_order + 1))
+            || buddy >= total_pages
             || page_state_map[buddy] != PAGE_STATE_FREE_HEAD
             || page_order_map[buddy] != (uint8_t)merged_order) {
             break;
@@ -438,70 +460,131 @@ static void buddy_free_range(size_t first, size_t last) {
 // Public API
 // ============================================================================
 
-void pmm_init(uintptr_t ram_base, size_t ram_size, uintptr_t kernel_end) {
-    pmm_base = ram_base;
-    pmm_top = ram_base + ram_size;
-    total_pages = (pmm_top - pmm_base) / PAGE_SIZE;
+static size_t map_slots(const BootMemoryMap* map) {
+    if (!map || !map->bank_count || map->bank_count > BOOT_RAM_BANKS
+        || map->reserved_count > BOOT_RAM_RESERVATIONS) return 0;
+    size_t slots = 0;
+    for (size_t i = 0; i < map->bank_count; i++) {
+        BootRamRange r = map->banks[i];
+        if (!r.size || (r.base & (PAGE_SIZE - 1)) || (r.size & (PAGE_SIZE - 1))
+            || r.size > UINTPTR_MAX - r.base) return 0;
+        for (size_t j = 0; j < i; j++) {
+            BootRamRange other = map->banks[j];
+            if (r.base < other.base + other.size && other.base < r.base + r.size) return 0;
+        }
+        if (slots > SIZE_MAX - 1023) return 0;
+        size_t offset = (r.base / PAGE_SIZE) & 1023U;
+        slots = ((slots + 1023 - offset) & ~1023UL) + offset;
+        if (r.size / PAGE_SIZE > SIZE_MAX - slots) return 0;
+        slots += r.size / PAGE_SIZE;
+    }
+    for (size_t i = 0; i < map->reserved_count; i++) {
+        BootRamRange r = map->reserved[i];
+        if (!r.size || r.size > UINTPTR_MAX - r.base) return 0;
+    }
+    return slots;
+}
+
+size_t pmm_metadata_size(const BootMemoryMap* map) {
+    size_t slots = map_slots(map);
+    if (!slots || slots > (SIZE_MAX - PAGE_SIZE + 1) / 10) return 0;
+    return (slots * 10 + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
+}
+
+static void reserve_range(uintptr_t base, size_t size) {
+    for (size_t i = 0; i < g_bank_count; i++) {
+        PmmBank bank = g_banks[i];
+        uintptr_t end = base + size, top = bank.base + bank.pages * PAGE_SIZE;
+        uintptr_t lo = base > bank.base ? base : bank.base;
+        uintptr_t hi = end < top ? end : top;
+        if (hi <= lo) continue;
+        size_t first = bank.first + (lo - bank.base) / PAGE_SIZE;
+        size_t last = bank.first + (hi - bank.base + PAGE_SIZE - 1) / PAGE_SIZE;
+        for (size_t idx = first; idx < last; idx++) page_state_map[idx] = PAGE_STATE_RESERVED;
+    }
+}
+
+int pmm_init_map(const BootMemoryMap* map, uintptr_t metadata, size_t metadata_bytes) {
+    total_pages = free_pages = g_bank_count = g_physical_pages = reserved_pages = 0;
+    page_order_map = page_state_map = NULL;
     pmm_smp_ready = 0;
     spinlock_init(&g_pmm_lock);
-    rejected_frees = 0;
-    committed_pages = 0;
-    system_reserve_pages = 0;
+    rejected_frees = committed_pages = system_reserve_pages = 0;
     commit_pool_ready = 0;
-
-    // Place page_order_map right after kernel, page-aligned
-    uintptr_t meta = (kernel_end + PAGE_SIZE - 1) & ~((uintptr_t)PAGE_SIZE - 1);
-    page_order_map = (uint8_t*)meta;
-    meta += total_pages;  // 1 byte per page
-
-    page_state_map = (uint8_t*)meta;
-    meta += total_pages;  // 1 byte per page
-
-    meta = (meta + _Alignof(uint16_t) - 1) & ~((uintptr_t)_Alignof(uint16_t) - 1);
-    page_ref_map = (uint16_t*)meta;
-    meta += total_pages * sizeof(uint16_t);
-
-    page_pin_map = (uint16_t*)meta;
-    meta += total_pages * sizeof(uint16_t);
-
-    page_cow_credit_map = (uint16_t*)meta;
-    meta += total_pages * sizeof(uint16_t);
-
-    page_cow_claim_map = (uint8_t*)meta;
-    meta += total_pages;
-
+    for (size_t i = 0; i < BUDDY_NR_ORDERS; i++) free_lists[i] = NULL;
+    size_t needed = pmm_metadata_size(map);
+    if (!needed || !metadata || (metadata & (PAGE_SIZE - 1)) || metadata_bytes < needed
+        || metadata_bytes > UINTPTR_MAX - metadata) return -1;
+    int contained = 0;
+    for (size_t i = 0; i < map->bank_count; i++) {
+        BootRamRange r = map->banks[i];
+        if (metadata >= r.base && metadata - r.base < r.size
+            && metadata_bytes <= r.size - (metadata - r.base)) contained = 1;
+    }
+    if (!contained) return -1;
+    for (size_t i = 0; i < map->reserved_count; i++) {
+        BootRamRange r = map->reserved[i];
+        if (metadata < r.base + r.size && r.base < metadata + metadata_bytes) return -1;
+    }
+    total_pages = map_slots(map);
+    size_t first = 0;
+    for (size_t i = 0; i < map->bank_count; i++) {
+        size_t offset = (map->banks[i].base / PAGE_SIZE) & 1023U;
+        first = ((first + 1023 - offset) & ~1023UL) + offset;
+        size_t pages = map->banks[i].size / PAGE_SIZE;
+        g_banks[g_bank_count++] = (PmmBank){map->banks[i].base, pages, first};
+        first += pages;
+        g_physical_pages += pages;
+    }
+    uintptr_t meta = metadata;
+    page_order_map = (uint8_t*)meta; meta += total_pages;
+    page_state_map = (uint8_t*)meta; meta += total_pages;
+    page_ref_map = (uint16_t*)meta; meta += total_pages * 2;
+    page_pin_map = (uint16_t*)meta; meta += total_pages * 2;
+    page_cow_credit_map = (uint16_t*)meta; meta += total_pages * 2;
+    page_cow_claim_map = (uint8_t*)meta; meta += total_pages;
     page_kind_map = (uint8_t*)meta;
-    meta += total_pages;
-
-    // Round up metadata end to page boundary
-    uintptr_t meta_end = (meta + PAGE_SIZE - 1) & ~((uintptr_t)PAGE_SIZE - 1);
-
-    // Zero all metadata
-    for (size_t i = 0; i < BUDDY_NR_ORDERS; i++) {
-        free_lists[i] = NULL;
+    for (size_t i = 0; i < needed; i++) ((uint8_t*)metadata)[i] = 0;
+    for (size_t i = 0; i < total_pages; i++) page_order_map[i] = ORDER_INVALID;
+    // A temporary tail state identifies available slots until lists are built.
+    for (size_t i = 0; i < g_bank_count; i++) {
+        PmmBank bank = g_banks[i];
+        for (size_t j = 0; j < bank.pages; j++) page_state_map[bank.first + j] = PAGE_STATE_FREE_TAIL;
     }
-    for (uintptr_t addr = (uintptr_t)page_order_map; addr < meta_end; addr += 8) {
-        *(uint64_t*)addr = 0;
+    reserve_range(0, PAGE_SIZE);
+    reserve_range(metadata, metadata_bytes);
+    for (size_t i = 0; i < map->reserved_count; i++)
+        reserve_range(map->reserved[i].base, map->reserved[i].size);
+    for (size_t i = 0; i < g_bank_count; i++) {
+        PmmBank bank = g_banks[i];
+        size_t idx = bank.first, end = idx + bank.pages;
+        while (idx < end) {
+            if (page_state_map[idx] == PAGE_STATE_RESERVED) { idx++; continue; }
+            size_t begin = idx;
+            while (idx < end && page_state_map[idx] != PAGE_STATE_RESERVED) idx++;
+            buddy_free_range(begin, idx);
+            free_pages += idx - begin;
+        }
     }
-
-    // Mark all metadata + kernel pages as reserved
-    first_managed_page = (meta_end - pmm_base) / PAGE_SIZE;
-    for (size_t i = 0; i < first_managed_page; i++) {
-        page_order_map[i] = ORDER_INVALID;
-        page_state_map[i] = PAGE_STATE_RESERVED;
-    }
-
-    // Build free lists for the remaining pages
-    if (first_managed_page < total_pages) {
-        buddy_free_range(first_managed_page, total_pages);
-    }
-    free_pages = total_pages - first_managed_page;
-
+    reserved_pages = total_pages - free_pages;
     LOG_INFO0("PMM: Buddy allocator online.\n");
-    LOG_INFO_U("  Total pages: ", total_pages);
+    LOG_INFO_U("  Total pages: ", g_physical_pages);
     LOG_INFO_U("  Free pages:  ", free_pages);
-    LOG_INFO_U("  Reserved:    ", first_managed_page);
-    LOG_INFO_U("  Free memory bytes: ", free_pages * PAGE_SIZE);
+    return 0;
+}
+
+void pmm_init(uintptr_t ram_base, size_t ram_size, uintptr_t kernel_end) {
+    BootMemoryMap map = {.banks = {{ram_base, ram_size}}, .bank_count = 1};
+    if (kernel_end < ram_base || kernel_end > UINTPTR_MAX - PAGE_SIZE + 1) {
+        (void)pmm_init_map(NULL, 0, 0);
+        return;
+    }
+    if (kernel_end > ram_base) {
+        map.reserved[0] = (BootRamRange){ram_base, kernel_end - ram_base};
+        map.reserved_count = 1;
+    }
+    uintptr_t meta = (kernel_end + PAGE_SIZE - 1) & ~(uintptr_t)(PAGE_SIZE - 1);
+    (void)pmm_init_map(&map, meta, pmm_metadata_size(&map));
 }
 
 uintptr_t pmm_alloc_page(void) {
@@ -537,7 +620,7 @@ void pmm_free_pages(uintptr_t paddr, int order) {
     uint64_t flags = 0;
     if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
     int valid = order > 0 && order <= BUDDY_MAX_ORDER
-        && paddr >= pmm_base && paddr < pmm_top
+        && paddr_to_idx(paddr) != SIZE_MAX
         && (paddr & (PAGE_SIZE - 1)) == 0;
     size_t idx = valid ? paddr_to_idx(paddr) : 0;
     if (valid) {
@@ -571,7 +654,7 @@ void pmm_free_pages(uintptr_t paddr, int order) {
 }
 
 static int frame_index_locked(uintptr_t paddr, size_t* out_idx) {
-    if (paddr < pmm_base || paddr >= pmm_top
+    if (paddr_to_idx(paddr) == SIZE_MAX
         || (paddr & (PAGE_SIZE - 1)) != 0) {
         return -1;
     }
@@ -836,21 +919,21 @@ PmmFrameKind pmm_frame_kind(uintptr_t paddr) {
 }
 
 static int pmm_check_invariants_locked(void) {
-    if (!page_order_map || !page_state_map || first_managed_page > total_pages
-        || free_pages > total_pages - first_managed_page) {
+    if (!page_order_map || !page_state_map || reserved_pages > total_pages
+        || free_pages > total_pages - reserved_pages) {
         return -1;
     }
 
-    for (size_t idx = 0; idx < first_managed_page; idx++) {
-        if (page_order_map[idx] != ORDER_INVALID
-            || page_state_map[idx] != PAGE_STATE_RESERVED) {
-            return -1;
-        }
-    }
-
-    size_t idx = first_managed_page;
+    size_t idx = 0, scanned_free = 0, scanned_reserved = 0;
     while (idx < total_pages) {
         PageState state = (PageState)page_state_map[idx];
+        if (state == PAGE_STATE_RESERVED) {
+            if (page_order_map[idx] != ORDER_INVALID || page_ref_map[idx] || page_pin_map[idx]
+                || page_cow_credit_map[idx] || page_cow_claim_map[idx] || page_kind_map[idx]) return -1;
+            scanned_reserved++;
+            idx++;
+            continue;
+        }
         if (state != PAGE_STATE_FREE_HEAD && state != PAGE_STATE_ALLOCATED_HEAD) {
             return -1;
         }
@@ -879,9 +962,11 @@ static int pmm_check_invariants_locked(void) {
             }
         }
 
+        if (state == PAGE_STATE_FREE_HEAD) scanned_free += block_size(order);
         if (state == PAGE_STATE_FREE_HEAD && order < BUDDY_MAX_ORDER) {
             size_t buddy = idx ^ block_size(order);
-            if (buddy < total_pages
+            if (block_in_bank(idx < buddy ? idx : buddy, block_size(order + 1))
+                && buddy < total_pages
                 && page_state_map[buddy] == PAGE_STATE_FREE_HEAD
                 && page_order_map[buddy] == (uint8_t)order) {
                 return -1;
@@ -897,7 +982,7 @@ static int pmm_check_invariants_locked(void) {
         while (node) {
             if (visited++ >= total_pages) return -1;
             uintptr_t paddr = (uintptr_t)node;
-            if (paddr < pmm_base || paddr >= pmm_top
+            if (paddr_to_idx(paddr) == SIZE_MAX
                 || (paddr & (PAGE_SIZE - 1)) != 0) {
                 return -1;
             }
@@ -914,7 +999,8 @@ static int pmm_check_invariants_locked(void) {
             node = node->next;
         }
     }
-    return listed_free_pages == free_pages ? 0 : -1;
+    return listed_free_pages == free_pages && scanned_free == free_pages
+        && scanned_reserved == reserved_pages ? 0 : -1;
 }
 
 int pmm_check_invariants(void) {
@@ -936,7 +1022,7 @@ size_t pmm_free_count(void) {
 }
 
 size_t pmm_total_count(void) {
-    return total_pages;
+    return g_physical_pages;
 }
 
 size_t pmm_rejected_free_count(void) {

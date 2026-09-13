@@ -19,7 +19,7 @@ typedef struct {
     int order;
 } Allocation;
 
-static _Alignas(PAGE_SIZE) uint8_t g_arena[ARENA_PAGES * PAGE_SIZE];
+static _Alignas(PAGE_SIZE << BUDDY_MAX_ORDER) uint8_t g_arena[ARENA_PAGES * PAGE_SIZE];
 
 IConsole* g_console = NULL;
 
@@ -46,8 +46,6 @@ typedef struct {
 static void* stress_thread(void* opaque) {
     ThreadStress* stress = (ThreadStress*)opaque;
     Allocation slots[THREAD_STRESS_SLOTS] = { 0 };
-    uintptr_t base = (uintptr_t)g_arena;
-
     for (int iteration = 0; iteration < THREAD_STRESS_ITERATIONS; iteration++) {
         size_t slot = random_next(&stress->random_state) % THREAD_STRESS_SLOTS;
         if (slots[slot].paddr == 0) {
@@ -55,7 +53,7 @@ static void* stress_thread(void* opaque) {
             uintptr_t paddr = pmm_alloc_pages(order);
             if (paddr != 0) {
                 size_t alignment = ((size_t)1 << order) * PAGE_SIZE;
-                if (((paddr - base) & (alignment - 1)) != 0) {
+                if ((paddr & (alignment - 1)) != 0) {
                     stress->failed = 1;
                     break;
                 }
@@ -75,17 +73,30 @@ static void* stress_thread(void* opaque) {
     return NULL;
 }
 
-int main(void) {
+static int run_tests(int sparse) {
     uintptr_t base = (uintptr_t)g_arena;
-    pmm_init(base, sizeof(g_arena), base + RESERVED_PAGES * PAGE_SIZE);
+    if (sparse) {
+        BootMemoryMap map = {.banks = {{base, 512 * PAGE_SIZE},
+            {base + 1024 * PAGE_SIZE, 600 * PAGE_SIZE}}, .bank_count = 2,
+            .reserved = {{base, RESERVED_PAGES * PAGE_SIZE},
+                         {base + 250 * PAGE_SIZE + 13, PAGE_SIZE}}, .reserved_count = 2};
+        size_t needed = pmm_metadata_size(&map);
+        if (!needed || pmm_init_map(&map, base + RESERVED_PAGES * PAGE_SIZE, needed) < 0)
+            return fail("sparse bank initialization");
+        if (pmm_frame_acquire(base + 700 * PAGE_SIZE) == 0
+            || pmm_frame_release(base + 250 * PAGE_SIZE) == 0
+            || pmm_frame_release(base + 251 * PAGE_SIZE) == 0)
+            return fail("hole or partial reservation admitted");
+        if (pmm_alloc_pages(10)) return fail("block crossed bank or reservation");
+    } else pmm_init(base, sizeof(g_arena), base + RESERVED_PAGES * PAGE_SIZE);
     size_t initial_free = pmm_free_count();
-    if (initial_free == 0 || pmm_total_count() != ARENA_PAGES
+    if (initial_free == 0 || pmm_total_count() != (sparse ? 1112 : ARENA_PAGES)
         || pmm_check_invariants() < 0) {
         return fail("initial invariants");
     }
 
     uintptr_t block = pmm_alloc_pages(3);
-    if (block == 0 || ((block - base) & ((8 * PAGE_SIZE) - 1)) != 0
+    if (block == 0 || (block & ((8 * PAGE_SIZE) - 1)) != 0
         || pmm_free_count() != initial_free - 8
         || pmm_check_invariants() < 0) {
         return fail("order-3 allocation");
@@ -151,7 +162,7 @@ int main(void) {
             uintptr_t paddr = pmm_alloc_pages(order);
             if (paddr != 0) {
                 size_t alignment = ((size_t)1 << order) * PAGE_SIZE;
-                if (((paddr - base) & (alignment - 1)) != 0) {
+                if ((paddr & (alignment - 1)) != 0) {
                     return fail("randomized allocation alignment");
                 }
                 slots[slot].paddr = paddr;
@@ -347,6 +358,9 @@ int main(void) {
     while (page_count < ARENA_PAGES) {
         uintptr_t paddr = pmm_alloc_page();
         if (paddr == 0) break;
+        if (sparse && ((paddr >= base + 512 * PAGE_SIZE && paddr < base + 1024 * PAGE_SIZE)
+            || paddr >= base + 1624 * PAGE_SIZE || paddr == base + 250 * PAGE_SIZE
+            || paddr == base + 251 * PAGE_SIZE)) return fail("allocated a hole/reservation");
         pages[page_count++] = paddr;
     }
     if (page_count != initial_free || pmm_free_count() != 0
@@ -359,5 +373,36 @@ int main(void) {
     }
 
     puts("pmm_test: PASS");
+    return 0;
+}
+
+int main(void) {
+    if (run_tests(0) || run_tests(1)) return 1;
+    uintptr_t base = (uintptr_t)g_arena;
+    // These two banks are adjacent buddy halves in packed metadata, but are
+    // physically separated. Metadata lives in a third bank. Never merge them.
+    BootMemoryMap split = {.banks = {{base, 128 * PAGE_SIZE},
+        {base + 1152 * PAGE_SIZE, 128 * PAGE_SIZE},
+        {base + 1536 * PAGE_SIZE, 128 * PAGE_SIZE}}, .bank_count = 3};
+    size_t storage = pmm_metadata_size(&split);
+    if (pmm_init_map(&split, base + 1536 * PAGE_SIZE, storage) < 0
+        || pmm_check_invariants() < 0 || pmm_alloc_pages(8)) return fail("packed bank boundary");
+    uintptr_t held[384];
+    size_t count = 0, expected = pmm_free_count();
+    while (count < 384 && (held[count] = pmm_alloc_page()) != 0) count++;
+    if (count != expected || pmm_check_invariants() < 0) return fail("packed bank exhaustion");
+    for (size_t i = 0; i < count; i++) pmm_free_page(held[i]);
+    if (pmm_free_count() != expected || pmm_check_invariants() < 0 || pmm_alloc_pages(8))
+        return fail("packed bank coalescing");
+    BootMemoryMap map = {.banks = {{base, sizeof(g_arena)}}, .bank_count = 1};
+    size_t bytes = pmm_metadata_size(&map);
+    if (pmm_init_map(&map, base, bytes - 1) == 0 || pmm_alloc_page()) return fail("short metadata");
+    map.reserved[0] = (BootRamRange){base, PAGE_SIZE}; map.reserved_count = 1;
+    if (pmm_init_map(&map, base, bytes) == 0 || pmm_alloc_page()) return fail("reserved metadata");
+    map.bank_count = 2; map.banks[1] = map.banks[0];
+    if (pmm_metadata_size(&map)) return fail("overlapping banks");
+    map.bank_count = 1; map.banks[0] = (BootRamRange){UINTPTR_MAX - PAGE_SIZE + 1, PAGE_SIZE};
+    if (pmm_metadata_size(&map)) return fail("overflowing bank");
+    puts("pmm_test: PASS (legacy and sparse banks, ownership/COW, pthread stress, invalid setup)");
     return 0;
 }

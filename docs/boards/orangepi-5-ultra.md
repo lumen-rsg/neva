@@ -36,6 +36,19 @@ The byte-identical hardware-tested Image is retained under
 `build-rk3588/qualified/3f4e202e4ca1750b1060bea2280b2c34e2478213a91ae9af53e017a0d6c9621b/`;
 its CRC32 is `626e1094` and file size is 24,592 bytes.
 
+The production-PMM Image subsequently passed on the same board: **4,183,182
+pages / 17,134,313,472 bytes (15.95757 GiB)**, after reserving 40 MiB for frame
+metadata. Initial single-page allocation to exhaustion took **2.496 seconds**;
+the complete two-pattern memory check, release/reallocation and invariant checks
+took 77.189 seconds. Reference/pin/kind/COW-credit and orders 0–10 checks passed.
+Timer IRQs continued (7,652 during the test), with zero unexpected IRQs and live
+UART afterward. Diagnostic invariant scans hold the PMM lock and can defer timer
+delivery; the elapsed counter time includes those scans. See the
+[production allocator evidence](evidence/2026-09-13-orangepi-5-ultra-production-pmm/verification.json).
+Its exact Image is retained under
+`build-rk3588/qualified/deb1dd568674d5a8b458d2978e024df68a8abf2b3a061eccb0de6ada3b632c0f/`
+(CRC32 `31f70cf4`, 32,784 file bytes).
+
 ## Build and configure
 
 ```sh
@@ -229,11 +242,32 @@ SoC clocks or pinmux.
 
 ## RAM allocation and whole-memory diagnostic
 
-The boot profile uses a single-CPU bitmap page allocator in `core/boot_pmm.c`,
-behind `ports/boot_pmm.h`. It allocates 4 KiB physical pages, rejects foreign,
-unaligned and double frees, and reports exhaustion without touching a reserved
-page. This is separate from the production buddy allocator and its COW/frame
-ownership machinery; no scheduler or EL0 integration is implied.
+The boot profile now runs the **production buddy allocator** in `core/pmm.c`,
+through `ports/pmm.h`, with the same reference, pin, frame-kind and COW/commit-credit
+APIs used by the full QEMU kernel. `pmm_init_map` consumes the shared ownership
+contract from `ports/boot_memory.h`. It packs metadata by bank, preserving physical
+PFN alignment with at most 1023 padding slots per bank; physical address holes do
+not receive per-page metadata. Split/merge validation prevents crossing bank
+boundaries or reserved pages. Orders 0 through 10 produce physically aligned,
+contiguous blocks from 4 KiB through 4 MiB.
+
+Call `pmm_metadata_size` first, choose a sufficiently large unreserved extent, map
+it RW, then call `pmm_init_map`. Metadata must fit wholly inside an advertised bank
+and avoid all supplied reservations. Initialization validates the map and storage
+before touching RAM and reserves the metadata itself. Invalid/overlapping banks,
+overflow, insufficient storage and reserved metadata placement fail closed to an
+empty allocator. The old `pmm_init` is a one-bank compatibility wrapper around this
+same engine, so full QEMU boot exercises the new implementation too. Public total
+pages still count advertised bank pages, including reserved pages; free pages
+exclude reservations, metadata and page zero.
+
+The board reserves 40 MiB of production metadata (10 bytes per frame plus bounded
+bank padding). The earlier 1 MiB boot bitmap remains Image-owned and is used only
+to construct the usable mapping/test extents before the MMU is enabled; it does not
+allocate the pages under test. The board enables the real IRQ-safe PMM lock after
+MMU setup. Boot self-tests exercise reference retention, pins deferring final free,
+frame kinds, COW claim/abort/commit and every contiguous allocation order. The
+board still runs one CPU and does not enter full `kmain`, the scheduler or EL0.
 
 `dtb_parse_memory` collects every tuple of enabled root memory nodes, both FDT
 reservation-map entries and enabled static `/reserved-memory` children. It handles
@@ -246,8 +280,8 @@ handoff DTB and page zero. Reservation unions are subtracted before page alignme
 partially reserved pages are unavailable. Overlapping banks, too many extents,
 and insufficient bitmap storage fail initialization.
 
-The bounded Image-owned bitmap supports up to 32 GiB of usable pages using 1 MiB
-of metadata; physical address holes cost no bitmap storage. Identity mappings use
+The boot mapping planner retains its 32 GiB capacity bound; the production
+allocator sizes its metadata from the supplied banks. Identity mappings use
 2 MiB RW/NX blocks for wholly usable aligned ranges and 4 KiB pages at boundaries.
 The protected Image and DTB mappings retain their permissions, and firmware
 reservations and physical holes stay unmapped. The table builder checks the CPU's
@@ -258,7 +292,9 @@ that one more allocation fails, writes an address-dependent 64-bit word to every
 word in every extent, cleans/invalidates local data cache lines to PoC, and verifies
 after all banks have been written. A second pass complements the pattern. It then
 frees all pages, rejects representative invalid frees, exhausts the allocator again,
-and releases everything. Timer interrupts continue throughout. Look for
+and releases everything. Production metadata/list invariants are checked at full
+exhaustion and after final coalescing. `PMM_exhaustion_counter_ticks / CNTFRQ`
+measures the initial allocation loop separately from the memory patterns. Timer interrupts continue throughout. Look for
 `NEVA_DIAG_RAM_TEST_OK`, the exact `RAM_held_pages` / `RAM_free_pages` counts and
 both `RAM_pattern_pass` markers. The command can be repeated. A mismatch reports
 its physical address and expected/actual values, then halts; allocated pages are
@@ -292,14 +328,15 @@ MMU protections, counter progress, timer IRQ delivery/masking/rearming and BRK
 exception reporting. The relocated test has no DTB and omits GIC setup. QEMU does
 not emulate RK3588 hardware; separate physical evidence covers this board's boot
 CPU MMU and timer PPI. The existing full QEMU kernel
-also passed 38 host tests and its 94-check single-CPU runtime suite after this change.
+also passed 38 host tests and runtime suites on 1/4/8 CPUs (94/97/101 checks).
+The PMM host test repeats ownership/COW, exhaustion and four-thread stress on
+both a contiguous arena and separated banks with partial-page reservations.
 
 The remaining port work is explicit:
 
-1. **Production PMM integration:** the diagnostic now discovers all RAM and
-   reservations and allocates individual pages through `BootPmm`. Carry that
-   ownership map into the production buddy allocator, frame references, COW
-   accounting and SMP locking before booting the full kernel on this board.
+1. **Full-kernel memory integration:** the production PMM and its ownership APIs
+   are now exercised on this board. Carry the complete map into the full kernel
+   entry and process-VM mappings; that path still assumes the QEMU platform.
 2. **Platform resources:** extract QEMU constants from full-kernel console/panic,
    MMU mappings, GIC discovery and service device catalog. Bind resources through
    compatible strings and chosen-console resolution, not loose node-name matches.

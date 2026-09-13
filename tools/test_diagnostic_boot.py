@@ -72,6 +72,7 @@ def run(image: Path, output: Path, virtualization: bool, relocated: bool = False
     required += [b"Image=0x0000000042000000", b"NEVA_DIAG_DTB_FAIL"] if relocated else [
         b"NEVA_DIAG_DTB_OK", b"NEVA_DIAG_DTB_AFTER_MMU_OK",
         b"NEVA_DIAG_RAM_TEST_OK", b"NEVA_DIAG_RAM_EXHAUSTION_OK",
+        b"NEVA_DIAG_PRODUCTION_PMM_READY", b"NEVA_DIAG_PMM_OWNERSHIP_OK",
         b"NEVA_DIAG_GIC_READY", b"NEVA_DIAG_TIMER_MASK_OK", b"NEVA_DIAG_TIMER_IRQ_OK"]
     if high_ram:
         required += [b"RAM_bank_bytes=0x0000000100000000", b"RAM_verified_end=0x0000000140000000"]
