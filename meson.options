@@ -8,9 +8,9 @@ option(
 option(
     'boot_profile',
     type: 'combo',
-    choices: ['auto', 'kernel', 'diagnostic', 'high', 'kernel-probe', 'silt-ram'],
+    choices: ['auto', 'kernel', 'diagnostic', 'high', 'kernel-probe', 'silt-ram', 'silt-sd'],
     value: 'auto',
-    description: 'auto selects full QEMU or RK3588 diagnostic; silt-ram boots diskless Silt',
+    description: 'auto selects full QEMU or RK3588 diagnostic; silt-ram boots diskless Silt; silt-sd uses the RK3588 SD slot',
 )
 option(
     'kernel_log_level',

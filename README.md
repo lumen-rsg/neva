@@ -114,6 +114,9 @@ U-Boot-loadable diagnostic Image with eight-core SMP, MMU/GIC support, verified
 ASID/TLB transitions, and a production page allocator tested across the board’s
 usable 16 GiB RAM. Its explicit [`silt-ram` profile](docs/architecture/rk3588-silt-ram.md)
 boots a volatile Silt/Dash session over UART with eight CPUs and EL0 NevFS services.
+The [`silt-sd` profile](docs/architecture/rk3588-silt-sd.md) adds automatic SD boot
+through SPI U-Boot, an EL0 SDHC PIO driver, and a persistent NevFS state file verified
+across reset. `tools/mksilt_sd.py` assembles the FAT/NevFS card image from a Silt rootfs.
 
 ### Run targets
 

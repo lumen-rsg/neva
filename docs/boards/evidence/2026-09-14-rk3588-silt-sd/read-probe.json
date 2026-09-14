@@ -1,0 +1,20 @@
+{
+  "image_sha256": "b35226c45fa64c8a3fb3948194383492396ede37e8004f1b5d933cf966dede08",
+  "crc32": "ba0ee6de",
+  "board_crc_matched": true,
+  "bytes": 1253496,
+  "reserved_bytes": 2756608,
+  "transfer_bytes": 414907,
+  "cpus": 8,
+  "passed": [
+    "sdhc-init",
+    "capacity-62333952-sectors",
+    "sector-zero-read-crc",
+    "foreign-partition-rejected"
+  ],
+  "input_interval_ms": 2.0,
+  "scope": "Physical SDHC initialization and sector-zero read only; existing Linux partition map rejected before service readiness or writes",
+  "uboot_sector0_crc32": "53d7c6be",
+  "neva_sector0_crc32": "53d7c6be",
+  "crc_matches": true
+}

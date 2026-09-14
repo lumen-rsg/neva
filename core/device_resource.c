@@ -57,6 +57,7 @@ typedef struct {
 struct NevaDeviceObject {
     NevaObject base;
     SpinLock lock;
+    const PlatformDevice* platform;
     uintptr_t mmio_base;
     uint64_t device_id;
     uint32_t vendor_id;
@@ -175,6 +176,7 @@ static void mmio_write32(uintptr_t base, uint32_t offset, uint32_t value) {
 }
 
 static int reset_transport(NevaDeviceObject* device) {
+    if (device->platform) return device->platform->quiesce();
     mmio_write32(device->mmio_base, VIRTIO_MMIO_STATUS, 0);
     __asm__ volatile("dsb sy" ::: "memory");
     for (uint32_t spin = 0; spin < 1000000U; spin++) {
@@ -508,7 +510,9 @@ static uint64_t irq_rpc(NevaObject* object, const NevaMessage* message) {
         uint32_t generation = irq->generation;
         // Publish hardware and ownership together; an old disable must never
         // run after a replacement provider has completed its new bind.
-        gic_enable_spi(irq->intid, 0xA0);
+        if (irq->device->platform && irq->device->platform->level_irq)
+            gic_enable_spi_level(irq->intid, 0xA0);
+        else gic_enable_spi(irq->intid, 0xA0);
         spinlock_release(&irq->lock);
         spinlock_irq_restore(irq_state);
         if (retired_event) object_release(&retired_event->base);
@@ -968,10 +972,11 @@ static uint64_t device_rpc(NevaObject* object, const NevaMessage* message) {
             .device_id = device->device_id,
             .vendor_id = device->vendor_id,
             .device_class = device->device_class,
-            .flags = NEVA_DEVICE_FLAG_RESETTABLE | NEVA_DEVICE_FLAG_DMA_CAPABLE,
+            .flags = NEVA_DEVICE_FLAG_RESETTABLE
+                | (device->platform ? 0 : NEVA_DEVICE_FLAG_DMA_CAPABLE),
             .irq_count = 1,
             .mmio_count = 1,
-            .dma_mode = NEVA_DMA_BOUNCE,
+            .dma_mode = device->platform ? NEVA_DMA_NONE : NEVA_DMA_BOUNCE,
             .reset_generation = device->reset_generation,
         };
         return copy_result(message, &info, sizeof(info));
@@ -1000,7 +1005,8 @@ static uint64_t device_rpc(NevaObject* object, const NevaMessage* message) {
         region->device = (NevaDeviceObject*)object_acquire(&device->base);
         region->physical_base = device->mmio_base;
         region->resource_id = (device->device_id << 8) | 1U;
-        region->byte_length = VIRTIO_MMIO_RESOURCE_BYTES;
+        region->byte_length = device->platform ? device->platform->mmio_bytes
+            : VIRTIO_MMIO_RESOURCE_BYTES;
         region->page_offset = (uint32_t)(device->mmio_base & (PAGE_SIZE - 1));
         region->flags = NEVA_MMIO_FLAGS_MASK;
         region->mapping_generation = 1;
@@ -1017,6 +1023,7 @@ static uint64_t device_rpc(NevaObject* object, const NevaMessage* message) {
         return handle;
     }
     if (message->method == DEVICE_RPC_OPEN_DMA_DOMAIN) {
+        if (device->platform) return NEVA_STATUS_NOT_SUPPORTED;
         NevaDmaDomainCreateV1 request;
         NevaStatus status = copy_request(message, &request, sizeof(request));
         if (status != NEVA_STATUS_OK) return status;
@@ -1233,7 +1240,8 @@ static uint64_t catalog_rpc(NevaObject* object, const NevaMessage* message) {
                 spinlock_irq_restore(catalog_state);
                 return NEVA_STATUS_BAD_STATE;
             }
-            const char* prefix = virtio_device_name(device->virtio_device_id);
+            const char* prefix = device->platform ? device->platform->name
+                : virtio_device_name(device->virtio_device_id);
             uint32_t prefix_length = 0;
             while (prefix[prefix_length] != '\0'
                    && prefix_length < sizeof(entries[i].name) - 2U) {
@@ -1245,10 +1253,10 @@ static uint64_t catalog_rpc(NevaObject* object, const NevaMessage* message) {
             entries[i].device_id = device->device_id;
             entries[i].device_class = device->device_class;
             entries[i].flags = NEVA_DEVICE_FLAG_RESETTABLE
-                | NEVA_DEVICE_FLAG_DMA_CAPABLE;
+                | (device->platform ? 0 : NEVA_DEVICE_FLAG_DMA_CAPABLE);
             entries[i].irq_count = 1;
             entries[i].mmio_count = 1;
-            entries[i].dma_mode = NEVA_DMA_BOUNCE;
+            entries[i].dma_mode = device->platform ? NEVA_DMA_NONE : NEVA_DMA_BOUNCE;
         }
         request.entry_count = count;
         spinlock_release(&catalog->lock);
@@ -1383,6 +1391,37 @@ void device_resource_init(const DtbInfo* hardware) {
     }
 }
 
+int device_resource_init_platform(const PlatformDevice* description) {
+    device_resource_init_empty();
+    if (!description) return 0;
+    if (!description->quiesce || !description->access
+        || !description->mmio_bytes || description->mmio_bytes > PAGE_SIZE
+        || (description->mmio_base & (PAGE_SIZE - 1))
+        || description->quiesce() < 0) return -1;
+    NevaDeviceObject* device = &g_devices[0];
+    object_init_typed(&device->base, &device_vtable, NEVA_OBJECT_DEVICE);
+    spinlock_init(&device->lock);
+    device->platform = description;
+    device->mmio_base = description->mmio_base;
+    device->device_id = description->device_id;
+    device->vendor_id = description->vendor_id;
+    device->device_class = description->device_class;
+    device->reset_generation = 1;
+    device->present = 1;
+    NevaIrqObject* irq = &g_irqs[0];
+    object_init_typed(&irq->base, &irq_source_vtable, NEVA_OBJECT_IRQ);
+    spinlock_init(&irq->lock);
+    irq->device = device;
+    irq->intid = description->intid;
+    irq->generation = irq->reset_generation = 1;
+    irq->masked = 1;
+    device->irq = irq;
+    (void)object_acquire(&irq->base);
+    g_catalog.devices[0] = (NevaDeviceObject*)object_acquire(&device->base);
+    g_catalog.device_count = g_catalog.published_count = 1;
+    return 0;
+}
+
 NevaObject* device_resource_catalog(void) {
     return &g_catalog.base;
 }
@@ -1432,12 +1471,16 @@ int device_resource_handle_mmio_fault(NevaThread* thread, TrapFrame* frame,
             || (esr & (1ULL << 6)) == 0) {
             return 0;
         }
-        mmio_write32(region->physical_base, offset,
-                     target_register == 31U
-                         ? 0U : (uint32_t)frame->x[target_register]);
+        uint32_t value = target_register == 31U ? 0U : (uint32_t)frame->x[target_register];
+        if (region->device->platform) {
+            if (region->device->platform->access(offset, 1, &value) < 0) return 0;
+        } else mmio_write32(region->physical_base, offset, value);
     } else {
         if ((region->flags & NEVA_MMIO_FLAG_READ) == 0) return 0;
-        uint32_t value = mmio_read32(region->physical_base, offset);
+        uint32_t value;
+        if (region->device->platform) {
+            if (region->device->platform->access(offset, 0, &value) < 0) return 0;
+        } else value = mmio_read32(region->physical_base, offset);
         if (target_register != 31U) frame->x[target_register] = value;
     }
     frame->elr_el1 += 4;

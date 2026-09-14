@@ -1,0 +1,7 @@
+{
+  "unpaced_input_bytes": 113,
+  "roundtrip_seconds": 0.03198471900395816,
+  "unpaced_paste_passed": true,
+  "output": "echo UART_PASTE_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\nUART_PASTE_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\nsilt$ ",
+  "final_health": "/bin/meminfo; echo SD_FINAL_HEALTH_OK\r\nKernel heap: 315616 / 1179648 bytes\r\nPhysical pages: 4173887 free / 4193792 total\r\nSD_FINAL_HEALTH_OK\r\nsilt$ "
+}

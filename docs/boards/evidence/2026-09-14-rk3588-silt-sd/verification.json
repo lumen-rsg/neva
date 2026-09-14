@@ -1,0 +1,72 @@
+{
+  "image": {
+    "board": "Orange Pi 5 Ultra",
+    "bootloader": "existing SPI U-Boot",
+    "image": "/home/cv2/CLionProjects/neva-microkernel/build-rk3588-sd/images/silt-orangepi5-ultra-final.img",
+    "bytes": 76546048,
+    "sha256": "ce9a3134d9cc8eb2e09e46c1410184b507661953b151c42055de291727a5791a",
+    "gzip_sha256": "df5ad5d052476a42a7ab32399d19f83153a2d9894b25d79a0e9e680967197db8",
+    "kernel_sha256": "581bf38c702453e653fd617c5c1220585b0e6d5b8caac0b26d80345eaffcb396",
+    "rootfs_sha256": "c96467177c788cbb23bbbba246dea37703654bd20cff782f6d11980879e3247c",
+    "root_start_sector": 133120,
+    "root_sectors": 16384,
+    "root_capacity_bytes": 8388608,
+    "scope": "FAT boot partition and bounded NevFS root; no SPI firmware; no automatic root growth"
+  },
+  "physical": {
+    "image_sha256": "ce9a3134d9cc8eb2e09e46c1410184b507661953b151c42055de291727a5791a",
+    "boot_prefix_crc32": "81f36338",
+    "boot_prefix_bytes": 68157440,
+    "card": "SanDisk SK32G, mmc1",
+    "root_preserved": true,
+    "root_crc32_before": "f7eb8ceb",
+    "boot_prefix_readback_verified": true,
+    "root_crc32_after": "f7eb8ceb",
+    "tests": [
+      "shell",
+      "identity",
+      "pipeline",
+      "coreutils-paths",
+      "coreutils-environment",
+      "coreutils-echo",
+      "coreutils-sigpipe",
+      "working-directory",
+      "condition-status",
+      "file-redirection",
+      "subshell",
+      "coreutils-head-tail",
+      "script-file",
+      "shebang-exec",
+      "dash-conformance",
+      "memory-report",
+      "background-wait",
+      "fork-stress"
+    ],
+    "persistent_marker_survived_reset": true,
+    "automatic_sd_boot": true
+  },
+  "uart": {
+    "unpaced_input_bytes": 113,
+    "roundtrip_seconds": 0.03198471900395816,
+    "unpaced_paste_passed": true,
+    "output": "echo UART_PASTE_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\nUART_PASTE_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\nsilt$ ",
+    "final_health": "/bin/meminfo; echo SD_FINAL_HEALTH_OK\r\nKernel heap: 315616 / 1179648 bytes\r\nPhysical pages: 4173887 free / 4193792 total\r\nSD_FINAL_HEALTH_OK\r\nsilt$ "
+  },
+  "host_checks": 39,
+  "qemu": {
+    "smp1_passed": 95,
+    "smp4_passed": 101,
+    "smp8_consecutive_passed": [
+      109,
+      109
+    ],
+    "silt_ram_smp8_passed": 18
+  },
+  "reproducible_image": true,
+  "limits": [
+    "SPI U-Boot supplies power, pinmux and clock; initial driver uses PIO, no DMA or UHS",
+    "8 MiB NevFS root; remaining card capacity unused",
+    "Persistence tested through existing journaled state-file overlay across reset; no power-loss atomicity claim"
+  ],
+  "card_state": "Final boot area verified by readback; root retained test marker; board left at Silt prompt with UART released"
+}

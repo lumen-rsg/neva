@@ -1,0 +1,32 @@
+{
+  "image_sha256": "ce9a3134d9cc8eb2e09e46c1410184b507661953b151c42055de291727a5791a",
+  "boot_prefix_crc32": "81f36338",
+  "boot_prefix_bytes": 68157440,
+  "card": "SanDisk SK32G, mmc1",
+  "root_preserved": true,
+  "root_crc32_before": "f7eb8ceb",
+  "boot_prefix_readback_verified": true,
+  "root_crc32_after": "f7eb8ceb",
+  "tests": [
+    "shell",
+    "identity",
+    "pipeline",
+    "coreutils-paths",
+    "coreutils-environment",
+    "coreutils-echo",
+    "coreutils-sigpipe",
+    "working-directory",
+    "condition-status",
+    "file-redirection",
+    "subshell",
+    "coreutils-head-tail",
+    "script-file",
+    "shebang-exec",
+    "dash-conformance",
+    "memory-report",
+    "background-wait",
+    "fork-stress"
+  ],
+  "persistent_marker_survived_reset": true,
+  "automatic_sd_boot": true
+}

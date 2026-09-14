@@ -91,3 +91,55 @@ void kernel_boot_publish(void) {
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
+
+#ifdef NEVA_BOARD_RK3588
+#include "platform_device.h"
+#include "device_abi.h"
+
+static volatile uint32_t* sd_register(uint32_t offset) {
+    return (volatile uint32_t*)mmio_to_kernel(0xfe2c0000UL + offset);
+}
+
+static int sd_quiesce(void) {
+    *sd_register(0x24) = 0; // Mask the peripheral before retiring its owner.
+    *sd_register(0x00) = 7; // Controller, FIFO and DMA reset; DMA stays disabled.
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (unsigned i = 0; i < 1000000U; i++) {
+        if ((*sd_register(0x00) & 7U) == 0) {
+            *sd_register(0x80) = 0;
+            __asm__ volatile("dsb sy" ::: "memory");
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int sd_access(uint32_t offset, int write, uint32_t* value) {
+    // A PIO capability cannot enable either DMA engine or provide descriptors.
+    if (offset > 0x74 && offset != 0x200) return -1;
+    if (write && offset == 0 && (*value & ((1U << 25) | (1U << 5)))) return -1;
+    if (write) *sd_register(offset) = *value;
+    else *value = *sd_register(offset);
+    __asm__ volatile("dsb sy" ::: "memory");
+    return 0;
+}
+
+const PlatformDevice* kernel_platform_device(void) {
+#if NEVA_SILT_SD
+    static const PlatformDevice sd = {
+        .name = "rk3588-sdmmc", .mmio_base = 0xfe2c0000, .mmio_bytes = 0x204,
+        .device_id = 0x524b534400000001ULL, .vendor_id = 0x2207,
+        .device_class = NEVA_DEVICE_BLOCK, .intid = 235, .level_irq = 1,
+        .quiesce = sd_quiesce, .access = sd_access,
+    };
+    return &sd;
+#else
+    (void)sd_quiesce;
+    (void)sd_access;
+    return NULL;
+#endif
+}
+#else
+#include "platform_device.h"
+const PlatformDevice* kernel_platform_device(void) { return NULL; }
+#endif

@@ -999,7 +999,10 @@ void kmain(uintptr_t dtb_base) {
     // Normal boot delegates block transports to blockd; EL1 does not claim
     // queues or parse disk filesystems.
     if (!NEVA_KERNEL_PROBE) {
-        if (kernel_platform()->rk3588) device_resource_init_empty();
+        if (kernel_platform()->rk3588) {
+            if (device_resource_init_platform(kernel_platform_device()) < 0)
+                panic_now("platform-device-reset");
+        }
         else device_resource_init(has_dtb == 0 ? &hw : NULL);
     }
 

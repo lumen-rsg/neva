@@ -2,12 +2,21 @@
 
 ## Supported stage
 
+The [`silt-sd` profile](../architecture/rk3588-silt-sd.md) boots Silt automatically
+from SD through the existing SPI U-Boot. Its EL0 SDHC PIO driver supplies a bounded
+NevFS root. The physical eight-CPU session passed all 18 Silt checks and retained a
+journaled state file across reset. The idle scheduler fix reduced measured sector
+latency from hundreds of milliseconds to about one millisecond.
+[Evidence and artifact identities](evidence/2026-09-14-rk3588-silt-sd/verification.json)
+include the earlier failed probes and the final SD boot. The initial root is 8 MiB;
+filesystem growth, DMA and UHS remain outside this milestone.
+
 The [`silt-ram` profile](../architecture/rk3588-silt-ram.md) now boots Silt's
 normal Dash session over UART on the physical board, with all eight CPUs online.
 Its EL0 RAM block service supplies NevFS without a persistent storage driver;
 initd, authentication, VFS, PagerFile, ttyd and sessiond retain their capability
-boundaries. The root is volatile, and graphics/network/USB/storage drivers remain
-open. `auto` continues to select the earlier diagnostic; select `silt-ram`
+boundaries. That profile keeps the root volatile. Graphics, networking and USB remain
+open; persistent SD storage is developed in the separate `silt-sd` profile. `auto` continues to select the earlier diagnostic; select `silt-ram`
 explicitly with an existing Silt rootfs image.
 
 The [`kernel-probe` profile](../architecture/rk3588-kernel-probe.md) remains a

@@ -1,0 +1,8 @@
+
+silt$ echo UART_PASTE_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+UART_PASTE_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+silt$ /bin/meminfo; echo SD_FINAL_HEALTH_OK
+Kernel heap: 315616 / 1179648 bytes
+Physical pages: 4173887 free / 4193792 total
+SD_FINAL_HEALTH_OK
+silt$ 

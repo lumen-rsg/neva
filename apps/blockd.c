@@ -2,6 +2,9 @@
 
 #include "device_abi.h"
 #include "block_service.h"
+#if NEVA_SILT_SD
+#include "dw_sd.h"
+#endif
 
 #define INITD_CONTROL_READY 1U
 #define BLOCKD_DEVICE_COUNT 4U
@@ -102,6 +105,10 @@ _Static_assert(sizeof(VringDescriptor) == 16, "virtio descriptor layout");
 _Static_assert(sizeof(VirtioBlockRequest) == 16, "virtio request layout");
 
 typedef struct {
+#if NEVA_SILT_SD
+    DwSd sd;
+    uint64_t partition_start;
+#endif
     uint8_t* ram; // Private EL0 seed; writes disappear when this service exits.
     volatile uint32_t* registers;
     uint8_t* dma;
@@ -315,8 +322,78 @@ static int setup_transport(BlockDevice* device) {
     return device->sector_count ? 0 : fail_stage("virtio-capacity");
 }
 
+#if NEVA_SILT_SD
+static uint32_t sd_read(void* context, uint32_t offset) {
+    BlockDevice* block = context;
+    uintptr_t address = (uintptr_t)block->registers + offset;
+    uint32_t value;
+    // The confined MMIO fault ABI accepts this exact 32-bit instruction form.
+    __asm__ volatile("ldr %w0, [%1]" : "=r"(value) : "r"(address) : "memory");
+    return value;
+}
+static void sd_write(void* context, uint32_t offset, uint32_t value) {
+    BlockDevice* block = context;
+    uintptr_t address = (uintptr_t)block->registers + offset;
+    __asm__ volatile("str %w0, [%1]" : : "r"(value), "r"(address) : "memory");
+}
+static uint64_t sd_milliseconds(void* context) {
+    BlockDevice* block = context;
+    return sys_rpc(block->system_handle, SYSTEM_RPC_UPTIME, 0, 0);
+}
+static void sd_relax(void* context) {
+    (void)context;
+    // A command completes in microseconds. Timer IRQs still preempt this poll;
+    // a scheduler round trip for each status check needlessly delays the FIFO.
+    __asm__ volatile("yield" ::: "memory");
+}
+static int sd_failure(BlockDevice* block, const char* stage) {
+    neva_print("SILT_SD: command="); neva_print_int(block->sd.command);
+    neva_print(" status="); neva_print_int(block->sd.status); neva_putc('\n');
+    return fail_stage(stage);
+}
+static int setup_sd(BlockDevice* block) {
+    block->sd = (DwSd){.context = block, .read = sd_read, .write = sd_write,
+        .milliseconds = sd_milliseconds, .relax = sd_relax};
+    if (dw_sd_init(&block->sd) < 0) return sd_failure(block, "sd-init");
+    neva_print("SILT_SD: card sectors="); neva_print_int(block->sd.sectors); neva_putc('\n');
+    uint8_t mbr[512], check[512];
+    uint64_t started = sd_milliseconds(block);
+    if (dw_sd_sector(&block->sd, 0, mbr, 0) < 0) return sd_failure(block, "sd-read-mbr");
+    neva_print("SILT_SD: PIO sector read ms=");
+    neva_print_int(sd_milliseconds(block) - started); neva_putc('\n');
+    if (dw_sd_sector(&block->sd, 0, check, 0) < 0) return sd_failure(block, "sd-read-check");
+    if (memcmp(mbr, check, sizeof(mbr))) return fail_stage("sd-read-unstable");
+    uint32_t crc = 0xffffffffU;
+    for (unsigned i = 0; i < sizeof(mbr); i++) {
+        crc ^= mbr[i];
+        for (unsigned bit = 0; bit < 8; bit++)
+            crc = (crc >> 1) ^ ((crc & 1U) ? 0xedb88320U : 0U);
+    }
+    neva_print("SILT_SD: sector zero CRC32(decimal)=");
+    neva_print_int(~crc); neva_putc('\n');
+    neva_println("SILT_SD: sector zero read; validating Silt partition map");
+    if (silt_sd_partition(mbr, block->sd.sectors, &block->partition_start,
+                          &block->sector_count) < 0) return fail_stage("sd-partition-map");
+    block->flush_supported = 1;
+    neva_print("SILT_SD: root start="); neva_print_int(block->partition_start);
+    neva_print(" sectors="); neva_print_int(block->sector_count); neva_putc('\n');
+    return 0;
+}
+#endif
+
 static int submit(BlockDevice* device, uint32_t type, uint64_t sector,
                   void* bytes) {
+#if NEVA_SILT_SD
+    if (device->sd.sectors) {
+        if (type == VIRTIO_BLK_T_FLUSH) return dw_sd_flush(&device->sd);
+        if (sector >= device->sector_count
+            || (type != VIRTIO_BLK_T_IN && type != VIRTIO_BLK_T_OUT)) return -1;
+        int status = dw_sd_sector(&device->sd, device->partition_start + sector,
+                                  bytes, type == VIRTIO_BLK_T_OUT);
+        if (status < 0) return sd_failure(device, "sd-transfer");
+        return status;
+    }
+#endif
     if (device->ram) {
         if (type == VIRTIO_BLK_T_FLUSH) return 0;
         if (!bytes || sector >= device->sector_count) return -1;
@@ -559,13 +636,18 @@ static int open_typed_device(BlockDevice* block, uint32_t block_index) {
         .magic = NEVA_MMIO_MAP_MAGIC,
         .version = NEVA_DEVICE_ABI_VERSION,
         .size = sizeof(map),
-        .length = 0x200,
+        .length = NEVA_SILT_SD ? 0x204 : 0x200,
         .flags = NEVA_MMIO_FLAGS_MASK,
     };
     int64_t mapped = (int64_t)sys_rpc(
         mmio, MMIO_RPC_MAP, (uint64_t)(uintptr_t)&map, sizeof(map));
     if (mapped <= 0) return fail_stage("mmio-map");
     block->registers = (volatile uint32_t*)(uintptr_t)mapped;
+#if NEVA_SILT_SD
+    if (device_info.device_id != 0x524b534400000001ULL
+        || device_info.dma_mode != NEVA_DMA_NONE) return fail_stage("sd-identity");
+    return setup_sd(block);
+#endif
     NevaDmaDomainCreateV1 create_domain = {
         .magic = NEVA_DMA_DOMAIN_CREATE_MAGIC,
         .version = NEVA_DEVICE_ABI_VERSION,
@@ -1084,6 +1166,9 @@ void main(void) {
         if (!devices[0].sector_count || !devices[0].system_handle) sys_exit(1);
         neva_println("SILT_RAM_BLOCK: private volatile NevFS seed ready");
 #endif
+    } else if (NEVA_SILT_SD) {
+        if (open_typed_device(&devices[0], 0) != 0) sys_exit(1);
+        neva_println("SILT_SD_BLOCK: persistent NevFS partition ready");
     } else {
         for (uint32_t index = 0; index < BLOCKD_DEVICE_COUNT; index++) {
             int opened = open_typed_device(&devices[index], index);

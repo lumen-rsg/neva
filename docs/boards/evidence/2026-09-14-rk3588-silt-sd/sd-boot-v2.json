@@ -1,0 +1,15 @@
+{
+  "image_sha256": "d5d822fb204582cd65820baf14b34eb4578cf39caa8fd1ff7c5713dc198d537a",
+  "image_crc32": "e73c1845",
+  "bytes": 76546048,
+  "card": "SanDisk SK32G, mmc1",
+  "card_sectors": 62333952,
+  "write_authorized": true,
+  "image_written": true,
+  "full_image_readback_crc_matched": true,
+  "old_backup_gpt_cleared": true,
+  "sd_kernel_boot": true,
+  "root_partition_opened": true,
+  "silt_session_ready": false,
+  "failure": "NevFS service repeatedly exceeded 30-second startup deadline; no shell within 120 seconds"
+}

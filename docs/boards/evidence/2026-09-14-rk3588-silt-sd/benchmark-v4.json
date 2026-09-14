@@ -1,0 +1,42 @@
+[
+  {
+    "command": "echo BENCH_OK",
+    "response_seconds": 0.08117360300093424,
+    "output": "\r\nBENCH_OK\r\nsilt$ "
+  },
+  {
+    "command": "/bin/true; echo EXEC_OK",
+    "response_seconds": 0.07660381399909966,
+    "output": "\r\nEXEC_OK\r\nsilt$ "
+  },
+  {
+    "command": "i=0; while [ $i -lt 100 ]; do i=$((i+1)); done; echo LOOP_OK",
+    "response_seconds": 0.11249624299671268,
+    "output": "\r\nLOOP_OK\r\nsilt$ "
+  },
+  {
+    "command": "printf '%01000d\\n' 1",
+    "response_seconds": 0.09876154299854534,
+    "output": "\r\n1\r\nsilt$ "
+  },
+  {
+    "command": "/bin/sysinfo",
+    "response_seconds": 0.21118074400146725,
+    "output": "\r\nSILT_SD_IO: sectors=1280 total_ms=1289\r\nOS: Silt 0.1.0\r\nKernel: Neva 0.1.0\r\nArchitecture: aarch64\r\nCPU: 4 (current)\r\nUptime: 55005 ms\r\nMemory: 19915 / 4193792 pages\r\nIdentity: uid=1000\r\nsilt$ "
+  },
+  {
+    "command": "/bin/printenv HOME",
+    "response_seconds": 0.10286891199939419,
+    "output": "\r\n/var/lib/shell\r\nsilt$ "
+  },
+  {
+    "command": "echo SILT_SD_PERSIST_20260914 > /var/lib/shell/sd-persist",
+    "response_seconds": 0.3267328880028799,
+    "output": "\r\nsilt$ "
+  },
+  {
+    "command": "/bin/cat /var/lib/shell/sd-persist",
+    "response_seconds": 0.08599322700320045,
+    "output": "\r\nSILT_SD_PERSIST_20260914\r\nsilt$ "
+  }
+]

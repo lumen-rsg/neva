@@ -1,0 +1,100 @@
+
+Unknown command 'clk' - try 'help'
+=> help unzip
+unzip - unzip a memory region
+
+Usage:
+unzip srcaddr dstaddr [dstsize]
+=> mmc dev 1
+switch to partitions #0, OK
+mmc1 is current device
+=> mmc read 0x10000000 0 1
+MMC read: dev # 1, block # 0, count 1 ... 1 blocks read: OK
+=> crc32 0x10000000 200
+crc32 for 10000000 ... 100001ff ==> 53d7c6be
+=> loady 0x10000000
+## Ready for binary (ymodem) download to 0x10000000 at 1500000 bps...
+C## Total Size      = 0x000654bb = 414907 Bytes
+## Start Addr      = 0x10000000
+=> crc32 0x10000000 654bb
+crc32 for 10000000 ... 100654ba ==> 6a66874e
+=> unzip 0x10000000 0x02000000 132078
+Uncompressed size: 1253496 = 0x132078
+=> crc32 0x02000000 132078
+crc32 for 02000000 ... 02132077 ==> ba0ee6de
+=> fdt move ${fdtcontroladdr} 0x12000000 0x40000
+Working FDT set to 12000000
+=> booti 0x02000000 - 0x12000000
+## Flattened Device Tree blob at 12000000
+   Booting using the fdt blob at 0x12000000
+Working FDT set to 12000000
+   Loading Device Tree to 00000000ecb87000, end 00000000ecbc9fff ... OK
+Working FDT set to ecb87000
+
+Starting kernel ...
+
+[655.889 cpu=0] [ INF ] booting neva microkernel...
+[655.890 cpu=0] [ INF ] free-list allocator ready..
+[655.902 cpu=0] [ INF ] DTB: RAM size=4024434688
+[655.903 cpu=0] [ INF ] DTB: virtio count=0
+[655.903 cpu=0] [ INF ] DTB: cpu_count=8
+[655.903 cpu=0] [ INF ] DTB: psci_conduit=2
+[655.904 cpu=0] [ INF ] smp: cpu count=8
+[655.916 cpu=0] [ INF ] DTB: RAM size=4024434688
+[655.917 cpu=0] [ INF ] DTB: virtio count=0
+[655.917 cpu=0] [ INF ] DTB: cpu_count=8
+[655.917 cpu=0] [ INF ] DTB: psci_conduit=2
+[657.019 cpu=0] [ INF ] PMM: Buddy allocator online.
+[657.020 cpu=0] [ INF ]   Total pages: 4193792
+[657.020 cpu=0] [ INF ]   Free pages:  4182832
+[657.021 cpu=0] [ INF ] KERNEL_PROBE: RAM banks=4
+[657.021 cpu=0] [ INF ] KERNEL_PROBE: free pages=4182832
+[659.867 cpu=0] [ INF ] MMU: PAN enabled.
+[659.867 cpu=0] [ INF ] MMU: Enabled (shared high TTBR1, empty TTBR0, caches on).
+[659.868 cpu=0] [ INF ] MMU_HIGH_LAYOUT: cpu verified 0
+[659.868 cpu=0] [ INF ] kmalloc: dynamic heap bytes=1048576
+[659.869 cpu=0] [ INF ] GICv3 initialized.
+[659.869 cpu=0] [ INF ] generic timer initialized.
+[659.870 cpu=0] [ INF ] B5_KERNEL_STORAGE_CUTOVER: EL0 providers own disks PASS
+[659.870 cpu=0] [ INF ] B7_KERNEL_DEVICE_CUTOVER: delegated resources PASS
+[659.871 cpu=0] [ INF ] B9_KERNEL_BOUNDARY: retired EL1 services absent PASS
+[660.133 cpu=0] [ INF ] B2_BOOT_BUNDLE: VERIFIED
+[660.134 cpu=0] [ INF ] B2_KERNEL_CUTOVER: initd-only PASS
+[660.136 cpu=0] [ INF ] timer: cpu verified 0
+[660.136 cpu=0] [ INF ] smp: starting cpu 1
+[660.137 cpu=1] [ INF ] MMU_HIGH_LAYOUT: cpu verified 1
+[660.138 cpu=0] [ INF ] timer: cpu verified 1
+[660.138 cpu=0] [ INF ] smp: starting cpu 2
+[660.139 cpu=2] [ INF ] MMU_HIGH_LAYOUT: cpu verified 2
+[660.140 cpu=0] [ INF ] timer: cpu verified 2
+[660.140 cpu=0] [ INF ] smp: starting cpu 3
+[660.141 cpu=3] [ INF ] MMU_HIGH_LAYOUT: cpu verified 3
+[660.142 cpu=0] [ INF ] timer: cpu verified 3
+[660.143 cpu=0] [ INF ] smp: starting cpu 4
+[660.143 cpu=4] [ INF ] MMU_HIGH_LAYOUT: cpu verified 4
+[660.145 cpu=0] [ INF ] timer: cpu verified 4
+[660.145 cpu=0] [ INF ] smp: starting cpu 5
+[660.145 cpu=5] [ INF ] MMU_HIGH_LAYOUT: cpu verified 5
+[660.147 cpu=0] [ INF ] timer: cpu verified 5
+[660.147 cpu=0] [ INF ] smp: starting cpu 6
+[660.147 cpu=6] [ INF ] MMU_HIGH_LAYOUT: cpu verified 6
+[660.149 cpu=0] [ INF ] timer: cpu verified 6
+[660.149 cpu=0] [ INF ] smp: starting cpu 7
+[660.150 cpu=7] [ INF ] MMU_HIGH_LAYOUT: cpu verified 7
+[660.151 cpu=0] [ INF ] timer: cpu verified 7
+[660.151 cpu=0] [ INF ] smp: online cpus=8
+initd: capability-native service manager starting
+B2_BOOT_BUNDLE_OBJECT: PASS
+B9_COMPATIBILITY_REMOVAL: fixed catalog/no path spawn PASS
+initd: start unit=named.service
+B3_NAMED_READY: PASS
+initd: start unit=blockd.service
+initd: start unit=ttyd.service
+initd: ready unit=named.service
+SILT_SD: card sectors=62333952
+initd: ready unit=ttyd.service
+C8_TTYD: EL0 line discipline ready
+SILT_SD: sector zero CRC32(decimal)=1406650046
+SILT_SD: sector zero read; validating Silt partition map
+B4_BLOCKD: stage=sd-partition-map
+initd: exit unit=blockd.service

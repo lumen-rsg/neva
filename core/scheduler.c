@@ -1841,7 +1841,11 @@ void scheduler_idle(void) {
         spinlock_release(&g_sched_lock);
         spinlock_irq_restore(flags);
 
-        // No runnable threads — wait for wake
-        __asm__ volatile("wfe" ::: "memory");
+        // Lock release sends SEV, including to this CPU. WFE here therefore
+        // consumes our own event and turns idle CPUs into scheduler-lock
+        // spinners. Every online scheduler CPU has a periodic 1 ms timer;
+        // WFI ignores lock events and bounds discovery of newly runnable work
+        // by the next tick, including work published just before this wait.
+        __asm__ volatile("dsb ish\nwfi" ::: "memory");
     }
 }

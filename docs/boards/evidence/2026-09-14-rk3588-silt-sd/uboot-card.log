@@ -1,0 +1,78 @@
+
+Unknown command 'clk' - try 'help'
+=> mmc list
+mmc@fe2c0000: 1
+mmc@fe2e0000: 0
+=> mmc dev 1
+switch to partitions #0, OK
+mmc1 is current device
+=> mmc info
+Device: mmc@fe2c0000
+Manufacturer ID: 3
+OEM: 5344
+Name: SK32G
+Bus Speed: 50000000
+Mode: SD High Speed (50MHz)
+Rd Block Len: 512
+SD version 3.0
+High Capacity: Yes
+Capacity: 29.7 GiB
+Bus Width: 4-bit
+Erase Group Size: 512 Bytes
+=> mmc part
+
+Partition Map for mmc device 1  --   Partition Type: EFI
+
+Part	Start LBA	End LBA		Name
+	Attributes
+	Type GUID
+	Partition GUID
+  1	0x00008000	0x03b723de	""
+	attrs:	0x0000000000000000
+	type:	0fc63daf-8483-4772-8e79-3d69d8477de4
+	guid:	b377b6b8-9609-4c6f-8c61-418050eecddf
+=> printenv boot_targets fdtfile baudrate
+boot_targets=mmc1 mmc0 nvme scsi usb pxe dhcp spi
+fdtfile=rockchip/rk3588-orangepi-5-ultra.dtb
+baudrate=1500000
+=> fdt addr ${fdtcontroladdr}
+Working FDT set to edbd1100
+=> fdt print /mmc@fe2c0000
+mmc@fe2c0000 {
+	compatible = "rockchip,rk3588-dw-mshc", "rockchip,rk3288-dw-mshc";
+	reg = <0x00000000 0xfe2c0000 0x00000000 0x00004000>;
+	interrupts = <0x00000000 0x000000cb 0x00000004 0x00000000>;
+	clocks = <0x0000000a 0x00000017 0x0000000a 0x00000009 0x00000021 0x000002ad 0x00000021 0x000002ae>;
+	clock-names = "biu", "ciu", "ciu-drive", "ciu-sample";
+	fifo-depth = <0x00000100>;
+	max-frequency = <0x08f0d180>;
+	pinctrl-names = "default";
+	pinctrl-0 = <0x0000008f 0x00000090 0x00000091 0x00000092>;
+	power-domains = <0x00000022 0x00000028>;
+	status = "okay";
+	bus-width = <0x00000004>;
+	cap-sd-highspeed;
+	cd-gpios = <0x00000093 0x00000004 0x00000001>;
+	disable-wp;
+	no-sdio;
+	no-mmc;
+	sd-uhs-sdr104;
+	vmmc-supply = <0x00000094>;
+	vqmmc-supply = <0x00000095>;
+	bootph-pre-ram;
+	bootph-some-ram;
+	u-boot,spl-fifo-mode;
+	phandle = <0x00000183>;
+};
+=> md.l fe2c0000 20
+fe2c0000: 02000000 00000001 00000000 00000000  ................
+fe2c0010: 00010001 ffffffff 00000001 00000200  ................
+fe2c0020: 00004000 00000000 00000000 2000414c  .@..........LA. 
+fe2c0030: 00000b00 edc87f80 db790000 400e0032  ..........y.2..@
+fe2c0040: 00000000 00000000 00006106 207f0080  .........a..... 
+fe2c0050: 00000000 00000000 00000000 00004000  .............@..
+fe2c0060: 00004000 00ffffff 00000000 5342270a  .@...........'BS
+fe2c0070: 04c434c1 00000000 00000001 00000000  .4..............
+=> clk dump
+Unknown command 'clk' - try 'help'
+=> 

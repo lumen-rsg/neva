@@ -10,6 +10,7 @@
 #include "physical_access.h"
 #include "kernel_address.h"
 #include "kernel_platform.h"
+#include "platform_device.h"
 #include "fault_access.h"
 #include "asid.h"
 #include "address_space_arch.h"
@@ -1106,6 +1107,10 @@ void mmu_init_boot_map(const BootMemoryMap* memory) {
     map_kernel_range(KERNEL_MMIO_BASE + platform->uart, platform->uart, 0x1000, PTE_DEVICE);
     map_kernel_range(KERNEL_MMIO_BASE + platform->gicd, platform->gicd, platform->gicd_size, PTE_DEVICE);
     map_kernel_range(KERNEL_MMIO_BASE + platform->gicr, platform->gicr, platform->gicr_size, PTE_DEVICE);
+    const PlatformDevice* device = kernel_platform_device();
+    if (device)
+        map_kernel_range(KERNEL_MMIO_BASE + device->mmio_base, device->mmio_base,
+                         PAGE_SIZE, PTE_DEVICE);
     if (!platform->rk3588)
         map_kernel_range(KERNEL_MMIO_BASE + 0x0a000000, 0x0a000000, 0x4000, PTE_DEVICE);
     if (vm_quota_system_init(pmm_total_count(), pmm_free_count()) != NEVA_STATUS_OK)

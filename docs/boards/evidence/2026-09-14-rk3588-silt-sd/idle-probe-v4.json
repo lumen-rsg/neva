@@ -1,0 +1,32 @@
+{
+  "image_sha256": "0b244d360e55ea806a5c0fc2c7c1958c5f94b8e74f28fe97ba7446fab70a5bf9",
+  "crc32": "77f01994",
+  "board_crc_matched": true,
+  "bytes": 1253496,
+  "reserved_bytes": 2756608,
+  "transfer_bytes": 414978,
+  "cpus": 8,
+  "passed": [
+    "shell",
+    "identity",
+    "pipeline",
+    "coreutils-paths",
+    "coreutils-environment",
+    "coreutils-echo",
+    "coreutils-sigpipe",
+    "working-directory",
+    "condition-status",
+    "file-redirection",
+    "subshell",
+    "coreutils-head-tail",
+    "script-file",
+    "shebang-exec",
+    "dash-conformance",
+    "memory-report",
+    "background-wait",
+    "fork-stress"
+  ],
+  "input_interval_ms": 2.0,
+  "storage": "sd",
+  "scope": "UART-loaded kernel; EL0 Silt/Dash with sd NevFS root"
+}

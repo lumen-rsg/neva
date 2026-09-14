@@ -39,12 +39,12 @@ class Session:
         return self.until(b'silt$ ', 60).replace(b'\r', b'')
 
 
-def test_session(session, cpus):
+def test_session(session, cpus, storage="ram"):
     session.until(b'silt$ ', 120)
     for cpu in range(cpus):
         for prefix in ('MMU_HIGH_LAYOUT: cpu verified ', 'timer: cpu verified '):
             assert (prefix + str(cpu)).encode() in session.output
-    assert b'SILT_RAM_SERVICES_READY:' in session.output
+    assert ('SILT_' + storage.upper() + '_SERVICES_READY:').encode() in session.output
     assert b'SILT_SESSION_READY: sh startup complete' in session.output
     checks = [
         ('shell', 'echo SILT_SHELL_OK', b'\nSILT_SHELL_OK\n'),
@@ -72,7 +72,7 @@ def test_session(session, cpus):
         if expected not in result:
             raise AssertionError(f'{name}: missing {expected!r} in {result!r}')
         passed.append(name)
-        print(f'SILT_RAM_TEST: PASS {name}', flush=True)
+        print(f'SILT_{storage.upper()}_TEST: PASS {name}', flush=True)
     return passed
 
 

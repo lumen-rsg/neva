@@ -15,6 +15,8 @@ app_c_args = [
     '-I' + source_root / 'services/initd/include',
 ]
 app_c_args += ['-DNEVA_SILT_RAM=' + (silt_ram ? '1' : '0')]
+app_c_args += ['-DNEVA_SILT_SD=' + (silt_sd ? '1' : '0'),
+               '-DNEVA_SILT_MINIMAL=' + (silt_minimal ? '1' : '0')]
 app_asm_args = ['-march=armv8-a', '-ffreestanding']
 app_link_args = [
     '-z', 'max-page-size=4096',
@@ -222,6 +224,15 @@ vfsd_manifest_object = custom_target(
 
 app_targets = []
 app_target_by_name = {}
+if silt_sd
+    dw_sd_object = custom_target('dw-sd-object',
+        input: 'dw_sd.c', output: 'dw_sd.o', depfile: 'dw_sd.o.d',
+        command: [cross_cc] + app_c_args + ['-Wextra', '-Wpedantic', '-Werror',
+            '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+            '-c', '@INPUT@', '-o', '@OUTPUT@'],
+    )
+endif
+
 foreach app_name : app_names
     if app_name == 'test_silt' or app_name == 'tcc'
         continue
@@ -242,6 +253,9 @@ foreach app_name : app_names
     app_inputs = [crt0_object, libneva_object, app_object]
     if app_name == 'blockd' and silt_ram
         app_inputs += [ram_image_object]
+    endif
+    if app_name == 'blockd' and silt_sd
+        app_inputs += [dw_sd_object]
     endif
     if app_name == 'shell'
         app_inputs += [libsilt_process_object]

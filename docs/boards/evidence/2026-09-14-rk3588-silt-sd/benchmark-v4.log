@@ -1,0 +1,24 @@
+
+silt$ echo BENCH_OK
+BENCH_OK
+silt$ /bin/true; echo EXEC_OK
+EXEC_OK
+silt$ i=0; while [ $i -lt 100 ]; do i=$((i+1)); done; echo LOOP_OK
+LOOP_OK
+silt$ printf '%01000d\n' 1
+1
+silt$ /bin/sysinfo
+SILT_SD_IO: sectors=1280 total_ms=1289
+OS: Silt 0.1.0
+Kernel: Neva 0.1.0
+Architecture: aarch64
+CPU: 4 (current)
+Uptime: 55005 ms
+Memory: 19915 / 4193792 pages
+Identity: uid=1000
+silt$ /bin/printenv HOME
+/var/lib/shell
+silt$ echo SILT_SD_PERSIST_20260914 > /var/lib/shell/sd-persist
+silt$ /bin/cat /var/lib/shell/sd-persist
+SILT_SD_PERSIST_20260914
+silt$ 

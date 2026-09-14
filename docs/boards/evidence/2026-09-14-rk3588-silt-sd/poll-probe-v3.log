@@ -1,0 +1,109 @@
+
+=> help unzip
+unzip - unzip a memory region
+
+Usage:
+unzip srcaddr dstaddr [dstsize]
+=> mmc dev 1
+switch to partitions #0, OK
+mmc1 is current device
+=> loady 0x10000000
+## Ready for binary (ymodem) download to 0x10000000 at 1500000 bps...
+C## Total Size      = 0x00065504 = 414980 Bytes
+## Start Addr      = 0x10000000
+=> crc32 0x10000000 65504
+crc32 for 10000000 ... 10065503 ==> be1a5fbc
+=> unzip 0x10000000 0x02000000 132078
+Uncompressed size: 1253496 = 0x132078
+=> crc32 0x02000000 132078
+crc32 for 02000000 ... 02132077 ==> aba83da7
+=> fdt move ${fdtcontroladdr} 0x12000000 0x40000
+Working FDT set to 12000000
+=> booti 0x02000000 - 0x12000000
+## Flattened Device Tree blob at 12000000
+   Booting using the fdt blob at 0x12000000
+Working FDT set to 12000000
+   Loading Device Tree to 00000000ecb85000, end 00000000ecbc7fff ... OK
+Working FDT set to ecb85000
+
+Starting kernel ...
+
+[45.871 cpu=0] [ INF ] booting neva microkernel...
+[45.872 cpu=0] [ INF ] free-list allocator ready..
+[45.884 cpu=0] [ INF ] DTB: RAM size=4024434688
+[45.885 cpu=0] [ INF ] DTB: virtio count=0
+[45.885 cpu=0] [ INF ] DTB: cpu_count=8
+[45.885 cpu=0] [ INF ] DTB: psci_conduit=2
+[45.886 cpu=0] [ INF ] smp: cpu count=8
+[45.898 cpu=0] [ INF ] DTB: RAM size=4024434688
+[45.899 cpu=0] [ INF ] DTB: virtio count=0
+[45.899 cpu=0] [ INF ] DTB: cpu_count=8
+[45.899 cpu=0] [ INF ] DTB: psci_conduit=2
+[47.001 cpu=0] [ INF ] PMM: Buddy allocator online.
+[47.002 cpu=0] [ INF ]   Total pages: 4193792
+[47.002 cpu=0] [ INF ]   Free pages:  4182832
+[47.002 cpu=0] [ INF ] KERNEL_PROBE: RAM banks=4
+[47.003 cpu=0] [ INF ] KERNEL_PROBE: free pages=4182832
+[49.848 cpu=0] [ INF ] MMU: PAN enabled.
+[49.848 cpu=0] [ INF ] MMU: Enabled (shared high TTBR1, empty TTBR0, caches on).
+[49.848 cpu=0] [ INF ] MMU_HIGH_LAYOUT: cpu verified 0
+[49.849 cpu=0] [ INF ] kmalloc: dynamic heap bytes=1048576
+[49.849 cpu=0] [ INF ] GICv3 initialized.
+[49.850 cpu=0] [ INF ] generic timer initialized.
+[49.850 cpu=0] [ INF ] B5_KERNEL_STORAGE_CUTOVER: EL0 providers own disks PASS
+[49.851 cpu=0] [ INF ] B7_KERNEL_DEVICE_CUTOVER: delegated resources PASS
+[49.851 cpu=0] [ INF ] B9_KERNEL_BOUNDARY: retired EL1 services absent PASS
+[50.114 cpu=0] [ INF ] B2_BOOT_BUNDLE: VERIFIED
+[50.114 cpu=0] [ INF ] B2_KERNEL_CUTOVER: initd-only PASS
+[50.116 cpu=0] [ INF ] timer: cpu verified 0
+[50.117 cpu=0] [ INF ] smp: starting cpu 1
+[50.117 cpu=1] [ INF ] MMU_HIGH_LAYOUT: cpu verified 1
+[50.119 cpu=0] [ INF ] timer: cpu verified 1
+[50.119 cpu=0] [ INF ] smp: starting cpu 2
+[50.119 cpu=2] [ INF ] MMU_HIGH_LAYOUT: cpu verified 2
+[50.121 cpu=0] [ INF ] timer: cpu verified 2
+[50.121 cpu=0] [ INF ] smp: starting cpu 3
+[50.121 cpu=3] [ INF ] MMU_HIGH_LAYOUT: cpu verified 3
+[50.123 cpu=0] [ INF ] timer: cpu verified 3
+[50.123 cpu=0] [ INF ] smp: starting cpu 4
+[50.124 cpu=4] [ INF ] MMU_HIGH_LAYOUT: cpu verified 4
+[50.125 cpu=0] [ INF ] timer: cpu verified 4
+[50.125 cpu=0] [ INF ] smp: starting cpu 5
+[50.126 cpu=5] [ INF ] MMU_HIGH_LAYOUT: cpu verified 5
+[50.127 cpu=0] [ INF ] timer: cpu verified 5
+[50.128 cpu=0] [ INF ] smp: starting cpu 6
+[50.128 cpu=6] [ INF ] MMU_HIGH_LAYOUT: cpu verified 6
+[50.129 cpu=0] [ INF ] timer: cpu verified 6
+[50.130 cpu=0] [ INF ] smp: starting cpu 7
+[50.130 cpu=7] [ INF ] MMU_HIGH_LAYOUT: cpu verified 7
+[50.132 cpu=0] [ INF ] timer: cpu verified 7
+[50.132 cpu=0] [ INF ] smp: online cpus=8
+initd: capability-native service manager starting
+B2_BOOT_BUNDLE_OBJECT: PASS
+B9_COMPATIBILITY_REMOVAL: fixed catalog/no path spawn PASS
+initd: start unit=named.service
+B3_NAMED_READY: PASS
+initd: start unit=blockd.service
+initd: start unit=ttyd.service
+initd: ready unit=named.service
+initd: ready unit=ttyd.service
+C8_TTYD: EL0 line discipline ready
+SILT_SD: card sectors=62333952
+SILT_SD: yielded sector read ms=831
+SILT_SD: polled sector read ms=680
+SILT_SD: sector zero CRC32(decimal)=4261309920
+SILT_SD: sector zero read; validating Silt partition map
+SILT_SD: root start=133120 sectors=16384
+SILT_SD_BLOCK: persistent NevFS partition ready
+initd: start unit=nevfsfs.service
+initd: ready unit=blockd.service
+SILT_SD_IO: sectors=1 total_ms=557
+SILT_SD_IO: sectors=2 total_ms=1081
+SILT_SD_IO: sectors=3 total_ms=1583
+SILT_SD_IO: sectors=4 total_ms=2166
+initd: exit unit=nevfsfs.service
+initd: start unit=nevfsfs.service
+initd: exit unit=nevfsfs.service
+initd: start unit=nevfsfs.service
+initd: exit unit=nevfsfs.service
+initd: start unit=nevfsfs.service

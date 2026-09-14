@@ -1,0 +1,9 @@
+{
+  "image_sha256": "18afb1a31e0395a76ed9fc9c41493218b8130a99184497536edf4c924e617d38",
+  "scope": "UART kernel with SD root; startup timing diagnosis",
+  "yielded_sector_ms": 831,
+  "polled_sector_ms": 680,
+  "first_four_service_sector_ms": 2166,
+  "silt_session_ready": false,
+  "capture": "Stopped after repeated NevFS startup deadline failures; no protocol error printed"
+}

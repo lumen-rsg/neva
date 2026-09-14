@@ -1,0 +1,28 @@
+{
+  "change": "Idle scheduler uses WFI instead of self-signalled WFE; 1 ms periodic timer bounds wake latency",
+  "host": "39/39",
+  "qemu": {
+    "smp1": "95/95",
+    "smp4": "101/101",
+    "smp8_consecutive": [
+      "109/109",
+      "109/109"
+    ]
+  },
+  "hardware": {
+    "kernel_sha256": "0b244d360e55ea806a5c0fc2c7c1958c5f94b8e74f28fe97ba7446fab70a5bf9",
+    "sector_read_ms_before": [
+      831,
+      680
+    ],
+    "sector_read_ms_after": [
+      2,
+      1
+    ],
+    "first_four_sector_total_ms_before": 2166,
+    "first_four_sector_total_ms_after": 4,
+    "sector_transfers": 1024,
+    "accumulated_io_ms": 1026,
+    "silt_sd_checks_passed": 18
+  }
+}

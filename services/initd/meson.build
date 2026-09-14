@@ -35,15 +35,16 @@ initd_unit_sources = files(
     'units/vm-failure.service.unit',
 )
 initd_test_unit_sources = initd_unit_sources
-if silt_ram
+if silt_minimal
     initd_unit_sources = files(
         'units/auth.endpoint.unit', 'units/auth.service.unit',
         'units/nevfsfs.service.unit', 'units/provision.service.unit',
         'units/root.mount.unit', 'units/tty.endpoint.unit', 'units/ttyd.service.unit',
-        'units-silt-ram/default.target.unit', 'units-silt-ram/blockd.service.unit',
+        'units-silt-ram/default.target.unit',
         'units-silt-ram/vfsd.service.unit', 'units-silt-ram/named.service.unit',
         'units-silt-ram/shell.service.unit',
     )
+    initd_unit_sources += silt_sd ? files('units-silt-sd/blockd.service.unit') : files('units-silt-ram/blockd.service.unit')
 endif
 initd_unitc = files('tools/unitc.py')
 initd_manifest = custom_target(
@@ -55,7 +56,7 @@ initd_manifest = custom_target(
 )
 
 initd_test_manifest = initd_manifest
-if silt_ram
+if silt_minimal
     initd_test_manifest = custom_target('initd-test.manifest',
         input: initd_test_unit_sources, output: 'initd-test.manifest',
         command: [python, initd_unitc, '--output', '@OUTPUT@', '@INPUT@'],

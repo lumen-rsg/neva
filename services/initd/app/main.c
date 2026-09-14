@@ -1032,7 +1032,7 @@ void main(void) {
         }
         sys_sleep(1);
     }
-    if (!NEVA_SILT_RAM) {
+    if (!NEVA_SILT_MINIMAL) {
         int restart_check = verify_activation_restart();
         if (restart_check < 0) {
             neva_println("B3_ACTIVATION_RESTART: FAIL");
@@ -1096,7 +1096,8 @@ void main(void) {
         }
         neva_println("B3_INITD_READY: PASS");
     } else {
-        neva_println("SILT_RAM_SERVICES_READY: volatile NevFS and UART session");
+        neva_println(NEVA_SILT_SD ? "SILT_SD_SERVICES_READY: persistent NevFS and UART session"
+                                  : "SILT_RAM_SERVICES_READY: volatile NevFS and UART session");
     }
     if (sys_event_signal(g_backend.boot_ready, 1) != NEVA_STATUS_OK) sys_exit(1);
     while (1) {

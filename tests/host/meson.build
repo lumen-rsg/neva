@@ -464,3 +464,8 @@ cow_copyout_test = executable(
     install: false,
 )
 test('cow-copyout', cow_copyout_test, suite: 'host')
+
+dw_sd_test = executable('dw_sd_test', '../test_dw_sd.c', '../../apps/dw_sd.c',
+    native: true, c_args: host_test_args + ['-UNDEBUG'],
+    include_directories: include_directories('../../apps'), install: false)
+test('dw-sd-protocol', dw_sd_test, suite: 'host')

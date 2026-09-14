@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Load and test Silt on RK3588 over UART, modifying only volatile RAM."""
+"""Load Silt on RK3588 over UART and test the selected RAM or SD root."""
 import argparse
 import gzip
 import hashlib
@@ -20,6 +20,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('image', type=Path)
     parser.add_argument('--device', default='/dev/ttyUSB0')
+    parser.add_argument('--storage', choices=['ram', 'sd'], default='ram',
+                        help='sd requires an already-flashed Silt card; tests write its root')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--input-interval-ms', type=float, default=2.0,
                         help='pace console input; bootstrap UART has no flow control')
@@ -59,12 +61,16 @@ def main():
         reply = command('help unzip')
         if b'unzip srcaddr dstaddr' not in reply:
             raise RuntimeError('U-Boot unzip is required for this bounded RAM transfer')
+        if args.storage == 'sd':
+            reply = command('mmc dev 1')
+            if b'mmc1 is current device' not in reply:
+                raise RuntimeError('SD card initialization failed')
         session.write(b'loady 0x10000000\r')
         session.until(b'Ready for binary (ymodem) download', 10)
         os.set_blocking(port.fileno(), True)
         try:
             with (args.output / 'ymodem.log').open('wb') as progress:
-                result = subprocess.run(['sb', '--ymodem', '--binary', str(packed)],
+                result = subprocess.run(['sb', '--ymodem', '--binary', '--1k', str(packed)],
                     stdin=port.fileno(), stdout=port.fileno(), stderr=progress,
                     timeout=max(240, len(compressed) // 5000 + 60))
         finally:
@@ -87,12 +93,13 @@ def main():
         if b'ERROR' in reply or b'libfdt' in reply:
             raise RuntimeError('FDT move failed')
         session.write(b'booti 0x02000000 - 0x12000000\r')
-        passed = test_session(session, 8)
+        passed = test_session(session, 8, args.storage)
     record = {'image_sha256': hashlib.sha256(data).hexdigest(), 'crc32': crc,
               'board_crc_matched': True, 'bytes': len(data), 'reserved_bytes': footprint,
               'transfer_bytes': len(compressed), 'cpus': 8, 'passed': passed,
               'input_interval_ms': args.input_interval_ms,
-              'scope': 'EL0 Silt/Dash session and volatile NevFS via UART; no persistent storage driver'}
+              'storage': args.storage,
+              'scope': 'UART-loaded kernel; EL0 Silt/Dash with ' + args.storage + ' NevFS root'}
     (args.output / 'result.json').write_text(json.dumps(record, indent=2) + '\n')
     print(json.dumps(record, indent=2))
 
