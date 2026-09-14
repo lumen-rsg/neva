@@ -432,6 +432,7 @@ test('parser-boundaries', parser_boundary_test, suite: 'host')
 byte_stream_test = executable(
     'byte_stream_test',
     files('byte_stream_test.c'),
+    link_with: physical_access_native,
     native: true,
     c_args: host_test_args + ['-UNDEBUG'],
     include_directories: host_include_dirs,
@@ -445,6 +446,7 @@ gic_distributor_test = executable(
     native: true,
     c_args: host_test_args + ['-UNDEBUG'],
     include_directories: host_include_dirs,
+    link_with: physical_access_native,
     dependencies: thread_dependency,
     install: false,
 )

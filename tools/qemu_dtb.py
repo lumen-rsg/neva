@@ -14,10 +14,13 @@ def _kernel_end(kernel: Path) -> int:
     output = subprocess.check_output(
         ["readelf", "-sW", str(kernel)], text=True,
     )
+    symbols = {}
     for line in output.splitlines():
         fields = line.split()
-        if fields and fields[-1] == "__end":
-            return int(fields[1], 16)
+        if fields and fields[-1] in ("__end", "__end_phys"):
+            symbols[fields[-1]] = int(fields[1], 16)
+    if symbols:
+        return symbols.get("__end_phys", symbols.get("__end"))
     raise RuntimeError(f"__end is missing from {kernel}")
 
 

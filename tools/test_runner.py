@@ -31,6 +31,7 @@ SOURCE_DIR = Path(__file__).resolve().parent.parent
 POSITIONAL_ARGS = [arg for arg in sys.argv[1:] if not arg.startswith('--')]
 BUILD_DIR = Path(POSITIONAL_ARGS[0] if POSITIONAL_ARGS else "build-meson").resolve()
 SKIP_BUILD = '--skip-build' in sys.argv[1:]
+EL2_ENTRY = '--el2' in sys.argv[1:]
 SMP = next(
     (int(arg.removeprefix('--smp=')) for arg in sys.argv[1:]
      if arg.startswith('--smp=')),
@@ -70,7 +71,7 @@ if SMP > 1:
 def qemu_command(media_dir):
     return [
         'qemu-system-aarch64',
-        '-M', 'virt,gic-version=3',
+        '-M', 'virt,gic-version=3' + (',virtualization=on' if EL2_ENTRY else ''),
         '-cpu', 'cortex-a72',
         '-smp', str(SMP),
         '-nographic',
@@ -166,9 +167,9 @@ TESTS = [
     # Phase 2: exception handling (fault kills process, shell continues)
     ('test_fault', [b'About to fault...'], 'fault_test'),
 
-    # C0: guards and copied kernel/RAM/MMIO mappings fault at EL0 and reclaim
+    # C0: guards and low/high kernel/RAM/MMIO boundaries fault at EL0 and reclaim
     # every process-local frame and allocation after the faulting child exits.
-    ('test_vm_faults', [b'VM_FAULT_TEST: PASS'], 'vm_fault_boundaries'),
+    ('test_vm_faults', [b'VM_FAULT_TEST: PASS', b'VM_HIGH_ISOLATION: PASS'], 'vm_fault_boundaries'),
 
     # Phase 2/9: address space isolation
     ('test_isolation', [b'ISOLATION_TEST: PASS'], 'isolation_test'),
@@ -450,6 +451,11 @@ def topology_checks():
     checks.extend(
         (f'timer: cpu verified {cpu}'.encode(),
          f'P1.5: CPU {cpu} timer interrupt')
+        for cpu in range(SMP)
+    )
+    checks.extend(
+        (f'MMU_HIGH_LAYOUT: cpu verified {cpu}'.encode(),
+         f'High layout: CPU {cpu} roots, permissions and guards')
         for cpu in range(SMP)
     )
     return checks

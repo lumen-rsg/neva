@@ -2,13 +2,15 @@
 
 The accepted [address-layout design](arm64-address-layout-proposal.md) now has a
 separate `boot_profile=high` implementation for QEMU virt and Orange Pi 5 Ultra.
-The existing full QEMU kernel and the earlier board diagnostic retain their
-identity mappings. The high profile has no scheduler or EL0 services yet.
+The full QEMU kernel has since moved onto the same split; see
+[full-kernel qualification](arm64-high-kernel.md). The earlier board diagnostic
+retains identity mappings. The separate high profile has no scheduler or EL0 services.
 
 ## Implemented boundary
 
 `ports/physical_access.h` separates physical ownership from mapped RAM access.
-The default adapter offset is zero for the existing kernel; high bring-up selects
+The default adapter offset is zero for legacy diagnostics; both high bring-up
+and the full QEMU kernel select
 `0xffff000000000000` before initializing the production PMM. PMM intrusive nodes,
 metadata, heap regions, page-table walks/frees, user copies, frame initialization,
 ELF and pager frame copies use explicit conversions. `AddressSpace.pgd_physical`
@@ -95,10 +97,11 @@ build-rk3588/host-tools/bin/python tools/test_high_serial.py \
 
 ## Remaining migration
 
-Move the full QEMU kernel's physical entry and static Image symbols onto the
-split, bind MMIO/DMA mappings explicitly, remove kernel subtree copying from
-TTBR0, and adapt teardown/rollback accounting. Then qualify unchanged EL0 binaries,
-high-address exclusion from EL0, fork/exec/COW/pager/IPC and ASID retirement with
-consecutive SMP-8 evidence. The high diagnostic does not exercise those paths.
-Afterward bind RK3588's full reserved memory map and device resources to the
-scheduler/service boot and repeat the VM and Silt acceptance on physical hardware.
+The [full QEMU migration](arm64-high-kernel.md) now exercises scheduler/EL0 paths
+from high addresses, with independent TTBR0 ownership and consecutive SMP-8
+regression evidence. The historical results above describe the earlier diagnostic
+checkpoint and its exact retained board Image.
+
+Next bind RK3588's full reserved memory map and device resources to scheduler/service
+boot and repeat the VM and Silt acceptance on physical hardware. The full QEMU
+ELF remains a fixed-load QEMU image; it is not a board-loadable ARM64 Image.

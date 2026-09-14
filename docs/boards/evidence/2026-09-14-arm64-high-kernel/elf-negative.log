@@ -1,0 +1,5 @@
+PASS reject high-entry: invalid executable architecture, physical entry or PHDR size
+PASS reject wrong-text-va: segment 2: invalid VA/PA layout or overlap
+PASS reject writable-text: expected physical RX/RW and high RX/R/RW LOAD segments
+PASS reject oversized-bootstrap: segment 2: invalid VA/PA layout or overlap
+PASS original ELF

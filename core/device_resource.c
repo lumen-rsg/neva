@@ -1,3 +1,4 @@
+#include "kernel_address.h"
 #include "physical_access.h"
 #include "device_resource.h"
 
@@ -166,11 +167,11 @@ static int device_generation_current(const NevaDeviceObject* device,
 }
 
 static uint32_t mmio_read32(uintptr_t base, uint32_t offset) {
-    return *(volatile uint32_t*)(base + offset);
+    return *(volatile uint32_t*)mmio_to_kernel(base + offset);
 }
 
 static void mmio_write32(uintptr_t base, uint32_t offset, uint32_t value) {
-    *(volatile uint32_t*)(base + offset) = value;
+    *(volatile uint32_t*)mmio_to_kernel(base + offset) = value;
 }
 
 static int reset_transport(NevaDeviceObject* device) {

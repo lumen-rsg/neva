@@ -1,0 +1,42 @@
+ninja: Entering directory `/home/cv2/CLionProjects/neva-microkernel/build-meson'
+[1/12] Compiling C object neva-fault-access.elf.p/core_kmain.c.o
+[2/12] Compiling C object neva-fault-access.elf.p/core_panic.c.o
+[3/12] Compiling C object neva-fault-access.elf.p/core_byte_stream.c.o
+[4/12] Compiling C object neva-panic.elf.p/core_panic.c.o
+[5/12] Compiling C object neva-panic.elf.p/core_byte_stream.c.o
+[6/12] Compiling C object neva-fault-access.elf.p/core_mmu.c.o
+[7/12] Linking target neva-fault-access.elf
+[7/12] Running external command fault-access-test (wrapped by meson to set env)
+[0.004 cpu=0] [ INF ] booting neva microkernel...
+[0.010 cpu=0] [ INF ] free-list allocator ready..
+[0.018 cpu=0] [ WRN ] smp: no valid DTB topology; keeping boot CPU only.
+[0.018 cpu=0] [ INF ] smp: cpu count=1
+[0.030 cpu=0] [ INF ] PMM: Buddy allocator online.
+[0.030 cpu=0] [ INF ]   Total pages: 32768
+[0.031 cpu=0] [ INF ]   Free pages:  32018
+[0.114 cpu=0] [ WRN ] MMU: PAN unavailable on this CPU.
+[0.114 cpu=0] [ INF ] MMU: Enabled (shared high TTBR1, empty TTBR0, caches on).
+[0.116 cpu=0] [ INF ] MMU_HIGH_LAYOUT: cpu verified 0
+[0.117 cpu=0] [ INF ] FAULT_ACCESS_TEST: PASS[10/12] Linking target neva-panic.elf
+[11/12] Running external command panic-test (wrapped by meson to set env)
+[0.003 cpu=0] [ INF ] booting neva microkernel...
+[0.004 cpu=0] [ INF ] free-list allocator ready..
+[0.011 cpu=0] [ WRN ] smp: no valid DTB topology; keeping boot CPU only.
+[0.012 cpu=0] [ INF ] smp: cpu count=1
+[0.018 cpu=0] [ INF ] PMM: Buddy allocator online.
+[0.018 cpu=0] [ INF ]   Total pages: 32768
+[0.018 cpu=0] [ INF ]   Free pages:  32018
+[0.060 cpu=0] [ WRN ] MMU: PAN unavailable on this CPU.
+[0.061 cpu=0] [ INF ] MMU: Enabled (shared high TTBR1, empty TTBR0, caches on).
+[0.062 cpu=0] [ INF ] MMU_HIGH_LAYOUT: cpu verified 0
+
+PANIC_RECORD version=1 sequence=1 cpu=0 reason=el1-sync-fault
+PANIC_SYNDROME esr=0x0000000096000044 ec=37 far=0x0000000030000000 far_kind=device-or-unmapped x0=0x0000000030000000 x1=0x0000000000000001
+PANIC_CONTEXT registers=31 backtrace=3
+PANIC_BT index=0 text_offset=0x0000000000004108
+PANIC_BT index=1 text_offset=0x0000000000004100
+PANIC_BT index=2 text_offset=0x00000000000000e4
+PANIC_RECORD complete=1
+panic_test: PASS
+INFO: autodetecting backend as ninja
+INFO: calculating backend command to run: /usr/bin/ninja -C /home/cv2/CLionProjects/neva-microkernel/build-meson fault-access-test panic-test

@@ -1,10 +1,6 @@
 #pragma once
 #include "boot_mmu.h"
-
-#define KERNEL_DIRECT_BASE 0xffff000000000000UL
-#define KERNEL_IMAGE_BASE 0xffff800000000000UL
-#define KERNEL_MMIO_BASE 0xffff900000000000UL
-#define KERNEL_DIRECT_LIMIT (1UL << 47)
+#include "kernel_address.h"
 
 // Construction happens with translation disabled; tables belong to the Image.
 void high_boot_reset(void);

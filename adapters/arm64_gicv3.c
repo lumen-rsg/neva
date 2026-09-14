@@ -1,3 +1,4 @@
+#include "kernel_address.h"
 //
 // Created by cv2 on 21.04.2026.
 //
@@ -12,8 +13,8 @@
 #include <stdint.h>
 
 // QEMU virt GICv3 memory map
-#define GICD_BASE       0x08000000UL
-#define GICR_BASE       0x080A0000UL
+#define GICD_BASE       ((uintptr_t)mmio_to_kernel(0x08000000UL))
+#define GICR_BASE       ((uintptr_t)mmio_to_kernel(0x080A0000UL))
 
 // Each CPU's redistributor occupies two 64KB frames (RD + SGI)
 #define GICR_STRIDE     0x20000UL

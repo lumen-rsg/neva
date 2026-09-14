@@ -47,6 +47,12 @@ the live parent state, caught signals restore the interrupted state at
 Kernel C remains compiled with `-mgeneral-regs-only`, while EL0 applications may
 use the hardware floating-point and vector instruction set.
 
+The full QEMU kernel executes through a shared high TTBR1 root. Each process
+owns its low TTBR0 hierarchy, while idle uses an empty lower root. Physical frame
+ownership is separate from RAM, linked Image and MMIO pointers. See
+[the high-kernel checkpoint](arm64-high-kernel.md) for protections, qualification
+and the remaining RK3588 binding.
+
 ## Boundary rule
 
 New EL1 functionality must pass both tests:

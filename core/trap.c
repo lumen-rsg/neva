@@ -904,13 +904,6 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                     frame->x[0] = (uint64_t)-1;
                     break;
                 }
-                if (mmu_copy_kernel_mapping(child_as) < 0) {
-                    destroy_process_address_space(child_as);
-                    kfree(child);
-                    kfree(child_kstack);
-                    frame->x[0] = (uint64_t)-1;
-                    break;
-                }
 
                 // Transactionally share inheritable private pages with COW.
                 if (mmu_fork_user_mapping(child_as, parent->address_space) < 0) {
@@ -1132,7 +1125,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 ElfLoadResult elf_result;
                 int actual_argc = 0;
                 int load_status = -1;
-                if (new_as && mmu_copy_kernel_mapping(new_as) == 0) {
+                if (new_as) {
                     load_status = vmo_executable
                         ? elf_load_vmo(new_as, (VmObject*)executable, 0,
                                        &elf_result)

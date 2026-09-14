@@ -1,0 +1,19 @@
+ninja: Entering directory `/home/cv2/CLionProjects/neva-microkernel/build-qemu-diagnostic'
+[1/8] Compiling C object platforms/diagnostic/neva-diagnostic.elf.p/.._.._adapters_linear_physical_access.c.o
+[2/8] Compiling C object platforms/diagnostic/neva-diagnostic.elf.p/.._.._core_asid.c.o
+[3/8] Compiling C object platforms/diagnostic/neva-diagnostic.elf.p/.._.._core_bringup_vm.c.o
+[4/8] Compiling C object platforms/diagnostic/neva-diagnostic.elf.p/.._.._core_dtb.c.o
+[5/8] Compiling C object platforms/diagnostic/neva-diagnostic.elf.p/.._.._core_bringup.c.o
+[6/8] Compiling C object platforms/diagnostic/neva-diagnostic.elf.p/.._.._core_pmm.c.o
+[7/8] Linking target platforms/diagnostic/neva-diagnostic.elf
+[8/8] Generating platforms/diagnostic/neva-image with a custom command
+1/5 neva-microkernel:boot-mmu-tables               OK               0.01s
+2/5 neva-microkernel:arm64-diagnostic-image        OK               0.02s
+3/5 neva-microkernel:boot-pmm                      OK               0.12s
+4/5 neva-microkernel:arm64-diagnostic-tlb-negative OK               1.64s
+5/5 neva-microkernel:arm64-diagnostic-boot         OK              20.11s
+
+Ok:                5   
+Fail:              0   
+
+Full log written to /home/cv2/CLionProjects/neva-microkernel/build-qemu-diagnostic/meson-logs/testlog.txt

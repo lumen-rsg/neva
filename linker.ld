@@ -1,44 +1,59 @@
 ENTRY(_start)
 PHDRS
 {
-    text PT_LOAD FLAGS(5);    /* PF_R | PF_X */
-    rodata PT_LOAD FLAGS(4);  /* PF_R */
-    data PT_LOAD FLAGS(6);    /* PF_R | PF_W */
+    boot PT_LOAD FLAGS(5);
+    tables PT_LOAD FLAGS(6);
+    text PT_LOAD FLAGS(5);
+    rodata PT_LOAD FLAGS(4);
+    data PT_LOAD FLAGS(6);
 }
-
 SECTIONS
 {
-    /* QEMU virt starts at 0x40000000 */
-    . = 0x40000000;
+    __image_phys_base = 0x40000000;
+    __image_virt_base = 0xffff800000000000;
+    . = __image_phys_base;
+    .boot : { KEEP(*(.text.boot)) } :boot
+    . = ALIGN(4096);
+    .boot_tables (NOLOAD) : {
+        __boot_tables_phys = .;
+        . += 8 * 4096;
+    } :tables
+    ASSERT(. <= __image_phys_base + 0x10000, "physical trampoline exceeds 64 KiB")
 
-    .text : {
+    . = __image_virt_base + 0x10000;
+    .text : AT(__image_phys_base + 0x10000) {
         __text_start = .;
-        KEEP(*(.text.boot))
         *(.text .text.*)
     } :text
     . = ALIGN(4096);
     __text_end = .;
-
-    .rodata : { *(.rodata .rodata.*) } :rodata
+    .rodata : AT(ADDR(.rodata) - __image_virt_base + __image_phys_base) {
+        *(.rodata .rodata.*)
+    } :rodata
     . = ALIGN(4096);
     __rodata_end = .;
-
-    .data : { *(.data .data.*) } :data
-
-    .bss (NOLOAD) : {
+    .data : AT(ADDR(.data) - __image_virt_base + __image_phys_base) {
+        *(.data .data.*)
+    } :data
+    .bss (NOLOAD) : AT(ADDR(.bss) - __image_virt_base + __image_phys_base) {
         . = ALIGN(16);
         __bss_start = .;
-        *(.bss .bss.*)
-        *(COMMON)
+        *(.bss .bss.*) *(COMMON)
+        . = ALIGN(16);
         __bss_end = .;
+        . = ALIGN(4096);
+        __cpu_stack_slots_start = .;
+        . += 4096;
+        __cpu_stacks_start = .;
+        . += 0x11000 * 8 - 4096;
+        __cpu_stacks_end = .;
+        _stack_top = __cpu_stacks_start + 0x10000;
+        __end = .;
     } :data
-
-    /* Reserve per-CPU stacks: 64KB each for up to MAX_CPUS CPUs */
-    . = ALIGN(4096);
-    __cpu_stacks_start = .;
-    . += 0x10000 * 8;           /* 8 CPUs * 64KB = 512KB */
-    __cpu_stacks_end = .;
-    _stack_top = __cpu_stacks_start + 0x10000;  /* CPU 0 stack top */
-
-    __end = .;
+    __bss_phys_start = __bss_start - __image_virt_base + __image_phys_base;
+    __bss_phys_end = __bss_end - __image_virt_base + __image_phys_base;
+    __end_phys = __end - __image_virt_base + __image_phys_base;
+    __cpu_stacks_phys = __cpu_stacks_start - __image_virt_base + __image_phys_base;
+    ASSERT(__end_phys <= __image_phys_base + 0x40000000, "Image exceeds bootstrap RAM view")
+    secondary_entry = __secondary_phys - __image_phys_base + __image_virt_base;
 }

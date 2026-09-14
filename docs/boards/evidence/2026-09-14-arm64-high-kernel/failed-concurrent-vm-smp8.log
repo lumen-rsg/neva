@@ -1,0 +1,197 @@
+ninja: Entering directory `/home/cv2/CLionProjects/neva-microkernel/build-meson'
+[0/1] Running external command vm-failure-test-smp8 (wrapped by meson to set env)
+
+=== Launching QEMU ===
+Waiting for boot...
+BOOT FAILED: never got shell prompt
+Output so far:
+[0.007 cpu=0] [ INF ] booting neva microkernel...
+[0.009 cpu=0] [ INF ] free-list allocator ready..
+[0.015 cpu=0] [ INF ] DTB: RAM size=134217728
+[0.015 cpu=0] [ INF ] DTB: virtio count=32
+[0.016 cpu=0] [ INF ] DTB: cpu_count=8
+[0.016 cpu=0] [ INF ] DTB: psci_conduit=1
+[0.017 cpu=0] [ INF ] smp: cpu count=8
+[0.028 cpu=0] [ INF ] PMM: Buddy allocator online.
+[0.029 cpu=0] [ INF ]   Total pages: 32768
+[0.029 cpu=0] [ INF ]   Free pages:  32017
+[0.088 cpu=0] [ WRN ] MMU: PAN unavailable on this CPU.
+[0.088 cpu=0] [ INF ] MMU: Enabled (shared high TTBR1, empty TTBR0, caches on).
+[0.090 cpu=0] [ INF ] MMU_HIGH_LAYOUT: cpu verified 0
+[0.091 cpu=0] [ INF ] kmalloc: dynamic heap bytes=1048576
+[0.092 cpu=0] [ INF ] device catalog: virtio id=1
+[0.093 cpu=0] [ INF ] device catalog: transport=27
+[0.093 cpu=0] [ INF ] device catalog: virtio id=2
+[0.093 cpu=0] [ INF ] device catalog: transport=28
+[0.094 cpu=0] [ INF ] device catalog: virtio id=2
+[0.094 cpu=0] [ INF ] device catalog: transport=29
+[0.094 cpu=0] [ INF ] device catalog: virtio id=2
+[0.094 cpu=0] [ INF ] device catalog: transport=30
+[0.094 cpu=0] [ INF ] device catalog: virtio id=2
+[0.094 cpu=0] [ INF ] device catalog: transport=31
+[0.095 cpu=0] [ INF ] GICv3 initialized.
+[0.096 cpu=0] [ INF ] generic timer initialized.
+[0.097 cpu=0] [ INF ] B5_KERNEL_STORAGE_CUTOVER: EL0 providers own disks PASS
+[0.097 cpu=0] [ INF ] B7_KERNEL_DEVICE_CUTOVER: delegated resources PASS
+[0.097 cpu=0] [ INF ] B9_KERNEL_BOUNDARY: retired EL1 services absent PASS
+[0.490 cpu=0] [ INF ] B2_BOOT_BUNDLE: VERIFIED
+[0.491 cpu=0] [ INF ] B2_KERNEL_CUTOVER: initd-only PASS
+[0.492 cpu=0] [ INF ] timer: cpu verified 0
+[0.493 cpu=0] [ INF ] smp: starting cpu 1
+[0.494 cpu=1] [ INF ] MMU_HIGH_LAYOUT: cpu verified 1
+[0.498 cpu=0] [ INF ] timer: cpu verified 1
+[0.498 cpu=0] [ INF ] smp: starting cpu 2
+[0.506 cpu=2] [ INF ] MMU_HIGH_LAYOUT: cpu verified 2
+[0.509 cpu=0] [ INF ] timer: cpu verified 2
+[0.509 cpu=0] [ INF ] smp: starting cpu 3
+[0.514 cpu=3] [ INF ] MMU_HIGH_LAYOUT: cpu verified 3
+[0.520 cpu=0] [ INF ] timer: cpu verified 3
+[0.520 cpu=0] [ INF ] smp: starting cpu 4
+[0.521 cpu=4] [ INF ] MMU_HIGH_LAYOUT: cpu verified 4
+[0.523 cpu=0] [ INF ] timer: cpu verified 4
+[0.523 cpu=0] [ INF ] smp: starting cpu 5
+[0.529 cpu=5] [ INF ] MMU_HIGH_LAYOUT: cpu verified 5
+[0.545 cpu=0] [ INF ] timer: cpu verified 5
+[0.546 cpu=0] [ INF ] smp: starting cpu 6
+[0.547 cpu=6] [ INF ] MMU_HIGH_LAYOUT: cpu verified 6
+[0.555 cpu=0] [ INF ] timer: cpu verified 6
+[0.555 cpu=0] [ INF ] smp: starting cpu 7
+[0.556 cpu=7] [ INF ] MMU_HIGH_LAYOUT: cpu verified 7
+[0.559 cpu=0] [ INF ] timer: cpu verified 7
+[0.559 cpu=0] [ INF ] smp: online cpus=8
+initd: capability-native service manager starting
+B2_BOOT_BUNDLE_OBJECT: PASS
+B9_COMPATIBILITY_REMOVAL: fixed catalog/no path spawn PASS
+initd: start unit=blockd.service
+initd: start unit=netd.service
+initd: start unit=named.service
+B3_NAMED_READY: PASS
+initd: start unit=ttyd.service
+B4_EL0_IRQ: delivered PASS
+initd: start unit=compositor.service
+initd: ready unit=named.service
+compositord: device class absent: 3
+compositord: headless ready
+initd: ready unit=ttyd.service
+C8_TTYD: EL0 line discipline ready
+initd: start unit=tcpipd: started, pid=tcpip.service
+initd: ready unit=netd.service
+16
+B7_EL0_NET_DRIVER: ready PASS
+B4_EL0_BLOCKD: read/write/flush PASS
+initd: start unit=terminal.service
+initd: ready unit=compositor.service
+B7_NET_RING_CORRUPTION: fail-closed PASS
+B7_NET_PACKET_RING: bounded shared transport PASS
+tcpipd: MAC=52:54:00:12:34:56
+initd: start unit=ext4fs.service
+tcpipd: DHCP discover sent
+B7_NETWORK_WORKLOAD_TICKS: 2902367 PASS
+initd: start unit=fat32fs.service
+initd: start unit=nevfsfs.service
+initd: ready unit=blockd.service
+initd: ready unit=tcpip.service
+B4_EL0_IRQ: delivered PASS
+B4_EL0_IRQ: delivered PASS
+B4_EL0_IRQ: delivered PASS
+initd: ready unit=fat32fs.service
+C6_PAGER_TEST: PASS
+C8_TTY_CONTRACT: canonical/raw/EOF/window/backpressure/lease/hangup PASS
+initd: ready unit=ext4fs.service
+C6_PAGER_TEST: PASS
+initd: start unit=vfsd.service
+initd: ready unit=nevfsfs.service
+C6_PAGER_TEST: PASS
+B5_EL0_PROVIDERS: fat32/ext4/nevfs PASS
+initd: start unit=provision.service
+initd: ready unit=vfsd.service
+B6_PROVISION_VIEW: remote account grant/no bootstrap VFS PASS
+provisiond: complete
+initd: start unit=auth.service
+initd: ready unit=provision.service
+initd: exit unit=provision.service
+B6_AUTH_ACCOUNT_VIEW: read-only isolation PASS
+authd: ready
+initd: start unit=block-client.service
+initd: start unit=shell.service
+B4_BLOCK_VALIDATION: fail-closed PASSinitd: start unit=vfs-client.service
+
+initd: ready unit=auth.service
+B2_INITD_READY: PASS
+C8_GUI_TERMINAL: headless PTY PASS
+initd: exit unit=compositor.service
+B4_RESET_ACTIVE_IO: admitted
+initd: exit unit=terminal.service
+FP_CONTEXT_TEST: PASS
+B8_AUTH_CAPABILITY: autologin proof confined PASS
+initd: start unit=compositor.servicecompositord: device class absent: 3B4_DURABLE_ORDER: write/flush/restore/flush PASS
+
+compositord: headless ready
+
+initd: ready unit=compositor.service
+B3_ACTIVATION_RESTART: PASS
+B4_CALLER_QUEUE_ORPHANED: PASS
+B4_BLOCK_SERVICE: volume/queue PASS
+initd: exit unit=block-client.service
+B8_FACTORY_SCOPE: non-root/owned-domain limits PASS
+B8_SESSION_READY: uid-scoped manager/catalog PASS
+C7_PROCESS_CAPABILITY: generation/sequence query PASS
+C7_JOB_CONTROL: group/FIFO/rights/recovery PASS
+C8_UART_SESSION: foreground terminal capability PASS
+C7_LIBSILT_MANAGER: scoped POSIX subset PASSinitd: exit unit=shell.service
+
+C7_FORK_EXEC: inherited/preserved membership PASSinitd: start unit=shell.service
+
+B8_USER_CATALOG: own-only lookup/no manager authority PASS
+B8_AUTH_CAPABILITY: autologin proof confined PASS
+B5_TRAVERSAL: normalized nested/enumerate PASS
+C7_MANAGER_RESTART: retained generation/query-only recovery PASS
+B5_PERMISSIONS: read-only method ceiling PASS
+C8_TTY_AUTHORITY: rights/type/generation rejection PASS
+B5_SYNTHETIC: dev/null proc/self PASS
+C8_SHELL_JOBS: foreground/background terminal control PASS
+B8_SESSION_FILESYSTEM: passwd visible/shadow denied PASS
+C6_EL0_CACHE: stable-key FIFO eviction PASS
+B5_PAGER: executable capability/PagerFile PASS
+C6_PAGER_VMO: supply/cache/invalidate/truncate/refill/lifecycle PASS
+C6_EXEC_FAULT: instruction fetch/resume PASS
+C9_PAGER_EXEC: PagerFile VMO to SYS_EXEC PASS
+FP_EXEC_TEST: clean replacement state PASS
+B6_UNIT_BOUNDARIES: manifest grants/private tmp/ambient deny PASS
+B4_RESET_RESTART: FAIL stage=1
+[20.588 cpu=6] [ ERR ] B2_INIT_DEATH_RECOVERY: ENTER
+B2_RESCUE_MODE: initd death recovered
+nsh: sealed recovery mode (console only)
+nsh[rescue]> compositord: control status=18446744073709551602
+B5_MUTATION: create/write/rename/link/unlink PASS
+B5_MUTATION_FAILURE: conflict rollback PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK_ERROR: exact generation retained PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_SHARED_DIRTY: first-write generation/dedup PASS
+C6_ASYNC_WRITEBACK: durable refill/clean PASS
+C6_SYNC_WRITEBACK: deadline/error/durable refill PASS
+C6_BATCH_WRITEBACK: two-page atomic admission/refill PASS
+C6_SYNC_INVALIDATE: clean eviction/refault PASS
+C6_ASYNC_BATCH: nonblocking two-page admission/join PASS
+C6_EL0_CACHE: stable-key quota/FIFO/counters PASS
+B6_SYSTEM_RO_NAMESPACE: sealed read/exec PASS
+B5_VFSD: namespace/data PASS
+
+FAILED: [code=1] meson-internal__vm-failure-test-smp8 
+env MESON_SOURCE_ROOT=/home/cv2/CLionProjects/neva-microkernel MESON_BUILD_ROOT=/home/cv2/CLionProjects/neva-microkernel/build-meson MESON_SUBDIR= 'MESONINTROSPECT=/usr/bin/meson introspect' /usr/bin/python3 ../tools/test_runner.py /home/cv2/CLionProjects/neva-microkernel/build-meson --skip-build --kernel=neva-vm-failure.elf --vm-failure-test --only=vm_failure_injection --smp=8
+ninja: build stopped: subcommand failed.
+INFO: autodetecting backend as ninja
+INFO: calculating backend command to run: /usr/bin/ninja -C /home/cv2/CLionProjects/neva-microkernel/build-meson vm-failure-test-smp8

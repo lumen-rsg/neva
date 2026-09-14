@@ -1,0 +1,652 @@
+[0.002 cpu=0] [ INF ] booting neva microkernel...
+[0.003 cpu=0] [ INF ] free-list allocator ready..
+[0.005 cpu=0] [ INF ] DTB: RAM size=134217728
+[0.005 cpu=0] [ INF ] DTB: virtio count=32
+[0.006 cpu=0] [ INF ] DTB: cpu_count=8
+[0.006 cpu=0] [ INF ] DTB: psci_conduit=1
+[0.006 cpu=0] [ INF ] smp: cpu count=8
+[0.010 cpu=0] [ INF ] PMM: Buddy allocator online.
+[0.010 cpu=0] [ INF ]   Total pages: 32768
+[0.010 cpu=0] [ INF ]   Free pages:  32018
+[0.031 cpu=0] [ WRN ] MMU: PAN unavailable on this CPU.
+[0.031 cpu=0] [ INF ] MMU: Enabled (shared high TTBR1, empty TTBR0, caches on).
+[0.032 cpu=0] [ INF ] MMU_HIGH_LAYOUT: cpu verified 0
+[0.032 cpu=0] [ INF ] kmalloc: dynamic heap bytes=1048576
+[0.032 cpu=0] [ INF ] device catalog: virtio id=1
+[0.032 cpu=0] [ INF ] device catalog: transport=27
+[0.033 cpu=0] [ INF ] device catalog: virtio id=2
+[0.033 cpu=0] [ INF ] device catalog: transport=28
+[0.033 cpu=0] [ INF ] device catalog: virtio id=2
+[0.033 cpu=0] [ INF ] device catalog: transport=29
+[0.033 cpu=0] [ INF ] device catalog: virtio id=2
+[0.033 cpu=0] [ INF ] device catalog: transport=30
+[0.033 cpu=0] [ INF ] device catalog: virtio id=2
+[0.033 cpu=0] [ INF ] device catalog: transport=31
+[0.033 cpu=0] [ INF ] GICv3 initialized.
+[0.034 cpu=0] [ INF ] generic timer initialized.
+[0.034 cpu=0] [ INF ] B5_KERNEL_STORAGE_CUTOVER: EL0 providers own disks PASS
+[0.034 cpu=0] [ INF ] B7_KERNEL_DEVICE_CUTOVER: delegated resources PASS
+[0.034 cpu=0] [ INF ] B9_KERNEL_BOUNDARY: retired EL1 services absent PASS
+[0.159 cpu=0] [ INF ] B2_BOOT_BUNDLE: VERIFIED
+[0.160 cpu=0] [ INF ] B2_KERNEL_CUTOVER: initd-only PASS
+[0.160 cpu=0] [ INF ] timer: cpu verified 0
+[0.160 cpu=0] [ INF ] smp: starting cpu 1
+[0.161 cpu=1] [ INF ] MMU_HIGH_LAYOUT: cpu verified 1
+[0.162 cpu=0] [ INF ] timer: cpu verified 1
+[0.163 cpu=0] [ INF ] smp: starting cpu 2
+[0.163 cpu=2] [ INF ] MMU_HIGH_LAYOUT: cpu verified 2
+[0.164 cpu=0] [ INF ] timer: cpu verified 2
+[0.164 cpu=0] [ INF ] smp: starting cpu 3
+[0.164 cpu=3] [ INF ] MMU_HIGH_LAYOUT: cpu verified 3
+[0.165 cpu=0] [ INF ] timer: cpu verified 3
+[0.165 cpu=0] [ INF ] smp: starting cpu 4
+[0.166 cpu=4] [ INF ] MMU_HIGH_LAYOUT: cpu verified 4
+[0.167 cpu=0] [ INF ] timer: cpu verified 4
+[0.167 cpu=0] [ INF ] smp: starting cpu 5
+[0.167 cpu=5] [ INF ] MMU_HIGH_LAYOUT: cpu verified 5
+[0.168 cpu=0] [ INF ] timer: cpu verified 5
+[0.168 cpu=0] [ INF ] smp: starting cpu 6
+[0.169 cpu=6] [ INF ] MMU_HIGH_LAYOUT: cpu verified 6
+[0.170 cpu=0] [ INF ] timer: cpu verified 6
+[0.170 cpu=0] [ INF ] smp: starting cpu 7
+[0.170 cpu=7] [ INF ] MMU_HIGH_LAYOUT: cpu verified 7
+[0.171 cpu=0] [ INF ] timer: cpu verified 7
+[0.171 cpu=0] [ INF ] smp: online cpus=8
+initd: capability-native service manager starting
+B2_BOOT_BUNDLE_OBJECT: PASS
+B9_COMPATIBILITY_REMOVAL: fixed catalog/no path spawn PASS
+initd: start unit=blockd.service
+initd: start unit=netd.service
+initd: start unit=named.service
+B3_NAMED_READY: PASS
+initd: start unit=ttyd.service
+initd: start unit=compositor.service
+initd: ready unit=named.service
+compositord: device class absent: 3
+compositord: headless ready
+B4_EL0_IRQ: delivered PASS
+B4_EL0_BLOCKD: read/write/flush PASS
+initd: start unit=tcpip.service
+initd: ready unit=netd.service
+B7_EL0_NET_DRIVER: ready PASStcpipd: started, pid=
+16
+initd: ready unit=ttyd.service
+C8_TTYD: EL0 line discipline ready
+initd: start unit=terminal.service
+initd: ready unit=compositor.service
+B7_NET_RING_CORRUPTION: fail-closed PASS
+B7_NET_PACKET_RING: bounded shared transport PASSinitd: start unit=
+tcpipd: MAC=5ext4fs.service2:54
+:00:12:34:56
+initd: start unit=fat32fs.service
+tcpipd: DHCP discover sent
+B7_NETWORK_WORKLOAD_TICKS: 207394 PASS
+initd: start unit=nevfsfs.service
+initd: ready unit=blockd.service
+initd: ready unit=tcpip.service
+B4_EL0_IRQ: delivered PASS
+B4_EL0_IRQ: delivered PASS
+B4_EL0_IRQ: delivered PASS
+initd: ready unit=fat32fs.service
+C6_PAGER_TEST: PASS
+initd: ready unit=ext4fs.service
+C6_PAGER_TEST: PASS
+C8_TTY_CONTRACT: canonical/raw/EOF/window/backpressure/lease/hangup PASS
+initd: start unit=vfsd.service
+initd: ready unit=nevfsfs.service
+C6_PAGER_TEST: PASS
+B5_EL0_PROVIDERS: fat32/ext4/nevfs PASS
+initd: start unit=provision.service
+initd: ready unit=vfsd.service
+B6_PROVISION_VIEW: remote account grant/no bootstrap VFS PASS
+provisiond: complete
+initd: start unit=auth.service
+initd: ready unit=provision.service
+initd: exit unit=provision.service
+B6_AUTH_ACCOUNT_VIEW: read-only isolation PASS
+authd: ready
+initd: start unit=block-client.service
+B4_BLOCK_VALIDATION: fail-closed PASS
+initd: start unit=shell.service
+initd: start unit=vfs-client.service
+initd: ready unit=auth.service
+B2_INITD_READY: PASS
+B4_RESET_ACTIVE_IO: admitted
+C8_GUI_TERMINAL: headless PTY PASS
+initd: exit unit=terminal.service
+initd: exit unit=compositor.service
+FP_CONTEXT_TEST: PASS
+B8_AUTH_CAPABILITY: autologin proof confined PASS
+B4_DURABLE_ORDER: write/flush/restore/flush PASS
+B4_CALLER_QUEUE_ORPHANED: PASS
+B4_BLOCK_SERVICE: volume/queue PASS
+initd: start unit=compositor.service
+compositord: device class absent: 3
+compositord: headless ready
+initd: exit unit=block-client.service
+initd: ready unit=compositor.service
+B3_ACTIVATION_RESTART: PASS
+B8_FACTORY_SCOPE: non-root/owned-domain limits PASS
+B8_SESSION_READY: uid-scoped manager/catalog PASS
+C7_PROCESS_CAPABILITY: generation/sequence query PASS
+C7_JOB_CONTROL: group/FIFO/rights/recovery PASS
+C8_UART_SESSION: foreground terminal capability PASS
+C7_LIBSILT_MANAGER: scoped POSIX subset PASSinitd: exit unit=shell.service
+
+B5_TRAVERSAL: normalized nested/enumerate PASS
+B5_PERMISSIONS: read-only method ceiling PASS
+B5_SYNTHETIC: dev/null proc/self PASS
+C7_FORK_EXEC: inherited/preserved membership PASS
+B8_USER_CATALOG: own-only lookup/no manager authority PASS
+initd: start unit=shell.service
+B8_AUTH_CAPABILITY: autologin proof confined PASS
+C7_MANAGER_RESTART: retained generation/query-only recovery PASS
+C8_TTY_AUTHORITY: rights/type/generation rejection PASS
+C8_SHELL_JOBS: foreground/background terminal control PASS
+B8_SESSION_FILESYSTEM: passwd visible/shadow denied PASSC6_EL0_CACHE: stable-key FIFO eviction PASS
+
+B5_PAGER: executable capability/PagerFile PASS
+C6_PAGER_VMO: supply/cache/invalidate/truncate/refill/lifecycle PASS
+C6_EXEC_FAULT: instruction fetch/resume PASS
+C9_PAGER_EXEC: PagerFile VMO to SYS_EXEC PASS
+FP_EXEC_TEST: clean replacement state PASS
+B6_UNIT_BOUNDARIES: manifest grants/private tmp/ambient deny PASS
+B5_MUTATION: create/write/rename/link/unlink PASS
+B5_MUTATION_FAILURE: conflict rollback PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK_ERROR: exact generation retained PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_SHARED_DIRTY: first-write generation/dedup PASS
+C6_ASYNC_WRITEBACK: durable refill/clean PASS
+C6_SYNC_WRITEBACK: deadline/error/durable refill PASS
+C6_BATCH_WRITEBACK: two-page atomic admission/refill PASS
+C6_SYNC_INVALIDATE: clean eviction/refault PASS
+C6_ASYNC_BATCH: nonblocking two-page admission/join PASS
+C6_EL0_CACHE: stable-key quota/FIFO/counters PASS
+B6_SYSTEM_RO_NAMESPACE: sealed read/exec PASS
+B5_VFSD: namespace/data PASS
+initd: exit unit=vfs-client.service
+B4_CALLER_DEATH_RECLAIM: exact charges PASS
+initd: exit unit=blockd.service
+initd: start unit=blockd.service
+B4_EL0_IRQ: delivered PASS
+B4_EL0_BLOCKD: read/write/flush PASS
+initd: ready unit=blockd.service
+B4_RESET_ACTIVE_IO: admitted
+[3.306 cpu=5] [ ERR ] Thread fault
+[3.306 cpu=5] [ ERR ]   ESR=0x000000009200004F
+[3.306 cpu=5] [ ERR ]   EC=0x0000000000000024
+[3.306 cpu=5] [ ERR ]   FAR=0x000000000400FE50
+[3.306 cpu=5] [ ERR ]   ELR=0x0000000000013BA0
+initd: exit unit=blockd.service
+initd: start unit=blockd.service
+B4_EL0_IRQ: delivered PASS
+B4_EL0_BLOCKD: read/write/flush PASS
+initd: ready unit=blockd.service
+D4_BLOCK_READ: status=18446744073709551597 descriptor=18446744073709551611 bytes=0 expected=512 sector=720 volume=4
+B4_EL0_IRQ: delivered PASS
+B4_DEVICE_REMOVAL: catalog/resources stale PASS
+B4_RESET_RESTART: stale/inflight/rebind PASS
+B5_BLOCK_RESTART_RECOVERY: namespace/data PASS
+initd: exit unit=nevfsfs.service
+initd: start unit=nevfsfs.service
+B5_JOURNAL_RECOVERY: committed replay PASS
+initd: ready unit=nevfsfs.service
+C6_PAGER_TEST: PASS
+initd: exit unit=vfsd.service
+initd: start unit=vfsd.service
+B5_EL0_PROVIDERS: fat32/ext4/nevfs PASS
+initd: ready unit=vfsd.service
+B5_PROVIDER_RESTART: provider/vfsd/data PASS
+B6_EMPTY_NAMESPACE_RESTART: stable deny PASS
+B6_SYSTEM_RO_NAMESPACE_RESTART: stable read-only PASS
+B6_AUTH_ACCOUNT_VIEW_RESTART: stable isolation PASS
+B6_AUTH_ACCOUNT_CONSUMER: remote login path PASS
+initd: exit unit=netd.service
+initd: start unit=netd.service
+initd: ready unit=netd.service
+B7_EL0_NET_DRIVER: ready PASS
+initd: exit unit=netd.service
+initd: exit unit=tcpip.service
+initd: start unit=netd.service
+initd: start unit=tcpip.servicetcpipd: started, pid=40
+initd: ready unit=netd.service
+B7_EL0_NET_DRIVER: ready PASS
+
+B7_NET_RING_CORRUPTION: fail-closed PASS
+B7_NET_PACKET_RING: bounded shared transport PASS
+tcpipd: MAC=52:54:00:12:34:56
+tcpipd: DHCP discover sent
+B7_NETWORK_WORKLOAD_TICKS: 190363 PASS
+initd: ready unit=tcpip.service
+initd: exit unit=compositor.service
+compositord: device class absent: initd: start unit=3compositor.service
+
+compositord: headless ready
+initd: ready unit=compositor.service
+B7_DRIVER_RESTART: reset/ring/consumer PASS
+initd: exit unit=ttyd.service
+initd: start unit=ttyd.service
+initd: ready unit=ttyd.service
+C8_TTYD: EL0 line discipline ready
+C8_TTY_RESTART: foreground authority restored PASS
+B3_INITD_READY: PASSC8_TTY_RESTART: foreground authority restored PASS
+
+SILT_SESSION_READY: sh startup complete
+silt$ /bin/echo; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+
+
+CU_STATUS=0
+silt$ /bin/echo one '' 'two words'; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+one  two words
+
+CU_STATUS=0
+silt$ /bin/echo -n word; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+word
+CU_STATUS=0
+silt$ /bin/echo -ne 'a\nb'; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+a
+b
+CU_STATUS=0
+silt$ /bin/echo -e -E 'a\nb'; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+a\nb
+
+CU_STATUS=0
+silt$ /bin/echo -nx word; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+-nx word
+
+CU_STATUS=0
+silt$ /bin/echo - word; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+- word
+
+CU_STATUS=0
+silt$ /bin/echo -- word; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+-- word
+
+CU_STATUS=0
+silt$ /bin/echo --help word; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+--help word
+
+CU_STATUS=0
+silt$ /bin/echo -e '\x41\x4a'; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+AJ
+
+CU_STATUS=0
+silt$ /bin/echo -e '\0101\101'; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+AA
+
+CU_STATUS=0
+silt$ /bin/echo -e 'a\0b' >/tmp/cu; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+
+CU_STATUS=0
+silt$ /bin/check-pipes hex </tmp/cu; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+6100620a
+
+CU_STATUS=0
+silt$ /bin/echo -e 'a\cignored' later; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+a
+CU_STATUS=0
+silt$ /bin/echo -e '\q\xZ'; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+\q\xZ
+
+CU_STATUS=0
+silt$ /bin/echo -e '\\'; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+\
+
+CU_STATUS=0
+silt$ /bin/echo -ne '\a\b\e\f\n\r\t\v' >/tmp/cu; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+
+CU_STATUS=0
+silt$ /bin/check-pipes hex </tmp/cu; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+07081b0c0a0d090b
+
+CU_STATUS=0
+silt$ /bin/echo -e 'end\'; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+end\
+
+CU_STATUS=0
+silt$ /bin/echo -e 'a\tb'; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+a	b
+
+CU_STATUS=0
+silt$ POSIXLY_CORRECT=1 /bin/echo -e 'a\nb'; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+-e a
+b
+
+CU_STATUS=0
+silt$ POSIXLY_CORRECT=1 /bin/echo -n 'a\nb'; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+a
+b
+CU_STATUS=0
+silt$ /bin/basename ''; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+
+
+CU_STATUS=0
+silt$ /bin/dirname ''; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+.
+
+CU_STATUS=0
+silt$ /bin/basename /; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+/
+
+CU_STATUS=0
+silt$ /bin/dirname /; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+/
+
+CU_STATUS=0
+silt$ /bin/basename //; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+/
+
+CU_STATUS=0
+silt$ /bin/dirname //; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+/
+
+CU_STATUS=0
+silt$ /bin/basename ////; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+/
+
+CU_STATUS=0
+silt$ /bin/dirname ////; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+/
+
+CU_STATUS=0
+silt$ /bin/basename file; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+file
+
+CU_STATUS=0
+silt$ /bin/dirname file; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+.
+
+CU_STATUS=0
+silt$ /bin/basename ./file; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+file
+
+CU_STATUS=0
+silt$ /bin/dirname ./file; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+.
+
+CU_STATUS=0
+silt$ /bin/basename a/b///; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+b
+
+CU_STATUS=0
+silt$ /bin/dirname a/b///; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+a
+
+CU_STATUS=0
+silt$ /bin/basename '/two words/a b'; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+a b
+
+CU_STATUS=0
+silt$ /bin/dirname '/two words/a b'; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+/two words
+
+CU_STATUS=0
+silt$ /bin/basename a/../b; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+b
+
+CU_STATUS=0
+silt$ /bin/dirname a/../b; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+a/..
+
+CU_STATUS=0
+silt$ /bin/basename '/café/été'; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+été
+
+CU_STATUS=0
+silt$ /bin/dirname '/café/été'; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+/café
+
+CU_STATUS=0
+silt$ /bin/basename /a/file.c .c; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+file
+
+CU_STATUS=0
+silt$ /bin/basename file file; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+file
+
+CU_STATUS=0
+silt$ /bin/basename f long; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+f
+
+CU_STATUS=0
+silt$ /bin/basename f ''; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+f
+
+CU_STATUS=0
+silt$ /bin/basename -a a/b c/d; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+b
+d
+
+CU_STATUS=0
+silt$ /bin/basename -s .c a.c b.c; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+a
+b
+
+CU_STATUS=0
+silt$ /bin/basename --suffix=.c a.c; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+a
+
+CU_STATUS=0
+silt$ /bin/basename --suff=.c a.c; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+a
+
+CU_STATUS=0
+silt$ /bin/basename -az a/b c/d >/tmp/cu; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+
+CU_STATUS=0
+silt$ /bin/check-pipes hex </tmp/cu; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+62006400
+
+CU_STATUS=0
+silt$ /bin/basename -- -a; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+-a
+
+CU_STATUS=0
+silt$ /bin/basename 2>/dev/null; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+
+CU_STATUS=1
+silt$ /bin/basename a b c 2>/dev/null; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+
+CU_STATUS=1
+silt$ /bin/basename --bogus 2>/dev/null; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+
+CU_STATUS=1
+silt$ /bin/basename -s 2>/dev/null; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+
+CU_STATUS=1
+silt$ /bin/basename a/b -z; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+b
+
+CU_STATUS=0
+silt$ /bin/dirname a/b c/d; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+a
+c
+
+CU_STATUS=0
+silt$ /bin/dirname -z a/b c/d >/tmp/cu; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+
+CU_STATUS=0
+silt$ /bin/check-pipes hex </tmp/cu; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+61006300
+
+CU_STATUS=0
+silt$ /bin/dirname a/b -z c/d >/tmp/cu; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+
+CU_STATUS=0
+silt$ /bin/check-pipes hex </tmp/cu; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+61006300
+
+CU_STATUS=0
+silt$ /bin/dirname --zero a/b >/tmp/cu; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+
+CU_STATUS=0
+silt$ /bin/check-pipes hex </tmp/cu; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+6100
+
+CU_STATUS=0
+silt$ /bin/dirname -- -a; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+.
+
+CU_STATUS=0
+silt$ /bin/dirname 2>/dev/null; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+
+CU_STATUS=1
+silt$ /bin/dirname --bogus 2>/dev/null; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+
+CU_STATUS=1
+silt$ /bin/dirname --zero=x a/b 2>/dev/null; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+
+CU_STATUS=1
+silt$ /bin/echo --help; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+Usage: echo [SHORT-OPTION]... [STRING]...
+  or:  echo LONG-OPTION
+Echo the STRING(s) to standard output.
+
+  -n     do not output the trailing newline
+  -e     enable interpretation of backslash escapes
+  -E     disable interpretation of backslash escapes (default)
+      --help     display this help and exit
+      --version  output version information and exit
+
+If -e is in effect, the following sequences are recognized:
+
+  \\      backslash
+  \a      alert (BEL)
+  \b      backspace
+  \c      produce no further output
+  \e      escape
+  \f      form feed
+  \n      new line
+  \r      carriage return
+  \t      horizontal tab
+  \v      vertical tab
+  \0NNN   byte with octal value NNN (1 to 3 digits)
+  \xHH    byte with hexadecimal value HH (1 to 2 digits)
+
+Your shell may provide its own version of echo.
+
+Consider using the printf(1) command instead,
+as it avoids problems when outputting option-like strings.
+
+GNU coreutils: https://www.gnu.org/software/coreutils/
+Silt C2a port: echo; C locale.
+
+CU_STATUS=0
+silt$ /bin/echo --version; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+echo (GNU coreutils) 9.11
+Copyright (C) 2026 Free Software Foundation, Inc.
+License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.
+This is free software: you are free to change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.
+
+Written by Brian Fox, Chet Ramey.
+
+CU_STATUS=0
+silt$ /bin/echo a/b >&- 2>/dev/null; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+
+CU_STATUS=1
+silt$ /bin/basename --help; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+Usage: basename NAME [SUFFIX]
+  or:  basename OPTION... NAME...
+Print NAME with any leading directory components removed.
+If specified, also remove a trailing SUFFIX.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -a, --multiple
+         support multiple arguments and treat each as a NAME
+  -s, --suffix=SUFFIX
+         remove a trailing SUFFIX; implies -a
+  -z, --zero
+         end each output line with NUL, not newline
+      --help     display this help and exit
+      --version  output version information and exit
+
+Examples:
+  basename /usr/bin/sort          -> "sort"
+  basename include/stdio.h .h     -> "stdio"
+  basename -s .h include/stdio.h  -> "stdio"
+  basename -a any/str1 any/str2   -> "str1" followed by "str2"
+
+GNU coreutils: https://www.gnu.org/software/coreutils/
+Silt C2a port: basename; C locale.
+
+CU_STATUS=0
+silt$ /bin/basename --version; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+basename (GNU coreutils) 9.11
+Copyright (C) 2026 Free Software Foundation, Inc.
+License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.
+This is free software: you are free to change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.
+
+Written by David MacKenzie.
+
+CU_STATUS=0
+silt$ /bin/basename a/b >&- 2>/dev/null; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+
+CU_STATUS=1
+silt$ /bin/dirname --help; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+Usage: dirname [OPTION] NAME...
+Output each NAME with its last non-slash component and trailing slashes
+removed; if NAME contains no /'s, output '.' (meaning the current directory).
+
+  -z, --zero
+         end each output line with NUL, not newline
+      --help     display this help and exit
+      --version  output version information and exit
+
+Examples:
+  dirname /usr/bin/          -> "/usr"
+  dirname dir1/str dir2/str  -> "dir1" followed by "dir2"
+  dirname stdio.h            -> "."
+
+GNU coreutils: https://www.gnu.org/software/coreutils/
+Silt C2a port: dirname; C locale.
+
+CU_STATUS=0
+silt$ /bin/dirname --version; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+dirname (GNU coreutils) 9.11
+Copyright (C) 2026 Free Software Foundation, Inc.
+License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.
+This is free software: you are free to change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.
+
+Written by David MacKenzie, Jim Meyering.
+
+CU_STATUS=0
+silt$ /bin/dirname a/b >&- 2>/dev/null; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+
+CU_STATUS=1
+silt$ /bin/echo -ne 'a\0b' | /bin/check-pipes hex; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+610062
+
+CU_STATUS=0
+silt$ /bin/echo -e 'one\ntwo' | { read a; read b; echo "$a:$b"; }; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+one:two
+
+CU_STATUS=0
+silt$ /bin/echo saved >/tmp/cu; read a </tmp/cu; echo "$a"; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+saved
+
+CU_STATUS=0
+silt$ x=$(/bin/basename /a/file.c .c); echo "$x"; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+file
+
+CU_STATUS=0
+silt$ /bin/coreutils dirname a/b; r=$?; printf '\nCU_STATUS=%s\n' "$r"
+a
+
+CU_STATUS=0
+silt$ 

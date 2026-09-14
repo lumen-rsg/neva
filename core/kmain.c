@@ -1,4 +1,5 @@
 #include "physical_access.h"
+#include "kernel_address.h"
 #include "console.h"
 #include "debug.h"
 #include "elf.h"
@@ -37,7 +38,7 @@ extern void kfree(void* ptr);
 extern void kmalloc_early_init(void);
 extern void kmalloc_init_dynamic(void);
 extern void scheduler_start(void);
-extern void secondary_entry(void);
+extern char secondary_entry[];
 
 // Linker symbol: first address after kernel image + stack
 extern char __end[];
@@ -494,10 +495,6 @@ NevaStatus process_construct_capability(
     *output = NULL;
     AddressSpace* as = mmu_create_address_space();
     if (!as) return NEVA_STATUS_NO_MEMORY;
-    if (mmu_copy_kernel_mapping(as) < 0) {
-        destroy_unpublished_process(NULL, NULL, as);
-        return NEVA_STATUS_NO_MEMORY;
-    }
 
     ElfLoadResult elf_result;
     if (elf_load(as, image, image_size, 0, &elf_result) < 0) {
@@ -603,15 +600,10 @@ static uint64_t task_spawn_boot_image(const char* argv_buf, size_t argv_len,
         return (uint64_t)-1;
     }
 
-    // 5. Create per-process address space and copy kernel mapping
+    // 5. Create an empty process TTBR0; the shared kernel TTBR1 stays installed.
     AddressSpace* as = mmu_create_address_space();
     if (!as) {
         kfree(code_mem);
-        return (uint64_t)-1;
-    }
-    if (mmu_copy_kernel_mapping(as) < 0) {
-        kfree(code_mem);
-        destroy_unpublished_process(NULL, NULL, as);
         return (uint64_t)-1;
     }
 
@@ -837,7 +829,7 @@ static void smp_boot_secondaries(const DtbInfo* hw) {
         __asm__ volatile("dsb ishst" ::: "memory");
         int64_t result = psci_cpu_on((PsciConduit)hw->psci_conduit,
                                      hw->cpu_mpidr[i],
-                                     (uintptr_t)secondary_entry, i);
+                                     kernel_image_to_physical(secondary_entry), i);
         if (result != PSCI_SUCCESS && result != PSCI_ON_PENDING
             && result != PSCI_ALREADY_ON) {
             LOG_ERROR_U("smp: PSCI CPU_ON failed for cpu ", i);
@@ -874,6 +866,9 @@ void kmain_secondary(uint32_t cpu_id) {
 
     // 3. Load exception vectors (same table, per-CPU VBAR_EL1)
     load_vectors();
+
+    if (mmu_verify_kernel_layout() < 0) panic_now("secondary-high-kernel-layout");
+    LOG_INFO_U("MMU_HIGH_LAYOUT: cpu verified ", cpu_id);
 
     // 4. Initialize this CPU's GIC redistributor and CPU interface
     if (gic_init_cpu() < 0) {
@@ -915,6 +910,9 @@ void kmain_secondary(uint32_t cpu_id) {
  * ============================================================================
  */
 void kmain(uintptr_t dtb_base) {
+    physical_access_init(KERNEL_DIRECT_BASE);
+    mmio_access_init(KERNEL_MMIO_BASE);
+    if (dtb_base) dtb_base = (uintptr_t)physical_to_kernel(dtb_base);
     // 0. Initialize CPU 0's per-CPU data (TPIDR_EL1)
     cpulocal_init(0);
     g_cpu_locals[0].online = 1;
@@ -944,7 +942,7 @@ void kmain(uintptr_t dtb_base) {
     // QEMU virt may pass DTB in x0 (depends on version), or place it in RAM
     // right after the kernel image. Scan for FDT magic as a fallback.
     if (dtb_base == 0) {
-        uintptr_t scan = (uintptr_t)__end;
+        uintptr_t scan = (uintptr_t)physical_to_kernel(kernel_image_to_physical(__end));
         scan = (scan + 3) & ~3UL;  // Align to 4 bytes
         for (uintptr_t addr = scan; addr < scan + 0x100000; addr += 4) {
             uint32_t magic = *(volatile uint32_t*)addr;
@@ -965,14 +963,20 @@ void kmain(uintptr_t dtb_base) {
     configure_cpu_topology(&hw, has_dtb);
     LOG_INFO_U("smp: cpu count=", g_cpu_count);
 
+    // The temporary QEMU direct view covers the first GiB of RAM. Reject a
+    // larger boot input before the PMM can touch pages outside that view.
+    if (ram_base != QEMU_VIRT_RAM_BASE || ram_size > (1UL << 30)) panic_now("bootstrap-ram-range");
+
     // 2b. Initialize Physical Memory Manager (manages all RAM above kernel).
     // DTB discovery is complete and DtbInfo owns every value we retain, so the
     // firmware blob itself may be reclaimed regardless of where it was placed.
-    uintptr_t pmm_start = (uintptr_t)__end;
+    uintptr_t pmm_start = kernel_image_to_physical(__end);
     pmm_init(ram_base, ram_size, pmm_start);
 
-    // 2c. Initialize MMU (identity-map RAM + devices, enable caches)
+    // 2c. Install final high RAM/Image/device permissions and an empty idle TTBR0.
     mmu_init(ram_base, ram_size);
+    if (mmu_verify_kernel_layout() < 0) panic_now("high-kernel-layout");
+    LOG_INFO_U("MMU_HIGH_LAYOUT: cpu verified ", 0);
 
 #ifdef NEVA_PANIC_SELF_TEST
     // Exercise the real EL1 exception entry so the regression covers complete

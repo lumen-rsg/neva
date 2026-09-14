@@ -1,0 +1,7 @@
+ninja: Entering directory `/home/cv2/CLionProjects/neva-microkernel/build-meson'
+[1/4] Compiling C object neva.elf.p/core_byte_stream.c.o
+[2/4] Linking target neva.elf
+[3/4] Compiling C object tests/host/byte_stream_test.p/byte_stream_test.c.o
+[4/4] Linking target tests/host/byte_stream_test
+INFO: autodetecting backend as ninja
+INFO: calculating backend command to run: /usr/bin/ninja -C /home/cv2/CLionProjects/neva-microkernel/build-meson

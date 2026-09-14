@@ -1,5 +1,5 @@
 //
-// Verify permanent VM reservations and copied kernel mappings fault at EL0.
+// Verify permanent VM reservations and both low/high boundaries fault at EL0.
 //
 
 #include "libneva.h"
@@ -17,6 +17,14 @@ typedef enum {
     PROBE_KERNEL_EXEC,
     PROBE_RAM_EXEC,
     PROBE_MMIO_EXEC,
+    PROBE_HIGH_IMAGE_DATA,
+    PROBE_HIGH_RAM_DATA,
+    PROBE_HIGH_MMIO_DATA,
+    PROBE_HIGH_IMAGE_EXEC,
+    PROBE_HIGH_RAM_EXEC,
+    PROBE_HIGH_MMIO_EXEC,
+    PROBE_HIGH_IMAGE_WRITE,
+    PROBE_HIGH_ALIAS_WRITE,
 } FaultProbe;
 
 static int read_memory_info(uint64_t info[4]) {
@@ -57,6 +65,25 @@ static void run_fault_probe(FaultProbe probe, uintptr_t heap_guard) {
             break;
         case PROBE_HEAP_GUARD:
             address = heap_guard;
+            __asm__ volatile("str wzr, [%0]" : : "r"(address) : "memory");
+            break;
+        case PROBE_HIGH_IMAGE_DATA:
+        case PROBE_HIGH_RAM_DATA:
+        case PROBE_HIGH_MMIO_DATA:
+            address = probe == PROBE_HIGH_IMAGE_DATA ? 0xffff800000010000UL
+                : probe == PROBE_HIGH_RAM_DATA ? 0xffff000044000000UL : 0xffff900009000000UL;
+            __asm__ volatile("ldr %w0, [%1]" : "=r"(value) : "r"(address) : "memory");
+            break;
+        case PROBE_HIGH_IMAGE_EXEC:
+        case PROBE_HIGH_RAM_EXEC:
+        case PROBE_HIGH_MMIO_EXEC:
+            address = probe == PROBE_HIGH_IMAGE_EXEC ? 0xffff800000010000UL
+                : probe == PROBE_HIGH_RAM_EXEC ? 0xffff000044000000UL : 0xffff900009000000UL;
+            __asm__ volatile("blr %0" : : "r"(address) : "memory", "x30");
+            break;
+        case PROBE_HIGH_IMAGE_WRITE:
+        case PROBE_HIGH_ALIAS_WRITE:
+            address = probe == PROBE_HIGH_IMAGE_WRITE ? 0xffff800000010000UL : 0xffff000040010000UL;
             __asm__ volatile("str wzr, [%0]" : : "r"(address) : "memory");
             break;
         case PROBE_KERNEL_DATA:
@@ -122,6 +149,14 @@ void main(void) {
         || expect_fault(PROBE_KERNEL_EXEC, heap_guard) < 0
         || expect_fault(PROBE_RAM_EXEC, heap_guard) < 0
         || expect_fault(PROBE_MMIO_EXEC, heap_guard) < 0
+        || expect_fault(PROBE_HIGH_IMAGE_DATA, heap_guard) < 0
+        || expect_fault(PROBE_HIGH_RAM_DATA, heap_guard) < 0
+        || expect_fault(PROBE_HIGH_MMIO_DATA, heap_guard) < 0
+        || expect_fault(PROBE_HIGH_IMAGE_EXEC, heap_guard) < 0
+        || expect_fault(PROBE_HIGH_RAM_EXEC, heap_guard) < 0
+        || expect_fault(PROBE_HIGH_MMIO_EXEC, heap_guard) < 0
+        || expect_fault(PROBE_HIGH_IMAGE_WRITE, heap_guard) < 0
+        || expect_fault(PROBE_HIGH_ALIAS_WRITE, heap_guard) < 0
         || read_stable_memory_info(after) < 0) {
         neva_println("VM_FAULT_TEST: FAIL probe");
         sys_exit(1);
@@ -141,6 +176,7 @@ void main(void) {
         sys_exit(1);
     }
 
+    neva_println("VM_HIGH_ISOLATION: PASS");
     neva_println("VM_FAULT_TEST: PASS");
     sys_exit(0);
 }

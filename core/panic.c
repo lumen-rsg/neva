@@ -1,13 +1,13 @@
+#include "kernel_address.h"
 #include "panic.h"
 #include "cpulocal.h"
 #include "mmu.h"
 #include <stddef.h>
 #include <stdint.h>
 
-#define UART0_DR ((volatile uint32_t*)0x09000000UL)
-#define UART0_FR ((volatile uint32_t*)0x09000018UL)
+#define UART0_DR ((volatile uint32_t*)mmio_to_kernel(0x09000000UL))
+#define UART0_FR ((volatile uint32_t*)mmio_to_kernel(0x09000018UL))
 #define THREAD_KERNEL_STACK_SIZE 16384U
-#define CPU_BOOT_STACK_SIZE      0x10000U
 
 extern char __text_start[];
 extern char __text_end[];
@@ -66,8 +66,8 @@ static void stack_bounds(uint32_t cpu_id, uintptr_t* low, uintptr_t* high) {
         return;
     }
 
-    *low = (uintptr_t)__cpu_stacks_start + (uintptr_t)cpu_id * CPU_BOOT_STACK_SIZE;
-    *high = *low + CPU_BOOT_STACK_SIZE;
+    *low = (uintptr_t)__cpu_stacks_start + (uintptr_t)cpu_id * CPU_BOOT_STACK_STRIDE;
+    *high = *low + CPU_BOOT_STACK_BYTES;
 }
 
 static void capture_backtrace(PanicRecord* record, uintptr_t pc, uintptr_t lr,
@@ -105,7 +105,9 @@ static void capture_backtrace(PanicRecord* record, uintptr_t pc, uintptr_t lr,
 static const char* fault_address_kind(uint64_t far) {
     if (far < 0x08000000ULL) return "user";
     if (far < 0x40000000ULL) return "device-or-unmapped";
-    if (far < 0x48000000ULL) return "kernel-ram";
+    if (far >= KERNEL_MMIO_BASE) return "kernel-mmio";
+    if (far >= KERNEL_IMAGE_BASE) return "kernel-image";
+    if (far >= KERNEL_DIRECT_BASE) return "kernel-ram";
     return "unmapped";
 }
 

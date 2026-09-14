@@ -2,12 +2,14 @@
 // Created by cv2 on 21.04.2026.
 //
 // ARM64 MMU implementation — 4-level page table management.
-// Provides identity mapping for kernel, per-process address spaces for user.
+// Provides a shared high kernel root and private low process address spaces.
 // Uses 4 KB granule with 48-bit virtual addresses (4 × 9-bit + 12-bit).
 //
 
 #include "mmu.h"
 #include "physical_access.h"
+#include "kernel_address.h"
+#include "fault_access.h"
 #include "asid.h"
 #include "address_space_arch.h"
 #include "vm.h"
@@ -63,7 +65,8 @@
 // Internal State
 // ============================================================================
 
-static AddressSpace kernel_as = { 0 };
+static AddressSpace kernel_as = { 0 }; // Empty TTBR0 for idle/kernel threads.
+static AddressSpace kernel_mappings = { 0 }; // Shared TTBR1, never process-owned.
 
 static int enable_pan_if_supported(void) {
     uint64_t mmfr1;
@@ -502,8 +505,7 @@ void mmu_prune_empty_user_tables(AddressSpace* as, uintptr_t start,
             pud[pud_i] = 0;
             pmm_free_page(kernel_to_physical(pmd));
         }
-        if (pud && table_is_empty(pud)
-            && as->pgd[pgd_i] != kernel_as.pgd[pgd_i]) {
+        if (pud && table_is_empty(pud)) {
             as->pgd[pgd_i] = 0;
             pmm_free_page(kernel_to_physical(pud));
         }
@@ -612,102 +614,8 @@ AddressSpace* mmu_create_address_space(void) {
     return as;
 }
 
-int mmu_copy_kernel_mapping(AddressSpace* dest) {
-    if (!dest || !dest->pgd) return -1;
-
-    AddressSpace* kern = mmu_kernel_address_space();
-
-    // Deep-copy PGD[0] page tables, filtering to keep only kernel entries
-    // (those without PTE_USER bit).  This ensures user mappings from one
-    // process don't leak into another.
-
-    for (int i = 0; i < MMU_PTE_PER_TABLE; i++) {
-        uint64_t entry = kern->pgd[i];
-        if (!is_table(entry)) continue;
-
-        if (i == 0) {
-            // PGD[0] covers 0x0000000000000000 – 0x0000007FFFFFFFFF.
-            // Deep-copy the page table chain so user mappings are isolated.
-            // Keep only kernel entries (device MMIO + kernel RAM).
-            uint64_t* kern_pud = physical_to_kernel(pte_to_paddr(entry));
-            uint64_t* new_pud = alloc_table();
-            if (!new_pud) return -1;
-            dest->pgd[i] = make_table_entry(kernel_to_physical(new_pud));
-
-            for (int j = 0; j < MMU_PTE_PER_TABLE; j++) {
-                if (!is_table(kern_pud[j])) {
-                    new_pud[j] = 0;
-                    continue;
-                }
-
-                uint64_t* kern_pmd = physical_to_kernel(pte_to_paddr(kern_pud[j]));
-                uint64_t* new_pmd = alloc_table();
-                if (!new_pmd) {
-                    mmu_destroy_user_mapping(dest);
-                    return -1;
-                }
-                new_pud[j] = make_table_entry(kernel_to_physical(new_pmd));
-                int pmd_has_entries = 0;
-
-                for (int k = 0; k < MMU_PTE_PER_TABLE; k++) {
-                    if (!is_table(kern_pmd[k])) {
-                        new_pmd[k] = 0;
-                        continue;
-                    }
-
-                    uint64_t* kern_pte = physical_to_kernel(pte_to_paddr(kern_pmd[k]));
-                    uint64_t* new_pte = alloc_table();
-                    if (!new_pte) {
-                        mmu_destroy_user_mapping(dest);
-                        return -1;
-                    }
-                    new_pmd[k] = make_table_entry(kernel_to_physical(new_pte));
-                    int pte_has_entries = 0;
-
-                    for (int l = 0; l < MMU_PTE_PER_TABLE; l++) {
-                        if (!(kern_pte[l] & PTE_VALID)) {
-                            new_pte[l] = 0;
-                            continue;
-                        }
-                        // Keep kernel entries (no PTE_USER); skip user entries
-                        if (!(kern_pte[l] & PTE_USER)) {
-                            if (!(kern_pte[l] & PTE_UXN)) {
-                                LOG_ERROR0("MMU: kernel mapping is executable at EL0\n");
-                                mmu_destroy_user_mapping(dest);
-                                return -1;
-                            }
-                            new_pte[l] = kern_pte[l];
-                            pte_has_entries = 1;
-                        } else {
-                            new_pte[l] = 0;
-                        }
-                    }
-                    if (pte_has_entries) {
-                        new_pmd[k] = make_table_entry(kernel_to_physical(new_pte));
-                        pmd_has_entries = 1;
-                    } else {
-                        // No entries — free the empty PTE table
-                        pmm_free_page(kernel_to_physical(new_pte));
-                        new_pmd[k] = 0;
-                    }
-                }
-                if (pmd_has_entries) {
-                    new_pud[j] = make_table_entry(kernel_to_physical(new_pmd));
-                } else {
-                    pmm_free_page(kernel_to_physical(new_pmd));
-                    new_pud[j] = 0;
-                }
-            }
-        } else {
-            // PGD[1+] — pure kernel, share directly
-            dest->pgd[i] = entry;
-        }
-    }
-    return 0;
-}
-
 NevaStatus mmu_destroy_address_space(AddressSpace* as) {
-    if (!as || as == &kernel_as) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (!as || as == &kernel_as || as == &kernel_mappings) return NEVA_STATUS_INVALID_ARGUMENT;
     NevaStatus status = vm_address_begin_destroy(&as->vm);
     if (status != NEVA_STATUS_OK) return status;
 
@@ -915,27 +823,20 @@ out:
 
 // Free user-mapped physical pages in the lower half of the address space.
 //
-// Because PGD[0] can be shared with the kernel (both kernel RAM at 0x40000000
-// and user code at 0x10000 fall in the same 512 GB region), the PUD/PMD/PTE
-// tables under PGD[0] may be shared. We must NOT free shared tables. Instead,
-// walk them and identify user mappings by PTE_USER; user stacks live above the
-// kernel RAM base, so a virtual-address cutoff is not a valid ownership test.
-//
-// For PGD entries that are NOT shared (user-only), we free the entire subtree.
+// TTBR0 subtrees are wholly owned by the address space. TTBR1 is not reachable
+// through this root and cannot be reclaimed during fork/exec/exit rollback.
 void mmu_destroy_user_mapping(AddressSpace* as) {
-    if (!as || !as->pgd) return;
+    if (!as || as == &kernel_as || as == &kernel_mappings || !as->pgd) return;
 
     // Every caller has already detached this single-threaded address space
     // from all CPUs. Invalidate its ASID once before clearing entries; with no
     // active TTBR0 reference, no CPU can refill a translation afterward.
     mmu_tlb_invalidate_address_space(as);
 
-    AddressSpace* kern = mmu_kernel_address_space();
     for (int pgd_i = 0; pgd_i < MMU_PTE_PER_TABLE; pgd_i++) {
         uint64_t pgd_entry = as->pgd[pgd_i];
         if (!is_table(pgd_entry)) continue;
 
-        int shared = (pgd_entry == kern->pgd[pgd_i]);
 
         uint64_t* pud = physical_to_kernel(pte_to_paddr(pgd_entry));
 
@@ -965,14 +866,12 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
                 }
 
                 // For non-shared subtrees, free the PTE table page
-                if (!shared) pmm_free_page(kernel_to_physical(pte_table));
+                pmm_free_page(kernel_to_physical(pte_table));
             }
-            if (!shared) pmm_free_page(kernel_to_physical(pmd));
+            pmm_free_page(kernel_to_physical(pmd));
         }
-        if (!shared) {
-            pmm_free_page(kernel_to_physical(pud));
-            as->pgd[pgd_i] = 0;
-        }
+        pmm_free_page(kernel_to_physical(pud));
+        as->pgd[pgd_i] = 0;
     }
 
     while (as->vm.retained_pages) {
@@ -1022,7 +921,7 @@ void mmu_tlb_invalidate_all(void) {
 
 void mmu_tlb_invalidate_page(AddressSpace* as, uintptr_t vaddr) {
     if (!as) return;
-    if (as == &kernel_as) {
+    if (as == &kernel_as || as == &kernel_mappings) {
         address_space_arch_invalidate_global_page(vaddr);
         return;
     }
@@ -1041,15 +940,20 @@ void mmu_enable(AddressSpace* as) {
     if (!as || !as->pgd) return;
 
     uint64_t mair  = MAIR_EL1_VALUE;
-    uint64_t tcr   = TCR_EL1_VALUE;
+    uint64_t features;
+    __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(features));
+    uint64_t ips = features & 15U;
+    if (ips > 5) ips = 5;
+    uint64_t tcr = (TCR_EL1_VALUE & ~(7UL << 32)) | (ips << 32);
     uint64_t ttbr0 = ((uint64_t)as->asid << 48) | as->pgd_physical;
-    uint64_t ttbr1 = ((uint64_t)as->asid << 48) | as->pgd_physical;
+    uint64_t ttbr1 = kernel_mappings.pgd_physical;
 
     // All MMU configuration in a single asm block to prevent the compiler
     // from inserting memory accesses between system register writes.
     uint64_t sctlr;
     __asm__ volatile(
         // 1. Configure memory attributes
+        "dsb ishst\n"
         "msr mair_el1, %[mair]\n"
         "isb\n"
         // 2. Configure translation control
@@ -1069,10 +973,10 @@ void mmu_enable(AddressSpace* as) {
         "orr %[sctlr], %[sctlr], %[mmu_bits]\n"
         "msr sctlr_el1, %[sctlr]\n"
         "isb\n"
-        : [sctlr] "=r"(sctlr)
+        : [sctlr] "=&r"(sctlr)
         : [mair] "r"(mair), [tcr] "r"(tcr),
           [ttbr0] "r"(ttbr0), [ttbr1] "r"(ttbr1),
-          [mmu_bits] "r"((uint64_t)((1ULL << 0) | (1ULL << 2) | (1ULL << 12)))
+          [mmu_bits] "r"((uint64_t)((1ULL << 0) | (1ULL << 2) | (1ULL << 12) | (1ULL << 19)))
         : "memory"
     );
     if (enable_pan_if_supported()) {
@@ -1083,16 +987,21 @@ void mmu_enable(AddressSpace* as) {
 }
 
 // Enable MMU on a secondary CPU using the shared kernel page tables.
-// Called after PSCI secondary CPU entry, with MMU still off.
+// Called after the physical trampoline has entered the temporary high view.
 void mmu_enable_secondary(void) {
     AddressSpace* as = &kernel_as;
     uint64_t mair  = MAIR_EL1_VALUE;
-    uint64_t tcr   = TCR_EL1_VALUE;
+    uint64_t features;
+    __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(features));
+    uint64_t ips = features & 15U;
+    if (ips > 5) ips = 5;
+    uint64_t tcr = (TCR_EL1_VALUE & ~(7UL << 32)) | (ips << 32);
     uint64_t ttbr0 = ((uint64_t)as->asid << 48) | as->pgd_physical;
-    uint64_t ttbr1 = ((uint64_t)as->asid << 48) | as->pgd_physical;
+    uint64_t ttbr1 = kernel_mappings.pgd_physical;
 
     uint64_t sctlr;
     __asm__ volatile(
+        "dsb ishst\n"
         "msr mair_el1, %[mair]\n"
         "isb\n"
         "msr tcr_el1, %[tcr]\n"
@@ -1108,10 +1017,10 @@ void mmu_enable_secondary(void) {
         "orr %[sctlr], %[sctlr], %[mmu_bits]\n"
         "msr sctlr_el1, %[sctlr]\n"
         "isb\n"
-        : [sctlr] "=r"(sctlr)
+        : [sctlr] "=&r"(sctlr)
         : [mair] "r"(mair), [tcr] "r"(tcr),
           [ttbr0] "r"(ttbr0), [ttbr1] "r"(ttbr1),
-          [mmu_bits] "r"((uint64_t)((1ULL << 0) | (1ULL << 2) | (1ULL << 12)))
+          [mmu_bits] "r"((uint64_t)((1ULL << 0) | (1ULL << 2) | (1ULL << 12) | (1ULL << 19)))
         : "memory"
     );
     (void)enable_pan_if_supported();
@@ -1133,63 +1042,78 @@ void mmu_activate_address_space(AddressSpace* as) {
 // Initialization
 // ============================================================================
 
+static void map_kernel_range(uintptr_t va, uintptr_t pa, size_t bytes, uint64_t flags) {
+    extern char __cpu_stack_slots_start[], __end[];
+    uintptr_t stack_slots = kernel_image_to_physical(__cpu_stack_slots_start);
+    uintptr_t image_end = kernel_image_to_physical(__end);
+    for (size_t offset = 0; offset < bytes; offset += MMU_PAGE_SIZE) {
+        uintptr_t physical = pa + offset;
+        if (physical >= stack_slots && physical < image_end
+            && (physical - stack_slots) % CPU_BOOT_STACK_STRIDE < MMU_PAGE_SIZE) continue;
+        if (mmu_map_page(&kernel_mappings, va + offset, pa + offset, flags) < 0)
+            panic_now("kernel-mapping-allocation");
+    }
+}
+
 void mmu_init(uintptr_t ram_base, size_t ram_size) {
     asid_pool_init(&kernel_as);
     vm_area_pool_init();
-    // Allocate the kernel PGD
     kernel_as.pgd = alloc_table();
     kernel_as.pgd_physical = kernel_to_physical(kernel_as.pgd);
-    if (!kernel_as.pgd) {
-        LOG_ERROR0("MMU: Failed to allocate kernel PGD.\n");
-        return;
-    }
-
-    kernel_as.asid = 0;
-    kernel_as.user_base = 0;
-    kernel_as.user_size = 0;
+    kernel_mappings.pgd = alloc_table();
+    kernel_mappings.pgd_physical = kernel_to_physical(kernel_mappings.pgd);
+    if (!kernel_as.pgd || !kernel_mappings.pgd) panic_now("kernel-root-allocation");
     vm_address_state_init(&kernel_as.vm);
 
-    // Map RAM writable and execute-never first, then grant execute only to text.
-    // All permissions are final before the first EL0 address space is created.
-    mmu_identity_map(&kernel_as, ram_base, ram_base + ram_size, PTE_KERNEL_RW);
-
-    // Harden: remap kernel .text as read-only + executable, .rodata as read-only.
-    extern char __text_end[];
-    extern char __rodata_end[];
-    uintptr_t text_end_page = ((uintptr_t)__text_end + 0xFFFULL) & ~0xFFFULL;
-    uintptr_t rodata_end_page = ((uintptr_t)__rodata_end + 0xFFFULL) & ~0xFFFULL;
-
-    if (text_end_page > ram_base) {
-        for (uintptr_t va = ram_base; va < text_end_page; va += MMU_PAGE_SIZE) {
-            mmu_remap_page(&kernel_as, va, PTE_KERNEL_RX);
-        }
+    extern char __text_start[], __text_end[], __rodata_end[], __end[];
+    uintptr_t text = (uintptr_t)__text_start, text_end = (uintptr_t)__text_end;
+    uintptr_t ro_end = (uintptr_t)__rodata_end, end = (uintptr_t)__end;
+    uintptr_t physical_end = kernel_image_to_physical(__end);
+    uintptr_t physical_text_end = kernel_image_to_physical(__text_end);
+    uintptr_t physical_ro_end = kernel_image_to_physical(__rodata_end);
+    if (physical_end > ram_base + ram_size) panic_now("image-outside-ram");
+    for (uintptr_t pa = ram_base; pa < ram_base + ram_size; pa += MMU_PAGE_SIZE) {
+        // All Image bytes before writable data, including startup tables, have
+        // read-only/XN direct aliases. Firmware holes are not admitted here.
+        uint64_t flags = pa < physical_ro_end ? PTE_KERNEL_RO : PTE_KERNEL_RW;
+        map_kernel_range(KERNEL_DIRECT_BASE + pa, pa, MMU_PAGE_SIZE, flags);
     }
-    if (rodata_end_page > text_end_page) {
-        for (uintptr_t va = text_end_page; va < rodata_end_page; va += MMU_PAGE_SIZE) {
-            mmu_remap_page(&kernel_as, va, PTE_KERNEL_RO);
-        }
-    }
+    map_kernel_range(KERNEL_IMAGE_BASE, ram_base, text - KERNEL_IMAGE_BASE, PTE_KERNEL_RO);
+    map_kernel_range(text, kernel_image_to_physical(__text_start), text_end - text, PTE_KERNEL_RX);
+    map_kernel_range(text_end, physical_text_end, ro_end - text_end, PTE_KERNEL_RO);
+    map_kernel_range(ro_end, physical_ro_end, end - ro_end, PTE_KERNEL_RW);
 
-    // Map device MMIO regions with device attributes (kernel-only).
-    // UART0: 0x09000000
-    mmu_identity_map(&kernel_as, 0x09000000UL, 0x09001000UL, PTE_DEVICE);
-    // GICv3 Distributor: 0x08000000
-    mmu_identity_map(&kernel_as, 0x08000000UL, 0x08010000UL, PTE_DEVICE);
-    // GICv3 Redistributor: enough frames for the supported eight CPUs.
-    mmu_identity_map(&kernel_as, 0x080A0000UL, 0x081A0000UL, PTE_DEVICE);
-    // Virtio-MMIO: 0x0A000000 (transports 0-31, 16KB)
-    mmu_identity_map(&kernel_as, 0x0A000000UL, 0x0A004000UL, PTE_DEVICE);
-
-    if (vm_quota_system_init(pmm_total_count(), pmm_free_count())
-        != NEVA_STATUS_OK) {
+    map_kernel_range(KERNEL_MMIO_BASE + 0x09000000, 0x09000000, 0x1000, PTE_DEVICE);
+    map_kernel_range(KERNEL_MMIO_BASE + 0x08000000, 0x08000000, 0x10000, PTE_DEVICE);
+    map_kernel_range(KERNEL_MMIO_BASE + 0x080a0000, 0x080a0000, 0x100000, PTE_DEVICE);
+    map_kernel_range(KERNEL_MMIO_BASE + 0x0a000000, 0x0a000000, 0x4000, PTE_DEVICE);
+    if (vm_quota_system_init(pmm_total_count(), pmm_free_count()) != NEVA_STATUS_OK)
         panic_now("vm-system-reserve");
-    }
-
-    LOG_INFO0("MMU: Kernel page tables created.\n");
-    LOG_INFO_U("  RAM identity-mapped bytes: ", ram_size);
-
-    // Enable the MMU
     mmu_enable(&kernel_as);
+    LOG_INFO0("MMU: Enabled (shared high TTBR1, empty TTBR0, caches on).\n");
+}
 
-    LOG_INFO0("MMU: Enabled (identity mapping, caches on).\n");
+int mmu_verify_kernel_layout(void) {
+    uint64_t lower, upper, stack, vectors, sctlr;
+    __asm__ volatile("mrs %0, ttbr0_el1\nmrs %1, ttbr1_el1\nmov %2, sp\nmrs %3, vbar_el1\nmrs %4, sctlr_el1"
+                     : "=r"(lower), "=r"(upper), "=r"(stack), "=r"(vectors), "=r"(sctlr));
+    if (lower != kernel_as.pgd_physical || upper != kernel_mappings.pgd_physical
+        || stack < KERNEL_IMAGE_BASE || vectors < KERNEL_IMAGE_BASE || !(sctlr & (1UL << 19))
+        || !table_is_empty(kernel_as.pgd)) return -1;
+    uint8_t value;
+    if (fault_access_load_u8((const uint8_t*)0x40000000UL, &value) != -1
+        || fault_access_load_u8((const uint8_t*)0x09000000UL, &value) != -1) return -1;
+    extern char __text_start[], __text_end[], __cpu_stack_slots_start[];
+    uintptr_t guard = (uintptr_t)__cpu_stack_slots_start + cpulocal_get()->cpu_id * CPU_BOOT_STACK_STRIDE;
+    if (fault_access_load_u8((const uint8_t*)guard, &value) != -1
+        || fault_access_load_u8(physical_to_kernel(kernel_image_to_physical((void*)guard)), &value) != -1)
+        return -1;
+    uintptr_t protected[] = {(uintptr_t)__text_start, (uintptr_t)__text_end,
+        (uintptr_t)physical_to_kernel(kernel_image_to_physical(__text_start)),
+        (uintptr_t)physical_to_kernel(kernel_image_to_physical(__text_end))};
+    for (size_t i = 0; i < sizeof(protected) / sizeof(protected[0]); i++) {
+        if (fault_access_load_u8((const uint8_t*)protected[i], &value) < 0
+            || fault_access_store_u8((uint8_t*)protected[i], value) != -1) return -1;
+    }
+    return 0;
 }

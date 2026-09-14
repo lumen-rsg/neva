@@ -105,6 +105,7 @@ kernel_sources = files(
     'adapters/arm64_psci.c',
     'core/pmm.c',
     'adapters/linear_physical_access.c',
+    'adapters/arm64_kernel_address.c',
     'core/mmu.c',
     'core/asid.c',
     'adapters/arm64_address_space.c',

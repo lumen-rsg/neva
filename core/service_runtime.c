@@ -155,7 +155,7 @@ static int service_pair_payload_valid(uintptr_t payload, uint32_t length,
                                       neva_handle_t first,
                                       neva_handle_t second) {
     if (!payload || length < 16U) return 0;
-    const uint32_t* words = (const uint32_t*)payload;
+    const uint32_t* words = physical_to_kernel(payload);
     return words[2] == first && words[3] == second;
 }
 
@@ -3244,7 +3244,7 @@ NevaStatus service_port_enqueue_pager_fault(
     }
     uintptr_t payload = ipc_buffer_allocate();
     if (!payload) return NEVA_STATUS_NO_MEMORY;
-    *(NevaPagerFaultV1*)payload = *fault;
+    *(NevaPagerFaultV1*)physical_to_kernel(payload) = *fault;
 
     NevaServicePort* port = (NevaServicePort*)object;
     uint64_t registry_flags = spinlock_acquire_irqsave(&g_port_registry_lock);
@@ -4077,7 +4077,7 @@ int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
     if (payload_length > 0) {
         payload = ipc_buffer_allocate();
         if (!payload
-            || copy_from_user(caller->address_space, (void*)payload,
+            || copy_from_user(caller->address_space, physical_to_kernel(payload),
                               (uintptr_t)frame->x[2], payload_length) < 0) {
             ipc_buffer_release(payload);
             for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
@@ -4348,7 +4348,7 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
     }
     if (delivered.pager_delivery) {
         NevaPagerFaultV1* fault = delivered.payload_paddr
-            ? (NevaPagerFaultV1*)delivered.payload_paddr : NULL;
+            ? physical_to_kernel(delivered.payload_paddr) : NULL;
         if (!pager_fault_record_valid(fault)
             || delivered.payload_length != sizeof(*fault)
             || ((fault->request == PAGER_REQUEST_PAGE_IN
@@ -4497,7 +4497,7 @@ int service_syscall_reply(TrapFrame* frame, NevaThread* server) {
     if (caller && completed.payload_paddr && completed.payload_length
         && copy_to_user(caller->address_space,
                         completed.payload_user_vaddr,
-                        (const void*)completed.payload_paddr,
+                        physical_to_kernel(completed.payload_paddr),
                         completed.payload_length) < 0) {
         reply_result = (uint64_t)(int64_t)NEVA_STATUS_FAULT;
     }

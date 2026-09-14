@@ -1,0 +1,35 @@
+PASS normal session starts after initd readiness
+PASS complete command echo
+PASS prompt returned
+PASS startup environment
+PASS startup cwd and umask
+PASS complete command echo
+PASS prompt returned
+PASS native exec and refusal assertions
+PASS script empty/quoted arguments and environment
+PASS complete command echo
+PASS prompt returned
+PASS twenty shared shell reference cases
+PASS complete command echo
+PASS prompt returned
+PASS login profile
+PASS complete command echo
+PASS prompt returned
+PASS complete command echo
+PASS prompt returned
+PASS installed /bin/nsh
+PASS complete command echo
+PASS prompt returned
+PASS complete command echo
+PASS prompt returned
+PASS complete command echo
+PASS prompt returned
+PASS normal exit restores recovery
+PASS complete command echo
+PASS prompt returned
+PASS complete command echo
+PASS prompt returned
+PASS session can be entered again
+PASS complete command echo
+PASS prompt returned
+D5 release acceptance: 34 passed, 0 failed

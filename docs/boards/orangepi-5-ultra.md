@@ -14,6 +14,11 @@ content checks. The exact Image SHA-256 is
 See [high-address bring-up](../architecture/arm64-high-bringup.md) for commands,
 exact artifacts, verification and remaining scheduler/EL0 work.
 
+The [full QEMU kernel](../architecture/arm64-high-kernel.md) now uses high kernel
+addresses and private low process roots, removing the underlying address-clash
+assumption. Its scheduler and Silt checks are emulator evidence; this board still
+runs the separate diagnostic until full resource and memory-map binding is added.
+
 The `orangepi-5-ultra` platform currently builds Neva's **early diagnostic profile**:
 a bootable ARM64 Image, EL1 entry, polling UART, bounded DTB parsing,
 4 KiB MMU mappings with caches and W^X, controlled protection-fault tests,
@@ -474,9 +479,9 @@ The remaining port work is explicit:
    are now exercised on this board. Carry the complete map into the full kernel
    entry and process-VM mappings; that path still assumes the QEMU platform.
    In particular, RK3588 RAM starts at 2 MiB and overlaps the existing user VA
-   layout below `0x40000000`; copying all physical RAM as TTBR0 identity mappings
-   into process roots would conflict with that ABI. Establish a kernel mapping
-   and physical-access contract before enabling the full process VM.
+   layout below `0x40000000`. The full QEMU kernel now separates high kernel
+   mappings from process TTBR0 roots; bind the board's reserved multi-bank map
+   to that contract before enabling its full process VM.
 2. **Platform resources:** extract QEMU constants from full-kernel console/panic,
    MMU mappings, GIC discovery and service device catalog. Bind resources through
    compatible strings and chosen-console resolution, not loose node-name matches.

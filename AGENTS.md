@@ -88,8 +88,9 @@ apps/        User-space applications (built as ELF binaries, embedded into ramfs
 > an explicit executable capability.
 > Kernel `.text` and `.rodata` are mapped read-only after boot. Stack canaries enabled
 > for both kernel and user code. Process heap growth is bounded by `brk_limit`.
-> `mmu_copy_kernel_mapping` deep-copies PGD[0] page tables, filtering to kernel-only
-> entries (no `PTE_USER` bit), so user mappings are isolated across processes.
+> The full QEMU kernel uses a shared high TTBR1 root. Process TTBR0 roots contain
+> only their own mappings; idle uses an empty TTBR0. RAM, Image and MMIO pointers
+> have distinct conversion contracts; physical ownership and DMA values stay physical.
 
 ### Object Model
 
@@ -388,9 +389,10 @@ different bare-metal toolchain. Meson options can follow `--`, for example:
 
 ### Linker Script
 
-- Kernel loaded at `0x40000000` (QEMU virt start).
-- `.text.boot` section placed first (contains `_start`).
-- 64 KB stack reserved at end.
-- BSS boundaries (`__bss_start`, `__bss_end`) used by `boot.S`.
+- Full QEMU kernel physically loaded at `0x40000000`; `_start` is a physical trampoline.
+- High `.text` begins at `0xffff800000010000`, with separate RX/R/RW ELF load segments.
+- Eight 64 KiB boot stacks each have a 4 KiB guard absent from Image and RAM aliases.
+- `boot.S` uses explicit physical BSS/stack symbols before entering the high view.
+- See `docs/architecture/arm64-high-kernel.md` for the current QEMU-only full-kernel boundary.
 
 ---

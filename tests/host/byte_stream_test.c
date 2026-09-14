@@ -108,7 +108,7 @@ int copy_from_rpc(const NevaMessage* msg, void* destination, uintptr_t source, s
 int mmu_translate_user(AddressSpace* as, uintptr_t address, int write, uintptr_t* physical) {
     (void)as; (void)write;
     assert(!g_locked);
-    *physical = address;
+    *physical = kernel_to_physical((void*)address);
     return 0;
 }
 
@@ -125,7 +125,7 @@ static int64_t call(uint32_t handle, uint32_t method, void* buffer, uint64_t siz
     return (int64_t)stream_rpc(g_handles[handle], &msg);
 }
 
-int main(void) {
+static void run_suite(void) {
     uint32_t reader, writer;
     for (int fail = 0; fail < 3; fail++) {
         g_fail_alloc = fail;
@@ -191,6 +191,32 @@ int main(void) {
     process_handle_release(NULL, event1);
     process_handle_release(NULL, writer);
     assert(!g_allocations);
-    puts("Byte stream lifetime, readiness, atomic I/O, rollback: PASS");
+}
+
+int main(void) {
+    physical_access_init(0);
+    run_suite();
+    physical_access_init(0x100000000UL);
+    run_suite();
+
+    uint32_t reader, writer;
+    assert(byte_stream_create(NULL, &reader, &writer) == NEVA_STATUS_OK);
+    _Alignas(MMU_PAGE_SIZE) uint8_t pages[2 * MMU_PAGE_SIZE] = { 0 };
+    const uint8_t input[32] = "physical addresses are not KVA";
+    assert(call(writer, BYTE_STREAM_RPC_WRITE, (void*)input, sizeof(input)) == sizeof(input));
+    uint8_t* crossing = pages + MMU_PAGE_SIZE - 16;
+    assert(call(reader, BYTE_STREAM_RPC_READ, crossing, sizeof(input)) == sizeof(input));
+    assert(memcmp(input, crossing, sizeof(input)) == 0);
+
+    // Kernel RPC callers already supply a KVA; do not apply the RAM offset twice.
+    assert(call(writer, BYTE_STREAM_RPC_WRITE, (void*)input, sizeof(input)) == sizeof(input));
+    NevaMessage msg = { .method = BYTE_STREAM_RPC_READ,
+        .arg0 = (uintptr_t)pages, .arg1 = sizeof(input) };
+    assert(stream_rpc(g_handles[reader], &msg) == sizeof(input));
+    assert(memcmp(input, pages, sizeof(input)) == 0);
+    process_handle_release(NULL, reader);
+    process_handle_release(NULL, writer);
+    assert(!g_allocations);
+    puts("Byte stream lifetime, readiness, atomic I/O, rollback, non-identity/cross-page reads: PASS");
     return 0;
 }

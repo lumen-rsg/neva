@@ -2,6 +2,7 @@
 #include "../ports/byte_stream.h"
 #include "event.h"
 #include "fault_access.h"
+#include "physical_access.h"
 #include "spinlock.h"
 #include "user_access.h"
 
@@ -100,6 +101,8 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
                         msg->arg0 + first, 1, &destinations[1]) < 0)) {
                 return (uint64_t)(int64_t)NEVA_STATUS_FAULT;
             }
+            destinations[0] = (uintptr_t)physical_to_kernel(destinations[0]);
+            if (first < size) destinations[1] = (uintptr_t)physical_to_kernel(destinations[1]);
         } else {
             destinations[0] = msg->arg0;
             destinations[1] = msg->arg0 + first;

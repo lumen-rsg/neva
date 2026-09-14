@@ -137,8 +137,8 @@ typedef struct AddressSpace {
 // MMU API
 // ============================================================================
 
-// Initialize the MMU subsystem and enable identity mapping.
-// ram_base/ram_size: the physical RAM range to identity-map.
+// Initialize shared high kernel mappings and an empty idle TTBR0.
+// ram_base/ram_size: the physical RAM range admitted to the direct map.
 void mmu_init(uintptr_t ram_base, size_t ram_size);
 
 // Create a new empty address space with a PGD and a lifetime-owned 8-bit ASID.
@@ -155,7 +155,7 @@ NevaStatus mmu_destroy_address_space(AddressSpace* as);
 void mmu_destroy_user_mapping(AddressSpace* as);
 
 // Clone inheritable user mappings with copy-on-write private pages. The child
-// must already have kernel mappings. Preparation failure leaves parent leaf
+// starts with an empty private TTBR0. Preparation failure leaves parent leaf
 // descriptors unchanged and returns -1.
 int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent);
 
@@ -164,7 +164,7 @@ int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent);
 // ownership of an unpublished address space.
 int mmu_map_page(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr, uint64_t flags);
 
-// Make one identity-mapped physical page written through the data cache visible
+// Make one physical page written through the RAM direct map visible
 // to subsequent instruction fetches before an executable leaf is published.
 void mmu_sync_instruction_page(uintptr_t paddr);
 
@@ -246,15 +246,11 @@ void mmu_enable(AddressSpace* as);
 // Enable MMU on a secondary CPU using the shared kernel page tables
 void mmu_enable_secondary(void);
 
-// Get the kernel's master address space (identity-mapped)
+// Get the empty idle TTBR0 address space (the high TTBR1 is separate).
 AddressSpace* mmu_kernel_address_space(void);
 
 // Activate an address space on the current CPU with the required barriers.
 void mmu_activate_address_space(AddressSpace* as);
-
-// Copy kernel mappings into a process PGD. Returns -1 after rolling back any
-// partially copied private table hierarchy when a page allocation fails.
-int mmu_copy_kernel_mapping(AddressSpace* dest);
 
 // ============================================================================
 // User Process Memory Layout
@@ -302,3 +298,6 @@ _Static_assert(USER_STACK_TOP == 0x40000000ULL,
 _Static_assert(USER_STARTUP_INFO_BASE
                    == USER_TRAMPOLINE_BASE + USER_PAGE_SIZE,
                "startup page must follow the exit trampoline");
+
+// Boot/secondary gate: empty TTBR0, high execution context, aliases and guards.
+int mmu_verify_kernel_layout(void);

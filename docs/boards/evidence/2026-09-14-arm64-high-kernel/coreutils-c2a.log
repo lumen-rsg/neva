@@ -1,0 +1,121 @@
+PASS cwd-native-contract
+PASS chdir-/
+PASS pwd-/-[]
+PASS pwd-/-['-L']
+PASS pwd-/-['-P']
+PASS pwd-/-['-PL']
+PASS pwd-/-['-LP']
+PASS pwd-/-['--logical']
+PASS pwd-/-['--physical']
+PASS pwd-/-['ignored']
+PASS chdir-/boot/c1
+PASS pwd-/boot/c1-[]
+PASS pwd-/boot/c1-['-L']
+PASS pwd-/boot/c1-['-P']
+PASS pwd-/boot/c1-['-PL']
+PASS pwd-/boot/c1-['-LP']
+PASS pwd-/boot/c1-['--logical']
+PASS pwd-/boot/c1-['--physical']
+PASS pwd-/boot/c1-['ignored']
+PASS chdir-/boot/d5
+PASS pwd-/boot/d5-[]
+PASS pwd-/boot/d5-['-L']
+PASS pwd-/boot/d5-['-P']
+PASS pwd-/boot/d5-['-PL']
+PASS pwd-/boot/d5-['-LP']
+PASS pwd-/boot/d5-['--logical']
+PASS pwd-/boot/d5-['--physical']
+PASS pwd-/boot/d5-['ignored']
+PASS chdir-/boot
+PASS pwd-/boot-[]
+PASS pwd-/boot-['-L']
+PASS pwd-/boot-['-P']
+PASS pwd-/boot-['-PL']
+PASS pwd-/boot-['-LP']
+PASS pwd-/boot-['--logical']
+PASS pwd-/boot-['--physical']
+PASS pwd-/boot-['ignored']
+PASS chdir-logical-fixture
+PASS pwd-spelling-'/boot//c1'-False
+PASS pwd-spelling-'/boot//c1'-True
+PASS pwd-spelling-'/boot/c1/'-False
+PASS pwd-spelling-'/boot/c1/'-True
+PASS pwd-spelling-'/boot/c1/.'-False
+PASS pwd-spelling-'/boot/c1/.'-True
+PASS pwd-spelling-'/boot/c1/../c1'-False
+PASS pwd-spelling-'/boot/c1/../c1'-True
+PASS pwd-spelling-'/'-False
+PASS pwd-spelling-'/'-True
+PASS pwd-spelling-'/tmp'-False
+PASS pwd-spelling-'/tmp'-True
+PASS pwd-spelling-'relative'-False
+PASS pwd-spelling-'relative'-True
+PASS pwd-spelling-''-False
+PASS pwd-spelling-''-True
+PASS chdir-reset
+PASS pwd-root-rejects-device-/dev/null
+PASS pwd-root-rejects-device-/dev/tty
+PASS pwd-root-rejects-device-/dev/ptmx
+PASS pwd-error-['--bogus']
+PASS pwd-error-['-Z']
+PASS pwd-error-['--logical=x']
+PASS printenv-exact-env-[]
+PASS printenv-exact-env-['-0']
+PASS printenv-exact-env-['--null']
+PASS printenv-exact-env-['--nu']
+PASS printenv-exact-env-['ALPHA']
+PASS printenv-exact-env-['EMPTY']
+PASS printenv-exact-env-['DUP']
+PASS printenv-exact-env-['DUP', 'DUP']
+PASS printenv-exact-env-['ALPHA', 'EMPTY', 'SPACED', 'LINES']
+PASS printenv-exact-env-['MISSING']
+PASS printenv-exact-env-['ALPHA', 'MISSING', 'DUP']
+PASS printenv-exact-env-['']
+PASS printenv-exact-env-['=unnamed']
+PASS printenv-exact-env-['MALFORMED']
+PASS printenv-exact-env-['ALPHA=one']
+PASS printenv-exact-env-['--', '-0']
+PASS printenv-exact-env-['-i']
+PASS printenv-exact-env-['--bogus']
+PASS printenv-shell-export
+PASS printenv-unexported
+PASS pwd-closed-output
+PASS printenv-closed-output
+PASS yes-closed-output
+PASS yes-error-['-n']
+PASS yes-error-['--bogus']
+PASS yes-error-['--help=x']
+PASS yes-prefix-[]-1
+PASS yes-prefix-[]-513
+PASS yes-prefix-[]-4097
+PASS yes-prefix-['word']-1
+PASS yes-prefix-['word']-513
+PASS yes-prefix-['word']-4097
+PASS yes-prefix-['', '']-1
+PASS yes-prefix-['', '']-513
+PASS yes-prefix-['', '']-4097
+PASS yes-prefix-['one', 'two words']-1
+PASS yes-prefix-['one', 'two words']-513
+PASS yes-prefix-['one', 'two words']-4097
+PASS yes-prefix-['--', '-n']-1
+PASS yes-prefix-['--', '-n']-513
+PASS yes-prefix-['--', '-n']-4097
+PASS yes-prefix-['--', '--help']-1
+PASS yes-prefix-['--', '--help']-513
+PASS yes-prefix-['--', '--help']-4097
+PASS yes-prefix-['a\nb']-1
+PASS yes-prefix-['a\nb']-513
+PASS yes-prefix-['a\nb']-4097
+PASS yes-prefix-['abcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabc']-1
+PASS yes-prefix-['abcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabc']-513
+PASS yes-prefix-['abcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabc']-4097
+PASS yes-prefix-['xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx']-1
+PASS yes-prefix-['xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx']-513
+PASS yes-prefix-['xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx']-4097
+PASS yes-ignored-sigpipe
+PASS yes-argv-budget-refusal
+PASS yes-early-exit-32-repetitions
+PASS descriptor-recovery
+PASS multicall-pwd
+PASS multicall-printenv
+Coreutils C2a: 126 passed, 0 failed

@@ -1,3 +1,4 @@
+#include "kernel_address.h"
 #include "console.h"
 #include "user_access.h"
 #include "spinlock.h"
@@ -9,7 +10,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-#define UART0_BASE  0x09000000
+#define UART0_BASE ((uintptr_t)mmio_to_kernel(0x09000000UL))
 #define UART0_DR    ((volatile uint32_t *)(UART0_BASE + 0x00))
 #define UART0_FR    ((volatile uint32_t *)(UART0_BASE + 0x18))
 #define UART0_IBRD  ((volatile uint32_t *)(UART0_BASE + 0x24))

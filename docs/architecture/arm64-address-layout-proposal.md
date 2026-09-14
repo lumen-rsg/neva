@@ -1,8 +1,9 @@
 # ARM64 kernel address layout
 
 Status: **Accepted by the user**. Source audit at `78d810b`. Implementation is
-in progress; see [high-address bring-up](arm64-high-bringup.md) for verified scope
-and the remaining full-kernel migration.
+in progress. The [high diagnostic](arm64-high-bringup.md) is physically qualified;
+the [full QEMU kernel](arm64-high-kernel.md) now uses the split. Full RK3588
+scheduler/service integration remains open.
 
 ## Problem and recommendation
 
@@ -14,7 +15,7 @@ root. Use this architecture on both QEMU virt and RK3588.
 The conflict is between virtual mappings, not physical ownership. The existing
 ABI places executable images, shared memory, IPC, mmap and stacks below
 `0x40000000` (`ports/neva_abi.h`). QEMU RAM begins at that boundary, which lets
-the current kernel share its low identity mappings with every process. RK3588
+the original kernel share its low identity mappings with every process. RK3588
 advertises RAM starting at `0x00200000`, including those user virtual addresses.
 Its current diagnostic Image is physically loaded at `0x02000000`.
 
@@ -99,7 +100,7 @@ This is a list of confirmed conversion sites, not a claim of an exhaustive audit
 | `boot/boot.S`, `boot/vectors.S`, `linker.ld`, `core/kmain.c` | Low linked code/stacks/vectors; PSCI entry taken from symbol pointer | Physical entry trampoline; high execution/stacks/vectors; explicit physical PSCI entry |
 | `core/mmu.c`: `mmu_sync_instruction_page` | Physical value used as cache-maintenance VA | Use mapped aliases and verify instruction visibility |
 
-The existing `mmu_copy_kernel_mapping` deep-copies the mixed PGD[0] subtree into
+Before the migration, `mmu_copy_kernel_mapping` deep-copied the mixed PGD[0] subtree into
 each process. With separate TTBR1 ownership this becomes unnecessary. Teardown,
 fork, allocation-failure rollback and page-accounting tests must change together;
 sharing TTBR1 must never transfer its ownership to a process.

@@ -1,0 +1,899 @@
+[0.002 cpu=0] [ INF ] booting neva microkernel...
+[0.003 cpu=0] [ INF ] free-list allocator ready..
+[0.005 cpu=0] [ INF ] DTB: RAM size=134217728
+[0.006 cpu=0] [ INF ] DTB: virtio count=32
+[0.006 cpu=0] [ INF ] DTB: cpu_count=8
+[0.006 cpu=0] [ INF ] DTB: psci_conduit=1
+[0.006 cpu=0] [ INF ] smp: cpu count=8
+[0.010 cpu=0] [ INF ] PMM: Buddy allocator online.
+[0.010 cpu=0] [ INF ]   Total pages: 32768
+[0.010 cpu=0] [ INF ]   Free pages:  32018
+[0.031 cpu=0] [ WRN ] MMU: PAN unavailable on this CPU.
+[0.031 cpu=0] [ INF ] MMU: Enabled (shared high TTBR1, empty TTBR0, caches on).
+[0.032 cpu=0] [ INF ] MMU_HIGH_LAYOUT: cpu verified 0
+[0.032 cpu=0] [ INF ] kmalloc: dynamic heap bytes=1048576
+[0.033 cpu=0] [ INF ] device catalog: virtio id=1
+[0.033 cpu=0] [ INF ] device catalog: transport=27
+[0.033 cpu=0] [ INF ] device catalog: virtio id=2
+[0.033 cpu=0] [ INF ] device catalog: transport=28
+[0.033 cpu=0] [ INF ] device catalog: virtio id=2
+[0.033 cpu=0] [ INF ] device catalog: transport=29
+[0.033 cpu=0] [ INF ] device catalog: virtio id=2
+[0.033 cpu=0] [ INF ] device catalog: transport=30
+[0.033 cpu=0] [ INF ] device catalog: virtio id=2
+[0.033 cpu=0] [ INF ] device catalog: transport=31
+[0.033 cpu=0] [ INF ] GICv3 initialized.
+[0.034 cpu=0] [ INF ] generic timer initialized.
+[0.034 cpu=0] [ INF ] B5_KERNEL_STORAGE_CUTOVER: EL0 providers own disks PASS
+[0.034 cpu=0] [ INF ] B7_KERNEL_DEVICE_CUTOVER: delegated resources PASS
+[0.034 cpu=0] [ INF ] B9_KERNEL_BOUNDARY: retired EL1 services absent PASS
+[0.161 cpu=0] [ INF ] B2_BOOT_BUNDLE: VERIFIED
+[0.161 cpu=0] [ INF ] B2_KERNEL_CUTOVER: initd-only PASS
+[0.161 cpu=0] [ INF ] timer: cpu verified 0
+[0.161 cpu=0] [ INF ] smp: starting cpu 1
+[0.162 cpu=1] [ INF ] MMU_HIGH_LAYOUT: cpu verified 1
+[0.163 cpu=0] [ INF ] timer: cpu verified 1
+[0.163 cpu=0] [ INF ] smp: starting cpu 2
+[0.163 cpu=2] [ INF ] MMU_HIGH_LAYOUT: cpu verified 2
+[0.165 cpu=0] [ INF ] timer: cpu verified 2
+[0.165 cpu=0] [ INF ] smp: starting cpu 3
+[0.165 cpu=3] [ INF ] MMU_HIGH_LAYOUT: cpu verified 3
+[0.166 cpu=0] [ INF ] timer: cpu verified 3
+[0.166 cpu=0] [ INF ] smp: starting cpu 4
+[0.167 cpu=4] [ INF ] MMU_HIGH_LAYOUT: cpu verified 4
+[0.168 cpu=0] [ INF ] timer: cpu verified 4
+[0.168 cpu=0] [ INF ] smp: starting cpu 5
+[0.168 cpu=5] [ INF ] MMU_HIGH_LAYOUT: cpu verified 5
+[0.169 cpu=0] [ INF ] timer: cpu verified 5
+[0.170 cpu=0] [ INF ] smp: starting cpu 6
+[0.170 cpu=6] [ INF ] MMU_HIGH_LAYOUT: cpu verified 6
+[0.171 cpu=0] [ INF ] timer: cpu verified 6
+[0.171 cpu=0] [ INF ] smp: starting cpu 7
+[0.171 cpu=7] [ INF ] MMU_HIGH_LAYOUT: cpu verified 7
+[0.172 cpu=0] [ INF ] timer: cpu verified 7
+[0.172 cpu=0] [ INF ] smp: online cpus=8
+initd: capability-native service manager starting
+B2_BOOT_BUNDLE_OBJECT: PASS
+B9_COMPATIBILITY_REMOVAL: fixed catalog/no path spawn PASS
+initd: start unit=blockd.service
+initd: start unit=netd.service
+initd: start unit=named.service
+B3_NAMED_READY: PASS
+initd: start unit=ttyd.service
+initd: start unit=compositor.service
+initd: ready unit=named.service
+compositord: device class absent: 3
+compositord: headless ready
+B4_EL0_IRQ: delivered PASS
+initd: start unit=tcpip.service
+initd: ready unit=netd.service
+B7_EL0_NET_DRIVER: ready PASStcpipd: started, pid=16
+initd: ready unit=ttyd.service
+
+C8_TTYD: EL0 line discipline ready
+B4_EL0_BLOCKD: read/write/flush PASS
+initd: start unit=terminal.service
+initd: ready unit=compositor.service
+B7_NET_RING_CORRUPTION: fail-closed PASS
+B7_NET_PACKET_RING: bounded shared transport PASS
+tcpipd: MAC=52:54:00:12:34:56
+initd: start unit=ext4fs.service
+tcpipd: DHCP discover sent
+B7_NETWORK_WORKLOAD_TICKS: 246817 PASS
+initd: start unit=fat32fs.service
+initd: start unit=nevfsfs.service
+initd: ready unit=blockd.service
+initd: ready unit=tcpip.service
+B4_EL0_IRQ: delivered PASS
+B4_EL0_IRQ: delivered PASS
+B4_EL0_IRQ: delivered PASS
+initd: ready unit=fat32fs.service
+C6_PAGER_TEST: PASS
+initd: ready unit=ext4fs.service
+C6_PAGER_TEST: PASS
+C8_TTY_CONTRACT: canonical/raw/EOF/window/backpressure/lease/hangup PASS
+initd: start unit=vfsd.service
+initd: ready unit=nevfsfs.service
+C6_PAGER_TEST: PASS
+B5_EL0_PROVIDERS: fat32/ext4/nevfs PASS
+initd: start unit=provision.service
+initd: ready unit=vfsd.service
+B6_PROVISION_VIEW: remote account grant/no bootstrap VFS PASS
+provisiond: complete
+initd: start unit=auth.service
+initd: ready unit=provision.service
+initd: exit unit=provision.service
+B6_AUTH_ACCOUNT_VIEW: read-only isolation PASS
+authd: ready
+initd: start unit=block-client.service
+initd: start unit=shell.service
+B4_BLOCK_VALIDATION: fail-closed PASS
+initd: start unit=vfs-client.service
+initd: ready unit=auth.service
+B2_INITD_READY: PASS
+B4_RESET_ACTIVE_IO: admittedC8_GUI_TERMINAL: headless PTY PASS
+
+initd: exit unit=compositor.service
+initd: exit unit=terminal.service
+FP_CONTEXT_TEST: PASS
+B8_AUTH_CAPABILITY: autologin proof confined PASS
+B4_DURABLE_ORDER: write/flush/restore/flush PASS
+initd: start unit=compositor.service
+compositord: device class absent: 3
+compositord: headless ready
+initd: ready unit=compositor.service
+B4_CALLER_QUEUE_ORPHANED: PASS
+B4_BLOCK_SERVICE: volume/queue PASS
+B3_ACTIVATION_RESTART: PASS
+initd: exit unit=block-client.service
+B8_FACTORY_SCOPE: non-root/owned-domain limits PASS
+B8_SESSION_READY: uid-scoped manager/catalog PASS
+C7_PROCESS_CAPABILITY: generation/sequence query PASS
+C7_JOB_CONTROL: group/FIFO/rights/recovery PASS
+C8_UART_SESSION: foreground terminal capability PASS
+C7_LIBSILT_MANAGER: scoped POSIX subset PASSinitd: exit unit=
+shell.service
+B5_TRAVERSAL: normalized nested/enumerate PASS
+C7_FORK_EXEC: inherited/preserved membership PASS
+B8_USER_CATALOG: own-only lookup/no manager authority PASS
+B5_PERMISSIONS: read-only method ceiling PASS
+B5_SYNTHETIC: dev/null proc/self PASS
+initd: start unit=shell.service
+B8_AUTH_CAPABILITY: autologin proof confined PASS
+C7_MANAGER_RESTART: retained generation/query-only recovery PASS
+C8_TTY_AUTHORITY: rights/type/generation rejection PASS
+C8_SHELL_JOBS: foreground/background terminal control PASS
+B8_SESSION_FILESYSTEM: passwd visible/shadow denied PASSC6_EL0_CACHE: stable-key FIFO eviction PASS
+
+B5_PAGER: executable capability/PagerFile PASS
+C6_PAGER_VMO: supply/cache/invalidate/truncate/refill/lifecycle PASS
+C6_EXEC_FAULT: instruction fetch/resume PASS
+C9_PAGER_EXEC: PagerFile VMO to SYS_EXEC PASS
+FP_EXEC_TEST: clean replacement state PASS
+B6_UNIT_BOUNDARIES: manifest grants/private tmp/ambient deny PASS
+B5_MUTATION: create/write/rename/link/unlink PASS
+B5_MUTATION_FAILURE: conflict rollback PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK_ERROR: exact generation retained PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_SHARED_DIRTY: first-write generation/dedup PASS
+C6_ASYNC_WRITEBACK: durable refill/clean PASS
+C6_SYNC_WRITEBACK: deadline/error/durable refill PASS
+C6_BATCH_WRITEBACK: two-page atomic admission/refill PASS
+C6_SYNC_INVALIDATE: clean eviction/refault PASS
+C6_ASYNC_BATCH: nonblocking two-page admission/join PASS
+C6_EL0_CACHE: stable-key quota/FIFO/counters PASS
+B6_SYSTEM_RO_NAMESPACE: sealed read/exec PASS
+B5_VFSD: namespace/data PASS
+initd: exit unit=vfs-client.service
+B4_CALLER_DEATH_RECLAIM: exact charges PASS
+initd: exit unit=blockd.service
+initd: start unit=blockd.service
+B4_EL0_IRQ: delivered PASS
+B4_EL0_BLOCKD: read/write/flush PASS
+initd: ready unit=blockd.service
+B4_RESET_ACTIVE_IO: admitted
+[3.638 cpu=6] [ ERR ] Thread fault
+[3.638 cpu=6] [ ERR ]   ESR=0x000000009200004F
+[3.638 cpu=6] [ ERR ]   EC=0x0000000000000024
+[3.638 cpu=6] [ ERR ]   FAR=0x000000000400FE50
+[3.638 cpu=6] [ ERR ]   ELR=0x0000000000013BA0
+initd: exit unit=blockd.service
+initd: start unit=blockd.service
+B4_EL0_IRQ: delivered PASS
+B4_EL0_BLOCKD: read/write/flush PASS
+initd: ready unit=blockd.service
+D4_BLOCK_READ: status=18446744073709551597 descriptor=18446744073709551611 bytes=0 expected=512 sector=720 volume=4
+B4_EL0_IRQ: delivered PASS
+B4_DEVICE_REMOVAL: catalog/resources stale PASS
+B4_RESET_RESTART: stale/inflight/rebind PASS
+B5_BLOCK_RESTART_RECOVERY: namespace/data PASS
+initd: exit unit=nevfsfs.service
+initd: start unit=nevfsfs.service
+B5_JOURNAL_RECOVERY: committed replay PASS
+initd: ready unit=nevfsfs.service
+C6_PAGER_TEST: PASS
+initd: exit unit=vfsd.service
+initd: start unit=vfsd.service
+B5_EL0_PROVIDERS: fat32/ext4/nevfs PASS
+initd: ready unit=vfsd.service
+B5_PROVIDER_RESTART: provider/vfsd/data PASS
+B6_EMPTY_NAMESPACE_RESTART: stable deny PASS
+B6_SYSTEM_RO_NAMESPACE_RESTART: stable read-only PASS
+B6_AUTH_ACCOUNT_VIEW_RESTART: stable isolation PASS
+B6_AUTH_ACCOUNT_CONSUMER: remote login path PASS
+initd: exit unit=netd.service
+initd: start unit=netd.service
+initd: ready unit=netd.service
+B7_EL0_NET_DRIVER: ready PASS
+initd: exit unit=tcpip.service
+tcpipd: started, pid=39
+initd: start unit=tcpip.service
+B7_NET_RING_CORRUPTION: fail-closed PASS
+B7_NET_PACKET_RING: bounded shared transport PASS
+tcpipd: MAC=52:54:00:12:34:56
+tcpipd: DHCP discover sent
+B7_NETWORK_WORKLOAD_TICKS: 334818 PASS
+initd: ready unit=tcpip.service
+initd: exit unit=compositor.service
+initd: start unit=compositor.service
+compositord: device class absent: 3
+compositord: headless ready
+initd: ready unit=compositor.service
+B7_DRIVER_RESTART: reset/ring/consumer PASS
+initd: exit unit=ttyd.service
+initd: start unit=ttyd.service
+initd: ready unit=ttyd.service
+C8_TTYD: EL0 line discipline ready
+C8_TTY_RESTART: foreground authority restored PASS
+C8_TTY_RESTART: foreground authority restored PASS
+B3_INITD_READY: PASS
+SILT_SESSION_READY: sh startup complete
+silt$ c2() { "$@" 2>/dev/null; echo C2_EXIT=$? >&2; }
+silt$ check-pipes cwd; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+
+C2_STATUS=0
+silt$ cd /; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+
+C2_STATUS=0
+silt$ PWD=/ c2 /bin/pwd  | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+2:7d6bc07b49d699c
+
+C2_STATUS=0
+silt$ PWD=/ c2 /bin/pwd -L | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+2:7d6bc07b49d699c
+
+C2_STATUS=0
+silt$ PWD=/ c2 /bin/pwd -P | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+2:7d6bc07b49d699c
+
+C2_STATUS=0
+silt$ PWD=/ c2 /bin/pwd -PL | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+2:7d6bc07b49d699c
+
+C2_STATUS=0
+silt$ PWD=/ c2 /bin/pwd -LP | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+2:7d6bc07b49d699c
+
+C2_STATUS=0
+silt$ PWD=/ c2 /bin/pwd --logical | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+2:7d6bc07b49d699c
+
+C2_STATUS=0
+silt$ PWD=/ c2 /bin/pwd --physical | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+2:7d6bc07b49d699c
+
+C2_STATUS=0
+silt$ PWD=/ c2 /bin/pwd ignored | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+2:7d6bc07b49d699c
+
+C2_STATUS=0
+silt$ cd /boot/c1; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+
+C2_STATUS=0
+silt$ PWD=/boot/c1 c2 /bin/pwd  | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ PWD=/boot/c1 c2 /bin/pwd -L | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ PWD=/boot/c1 c2 /bin/pwd -P | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ PWD=/boot/c1 c2 /bin/pwd -PL | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ PWD=/boot/c1 c2 /bin/pwd -LP | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ PWD=/boot/c1 c2 /bin/pwd --logical | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ PWD=/boot/c1 c2 /bin/pwd --physical | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ PWD=/boot/c1 c2 /bin/pwd ignored | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ cd /boot/d5; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+
+C2_STATUS=0
+silt$ PWD=/boot/d5 c2 /bin/pwd  | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:88126067f04fc7f2
+
+C2_STATUS=0
+silt$ PWD=/boot/d5 c2 /bin/pwd -L | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:88126067f04fc7f2
+
+C2_STATUS=0
+silt$ PWD=/boot/d5 c2 /bin/pwd -P | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:88126067f04fc7f2
+
+C2_STATUS=0
+silt$ PWD=/boot/d5 c2 /bin/pwd -PL | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:88126067f04fc7f2
+
+C2_STATUS=0
+silt$ PWD=/boot/d5 c2 /bin/pwd -LP | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:88126067f04fc7f2
+
+C2_STATUS=0
+silt$ PWD=/boot/d5 c2 /bin/pwd --logical | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:88126067f04fc7f2
+
+C2_STATUS=0
+silt$ PWD=/boot/d5 c2 /bin/pwd --physical | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:88126067f04fc7f2
+
+C2_STATUS=0
+silt$ PWD=/boot/d5 c2 /bin/pwd ignored | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:88126067f04fc7f2
+
+C2_STATUS=0
+silt$ cd /boot; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+
+C2_STATUS=0
+silt$ PWD=/boot c2 /bin/pwd  | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+6:c617b9b3de419b50
+
+C2_STATUS=0
+silt$ PWD=/boot c2 /bin/pwd -L | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+6:c617b9b3de419b50
+
+C2_STATUS=0
+silt$ PWD=/boot c2 /bin/pwd -P | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+6:c617b9b3de419b50
+
+C2_STATUS=0
+silt$ PWD=/boot c2 /bin/pwd -PL | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+6:c617b9b3de419b50
+
+C2_STATUS=0
+silt$ PWD=/boot c2 /bin/pwd -LP | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+6:c617b9b3de419b50
+
+C2_STATUS=0
+silt$ PWD=/boot c2 /bin/pwd --logical | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+6:c617b9b3de419b50
+
+C2_STATUS=0
+silt$ PWD=/boot c2 /bin/pwd --physical | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+6:c617b9b3de419b50
+
+C2_STATUS=0
+silt$ PWD=/boot c2 /bin/pwd ignored | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+6:c617b9b3de419b50
+
+C2_STATUS=0
+silt$ cd /boot/c1; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+
+C2_STATUS=0
+silt$ PWD=/boot//c1 c2 /bin/pwd -L | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+10:2fece8577eb482d6
+
+C2_STATUS=0
+silt$ POSIXLY_CORRECT=1 PWD=/boot//c1 c2 /bin/pwd | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+10:2fece8577eb482d6
+
+C2_STATUS=0
+silt$ PWD=/boot/c1/ c2 /bin/pwd -L | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+10:2a4d8ca64080043e
+
+C2_STATUS=0
+silt$ POSIXLY_CORRECT=1 PWD=/boot/c1/ c2 /bin/pwd | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+10:2a4d8ca64080043e
+
+C2_STATUS=0
+silt$ PWD=/boot/c1/. c2 /bin/pwd -L | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ POSIXLY_CORRECT=1 PWD=/boot/c1/. c2 /bin/pwd | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ PWD=/boot/c1/../c1 c2 /bin/pwd -L | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ POSIXLY_CORRECT=1 PWD=/boot/c1/../c1 c2 /bin/pwd | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ PWD=/ c2 /bin/pwd -L | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ POSIXLY_CORRECT=1 PWD=/ c2 /bin/pwd | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ PWD=/tmp c2 /bin/pwd -L | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ POSIXLY_CORRECT=1 PWD=/tmp c2 /bin/pwd | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ PWD=relative c2 /bin/pwd -L | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ POSIXLY_CORRECT=1 PWD=relative c2 /bin/pwd | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ PWD='' c2 /bin/pwd -L | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ POSIXLY_CORRECT=1 PWD='' c2 /bin/pwd | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+9:9121cb67f58e5e9f
+
+C2_STATUS=0
+silt$ cd /; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+
+C2_STATUS=0
+silt$ PWD=/dev/null /bin/pwd -L; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+/
+
+C2_STATUS=0
+silt$ PWD=/dev/tty /bin/pwd -L; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+/
+
+C2_STATUS=0
+silt$ PWD=/dev/ptmx /bin/pwd -L; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+/
+
+C2_STATUS=0
+silt$ c2 /bin/pwd --bogus | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=1
+0:cbf29ce484222325
+
+C2_STATUS=0
+silt$ c2 /bin/pwd -Z | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=1
+0:cbf29ce484222325
+
+C2_STATUS=0
+silt$ c2 /bin/pwd --logical=x | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=1
+0:cbf29ce484222325
+
+C2_STATUS=0
+silt$ c2 check-pipes env printenv  | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+93:ebd4afbde4a4f014
+
+C2_STATUS=0
+silt$ c2 check-pipes env printenv -0 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+93:fa15cae33b937296
+
+C2_STATUS=0
+silt$ c2 check-pipes env printenv --null | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+93:fa15cae33b937296
+
+C2_STATUS=0
+silt$ c2 check-pipes env printenv --nu | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+93:fa15cae33b937296
+
+C2_STATUS=0
+silt$ c2 check-pipes env printenv ALPHA | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+4:715adb46adb6c5f
+
+C2_STATUS=0
+silt$ c2 check-pipes env printenv EMPTY | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+1:af63c74c8601c8dd
+
+C2_STATUS=0
+silt$ c2 check-pipes env printenv DUP | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+13:76a6ff4a080b3649
+
+C2_STATUS=0
+silt$ c2 check-pipes env printenv DUP DUP | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+26:a80d962f03383745
+
+C2_STATUS=0
+silt$ c2 check-pipes env printenv ALPHA EMPTY SPACED LINES | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=0
+19:6fbeb977b7106db3
+
+C2_STATUS=0
+silt$ c2 check-pipes env printenv MISSING | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=1
+0:cbf29ce484222325
+
+C2_STATUS=0
+silt$ c2 check-pipes env printenv ALPHA MISSING DUP | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=1
+17:77dd5b98b7cb5f73
+
+C2_STATUS=0
+silt$ c2 check-pipes env printenv '' | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=1
+0:cbf29ce484222325
+
+C2_STATUS=0
+silt$ c2 check-pipes env printenv =unnamed | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=1
+0:cbf29ce484222325
+
+C2_STATUS=0
+silt$ c2 check-pipes env printenv MALFORMED | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=1
+0:cbf29ce484222325
+
+C2_STATUS=0
+silt$ c2 check-pipes env printenv ALPHA=one | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=1
+0:cbf29ce484222325
+
+C2_STATUS=0
+silt$ c2 check-pipes env printenv -- -0 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=1
+0:cbf29ce484222325
+
+C2_STATUS=0
+silt$ c2 check-pipes env printenv -i | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=2
+0:cbf29ce484222325
+
+C2_STATUS=0
+silt$ c2 check-pipes env printenv --bogus | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=2
+0:cbf29ce484222325
+
+C2_STATUS=0
+silt$ ALPHA='two words' /bin/printenv ALPHA; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+two words
+
+C2_STATUS=0
+silt$ unset SILT_PRIVATE; SILT_PRIVATE=x; /bin/printenv SILT_PRIVATE; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+
+C2_STATUS=1
+silt$ /bin/pwd --version; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+pwd (GNU coreutils) 9.11
+Copyright (C) 2026 Free Software Foundation, Inc.
+License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.
+This is free software: you are free to change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.
+
+Written by Jim Meyering.
+
+C2_STATUS=0
+silt$ /bin/pwd --help; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+Usage: pwd [OPTION]...
+Print the full filename of the current working directory.
+
+  -L, --logical
+         use PWD from environment, even if it contains symlinks
+  -P, --physical
+         resolve all symlinks
+      --help     display this help and exit
+      --version  output version information and exit
+
+If no option is specified, -P is assumed.
+
+Your shell may provide its own version of pwd.
+
+GNU coreutils: https://www.gnu.org/software/coreutils/
+Silt C2a port: pwd; C locale.
+
+C2_STATUS=0
+silt$ ALPHA=one /bin/pwd  >&- 2>/dev/null; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+
+C2_STATUS=1
+silt$ /bin/printenv --version; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+printenv (GNU coreutils) 9.11
+Copyright (C) 2026 Free Software Foundation, Inc.
+License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.
+This is free software: you are free to change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.
+
+Written by David MacKenzie, Richard Mlynarik.
+
+C2_STATUS=0
+silt$ /bin/printenv --help; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+Usage: printenv [OPTION] [VARIABLE]...
+Print the values of the specified environment VARIABLE(s).
+If no VARIABLE is specified, print name and value pairs for them all.
+
+  -0, --null
+         end each output line with NUL, not newline
+      --help     display this help and exit
+      --version  output version information and exit
+
+Your shell may provide its own version of printenv.
+
+GNU coreutils: https://www.gnu.org/software/coreutils/
+Silt C2a port: printenv; C locale.
+
+C2_STATUS=0
+silt$ ALPHA=one /bin/printenv ALPHA >&- 2>/dev/null; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+
+C2_STATUS=2
+silt$ /bin/yes --version; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+yes (GNU coreutils) 9.11
+Copyright (C) 2026 Free Software Foundation, Inc.
+License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.
+This is free software: you are free to change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.
+
+Written by David MacKenzie.
+
+C2_STATUS=0
+silt$ /bin/yes --help; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+Usage: yes [STRING]...
+  or:  yes OPTION
+Repeatedly output a line with all specified STRING(s), or 'y'.
+
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils: https://www.gnu.org/software/coreutils/
+Silt C2a port: yes; C locale.
+
+C2_STATUS=0
+silt$ ALPHA=one /bin/yes value >&- 2>/dev/null; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+
+C2_STATUS=1
+silt$ c2 /bin/yes -n | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=1
+0:cbf29ce484222325
+
+C2_STATUS=0
+silt$ c2 /bin/yes --bogus | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=1
+0:cbf29ce484222325
+
+C2_STATUS=0
+silt$ c2 /bin/yes --help=x | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=1
+0:cbf29ce484222325
+
+C2_STATUS=0
+silt$ c2 /bin/yes  | head -c1 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+1:af63f44c86021554
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ c2 /bin/yes  | head -c513 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+513:5702cd02420e7b54
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ c2 /bin/yes  | head -c4097 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+4097:b67784db8fa54554
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ c2 /bin/yes word | head -c1 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+1:af63ea4c86020456
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ c2 /bin/yes word | head -c513 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+513:f5894ef33de79eb
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ c2 /bin/yes word | head -c4097 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+4097:5ff143e194eb450b
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ c2 /bin/yes '' '' | head -c1 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+1:af639d4c8601817f
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ c2 /bin/yes '' '' | head -c513 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+513:645c500f00aca97f
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ c2 /bin/yes '' '' | head -c4097 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+4097:185b19a6de5ac17f
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ c2 /bin/yes one 'two words' | head -c1 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+1:af63e24c8601f6be
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ c2 /bin/yes one 'two words' | head -c513 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+513:746092f33ff208bc
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ c2 /bin/yes one 'two words' | head -c4097 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+4097:9b66fd71597d84bc
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ c2 /bin/yes -- -n | head -c1 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+1:af63a04c86018698
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ c2 /bin/yes -- -n | head -c513 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+513:b57c28fe415424d2
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ c2 /bin/yes -- -n | head -c4097 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+4097:92fb845f878f2ec7
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ c2 /bin/yes -- --help | head -c1 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+1:af63a04c86018698
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ c2 /bin/yes -- --help | head -c513 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=141
+513:cc451ff5fc984a78
+
+C2_STATUS=0
+silt$ c2 /bin/yes -- --help | head -c4097 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+4097:8bb079800816d078
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ NL=$(printf 'a\nb'); export NL
+silt$ c2 /bin/yes "$NL" | head -c1 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+1:af63dc4c8601ec8c
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ NL=$(printf 'a\nb'); export NL
+silt$ c2 /bin/yes "$NL" | head -c513 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+513:9cea552fae7e8a8c
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ NL=$(printf 'a\nb'); export NL
+silt$ c2 /bin/yes "$NL" | head -c4097 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+4097:776ea356426dc8c
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ LONG=abcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabc
+silt$ c2 /bin/yes "$LONG" | head -c1 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=141
+1:af63dc4c8601ec8c
+
+C2_STATUS=0
+silt$ LONG=abcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabc
+silt$ c2 /bin/yes "$LONG" | head -c513 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+513:3c94e73975ef0a8c
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ LONG=abcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabc
+silt$ c2 /bin/yes "$LONG" | head -c4097 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+4097:86b1611ca4720fb6
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ LONG=$(head -c110 /boot/c1/long)
+silt$ c2 /bin/yes "$LONG" | head -c1 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+C2_EXIT=141
+1:af63f54c86021707
+
+C2_STATUS=0
+silt$ LONG=$(head -c110 /boot/c1/long)
+silt$ c2 /bin/yes "$LONG" | head -c513 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+513:b0ac5c975a2372d7
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ LONG=$(head -c110 /boot/c1/long)
+silt$ c2 /bin/yes "$LONG" | head -c4097 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+4097:e258182e9824be57
+C2_EXIT=141
+
+C2_STATUS=0
+silt$ (trap "" PIPE; c2 /bin/yes x) | head -c1 | check-pipes digest; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+1:af63f54c86021707
+C2_EXIT=1
+
+C2_STATUS=0
+silt$ LONG=$(head -c128 /boot/c1/long)
+silt$ /bin/yes "$LONG" 2>/dev/null; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+
+C2_STATUS=126
+silt$ c2short() { /bin/yes x | head -c1 >/dev/null; }
+silt$ i=0; while [ $i -lt 32 ]; do c2short || break; i=$((i+1)); done; test $i = 32; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+
+C2_STATUS=0
+silt$ check-pipes metadata; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+
+C2_STATUS=0
+silt$ coreutils pwd; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+/
+
+C2_STATUS=0
+silt$ ALPHA=one coreutils printenv ALPHA; r=$?; printf '\nC2_STATUS=%s\n' "$r"
+one
+
+C2_STATUS=0
+silt$ 

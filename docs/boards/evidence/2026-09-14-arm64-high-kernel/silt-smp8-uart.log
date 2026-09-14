@@ -1,0 +1,323 @@
+[0.003 cpu=0] [ INF ] booting neva microkernel...
+[0.003 cpu=0] [ INF ] free-list allocator ready..
+[0.006 cpu=0] [ INF ] DTB: RAM size=134217728
+[0.006 cpu=0] [ INF ] DTB: virtio count=32
+[0.006 cpu=0] [ INF ] DTB: cpu_count=8
+[0.006 cpu=0] [ INF ] DTB: psci_conduit=1
+[0.006 cpu=0] [ INF ] smp: cpu count=8
+[0.010 cpu=0] [ INF ] PMM: Buddy allocator online.
+[0.010 cpu=0] [ INF ]   Total pages: 32768
+[0.011 cpu=0] [ INF ]   Free pages:  32018
+[0.031 cpu=0] [ WRN ] MMU: PAN unavailable on this CPU.
+[0.031 cpu=0] [ INF ] MMU: Enabled (shared high TTBR1, empty TTBR0, caches on).
+[0.032 cpu=0] [ INF ] MMU_HIGH_LAYOUT: cpu verified 0
+[0.033 cpu=0] [ INF ] kmalloc: dynamic heap bytes=1048576
+[0.033 cpu=0] [ INF ] device catalog: virtio id=1
+[0.033 cpu=0] [ INF ] device catalog: transport=27
+[0.033 cpu=0] [ INF ] device catalog: virtio id=2
+[0.033 cpu=0] [ INF ] device catalog: transport=28
+[0.033 cpu=0] [ INF ] device catalog: virtio id=2
+[0.033 cpu=0] [ INF ] device catalog: transport=29
+[0.033 cpu=0] [ INF ] device catalog: virtio id=2
+[0.033 cpu=0] [ INF ] device catalog: transport=30
+[0.034 cpu=0] [ INF ] device catalog: virtio id=2
+[0.034 cpu=0] [ INF ] device catalog: transport=31
+[0.034 cpu=0] [ INF ] GICv3 initialized.
+[0.034 cpu=0] [ INF ] generic timer initialized.
+[0.034 cpu=0] [ INF ] B5_KERNEL_STORAGE_CUTOVER: EL0 providers own disks PASS
+[0.034 cpu=0] [ INF ] B7_KERNEL_DEVICE_CUTOVER: delegated resources PASS
+[0.035 cpu=0] [ INF ] B9_KERNEL_BOUNDARY: retired EL1 services absent PASS
+[0.162 cpu=0] [ INF ] B2_BOOT_BUNDLE: VERIFIED
+[0.162 cpu=0] [ INF ] B2_KERNEL_CUTOVER: initd-only PASS
+[0.163 cpu=0] [ INF ] timer: cpu verified 0
+[0.163 cpu=0] [ INF ] smp: starting cpu 1
+[0.163 cpu=1] [ INF ] MMU_HIGH_LAYOUT: cpu verified 1
+[0.164 cpu=0] [ INF ] timer: cpu verified 1
+[0.164 cpu=0] [ INF ] smp: starting cpu 2
+[0.165 cpu=2] [ INF ] MMU_HIGH_LAYOUT: cpu verified 2
+[0.166 cpu=0] [ INF ] timer: cpu verified 2
+[0.166 cpu=0] [ INF ] smp: starting cpu 3
+[0.167 cpu=3] [ INF ] MMU_HIGH_LAYOUT: cpu verified 3
+[0.168 cpu=0] [ INF ] timer: cpu verified 3
+[0.168 cpu=0] [ INF ] smp: starting cpu 4
+[0.168 cpu=4] [ INF ] MMU_HIGH_LAYOUT: cpu verified 4
+[0.169 cpu=0] [ INF ] timer: cpu verified 4
+[0.169 cpu=0] [ INF ] smp: starting cpu 5
+[0.170 cpu=5] [ INF ] MMU_HIGH_LAYOUT: cpu verified 5
+[0.171 cpu=0] [ INF ] timer: cpu verified 5
+[0.171 cpu=0] [ INF ] smp: starting cpu 6
+[0.171 cpu=6] [ INF ] MMU_HIGH_LAYOUT: cpu verified 6
+[0.172 cpu=0] [ INF ] timer: cpu verified 6
+[0.172 cpu=0] [ INF ] smp: starting cpu 7
+[0.173 cpu=7] [ INF ] MMU_HIGH_LAYOUT: cpu verified 7
+[0.174 cpu=0] [ INF ] timer: cpu verified 7
+[0.174 cpu=0] [ INF ] smp: online cpus=8
+initd: capability-native service manager starting
+B2_BOOT_BUNDLE_OBJECT: PASS
+B9_COMPATIBILITY_REMOVAL: fixed catalog/no path spawn PASS
+initd: start unit=blockd.service
+initd: start unit=netd.service
+B3_NAMED_READY: PASS
+initd: start unit=named.service
+initd: start unit=ttyd.service
+B4_EL0_IRQ: delivered PASS
+initd: start unit=compositor.service
+initd: ready unit=named.service
+compositord: device class absent: 3
+compositord: headless ready
+B4_EL0_BLOCKD: read/write/flush PASS
+initd: start unit=tcpip.service
+initd: ready unit=netd.service
+B7_EL0_NET_DRIVER: ready PASS
+tcpipd: started, pid=16
+initd: ready unit=ttyd.service
+C8_TTYD: EL0 line discipline ready
+initd: start unit=terminal.service
+initd: ready unit=compositor.service
+B7_NET_RING_CORRUPTION: fail-closed PASS
+B7_NET_PACKET_RING: bounded shared transport PASS
+tcpipd: MAC=52:54:0initd: start unit=ext4fs.service0:1
+2:34:56
+tcpipd: DHCP discover sent
+B7_NETWORK_WORKLOAD_TICKS: 188393 PASS
+initd: start unit=fat32fs.service
+initd: start unit=nevfsfs.service
+initd: ready unit=blockd.service
+initd: ready unit=tcpip.service
+B4_EL0_IRQ: delivered PASS
+B4_EL0_IRQ: delivered PASS
+B4_EL0_IRQ: delivered PASS
+initd: ready unit=fat32fs.service
+C6_PAGER_TEST: PASS
+initd: ready unit=ext4fs.service
+C6_PAGER_TEST: PASS
+C8_TTY_CONTRACT: canonical/raw/EOF/window/backpressure/lease/hangup PASS
+initd: start unit=vfsd.service
+initd: ready unit=nevfsfs.service
+C6_PAGER_TEST: PASS
+B5_EL0_PROVIDERS: fat32/ext4/nevfs PASS
+initd: start unit=provision.service
+initd: ready unit=vfsd.service
+B6_PROVISION_VIEW: remote account grant/no bootstrap VFS PASS
+provisiond: complete
+initd: start unit=auth.service
+initd: ready unit=provision.service
+initd: exit unit=provision.service
+B6_AUTH_ACCOUNT_VIEW: read-only isolation PASS
+authd: ready
+initd: start unit=block-client.service
+initd: start unit=shell.service
+B4_BLOCK_VALIDATION: fail-closed PASS
+initd: start unit=vfs-client.service
+initd: ready unit=auth.service
+B2_INITD_READY: PASS
+C8_GUI_TERMINAL: headless PTY PASS
+initd: exit unit=compositor.service
+initd: exit unit=terminal.service
+B4_RESET_ACTIVE_IO: admitted
+FP_CONTEXT_TEST: PASS
+B8_AUTH_CAPABILITY: autologin proof confined PASS
+B8_FACTORY_SCOPE: non-root/owned-domain limits PASS
+B8_SESSION_READY: uid-scoped manager/catalog PASS
+C7_PROCESS_CAPABILITY: generation/sequence query PASS
+C7_JOB_CONTROL: group/FIFO/rights/recovery PASS
+C8_UART_SESSION: foreground terminal capability PASS
+C7_LIBSILT_MANAGER: scoped POSIX subset PASS
+initd: start unit=compositor.service
+compositord: device class absent: 3
+compositord: headless ready
+initd: ready unit=compositor.service
+initd: exit unit=shell.service
+B3_ACTIVATION_RESTART: PASS
+C7_FORK_EXEC: inherited/preserved membership PASS
+B8_USER_CATALOG: own-only lookup/no manager authority PASS
+B4_DURABLE_ORDER: write/flush/restore/flush PASS
+B4_CALLER_QUEUE_ORPHANED: PASS
+B4_BLOCK_SERVICE: volume/queue PASS
+initd: exit unit=block-client.service
+initd: start unit=shell.service
+B8_AUTH_CAPABILITY: autologin proof confined PASS
+B5_TRAVERSAL: normalized nested/enumerate PASS
+C7_MANAGER_RESTART: retained generation/query-only recovery PASS
+B5_PERMISSIONS: read-only method ceiling PASS
+B5_SYNTHETIC: dev/null proc/self PASS
+C8_TTY_AUTHORITY: rights/type/generation rejection PASS
+C8_SHELL_JOBS: foreground/background terminal control PASS
+B8_SESSION_FILESYSTEM: passwd visible/shadow denied PASS
+C6_EL0_CACHE: stable-key FIFO eviction PASS
+B5_PAGER: executable capability/PagerFile PASS
+C6_PAGER_VMO: supply/cache/invalidate/truncate/refill/lifecycle PASS
+C6_EXEC_FAULT: instruction fetch/resume PASS
+C9_PAGER_EXEC: PagerFile VMO to SYS_EXEC PASS
+FP_EXEC_TEST: clean replacement state PASS
+B6_UNIT_BOUNDARIES: manifest grants/private tmp/ambient deny PASS
+B5_MUTATION: create/write/rename/link/unlink PASS
+B5_MUTATION_FAILURE: conflict rollback PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK_ERROR: exact generation retained PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_DIRTY_NOTIFY: generation-qualified PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_WRITEBACK: durable exact-generation PASS
+C6_SHARED_DIRTY: first-write generation/dedup PASS
+C6_ASYNC_WRITEBACK: durable refill/clean PASS
+C6_SYNC_WRITEBACK: deadline/error/durable refill PASS
+C6_BATCH_WRITEBACK: two-page atomic admission/refill PASS
+C6_SYNC_INVALIDATE: clean eviction/refault PASS
+C6_ASYNC_BATCH: nonblocking two-page admission/join PASS
+C6_EL0_CACHE: stable-key quota/FIFO/counters PASS
+B6_SYSTEM_RO_NAMESPACE: sealed read/exec PASS
+B5_VFSD: namespace/data PASS
+initd: exit unit=vfs-client.service
+B4_CALLER_DEATH_RECLAIM: exact charges PASS
+initd: exit unit=blockd.service
+initd: start unit=blockd.service
+B4_EL0_IRQ: delivered PASS
+B4_EL0_BLOCKD: read/write/flush PASS
+initd: ready unit=blockd.service
+B4_RESET_ACTIVE_IO: admitted
+[6.885 cpu=5] [ ERR ] Thread fault
+[6.886 cpu=5] [ ERR ]   ESR=0x000000009200004F
+[6.886 cpu=5] [ ERR ]   EC=0x0000000000000024
+[6.886 cpu=5] [ ERR ]   FAR=0x000000000400FE50
+[6.886 cpu=5] [ ERR ]   ELR=0x0000000000013BA0
+initd: exit unit=blockd.service
+initd: start unit=blockd.service
+B4_EL0_IRQ: delivered PASS
+B4_EL0_BLOCKD: read/write/flush PASS
+initd: ready unit=blockd.service
+D4_BLOCK_READ: status=18446744073709551597 descriptor=18446744073709551611 bytes=0 expected=512 sector=720 volume=4
+B4_EL0_IRQ: delivered PASS
+B4_DEVICE_REMOVAL: catalog/resources stale PASS
+B4_RESET_RESTART: stale/inflight/rebind PASS
+B5_BLOCK_RESTART_RECOVERY: namespace/data PASS
+initd: exit unit=nevfsfs.service
+initd: start unit=nevfsfs.service
+B5_JOURNAL_RECOVERY: committed replay PASS
+initd: ready unit=nevfsfs.service
+C6_PAGER_TEST: PASS
+initd: exit unit=vfsd.service
+initd: start unit=vfsd.service
+B5_EL0_PROVIDERS: fat32/ext4/nevfs PASS
+initd: ready unit=vfsd.service
+B5_PROVIDER_RESTART: provider/vfsd/data PASS
+B6_EMPTY_NAMESPACE_RESTART: stable deny PASS
+B6_SYSTEM_RO_NAMESPACE_RESTART: stable read-only PASS
+B6_AUTH_ACCOUNT_VIEW_RESTART: stable isolation PASS
+B6_AUTH_ACCOUNT_CONSUMER: remote login path PASS
+initd: exit unit=netd.service
+initd: start unit=netd.service
+initd: ready unit=netd.service
+B7_EL0_NET_DRIVER: ready PASS
+initd: exit unit=netd.service
+initd: exit unit=tcpip.service
+initd: start unit=netd.service
+initd: start unit=tcpip.service
+initd: ready unit=netd.service
+B7_EL0_NET_DRIVER: ready PASStcpipd: started, pid=
+40
+B7_NET_RING_CORRUPTION: fail-closed PASS
+B7_NET_PACKET_RING: bounded shared transport PASS
+tcpipd: MAC=52:54:00:12:34:56
+tcpipd: DHCP discover sent
+B7_NETWORK_WORKLOAD_TICKS: 639476 PASS
+initd: ready unit=tcpip.service
+initd: exit unit=compositor.service
+compositord: device class absent: 3
+compositord: headless ready
+initd: start unit=compositor.service
+initd: ready unit=compositor.service
+B7_DRIVER_RESTART: reset/ring/consumer PASS
+initd: exit unit=ttyd.service
+initd: start unit=ttyd.service
+initd: ready unit=ttyd.service
+C8_TTYD: EL0 line discipline ready
+C8_TTY_RESTART: foreground authority restored PASS
+C8_TTY_RESTART: foreground authority restored PASS
+B3_INITD_READY: PASS
+SILT_SESSION_READY: sh startup complete
+silt$ echo D5_ENV=$SHELL:$HOME:$USER:$LC_ALL; pwd; umask
+D5_ENV=/bin/sh:/var/lib/shell:session:C
+/var/lib/shell
+22
+silt$ check-signals d5-exec; echo D5_STATUS=$?
+D5_SCRIPT: argc=2 first=<> second=<two words> env=preserved
+D5_SCRIPT: argc=1 first=</boot/d5/nested> second=<> env=preserved
+D5_EXEC: empty argv/shebang/optional arg/environment/fds/refusal/recovery PASS
+D5_STATUS=0
+silt$ /bin/sh /boot/d5-conformance.sh; echo D5_STATUS=$?
+D5_CASE_PASS: arithmetic
+D5_CASE_PASS: defaults
+D5_CASE_PASS: trim
+D5_CASE_PASS: command-sub
+D5_CASE_PASS: field-split
+D5_CASE_PASS: quoted-empty
+D5_CASE_PASS: glob-class
+D5_CASE_PASS: dollarsq-pattern
+D5_CASE_PASS: octal-quote
+D5_CASE_PASS: function-return
+D5_CASE_PASS: subshell-isolation
+D5_CASE_PASS: short-circuit
+D5_CASE_PASS: loop
+D5_CASE_PASS: case-fallthrough
+D5_CASE_PASS: read-ifs
+D5_CASE_PASS: heredoc
+D5_CASE_PASS: quoted-heredoc
+D5_CASE_PASS: external-empty
+D5_CASE_PASS: export-exec
+D5_CASE_PASS: exit-trap
+D5_CONFORMANCE: 20 passed
+D5_STATUS=0
+silt$ /bin/sh -lc 'echo D5_LOGIN=$SHELL:$HOME'
+D5_LOGIN=/bin/sh:/var/lib/shell
+silt$ nsh
+C8_TTY_AUTHORITY: rights/type/generation rejection PASS
+C8_SHELL_JOBS: foreground/background terminal control PASS
+B8_SESSION_FILESYSTEM: passwd visible/shadow denied PASS
+
+======================
+d8b   db .d8888. db   db
+888o  88 88'  YP 88   88
+88V8o 88 `8bo.   88ooo88
+88 V8o88   `Y8b. 88~~~88
+88  V888 db   8D 88   88
+VP   V8P `8888Y' YP   YP
+
+neva shell (nsh) version 1.0
+
+======================
+1000$ about
+nsh: neva shell v1.0
+1000$ exit
+Goodbye.
+silt$ exit
+nsh: session ended; recovery console available
+
+======================
+d8b   db .d8888. db   db
+888o  88 88'  YP 88   88
+88V8o 88 `8bo.   88ooo88
+88 V8o88   `Y8b. 88~~~88
+88  V888 db   8D 88   88
+VP   V8P `8888Y' YP   YP
+
+neva shell (nsh) version 1.0
+
+======================
+1000$ about
+nsh: neva shell v1.0
+1000$ sh /boot/session.sh
+SILT_SESSION_READY: sh startup complete
+silt$ echo D5_REENTER=$SHELL
+D5_REENTER=/bin/sh
+silt$ exit
+1000$ 
