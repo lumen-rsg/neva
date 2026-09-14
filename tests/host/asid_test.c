@@ -18,8 +18,12 @@ static uint32_t g_invalidations;
 static uint16_t g_last_invalidated;
 static uintptr_t g_last_page;
 
-void asid_arch_activate(uint32_t cpu, uint16_t tag, uint64_t* pgd) {
+void asid_arch_activate(uint32_t cpu, uint16_t tag, uintptr_t pgd_physical) {
+    uint64_t* pgd = (uint64_t*)(pgd_physical + 0x10000000UL);
     assert(cpu < MAX_CPUS && tag <= ASID_USER_LIMIT && pgd);
+    uintptr_t root = (uintptr_t)pgd;
+    assert((root >= (uintptr_t)g_roots && root < (uintptr_t)g_roots + sizeof(g_roots))
+        || (root >= (uintptr_t)g_stress_roots && root < (uintptr_t)g_stress_roots + sizeof(g_stress_roots)));
     // A same-tag translation for another PGD is observable corruption. Merely
     // writing TTBR0 must never make this negative check pass by clearing it.
     assert(!g_tlb[cpu][tag] || g_tlb[cpu][tag] == pgd);
@@ -44,10 +48,14 @@ static void remote_refill(uint32_t cpu) {
 
 static void test_exhaustion_and_remote_owner(void) {
     AddressSpace spaces[ASID_USER_LIMIT] = { 0 };
-    AddressSpace extra = { .pgd = &g_roots[ASID_USER_LIMIT] };
+    AddressSpace extra = {
+        .pgd = &g_roots[ASID_USER_LIMIT],
+        .pgd_physical = (uintptr_t)&g_roots[ASID_USER_LIMIT] - 0x10000000UL,
+    };
     int seen[ASID_USER_LIMIT + 1U] = { 0 };
     for (uint32_t i = 0; i < ASID_USER_LIMIT; i++) {
         spaces[i].pgd = &g_roots[i];
+        spaces[i].pgd_physical = (uintptr_t)spaces[i].pgd - 0x10000000UL;
         assert(asid_allocate(&spaces[i]) == NEVA_STATUS_OK);
         assert(spaces[i].asid > 0 && spaces[i].asid <= ASID_USER_LIMIT);
         assert(!seen[spaces[i].asid]++);
@@ -89,7 +97,11 @@ static void test_exhaustion_and_remote_owner(void) {
     assert(asid_invalidate_space(&spaces[0]) == NEVA_STATUS_OK);
     assert(g_last_invalidated == pinned_tag && !g_tlb[1][pinned_tag]);
 
-    AddressSpace forged = { .pgd = &g_roots[0], .asid = pinned_tag };
+    AddressSpace forged = {
+        .pgd = &g_roots[0],
+        .pgd_physical = (uintptr_t)&g_roots[0] - 0x10000000UL,
+        .asid = pinned_tag,
+    };
     assert(asid_activate(&forged, 3) == NEVA_STATUS_BAD_HANDLE);
     assert(asid_retire(&forged) == NEVA_STATUS_BAD_HANDLE);
     assert(asid_invalidate_space(&forged) == NEVA_STATUS_BAD_HANDLE);
@@ -108,7 +120,8 @@ static void test_exhaustion_and_remote_owner(void) {
 static void* stress_cpu(void* argument) {
     uint32_t cpu = *(uint32_t*)argument;
     for (uint32_t round = 0; round < STRESS_ROUNDS; round++) {
-        AddressSpace as = { .pgd = &g_stress_roots[cpu][round] };
+        AddressSpace as = { .pgd = &g_stress_roots[cpu][round],
+                            .pgd_physical = (uintptr_t)&g_stress_roots[cpu][round] - 0x10000000UL };
         assert(asid_allocate(&as) == NEVA_STATUS_OK);
         assert(asid_activate(&as, cpu) == NEVA_STATUS_OK);
         assert(asid_retire(&as) == NEVA_STATUS_BUSY);
@@ -123,6 +136,7 @@ static void* stress_cpu(void* argument) {
 
 int main(void) {
     g_kernel.pgd = &g_roots[ASID_USER_LIMIT + 1U];
+    g_kernel.pgd_physical = (uintptr_t)g_kernel.pgd - 0x10000000UL;
     asid_pool_init(&g_kernel);
     for (uint32_t cpu = 0; cpu < MAX_CPUS; cpu++) {
         assert(asid_activate(&g_kernel, cpu) == NEVA_STATUS_OK);

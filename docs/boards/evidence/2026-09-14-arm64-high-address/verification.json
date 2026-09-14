@@ -1,0 +1,108 @@
+{
+  "recorded_at_utc": "2026-09-14T11:32:48.463066+00:00",
+  "source_base_commit": "78d810b",
+  "scope": "Physical address contracts and a separate EL1 high-address SMP boot diagnostic; full kernel remains identity mapped",
+  "artifacts": {
+    "qemu-virt": {
+      "path": "build-qemu-high/qualified/7ffd44d1a85bc5fa152f62f475577cc23fbfe9143be78c422e08229d0cbfb5df/neva-Image",
+      "sha256": "7ffd44d1a85bc5fa152f62f475577cc23fbfe9143be78c422e08229d0cbfb5df",
+      "crc32": "e8618406",
+      "bytes": 36888,
+      "reserved_bytes": 786432,
+      "physically_booted": false,
+      "qemu_booted": true
+    },
+    "orangepi-5-ultra": {
+      "path": "build-rk3588-high/qualified/992ec190ed1b9ded3b5e1ad53bf2a6772b2263f6607ec1a76fd7c69f78c67550/neva-Image",
+      "sha256": "992ec190ed1b9ded3b5e1ad53bf2a6772b2263f6607ec1a76fd7c69f78c67550",
+      "crc32": "38ea2a27",
+      "bytes": 36888,
+      "reserved_bytes": 786432,
+      "physically_booted": false,
+      "qemu_booted": false
+    }
+  },
+  "host_tests": {
+    "passed": 38,
+    "failed": 0,
+    "non_identity": [
+      "PMM contiguous/sparse arenas and threaded stress",
+      "ASID root PA distinct from root pointer",
+      "user copy and block bounce paths"
+    ]
+  },
+  "full_qemu_kernel": {
+    "smp1": {
+      "passed": 94,
+      "failed": 0
+    },
+    "smp4": {
+      "passed": 97,
+      "failed": 0
+    },
+    "smp8_consecutive": [
+      {
+        "passed": 101,
+        "failed": 0
+      },
+      {
+        "passed": 101,
+        "failed": 0
+      }
+    ]
+  },
+  "legacy_diagnostic": {
+    "meson_tests_passed": 5,
+    "meson_tests_failed": 0
+  },
+  "high_diagnostic": {
+    "meson_tests_passed": 3,
+    "meson_tests_failed": 0,
+    "positive_qemu_boots": 7,
+    "negative_identity_boots": 1,
+    "entry_levels": [
+      1,
+      2
+    ],
+    "cpus": [
+      1,
+      4,
+      8
+    ],
+    "qemu_image_physical_addresses": [
+      "0x40200000",
+      "0x42000000"
+    ],
+    "image_virtual_address": "0xffff800000000000",
+    "direct_map_base": "0xffff000000000000",
+    "mmio_base": "0xffff900000000000",
+    "checks": [
+      "per-CPU high SP/VBAR and shared physical TTBR1 root",
+      "empty physical TTBR0 root",
+      "low Image and UART translation faults",
+      "high Image text/rodata and direct aliases reject writes",
+      "data and direct Image aliases reject execution",
+      "stack guards absent from both aliases",
+      "RAM holes absent",
+      "boot table map/reset immutability",
+      "per-CPU GIC timer and SGI delivery",
+      "256 production PMM rounds per CPU, orders 0-5, exact free-page restoration",
+      "independent EL1 test mapping at low VA 0x02000000, then unmapped",
+      "all free pages allocated, block boundary patterns checked, allocator restored",
+      "4 GiB QEMU RAM allocation above PA 0x100000000"
+    ],
+    "limits": [
+      "all-free-RAM check samples block boundaries; it is not a full-byte DRAM test",
+      "low mapping is exercised at EL1; no scheduler, user execution, pager or ASID lifecycle in this profile"
+    ]
+  },
+  "physical_board": {
+    "status": "pending",
+    "blocker": "another program holds the exclusive /dev/ttyUSB0 lock"
+  },
+  "remaining": [
+    "physical qualification of the retained Orange Pi candidate",
+    "full QEMU kernel TTBR1/TTBR0 split and EL0 isolation tests",
+    "RK3588 full-kernel resource bindings and eight-core scheduler/VM/Silt qualification"
+  ]
+}

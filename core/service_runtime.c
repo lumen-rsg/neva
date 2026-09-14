@@ -1,3 +1,4 @@
+#include "physical_access.h"
 #include "service_runtime.h"
 
 #include "credential.h"
@@ -720,7 +721,7 @@ static NevaStatus map_startup_page(
     uint32_t startup_flags) {
     uintptr_t physical = pmm_alloc_committed_page();
     if (!physical) return NEVA_STATUS_NO_MEMORY;
-    uint8_t* page = (uint8_t*)physical;
+    uint8_t* page = physical_to_kernel(physical);
     for (size_t i = 0; i < MMU_PAGE_SIZE; i++) page[i] = 0;
 
     uint16_t handle_count = (uint16_t)(view->header.binding_count + 2U);
@@ -2834,7 +2835,7 @@ int service_bootstrap_init_process(NevaThread* thread,
 
     uintptr_t physical = pmm_alloc_committed_page();
     if (!physical) return -1;
-    uint8_t* page = (uint8_t*)physical;
+    uint8_t* page = physical_to_kernel(physical);
     for (size_t i = 0; i < MMU_PAGE_SIZE; i++) page[i] = 0;
     uint32_t handles_offset = sizeof(NevaStartupInfoV1);
     uint32_t strings_offset = handles_offset

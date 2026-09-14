@@ -108,6 +108,7 @@ diagnostic_secondary_entry:
 
 // Fatal diagnostic vectors use a separate stack; there is no trap return.
 .balign 2048
+.global diagnostic_vectors
 diagnostic_vectors:
 .set vector_slot, 0
 .rept 16

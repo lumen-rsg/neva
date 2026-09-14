@@ -1,3 +1,4 @@
+#include "physical_access.h"
 #include "console.h"
 #include "debug.h"
 #include "elf.h"
@@ -90,7 +91,7 @@ int process_copy_startup_info(AddressSpace* destination, AddressSpace* source,
 
     uintptr_t physical = pmm_alloc_user_page();
     if (physical == 0) return -1;
-    uint8_t* page = (uint8_t*)physical;
+    uint8_t* page = physical_to_kernel(physical);
     if (copy_from_user(source, page, USER_STARTUP_INFO_BASE,
                        USER_PAGE_SIZE) < 0) {
         pmm_free_page(physical);
@@ -145,7 +146,7 @@ static int process_map_recovery_startup_info(NevaThread* thread,
     }
     uintptr_t physical = pmm_alloc_committed_page();
     if (physical == 0) return -1;
-    uint8_t* page = (uint8_t*)physical;
+    uint8_t* page = physical_to_kernel(physical);
     for (size_t i = 0; i < MMU_PAGE_SIZE; i++) page[i] = 0;
 
     const uint16_t handles_offset = sizeof(NevaStartupInfoV1);
@@ -255,7 +256,7 @@ static int process_setup_user_address_space_internal(
         LOG_ERROR0("process image: failed to allocate exit trampoline\n");
         return -1;
     }
-    uint8_t* trampoline_dst = (uint8_t*)trampoline_phys;
+    uint8_t* trampoline_dst = physical_to_kernel(trampoline_phys);
     for (size_t i = 0; i < MMU_PAGE_SIZE; i++) trampoline_dst[i] = 0;
     for (size_t i = 0; i < sizeof(exit_trampoline); i++) {
         trampoline_dst[i] = exit_trampoline[i];
@@ -284,7 +285,7 @@ static int process_setup_user_address_space_internal(
         LOG_ERROR0("process image: failed to allocate signal trampoline\n");
         return -1;
     }
-    uint8_t* sigtramp_dst = (uint8_t*)sigtramp_phys;
+    uint8_t* sigtramp_dst = physical_to_kernel(sigtramp_phys);
     for (size_t i = 0; i < MMU_PAGE_SIZE; i++) sigtramp_dst[i] = 0;
     // mov x8, #15 = 0xD28001E8; svc #0 = 0xD4000001
     sigtramp_dst[0] = 0xE8; sigtramp_dst[1] = 0x01;
@@ -346,7 +347,7 @@ static int process_setup_user_address_space_internal(
         uintptr_t argv_phys = pmm_alloc_committed_page();
         if (!argv_phys) return -1;
 
-        uint8_t* page = (uint8_t*)argv_phys;
+        uint8_t* page = physical_to_kernel(argv_phys);
         for (size_t i = 0; i < MMU_PAGE_SIZE; i++) page[i] = 0;
 
         size_t str_offset = ptr_area;
@@ -395,7 +396,7 @@ int process_copy_exec_info(AddressSpace* destination, AddressSpace* source,
     }
     uintptr_t physical = pmm_alloc_committed_page();
     if (!physical) return -1;
-    uint8_t* page = (uint8_t*)physical;
+    uint8_t* page = physical_to_kernel(physical);
     for (size_t index = 0; index < USER_PAGE_SIZE; index++) page[index] = 0;
     if (copy_from_user(source, page, user_source, length) < 0) {
         pmm_free_page(physical);

@@ -2,6 +2,7 @@
 // Safe userspace memory access implementation for Neva Microkernel.
 //
 
+#include "physical_access.h"
 #include "user_access.h"
 #include "fault_access.h"
 #include "thread.h"
@@ -52,7 +53,7 @@ int copy_from_user(AddressSpace* as, void* kernel_dst, uintptr_t user_src,
         if (mmu_translate_user(as, current, 0, &paddr) < 0) return -1;
 
         size_t chunk = page_chunk_size(current, size - copied);
-        const uint8_t* src = (const uint8_t*)paddr;
+        const uint8_t* src = physical_to_kernel(paddr);
         for (size_t i = 0; i < chunk; i++) {
             uint8_t value;
             if (fault_access_load_u8(&src[i], &value) < 0) return -1;
@@ -76,7 +77,7 @@ int copy_to_user(AddressSpace* as, uintptr_t user_dst, const void* kernel_src,
         if (mmu_translate_user(as, current, 1, &paddr) < 0) return -1;
 
         size_t chunk = page_chunk_size(current, size - copied);
-        uint8_t* dst = (uint8_t*)paddr;
+        uint8_t* dst = physical_to_kernel(paddr);
         for (size_t i = 0; i < chunk; i++) {
             if (fault_access_store_u8(&dst[i], src[copied + i]) < 0) return -1;
         }
@@ -112,7 +113,7 @@ int copy_string_from_user(AddressSpace* as, char* kernel_dst, size_t dst_size,
         }
 
         uint8_t byte;
-        if (fault_access_load_u8((const uint8_t*)paddr, &byte) < 0) {
+        if (fault_access_load_u8(physical_to_kernel(paddr), &byte) < 0) {
             kernel_dst[copied] = '\0';
             return -1;
         }

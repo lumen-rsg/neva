@@ -1,0 +1,38 @@
+NEVA_HIGH_ENTRY: qemu-virt
+entry_EL=0x0000000000000001
+[ INF ] DTB: RAM size=134217728
+[ INF ] DTB: virtio count=32
+[ INF ] DTB: cpu_count=1
+[ INF ] DTB: psci_conduit=1
+[ INF ] DTB: RAM size=134217728
+[ INF ] DTB: virtio count=32
+[ INF ] DTB: cpu_count=1
+[ INF ] DTB: psci_conduit=1
+NEVA_HIGH_SWITCH
+NEVA_HIGH_IMMUTABLE_OK
+NEVA_HIGH_ACTIVE
+Image_PA=0x0000000040200000
+Image_VA=0xffff800000000000
+empty_TTBR0_PA=0x0000000040213000
+table_count=0x0000000000000017
+[ INF ] PMM: Buddy allocator online.
+[ INF ]   Total pages: 32768
+[ INF ]   Free pages:  32240
+NEVA_HIGH_COLLISION_OK: low 0x02000000 maps an independent frame
+CPU=0x0000000000000000
+SP=0xffff800000082f30
+VBAR=0xffff800000000800
+TTBR1_PA=0x0000000040212000
+protection_faults=0x000000000000000d
+timer_IRQs=0x000000000000000a
+NEVA_HIGH_SGI_OK
+online_CPUs=0x0000000000000001
+PMM_free_pages=0x0000000000007df0
+NEVA_HIGH_READY: high Image/direct RAM/MMIO, empty TTBR0, SMP PMM
+NEVA_HIGH_RAM_BEGIN: allocate all free pages, sample block boundaries
+allocated_pages=0x0000000000007df0
+sampled_blocks=0x0000000000000026
+banks_seen=0x0000000000000001
+highest_allocated_end=0x0000000048000000
+NEVA_HIGH_RAM_OK
+ZNEVA_HIGH_READY: 

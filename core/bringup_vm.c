@@ -72,6 +72,7 @@ int boot_vm_prepare(uint32_t cpus) {
     }
     if (!g_initialized) {
         g_kernel.pgd = (uint64_t*)root;
+        g_kernel.pgd_physical = (uintptr_t)root;
         asid_pool_init(&g_kernel);
         g_initialized = 1;
     }
@@ -87,6 +88,7 @@ int boot_vm_prepare(uint32_t cpus) {
         ((uint64_t*)g_tables[space][1])[0] = g_tables[space][2] | 3U;
         ((uint64_t*)g_tables[space][2])[0] = g_tables[space][3] | 3U;
         g_spaces[space].pgd = (uint64_t*)g_tables[space][0];
+        g_spaces[space].pgd_physical = g_tables[space][0];
     }
     for (uint32_t i = 0; i < 5; i++) {
         g_pages[i] = pmm_alloc_page();
@@ -204,6 +206,7 @@ static int run_cpu(uint32_t cpu, BootVmFaultProbe probe) {
         uint32_t page = round & 1U;
         if (cpu == 0) {
             g_spaces[0].pgd = (uint64_t*)g_tables[page][0];
+            g_spaces[0].pgd_physical = g_tables[page][0];
             if (asid_allocate(&g_spaces[0]) != NEVA_STATUS_OK) return -1;
             uint16_t tag = (uint16_t)g_spaces[0].asid;
             if (g_retire_seen[tag]) g_retire_reused++;
@@ -238,6 +241,7 @@ int boot_vm_finish(void) {
             if (pmm_frame_release(g_tables[space][level]) < 0) return -1;
         }
         g_spaces[space].pgd = NULL;
+        g_spaces[space].pgd_physical = 0;
     }
     for (uint32_t i = 0; i < 5; i++) {
         if (pmm_frame_release(g_pages[i]) < 0) return -1;

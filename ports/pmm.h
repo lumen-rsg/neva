@@ -41,6 +41,9 @@ void pmm_init(uintptr_t ram_base, size_t ram_size, uintptr_t kernel_end);
 // Failure leaves the allocator empty. Do not reinitialize a live allocator.
 size_t pmm_metadata_size(const BootMemoryMap* map);
 int pmm_init_map(const BootMemoryMap* map, uintptr_t metadata, size_t metadata_bytes);
+// The metadata PA is reserved; metadata_pointer is its existing writable mapping.
+int pmm_init_mapped(const BootMemoryMap* map, uintptr_t metadata, void* metadata_pointer,
+                    size_t metadata_bytes);
 
 // Allocate a single physical page. Returns physical address, or 0 on failure.
 uintptr_t pmm_alloc_page(void);

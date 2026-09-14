@@ -7,6 +7,11 @@ host_test_args = [
 host_include_dirs = include_directories('../../ports', '../../core')
 thread_dependency = dependency('threads', native: true)
 
+physical_access_native = static_library(
+    'physical_access_native', '../../adapters/linear_physical_access.c',
+    native: true, include_directories: host_include_dirs, c_args: host_test_args,
+)
+
 asid_test = executable(
     'asid_test',
     files('../../core/asid.c', '../../core/spinlock.c', 'asid_test.c'),
@@ -228,6 +233,7 @@ frame_grant_test = executable(
     native: true,
     c_args: host_test_args + ['-DNEVA_HOST_TEST'],
     include_directories: host_include_dirs,
+    link_with: physical_access_native,
     dependencies: thread_dependency,
     install: false,
 )
@@ -243,6 +249,7 @@ user_access_test = executable(
     native: true,
     c_args: host_test_args,
     include_directories: host_include_dirs,
+    link_with: physical_access_native,
     install: false,
 )
 test('user-access', user_access_test, suite: 'host')
@@ -275,6 +282,7 @@ elf_test = executable(
     native: true,
     c_args: host_test_args + ['-DNEVA_HOST_TEST'],
     include_directories: host_include_dirs,
+    link_with: physical_access_native,
     install: false,
 )
 test('elf', elf_test, suite: 'host')
@@ -289,6 +297,7 @@ pmm_test = executable(
     native: true,
     c_args: host_test_args + ['-DNEVA_HOST_TEST'],
     include_directories: host_include_dirs,
+    link_with: physical_access_native,
     dependencies: thread_dependency,
     install: false,
 )
@@ -304,6 +313,7 @@ memory_test = executable(
     native: true,
     c_args: host_test_args + ['-DNEVA_HOST_TEST'],
     include_directories: host_include_dirs,
+    link_with: physical_access_native,
     dependencies: thread_dependency,
     install: false,
 )
@@ -448,6 +458,7 @@ cow_copyout_test = executable(
     c_args: host_test_args + ['-DNEVA_HOST_TEST', '-UNDEBUG', '-ffunction-sections', '-fdata-sections'],
     link_args: ['-Wl,--gc-sections'],
     include_directories: host_include_dirs,
+    link_with: physical_access_native,
     install: false,
 )
 test('cow-copyout', cow_copyout_test, suite: 'host')

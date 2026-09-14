@@ -55,7 +55,11 @@ if boot_profile == 'auto'
     boot_profile = get_option('platform') == 'qemu-virt' ? 'kernel' : 'diagnostic'
 endif
 if get_option('platform') != 'qemu-virt' and boot_profile == 'kernel'
-    error('RK3588 currently supports boot_profile=diagnostic only; see docs/boards/orangepi-5-ultra.md')
+    error('RK3588 supports boot_profile=diagnostic or high; see docs/boards/orangepi-5-ultra.md')
+endif
+if boot_profile == 'high'
+    subdir('platforms/high')
+    subdir_done()
 endif
 if boot_profile == 'diagnostic'
     subdir('platforms/diagnostic')
@@ -100,6 +104,7 @@ kernel_sources = files(
     'adapters/arm64_generic_timer.c',
     'adapters/arm64_psci.c',
     'core/pmm.c',
+    'adapters/linear_physical_access.c',
     'core/mmu.c',
     'core/asid.c',
     'adapters/arm64_address_space.c',

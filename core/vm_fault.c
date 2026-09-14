@@ -1,3 +1,4 @@
+#include "physical_access.h"
 #include "vm_fault.h"
 
 #include "pager_object.h"
@@ -19,15 +20,15 @@ static uintptr_t page_floor(uintptr_t address) {
 }
 
 static void zero_page(uintptr_t physical) {
-    uint64_t* words = (uint64_t*)physical;
+    uint64_t* words = physical_to_kernel(physical);
     for (size_t i = 0; i < USER_PAGE_SIZE / sizeof(uint64_t); i++) {
         words[i] = 0;
     }
 }
 
 static void copy_page(uintptr_t destination, uintptr_t source) {
-    const uint64_t* source_words = (const uint64_t*)source;
-    uint64_t* destination_words = (uint64_t*)destination;
+    const uint64_t* source_words = physical_to_kernel(source);
+    uint64_t* destination_words = physical_to_kernel(destination);
     for (size_t i = 0; i < USER_PAGE_SIZE / sizeof(uint64_t); i++) {
         destination_words[i] = source_words[i];
     }

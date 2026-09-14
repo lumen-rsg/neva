@@ -7,6 +7,7 @@
 //
 
 #include "mmu.h"
+#include "physical_access.h"
 #include "asid.h"
 #include "address_space_arch.h"
 #include "vm.h"
@@ -40,7 +41,7 @@
 
 // 48-bit VA, 4 KB granule, Inner Shareable, Write-Back cacheable walks
 // T0SZ=16 (2^48 user VA), T1SZ=16 (kernel VA)
-// TG0=4KB, TG1=4KB, IPS=64GB (PA size 36 bits)
+// TG0=4KB, TG1=4KB, IPS=48-bit physical addresses
 #define TCR_EL1_VALUE \
     ((16ULL)          |  /* T0SZ */       \
      (16ULL << 16)    |  /* T1SZ */       \
@@ -52,7 +53,7 @@
      (3ULL << 28)     |  /* SH1: Inner */ \
      (0ULL << 14)     |  /* TG0: 4KB */   \
      (2ULL << 30)     |  /* TG1: 4KB */   \
-     (5ULL << 32))       /* IPS: 64 GB */
+     (5ULL << 32))       /* IPS: 48-bit PA */
 
 #define ID_AA64MMFR1_PAN_SHIFT 20U
 #define ID_AA64MMFR1_PAN_MASK  0xFULL
@@ -128,7 +129,7 @@ static uint64_t* alloc_table(void) {
     if (paddr == 0) return NULL;
     (void)pmm_frame_set_kind(paddr, PMM_FRAME_PAGE_TABLE);
 
-    uint64_t* table = (uint64_t*)paddr;
+    uint64_t* table = physical_to_kernel(paddr);
     for (int i = 0; i < MMU_PTE_PER_TABLE; i++) {
         table[i] = 0;
     }
@@ -146,11 +147,11 @@ static uint64_t* walk_table(uint64_t* pgd, uintptr_t vaddr, int alloc) {
     uint64_t pte0 = pgd[pgd_index(vaddr)];
     uint64_t* pud;
     if (is_table(pte0)) {
-        pud = (uint64_t*)pte_to_paddr(pte0);
+        pud = physical_to_kernel(pte_to_paddr(pte0));
     } else if (pte0 == 0 && alloc) {
         pud = alloc_table();
         if (!pud) return NULL;
-        pgd[pgd_index(vaddr)] = make_table_entry((uintptr_t)pud);
+        pgd[pgd_index(vaddr)] = make_table_entry(kernel_to_physical(pud));
     } else {
         return NULL;
     }
@@ -159,11 +160,11 @@ static uint64_t* walk_table(uint64_t* pgd, uintptr_t vaddr, int alloc) {
     uint64_t pte1 = pud[pud_index(vaddr)];
     uint64_t* pmd;
     if (is_table(pte1)) {
-        pmd = (uint64_t*)pte_to_paddr(pte1);
+        pmd = physical_to_kernel(pte_to_paddr(pte1));
     } else if (pte1 == 0 && alloc) {
         pmd = alloc_table();
         if (!pmd) return NULL;
-        pud[pud_index(vaddr)] = make_table_entry((uintptr_t)pmd);
+        pud[pud_index(vaddr)] = make_table_entry(kernel_to_physical(pmd));
     } else {
         return NULL;
     }
@@ -172,11 +173,11 @@ static uint64_t* walk_table(uint64_t* pgd, uintptr_t vaddr, int alloc) {
     uint64_t pte2 = pmd[pmd_index(vaddr)];
     uint64_t* pte_table;
     if (is_table(pte2)) {
-        pte_table = (uint64_t*)pte_to_paddr(pte2);
+        pte_table = physical_to_kernel(pte_to_paddr(pte2));
     } else if (pte2 == 0 && alloc) {
         pte_table = alloc_table();
         if (!pte_table) return NULL;
-        pmd[pmd_index(vaddr)] = make_table_entry((uintptr_t)pte_table);
+        pmd[pmd_index(vaddr)] = make_table_entry(kernel_to_physical(pte_table));
     } else {
         return NULL;
     }
@@ -485,26 +486,26 @@ void mmu_prune_empty_user_tables(AddressSpace* as, uintptr_t start,
     while (va < end) {
         unsigned int pgd_i = pgd_index(va);
         uint64_t* pud = is_table(as->pgd[pgd_i])
-            ? (uint64_t*)pte_to_paddr(as->pgd[pgd_i]) : NULL;
+            ? physical_to_kernel(pte_to_paddr(as->pgd[pgd_i])) : NULL;
         unsigned int pud_i = pud_index(va);
         uint64_t* pmd = pud && is_table(pud[pud_i])
-            ? (uint64_t*)pte_to_paddr(pud[pud_i]) : NULL;
+            ? physical_to_kernel(pte_to_paddr(pud[pud_i])) : NULL;
         unsigned int pmd_i = pmd_index(va);
         uint64_t* pte_table = pmd && is_table(pmd[pmd_i])
-            ? (uint64_t*)pte_to_paddr(pmd[pmd_i]) : NULL;
+            ? physical_to_kernel(pte_to_paddr(pmd[pmd_i])) : NULL;
 
         if (pte_table && table_is_empty(pte_table)) {
             pmd[pmd_i] = 0;
-            pmm_free_page((uintptr_t)pte_table);
+            pmm_free_page(kernel_to_physical(pte_table));
         }
         if (pmd && table_is_empty(pmd)) {
             pud[pud_i] = 0;
-            pmm_free_page((uintptr_t)pmd);
+            pmm_free_page(kernel_to_physical(pmd));
         }
         if (pud && table_is_empty(pud)
             && as->pgd[pgd_i] != kernel_as.pgd[pgd_i]) {
             as->pgd[pgd_i] = 0;
-            pmm_free_page((uintptr_t)pud);
+            pmm_free_page(kernel_to_physical(pud));
         }
 
         uintptr_t next = ((va >> MMU_PMD_SHIFT) + 1) << MMU_PMD_SHIFT;
@@ -595,9 +596,10 @@ AddressSpace* mmu_create_address_space(void) {
     vm_address_state_init(&as->vm);
 
     as->pgd = alloc_table();
+    as->pgd_physical = kernel_to_physical(as->pgd);
     if (!as->pgd || asid_allocate(as) != NEVA_STATUS_OK) {
         extern void kfree(void* ptr);
-        if (as->pgd) pmm_free_page((uintptr_t)as->pgd);
+        if (as->pgd) pmm_free_page(kernel_to_physical(as->pgd));
         (void)vm_address_begin_destroy(&as->vm);
         (void)vm_address_finish_destroy(&as->vm);
         kfree(as);
@@ -627,10 +629,10 @@ int mmu_copy_kernel_mapping(AddressSpace* dest) {
             // PGD[0] covers 0x0000000000000000 – 0x0000007FFFFFFFFF.
             // Deep-copy the page table chain so user mappings are isolated.
             // Keep only kernel entries (device MMIO + kernel RAM).
-            uint64_t* kern_pud = (uint64_t*)pte_to_paddr(entry);
+            uint64_t* kern_pud = physical_to_kernel(pte_to_paddr(entry));
             uint64_t* new_pud = alloc_table();
             if (!new_pud) return -1;
-            dest->pgd[i] = make_table_entry((uintptr_t)new_pud);
+            dest->pgd[i] = make_table_entry(kernel_to_physical(new_pud));
 
             for (int j = 0; j < MMU_PTE_PER_TABLE; j++) {
                 if (!is_table(kern_pud[j])) {
@@ -638,13 +640,13 @@ int mmu_copy_kernel_mapping(AddressSpace* dest) {
                     continue;
                 }
 
-                uint64_t* kern_pmd = (uint64_t*)pte_to_paddr(kern_pud[j]);
+                uint64_t* kern_pmd = physical_to_kernel(pte_to_paddr(kern_pud[j]));
                 uint64_t* new_pmd = alloc_table();
                 if (!new_pmd) {
                     mmu_destroy_user_mapping(dest);
                     return -1;
                 }
-                new_pud[j] = make_table_entry((uintptr_t)new_pmd);
+                new_pud[j] = make_table_entry(kernel_to_physical(new_pmd));
                 int pmd_has_entries = 0;
 
                 for (int k = 0; k < MMU_PTE_PER_TABLE; k++) {
@@ -653,13 +655,13 @@ int mmu_copy_kernel_mapping(AddressSpace* dest) {
                         continue;
                     }
 
-                    uint64_t* kern_pte = (uint64_t*)pte_to_paddr(kern_pmd[k]);
+                    uint64_t* kern_pte = physical_to_kernel(pte_to_paddr(kern_pmd[k]));
                     uint64_t* new_pte = alloc_table();
                     if (!new_pte) {
                         mmu_destroy_user_mapping(dest);
                         return -1;
                     }
-                    new_pmd[k] = make_table_entry((uintptr_t)new_pte);
+                    new_pmd[k] = make_table_entry(kernel_to_physical(new_pte));
                     int pte_has_entries = 0;
 
                     for (int l = 0; l < MMU_PTE_PER_TABLE; l++) {
@@ -681,18 +683,18 @@ int mmu_copy_kernel_mapping(AddressSpace* dest) {
                         }
                     }
                     if (pte_has_entries) {
-                        new_pmd[k] = make_table_entry((uintptr_t)new_pte);
+                        new_pmd[k] = make_table_entry(kernel_to_physical(new_pte));
                         pmd_has_entries = 1;
                     } else {
                         // No entries — free the empty PTE table
-                        pmm_free_page((uintptr_t)new_pte);
+                        pmm_free_page(kernel_to_physical(new_pte));
                         new_pmd[k] = 0;
                     }
                 }
                 if (pmd_has_entries) {
-                    new_pud[j] = make_table_entry((uintptr_t)new_pmd);
+                    new_pud[j] = make_table_entry(kernel_to_physical(new_pmd));
                 } else {
-                    pmm_free_page((uintptr_t)new_pmd);
+                    pmm_free_page(kernel_to_physical(new_pmd));
                     new_pud[j] = 0;
                 }
             }
@@ -719,8 +721,9 @@ NevaStatus mmu_destroy_address_space(AddressSpace* as) {
     // Destruction exclusion must precede both data-frame and page-table reuse.
     mmu_destroy_user_mapping(as);
     if (as->pgd) {
-        pmm_free_page((uintptr_t)as->pgd);
+        pmm_free_page(kernel_to_physical(as->pgd));
         as->pgd = NULL;
+        as->pgd_physical = 0;
     }
     return vm_address_finish_destroy(&as->vm);
 }
@@ -815,14 +818,14 @@ int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent) {
         uint64_t pgd_entry = parent->pgd[pgd_i];
         if (!is_table(pgd_entry)) continue;
 
-        uint64_t* pud = (uint64_t*)pte_to_paddr(pgd_entry);
+        uint64_t* pud = physical_to_kernel(pte_to_paddr(pgd_entry));
         for (int pud_i = 0; pud_i < MMU_PTE_PER_TABLE; pud_i++) {
             if (!is_table(pud[pud_i])) continue;
-            uint64_t* pmd = (uint64_t*)pte_to_paddr(pud[pud_i]);
+            uint64_t* pmd = physical_to_kernel(pte_to_paddr(pud[pud_i]));
 
             for (int pmd_i = 0; pmd_i < MMU_PTE_PER_TABLE; pmd_i++) {
                 if (!is_table(pmd[pmd_i])) continue;
-                uint64_t* pte_table = (uint64_t*)pte_to_paddr(pmd[pmd_i]);
+                uint64_t* pte_table = physical_to_kernel(pte_to_paddr(pmd[pmd_i]));
 
                 for (int pte_i = 0; pte_i < MMU_PTE_PER_TABLE; pte_i++) {
                     uint64_t pte = pte_table[pte_i];
@@ -867,13 +870,13 @@ int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent) {
     for (int pgd_i = 0; pgd_i < MMU_PTE_PER_TABLE; pgd_i++) {
         uint64_t pgd_entry = parent->pgd[pgd_i];
         if (!is_table(pgd_entry)) continue;
-        uint64_t* pud = (uint64_t*)pte_to_paddr(pgd_entry);
+        uint64_t* pud = physical_to_kernel(pte_to_paddr(pgd_entry));
         for (int pud_i = 0; pud_i < MMU_PTE_PER_TABLE; pud_i++) {
             if (!is_table(pud[pud_i])) continue;
-            uint64_t* pmd = (uint64_t*)pte_to_paddr(pud[pud_i]);
+            uint64_t* pmd = physical_to_kernel(pte_to_paddr(pud[pud_i]));
             for (int pmd_i = 0; pmd_i < MMU_PTE_PER_TABLE; pmd_i++) {
                 if (!is_table(pmd[pmd_i])) continue;
-                uint64_t* pte_table = (uint64_t*)pte_to_paddr(pmd[pmd_i]);
+                uint64_t* pte_table = physical_to_kernel(pte_to_paddr(pmd[pmd_i]));
                 for (int pte_i = 0; pte_i < MMU_PTE_PER_TABLE; pte_i++) {
                     uint64_t pte = pte_table[pte_i];
                     if (!(pte & PTE_VALID) || !(pte & PTE_USER)
@@ -934,15 +937,15 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
 
         int shared = (pgd_entry == kern->pgd[pgd_i]);
 
-        uint64_t* pud = (uint64_t*)pte_to_paddr(pgd_entry);
+        uint64_t* pud = physical_to_kernel(pte_to_paddr(pgd_entry));
 
         for (int pud_i = 0; pud_i < MMU_PTE_PER_TABLE; pud_i++) {
             if (!is_table(pud[pud_i])) continue;
-            uint64_t* pmd = (uint64_t*)pte_to_paddr(pud[pud_i]);
+            uint64_t* pmd = physical_to_kernel(pte_to_paddr(pud[pud_i]));
 
             for (int pmd_i = 0; pmd_i < MMU_PTE_PER_TABLE; pmd_i++) {
                 if (!is_table(pmd[pmd_i])) continue;
-                uint64_t* pte_table = (uint64_t*)pte_to_paddr(pmd[pmd_i]);
+                uint64_t* pte_table = physical_to_kernel(pte_to_paddr(pmd[pmd_i]));
 
                 for (int pte_i = 0; pte_i < MMU_PTE_PER_TABLE; pte_i++) {
                     if (!(pte_table[pte_i] & PTE_VALID)) continue;
@@ -962,12 +965,12 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
                 }
 
                 // For non-shared subtrees, free the PTE table page
-                if (!shared) pmm_free_page((uintptr_t)pte_table);
+                if (!shared) pmm_free_page(kernel_to_physical(pte_table));
             }
-            if (!shared) pmm_free_page((uintptr_t)pmd);
+            if (!shared) pmm_free_page(kernel_to_physical(pmd));
         }
         if (!shared) {
-            pmm_free_page((uintptr_t)pud);
+            pmm_free_page(kernel_to_physical(pud));
             as->pgd[pgd_i] = 0;
         }
     }
@@ -999,13 +1002,14 @@ void mmu_sync_instruction_page(uintptr_t paddr) {
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
     uintptr_t data_line_bytes = 4ULL << ((ctr >> 16) & 0xFULL);
     uintptr_t instruction_line_bytes = 4ULL << (ctr & 0xFULL);
-    uintptr_t end = paddr + MMU_PAGE_SIZE;
-    uintptr_t line = paddr & ~(data_line_bytes - 1U);
+    uintptr_t address = (uintptr_t)physical_to_kernel(paddr);
+    uintptr_t end = address + MMU_PAGE_SIZE;
+    uintptr_t line = address & ~(data_line_bytes - 1U);
     for (; line < end; line += data_line_bytes) {
         __asm__ volatile("dc cvau, %0" : : "r"(line) : "memory");
     }
     __asm__ volatile("dsb ish" ::: "memory");
-    line = paddr & ~(instruction_line_bytes - 1U);
+    line = address & ~(instruction_line_bytes - 1U);
     for (; line < end; line += instruction_line_bytes) {
         __asm__ volatile("ic ivau, %0" : : "r"(line) : "memory");
     }
@@ -1038,8 +1042,8 @@ void mmu_enable(AddressSpace* as) {
 
     uint64_t mair  = MAIR_EL1_VALUE;
     uint64_t tcr   = TCR_EL1_VALUE;
-    uint64_t ttbr0 = ((uint64_t)as->asid << 48) | (uintptr_t)as->pgd;
-    uint64_t ttbr1 = ((uint64_t)as->asid << 48) | (uintptr_t)as->pgd;
+    uint64_t ttbr0 = ((uint64_t)as->asid << 48) | as->pgd_physical;
+    uint64_t ttbr1 = ((uint64_t)as->asid << 48) | as->pgd_physical;
 
     // All MMU configuration in a single asm block to prevent the compiler
     // from inserting memory accesses between system register writes.
@@ -1084,8 +1088,8 @@ void mmu_enable_secondary(void) {
     AddressSpace* as = &kernel_as;
     uint64_t mair  = MAIR_EL1_VALUE;
     uint64_t tcr   = TCR_EL1_VALUE;
-    uint64_t ttbr0 = ((uint64_t)as->asid << 48) | (uintptr_t)as->pgd;
-    uint64_t ttbr1 = ((uint64_t)as->asid << 48) | (uintptr_t)as->pgd;
+    uint64_t ttbr0 = ((uint64_t)as->asid << 48) | as->pgd_physical;
+    uint64_t ttbr1 = ((uint64_t)as->asid << 48) | as->pgd_physical;
 
     uint64_t sctlr;
     __asm__ volatile(
@@ -1134,6 +1138,7 @@ void mmu_init(uintptr_t ram_base, size_t ram_size) {
     vm_area_pool_init();
     // Allocate the kernel PGD
     kernel_as.pgd = alloc_table();
+    kernel_as.pgd_physical = kernel_to_physical(kernel_as.pgd);
     if (!kernel_as.pgd) {
         LOG_ERROR0("MMU: Failed to allocate kernel PGD.\n");
         return;

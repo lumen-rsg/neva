@@ -1,3 +1,4 @@
+#include "physical_access.h"
 #include "frame_grant.h"
 
 #include <stddef.h>
@@ -18,7 +19,7 @@ static SpinLock g_frame_grant_identity_lock = { 0 };
 static uint64_t g_next_frame_grant_id = 1;
 
 static void zero_frame(uintptr_t physical_address) {
-    uint64_t* words = (uint64_t*)physical_address;
+    uint64_t* words = physical_to_kernel(physical_address);
     for (size_t index = 0; index < USER_PAGE_SIZE / sizeof(uint64_t); index++) {
         words[index] = 0;
     }

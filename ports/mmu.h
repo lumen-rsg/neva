@@ -126,6 +126,7 @@ _Static_assert((PTE_USER_PRIVATE_RW & PTE_NG) != 0
 
 typedef struct AddressSpace {
     uint64_t* pgd;          // Root page table (PGD) — 512 entries
+    uintptr_t pgd_physical; // Physical root supplied to TTBR; pgd is a kernel pointer.
     uint64_t  asid;         // Lifetime-owned TLB tag; zero only for kernel/retired spaces
     uintptr_t user_base;    // Start of user-mapped region
     size_t    user_size;    // Size of user-mapped region

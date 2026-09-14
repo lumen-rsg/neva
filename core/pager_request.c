@@ -1,3 +1,4 @@
+#include "physical_access.h"
 #include "pager_request.h"
 
 #include <stddef.h>
@@ -642,7 +643,7 @@ NevaStatus pager_request_complete_supply(
         kfree(resident);
         return status;
     }
-    uint8_t* bytes = (uint8_t*)physical_address;
+    uint8_t* bytes = physical_to_kernel(physical_address);
     for (uint64_t offset = valid_bytes; offset < USER_PAGE_SIZE; offset++) {
         bytes[offset] = 0;
     }

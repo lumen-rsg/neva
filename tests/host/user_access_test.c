@@ -1,4 +1,5 @@
 #include "block.h"
+#include "physical_access.h"
 #include "block_user_access.h"
 #include "mmu.h"
 #include "thread.h"
@@ -70,16 +71,16 @@ int mmu_translate_user(AddressSpace* as, uintptr_t vaddr, int write_access,
     uintptr_t page = vaddr & ~((uintptr_t)MMU_PAGE_SIZE - 1);
     uintptr_t offset = vaddr & (MMU_PAGE_SIZE - 1);
     if (page == TEST_PAGE_0) {
-        *out_paddr = (uintptr_t)&g_page_0[offset];
+        *out_paddr = (uintptr_t)&g_page_0[offset] - 0x10000000UL;
         return 0;
     }
     if (page == TEST_PAGE_1) {
         if (write_access && !g_page_1_writable) return -1;
-        *out_paddr = (uintptr_t)&g_page_1[offset];
+        *out_paddr = (uintptr_t)&g_page_1[offset] - 0x10000000UL;
         return 0;
     }
     if (page == TEST_PAGE_2 && g_page_2_mapped) {
-        *out_paddr = (uintptr_t)&g_page_2[offset];
+        *out_paddr = (uintptr_t)&g_page_2[offset] - 0x10000000UL;
         return 0;
     }
     return -1;
@@ -124,6 +125,7 @@ static int expect(int condition, const char* name) {
 }
 
 int main(void) {
+    physical_access_init(0x10000000UL);
     AddressSpace as = { 0 };
     int failed = 0;
 

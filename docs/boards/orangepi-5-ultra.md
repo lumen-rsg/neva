@@ -2,6 +2,13 @@
 
 ## Supported stage
 
+A separate `boot_profile=high` now implements the accepted TTBR1 kernel layout,
+empty idle TTBR0, high stacks/vectors, mapped UART/GIC, and production PMM access
+through a sparse direct map. It has passed eight-CPU QEMU qualification; the
+Orange Pi candidate is built but its physical run is pending UART access.
+See [high-address bring-up](../architecture/arm64-high-bringup.md) for commands,
+exact artifacts, verification and remaining scheduler/EL0 work.
+
 The `orangepi-5-ultra` platform currently builds Neva's **early diagnostic profile**:
 a bootable ARM64 Image, EL1 entry, polling UART, bounded DTB parsing,
 4 KiB MMU mappings with caches and W^X, controlled protection-fault tests,

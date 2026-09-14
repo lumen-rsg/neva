@@ -1,17 +1,21 @@
 #include "early_console.h"
 #include <stdint.h>
 
+static uintptr_t g_uart_base = 0x09000000UL;
+
+void early_console_set_base(uintptr_t base) { g_uart_base = base; }
+
 // QEMU transport for exercising the same diagnostic entry and core.
-#define UART_DR (*(volatile uint32_t*)0x09000000UL)
-#define UART_FR (*(volatile uint32_t*)0x09000018UL)
+#define UART_DR (*(volatile uint32_t*)(g_uart_base + 0x00UL))
+#define UART_FR (*(volatile uint32_t*)(g_uart_base + 0x18UL))
 
 void early_console_init(void) {
     // Direct QEMU -kernel boot has no firmware UART initialization.
-    *(volatile uint32_t*)0x09000030UL = 0;
-    *(volatile uint32_t*)0x09000024UL = 13;
-    *(volatile uint32_t*)0x09000028UL = 1;
-    *(volatile uint32_t*)0x0900002CUL = (3U << 5) | (1U << 4);
-    *(volatile uint32_t*)0x09000030UL = (1U << 9) | (1U << 8) | 1U;
+    *(volatile uint32_t*)(g_uart_base + 0x30UL) = 0;
+    *(volatile uint32_t*)(g_uart_base + 0x24UL) = 13;
+    *(volatile uint32_t*)(g_uart_base + 0x28UL) = 1;
+    *(volatile uint32_t*)(g_uart_base + 0x2CUL) = (3U << 5) | (1U << 4);
+    *(volatile uint32_t*)(g_uart_base + 0x30UL) = (1U << 9) | (1U << 8) | 1U;
 }
 
 int early_console_putc(char value) {

@@ -10,6 +10,7 @@
 // from the PMM buddy allocator (up to 4 MB per growth step).
 //
 
+#include "physical_access.h"
 #include <stdint.h>
 #include <stddef.h>
 #include "debug.h"
@@ -153,7 +154,7 @@ void kmalloc_init_dynamic(void) {
 
     int slot = heap_region_count;
 
-    heap_regions[slot].base = (uint8_t*)pages;
+    heap_regions[slot].base = physical_to_kernel(pages);
     heap_regions[slot].size = (size_t)(1 << order) * PAGE_SIZE;
     heap_regions[slot].used = 0;
     heap_regions[slot].pmm_order = order;
@@ -199,7 +200,7 @@ static int heap_grow(size_t min_size) {
     if (!pages) return 0;
 
     int slot = heap_region_count;
-    heap_regions[slot].base = (uint8_t*)pages;
+    heap_regions[slot].base = physical_to_kernel(pages);
     heap_regions[slot].size = (size_t)(1 << order) * PAGE_SIZE;
     heap_regions[slot].used = 0;
     heap_regions[slot].pmm_order = order;

@@ -8,7 +8,7 @@ option(
 option(
     'boot_profile',
     type: 'combo',
-    choices: ['auto', 'kernel', 'diagnostic'],
+    choices: ['auto', 'kernel', 'diagnostic', 'high'],
     value: 'auto',
     description: 'auto selects the full QEMU kernel or the RK3588 UART diagnostic',
 )

@@ -26,7 +26,7 @@ void asid_pool_init(AddressSpace* kernel) {
 }
 
 NevaStatus asid_allocate(AddressSpace* as) {
-    if (!as || as == g_kernel_space || !as->pgd) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (!as || as == g_kernel_space || !as->pgd || !as->pgd_physical) return NEVA_STATUS_INVALID_ARGUMENT;
     uint64_t flags = spinlock_acquire_irqsave(&g_asid_lock);
     NevaStatus status = NEVA_STATUS_LIMIT_REACHED;
     if (as->asid != 0) {
@@ -47,13 +47,13 @@ NevaStatus asid_allocate(AddressSpace* as) {
 }
 
 NevaStatus asid_activate(AddressSpace* as, uint32_t cpu) {
-    if (!as || !as->pgd || cpu >= MAX_CPUS) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (!as || !as->pgd || !as->pgd_physical || cpu >= MAX_CPUS) return NEVA_STATUS_INVALID_ARGUMENT;
     uint64_t flags = spinlock_acquire_irqsave(&g_asid_lock);
     NevaStatus status = NEVA_STATUS_BAD_HANDLE;
     if ((as == g_kernel_space && as->asid == 0) || asid_owned_locked(as)) {
         // Installation and active-owner publication are one transaction. A
         // remote retire cannot release either tag halfway through TTBR0/ISB.
-        asid_arch_activate(cpu, (uint16_t)as->asid, as->pgd);
+        asid_arch_activate(cpu, (uint16_t)as->asid, as->pgd_physical);
         g_active_spaces[cpu] = as;
         status = NEVA_STATUS_OK;
     }

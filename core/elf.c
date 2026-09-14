@@ -5,6 +5,7 @@
 // Only supports static AArch64 executables with PT_LOAD segments.
 //
 
+#include "physical_access.h"
 #include "elf.h"
 #include "mmu.h"
 #include "pmm.h"
@@ -357,7 +358,7 @@ int elf_load(AddressSpace* as, const void* image, size_t image_size,
             }
 
             // Zero the page first (PMM pages have undefined contents)
-            uint8_t* dst = (uint8_t*)phys;
+            uint8_t* dst = physical_to_kernel(phys);
             for (size_t j = 0; j < MMU_PAGE_SIZE; j++) dst[j] = 0;
 
             // Copy segment data that falls within this page
@@ -535,13 +536,13 @@ static int elf_vmo_copy_writable(AddressSpace* as, VmObject* object,
                 (void)pmm_frame_release(source);
                 goto fail;
             }
-            uint8_t* dst = (uint8_t*)destination;
+            uint8_t* dst = physical_to_kernel(destination);
             for (size_t offset = 0; offset < MMU_PAGE_SIZE; offset++) {
                 dst[offset] = 0;
             }
             size_t length = file_end - va < MMU_PAGE_SIZE
                 ? (size_t)(file_end - va) : MMU_PAGE_SIZE;
-            copy_bytes(dst, (const void*)source, length);
+            copy_bytes(dst, physical_to_kernel(source), length);
             (void)pmm_frame_release(source);
             if (mmu_map_page(as, va, destination, PTE_USER_PRIVATE_RW) < 0) {
                 pmm_free_page(destination);
@@ -603,7 +604,7 @@ int elf_load_vmo(AddressSpace* as, VmObject* object,
                                    &metadata_generation) != NEVA_STATUS_OK) {
         return -1;
     }
-    const uint8_t* metadata = (const uint8_t*)metadata_physical;
+    const uint8_t* metadata = physical_to_kernel(metadata_physical);
     Elf64_Ehdr hdr;
     ElfLoadResult validated_result;
     int status = elf_validate_image(metadata, MMU_PAGE_SIZE, image_size,

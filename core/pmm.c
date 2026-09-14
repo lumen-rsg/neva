@@ -8,6 +8,7 @@
 //
 
 #include "pmm.h"
+#include "physical_access.h"
 #include "debug.h"
 #include "spinlock.h"
 #include <stdint.h>
@@ -230,7 +231,7 @@ static int block_metadata_matches(size_t idx, int order,
 // ============================================================================
 
 static inline void free_list_push(int order, size_t idx) {
-    BuddyNode* node = (BuddyNode*)idx_to_paddr(idx);
+    BuddyNode* node = physical_to_kernel(idx_to_paddr(idx));
     node->next = free_lists[order];
     free_lists[order] = node;
 }
@@ -239,12 +240,12 @@ static inline size_t free_list_pop(int order) {
     BuddyNode* node = free_lists[order];
     if (!node) return (size_t)-1;
     free_lists[order] = node->next;
-    return paddr_to_idx((uintptr_t)node);
+    return paddr_to_idx(kernel_to_physical(node));
 }
 
 // Remove a specific node from a free list (needed for buddy merge)
 static int free_list_remove(int order, size_t target_idx) {
-    BuddyNode* target = (BuddyNode*)idx_to_paddr(target_idx);
+    BuddyNode* target = physical_to_kernel(idx_to_paddr(target_idx));
     BuddyNode** pp = &free_lists[order];
     while (*pp) {
         if (*pp == target) {
@@ -257,7 +258,7 @@ static int free_list_remove(int order, size_t target_idx) {
 }
 
 static int free_list_contains(int order, size_t target_idx) {
-    BuddyNode* target = (BuddyNode*)idx_to_paddr(target_idx);
+    BuddyNode* target = physical_to_kernel(idx_to_paddr(target_idx));
     BuddyNode* node = free_lists[order];
     size_t visited = 0;
     while (node && visited++ < total_pages) {
@@ -324,7 +325,7 @@ static uintptr_t buddy_alloc(int order, PmmAllocationClass allocation_class) {
         return 0;
     }
 
-    size_t block = paddr_to_idx((uintptr_t)free_lists[avail]);
+    size_t block = paddr_to_idx(kernel_to_physical(free_lists[avail]));
     if (!block_metadata_matches(block, avail, PAGE_STATE_FREE_HEAD,
                                 PAGE_STATE_FREE_TAIL)
         || free_pages < requested_pages) {
@@ -505,6 +506,11 @@ static void reserve_range(uintptr_t base, size_t size) {
 }
 
 int pmm_init_map(const BootMemoryMap* map, uintptr_t metadata, size_t metadata_bytes) {
+    return pmm_init_mapped(map, metadata, physical_to_kernel(metadata), metadata_bytes);
+}
+
+int pmm_init_mapped(const BootMemoryMap* map, uintptr_t metadata, void* metadata_pointer,
+                    size_t metadata_bytes) {
     total_pages = free_pages = g_bank_count = g_physical_pages = reserved_pages = 0;
     page_order_map = page_state_map = NULL;
     pmm_smp_ready = 0;
@@ -513,8 +519,11 @@ int pmm_init_map(const BootMemoryMap* map, uintptr_t metadata, size_t metadata_b
     commit_pool_ready = 0;
     for (size_t i = 0; i < BUDDY_NR_ORDERS; i++) free_lists[i] = NULL;
     size_t needed = pmm_metadata_size(map);
-    if (!needed || !metadata || (metadata & (PAGE_SIZE - 1)) || metadata_bytes < needed
-        || metadata_bytes > UINTPTR_MAX - metadata) return -1;
+    if (!needed || !metadata || !metadata_pointer
+        || ((uintptr_t)metadata_pointer & (PAGE_SIZE - 1))
+        || (metadata & (PAGE_SIZE - 1)) || metadata_bytes < needed
+        || metadata_bytes > UINTPTR_MAX - metadata
+        || metadata_bytes > UINTPTR_MAX - (uintptr_t)metadata_pointer) return -1;
     int contained = 0;
     for (size_t i = 0; i < map->bank_count; i++) {
         BootRamRange r = map->banks[i];
@@ -536,7 +545,7 @@ int pmm_init_map(const BootMemoryMap* map, uintptr_t metadata, size_t metadata_b
         first += pages;
         g_physical_pages += pages;
     }
-    uintptr_t meta = metadata;
+    uintptr_t meta = (uintptr_t)metadata_pointer;
     page_order_map = (uint8_t*)meta; meta += total_pages;
     page_state_map = (uint8_t*)meta; meta += total_pages;
     page_ref_map = (uint16_t*)meta; meta += total_pages * 2;
@@ -544,7 +553,7 @@ int pmm_init_map(const BootMemoryMap* map, uintptr_t metadata, size_t metadata_b
     page_cow_credit_map = (uint16_t*)meta; meta += total_pages * 2;
     page_cow_claim_map = (uint8_t*)meta; meta += total_pages;
     page_kind_map = (uint8_t*)meta;
-    for (size_t i = 0; i < needed; i++) ((uint8_t*)metadata)[i] = 0;
+    for (size_t i = 0; i < needed; i++) ((uint8_t*)metadata_pointer)[i] = 0;
     for (size_t i = 0; i < total_pages; i++) page_order_map[i] = ORDER_INVALID;
     // A temporary tail state identifies available slots until lists are built.
     for (size_t i = 0; i < g_bank_count; i++) {
@@ -981,7 +990,7 @@ static int pmm_check_invariants_locked(void) {
         size_t visited = 0;
         while (node) {
             if (visited++ >= total_pages) return -1;
-            uintptr_t paddr = (uintptr_t)node;
+            uintptr_t paddr = kernel_to_physical(node);
             if (paddr_to_idx(paddr) == SIZE_MAX
                 || (paddr & (PAGE_SIZE - 1)) != 0) {
                 return -1;

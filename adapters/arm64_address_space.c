@@ -1,8 +1,8 @@
 #include "address_space_arch.h"
 
-void asid_arch_activate(uint32_t cpu, uint16_t tag, uint64_t* pgd) {
+void asid_arch_activate(uint32_t cpu, uint16_t tag, uintptr_t pgd_physical) {
     (void)cpu;
-    uint64_t ttbr0 = ((uint64_t)tag << 48) | (uintptr_t)pgd;
+    uint64_t ttbr0 = ((uint64_t)tag << 48) | pgd_physical;
     __asm__ volatile("dsb ish\nmsr ttbr0_el1, %0\nisb" : : "r"(ttbr0) : "memory");
 }
 

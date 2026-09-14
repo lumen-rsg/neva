@@ -1,3 +1,4 @@
+#include "physical_access.h"
 #include "handle.h"
 #include "thread.h"
 #include "console.h"
@@ -344,7 +345,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             if (buf_len > 0) {
                 buf_paddr = ipc_buffer_allocate();
                 if (buf_paddr == 0
-                    || copy_from_user(caller->address_space, (void*)buf_paddr,
+                    || copy_from_user(caller->address_space, physical_to_kernel(buf_paddr),
                                       buf_va, buf_len) < 0) {
                     ipc_buffer_release(buf_paddr);
                     scheduler_thread_release(target);
@@ -584,7 +585,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
                 if (replier->ipc_window_paddr && caller->ipc_buf_caller_va
                     && caller->ipc_buf_len > 0 && caller->address_space) {
                     if (copy_to_user(caller->address_space, caller->ipc_buf_caller_va,
-                                     (const void*)replier->ipc_window_paddr,
+                                     physical_to_kernel(replier->ipc_window_paddr),
                                      caller->ipc_buf_len) < 0) {
                         retval = (uint64_t)-1;
                     }
@@ -1309,7 +1310,7 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
             if (buf_len > 0) {
                 buf_paddr = ipc_buffer_allocate();
                 if (buf_paddr == 0
-                    || copy_from_user(caller->address_space, (void*)buf_paddr,
+                    || copy_from_user(caller->address_space, physical_to_kernel(buf_paddr),
                                       (uintptr_t)frame->x[2], buf_len) < 0) {
                     ipc_buffer_release(buf_paddr);
                     scheduler_thread_release(target);

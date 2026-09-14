@@ -1,0 +1,12 @@
+NEVA_HIGH_ENTRY: qemu-virt
+entry_EL=0x0000000000000002
+[ INF ] DTB: RAM size=134217728
+[ INF ] DTB: virtio count=32
+[ INF ] DTB: cpu_count=1
+[ INF ] DTB: psci_conduit=2
+[ INF ] DTB: RAM size=134217728
+[ INF ] DTB: virtio count=32
+[ INF ] DTB: cpu_count=1
+[ INF ] DTB: psci_conduit=2
+NEVA_HIGH_SWITCH
+NEVA_HIGH_FAIL: high/low permissions

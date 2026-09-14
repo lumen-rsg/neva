@@ -1,3 +1,4 @@
+#include "physical_access.h"
 #include "device_resource.h"
 
 #include "device_abi.h"
@@ -864,7 +865,7 @@ static uint64_t dma_domain_rpc(NevaObject* object,
         return NEVA_STATUS_NO_MEMORY;
     }
     for (uint64_t i = 0; i < allocated_bytes; i++) {
-        ((uint8_t*)physical)[i] = 0;
+        ((uint8_t*)physical_to_kernel(physical))[i] = 0;
     }
     object_init_typed(&buffer->base, &dma_buffer_vtable,
                       NEVA_OBJECT_DMA_BUFFER);

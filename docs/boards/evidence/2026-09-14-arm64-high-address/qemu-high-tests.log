@@ -1,0 +1,10 @@
+ninja: Entering directory `/home/cv2/CLionProjects/neva-microkernel/build-qemu-high'
+ninja: no work to do.
+1/3 neva-microkernel:high-boot-tables OK               0.00s
+2/3 neva-microkernel:arm64-high-image OK               0.04s
+3/3 neva-microkernel:arm64-high-boot  OK               2.04s
+
+Ok:                3   
+Fail:              0   
+
+Full log written to /home/cv2/CLionProjects/neva-microkernel/build-qemu-high/meson-logs/testlog.txt

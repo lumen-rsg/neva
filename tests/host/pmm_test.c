@@ -5,6 +5,7 @@
 
 #include "debug.h"
 #include "pmm.h"
+#include "physical_access.h"
 
 #define ARENA_PAGES 2048
 #define RESERVED_PAGES 16
@@ -73,8 +74,9 @@ static void* stress_thread(void* opaque) {
     return NULL;
 }
 
-static int run_tests(int sparse) {
-    uintptr_t base = (uintptr_t)g_arena;
+static int run_tests(int sparse, int non_identity) {
+    uintptr_t base = non_identity ? 0x20000000UL : (uintptr_t)g_arena;
+    physical_access_init((uintptr_t)g_arena - base);
     if (sparse) {
         BootMemoryMap map = {.banks = {{base, 512 * PAGE_SIZE},
             {base + 1024 * PAGE_SIZE, 600 * PAGE_SIZE}}, .bank_count = 2,
@@ -377,7 +379,9 @@ static int run_tests(int sparse) {
 }
 
 int main(void) {
-    if (run_tests(0) || run_tests(1)) return 1;
+    if (run_tests(0, 0) || run_tests(1, 0)
+        || run_tests(0, 1) || run_tests(1, 1)) return 1;
+    physical_access_init(0);
     uintptr_t base = (uintptr_t)g_arena;
     // These two banks are adjacent buddy halves in packed metadata, but are
     // physically separated. Metadata lives in a third bank. Never merge them.
