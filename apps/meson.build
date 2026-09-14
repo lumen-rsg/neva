@@ -222,6 +222,12 @@ vfsd_manifest_object = custom_target(
     ],
 )
 
+fsd_tree_object = custom_target('fsd-tree-object',
+    input: 'fsd_tree.c', output: 'fsd_tree.o', depfile: 'fsd_tree.o.d',
+    command: [cross_cc] + app_c_args + ['-Wextra', '-Wpedantic', '-Werror',
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@', '-c', '@INPUT@', '-o', '@OUTPUT@'],
+)
+
 app_targets = []
 app_target_by_name = {}
 if silt_sd
@@ -251,6 +257,9 @@ foreach app_name : app_names
     )
     target_id = app_name == 'test' ? 'neva-test-app' : app_name + '-app'
     app_inputs = [crt0_object, libneva_object, app_object]
+    if app_name == 'fsd'
+        app_inputs += [fsd_tree_object]
+    endif
     if app_name == 'blockd' and silt_ram
         app_inputs += [ram_image_object]
     endif

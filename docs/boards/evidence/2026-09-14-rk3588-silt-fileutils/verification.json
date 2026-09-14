@@ -1,0 +1,99 @@
+{
+  "sd_commit": "1a9c3e7",
+  "image": {
+    "board": "Orange Pi 5 Ultra",
+    "bootloader": "existing SPI U-Boot",
+    "image": "/home/cv2/CLionProjects/neva-microkernel/build-rk3588-sd/images/silt-orangepi5-ultra-fileutils-final.img",
+    "bytes": 76546048,
+    "sha256": "acbcd2e083ba165dd9b942ece6bf0b51d1447a754156eba1f3de99a0823bce1f",
+    "gzip_sha256": "77ce8726afb001b0cddf1fa7eaadb0637624a169d0b0b36eb63e3888eeaa0827",
+    "kernel_sha256": "da846a7510c0f97ceedd87dc0829b0f429e60bcdc7cba78423ece6023af0035b",
+    "rootfs_sha256": "f48eddb94473ef96953fd5a7c8464fecbb0595933d3dc0b93aefa8def36999f0",
+    "root_start_sector": 133120,
+    "root_sectors": 16384,
+    "root_capacity_bytes": 8388608,
+    "scope": "FAT boot partition and bounded NevFS root; no SPI firmware; no automatic root growth"
+  },
+  "hardware": {
+    "baseline_checks": 18,
+    "fileutils_checks": 25,
+    "cpus": 8,
+    "reboot_persistence": [
+      "original marker",
+      "directory",
+      "copied file",
+      "vi file",
+      "deleted directory absent"
+    ],
+    "boot_readback_verified": true,
+    "root_crc32_preserved": "4469d341",
+    "automatic_sd_boot": true
+  },
+  "tests": {
+    "neva_host": 40,
+    "silt_host": 19,
+    "qemu_canonical": {
+      "smp1": 95,
+      "smp4": 101,
+      "smp8": 109
+    },
+    "qemu_fileutils": {
+      "smp1": 26,
+      "smp4": 26,
+      "smp8": 26,
+      "smp8-repeat": 26
+    },
+    "transaction_failure_boundaries": 8,
+    "sanitizers": "AddressSanitizer + UndefinedBehaviorSanitizer; leak detection disabled (no heap allocation in fixture)",
+    "strict_app_syntax": "fsd, fsd_tree, ttyd: -Wall -Wextra -Wpedantic -Werror"
+  },
+  "limits": [
+    "16 tree entries, 8 files, 8192 bytes per file",
+    "8 MiB root partition; remainder of SD unused",
+    "new tree: no mmap/execute/rename/link, removed handles stale immediately",
+    "private tmp unchanged",
+    "native fileutils; touch has no timestamps; rm non-recursive",
+    "vi-like ASCII 80x24 ANSI editor; no atomic replacement save",
+    "power-loss atomicity not certified; corrupt journal fails closed"
+  ],
+  "artifact_boundary": "Final pristine image uses the verified Silt root seed. Board boot area matches final image; runtime root additionally contains the preserved legacy overlay and utility test data. Both boot readback and unchanged root CRC were verified.",
+  "evidence_sha256": {
+    "canonical-smp1.log": "4265a35503394533e20de7b5a5a8a0df1bdd17aa9934962d42f7c6e39e24729f",
+    "canonical-smp4.log": "2d84dc47f0a2af05ba15b50dbb83570f9f40ebbbbfb5f508bc4e3df98f81368d",
+    "canonical-smp8.log": "30286a7f676e7932e697d4d7a60d8008813b6599e34b39baf9f64db0f6b7b436",
+    "final-board.json": "c6f2c9ca2ad2f92051ef86dffb4d559c1d7348d86aca2f6a959bd3aecd36fd51",
+    "final-board.log": "240731cf0a41d9ecb28e3ef5005c5f1a9b5f65406c570ea9660c6327499262f3",
+    "flash-image.py": "0c3e9d94571f80b7e22627262c17ab7a015edb0c76c0784f9de9c936d1ac09b0",
+    "image.json": "56957bceed37d019eb7514d88327d0b37265168dedd200f62e363b43d3a2845e",
+    "initial-fileutils-cases.py": "fa1278bc7ee75e9a52551cde1913258cde6be470697a4d212e211bac89fe2178",
+    "initial-flash.json": "04f94379ea42ae8b0753e8cbb59f5109c31617cc3d8a3f974775f52ed36a92c5",
+    "initial-flash.log": "f3bd592823267de9945ddddc37a961f230f98263f1638a41b37ad0e3406dc8f9",
+    "neva-host.log": "9106006f4bb10c2ffaeaab1e06c0c04b0ac6ce65d57653712c96cad4efbff4af",
+    "preserved-legacy-overlay.bin": "7f13767f1d34c2bc02585c7dc74a6ed750fffd09cf8e1074c523ffa1175b42cb",
+    "qemu-smp1.json": "d74f700d351d9a0650179698cc9cc4733c4e6f9782b4136ba90d84c02e1236cc",
+    "qemu-smp1.log": "539fd3d9eb534e039c464bdbb6b0dd12ac192c45f9da4f2b8dbd7fc45c5ba304",
+    "qemu-smp4.json": "ce3e7eab12adb6a6b9bf6994a794bf340a6eb2605fc059669e069a143bef74a6",
+    "qemu-smp4.log": "141a7dbc1561b529545f8638f7937ee9d636ab2ccfacec8a2da73cf4e1080be4",
+    "qemu-smp8-repeat.json": "ce566f105734609799f16f449c019a84dba194dc5aba8992e6f13f70ac3a6852",
+    "qemu-smp8-repeat.log": "1ca0457b38155ca5be5054b903b0ce405a7d0f88076ab3d1f42bb969b0a8955a",
+    "qemu-smp8.json": "ce566f105734609799f16f449c019a84dba194dc5aba8992e6f13f70ac3a6852",
+    "qemu-smp8.log": "500fcc5064fbe3b225d774fc9269209a1fa557baf92f2150270f89f5e84d7780",
+    "sanitizer.log": "d86f5f5cac5a695255bb7a110959675d9e590aa987bbd7e8f62eb94de72fe1a3",
+    "silt-host.log": "735f29b882a1f29a63f26151aaaa1bcfd6b4ad286258073cca50648fa9d47d92",
+    "update-boot.py": "ce3717032127dfff9f4c15020b5b04587292e09249050e5060708b7d9016984e"
+  },
+  "source_sha256": {
+    "apps/fsd.c": "e22dbcec9885e65f0718cc9c5ae82f1c7eeb819b8d3e5b213e24eda603297ea7",
+    "apps/fsd_tree.c": "02451ed15e2c8f869b283f6bac47a0ec05d1eb5052b9625dbbcd121fdb6f93e8",
+    "apps/fsd_tree.h": "2a56b109f85782e70e3edab08bcf054d5c41c2fffdd0e0f4e066af09ffecc419",
+    "apps/meson.build": "b7fe614e9923a3502f1fcbce32c8a9aefff1d07039a692d84cfd23ca6a927bc0",
+    "apps/ttyd.c": "db2d936a10f60ed8493c8e3d73878a523d5d5931029d7d2adf2731524e02451e",
+    "core/user_access.c": "a8dc0045133ef405cfee8932d5bb6e7aed115ab5fb4ccc452e055c1283fc40ff",
+    "ports/console.h": "61f5a1fb66aa5a9689813b3375f1a864f47cac5df99cffaf5c0b7c126f392394",
+    "ports/console_limits.h": "875306be620a231ff0bb9d126850a5450a12853b8c1e9eb741071325ae9c3faf",
+    "tests/test_fsd_tree.c": "f9b12774a22707406dfc017b28f18a968da13354bc16794433cd708471a289cc",
+    "tests/host/user_access_test.c": "58697212a2ecee787890543cfe15e34ed4260efa623db802c03fd628e03ad3d6",
+    "tests/host/meson.build": "b401b66b37f149a96b8b257a2e11a376d9265422d1cd399e6fe04d976f67943a",
+    "tools/mknevfs.py": "97c5ad2285dc2fbe7f79b11e0bca009a17e2a565a749bfeef3e0c558ddda336d"
+  }
+}

@@ -4,6 +4,7 @@
 
 #include "libneva.h"
 #include "signal.h"
+#include "console_limits.h"
 
 #define TTY_UART_OBJECT_ID 1ULL
 #define TTY_CLIENT_CONTROLLER_ID 2ULL
@@ -156,15 +157,27 @@ static NevaStatus tty_write_output(TtyState* tty, const uint8_t* bytes,
     }
     if (tty->hung_up) return NEVA_STATUS_PEER_CLOSED;
     if (tty->uart) {
-        // Hold the console adapter's lock for the complete write.  Emitting
-        // one PUTC RPC per byte lets direct early-console writers splice
-        // diagnostics into terminal output and destroys machine-readable
-        // readiness records.
-        char text[NEVA_TTY_IO_MAX + 1U];
-        memcpy(text, bytes, count);
-        text[count] = '\0';
-        (void)sys_rpc(g_console, CONSOLE_RPC_PRINT,
-                      (uint64_t)(uintptr_t)text, 0);
+        // PRINT's bound includes its terminating NUL. A full 512-byte tty
+        // payload therefore needs two console calls; never acknowledge a
+        // rejected chunk. Embedded NULs use the byte interface explicitly.
+        char text[CONSOLE_RPC_TEXT_MAX];
+        uint32_t sent = 0;
+        while (sent < count) {
+            if (bytes[sent] == 0) {
+                if ((int64_t)sys_rpc(g_console, CONSOLE_RPC_PUTC, 0, 0) < 0) return NEVA_STATUS_IO;
+                sent++;
+                continue;
+            }
+            uint32_t length = 0;
+            while (sent + length < count && length < sizeof(text) - 1U && bytes[sent + length]) {
+                text[length] = (char)bytes[sent + length];
+                length++;
+            }
+            text[length] = '\0';
+            if ((int64_t)sys_rpc(g_console, CONSOLE_RPC_PRINT, (uintptr_t)text, 0) < 0)
+                return NEVA_STATUS_IO;
+            sent += length;
+        }
         return NEVA_STATUS_OK;
     }
     if (output_push(tty, bytes, count) < 0) return NEVA_STATUS_WOULD_BLOCK;

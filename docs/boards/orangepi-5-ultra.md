@@ -2,6 +2,14 @@
 
 ## Supported stage
 
+The [file-utility milestone](../architecture/silt-writable-tree.md) is physically
+verified on eight CPUs: 18 baseline checks, 25 utility/editor checks, and reboot
+persistence for a directory, copied file, vi-saved file, and the original marker.
+`mkdir`, `rm`, `rmdir`, `touch`, `ls`, `cp`, `sync`, and the vi-like editor are in
+the Silt rootfs. The new tree is limited to 16 entries and eight 8 KiB files.
+[Final image and evidence](evidence/2026-09-14-rk3588-silt-fileutils/verification.json)
+record the exact artifact and limits. USB support remains the next driver milestone.
+
 The [`silt-sd` profile](../architecture/rk3588-silt-sd.md) boots Silt automatically
 from SD through the existing SPI U-Boot. Its EL0 SDHC PIO driver supplies a bounded
 NevFS root. The physical eight-CPU session passed all 18 Silt checks and retained a
@@ -532,3 +540,8 @@ primary sources and the live firmware probe:
 * [Linux RK3588 register descriptions, v6.18](https://github.com/torvalds/linux/blob/v6.18/arch/arm64/boot/dts/rockchip/rk3588-base.dtsi)
 * [Linux GICv3 initialization, v6.18](https://github.com/torvalds/linux/blob/v6.18/drivers/irqchip/irq-gic-v3.c)
 * [Linux Orange Pi 5 common configuration, v6.18](https://github.com/torvalds/linux/blob/v6.18/arch/arm64/boot/dts/rockchip/rk3588-orangepi-5.dtsi)
+
+The expanded [Silt writable tree](../architecture/silt-writable-tree.md) adds
+mkdir/rmdir, multiple persistent files, native file utilities, and an ANSI vi-like
+editor within the existing state-directory grant. See its explicit storage and
+editor limits before treating this as a general-purpose filesystem.

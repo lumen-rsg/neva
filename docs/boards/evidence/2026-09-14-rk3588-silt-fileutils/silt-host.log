@@ -1,0 +1,26 @@
+ninja: Entering directory `/home/cv2/CLionProjects/silt-os/build'
+ninja: no work to do.
+ 1/19 silt-os:dash-required-symbol-contract    OK               0.02s
+ 2/19 silt-os:coreutils-stdio                  OK               0.00s
+ 3/19 silt-os:coreutils-exit                   OK               0.00s
+ 4/19 silt-os:coreutils-integer                OK               0.00s
+ 5/19 silt-os:coreutils-read                   OK               0.00s
+ 6/19 silt-os:coreutils-cwd                    OK               0.00s
+ 7/19 silt-os:dash-linked-symbol-closure       OK               0.03s
+ 8/19 silt-os:coreutils-linked-symbol-closure  OK               0.03s
+ 9/19 silt-os:coreutils-path                   OK               0.00s
+10/19 silt-os:coreutils-image                  OK               0.02s
+11/19 silt-os:dash-linux-descriptor-reference  OK               0.04s
+12/19 silt-os:d5-linux-profile                 OK               0.04s
+13/19 silt-os:rootfs-harness-framing           OK               0.05s
+14/19 silt-os:dash-linux-job-trap-reference    OK               0.06s
+15/19 silt-os:dash-linux-read-signal-reference OK               0.07s
+16/19 silt-os:dash-linux-resource-reference    OK               0.09s
+17/19 silt-os:d5-release-image                 OK               0.14s
+18/19 silt-os:dash-linux-interrupt-reference   OK               0.31s
+19/19 silt-os:session-linux-pty-reference      OK               0.45s
+
+Ok:                19  
+Fail:              0   
+
+Full log written to /home/cv2/CLionProjects/silt-os/build/meson-logs/testlog.txt

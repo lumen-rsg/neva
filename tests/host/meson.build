@@ -469,3 +469,7 @@ dw_sd_test = executable('dw_sd_test', '../test_dw_sd.c', '../../apps/dw_sd.c',
     native: true, c_args: host_test_args + ['-UNDEBUG'],
     include_directories: include_directories('../../apps'), install: false)
 test('dw-sd-protocol', dw_sd_test, suite: 'host')
+
+fsd_tree_test = executable('test-fsd-tree', '../test_fsd_tree.c', '../../apps/fsd_tree.c',
+    native: true, c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Werror'])
+test('fsd-tree', fsd_tree_test)

@@ -2,6 +2,7 @@
 
 #include "block_service.h"
 #include "filesystem_service.h"
+#include "fsd_tree.h"
 
 #define INITD_CONTROL_READY 1U
 #define FSD_QUEUE_DEPTH 8U
@@ -9,7 +10,7 @@
 #define FSD_DIRECTORY_OBJECT_OFFSET 0x100ULL
 #define FSD_FILE_OBJECT_OFFSET 0x200ULL
 #define FSD_PAGER_OBJECT_OFFSET 0x300ULL
-#define FSD_NODE_MAX 192U
+#define FSD_NODE_MAX (FSD_TREE_NODE_BASE + FSD_TREE_NODES)
 #define FSD_DYNAMIC_NODE_BASE 16U
 #define FSD_NODE_NAME_MAX 64U
 #define FSD_OVERLAY_NODE 6U
@@ -123,6 +124,8 @@ typedef struct {
     uint32_t import_inodes[FSD_NODE_MAX];
     uint8_t import_nodes[FSD_NODE_MAX];
     uint8_t import_block[4096];
+    FsdTree tree;
+    uint8_t tree_reserved;
     FsdOverlay overlay;
     FsdOverlay journal_payload;
     FsdOverlay journal_home;
@@ -532,10 +535,12 @@ static int parse_nevfs(FsdState* state) {
         || read_le32(block + 40) != 128U) {
         return -1;
     }
+    state->tree_reserved = first_data_block >= 83U;
     if (block_submit(state, 16, 8, block) < 0
         || read_le16(block + 12) != free_blocks
         || read_le16(block + 14) != free_inodes) return -1;
     uint32_t inode_table = read_le32(block + 8);
+    if (state->tree_reserved && read_le32(block) < 83U) return -1;
     if (inode_table >= block_count) return -1;
     uint8_t inode[128];
     if (read_nevfs_inode(state, inode_table, 2, inode) < 0
@@ -827,7 +832,7 @@ static int nevfs_import_tree(FsdState* state, uint32_t inode_table) {
                         if (length == 0 || length >= FSD_NODE_NAME_MAX) {
                             return -1;
                         }
-                        if (next_node >= FSD_NODE_MAX) return 0;
+                        if (next_node >= FSD_TREE_NODE_BASE) return 0;
                         child_node = next_node++;
                         char* stored_name = state->node_names[
                             child_node - FSD_DYNAMIC_NODE_BASE];
@@ -1026,6 +1031,36 @@ static int journal_load(FsdState* state) {
     return 0;
 }
 
+static int tree_transfer(void* context, int write, uint64_t sector, uint32_t count, void* bytes) {
+    return block_extent(context, write ? NEVA_BLOCK_OP_WRITE : NEVA_BLOCK_OP_READ,
+                         sector, count, bytes);
+}
+
+static int tree_flush(void* context) { return journal_flush(context); }
+
+static int tree_directory(void* context, uint32_t node) {
+    FsdState* state = context;
+    return node < FSD_TREE_NODE_BASE && state->nodes[node].active
+        && state->nodes[node].kind == NEVA_FS_KIND_DIRECTORY;
+}
+
+static void tree_publish(FsdState* state) {
+    for (uint32_t i = 0; i < FSD_TREE_NODES; i++) {
+        FsdTreeNode* stored = &state->tree.current.nodes[i];
+        state->nodes[FSD_TREE_NODE_BASE + i] = (FsdNode){
+            .name = stored->name, .name_length = stored->kind ? (uint8_t)strlen(stored->name) : 0,
+            .parent = (uint8_t)stored->parent, .kind = stored->kind,
+            .active = stored->kind != 0, .size = stored->length,
+            .mode = stored->mode, .generation = stored->generation,
+        };
+    }
+}
+
+static uint64_t node_object_id(const FsdState* state, uint32_t node, uint64_t offset) {
+    uint64_t generation = node >= FSD_TREE_NODE_BASE ? state->nodes[node].generation : 0;
+    return state->provider_id + offset + node + (generation << 16);
+}
+
 static int overlay_name_equal(const char stored[32], uint8_t stored_length,
                               const uint8_t* name, uint16_t length) {
     return stored_length == length && bytes_equal(name, stored, length);
@@ -1137,7 +1172,7 @@ static NevaStatus serve_mount(FsdState* state, uint32_t port,
 
 static int node_is_executable(const FsdState* state, uint32_t node) {
     return state && state->kind == FSD_NEVFS && node < FSD_NODE_MAX
-        && node != FSD_OVERLAY_NODE && state->nodes[node].active
+        && node != FSD_OVERLAY_NODE && node < FSD_TREE_NODE_BASE && state->nodes[node].active
         && state->nodes[node].kind == NEVA_FS_KIND_FILE
         && (state->nodes[node].mode & 0111U) != 0;
 }
@@ -1151,7 +1186,7 @@ static uint32_t file_method_mask(const FsdState* state, uint32_t node,
     if ((requested_rights & HANDLE_RIGHT_READ_DATA) != 0) {
         methods |= 1U << (REMOTE_FILE_RPC_READ_AT - 1U);
     }
-    if (state->kind == FSD_NEVFS && node == FSD_OVERLAY_NODE
+    if (state->kind == FSD_NEVFS && (node == FSD_OVERLAY_NODE || node >= FSD_TREE_NODE_BASE)
         && (requested_rights & HANDLE_RIGHT_WRITE_DATA) != 0) {
         methods |= (1U << (REMOTE_FILE_RPC_WRITE_AT - 1U))
             | (1U << (REMOTE_FILE_RPC_RESIZE - 1U))
@@ -1219,19 +1254,20 @@ static uint32_t mint_node(FsdState* state, uint32_t port, uint32_t node,
     if (state->nodes[node].kind == NEVA_FS_KIND_DIRECTORY) {
         return mint_object(
             port, NEVA_OBJECT_TYPE_DIRECTORY, NEVA_DIRECTORY_INTERFACE_ID,
-            state->provider_id + FSD_DIRECTORY_OBJECT_OFFSET + node,
+            node_object_id(state, node, FSD_DIRECTORY_OBJECT_OFFSET),
             directory_method_mask(state, requested_rights));
     }
     return mint_object(
         port, NEVA_OBJECT_TYPE_REMOTE_FILE, NEVA_FILE_INTERFACE_ID,
-        state->provider_id + FSD_FILE_OBJECT_OFFSET + node,
+        node_object_id(state, node, FSD_FILE_OBJECT_OFFSET),
         file_method_mask(state, node, requested_rights));
 }
 
 static int directory_node(const FsdState* state, uint64_t object_id) {
     uint64_t base = state->provider_id + FSD_DIRECTORY_OBJECT_OFFSET;
-    if (object_id < base || object_id >= base + FSD_NODE_MAX) return -1;
-    uint32_t node = (uint32_t)(object_id - base);
+    if (object_id < base) return -1;
+    uint32_t node = (uint32_t)((object_id - base) & 0xFFFFU);
+    if (node >= FSD_NODE_MAX || object_id != node_object_id(state, node, FSD_DIRECTORY_OBJECT_OFFSET)) return -1;
     return state->nodes[node].active
             && state->nodes[node].kind == NEVA_FS_KIND_DIRECTORY
         ? (int)node : -1;
@@ -1239,8 +1275,9 @@ static int directory_node(const FsdState* state, uint64_t object_id) {
 
 static int file_node(const FsdState* state, uint64_t object_id) {
     uint64_t base = state->provider_id + FSD_FILE_OBJECT_OFFSET;
-    if (object_id < base || object_id >= base + FSD_NODE_MAX) return -1;
-    uint32_t node = (uint32_t)(object_id - base);
+    if (object_id < base) return -1;
+    uint32_t node = (uint32_t)((object_id - base) & 0xFFFFU);
+    if (node >= FSD_NODE_MAX || object_id != node_object_id(state, node, FSD_FILE_OBJECT_OFFSET)) return -1;
     return state->nodes[node].active
             && state->nodes[node].kind == NEVA_FS_KIND_FILE
         ? (int)node : -1;
@@ -1257,7 +1294,7 @@ static int find_child(FsdState* state, uint32_t parent,
     }
     return state->kind == FSD_NEVFS
             && overlay_lookup(state, parent, name, length)
-        ? FSD_OVERLAY_NODE : -1;
+        ? (int)FSD_OVERLAY_NODE : -1;
 }
 
 static NevaStatus serve_enumerate(FsdState* state, uint32_t parent,
@@ -1330,7 +1367,60 @@ static int valid_mutation(const NevaServiceInvocation* call,
         if ((*name)[i] < 0x20U || (*name)[i] > 0x7EU
             || (*name)[i] == '/' || (*name)[i] == '\\') return 0;
     }
+    if (((*request)->name_length == 1 && (*name)[0] == '.')
+        || ((*request)->name_length == 2 && (*name)[0] == '.' && (*name)[1] == '.')) return 0;
     return 1;
+}
+
+static NevaStatus tree_mutation(FsdState* state, uint32_t port, uint32_t parent,
+                                const NevaServiceInvocation* call, NevaFsMutationV1* request,
+                                const uint8_t* name, uint32_t* reply_handle) {
+    FsdTree* tree = &state->tree;
+    if (tree->failed) return NEVA_STATUS_IO;
+    if (request->expected_directory_generation != state->directory_generation) return NEVA_STATUS_STALE;
+    int child = find_child(state, parent, name, request->name_length);
+    tree->next = tree->current;
+    uint32_t index = FSD_TREE_NODES;
+    if (call->method == DIRECTORY_RPC_CREATE) {
+        if (child >= 0) return NEVA_STATUS_ALREADY_EXISTS;
+        if (request->kind != NEVA_FS_KIND_FILE && request->kind != NEVA_FS_KIND_DIRECTORY)
+            return NEVA_STATUS_NOT_SUPPORTED;
+        for (uint32_t i = 0; i < FSD_TREE_NODES; i++) {
+            if (!tree->next.nodes[i].kind && tree->next.nodes[i].generation < UINT32_MAX) { index = i; break; }
+        }
+        if (index == FSD_TREE_NODES) return NEVA_STATUS_LIMIT_REACHED;
+        uint32_t slot = 0;
+        if (request->kind == NEVA_FS_KIND_FILE) {
+            uint32_t used = 0;
+            for (uint32_t i = 0; i < FSD_TREE_NODES; i++)
+                if (tree->next.nodes[i].kind == NEVA_FS_KIND_FILE) used |= 1U << tree->next.nodes[i].data_slot;
+            while (slot < FSD_TREE_FILES && (used & (1U << slot))) slot++;
+            if (slot == FSD_TREE_FILES) return NEVA_STATUS_LIMIT_REACHED;
+            memset(tree->next.data[slot], 0, FSD_TREE_FILE_BYTES);
+        }
+        uint32_t generation = tree->next.nodes[index].generation + 1U;
+        tree->next.nodes[index] = (FsdTreeNode){.generation = generation, .parent = (uint16_t)parent,
+            .kind = request->kind, .data_slot = (uint8_t)slot, .mode = request->mode & 0777U};
+        memcpy(tree->next.nodes[index].name, name, request->name_length);
+    } else {
+        if (child < 0) return NEVA_STATUS_NOT_FOUND;
+        if ((uint32_t)child < FSD_TREE_NODE_BASE) return NEVA_STATUS_ACCESS_DENIED;
+        index = (uint32_t)child - FSD_TREE_NODE_BASE;
+        if (request->kind != tree->next.nodes[index].kind) return NEVA_STATUS_INVALID_ARGUMENT;
+        for (uint32_t i = 1; i < FSD_NODE_MAX; i++)
+            if (state->nodes[i].active && state->nodes[i].parent == (uint32_t)child) return NEVA_STATUS_BUSY;
+        // The next create advances the lifetime generation. Old capabilities
+        // can never address the replacement, even after slot reuse.
+        tree->next.nodes[index].kind = 0;
+    }
+    if (fsd_tree_commit(tree)) return NEVA_STATUS_IO;
+    tree_publish(state);
+    state->directory_generation++;
+    if (call->method == DIRECTORY_RPC_CREATE) {
+        *reply_handle = mint_node(state, port, FSD_TREE_NODE_BASE + index, request->requested_rights);
+        return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
+    }
+    return NEVA_STATUS_OK;
 }
 
 static NevaStatus mutate_create_remove(FsdState* state, uint32_t port,
@@ -1341,6 +1431,11 @@ static NevaStatus mutate_create_remove(FsdState* state, uint32_t port,
     uint8_t* name;
     if (!valid_mutation(call, &request, &name)) {
         return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    int child = find_child(state, parent, name, request->name_length);
+    if (state->tree.enabled && (call->method == DIRECTORY_RPC_CREATE
+            || child >= (int)FSD_TREE_NODE_BASE)) {
+        return tree_mutation(state, port, parent, call, request, name, reply_handle);
     }
     if (call->method == DIRECTORY_RPC_CREATE) {
         if (request->kind != NEVA_FS_KIND_FILE
@@ -1523,6 +1618,53 @@ static NevaStatus serve_directory(FsdState* state, uint32_t port,
     return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
 }
 
+static NevaStatus tree_file(FsdState* state, uint32_t node, const NevaServiceInvocation* call) {
+    FsdTree* tree = &state->tree;
+    if (tree->failed) return NEVA_STATUS_IO;
+    uint32_t index = node - FSD_TREE_NODE_BASE;
+    const FsdTreeNode* stored = &tree->current.nodes[index];
+    if (call->method == REMOTE_FILE_RPC_RESIZE && call->payload_length == sizeof(NevaFileResizeV1)) {
+        const NevaFileResizeV1* resize = (void*)(uintptr_t)call->arg0;
+        if (resize->magic != NEVA_FILE_RESIZE_MAGIC || resize->version != NEVA_FILESYSTEM_ABI_VERSION
+            || resize->size != sizeof(*resize) || resize->byte_size > FSD_TREE_FILE_BYTES)
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        if (resize->expected_change_generation != tree->current.generation) return NEVA_STATUS_STALE;
+        tree->next = tree->current;
+        uint16_t length = (uint16_t)resize->byte_size;
+        if (length > stored->length) memset(tree->next.data[stored->data_slot] + stored->length, 0, length - stored->length);
+        tree->next.nodes[index].length = length;
+        if (fsd_tree_commit(tree)) return NEVA_STATUS_IO;
+        tree_publish(state);
+        return NEVA_STATUS_OK;
+    }
+    int write = call->method == REMOTE_FILE_RPC_WRITE_AT;
+    if ((!write && call->method != REMOTE_FILE_RPC_READ_AT) || call->payload_length != sizeof(NevaFileIoV1)
+        || !call->handle) return NEVA_STATUS_NOT_SUPPORTED;
+    NevaFileIoV1* io = (void*)(uintptr_t)call->arg0;
+    uint64_t limit = write ? FSD_TREE_FILE_BYTES : stored->length;
+    if (io->magic != NEVA_FILE_IO_MAGIC || io->version != NEVA_FILESYSTEM_ABI_VERSION
+        || io->size != sizeof(*io) || io->flags || io->reserved || io->offset > limit
+        || io->data_length > limit - io->offset || io->data_offset > FSD_DATA_BYTES
+        || io->data_length > FSD_DATA_BYTES - io->data_offset) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (io->expected_change_generation != tree->current.generation) return NEVA_STATUS_STALE;
+    void* mapping = sys_shm_map(call->handle);
+    if (!mapping || mapping == (void*)-1) return NEVA_STATUS_BAD_HANDLE;
+    if (write) {
+        tree->next = tree->current;
+        if (io->offset > stored->length)
+            memset(tree->next.data[stored->data_slot] + stored->length, 0, io->offset - stored->length);
+        memcpy(tree->next.data[stored->data_slot] + io->offset, (uint8_t*)mapping + io->data_offset, io->data_length);
+        if (io->offset + io->data_length > stored->length)
+            tree->next.nodes[index].length = (uint16_t)(io->offset + io->data_length);
+    } else memcpy((uint8_t*)mapping + io->data_offset, tree->current.data[stored->data_slot] + io->offset, io->data_length);
+    if (sys_shm_unmap(call->handle) < 0) return NEVA_STATUS_BAD_STATE;
+    if (write) {
+        if (fsd_tree_commit(tree)) return NEVA_STATUS_IO;
+        tree_publish(state);
+    }
+    return NEVA_STATUS_OK;
+}
+
 static NevaStatus serve_file(FsdState* state, uint32_t port,
                              const NevaServiceInvocation* call,
                              uint32_t* reply_handle) {
@@ -1548,7 +1690,8 @@ static NevaStatus serve_file(FsdState* state, uint32_t port,
                     ? HANDLE_RIGHT_EXECUTE_MAP : 0),
             .byte_size = byte_size,
             .change_generation = node == FSD_OVERLAY_NODE
-                ? state->overlay.generation : state->nodes[node].generation,
+                ? state->overlay.generation : node >= FSD_TREE_NODE_BASE
+                    ? state->tree.current.generation : state->nodes[node].generation,
             .mode = state->nodes[node].mode,
         };
         return NEVA_STATUS_OK;
@@ -1557,6 +1700,7 @@ static NevaStatus serve_file(FsdState* state, uint32_t port,
         return state->kind == FSD_NEVFS && journal_flush(state) < 0
             ? NEVA_STATUS_IO : NEVA_STATUS_OK;
     }
+    if (node >= FSD_TREE_NODE_BASE) return tree_file(state, node, call);
     if (call->method == REMOTE_FILE_RPC_OPEN_PAGER
         && call->payload_length == 0
         && (node_is_executable(state, node) || node == FSD_OVERLAY_NODE)) {
@@ -2267,6 +2411,15 @@ void main(int argc, char* argv[]) {
                 .mode = 0644,
                 .generation = 1,
             };
+        }
+    }
+    if (parsed == 0 && state.kind == FSD_NEVFS && state.tree_reserved) {
+        state.tree.io = (FsdTreeIo){.context = &state, .transfer = tree_transfer,
+            .flush = tree_flush, .directory = tree_directory};
+        parsed = fsd_tree_load(&state.tree);
+        if (parsed == 0) {
+            tree_publish(&state);
+            neva_println("SILT_WRITABLE_TREE: ready (16 entries, 8 files, 8 KiB/file)");
         }
     }
     if (parsed < 0) {

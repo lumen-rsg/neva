@@ -6,7 +6,7 @@
 
 #include "object.h"
 
-#define CONSOLE_RPC_TEXT_MAX 512U
+#include "console_limits.h"
 
 // Forward declare the console interface
 typedef struct IConsole IConsole;

@@ -1,0 +1,14 @@
+{
+  "board": "Orange Pi 5 Ultra",
+  "bootloader": "existing SPI U-Boot",
+  "image": "/home/cv2/CLionProjects/neva-microkernel/build-rk3588-sd/images/silt-orangepi5-ultra-fileutils-final.img",
+  "bytes": 76546048,
+  "sha256": "acbcd2e083ba165dd9b942ece6bf0b51d1447a754156eba1f3de99a0823bce1f",
+  "gzip_sha256": "77ce8726afb001b0cddf1fa7eaadb0637624a169d0b0b36eb63e3888eeaa0827",
+  "kernel_sha256": "da846a7510c0f97ceedd87dc0829b0f429e60bcdc7cba78423ece6023af0035b",
+  "rootfs_sha256": "f48eddb94473ef96953fd5a7c8464fecbb0595933d3dc0b93aefa8def36999f0",
+  "root_start_sector": 133120,
+  "root_sectors": 16384,
+  "root_capacity_bytes": 8388608,
+  "scope": "FAT boot partition and bounded NevFS root; no SPI firmware; no automatic root growth"
+}

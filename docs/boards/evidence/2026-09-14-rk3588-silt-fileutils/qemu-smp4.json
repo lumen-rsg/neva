@@ -1,0 +1,32 @@
+{
+  "kernel_sha256": "353eaf6347bbd8bde745237674f041088f2099dedf9a4fda3b7d8ee54fe4e259",
+  "cpus": 4,
+  "passed": [
+    "uart-full-chunks",
+    "top-level-file",
+    "top-level-cleanup",
+    "mkdir-parents",
+    "multiple-files",
+    "relative-write",
+    "touch-preserves",
+    "copy",
+    "copy-same-file",
+    "enumeration",
+    "remove-directory-denied",
+    "nonempty-directory",
+    "sync",
+    "remove-file",
+    "missing-remove-status",
+    "touch-no-create",
+    "remove-directory",
+    "readonly-boundary",
+    "vi-create-save",
+    "vi-reopen-no-extra-newline",
+    "vi-terminal-restore",
+    "stale-file-handle",
+    "replacement-isolation",
+    "file-quota",
+    "quota-release",
+    "cleanup"
+  ]
+}

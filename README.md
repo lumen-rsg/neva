@@ -206,3 +206,8 @@ python3 tools/generate_readme_assets.py
 
 The generator writes the flat-color PNGs to `docs/assets/readme/`. It does not
 use gradients or remote assets.
+
+Silt SD images also include native file utilities and an ANSI vi-like editor,
+backed by a [bounded persistent writable tree](docs/architecture/silt-writable-tree.md).
+The [board evidence](docs/boards/evidence/2026-09-14-rk3588-silt-fileutils/verification.json)
+covers directory/file operations, editor saves, and persistence across reset.

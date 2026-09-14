@@ -192,10 +192,11 @@ def main():
         if idx + 1 < len(sys.argv):
             init_manifest_path = sys.argv[idx + 1]
 
+    journal_blocks = 80 if "--writable-tree" in sys.argv else NEVFS_JOURNAL_BLOCKS
     total_bytes = size_mb * 1024 * 1024
     total_blocks = total_bytes // NEVFS_BLOCK_SIZE
     gdt_blocks = 1
-    first_data_block = 2 + gdt_blocks + NEVFS_JOURNAL_BLOCKS
+    first_data_block = 2 + gdt_blocks + journal_blocks
     usable_blocks = total_blocks - first_data_block
     if usable_blocks <= 0:
         raise ValueError("image is too small for nevfs metadata and journal")
@@ -208,7 +209,7 @@ def main():
     # Block 2..2+gdt_blocks-1: GDT
     # Per group: block_bitmap, inode_bitmap, inode_table, data blocks
     gdt_blocks = (num_groups * 32 + NEVFS_BLOCK_SIZE - 1) // NEVFS_BLOCK_SIZE
-    first_data_block = 2 + gdt_blocks + NEVFS_JOURNAL_BLOCKS
+    first_data_block = 2 + gdt_blocks + journal_blocks
 
     # Per-group metadata sizes
     inode_table_blocks_per_group = (

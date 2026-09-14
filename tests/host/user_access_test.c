@@ -189,6 +189,13 @@ int main(void) {
     g_page_0[MMU_PAGE_SIZE - 1] = 'k';
     g_page_1[0] = '\0';
     char string[8];
+    // A terminator in the final destination byte is a valid exact fit.
+    char exact[3];
+    g_page_0[0] = 'a';
+    g_page_0[1] = 'b';
+    g_page_0[2] = 0;
+    failed += expect(copy_string_from_user(&as, exact, sizeof(exact), TEST_PAGE_0) == 2,
+                     "exact-fit string includes final terminator");
     failed += expect(copy_string_from_user(&as, string, sizeof(string), TEST_PAGE_1 - 2) == 2,
                      "cross-page string succeeds");
     failed += expect(string[0] == 'o' && string[1] == 'k' && string[2] == '\0',

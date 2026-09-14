@@ -92,7 +92,7 @@ int copy_string_from_user(AddressSpace* as, char* kernel_dst, size_t dst_size,
     kernel_dst[0] = '\0';
     if (!as || user_src > MMU_USER_VA_TOP) return -1;
     size_t readable = vm_user_accessible_prefix(
-        as, user_src, dst_size - 1, 0);
+        as, user_src, dst_size, 0);
     if (readable == 0
         || vm_user_range_prepare(as, user_src, readable, 0)
             != NEVA_STATUS_OK) {
