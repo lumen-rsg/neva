@@ -2,6 +2,13 @@
 
 ## Supported stage
 
+The new [`kernel-probe` profile](../architecture/rk3588-kernel-probe.md) has
+physically entered the production high-address kernel, allocator, GIC/timer and
+SMP scheduler. All eight CPUs passed protection/timer gates and ran the 16 kernel
+workers; allocation accounting was restored and UART remained responsive. This
+profile has no EL0 service graph or Silt session. `auto` continues to select the
+earlier diagnostic until that next service-boot boundary is implemented.
+
 A separate `boot_profile=high` now implements the accepted TTBR1 kernel layout,
 empty idle TTBR0, high stacks/vectors, mapped UART/GIC, and production PMM access
 through a sparse direct map. It has passed eight-CPU QEMU and physical Orange Pi
@@ -17,7 +24,7 @@ exact artifacts, verification and remaining scheduler/EL0 work.
 The [full QEMU kernel](../architecture/arm64-high-kernel.md) now uses high kernel
 addresses and private low process roots, removing the underlying address-clash
 assumption. Its scheduler and Silt checks are emulator evidence; this board still
-runs the separate diagnostic until full resource and memory-map binding is added.
+also supports the production EL1 kernel probe. Full EL0 device/service binding remains open.
 
 The `orangepi-5-ultra` platform currently builds Neva's **early diagnostic profile**:
 a bootable ARM64 Image, EL1 entry, polling UART, bounded DTB parsing,

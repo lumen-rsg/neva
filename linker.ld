@@ -9,7 +9,7 @@ PHDRS
 }
 SECTIONS
 {
-    __image_phys_base = 0x40000000;
+    __image_phys_base = DEFINED(__platform_phys_base) ? __platform_phys_base : 0x40000000;
     __image_virt_base = 0xffff800000000000;
     . = __image_phys_base;
     .boot : { KEEP(*(.text.boot)) } :boot
@@ -55,5 +55,6 @@ SECTIONS
     __end_phys = __end - __image_virt_base + __image_phys_base;
     __cpu_stacks_phys = __cpu_stacks_start - __image_virt_base + __image_phys_base;
     ASSERT(__end_phys <= __image_phys_base + 0x40000000, "Image exceeds bootstrap RAM view")
+    __kernel_image_size = __end_phys - __image_phys_base;
     secondary_entry = __secondary_phys - __image_phys_base + __image_virt_base;
 }

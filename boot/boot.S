@@ -2,6 +2,15 @@
 .section .text.boot, "ax"
 .global _start
 _start:
+    b .L_primary_entry
+    .long 0
+    .quad 0
+    .quad __kernel_image_size
+    .quad 8
+    .quad 0, 0, 0
+    .long 0x644d5241
+    .long 0
+.L_primary_entry:
     msr daifset, #15
     mov x19, x0                    // Firmware DTB PA, or zero for the QEMU helper
     mov x20, #0
@@ -72,8 +81,13 @@ __secondary_phys:
     add x1, x0, #0x1000
     orr x1, x1, #3
     str x1, [x0]                  // Low PGD -> temporary identity PUD
-    ldr x2, =0x40000705            // Normal WB, AF, SH=inner, 1 GiB block
-    str x2, [x0, #0x1008]         // Identity PA 0x40000000 for physical transition
+    ldr x2, =__image_phys_base
+    lsr x3, x2, #30
+    lsl x2, x3, #30
+    ldr x4, =0x705
+    orr x2, x2, x4
+    add x4, x0, #0x1000
+    str x2, [x4, x3, lsl #3]         // Identity PA 0x40000000 for physical transition
     add x1, x0, #0x3000
     orr x1, x1, #3
     str x1, [x0, #0x2000]         // High PGD[0] -> RAM direct view
@@ -83,17 +97,33 @@ __secondary_phys:
     add x1, x0, #0x5000
     orr x1, x1, #3
     str x1, [x0, #0x2900]         // High PGD[288] -> device view
-    ldr x2, =0x0060000040000705
-    str x2, [x0, #0x3008]         // Direct RAM is PXN/UXN
+    ldr x2, =0x0060000000000705
+    add x1, x0, #0x3000
+    mov x3, #32
+    mov x4, #0x40000000
+.L_direct_blocks:
+    str x2, [x1], #8
+    add x2, x2, x4
+    subs x3, x3, #1
+    b.ne .L_direct_blocks          // Bounded 32 GiB temporary RAM view; final map is sparse
     add x1, x0, #0x6000
     orr x1, x1, #3
     str x1, [x0, #0x4000]         // Image PUD -> 2 MiB leaves
     ldr x2, =0x0060000000000401
-    str x2, [x0, #0x5000]         // Device-nGnRnE, PXN/UXN, low 1 GiB resources
+    add x1, x0, #0x5000
+    mov x3, #4
+    mov x4, #0x40000000
+.L_device_blocks:
+    str x2, [x1], #8
+    add x2, x2, x4
+    subs x3, x3, #1
+    b.ne .L_device_blocks          // Device view covers the board's low 4 GiB MMIO
     add x1, x0, #0x6000
-    ldr x2, =0x0040000040000705     // Temporary Image, UXN; final tables enforce W^X
+    ldr x2, =__image_phys_base
+    ldr x3, =0x0040000000000705
+    orr x2, x2, x3                // Temporary Image, UXN; final tables enforce W^X
     ldr x3, =__end_phys
-    ldr x4, =0x40000000
+    ldr x4, =__image_phys_base
 .L_image_blocks:
     str x2, [x1], #8
     add x2, x2, #0x200000

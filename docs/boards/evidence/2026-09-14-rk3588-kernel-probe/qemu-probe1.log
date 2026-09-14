@@ -1,0 +1,54 @@
+[0.001 cpu=0] [ INF ] booting neva microkernel...
+[0.002 cpu=0] [ INF ] free-list allocator ready..
+[0.004 cpu=0] [ INF ] DTB: RAM size=134217728
+[0.004 cpu=0] [ INF ] DTB: virtio count=32
+[0.004 cpu=0] [ INF ] DTB: cpu_count=1
+[0.004 cpu=0] [ INF ] DTB: psci_conduit=1
+[0.005 cpu=0] [ INF ] smp: cpu count=1
+[0.005 cpu=0] [ INF ] DTB: RAM size=134217728
+[0.005 cpu=0] [ INF ] DTB: virtio count=32
+[0.005 cpu=0] [ INF ] DTB: cpu_count=1
+[0.005 cpu=0] [ INF ] DTB: psci_conduit=1
+[0.010 cpu=0] [ INF ] PMM: Buddy allocator online.
+[0.010 cpu=0] [ INF ]   Total pages: 32768
+[0.010 cpu=0] [ INF ]   Free pages:  31760
+[0.010 cpu=0] [ INF ] KERNEL_PROBE: RAM banks=1
+[0.010 cpu=0] [ INF ] KERNEL_PROBE: free pages=31760
+[0.030 cpu=0] [ WRN ] MMU: PAN unavailable on this CPU.
+[0.031 cpu=0] [ INF ] MMU: Enabled (shared high TTBR1, empty TTBR0, caches on).
+[0.031 cpu=0] [ INF ] MMU_HIGH_LAYOUT: cpu verified 0
+[0.031 cpu=0] [ INF ] kmalloc: dynamic heap bytes=1048576
+[0.032 cpu=0] [ INF ] GICv3 initialized.
+[0.032 cpu=0] [ INF ] generic timer initialized.
+[0.032 cpu=0] [ INF ] KERNEL_PROBE: production MMU/PMM/GIC/timer ready; no EL0 services
+[0.035 cpu=0] [ INF ] timer: cpu verified 0
+[0.036 cpu=0] [ INF ] smp: single cpu.
+[0.036 cpu=0] [ INF ] smp: online cpus=1
+[0.554 cpu=0] [ INF ] KERNEL_PROBE: worker rounds=15561
+[0.555 cpu=0] [ INF ] KERNEL_PROBE: worker rounds=16757
+[0.555 cpu=0] [ INF ] KERNEL_PROBE: worker rounds=16802
+[0.555 cpu=0] [ INF ] KERNEL_PROBE: worker rounds=16279
+[0.555 cpu=0] [ INF ] KERNEL_PROBE: worker rounds=16439
+[0.555 cpu=0] [ INF ] KERNEL_PROBE: worker rounds=16230
+[0.555 cpu=0] [ INF ] KERNEL_PROBE: worker rounds=16792
+[0.555 cpu=0] [ INF ] KERNEL_PROBE: worker rounds=16499
+[0.555 cpu=0] [ INF ] KERNEL_PROBE: worker rounds=16154
+[0.555 cpu=0] [ INF ] KERNEL_PROBE: worker rounds=16680
+[0.555 cpu=0] [ INF ] KERNEL_PROBE: worker rounds=16529
+[0.555 cpu=0] [ INF ] KERNEL_PROBE: worker rounds=15757
+[0.555 cpu=0] [ INF ] KERNEL_PROBE: worker rounds=15974
+[0.555 cpu=0] [ INF ] KERNEL_PROBE: worker rounds=16023
+[0.555 cpu=0] [ INF ] KERNEL_PROBE: worker rounds=16161
+[0.555 cpu=0] [ INF ] KERNEL_PROBE: worker rounds=16445
+[0.571 cpu=0] [ INF ] KERNEL_PROBE: workers completed=16
+[0.571 cpu=0] [ INF ] KERNEL_PROBE: execution CPU mask=1
+[0.571 cpu=0] [ INF ] KERNEL_PROBE: free pages=31427
+[0.571 cpu=0] [ INF ] KERNEL_PROBE: timer CPU=0
+[0.571 cpu=0] [ INF ] KERNEL_PROBE: timer IRQs=529
+[0.571 cpu=0] [ INF ] KERNEL_PROBE_READY: scheduler/PMM on all CPUs; h=status
+[0.571 cpu=0] [ INF ] KERNEL_PROBE: workers completed=16
+[0.571 cpu=0] [ INF ] KERNEL_PROBE: execution CPU mask=1
+[0.571 cpu=0] [ INF ] KERNEL_PROBE: free pages=31427
+[0.571 cpu=0] [ INF ] KERNEL_PROBE: timer CPU=0
+[0.571 cpu=0] [ INF ] KERNEL_PROBE: timer IRQs=529
+[0.572 cpu=0] [ INF ] KERNEL_PROBE_ALIVE

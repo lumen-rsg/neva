@@ -55,8 +55,14 @@ if boot_profile == 'auto'
     boot_profile = get_option('platform') == 'qemu-virt' ? 'kernel' : 'diagnostic'
 endif
 if get_option('platform') != 'qemu-virt' and boot_profile == 'kernel'
-    error('RK3588 supports boot_profile=diagnostic or high; see docs/boards/orangepi-5-ultra.md')
+    error('RK3588 supports boot_profile=diagnostic, high or kernel-probe; see docs/boards/orangepi-5-ultra.md')
 endif
+kernel_platform_c_args = ['-DNEVA_KERNEL_PROBE=' + (boot_profile == 'kernel-probe' ? '1' : '0')]
+if get_option('platform') == 'orangepi-5-ultra'
+    kernel_platform_c_args += ['-DNEVA_BOARD_RK3588', '-mstrict-align']
+    kernel_link_args += ['-Wl,--defsym=__platform_phys_base=0x02000000']
+endif
+kernel_c_args += kernel_platform_c_args
 if boot_profile == 'high'
     subdir('platforms/high')
     subdir_done()
@@ -75,6 +81,9 @@ kernel_sources = files(
     'boot/boot.S',
     'boot/vectors.S',
     'core/kmain.c',
+    'core/kernel_probe.c',
+    'core/boot_pmm.c',
+    'adapters/kernel_platform.c',
     'core/boot_bundle_format.c',
     'core/boot_bundle.c',
     'services/initd/src/manifest.c',
@@ -138,6 +147,10 @@ kernel_sources = files(
     'core/panic.c',
     'core/shm.c',
 )
+
+if get_option('platform') == 'orangepi-5-ultra'
+    kernel_sources += files('adapters/early_dw_apb_uart.c')
+endif
 
 subdir('apps')
 subdir('services/initd')
@@ -224,13 +237,19 @@ kernel = executable(
     install: false,
 )
 
+if boot_profile == 'kernel-probe'
+    kernel_objcopy = find_program('aarch64-none-elf-objcopy')
+    kernel_image = custom_target('kernel-probe-image', input: kernel, output: 'neva-Image',
+        command: [kernel_objcopy, '-O', 'binary', '@INPUT@', '@OUTPUT@'], build_by_default: true)
+endif
+
 debug_kernel = executable(
     'neva-debug',
     kernel_sources,
     name_prefix: '',
     name_suffix: 'elf',
     include_directories: kernel_include_dirs,
-    c_args: kernel_base_c_args + ['-DLOG_LEVEL=0'],
+    c_args: kernel_base_c_args + kernel_platform_c_args + ['-DLOG_LEVEL=0'],
     link_args: kernel_link_args,
     link_depends: files('linker.ld'),
     build_by_default: false,
@@ -339,7 +358,8 @@ subdir('tests/host')
 test(
     'kernel-layout',
     python,
-    args: [files('tools/check_kernel_layout.py'), kernel],
+    args: [files('tools/check_kernel_layout.py'), kernel, '--physical-base',
+           get_option('platform') == 'qemu-virt' ? '0x40000000' : '0x02000000'],
     depends: kernel,
     suite: 'host',
 )

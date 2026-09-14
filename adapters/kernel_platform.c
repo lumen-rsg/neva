@@ -1,0 +1,113 @@
+#include "kernel_platform.h"
+#include "kernel_address.h"
+#include "physical_access.h"
+#include "early_console.h"
+#include "boot_pmm.h"
+#include "pmm.h"
+
+extern IConsole* pl011_uart_init(void);
+extern int pl011_uart_enable_rx_irq(void);
+extern char __image_phys_base[], __end[], __cpu_stack_slots_start[];
+
+static const KernelPlatform g_platform = {
+#ifdef NEVA_BOARD_RK3588
+    .uart = 0xfeb50000, .gicd = 0xfe600000, .gicr = 0xfe680000,
+    .gicd_size = 0x10000, .gicr_size = 0x100000, .rk3588 = 1,
+#else
+    .uart = 0x09000000, .gicd = 0x08000000, .gicr = 0x080a0000,
+    .gicd_size = 0x10000, .gicr_size = 0x100000, .rk3588 = 0,
+#endif
+};
+const KernelPlatform* kernel_platform(void) { return &g_platform; }
+
+#ifdef NEVA_BOARD_RK3588
+static void uart_putc(IConsole* console, char value) {
+    (void)console;
+    if (value == '\n') (void)early_console_putc('\r');
+    (void)early_console_putc(value);
+}
+static void uart_print(IConsole* console, const char* text) {
+    while (*text) uart_putc(console, *text++);
+}
+static char uart_getc(IConsole* console) {
+    (void)console;
+    int value = early_console_getc();
+    return value < 0 ? 0 : (char)value;
+}
+static const IConsoleVTable g_uart_vtable = {
+    .putc = uart_putc, .print = uart_print, .getc = uart_getc,
+};
+static IConsole g_uart;
+#endif
+
+IConsole* kernel_console_init(void) {
+#ifdef NEVA_BOARD_RK3588
+    early_console_set_base((uintptr_t)mmio_to_kernel(g_platform.uart));
+    early_console_init();
+    object_init_typed(&g_uart.base, &g_uart_vtable.base_vtable, NEVA_OBJECT_CONSOLE);
+    return &g_uart;
+#else
+    return pl011_uart_init();
+#endif
+}
+int kernel_console_enable_rx_irq(void) {
+#ifdef NEVA_BOARD_RK3588
+    return 0; // The explicit kernel-probe profile polls the firmware-owned UART.
+#else
+    return pl011_uart_enable_rx_irq();
+#endif
+}
+void kernel_console_emergency_putc(char value) {
+#ifdef NEVA_BOARD_RK3588
+    if (value == '\n') (void)early_console_putc('\r');
+    (void)early_console_putc(value);
+#else
+    uintptr_t uart = (uintptr_t)mmio_to_kernel(g_platform.uart);
+    while (*(volatile uint32_t*)(uart + 0x18) & (1U << 5)) {}
+    *(volatile uint32_t*)uart = (uint8_t)value;
+#endif
+}
+
+int kernel_boot_memory(uintptr_t dtb, DtbInfo* info, BootMemoryMap* map) {
+    if (!dtb || !info || dtb_parse_memory(dtb, info->dtb_size, info, map) < 0
+        || !pmm_metadata_size(map)) return -1;
+    uintptr_t image = kernel_image_to_physical((void*)KERNEL_IMAGE_BASE);
+    uintptr_t end = kernel_image_to_physical(__end);
+    for (size_t i = 0; i < map->bank_count; i++) {
+        if (map->banks[i].base + map->banks[i].size > (32UL << 30)) return -1;
+    }
+    if (boot_memory_reserve(map, image, end - image) < 0
+        || boot_memory_reserve(map, kernel_to_physical((void*)dtb), info->dtb_size) < 0) return -1;
+    size_t bytes = pmm_metadata_size(map);
+    if (!bytes) return -1;
+    for (size_t bank = 0; bank < map->bank_count; bank++) {
+        uintptr_t candidate = (map->banks[bank].base + 4095) & ~4095UL;
+        uintptr_t limit = map->banks[bank].base + map->banks[bank].size;
+        while (candidate < limit && bytes <= limit - candidate) {
+            uintptr_t next = candidate;
+            for (size_t i = 0; i < map->reserved_count; i++) {
+                BootRamRange r = map->reserved[i];
+                if (candidate < r.base + r.size && candidate + bytes > r.base) {
+                    uintptr_t after = (r.base + r.size + 4095) & ~4095UL;
+                    if (after > next) next = after;
+                }
+            }
+            if (next == candidate)
+                return pmm_init_mapped(map, candidate, physical_to_kernel(candidate), bytes);
+            candidate = next;
+        }
+    }
+    return -1;
+}
+
+void kernel_boot_publish(void) {
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    size_t line = 4UL << ((ctr >> 16) & 15U);
+    for (uintptr_t p = KERNEL_IMAGE_BASE; p < (uintptr_t)__end; p += line) {
+        if (p >= (uintptr_t)__cpu_stack_slots_start
+            && (p - (uintptr_t)__cpu_stack_slots_start) % CPU_BOOT_STACK_STRIDE < 4096) continue;
+        __asm__ volatile("dc cvac, %0" : : "r"(p) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}

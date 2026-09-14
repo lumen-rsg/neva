@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <sys/mman.h>
 #include "spinlock.h"
+#include "kernel_platform.h"
 
 #if defined(__aarch64__)
 #ifndef GIC_TEST_SOURCE
@@ -68,3 +69,8 @@ int main(void) {
 #else
 int main(void) { puts("GIC distributor native MMIO test requires AArch64"); return 77; }
 #endif
+
+const KernelPlatform* kernel_platform(void) {
+    static const KernelPlatform platform = {.gicd = 0x08000000, .gicr = 0x080a0000, .gicr_size = 0x100000};
+    return &platform;
+}

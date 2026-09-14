@@ -9,6 +9,7 @@
 #include "mmu.h"
 #include "physical_access.h"
 #include "kernel_address.h"
+#include "kernel_platform.h"
 #include "fault_access.h"
 #include "asid.h"
 #include "address_space_arch.h"
@@ -1056,6 +1057,11 @@ static void map_kernel_range(uintptr_t va, uintptr_t pa, size_t bytes, uint64_t 
 }
 
 void mmu_init(uintptr_t ram_base, size_t ram_size) {
+    BootMemoryMap memory = {.banks = {{ram_base, ram_size}}, .bank_count = 1};
+    mmu_init_boot_map(&memory);
+}
+
+void mmu_init_boot_map(const BootMemoryMap* memory) {
     asid_pool_init(&kernel_as);
     vm_area_pool_init();
     kernel_as.pgd = alloc_table();
@@ -1071,22 +1077,37 @@ void mmu_init(uintptr_t ram_base, size_t ram_size) {
     uintptr_t physical_end = kernel_image_to_physical(__end);
     uintptr_t physical_text_end = kernel_image_to_physical(__text_end);
     uintptr_t physical_ro_end = kernel_image_to_physical(__rodata_end);
-    if (physical_end > ram_base + ram_size) panic_now("image-outside-ram");
-    for (uintptr_t pa = ram_base; pa < ram_base + ram_size; pa += MMU_PAGE_SIZE) {
-        // All Image bytes before writable data, including startup tables, have
-        // read-only/XN direct aliases. Firmware holes are not admitted here.
-        uint64_t flags = pa < physical_ro_end ? PTE_KERNEL_RO : PTE_KERNEL_RW;
-        map_kernel_range(KERNEL_DIRECT_BASE + pa, pa, MMU_PAGE_SIZE, flags);
+    uintptr_t image = kernel_image_to_physical((void*)KERNEL_IMAGE_BASE);
+    int contained = 0;
+    for (size_t bank = 0; bank < memory->bank_count; bank++) {
+        uintptr_t begin = memory->banks[bank].base;
+        uintptr_t limit = begin + memory->banks[bank].size;
+        if (image >= begin && physical_end <= limit) contained = 1;
+        for (uintptr_t pa = (begin + 4095) & ~4095UL; pa <= limit && limit - pa >= 4096; pa += 4096) {
+            int reserved = 0;
+            if (pa < image || pa >= physical_end) {
+                for (size_t i = 0; i < memory->reserved_count; i++) {
+                    BootRamRange r = memory->reserved[i];
+                    if (pa < r.base + r.size && pa + 4096 > r.base) { reserved = 1; break; }
+                }
+            }
+            if (reserved) continue;
+            uint64_t flags = pa >= image && pa < physical_ro_end ? PTE_KERNEL_RO : PTE_KERNEL_RW;
+            map_kernel_range(KERNEL_DIRECT_BASE + pa, pa, MMU_PAGE_SIZE, flags);
+        }
     }
-    map_kernel_range(KERNEL_IMAGE_BASE, ram_base, text - KERNEL_IMAGE_BASE, PTE_KERNEL_RO);
+    if (!contained) panic_now("image-outside-ram");
+    map_kernel_range(KERNEL_IMAGE_BASE, image, text - KERNEL_IMAGE_BASE, PTE_KERNEL_RO);
     map_kernel_range(text, kernel_image_to_physical(__text_start), text_end - text, PTE_KERNEL_RX);
     map_kernel_range(text_end, physical_text_end, ro_end - text_end, PTE_KERNEL_RO);
     map_kernel_range(ro_end, physical_ro_end, end - ro_end, PTE_KERNEL_RW);
 
-    map_kernel_range(KERNEL_MMIO_BASE + 0x09000000, 0x09000000, 0x1000, PTE_DEVICE);
-    map_kernel_range(KERNEL_MMIO_BASE + 0x08000000, 0x08000000, 0x10000, PTE_DEVICE);
-    map_kernel_range(KERNEL_MMIO_BASE + 0x080a0000, 0x080a0000, 0x100000, PTE_DEVICE);
-    map_kernel_range(KERNEL_MMIO_BASE + 0x0a000000, 0x0a000000, 0x4000, PTE_DEVICE);
+    const KernelPlatform* platform = kernel_platform();
+    map_kernel_range(KERNEL_MMIO_BASE + platform->uart, platform->uart, 0x1000, PTE_DEVICE);
+    map_kernel_range(KERNEL_MMIO_BASE + platform->gicd, platform->gicd, platform->gicd_size, PTE_DEVICE);
+    map_kernel_range(KERNEL_MMIO_BASE + platform->gicr, platform->gicr, platform->gicr_size, PTE_DEVICE);
+    if (!platform->rk3588)
+        map_kernel_range(KERNEL_MMIO_BASE + 0x0a000000, 0x0a000000, 0x4000, PTE_DEVICE);
     if (vm_quota_system_init(pmm_total_count(), pmm_free_count()) != NEVA_STATUS_OK)
         panic_now("vm-system-reserve");
     mmu_enable(&kernel_as);
@@ -1101,8 +1122,8 @@ int mmu_verify_kernel_layout(void) {
         || stack < KERNEL_IMAGE_BASE || vectors < KERNEL_IMAGE_BASE || !(sctlr & (1UL << 19))
         || !table_is_empty(kernel_as.pgd)) return -1;
     uint8_t value;
-    if (fault_access_load_u8((const uint8_t*)0x40000000UL, &value) != -1
-        || fault_access_load_u8((const uint8_t*)0x09000000UL, &value) != -1) return -1;
+    if (fault_access_load_u8((const uint8_t*)kernel_image_to_physical((void*)KERNEL_IMAGE_BASE), &value) != -1
+        || fault_access_load_u8((const uint8_t*)kernel_platform()->uart, &value) != -1) return -1;
     extern char __text_start[], __text_end[], __cpu_stack_slots_start[];
     uintptr_t guard = (uintptr_t)__cpu_stack_slots_start + cpulocal_get()->cpu_id * CPU_BOOT_STACK_STRIDE;
     if (fault_access_load_u8((const uint8_t*)guard, &value) != -1

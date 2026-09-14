@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include "neva_abi.h"
 #include "vm.h"
+#include "boot_memory.h"
 
 // ============================================================================
 // Page Table Constants
@@ -140,6 +141,7 @@ typedef struct AddressSpace {
 // Initialize shared high kernel mappings and an empty idle TTBR0.
 // ram_base/ram_size: the physical RAM range admitted to the direct map.
 void mmu_init(uintptr_t ram_base, size_t ram_size);
+void mmu_init_boot_map(const BootMemoryMap* memory);
 
 // Create a new empty address space with a PGD and a lifetime-owned 8-bit ASID.
 // NULL also reports exhaustion of the 255 user tags; live tags are never stolen.

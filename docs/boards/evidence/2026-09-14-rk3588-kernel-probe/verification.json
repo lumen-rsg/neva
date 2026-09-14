@@ -1,0 +1,219 @@
+{
+  "recorded_at_utc": "2026-09-14T12:40:57.132685+00:00",
+  "source_base_commit": "ea9d6a7dc8f755f6d6f9a5d7a4e686d34ce05195",
+  "scope": "Physical RK3588 production EL1 kernel probe: high MMU, reserved multi-bank PMM, GIC/timer, scheduler and polling UART",
+  "source_sha256": {
+    "adapters/arm64_gicv3.c": "b5760e8d9a80596983221aef873eddaf46f02d8d1b9be324c0d9f9956ac4bdde",
+    "adapters/arm64_kernel_address.c": "8a459493d2e14086212a7e369ec78f0af049b68621e4adf00201a2527848f243",
+    "boot/boot.S": "a0733425d70d00110a32c931563329e4414ef9c8b58985dcd8cf630b96bed479",
+    "core/kmain.c": "5391c5b3cba844aec6f08e770c0306b8762cdee3b388a64bd65fd8b7bacb8185",
+    "core/mmu.c": "be628381636b65eb93f9f1a0678412cdcd3c7e7e12a4d85291be9109eeacdfda",
+    "core/panic.c": "725b9210ed4737f94a68efe067ed4e866ec16d0349faba0b3c273f986e71e0d8",
+    "linker.ld": "373adc421152848183da1a445c6643bf7d75810fc9c6839d0931a5a3a6f3463e",
+    "meson.build": "859bbdc7fd2f3fd57da4d3b18879292195c1472e1553eac082cd70a7d07a28e0",
+    "meson.options": "68dcbf72fc40356b0e82d98487baf53afd7509573b7d16e002bbf0390851ff4b",
+    "ports/gic.h": "aec099bc949d4bf1f812af1b32c1320df2b54c3e11c461dcc082d87526e97f04",
+    "ports/mmu.h": "2734e04a5c3acf0c99bbca338497ce83ee98e92c7755e74ef0c06edb4a6d76e2",
+    "tests/host/gic_distributor_test.c": "75556a5ec19128595decc4e7efec07f0f2f50ba4a2e3e8ecfbf9b668e4bacf20",
+    "tools/check_kernel_layout.py": "252f03c094fee0fa4d550e4588ec0a4dff004994d38f5b6c075c63d8664eb427",
+    "tools/menuconfig.py": "0b1095de1cac70f3fa9b818a34638bf7b3fb6a40a22a64461bf213a5560cd766",
+    "adapters/kernel_platform.c": "4706d5460f6ba8c6474a666f7b371e807b0fcea2bc712e4bf68c4ffce37d5caf",
+    "core/kernel_probe.c": "3e3a568ec29f91b8c66943fae763e201d1463309829e6b620cb1fadf85d8ed57",
+    "ports/kernel_platform.h": "bd6fa030eed40e0c7d8a07d0be030b3a82ef5ebdf706e844e25acb4bef6479e1",
+    "tools/test_kernel_probe.py": "76aa6875cddfbe5da44c37170c20b0f45cac73bfd92802b29753958412d5913c",
+    "tools/test_kernel_serial.py": "1d5dba04f4236c68bf8702100a7fe220d9a0005fde4c48c570ae872e5cd93ebc"
+  },
+  "board": {
+    "model": "Orange Pi 5 Ultra",
+    "soc": "RK3588",
+    "nominal_ram_gib": 16,
+    "uart": "/dev/ttyUSB0",
+    "baud": 1500000
+  },
+  "physical_result": {
+    "sha256": "ec28dc03e251ca01120ddd7d5708db360a7c47e88f454f5cf79a49c759a0bd60",
+    "crc32": "64b114d8",
+    "board_crc_matched": true,
+    "bytes": 1257592,
+    "reserved_bytes": 2756608,
+    "cpus": 8,
+    "kernel_workers": 16,
+    "scope": "production EL1 kernel MMU/PMM/GIC/timer/scheduler and polled UART; no EL0 services",
+    "image": "/home/cv2/CLionProjects/neva-microkernel/build-rk3588-kernel/hardware-second/neva-Image"
+  },
+  "qualified_directory": "build-rk3588-kernel/qualified/ec28dc03e251ca01120ddd7d5708db360a7c47e88f454f5cf79a49c759a0bd60",
+  "artifacts": {
+    "neva-Image": {
+      "sha256": "ec28dc03e251ca01120ddd7d5708db360a7c47e88f454f5cf79a49c759a0bd60",
+      "bytes": 1257592
+    },
+    "neva.elf": {
+      "sha256": "e2dfb1e08f81d3ec44354c3713ae9c2aea08e8497b5ee14e82f02bd65ad44cc5",
+      "bytes": 2073600
+    }
+  },
+  "physical_load": "0x02000000",
+  "high_text": "0xffff800000010000",
+  "dtb": {
+    "loader_copy": "0x12000000",
+    "uboot_relocated_address": "0xecb8b000",
+    "actual_incoming_blob_reserved": true
+  },
+  "pmm": {
+    "banks": 4,
+    "free_pages_after_metadata": 4182832,
+    "free_pages_after_final_tables_heap_and_workers": 4174357,
+    "free_pages_after_test_and_health": 4174357,
+    "worker_rounds": [
+      6583,
+      9373,
+      6424,
+      5833,
+      4871,
+      4675,
+      6507,
+      5872,
+      4558,
+      6359,
+      12381,
+      4179,
+      6236,
+      4549,
+      9214,
+      4857
+    ],
+    "total_rounds": 102471,
+    "checks": "first and last 64-bit words of each allocated 4 KiB page; exact free-count restoration",
+    "whole_ram_exhaustion": false,
+    "full_byte_dram_patterns": false
+  },
+  "scheduler": {
+    "workers": 16,
+    "privilege": "EL1h",
+    "cpu_execution_mask": "0xff",
+    "cpu_count": 8,
+    "load_duration_ms_per_worker": 500,
+    "timer_preempted": true,
+    "el0_services_started": false
+  },
+  "health": {
+    "timer_irqs": [
+      126081,
+      126070,
+      126068,
+      126068,
+      126078,
+      126076,
+      126071,
+      126084
+    ],
+    "uart_status_passed": true,
+    "free_pages_stable": true,
+    "seconds_after_initial_ready": 125
+  },
+  "host_tests": {
+    "qemu": 38,
+    "board": 38,
+    "failed": 0
+  },
+  "qemu_probe": [
+    "1 CPU EL1 128M",
+    "8 CPUs EL1 128M, twice consecutively",
+    "8 CPUs EL2 4G"
+  ],
+  "qemu_full_kernel": {
+    "smp1": 95,
+    "smp8_consecutive": [
+      109,
+      109
+    ],
+    "failed": 0
+  },
+  "qemu_artifacts": {
+    "probe_elf": "a8c87dfb282efdf950cc4373f74995fe7aca5fe0893c5946e93abaea49d49386",
+    "full_kernel_elf": "d28a2cde6fc3ec7307d08975e2ff572126459169c845517f1b5f6059770938d2"
+  },
+  "transfer": {
+    "first_attempt": "120-second timeout before boot; cancelled to U-Boot with CAN/Ctrl-C",
+    "second_attempt": "complete, CRC matched before booti",
+    "effective_bytes_per_second": 7570,
+    "timeout_seconds": 240,
+    "protocol_log": "build-rk3588-kernel/qualified/ec28dc03e251ca01120ddd7d5708db360a7c47e88f454f5cf79a49c759a0bd60/ymodem.log",
+    "protocol_log_sha256": "4df68819e9b9ab16a6a51557641f705b85f4aa36a60e9000256616d11bcde4fc",
+    "storage_written": false,
+    "firmware_environment_saved": false
+  },
+  "commands": [
+    "python3 tools/menuconfig.py --non-interactive --platform orangepi-5-ultra --profile kernel-probe",
+    "meson compile -C build-rk3588-kernel",
+    "meson test -C build-rk3588-kernel --print-errorlogs",
+    "build-rk3588/host-tools/bin/python tools/test_kernel_serial.py build-rk3588-kernel/neva-Image --output build-rk3588-kernel/hardware-second",
+    "python3 tools/test_kernel_probe.py build-qemu-kernel-probe --smp 1 --output build-qemu-kernel-probe/probe1.log",
+    "python3 tools/test_kernel_probe.py build-qemu-kernel-probe --smp 8 --output build-qemu-kernel-probe/probe8-final.log",
+    "python3 tools/test_kernel_probe.py build-qemu-kernel-probe --smp 8 --output build-qemu-kernel-probe/probe8-repeat.log",
+    "python3 tools/test_kernel_probe.py build-qemu-kernel-probe --smp 8 --el2 --memory 4G --output build-qemu-kernel-probe/probe8-el2-4g.log",
+    "python3 tools/test_runner.py build-meson --skip-build --smp=1",
+    "python3 tools/test_runner.py build-meson --skip-build --smp=8 (twice consecutively)"
+  ],
+  "remaining": [
+    "minimal board-specific BootBundle and EL0 session",
+    "interrupt-driven console authority",
+    "typed board device/resource delegation",
+    "physical process VM and service lifecycle tests",
+    "storage and Silt/Dash/coreutils boot"
+  ],
+  "logs": {
+    "hardware.log": {
+      "sha256": "46a619b807b734dc51de8169161dd6ece2f8fd52b04a662598e9155cead0ae2e",
+      "bytes": 6140
+    },
+    "health.log": {
+      "sha256": "3901f92e5b44ce2913335b056192b58e857f921e02aadfa48a4602d2980c6380",
+      "bytes": 1108
+    },
+    "host-board.log": {
+      "sha256": "d7ecbc0e27c4ec3c6616577a90de5c471ef9f17fd5a1e2ad095eceee1257b483",
+      "bytes": 3344
+    },
+    "host-qemu.log": {
+      "sha256": "3d4e7fbee6515bb7f65e7b92b5783bcb19859013ad51c66048f99c8782cbc9c3",
+      "bytes": 3328
+    },
+    "qemu-probe1.log": {
+      "sha256": "538e07535817eb1e7f2b00433b7ed78d396de91c327d13cf14a90fc5e66d24eb",
+      "bytes": 2814
+    },
+    "qemu-probe8a.log": {
+      "sha256": "e6f791a4f90e0ee0019a5b74c5ba150506badca93d9266f6e75f921fe2de1edd",
+      "bytes": 5140
+    },
+    "qemu-probe8b.log": {
+      "sha256": "d0aa353a26cef4c622961b5b1b2b39483a5b7a0e8ff2616748605ef0ea58f2c1",
+      "bytes": 5142
+    },
+    "qemu-probe8-el2-4g.log": {
+      "sha256": "bacf83727921e765401c040af94d5025f67200210fe7fdf9e9eb600496685832",
+      "bytes": 5142
+    },
+    "qemu-kernel1.log": {
+      "sha256": "910676dba709d0e0afe94d5d7d0f92c5c301ffd23169e53e4c784b63d4854c68",
+      "bytes": 5489
+    },
+    "qemu-kernel8a.log": {
+      "sha256": "6c94863ec3b9f125df47da22b73ead3da7f8d46b884fcc724cff18f4f3a7ecc1",
+      "bytes": 6156
+    },
+    "qemu-kernel8b.log": {
+      "sha256": "53f5956d5218ad7c6515ba318ffc4bf4a2b24bc848fa7e675b1218640f2b2e4b",
+      "bytes": 6159
+    },
+    "transfer-timeout.log": {
+      "sha256": "fff34c6221df9c7c1e1c259aa24e9ba0d824f5b5d725e4d0f41bb2d137922de2",
+      "bytes": 95
+    },
+    "transfer-recovery.log": {
+      "sha256": "d1ad3c360275c01efb24998df4804ac772d46a9e11a5b2d8e21ac2d14a5dd1f9",
+      "bytes": 58
+    }
+  }
+}

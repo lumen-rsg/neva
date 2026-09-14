@@ -3,14 +3,14 @@ option(
     type: 'combo',
     choices: ['qemu-virt', 'orangepi-5-ultra'],
     value: 'qemu-virt',
-    description: 'Board target (Orange Pi 5 Ultra: RK3588 diagnostic bring-up)',
+    description: 'Board target (Orange Pi 5 Ultra: RK3588 bring-up)',
 )
 option(
     'boot_profile',
     type: 'combo',
-    choices: ['auto', 'kernel', 'diagnostic', 'high'],
+    choices: ['auto', 'kernel', 'diagnostic', 'high', 'kernel-probe'],
     value: 'auto',
-    description: 'auto selects the full QEMU kernel or the RK3588 UART diagnostic',
+    description: 'auto selects full QEMU or RK3588 diagnostic; kernel-probe tests the production EL1 scheduler',
 )
 option(
     'kernel_log_level',

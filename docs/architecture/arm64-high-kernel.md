@@ -100,6 +100,12 @@ build directories and Image format.
 
 ## Next board boundary
 
+The [RK3588 kernel probe](rk3588-kernel-probe.md) now physically qualifies the
+production EL1 MMU/PMM/GIC/timer/scheduler and UART path using the reserved
+multi-bank map. This document's evidence remains the earlier QEMU checkpoint.
+Full board EL0 and service qualification remains open.
+
+
 Bind the full RK3588 reserved multi-bank map, chosen UART, GIC redistributors,
 PSCI and typed device catalog. Supply a board ARM64 Image/footprint and qualify
 its cache handoff, scheduler and minimal RAM-backed service session through UART.

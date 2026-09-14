@@ -1,4 +1,5 @@
 #include "kernel_address.h"
+#include "kernel_platform.h"
 //
 // Created by cv2 on 21.04.2026.
 //
@@ -13,8 +14,8 @@
 #include <stdint.h>
 
 // QEMU virt GICv3 memory map
-#define GICD_BASE       ((uintptr_t)mmio_to_kernel(0x08000000UL))
-#define GICR_BASE       ((uintptr_t)mmio_to_kernel(0x080A0000UL))
+#define GICD_BASE       ((uintptr_t)mmio_to_kernel(kernel_platform()->gicd))
+#define GICR_BASE       ((uintptr_t)mmio_to_kernel(kernel_platform()->gicr))
 
 // Each CPU's redistributor occupies two 64KB frames (RD + SGI)
 #define GICR_STRIDE     0x20000UL
@@ -43,22 +44,42 @@ static uintptr_t gicr_find_current(void) {
     uint32_t affinity = (uint32_t)(mpidr & 0xFFFFFFU)
         | (uint32_t)((mpidr >> 8) & 0xFF000000U);
 
-    for (uint32_t frame = 0; frame < DTB_MAX_CPUS; frame++) {
-        uintptr_t base = GICR_BASE + (uintptr_t)frame * GICR_STRIDE;
+    for (size_t offset = 0; offset + GICR_STRIDE <= kernel_platform()->gicr_size;) {
+        uintptr_t base = GICR_BASE + offset;
         uint64_t typer = *(volatile uint64_t*)(base + 0x0008);
         if ((uint32_t)(typer >> 32) == affinity) return base;
         if ((typer & (1ULL << 4)) != 0) break;
+        offset += (typer & (1ULL << 1)) ? 0x40000 : GICR_STRIDE;
     }
     return 0;
 }
 
-void gic_init(void) {
-    // 1. Enable the Distributor (Group 0 + Group 1 + ARE)
-    *GICD_CTLR = 0x1F;  // bits 0-2: enable groups, bit 4: ARE (may be ignored in NS)
-    while (*GICD_CTLR & (1U << 31)) {}  // Wait for RWP to clear
+static int wait_clear(volatile uint32_t* address, uint32_t bits) {
+    for (uint32_t attempt = 0; attempt < 1000000; attempt++) {
+        if (!(*address & bits)) return 0;
+        __asm__ volatile("yield");
+    }
+    return -1;
+}
 
-    // 2. Initialize CPU 0's redistributor and CPU interface
-    (void)gic_init_cpu();
+int gic_init(void) {
+    // Retire firmware interrupt ownership before enabling affinity routing.
+    *GICD_CTLR = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (wait_clear(GICD_CTLR, 1U << 31) < 0) return -1;
+    uint32_t lines = ((*(volatile uint32_t*)(GICD_BASE + 4) & 31U) + 1) * 32;
+    if (lines > 1020) lines = 1020;
+    for (uint32_t id = 32; id < lines; id += 32)
+        *(volatile uint32_t*)(GICD_BASE + 0x180 + (id / 32) * 4) = UINT32_MAX;
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (wait_clear(GICD_CTLR, 1U << 31) < 0) return -1;
+    *GICD_CTLR = 1U << 4;
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (wait_clear(GICD_CTLR, 1U << 31) < 0) return -1;
+    *GICD_CTLR = (1U << 4) | 3U; // Non-secure Group 1 delivery.
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (wait_clear(GICD_CTLR, 1U << 31) < 0) return -1;
+    return gic_init_cpu();
 }
 
 int gic_init_cpu(void) {
@@ -69,9 +90,11 @@ int gic_init_cpu(void) {
     // Wake up this CPU's redistributor (clear ProcessorSleep, wait for ChildrenAsleep to clear)
     volatile uint32_t* waker = (volatile uint32_t*)(rd_base + 0x0014);
     *waker &= ~0x2U;  // Clear ProcessorSleep
-    while ((*waker & 0x4U) != 0) {
-        // Wait for ChildrenAsleep to clear
-    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (wait_clear(waker, 4U) < 0) return -1;
+    *(volatile uint32_t*)(sgi_base + 0x180) = UINT32_MAX;
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (wait_clear((volatile uint32_t*)rd_base, 1U << 3) < 0) return -1;
 
     // Assign timer PPI to Group 1 (non-secure)
     volatile uint32_t* group0 = (volatile uint32_t*)(sgi_base + 0x0080);
@@ -89,6 +112,12 @@ int gic_init_cpu(void) {
     // Enable the timer PPI in this CPU's redistributor
     volatile uint32_t* isenabler0 = (volatile uint32_t*)(sgi_base + 0x0100);
     *isenabler0 |= (1U << TIMER_PPI_ID) | (1U << RESCHEDULE_SGI_ID);
+
+    *(volatile uint32_t*)(sgi_base + 0x380) = (1U << TIMER_PPI_ID) | (1U << RESCHEDULE_SGI_ID);
+    *(volatile uint32_t*)(sgi_base + 0xc04) &= ~(3U << ((TIMER_PPI_ID - 16U) * 2));
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (wait_clear((volatile uint32_t*)rd_base, 1U << 3) < 0) return -1;
+    __asm__ volatile("msr ICC_CTLR_EL1, xzr\nmsr ICC_BPR1_EL1, xzr" ::: "memory");
 
     // Enable CPU interface via system registers
     __asm__ volatile("msr ICC_SRE_EL1, %0" : : "r"((uint64_t)0x7));

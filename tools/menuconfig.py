@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 PLATFORMS = ("qemu-virt", "orangepi-5-ultra")
-PROFILES = ("auto", "kernel", "diagnostic", "high")
+PROFILES = ("auto", "kernel", "diagnostic", "high", "kernel-probe")
 LOG_LEVELS = ("0", "1", "2", "3")
 
 
@@ -30,6 +30,7 @@ def menu(screen, values):
             "",
             "auto: QEMU = full kernel; Orange Pi 5 Ultra = UART diagnostic",
             "diagnostic: eight CPUs, MMU/GIC, PMM, ASID/TLB checks.",
+            "kernel-probe: production kernel scheduler/RAM/UART; no EL0 services.",
             "high: TTBR1 kernel, empty TTBR0, mapped RAM/MMIO; no EL0 yet.",
         ]
         for row, line in enumerate(lines[:max(0, height - 1)]):
@@ -74,11 +75,13 @@ def main():
         if not curses.wrapper(menu, values):
             return 0
     if values[0] == "orangepi-5-ultra" and values[1] == "kernel":
-        parser.error("RK3588 supports auto/diagnostic/high at this bring-up stage")
+        parser.error("RK3588 supports auto/diagnostic/high/kernel-probe at this bring-up stage")
     default_dir = "build-rk3588" if values[0] == "orangepi-5-ultra" else (
         "build-qemu-diagnostic" if values[1] == "diagnostic" else "build-meson")
     if values[1] == "high":
         default_dir = "build-rk3588-high" if values[0] == "orangepi-5-ultra" else "build-qemu-high"
+    if values[1] == "kernel-probe":
+        default_dir = "build-rk3588-kernel" if values[0] == "orangepi-5-ultra" else "build-qemu-kernel-probe"
     build_dir = (args.build_dir or Path(default_dir)).resolve()
     command = [sys.executable, str(Path(__file__).with_name("setup_meson.py")), str(build_dir),
                "--", "-Dplatform=" + values[0], "-Dboot_profile=" + values[1],

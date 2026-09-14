@@ -43,7 +43,10 @@ def check_layout(data: bytes) -> None:
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
+    global PHYSICAL_BASE
+    if len(sys.argv) == 4 and sys.argv[2] == "--physical-base":
+        PHYSICAL_BASE = int(sys.argv[3], 0)
+    elif len(sys.argv) != 2:
         print('usage: check_kernel_layout.py <kernel.elf>', file=sys.stderr)
         return 2
     try:

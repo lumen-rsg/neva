@@ -1,12 +1,11 @@
 #include "kernel_address.h"
+#include "kernel_platform.h"
 #include "panic.h"
 #include "cpulocal.h"
 #include "mmu.h"
 #include <stddef.h>
 #include <stdint.h>
 
-#define UART0_DR ((volatile uint32_t*)mmio_to_kernel(0x09000000UL))
-#define UART0_FR ((volatile uint32_t*)mmio_to_kernel(0x09000018UL))
 #define THREAD_KERNEL_STACK_SIZE 16384U
 
 extern char __text_start[];
@@ -17,8 +16,7 @@ static PanicRecord g_panic_records[MAX_CPUS];
 static uint64_t g_panic_sequences[MAX_CPUS];
 
 static void emergency_putc(char c) {
-    while (*UART0_FR & (1U << 5));
-    *UART0_DR = (uint32_t)(uint8_t)c;
+    kernel_console_emergency_putc(c);
 }
 
 static void emergency_write(const char* text) {
