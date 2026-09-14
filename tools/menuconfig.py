@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 PLATFORMS = ("qemu-virt", "orangepi-5-ultra")
-PROFILES = ("auto", "kernel", "diagnostic", "high", "kernel-probe")
+PROFILES = ("auto", "kernel", "diagnostic", "high", "kernel-probe", "silt-ram")
 LOG_LEVELS = ("0", "1", "2", "3")
 
 
@@ -31,6 +31,7 @@ def menu(screen, values):
             "auto: QEMU = full kernel; Orange Pi 5 Ultra = UART diagnostic",
             "diagnostic: eight CPUs, MMU/GIC, PMM, ASID/TLB checks.",
             "kernel-probe: production kernel scheduler/RAM/UART; no EL0 services.",
+            "silt-ram: diskless EL0 Silt; requires --silt-rootfs image path.",
             "high: TTBR1 kernel, empty TTBR0, mapped RAM/MMIO; no EL0 yet.",
         ]
         for row, line in enumerate(lines[:max(0, height - 1)]):
@@ -58,6 +59,7 @@ def main():
     parser.add_argument("--platform", choices=PLATFORMS)
     parser.add_argument("--profile", choices=PROFILES)
     parser.add_argument("--log-level", choices=LOG_LEVELS)
+    parser.add_argument("--silt-rootfs", type=Path)
     parser.add_argument("--non-interactive", action="store_true")
     args = parser.parse_args()
     saved = {}
@@ -75,17 +77,24 @@ def main():
         if not curses.wrapper(menu, values):
             return 0
     if values[0] == "orangepi-5-ultra" and values[1] == "kernel":
-        parser.error("RK3588 supports auto/diagnostic/high/kernel-probe at this bring-up stage")
+        parser.error("RK3588 supports auto/diagnostic/high/kernel-probe/silt-ram at this bring-up stage")
     default_dir = "build-rk3588" if values[0] == "orangepi-5-ultra" else (
         "build-qemu-diagnostic" if values[1] == "diagnostic" else "build-meson")
     if values[1] == "high":
         default_dir = "build-rk3588-high" if values[0] == "orangepi-5-ultra" else "build-qemu-high"
     if values[1] == "kernel-probe":
         default_dir = "build-rk3588-kernel" if values[0] == "orangepi-5-ultra" else "build-qemu-kernel-probe"
+    if values[1] == "silt-ram":
+        default_dir = "build-rk3588-silt" if values[0] == "orangepi-5-ultra" else "build-qemu-silt-ram"
     build_dir = (args.build_dir or Path(default_dir)).resolve()
     command = [sys.executable, str(Path(__file__).with_name("setup_meson.py")), str(build_dir),
                "--", "-Dplatform=" + values[0], "-Dboot_profile=" + values[1],
                "-Dkernel_log_level=" + values[2]]
+    if values[1] == "silt-ram":
+        rootfs = args.silt_rootfs or saved.get("silt_rootfs")
+        if not rootfs:
+            parser.error("silt-ram requires --silt-rootfs /path/to/silt-rootfs.img")
+        command.append("-Dsilt_rootfs=" + str(Path(rootfs).resolve()))
     result = subprocess.call(command)
     if result == 0:
         print(f"Configured. Build with: meson compile -C {build_dir}")

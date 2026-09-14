@@ -102,6 +102,7 @@ _Static_assert(sizeof(VringDescriptor) == 16, "virtio descriptor layout");
 _Static_assert(sizeof(VirtioBlockRequest) == 16, "virtio request layout");
 
 typedef struct {
+    uint8_t* ram; // Private EL0 seed; writes disappear when this service exits.
     volatile uint32_t* registers;
     uint8_t* dma;
     uint64_t dma_address;
@@ -316,6 +317,15 @@ static int setup_transport(BlockDevice* device) {
 
 static int submit(BlockDevice* device, uint32_t type, uint64_t sector,
                   void* bytes) {
+    if (device->ram) {
+        if (type == VIRTIO_BLK_T_FLUSH) return 0;
+        if (!bytes || sector >= device->sector_count) return -1;
+        uint8_t* address = device->ram + sector * 512U;
+        if (type == VIRTIO_BLK_T_IN) memcpy(bytes, address, 512U);
+        else if (type == VIRTIO_BLK_T_OUT) memcpy(address, bytes, 512U);
+        else return -1;
+        return 0;
+    }
     VringDescriptor* descriptors = (VringDescriptor*)device->dma;
     VringAvailable* available = (VringAvailable*)(device->dma
         + BLOCKD_QUEUE_SIZE * sizeof(VringDescriptor));
@@ -1063,20 +1073,33 @@ static NevaStatus serve_block_call(
 
 void main(void) {
     static BlockDevice devices[BLOCKD_DEVICE_COUNT];
-    for (uint32_t index = 0; index < BLOCKD_DEVICE_COUNT; index++) {
-        int opened = open_typed_device(&devices[index], index);
-        if (opened != 0) {
-            neva_println(opened > 0
-                ? "B4_BLOCKD: waiting for complete device set"
-                : "B4_EL0_BLOCKD: FAIL");
-            sys_exit(opened > 0 ? 0 : 1);
+    if (NEVA_SILT_RAM) {
+#if NEVA_SILT_RAM
+        extern uint8_t silt_ram_start[], silt_ram_end[];
+        devices[0].ram = silt_ram_start;
+        devices[0].sector_count = (size_t)(silt_ram_end - silt_ram_start) / 512U;
+        devices[0].flush_supported = 1;
+        devices[0].reset_generation = 1;
+        devices[0].system_handle = startup_handle("system", 0);
+        if (!devices[0].sector_count || !devices[0].system_handle) sys_exit(1);
+        neva_println("SILT_RAM_BLOCK: private volatile NevFS seed ready");
+#endif
+    } else {
+        for (uint32_t index = 0; index < BLOCKD_DEVICE_COUNT; index++) {
+            int opened = open_typed_device(&devices[index], index);
+            if (opened != 0) {
+                neva_println(opened > 0
+                    ? "B4_BLOCKD: waiting for complete device set"
+                    : "B4_EL0_BLOCKD: FAIL");
+                sys_exit(opened > 0 ? 0 : 1);
+            }
         }
+        if (self_test(&devices[BLOCKD_SCRATCH_DEVICE_INDEX]) < 0) {
+            neva_println("B4_EL0_BLOCKD: FAIL");
+            sys_exit(1);
+        }
+        neva_println("B4_EL0_BLOCKD: read/write/flush PASS");
     }
-    if (self_test(&devices[BLOCKD_SCRATCH_DEVICE_INDEX]) < 0) {
-        neva_println("B4_EL0_BLOCKD: FAIL");
-        sys_exit(1);
-    }
-    neva_println("B4_EL0_BLOCKD: read/write/flush PASS");
     uint32_t activation = startup_handle(
         "activation", NEVA_OBJECT_TYPE_SERVICE_PORT);
     if (!activation) {

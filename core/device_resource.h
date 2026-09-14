@@ -5,6 +5,7 @@
 #include "thread.h"
 
 // Initialize the bounded typed-resource catalog from validated DTB data.
+void device_resource_init_empty(void);
 void device_resource_init(const DtbInfo* hardware);
 NevaObject* device_resource_catalog(void);
 

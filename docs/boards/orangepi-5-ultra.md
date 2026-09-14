@@ -2,12 +2,17 @@
 
 ## Supported stage
 
-The new [`kernel-probe` profile](../architecture/rk3588-kernel-probe.md) has
-physically entered the production high-address kernel, allocator, GIC/timer and
-SMP scheduler. All eight CPUs passed protection/timer gates and ran the 16 kernel
-workers; allocation accounting was restored and UART remained responsive. This
-profile has no EL0 service graph or Silt session. `auto` continues to select the
-earlier diagnostic until that next service-boot boundary is implemented.
+The [`silt-ram` profile](../architecture/rk3588-silt-ram.md) now boots Silt's
+normal Dash session over UART on the physical board, with all eight CPUs online.
+Its EL0 RAM block service supplies NevFS without a persistent storage driver;
+initd, authentication, VFS, PagerFile, ttyd and sessiond retain their capability
+boundaries. The root is volatile, and graphics/network/USB/storage drivers remain
+open. `auto` continues to select the earlier diagnostic; select `silt-ram`
+explicitly with an existing Silt rootfs image.
+
+The [`kernel-probe` profile](../architecture/rk3588-kernel-probe.md) remains a
+separate EL1 scheduler/allocator checkpoint. Its 16 workers ran on every core
+and restored allocation accounting; it does not launch EL0 services.
 
 A separate `boot_profile=high` now implements the accepted TTBR1 kernel layout,
 empty idle TTBR0, high stacks/vectors, mapped UART/GIC, and production PMM access
@@ -23,10 +28,10 @@ exact artifacts, verification and remaining scheduler/EL0 work.
 
 The [full QEMU kernel](../architecture/arm64-high-kernel.md) now uses high kernel
 addresses and private low process roots, removing the underlying address-clash
-assumption. Its scheduler and Silt checks are emulator evidence; this board still
-also supports the production EL1 kernel probe. Full EL0 device/service binding remains open.
+assumption. Its general hardware-device graph remains QEMU-specific; the board now uses
+the reduced EL0 RAM/UART service graph above.
 
-The `orangepi-5-ultra` platform currently builds Neva's **early diagnostic profile**:
+The `orangepi-5-ultra` platform selects Neva's **early diagnostic profile** by default:
 a bootable ARM64 Image, EL1 entry, polling UART, bounded DTB parsing,
 4 KiB MMU mappings with caches and W^X, controlled protection-fault tests,
 GICv3 initialization, per-CPU 100 Hz timers, eight-core PSCI bring-up, and a reservation-aware

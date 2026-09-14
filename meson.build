@@ -55,7 +55,11 @@ if boot_profile == 'auto'
     boot_profile = get_option('platform') == 'qemu-virt' ? 'kernel' : 'diagnostic'
 endif
 if get_option('platform') != 'qemu-virt' and boot_profile == 'kernel'
-    error('RK3588 supports boot_profile=diagnostic, high or kernel-probe; see docs/boards/orangepi-5-ultra.md')
+    error('RK3588 supports boot_profile=diagnostic, high, kernel-probe or silt-ram; see docs/boards/orangepi-5-ultra.md')
+endif
+silt_ram = boot_profile == 'silt-ram'
+if silt_ram and get_option('silt_rootfs') == ''
+    error('silt-ram requires -Dsilt_rootfs=/absolute/path/to/silt-rootfs.img')
 endif
 kernel_platform_c_args = ['-DNEVA_KERNEL_PROBE=' + (boot_profile == 'kernel-probe' ? '1' : '0')]
 if get_option('platform') == 'orangepi-5-ultra'
@@ -149,7 +153,7 @@ kernel_sources = files(
 )
 
 if get_option('platform') == 'orangepi-5-ultra'
-    kernel_sources += files('adapters/early_dw_apb_uart.c')
+    kernel_sources += files('adapters/early_dw_apb_uart.c', 'adapters/arm64_dw_apb_uart.c')
 endif
 
 subdir('apps')
@@ -237,7 +241,7 @@ kernel = executable(
     install: false,
 )
 
-if boot_profile == 'kernel-probe'
+if boot_profile == 'kernel-probe' or silt_ram
     kernel_objcopy = find_program('aarch64-none-elf-objcopy')
     kernel_image = custom_target('kernel-probe-image', input: kernel, output: 'neva-Image',
         command: [kernel_objcopy, '-O', 'binary', '@INPUT@', '@OUTPUT@'], build_by_default: true)
@@ -325,14 +329,14 @@ fat32_image = custom_target(
     'fat32-image',
     output: 'disk.img',
     command: [python, files('tools/mkfat32.py'), '@OUTPUT@'],
-    build_by_default: true,
+    build_by_default: not silt_ram,
 )
 
 ext4_image = custom_target(
     'ext4-image',
     output: 'ext4.img',
     command: [python, files('tools/mkext4.py'), '@OUTPUT@'],
-    build_by_default: true,
+    build_by_default: not silt_ram,
 )
 
 nevfs_image = custom_target(
@@ -350,7 +354,7 @@ nevfs_image = custom_target(
         '--populate', source_root / 'tools/tcc_test',
     ],
     depends: app_targets + tcc_runtime_targets + [initd_app, initd_manifest],
-    build_by_default: true,
+    build_by_default: not silt_ram,
 )
 
 subdir('tests/host')

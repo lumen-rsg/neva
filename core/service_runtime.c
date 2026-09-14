@@ -1,5 +1,6 @@
 #include "physical_access.h"
 #include "service_runtime.h"
+#include "boot_bundle_runtime.h"
 
 #include "credential.h"
 #include "block_service.h"
@@ -977,17 +978,25 @@ static NevaStatus factory_spawn(NevaProcessFactory* factory,
         binding_objects[i] = object;
     }
 
-    void* image = NULL;
+    // The retained, verified BootBundle file already owns immutable bytes.
+    // Borrow them rather than imposing the contiguous heap limit on boot ELFs.
+    const void* image = NULL;
+    void* snapshot = NULL;
     uint32_t image_size = 0;
-    status = service_read_boot_image(executable, &image, &image_size);
+    if (boot_bundle_executable_view(executable, &image, &image_size) == 0) {
+        status = NEVA_STATUS_OK;
+    } else {
+        status = service_read_boot_image(executable, &snapshot, &image_size);
+        image = snapshot;
+    }
     if (status != NEVA_STATUS_OK) goto release_pins;
     status = factory_authorize_user(factory, message->caller, 1);
     if (status != NEVA_STATUS_OK) {
-        kfree(image);
+        kfree(snapshot);
         goto release_pins;
     }
     if (scheduler_reserve_thread() < 0) {
-        kfree(image);
+        kfree(snapshot);
         status = NEVA_STATUS_LIMIT_REACHED;
         goto release_pins;
     }
@@ -997,7 +1006,7 @@ static NevaStatus factory_spawn(NevaProcessFactory* factory,
         image, image_size, bytes + view.header.arguments_offset,
         view.header.arguments_length, view.header.argument_count,
         message->caller, &child);
-    kfree(image);
+    kfree(snapshot);
     if (status != NEVA_STATUS_OK) {
         scheduler_cancel_thread_reservation();
         goto release_pins;

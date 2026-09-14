@@ -34,6 +34,17 @@ initd_unit_sources = files(
     'units/vfsd.service.unit',
     'units/vm-failure.service.unit',
 )
+initd_test_unit_sources = initd_unit_sources
+if silt_ram
+    initd_unit_sources = files(
+        'units/auth.endpoint.unit', 'units/auth.service.unit',
+        'units/nevfsfs.service.unit', 'units/provision.service.unit',
+        'units/root.mount.unit', 'units/tty.endpoint.unit', 'units/ttyd.service.unit',
+        'units-silt-ram/default.target.unit', 'units-silt-ram/blockd.service.unit',
+        'units-silt-ram/vfsd.service.unit', 'units-silt-ram/named.service.unit',
+        'units-silt-ram/shell.service.unit',
+    )
+endif
 initd_unitc = files('tools/unitc.py')
 initd_manifest = custom_target(
     'initd.manifest',
@@ -42,6 +53,14 @@ initd_manifest = custom_target(
     command: [python, initd_unitc, '--output', '@OUTPUT@', '@INPUT@'],
     build_by_default: true,
 )
+
+initd_test_manifest = initd_manifest
+if silt_ram
+    initd_test_manifest = custom_target('initd-test.manifest',
+        input: initd_test_unit_sources, output: 'initd-test.manifest',
+        command: [python, initd_unitc, '--output', '@OUTPUT@', '@INPUT@'],
+    )
+endif
 
 initd_core_source_names = ['manifest', 'transaction', 'supervisor']
 initd_core_sources = files(
@@ -112,7 +131,7 @@ initd_core_test = executable(
 test(
     'initd-core',
     initd_core_test,
-    args: [initd_manifest],
+    args: [initd_test_manifest],
     suite: ['host', 'initd'],
 )
 test(

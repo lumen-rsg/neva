@@ -149,18 +149,17 @@ void gic_end_of_interrupt(uint32_t intid) {
     __asm__ volatile("isb" ::: "memory");
 }
 
-void gic_enable_spi(uint32_t spi_id, uint8_t priority) {
+static void enable_spi(uint32_t spi_id, uint8_t priority, int edge) {
     uint64_t flags = spinlock_acquire_irqsave(&g_distributor_lock);
     uint32_t reg_idx = spi_id / 32;
     uint32_t bit = spi_id % 32;
 
-    // QEMU virt describes virtio-mmio SPIs as edge-triggered, active-high.
-    // Program the trigger before enabling so a short assertion cannot be lost
-    // behind the distributor's reset-default level configuration.
+    // Program the source trigger before unmasking: level for UART RX, edge
+    // for the existing QEMU virtio transport contract.
     uint32_t config_index = spi_id / 16U;
     uint32_t config_shift = (spi_id % 16U) * 2U;
     volatile uint32_t* config = GICD_ICFGR(config_index);
-    *config = (*config & ~(3U << config_shift)) | (2U << config_shift);
+    *config = (*config & ~(3U << config_shift)) | ((edge ? 2U : 0U) << config_shift);
 
     // Assign to Group 1 (non-secure)
     volatile uint32_t* group_reg = (volatile uint32_t*)(GICD_BASE + 0x0080 + reg_idx * 4);
@@ -189,6 +188,14 @@ void gic_enable_spi(uint32_t spi_id, uint8_t priority) {
     __asm__ volatile("dsb sy" ::: "memory");
     spinlock_release(&g_distributor_lock);
     spinlock_irq_restore(flags);
+}
+
+void gic_enable_spi(uint32_t spi_id, uint8_t priority) {
+    enable_spi(spi_id, priority, 1);
+}
+
+void gic_enable_spi_level(uint32_t spi_id, uint8_t priority) {
+    enable_spi(spi_id, priority, 0);
 }
 
 void gic_unmask_spi(uint32_t spi_id) {

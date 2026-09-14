@@ -1,0 +1,123 @@
+[0.006 cpu=0] [ INF ] booting neva microkernel...
+[0.007 cpu=0] [ INF ] free-list allocator ready..
+[0.012 cpu=0] [ INF ] DTB: RAM size=268435456
+[0.013 cpu=0] [ INF ] DTB: virtio count=32
+[0.013 cpu=0] [ INF ] DTB: cpu_count=8
+[0.013 cpu=0] [ INF ] DTB: psci_conduit=2
+[0.013 cpu=0] [ INF ] smp: cpu count=8
+[0.032 cpu=0] [ INF ] PMM: Buddy allocator online.
+[0.032 cpu=0] [ INF ]   Total pages: 65536
+[0.032 cpu=0] [ INF ]   Free pages:  62658
+[0.064 cpu=0] [ WRN ] MMU: PAN unavailable on this CPU.
+[0.064 cpu=0] [ INF ] MMU: Enabled (shared high TTBR1, empty TTBR0, caches on).
+[0.064 cpu=0] [ INF ] MMU_HIGH_LAYOUT: cpu verified 0
+[0.065 cpu=0] [ INF ] kmalloc: dynamic heap bytes=1048576
+[0.066 cpu=0] [ INF ] GICv3 initialized.
+[0.066 cpu=0] [ INF ] generic timer initialized.
+[0.066 cpu=0] [ INF ] B5_KERNEL_STORAGE_CUTOVER: EL0 providers own disks PASS
+[0.066 cpu=0] [ INF ] B7_KERNEL_DEVICE_CUTOVER: delegated resources PASS
+[0.066 cpu=0] [ INF ] B9_KERNEL_BOUNDARY: retired EL1 services absent PASS
+[1.431 cpu=0] [ INF ] B2_BOOT_BUNDLE: VERIFIED
+[1.431 cpu=0] [ INF ] B2_KERNEL_CUTOVER: initd-only PASS
+[1.434 cpu=0] [ INF ] timer: cpu verified 0
+[1.434 cpu=0] [ INF ] smp: starting cpu 1
+[1.435 cpu=1] [ INF ] MMU_HIGH_LAYOUT: cpu verified 1
+[1.437 cpu=0] [ INF ] timer: cpu verified 1
+[1.437 cpu=0] [ INF ] smp: starting cpu 2
+[1.437 cpu=2] [ INF ] MMU_HIGH_LAYOUT: cpu verified 2
+[1.439 cpu=0] [ INF ] timer: cpu verified 2
+[1.439 cpu=0] [ INF ] smp: starting cpu 3
+[1.439 cpu=3] [ INF ] MMU_HIGH_LAYOUT: cpu verified 3
+[1.440 cpu=0] [ INF ] timer: cpu verified 3
+[1.440 cpu=0] [ INF ] smp: starting cpu 4
+[1.440 cpu=4] [ INF ] MMU_HIGH_LAYOUT: cpu verified 4
+[1.442 cpu=0] [ INF ] timer: cpu verified 4
+[1.442 cpu=0] [ INF ] smp: starting cpu 5
+[1.442 cpu=5] [ INF ] MMU_HIGH_LAYOUT: cpu verified 5
+[1.443 cpu=0] [ INF ] timer: cpu verified 5
+[1.443 cpu=0] [ INF ] smp: starting cpu 6
+[1.443 cpu=6] [ INF ] MMU_HIGH_LAYOUT: cpu verified 6
+[1.444 cpu=0] [ INF ] timer: cpu verified 6
+[1.445 cpu=0] [ INF ] smp: starting cpu 7
+[1.445 cpu=7] [ INF ] MMU_HIGH_LAYOUT: cpu verified 7
+[1.446 cpu=0] [ INF ] timer: cpu verified 7
+[1.446 cpu=0] [ INF ] smp: online cpus=8
+initd: capability-native service manager starting
+B2_BOOT_BUNDLE_OBJECT: PASS
+B9_COMPATIBILITY_REMOVAL: fixed catalog/no path spawn PASS
+initd: start unit=named.service
+B3_NAMED_READY: PASS
+initd: start unit=blockd.service
+SILT_RAM_BLOCK: private volatile NevFS seed ready
+initd: start unit=ttyd.service
+initd: ready unit=named.service
+initd: start unit=nevfsfs.service
+initd: ready unit=blockd.service
+initd: ready unit=ttyd.service
+C8_TTYD: EL0 line discipline ready
+initd: start unit=vfsd.service
+initd: ready unit=nevfsfs.service
+C6_PAGER_TEST: PASS
+SILT_RAM_VFS: NevFS provider ready
+initd: start unit=provision.service
+initd: ready unit=vfsd.service
+B6_PROVISION_VIEW: remote account grant/no bootstrap VFS PASS
+provisiond: complete
+initd: start unit=auth.service
+initd: ready unit=provision.service
+initd: exit unit=provision.service
+B6_AUTH_ACCOUNT_VIEW: read-only isolation PASS
+authd: ready
+initd: start unit=shell.service
+initd: ready unit=auth.service
+B2_INITD_READY: PASS
+SILT_RAM_SERVICES_READY: volatile NevFS and UART session
+B8_AUTH_CAPABILITY: autologin proof confined PASS
+B8_FACTORY_SCOPE: non-root/owned-domain limits PASS
+B8_SESSION_READY: uid-scoped manager/catalog PASS
+C7_PROCESS_CAPABILITY: generation/sequence query PASS
+C7_JOB_CONTROL: group/FIFO/rights/recovery PASS
+C8_UART_SESSION: foreground terminal capability PASS
+C7_LIBSILT_MANAGER: scoped POSIX subset PASS
+initd: exit unit=shell.service
+C7_FORK_EXEC: inherited/preserved membership PASS
+B8_USER_CATALOG: own-only lookup/no manager authority PASS
+initd: start unit=shell.service
+B8_AUTH_CAPABILITY: autologin proof confined PASS
+C7_MANAGER_RESTART: retained generation/query-only recovery PASS
+C8_TTY_AUTHORITY: rights/type/generation rejection PASS
+C8_SHELL_JOBS: foreground/background terminal control PASS
+B8_SESSION_FILESYSTEM: passwd visible/shadow denied PASS
+SILT_SESSION_READY: sh startup complete
+silt$ echo SILT_SHELL_OK
+SILT_SHELL_OK
+silt$ /bin/uname; /bin/cat /etc/os-release
+Silt
+NAME=Silt
+PRETTY_NAME="Silt OS"
+ID=silt
+VERSION_ID=0.1.0
+KERNEL=Neva
+ARCH=aarch64
+silt$ printf abcdef | /bin/wc -c
+6
+silt$ cd /bin; /bin/pwd; cd /
+/bin
+silt$ /bin/false; echo false=$?; /bin/true; echo true=$?
+false=1
+true=0
+silt$ echo RAM_WRITE_OK > /tmp/board-test; /bin/cat /tmp/board-test
+RAM_WRITE_OK
+silt$ x=outer; (x=inner; echo $x); echo $x
+inner
+outer
+silt$ printf 'one\ntwo\nthree\n' | /bin/head -n 2 | /bin/tail -n 1
+two
+silt$ printf '#!/bin/sh\necho SHEBANG_OK\n' > /tmp/board-test; /bin/sh /tmp/board-test
+SHEBANG_OK
+silt$ (exit 7) & p=$!; wait $p; echo wait=$?
+wait=7
+[1] + Done(7) (exit 7)
+silt$ i=0; while [ $i -lt 20 ]; do ( /bin/true ) || break; i=$((i+1)); done; echo forks=$i
+forks=20
+silt$ 

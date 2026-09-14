@@ -85,6 +85,17 @@ static const IFileVTable artifact_vtable = {
     },
 };
 
+int boot_bundle_executable_view(NevaObject* object, const void** bytes, uint32_t* size) {
+    if (!object || !bytes || !size || object->type != NEVA_OBJECT_FILE
+        || object->vtable != &artifact_vtable.base_vtable) return -1;
+    BootArtifactFile* file = (BootArtifactFile*)object;
+    if (file->artifact.kind != NEVA_BOOT_ARTIFACT_EXECUTABLE
+        || !file->artifact.size || file->artifact.size > NEVA_BOOT_ARTIFACT_MAX_BYTES) return -1;
+    *bytes = file->artifact.bytes;
+    *size = (uint32_t)file->artifact.size;
+    return 0;
+}
+
 static uint64_t bundle_open(BootBundleObject* bundle,
                             const NevaMessage* message, uint32_t kind) {
     if (!message->caller || message->arg1 == 0

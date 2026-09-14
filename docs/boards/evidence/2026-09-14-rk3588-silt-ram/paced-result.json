@@ -1,0 +1,27 @@
+{
+  "passed": [
+    "shell",
+    "identity",
+    "pipeline",
+    "coreutils-paths",
+    "coreutils-environment",
+    "coreutils-echo",
+    "coreutils-sigpipe",
+    "working-directory",
+    "condition-status",
+    "file-redirection",
+    "subshell",
+    "coreutils-head-tail",
+    "script-file",
+    "shebang-exec",
+    "dash-conformance",
+    "memory-report",
+    "background-wait",
+    "fork-stress"
+  ],
+  "input_pacing_ms_per_byte": 2,
+  "cpus": 8,
+  "image_sha256": "1ad411ade2c539226fa54ea1ec6f8af6a9563e5e070e989e5672a4bc5ad57eff",
+  "same_boot_as": "hardware.log",
+  "initial_burst_test": "long line truncated at 69 bytes; deadline; recovered with kill-line"
+}

@@ -969,13 +969,15 @@ void main(void) {
         .name = "proc", .name_length = 4, .synthetic = 2,
     };
     for (uint32_t i = 0; i < 3; i++) {
+        if (NEVA_SILT_RAM && i < 2 && !g_mounts[i].provider) continue;
         if (!g_mounts[i].provider || provider_probe(&g_mounts[i]) < 0) {
             sys_exit(1);
         }
     }
     if (probe_account_root() < 0) sys_exit(1);
     g_activation = startup_handle("activation", NEVA_OBJECT_TYPE_SERVICE_PORT);
-    neva_println("B5_EL0_PROVIDERS: fat32/ext4/nevfs PASS");
+    neva_println(NEVA_SILT_RAM ? "SILT_RAM_VFS: NevFS provider ready"
+                              : "B5_EL0_PROVIDERS: fat32/ext4/nevfs PASS");
     uint32_t binding = neva_activation_bind();
     if (!g_activation || !binding || !notify_ready()) sys_exit(1);
     while (1) {

@@ -1317,7 +1317,7 @@ static const INevaObjectVTable catalog_vtable = {
     .rpc = catalog_rpc,
 };
 
-void device_resource_init(const DtbInfo* hardware) {
+void device_resource_init_empty(void) {
     spinlock_init(&g_identity_lock);
     object_init_typed(&g_catalog.base, &catalog_vtable,
                       NEVA_OBJECT_DEVICE_CATALOG);
@@ -1325,6 +1325,11 @@ void device_resource_init(const DtbInfo* hardware) {
     g_catalog.generation = 1;
     g_catalog.device_count = 0;
     g_catalog.published_count = 0;
+    (void)object_acquire(&g_catalog.base); // Boot-lifetime catalog registry.
+}
+
+void device_resource_init(const DtbInfo* hardware) {
+    device_resource_init_empty();
     uintptr_t base = hardware && hardware->virtio_mmio_base
         ? hardware->virtio_mmio_base : VIRTIO_MMIO_FALLBACK_BASE;
     uint32_t count = hardware && hardware->virtio_mmio_count
@@ -1376,7 +1381,6 @@ void device_resource_init(const DtbInfo* hardware) {
             (NevaDeviceObject*)object_acquire(&device->base);
         g_catalog.published_count++;
     }
-    (void)object_acquire(&g_catalog.base); // Boot-lifetime catalog registry.
 }
 
 NevaObject* device_resource_catalog(void) {

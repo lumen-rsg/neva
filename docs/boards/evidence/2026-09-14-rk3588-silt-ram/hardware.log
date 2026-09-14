@@ -1,0 +1,149 @@
+
+=> help unzip
+unzip - unzip a memory region
+
+Usage:
+unzip srcaddr dstaddr [dstsize]
+=> loady 0x10000000
+## Ready for binary (ymodem) download to 0x10000000 at 1500000 bps...
+C## Total Size      = 0x0022a86f = 2271343 Bytes
+## Start Addr      = 0x10000000
+=> crc32 0x10000000 22a86f
+crc32 for 10000000 ... 1022a86e ==> 22400ad4
+=> unzip 0x10000000 0x02000000 931078
+Uncompressed size: 9638008 = 0x931078
+=> crc32 0x02000000 931078
+crc32 for 02000000 ... 02931077 ==> 5ea28547
+=> fdt move ${fdtcontroladdr} 0x12000000 0x40000
+Working FDT set to 12000000
+=> booti 0x02000000 - 0x12000000
+## Flattened Device Tree blob at 12000000
+   Booting using the fdt blob at 0x12000000
+Working FDT set to 12000000
+   Loading Device Tree to 00000000ecb8b000, end 00000000ecbcdfff ... OK
+Working FDT set to ecb8b000
+
+Starting kernel ...
+
+[1243.683 cpu=0] [ INF ] booting neva microkernel...
+[1243.684 cpu=0] [ INF ] free-list allocator ready..
+[1243.696 cpu=0] [ INF ] DTB: RAM size=4024434688
+[1243.697 cpu=0] [ INF ] DTB: virtio count=0
+[1243.697 cpu=0] [ INF ] DTB: cpu_count=8
+[1243.697 cpu=0] [ INF ] DTB: psci_conduit=2
+[1243.698 cpu=0] [ INF ] smp: cpu count=8
+[1243.710 cpu=0] [ INF ] DTB: RAM size=4024434688
+[1243.711 cpu=0] [ INF ] DTB: virtio count=0
+[1243.711 cpu=0] [ INF ] DTB: cpu_count=8
+[1243.711 cpu=0] [ INF ] DTB: psci_conduit=2
+[1244.813 cpu=0] [ INF ] PMM: Buddy allocator online.
+[1244.814 cpu=0] [ INF ]   Total pages: 4193792
+[1244.814 cpu=0] [ INF ]   Free pages:  4180785
+[1244.814 cpu=0] [ INF ] KERNEL_PROBE: RAM banks=4
+[1244.815 cpu=0] [ INF ] KERNEL_PROBE: free pages=4180785
+[1247.661 cpu=0] [ INF ] MMU: PAN enabled.
+[1247.662 cpu=0] [ INF ] MMU: Enabled (shared high TTBR1, empty TTBR0, caches on).
+[1247.662 cpu=0] [ INF ] MMU_HIGH_LAYOUT: cpu verified 0
+[1247.663 cpu=0] [ INF ] kmalloc: dynamic heap bytes=1048576
+[1247.663 cpu=0] [ INF ] GICv3 initialized.
+[1247.663 cpu=0] [ INF ] generic timer initialized.
+[1247.664 cpu=0] [ INF ] B5_KERNEL_STORAGE_CUTOVER: EL0 providers own disks PASS
+[1247.664 cpu=0] [ INF ] B7_KERNEL_DEVICE_CUTOVER: delegated resources PASS
+[1247.665 cpu=0] [ INF ] B9_KERNEL_BOUNDARY: retired EL1 services absent PASS
+[1250.594 cpu=0] [ INF ] B2_BOOT_BUNDLE: VERIFIED
+[1250.595 cpu=0] [ INF ] B2_KERNEL_CUTOVER: initd-only PASS
+[1250.600 cpu=0] [ INF ] timer: cpu verified 0
+[1250.601 cpu=0] [ INF ] smp: starting cpu 1
+[1250.601 cpu=1] [ INF ] MMU_HIGH_LAYOUT: cpu verified 1
+[1250.603 cpu=0] [ INF ] timer: cpu verified 1
+[1250.603 cpu=0] [ INF ] smp: starting cpu 2
+[1250.603 cpu=2] [ INF ] MMU_HIGH_LAYOUT: cpu verified 2
+[1250.605 cpu=0] [ INF ] timer: cpu verified 2
+[1250.605 cpu=0] [ INF ] smp: starting cpu 3
+[1250.606 cpu=3] [ INF ] MMU_HIGH_LAYOUT: cpu verified 3
+[1250.607 cpu=0] [ INF ] timer: cpu verified 3
+[1250.607 cpu=0] [ INF ] smp: starting cpu 4
+[1250.608 cpu=4] [ INF ] MMU_HIGH_LAYOUT: cpu verified 4
+[1250.609 cpu=0] [ INF ] timer: cpu verified 4
+[1250.610 cpu=0] [ INF ] smp: starting cpu 5
+[1250.610 cpu=5] [ INF ] MMU_HIGH_LAYOUT: cpu verified 5
+[1250.612 cpu=0] [ INF ] timer: cpu verified 5
+[1250.612 cpu=0] [ INF ] smp: starting cpu 6
+[1250.612 cpu=6] [ INF ] MMU_HIGH_LAYOUT: cpu verified 6
+[1250.614 cpu=0] [ INF ] timer: cpu verified 6
+[1250.614 cpu=0] [ INF ] smp: starting cpu 7
+[1250.615 cpu=7] [ INF ] MMU_HIGH_LAYOUT: cpu verified 7
+[1250.616 cpu=0] [ INF ] timer: cpu verified 7
+[1250.616 cpu=0] [ INF ] smp: online cpus=8
+initd: capability-native service manager starting
+B2_BOOT_BUNDLE_OBJECT: PASS
+B9_COMPATIBILITY_REMOVAL: fixed catalog/no path spawn PASS
+initd: start unit=B3_NAMED_READY: PASSnamed.service
+
+initd: start unit=SILT_RAM_BLOCK: private volatile NevFS seed ready
+blockd.service
+initd: start unit=ttyd.service
+initd: ready unit=named.service
+initd: start unit=nevfsfs.service
+initd: ready unit=blockd.service
+initd: ready unit=ttyd.service
+C8_TTYD: EL0 line discipline ready
+initd: start unit=vfsd.service
+initd: ready unit=nevfsfs.service
+C6_PAGER_TEST: PASS
+SILT_RAM_VFS: NevFS provider ready
+initd: start unit=provision.service
+initd: ready unit=vfsd.service
+B6_PROVISION_VIEW: remote account grant/no bootstrap VFS PASS
+provisiond: complete
+initd: start unit=auth.service
+initd: ready unit=provision.service
+initd: exit unit=provision.service
+B6_AUTH_ACCOUNT_VIEW: read-only isolation PASS
+authd: ready
+initd: start unit=shell.service
+initd: ready unit=auth.service
+B2_INITD_READY: PASS
+SILT_RAM_SERVICES_READY: volatile NevFS and UART session
+B8_AUTH_CAPABILITY: autologin proof confined PASS
+B8_FACTORY_SCOPE: non-root/owned-domain limits PASS
+B8_SESSION_READY: uid-scoped manager/catalog PASS
+C7_PROCESS_CAPABILITY: generation/sequence query PASS
+C7_JOB_CONTROL: group/FIFO/rights/recovery PASS
+C8_UART_SESSION: foreground terminal capability PASS
+C7_LIBSILT_MANAGER: scoped POSIX subset PASSinitd: exit unit=shell.service
+
+initd: start unit=C7_FORK_EXEC: inherited/preserved membership PASSshell.service
+
+B8_USER_CATALOG: own-only lookup/no manager authority PASS
+B8_AUTH_CAPABILITY: autologin proof confined PASS
+C7_MANAGER_RESTART: retained generation/query-only recovery PASS
+C8_TTY_AUTHORITY: rights/type/generation rejection PASS
+C8_SHELL_JOBS: foreground/background terminal control PASS
+B8_SESSION_FILESYSTEM: passwd visible/shadow denied PASS
+SILT_SESSION_READY: sh startup complete
+silt$ echo SILT_SHELL_OK
+SILT_SHELL_OK
+silt$ /bin/uname; /bin/cat /etc/os-release
+Silt
+NAME=Silt
+PRETTY_NAME="Silt OS"
+ID=silt
+VERSION_ID=0.1.0
+KERNEL=Neva
+ARCH=aarch64
+silt$ printf abcdef | /bin/wc -c
+6
+silt$ cd /bin; /bin/pwd; cd /
+/bin
+silt$ /bin/false; echo false=$?; /bin/true; echo true=$?
+false=1
+true=0
+silt$ echo RAM_WRITE_OK > /tmp/board-test; /bin/cat /tmp/board-test
+RAM_WRITE_OK
+silt$ x=outer; (x=inner; echo $x); echo $x
+inner
+outer
+silt$ printf 'one\ntwo\nthree\n' | /bin/head -n 2 | /bin/tail -n 1
+two
+silt$ printf '#!/bin/sh\necho SHEBANG_OK\n' > /tmp/board-test; /bin/sh /tmp

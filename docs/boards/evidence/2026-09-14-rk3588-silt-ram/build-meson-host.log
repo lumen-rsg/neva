@@ -1,0 +1,45 @@
+ninja: Entering directory `/home/cv2/CLionProjects/neva-microkernel/build-meson'
+ninja: no work to do.
+ 1/38 host+initd - neva-microkernel:initd-core          OK              0.02s
+ 2/38 host - neva-microkernel:session-transition        OK              0.01s
+ 3/38 host - neva-microkernel:process-exit-notification OK              0.01s
+ 4/38 host - neva-microkernel:item-c-abi                OK              0.01s
+ 5/38 host - neva-microkernel:item-b-abi                OK              0.01s
+ 6/38 host - neva-microkernel:filesystem-service-format OK              0.01s
+ 7/38 host - neva-microkernel:service-format            OK              0.01s
+ 8/38 host - neva-microkernel:service-queue             OK              0.01s
+ 9/38 host - neva-microkernel:asid-lifetime             OK              0.03s
+10/38 host - neva-microkernel:pager-dependency          OK              0.01s
+11/38 host - neva-microkernel:signal-return             OK              0.01s
+12/38 host - neva-microkernel:vm-quota                  OK              0.01s
+13/38 host - neva-microkernel:vm-object                 OK              0.01s
+14/38 host - neva-microkernel:pager-object              OK              0.01s
+15/38 host - neva-microkernel:user-access               OK              0.00s
+16/38 host - neva-microkernel:frame-grant               OK              0.01s
+17/38 host - neva-microkernel:vm                        OK              0.02s
+18/38 host - neva-microkernel:boot-bundle               OK              0.04s
+19/38 host - neva-microkernel:event-state               OK              0.03s
+20/38 host - neva-microkernel:handles                   OK              0.02s
+21/38 host - neva-microkernel:elf                       OK              0.02s
+22/38 host - neva-microkernel:virtio-mmio               OK              0.02s
+23/38 host - neva-microkernel:fs-journal                OK              0.02s
+24/38 host - neva-microkernel:timekeeping               OK              0.02s
+25/38 host - neva-microkernel:dtb                       OK              0.02s
+26/38 host - neva-microkernel:process-authority         OK              0.02s
+27/38 host - neva-microkernel:credential                OK              0.02s
+28/38 host - neva-microkernel:irq                       OK              0.04s
+29/38 host - neva-microkernel:logging                   OK              0.02s
+30/38 host - neva-microkernel:parser-boundaries         OK              0.01s
+31/38 host - neva-microkernel:byte-stream               OK              0.01s
+32/38 host - neva-microkernel:cow-copyout               OK              0.01s
+33/38 host+initd - neva-microkernel:initd-unitc         OK              0.07s
+34/38 host - neva-microkernel:kernel-layout             OK              0.01s
+35/38 host - neva-microkernel:kernel-service-boundary   OK              0.06s
+36/38 host - neva-microkernel:pmm                       OK              0.10s
+37/38 host - neva-microkernel:gic-distributor           OK              0.08s
+38/38 host - neva-microkernel:memory                    OK              0.29s
+
+Ok:                38  
+Fail:              0   
+
+Full log written to /home/cv2/CLionProjects/neva-microkernel/build-meson/meson-logs/testlog.txt

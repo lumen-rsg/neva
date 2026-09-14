@@ -14,6 +14,7 @@ app_c_args = [
     '-I' + source_root / 'ports',
     '-I' + source_root / 'services/initd/include',
 ]
+app_c_args += ['-DNEVA_SILT_RAM=' + (silt_ram ? '1' : '0')]
 app_asm_args = ['-march=armv8-a', '-ffreestanding']
 app_link_args = [
     '-z', 'max-page-size=4096',
@@ -21,6 +22,14 @@ app_link_args = [
     '-nostdlib',
     '-static',
 ]
+
+if silt_ram
+    ram_image_object = custom_target('silt-ram-image-object',
+        input: get_option('silt_rootfs'), output: 'silt_ram_image.o',
+        command: [python, files('../tools/embed_ram_image.py'), cross_cc,
+                  '@INPUT@', '@OUTPUT@'],
+    )
+endif
 
 app_names = [
     'sysinfo',
@@ -231,6 +240,9 @@ foreach app_name : app_names
     )
     target_id = app_name == 'test' ? 'neva-test-app' : app_name + '-app'
     app_inputs = [crt0_object, libneva_object, app_object]
+    if app_name == 'blockd' and silt_ram
+        app_inputs += [ram_image_object]
+    endif
     if app_name == 'shell'
         app_inputs += [libsilt_process_object]
     endif

@@ -679,6 +679,7 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
                     break;
                 }
             }
+            if (service_unit < 0 && NEVA_SILT_RAM) continue;
             if (service_unit < 0
                 || context->activation_remote[service_unit]
                        == NEVA_INVALID_HANDLE

@@ -1,0 +1,279 @@
+{
+  "date": "2026-09-14",
+  "board": "Orange Pi 5 Ultra / RK3588 / nominal 16 GiB",
+  "profile": "silt-ram",
+  "source_base_commit": "3467b59846d1cbc5936c39cab885110beab558ba",
+  "image": {
+    "sha256": "1ad411ade2c539226fa54ea1ec6f8af6a9563e5e070e989e5672a4bc5ad57eff",
+    "crc32": "5ea28547",
+    "bytes": 9638008,
+    "reserved_bytes": 11141120,
+    "qualified_directory": "build-rk3588-silt/qualified/1ad411ade2c539226fa54ea1ec6f8af6a9563e5e070e989e5672a4bc5ad57eff",
+    "matches_final_rebuild": true
+  },
+  "rootfs": {
+    "sha256": "c96467177c788cbb23bbbba246dea37703654bd20cff782f6d11980879e3247c",
+    "bytes": 8388608,
+    "silt_commit": "66244f7047596323b185a16d5b0250ac793b4ae8",
+    "source": "unchanged existing Silt image"
+  },
+  "transfer": {
+    "protocol": "YMODEM via U-Boot loady; gzip expanded in RAM",
+    "compressed_bytes": 2271343,
+    "compressed_crc32": "22400ad4",
+    "image_board_crc_matched": true,
+    "compressed_board_crc_matched": true,
+    "sender_reported_bytes_per_second": 7756,
+    "staging_pa": "0x10000000",
+    "image_pa": "0x02000000",
+    "fdt_copy_pa": "0x12000000",
+    "actual_fdt_pa": "0xecb8b000",
+    "persistent_storage_writes": false
+  },
+  "hardware": {
+    "physical_boots": 1,
+    "cpus_online": 8,
+    "mmu_and_timer_verified_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "ram_banks": 4,
+    "pmm_total_pages": 4193792,
+    "pmm_free_pages_reported_from_silt": 4169788,
+    "checks": {
+      "passed": [
+        "shell",
+        "identity",
+        "pipeline",
+        "coreutils-paths",
+        "coreutils-environment",
+        "coreutils-echo",
+        "coreutils-sigpipe",
+        "working-directory",
+        "condition-status",
+        "file-redirection",
+        "subshell",
+        "coreutils-head-tail",
+        "script-file",
+        "shebang-exec",
+        "dash-conformance",
+        "memory-report",
+        "background-wait",
+        "fork-stress"
+      ],
+      "input_pacing_ms_per_byte": 2,
+      "cpus": 8,
+      "image_sha256": "1ad411ade2c539226fa54ea1ec6f8af6a9563e5e070e989e5672a4bc5ad57eff",
+      "same_boot_as": "hardware.log",
+      "initial_burst_test": "long line truncated at 69 bytes; deadline; recovered with kill-line"
+    },
+    "dash_conformance_cases": 20,
+    "uart": "1500000n8, RX interrupt ring, paced commands at 2 ms/byte",
+    "final_health": "SILT_HEALTH_OK; 4169785 free pages reported during meminfo; returned to silt$",
+    "final_state": "silt$ prompt; serial port closed"
+  },
+  "limitation": {
+    "unpaced_input": "Initial long script command truncated at 69 echoed bytes; 60-second prompt deadline expired. Same boot recovered with canonical kill-line. All 18 expanded checks passed with paced input. No claim of lossless full-speed RX; exact source of loss not instrumented.",
+    "filesystem": "8 MiB private EL0 volatile seed, blockd Restart=no; bounded existing private tmp semantics",
+    "not_qualified": [
+      "persistent storage",
+      "networking",
+      "graphics",
+      "USB",
+      "general UART clock/pinmux or flow control",
+      "full Silt release matrix on physical hardware"
+    ]
+  },
+  "qemu_silt_diskless": {
+    "smp1": {
+      "kernel_sha256": "cd2f13a169bc681b72de3484764575ff514c4f1e10f7c826ecf6213d24c52051",
+      "cpus": 1,
+      "el2": false,
+      "storage_devices": 0,
+      "passed": [
+        "shell",
+        "identity",
+        "pipeline",
+        "working-directory",
+        "condition-status",
+        "file-redirection",
+        "subshell",
+        "coreutils-head-tail",
+        "script-file",
+        "background-wait",
+        "fork-stress"
+      ]
+    },
+    "smp8-first": {
+      "kernel_sha256": "cd2f13a169bc681b72de3484764575ff514c4f1e10f7c826ecf6213d24c52051",
+      "cpus": 8,
+      "el2": false,
+      "storage_devices": 0,
+      "passed": [
+        "shell",
+        "identity",
+        "pipeline",
+        "working-directory",
+        "condition-status",
+        "file-redirection",
+        "subshell",
+        "coreutils-head-tail",
+        "script-file",
+        "background-wait",
+        "fork-stress"
+      ]
+    },
+    "smp8-el2": {
+      "kernel_sha256": "cd2f13a169bc681b72de3484764575ff514c4f1e10f7c826ecf6213d24c52051",
+      "cpus": 8,
+      "el2": true,
+      "storage_devices": 0,
+      "passed": [
+        "shell",
+        "identity",
+        "pipeline",
+        "working-directory",
+        "condition-status",
+        "file-redirection",
+        "subshell",
+        "coreutils-head-tail",
+        "script-file",
+        "background-wait",
+        "fork-stress"
+      ]
+    },
+    "smp8-final-first": {
+      "kernel_sha256": "cd2f13a169bc681b72de3484764575ff514c4f1e10f7c826ecf6213d24c52051",
+      "cpus": 8,
+      "el2": false,
+      "storage_devices": 0,
+      "passed": [
+        "shell",
+        "identity",
+        "pipeline",
+        "coreutils-paths",
+        "coreutils-environment",
+        "coreutils-echo",
+        "coreutils-sigpipe",
+        "working-directory",
+        "condition-status",
+        "file-redirection",
+        "subshell",
+        "coreutils-head-tail",
+        "script-file",
+        "background-wait",
+        "fork-stress"
+      ]
+    },
+    "smp8-final-second": {
+      "kernel_sha256": "cd2f13a169bc681b72de3484764575ff514c4f1e10f7c826ecf6213d24c52051",
+      "cpus": 8,
+      "el2": false,
+      "storage_devices": 0,
+      "passed": [
+        "shell",
+        "identity",
+        "pipeline",
+        "coreutils-paths",
+        "coreutils-environment",
+        "coreutils-echo",
+        "coreutils-sigpipe",
+        "working-directory",
+        "condition-status",
+        "file-redirection",
+        "subshell",
+        "coreutils-head-tail",
+        "script-file",
+        "background-wait",
+        "fork-stress"
+      ]
+    },
+    "smp8-final-expanded": {
+      "kernel_sha256": "cd2f13a169bc681b72de3484764575ff514c4f1e10f7c826ecf6213d24c52051",
+      "cpus": 8,
+      "el2": false,
+      "storage_devices": 0,
+      "passed": [
+        "shell",
+        "identity",
+        "pipeline",
+        "coreutils-paths",
+        "coreutils-environment",
+        "coreutils-echo",
+        "coreutils-sigpipe",
+        "working-directory",
+        "condition-status",
+        "file-redirection",
+        "subshell",
+        "coreutils-head-tail",
+        "script-file",
+        "shebang-exec",
+        "dash-conformance",
+        "memory-report",
+        "background-wait",
+        "fork-stress"
+      ]
+    }
+  },
+  "normal_qemu_smp8": {
+    "passed": 109,
+    "failed": 0
+  },
+  "host_tests": {
+    "normal_qemu": 38,
+    "silt_qemu": 38,
+    "silt_rk3588": 38
+  },
+  "source_sha256": {
+    "adapters/arm64_dw_apb_uart.c": "cf7d93ef6a66b26eea290f9af15e13da1cfe0c612792b89c758b11420a7e5aa2",
+    "adapters/arm64_gicv3.c": "bc5ef88016f1f11d668c4e8691bacf1c7067dfb78589d42c6f73876cf534062c",
+    "adapters/kernel_platform.c": "a2bd493c35d7d7b2a998cd69a00dd73439e828310ab1186a3f892bb3f0dee0f2",
+    "apps/blockd.c": "f833bedecc8daaff5ee469ac34a426fbc2b86492b582f2e2433c7862033c16f5",
+    "apps/meson.build": "3d26031478f8fc0686aedededa54aeca04f3fb62766a3e31403182cc2e8d2dc5",
+    "apps/vfsd.c": "b51669f9adf6ac8db956d10c4f31b84553e45aa1c67a768afc7a5502b8148fae",
+    "core/boot_bundle.c": "5aab2d29ab59aa6f8645b499673ae786f1d1e1b4f83603da55e3c8f072038f5b",
+    "core/boot_bundle_runtime.h": "adc9578e3c3f27f94682a2c14fc565141169c2adefbe47583430e817fb8b134b",
+    "core/device_resource.c": "ef9f42cd88e1168a23cafe4214161c48c517d56ee0c2dcca5f2460bff264b238",
+    "core/device_resource.h": "ed2be958862082fda31b404cf95b25fcad778c2f42b8b377e5d984131740568b",
+    "core/kmain.c": "2c00d1fbdcb97e629544641e017c548bf7f8b882c0192a68b48a6814a02ed73b",
+    "core/service_runtime.c": "8c5ceb4ffe2040b3135eb3d0a1b9e13ab0a1f299c8d19f6b7e13bb89fb999f9f",
+    "meson.build": "1486bd544e05cc894c506f36bcb23cddac8159aced0a6a377cbb01c5ca4e9889",
+    "meson.options": "6ba7c6b61741df1944ea8e53d1f6f6c6749f02fe0ee21278a35319c3264cff88",
+    "ports/gic.h": "6df02fbeebd5c693a3ba36577cf1ccec578c45e8bd90bd8a7158b0785924853c",
+    "services/initd/app/capability_backend.c": "49486989b6dd1d9a21721d710e2ebce5e09fee5be9759475ea84c7e7663f5bb6",
+    "services/initd/app/main.c": "01f26db79de023d7511ad7c61b5fd1c0475cf9eb4fff783fd430b9bf1a1511a5",
+    "services/initd/meson.build": "baa9baa37b86a77c39c502a594c3bf812ba2e72d676e01f27d0353e41ccc4033",
+    "services/initd/units-silt-ram/blockd.service.unit": "f8d9a1aa3830550e6dbd1126323c49f2e5ac95ab7b275246e52c713ee85504eb",
+    "services/initd/units-silt-ram/default.target.unit": "5004f95e94a6930ad798fe8637cf1350cc6724d843f4efde7854243c8343f18f",
+    "services/initd/units-silt-ram/named.service.unit": "7f0ac76f53a5b3870912af233841ca97143b34c8c158f9d8130d902c9b2b052f",
+    "services/initd/units-silt-ram/shell.service.unit": "e962e419f331032c355324bb4d10fe19cb9f8f3bbabf05aeb1402290161696b0",
+    "services/initd/units-silt-ram/vfsd.service.unit": "abc7a4f7cc7bcf1bd4d14a82760a77b849d0af1f68fd87eba57da8f33b01b080",
+    "tests/host/gic_distributor_test.c": "8456050f546daa8d8b4a9401af8b295ce52edeb32e5c070a345e06109e34a72f",
+    "tools/embed_ram_image.py": "cd79d367c2e949ce80c0aa3c67b832c5067cc40cec9e4a075fbc4f7bdb310261",
+    "tools/menuconfig.py": "666d4ff51ba2bc6e673686ce2a2bb011525fe6b6ff64b06d6b278cb2b5b3333b",
+    "tools/test_silt_ram.py": "3a0846fc48f7212d482cad3ebfa6b2a410cbf62e4b1acd99c94c36d7a072b802",
+    "tools/test_silt_serial.py": "1eddcc6ed04193284e6f1fbcd70fd19d3812e2910d3490ad4a6e693ca0702220"
+  },
+  "evidence_sha256": {
+    "build-meson-host.log": "09b6d95dd24f7515a51b30806cef735537f712250d092ea94d024f3ed6eeee08",
+    "build-qemu-silt-ram-host.log": "2922b5fe8757b0dab66cbede697a391be9788bfdbef68b4e6b4a039c52ec756c",
+    "build-rk3588-silt-host.log": "7754444f20054ab9b5f3fc77148d48232e588e5f7f6ac842509d02330bb19160",
+    "hardware.log": "2e36048bd7a905e1bd9980282df6394a6a688edbede8a35e29f2b81d69bce57d",
+    "health.log": "b1431c48cabe4e7c3a67fc79844b376fa1b608e3b0af3d2bcd2f618619c0b367",
+    "paced-result.json": "d59409a3e660df00fdd1d7e439804b5dde16c30c753459a8dea7cd43ef711ab1",
+    "paced-tests.log": "10154da1e61cb3b7d8008f2063e1dd86e14e20009727b9f2336982629c277740",
+    "qemu-normal-smp8.log": "eb37cfacd6ae95bb425205676418a0313afb5ce01c2c8dbd6d3f299c7ba26423",
+    "smp1.log": "4fb3e4eb664f312a89954dbaf41c9de91de37d946450fdf4aaf43a218b5df418",
+    "smp8-el2.log": "ea748a554711fa2355a06d8dd3f8036cccc91e8c456fdcecf4cc3269ef709fd3",
+    "smp8-final-expanded.log": "ddd3c2c4723a5bf71aa8ab46545d70ad8d3c75609cb3b781cb66633b1c73b110",
+    "smp8-final-first.log": "ad47873506fd618683007a8d2ee4b55422bbfc59ba517b9adc7e556cf17384d9",
+    "smp8-final-second.log": "369f598379ff4528a184822e87f581677389179ac5fee9a4c842cb3a94f12eca",
+    "smp8-first.log": "4698f0f93bd341b320c027a4123d385157c539047dc4df3f6df87d1948d4bc82"
+  }
+}

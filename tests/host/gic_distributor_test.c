@@ -62,6 +62,14 @@ int main(void) {
     gic_unmask_spi(61);
     assert(*pending_clear == 0x12345678 && *group == 0xf8000000U && *config == 0xaa800000U);
 #endif
+#ifndef GIC_TEST_OLD
+    // A UART level source must not change adjacent sources' trigger bits.
+    volatile uint32_t* uart_config = GICD_ICFGR(365U / 16U);
+    *uart_config = 0xaaaaaaaaU;
+    gic_enable_spi_level(365, 0x80);
+    assert(*uart_config == (0xaaaaaaaaU & ~(3U << ((365U % 16U) * 2U))));
+    assert(*GICD_IPRIORITYR(365) == 0x80);
+#endif
     assert(munmap(mapping, 0x10000) == 0);
     printf("GIC distributor: %u lost shared-word updates in %u rounds\n", lost, g_iterations);
     return lost ? 1 : 0;

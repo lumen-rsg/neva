@@ -964,7 +964,7 @@ void kmain(uintptr_t dtb_base) {
     configure_cpu_topology(&hw, has_dtb);
     LOG_INFO_U("smp: cpu count=", g_cpu_count);
 
-    if (NEVA_KERNEL_PROBE) {
+    if (NEVA_KERNEL_PROBE || kernel_platform()->rk3588) {
         const KernelPlatform* platform = kernel_platform();
         if (has_dtb != 0 || hw.gicd_base != platform->gicd || hw.gicr_base != platform->gicr
             || hw.gicd_size != platform->gicd_size || hw.gicr_size < platform->gicr_size
@@ -998,7 +998,10 @@ void kmain(uintptr_t dtb_base) {
     // Publish typed hardware identities before any policy service starts.
     // Normal boot delegates block transports to blockd; EL1 does not claim
     // queues or parse disk filesystems.
-    if (!NEVA_KERNEL_PROBE) device_resource_init(has_dtb == 0 ? &hw : NULL);
+    if (!NEVA_KERNEL_PROBE) {
+        if (kernel_platform()->rk3588) device_resource_init_empty();
+        else device_resource_init(has_dtb == 0 ? &hw : NULL);
+    }
 
     // 2c. Initialize interrupt controller
     if (gic_init() < 0) panic_now("kernel-gic-init");
@@ -1064,6 +1067,7 @@ void kmain(uintptr_t dtb_base) {
     // 3b. Boot secondary CPUs (after all kernel init is complete)
     // Enable SMP-safe locking just before secondaries start running kernel code
     pmm_enable_smp();
+    kernel_boot_publish();
     smp_boot_secondaries(&hw);
 
     // 4. Hand off control to the Scheduler

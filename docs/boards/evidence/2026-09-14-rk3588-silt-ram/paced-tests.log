@@ -1,0 +1,70 @@
+                                                                     
+silt$ echo SILT_SHELL_OK
+SILT_SHELL_OK
+silt$ /bin/uname; /bin/cat /etc/os-release
+Silt
+NAME=Silt
+PRETTY_NAME="Silt OS"
+ID=silt
+VERSION_ID=0.1.0
+KERNEL=Neva
+ARCH=aarch64
+silt$ printf abcdef | /bin/wc -c
+6
+silt$ /bin/basename /one/two; /bin/dirname /one/two
+two
+/one
+silt$ export BOARD_CHECK=ENV_OK; /bin/printenv BOARD_CHECK
+ENV_OK
+silt$ /bin/echo COREUTILS_ECHO_OK
+COREUTILS_ECHO_OK
+silt$ /bin/yes Y | /bin/head -n 3 | /bin/wc -l
+3
+silt$ cd /bin; /bin/pwd; cd /
+/bin
+silt$ /bin/false; echo false=$?; /bin/true; echo true=$?
+false=1
+true=0
+silt$ echo RAM_WRITE_OK > /tmp/board-test; /bin/cat /tmp/board-test
+RAM_WRITE_OK
+silt$ x=outer; (x=inner; echo $x); echo $x
+inner
+outer
+silt$ printf 'one\ntwo\nthree\n' | /bin/head -n 2 | /bin/tail -n 1
+two
+silt$ printf '#!/bin/sh\necho SHEBANG_OK\n' > /tmp/board-test; /bin/sh /tmp/board-test
+SHEBANG_OK
+silt$ /boot/check-shebang.sh "two words" ""; echo script=$?
+D5_SCRIPT: argc=2 first=<two words> second=<> env=
+script=23
+silt$ /bin/sh /boot/d5-conformance.sh
+D5_CASE_PASS: arithmetic
+D5_CASE_PASS: defaults
+D5_CASE_PASS: trim
+D5_CASE_PASS: command-sub
+D5_CASE_PASS: field-split
+D5_CASE_PASS: quoted-empty
+D5_CASE_PASS: glob-class
+D5_CASE_PASS: dollarsq-pattern
+D5_CASE_PASS: octal-quote
+D5_CASE_PASS: function-return
+D5_CASE_PASS: subshell-isolation
+D5_CASE_PASS: short-circuit
+D5_CASE_PASS: loop
+D5_CASE_PASS: case-fallthrough
+D5_CASE_PASS: read-ifs
+D5_CASE_PASS: heredoc
+D5_CASE_PASS: quoted-heredoc
+D5_CASE_PASS: external-empty
+D5_CASE_PASS: export-exec
+D5_CASE_PASS: exit-trap
+D5_CONFORMANCE: 20 passed
+silt$ /bin/meminfo
+Kernel heap: 314752 / 1179648 bytes
+Physical pages: 4169788 free / 4193792 total
+silt$ (exit 7) & p=$!; wait $p; echo wait=$?
+wait=7
+[1] + Done(7) (exit 7)
+silt$ i=0; while [ $i -lt 20 ]; do ( /bin/true ) || break; i=$((i+1)); done; echo forks=$i
+forks=20
+silt$ 

@@ -1,0 +1,6 @@
+
+silt$ /bin/meminfo; echo SILT_HEALTH_OK
+Kernel heap: 315040 / 1179648 bytes
+Physical pages: 4169785 free / 4193792 total
+SILT_HEALTH_OK
+silt$ 

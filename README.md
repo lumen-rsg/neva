@@ -112,7 +112,8 @@ boot profile. QEMU virt remains the default full-kernel target. The
 [Orange Pi 5 Ultra / RK3588 target](docs/boards/orangepi-5-ultra.md) builds a
 U-Boot-loadable diagnostic Image with eight-core SMP, MMU/GIC support, verified
 ASID/TLB transitions, and a production page allocator tested across the board’s
-usable 16 GiB RAM.
+usable 16 GiB RAM. Its explicit [`silt-ram` profile](docs/architecture/rk3588-silt-ram.md)
+boots a volatile Silt/Dash session over UART with eight CPUs and EL0 NevFS services.
 
 ### Run targets
 

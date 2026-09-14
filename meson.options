@@ -8,9 +8,9 @@ option(
 option(
     'boot_profile',
     type: 'combo',
-    choices: ['auto', 'kernel', 'diagnostic', 'high', 'kernel-probe'],
+    choices: ['auto', 'kernel', 'diagnostic', 'high', 'kernel-probe', 'silt-ram'],
     value: 'auto',
-    description: 'auto selects full QEMU or RK3588 diagnostic; kernel-probe tests the production EL1 scheduler',
+    description: 'auto selects full QEMU or RK3588 diagnostic; silt-ram boots diskless Silt',
 )
 option(
     'kernel_log_level',
@@ -20,3 +20,6 @@ option(
     value: 1,
     description: 'Compile-time kernel log threshold (0=debug, 3=error)',
 )
+
+option('silt_rootfs', type: 'string', value: '',
+       description: 'Existing Silt NevFS image embedded in the silt-ram EL0 block service')

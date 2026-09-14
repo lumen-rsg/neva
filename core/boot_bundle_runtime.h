@@ -18,3 +18,7 @@ int boot_bundle_kernel_artifact(NevaObject* object, const char* name,
 
 // Negative-path integration probe used only by the dedicated recovery kernel.
 int boot_bundle_corruption_self_test(void);
+
+// Borrow an immutable executable while the caller retains this artifact object.
+// Rejects other File implementations and non-executable bundle entries.
+int boot_bundle_executable_view(NevaObject* object, const void** bytes, uint32_t* size);

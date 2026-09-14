@@ -20,39 +20,19 @@ static const KernelPlatform g_platform = {
 };
 const KernelPlatform* kernel_platform(void) { return &g_platform; }
 
-#ifdef NEVA_BOARD_RK3588
-static void uart_putc(IConsole* console, char value) {
-    (void)console;
-    if (value == '\n') (void)early_console_putc('\r');
-    (void)early_console_putc(value);
-}
-static void uart_print(IConsole* console, const char* text) {
-    while (*text) uart_putc(console, *text++);
-}
-static char uart_getc(IConsole* console) {
-    (void)console;
-    int value = early_console_getc();
-    return value < 0 ? 0 : (char)value;
-}
-static const IConsoleVTable g_uart_vtable = {
-    .putc = uart_putc, .print = uart_print, .getc = uart_getc,
-};
-static IConsole g_uart;
-#endif
+extern IConsole* dw_apb_uart_init(void);
+extern int dw_apb_uart_enable_rx_irq(void);
 
 IConsole* kernel_console_init(void) {
 #ifdef NEVA_BOARD_RK3588
-    early_console_set_base((uintptr_t)mmio_to_kernel(g_platform.uart));
-    early_console_init();
-    object_init_typed(&g_uart.base, &g_uart_vtable.base_vtable, NEVA_OBJECT_CONSOLE);
-    return &g_uart;
+    return dw_apb_uart_init();
 #else
     return pl011_uart_init();
 #endif
 }
 int kernel_console_enable_rx_irq(void) {
 #ifdef NEVA_BOARD_RK3588
-    return 0; // The explicit kernel-probe profile polls the firmware-owned UART.
+    return dw_apb_uart_enable_rx_irq();
 #else
     return pl011_uart_enable_rx_irq();
 #endif

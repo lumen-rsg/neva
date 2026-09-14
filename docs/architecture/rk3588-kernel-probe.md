@@ -6,9 +6,10 @@ MMU, PMM, GICv3, architectural timer, exception vectors and SMP scheduler. Its
 require execution on every online CPU, and restore the exact free-page count.
 The command `h` prints the worker count, CPU mask, free pages and timer progress.
 
-This profile has no EL0 service graph or device delegation. It polls the
-firmware-configured UART2 and does not start storage, Silt or Dash. The established
+This profile has no EL0 service graph or device delegation. Its worker polls the
+console API (the current UART adapter buffers RX interrupts) and does not start storage, Silt or Dash. The established
 `auto` selection remains unchanged; a normal `kernel` profile is still QEMU-only.
+The later [`silt-ram` profile](rk3588-silt-ram.md) adds the board's EL0 Silt session.
 
 ## Physical checkpoint — 2026-09-14
 
