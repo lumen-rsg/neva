@@ -4,8 +4,13 @@
 
 A separate `boot_profile=high` now implements the accepted TTBR1 kernel layout,
 empty idle TTBR0, high stacks/vectors, mapped UART/GIC, and production PMM access
-through a sparse direct map. It has passed eight-CPU QEMU qualification; the
-Orange Pi candidate is built but its physical run is pending UART access.
+through a sparse direct map. It has passed eight-CPU QEMU and physical Orange Pi
+qualification: 121 expected protection faults, timer/SGI delivery on all cores,
+and the low-VA address-clash check. Two allocation passes each exhausted and
+restored 4,183,313 free pages (15.958 GiB) across all four banks, with block-boundary
+content checks. The exact Image SHA-256 is
+`0f40b1f3dc89939a991a89fd4b7479c70380124f6d45035a5a9db8b1b7215dbf`
+(board CRC32 `ca2561f4`).
 See [high-address bring-up](../architecture/arm64-high-bringup.md) for commands,
 exact artifacts, verification and remaining scheduler/EL0 work.
 

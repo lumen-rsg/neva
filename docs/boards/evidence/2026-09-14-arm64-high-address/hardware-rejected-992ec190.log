@@ -1,0 +1,29 @@
+
+=> loady 0x02000000
+## Ready for binary (ymodem) download to 0x02000000 at 1500000 bps...
+C## Total Size      = 0x00009018 = 36888 Bytes
+## Start Addr      = 0x02000000
+=> crc32 0x02000000 9018
+crc32 for 02000000 ... 02009017 ==> 38ea2a27
+=> fdt move ${fdtcontroladdr} 0x12000000 0x40000
+Working FDT set to 12000000
+=> booti 0x02000000 - 0x12000000
+## Flattened Device Tree blob at 12000000
+   Booting using the fdt blob at 0x12000000
+Working FDT set to 12000000
+   Loading Device Tree to 00000000ecb8b000, end 00000000ecbcdfff ... OK
+Working FDT set to ecb8b000
+
+Starting kernel ...
+
+NEVA_HIGH_ENTRY: orangepi-5-ultra
+entry_EL=0x0000000000000002
+[ INF ] DTB: RAM size=4024434688
+[ INF ] DTB: virtio count=0
+[ INF ] DTB: cpu_count=8
+[ INF ] DTB: psci_conduit=2
+[ INF ] DTB: RAM size=4024434688
+[ INF ] DTB: virtio count=0
+[ INF ] DTB: cpu_count=8
+[ INF ] DTB: psci_conduit=2
+NEVA_HIGH_FAIL: table construction

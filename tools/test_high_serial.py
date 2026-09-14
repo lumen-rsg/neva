@@ -7,6 +7,7 @@ Uses volatile RAM only; never writes storage or saves firmware environment.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import struct
@@ -57,9 +58,16 @@ def main():
         capture_until(rb'=>\s*$', 3)
         port.write(b'loady 0x02000000\r')
         capture_until(rb'Ready for binary \(ymodem\) download[^\n]*\n', 5)
-        send = subprocess.run(['sb', '--ymodem', '--binary', str(image)],
-                              stdin=port.fileno(), stdout=port.fileno(), stderr=subprocess.PIPE,
-                              timeout=60)
+        # pyserial opens O_NONBLOCK; lrzsz expects blocking reads and otherwise
+        # treats EAGAIN as an immediate pathname handshake timeout.
+        os.set_blocking(port.fileno(), True)
+        try:
+            send = subprocess.run(['sb', '--ymodem', '--binary', str(image)],
+                                  stdin=port.fileno(), stdout=port.fileno(), stderr=subprocess.PIPE,
+                                  timeout=60)
+        finally:
+            os.set_blocking(port.fileno(), False)
+            port.timeout = 0.1
         (args.output / 'ymodem.log').write_bytes(send.stderr)
         if send.returncode:
             raise RuntimeError('YMODEM transfer failed')

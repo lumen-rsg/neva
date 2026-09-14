@@ -27,6 +27,12 @@ def run(image, output, cpus, el2, ram='128M', relocated=False, negative=False, r
         dtb = output / (name + '.dtb')
         subprocess.run(command + ['-machine', f'dumpdtb={dtb}'], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        # A valid UART compatible need not use the legacy parser's node name.
+        # Keep the length/DTB structure unchanged and exercise the board binding
+        # with an unpopulated DtbInfo.uart_base hint (as on RK3588 serial2).
+        blob = dtb.read_bytes()
+        assert b'pl011@' in blob, 'missing UART rename regression site'
+        dtb.write_bytes(blob.replace(b'pl011@', b'serio@'))
         stub = output / (name + '.bin')
         # Physical entry supplies x0=DTB and branches to a different Image PA.
         stub.write_bytes(struct.pack('<IIIIQQ', 0x58000080, 0x580000a1, 0xd61f0020, 0,

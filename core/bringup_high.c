@@ -175,12 +175,14 @@ static int prepare_tables(void) {
             if (limit > end && map_ram(end, limit) < 0) return -1;
         } else if (map_ram(begin, limit) < 0) return -1;
     }
-    if (!image_contained || g_info.uart_base != NEVA_DIAG_UART_BASE
+    // UART is selected by the board adapter, as in the original diagnostic.
+    // DtbInfo.uart_base is a legacy name-based hint, not a chosen/alias resolver.
+    if (!image_contained
         || g_info.gicd_base != NEVA_DIAG_GICD_BASE || g_info.gicd_size != 0x10000
         || g_info.gicr_base != NEVA_DIAG_GICR_BASE || g_info.gicr_size < 0x20000
         || g_info.gicr_size > 0x1000000 || (g_info.gicr_size & 4095U)
         || g_info.timer_intid != 30) return -1;
-    if (high_boot_map(KERNEL_MMIO_BASE + g_info.uart_base, g_info.uart_base, 4096, BOOT_MAP_DEVICE) < 0
+    if (high_boot_map(KERNEL_MMIO_BASE + NEVA_DIAG_UART_BASE, NEVA_DIAG_UART_BASE, 4096, BOOT_MAP_DEVICE) < 0
         || high_boot_map(KERNEL_MMIO_BASE + g_info.gicd_base, g_info.gicd_base,
                          g_info.gicd_size, BOOT_MAP_DEVICE) < 0
         || high_boot_map(KERNEL_MMIO_BASE + g_info.gicr_base, g_info.gicr_base,
@@ -227,7 +229,7 @@ static int protections(void) {
         || vbar < KERNEL_IMAGE_BASE || !ttbr1 || ttbr1 == ttbr0 || (ttbr1 >> 48)) return -1;
     g_stacks[cpu] = sp; g_vectors[cpu] = vbar; g_upper_roots[cpu] = ttbr1;
     if (cpu && ttbr1 != g_upper_roots[0]) return -1;
-    if (probe(g_image_physical, 0) < 0 || probe(g_info.uart_base, 0) < 0
+    if (probe(g_image_physical, 0) < 0 || probe(NEVA_DIAG_UART_BASE, 0) < 0
         || probe((uintptr_t)_start, 1) < 0 || probe((uintptr_t)__diagnostic_text_end, 1) < 0
         || probe(KERNEL_DIRECT_BASE + g_image_physical, 1) < 0
         || probe(KERNEL_DIRECT_BASE + image_physical(__diagnostic_text_end), 1) < 0
@@ -236,7 +238,7 @@ static int protections(void) {
     uintptr_t guard = cpu ? (uintptr_t)__diagnostic_secondary_stacks + (cpu - 1) * 0x8000
         : (uintptr_t)__diagnostic_stack_bottom - 4096;
     if (probe(guard, 0) < 0 || probe(KERNEL_DIRECT_BASE + image_physical((void*)guard), 0) < 0) return -1;
-    if (probe(KERNEL_DIRECT_BASE + g_info.uart_base, 0) < 0) return -1;
+    if (probe(KERNEL_DIRECT_BASE + NEVA_DIAG_UART_BASE, 0) < 0) return -1;
     for (size_t i = 0; i < g_memory.bank_count; i++) {
         uintptr_t end = g_memory.banks[i].base + g_memory.banks[i].size;
         int another_bank = 0;
@@ -332,7 +334,7 @@ static void allocation_exhaustion(void) {
 }
 
 _Noreturn void high_main(uint64_t cpu) {
-    if (!cpu) early_console_set_base(KERNEL_MMIO_BASE + g_info.uart_base);
+    if (!cpu) early_console_set_base(KERNEL_MMIO_BASE + NEVA_DIAG_UART_BASE);
     if (protections() < 0) fail("high/low permissions");
     if (!cpu) {
         if (high_boot_map(KERNEL_DIRECT_BASE, 0, 4096, BOOT_MAP_RW) == 0) fail("mutable boot tables");

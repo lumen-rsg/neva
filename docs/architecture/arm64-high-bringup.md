@@ -52,8 +52,21 @@ contains exact artifact hashes and logs. At this checkpoint:
 - The all-free-RAM command exhausts allocation, samples each block's boundaries,
   and restores all pages. It does not perform the earlier diagnostic's full-byte
   DRAM patterns.
-- The Orange Pi candidate has passed build, Image and table checks. Physical
-  qualification is pending because another program holds the UART lock.
+- The corrected Orange Pi Image passed one physical boot through U-Boot, with
+  all eight CPUs using high stacks/vectors, a common TTBR1 root and empty TTBR0.
+  All 121 expected protection faults, the low-VA collision check, timers and SGIs
+  passed. Two runs each allocated and restored 4,183,313 pages / 17,134,850,048
+  bytes (15.958 GiB) across all four banks, sampling 4,096 block boundaries per
+  run. The highest allocated end was PA `0x600000000`; UART remained responsive.
+  Board CRC32 `ca2561f4` matched the retained Image. See the
+  [physical transcript](../boards/evidence/2026-09-14-arm64-high-address/hardware.log).
+
+The first board candidate stopped before MMU enable because the high profile
+required `DtbInfo.uart_base`, a legacy name-based hint that does not resolve this
+board's `serial2` alias. The high profile now uses the established board UART
+binding. The relocated QEMU test renames its UART node to prove that binding
+works without the legacy hint. The serial loader also supplies blocking I/O to
+lrzsz during YMODEM and restores pyserial's nonblocking mode afterward.
 
 ## Reproduce
 
@@ -76,7 +89,7 @@ volatile board RAM and does not save firmware environment or flash storage:
 
 ```sh
 build-rk3588/host-tools/bin/python tools/test_high_serial.py \
-  build-rk3588-high/qualified/992ec190ed1b9ded3b5e1ad53bf2a6772b2263f6607ec1a76fd7c69f78c67550/neva-Image \
+  build-rk3588-high/qualified/0f40b1f3dc89939a991a89fd4b7479c70380124f6d45035a5a9db8b1b7215dbf/neva-Image \
   --output build-rk3588-high/hardware
 ```
 

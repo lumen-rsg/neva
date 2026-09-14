@@ -4,21 +4,21 @@
   "scope": "Physical address contracts and a separate EL1 high-address SMP boot diagnostic; full kernel remains identity mapped",
   "artifacts": {
     "qemu-virt": {
-      "path": "build-qemu-high/qualified/7ffd44d1a85bc5fa152f62f475577cc23fbfe9143be78c422e08229d0cbfb5df/neva-Image",
-      "sha256": "7ffd44d1a85bc5fa152f62f475577cc23fbfe9143be78c422e08229d0cbfb5df",
-      "crc32": "e8618406",
+      "path": "build-qemu-high/qualified/1b66e240e1b3db0daa520f1e70193d706399d82001f9da4298adffd179154ad9/neva-Image",
+      "sha256": "1b66e240e1b3db0daa520f1e70193d706399d82001f9da4298adffd179154ad9",
+      "crc32": "bf85d9dd",
       "bytes": 36888,
       "reserved_bytes": 786432,
       "physically_booted": false,
       "qemu_booted": true
     },
     "orangepi-5-ultra": {
-      "path": "build-rk3588-high/qualified/992ec190ed1b9ded3b5e1ad53bf2a6772b2263f6607ec1a76fd7c69f78c67550/neva-Image",
-      "sha256": "992ec190ed1b9ded3b5e1ad53bf2a6772b2263f6607ec1a76fd7c69f78c67550",
-      "crc32": "38ea2a27",
+      "path": "build-rk3588-high/qualified/0f40b1f3dc89939a991a89fd4b7479c70380124f6d45035a5a9db8b1b7215dbf/neva-Image",
+      "sha256": "0f40b1f3dc89939a991a89fd4b7479c70380124f6d45035a5a9db8b1b7215dbf",
+      "crc32": "ca2561f4",
       "bytes": 36888,
       "reserved_bytes": 786432,
-      "physically_booted": false,
+      "physically_booted": true,
       "qemu_booted": false
     }
   },
@@ -89,7 +89,8 @@
       "256 production PMM rounds per CPU, orders 0-5, exact free-page restoration",
       "independent EL1 test mapping at low VA 0x02000000, then unmapped",
       "all free pages allocated, block boundary patterns checked, allocator restored",
-      "4 GiB QEMU RAM allocation above PA 0x100000000"
+      "4 GiB QEMU RAM allocation above PA 0x100000000",
+      "board-selected UART remains usable when the DTB legacy UART-name hint is absent"
     ],
     "limits": [
       "all-free-RAM check samples block boundaries; it is not a full-byte DRAM test",
@@ -97,12 +98,94 @@
     ]
   },
   "physical_board": {
-    "status": "pending",
-    "blocker": "another program holds the exclusive /dev/ttyUSB0 lock"
+    "status": "passed",
+    "board": "Orange Pi 5 Ultra",
+    "soc": "RK3588",
+    "entry_el": 2,
+    "runtime_el": 1,
+    "result": {
+      "image": "build-rk3588-high/qualified/0f40b1f3dc89939a991a89fd4b7479c70380124f6d45035a5a9db8b1b7215dbf/neva-Image",
+      "sha256": "0f40b1f3dc89939a991a89fd4b7479c70380124f6d45035a5a9db8b1b7215dbf",
+      "crc32": "ca2561f4",
+      "bytes": 36888,
+      "reserved_bytes": 786432,
+      "board_crc32_matched": true,
+      "cpus": 8,
+      "free_pages": 4183313,
+      "allocation_runs": 2,
+      "banks_seen": [
+        15,
+        15
+      ],
+      "highest_allocated_end": "0x600000000",
+      "timer_irqs": [
+        11,
+        29,
+        29,
+        29,
+        29,
+        29,
+        30,
+        30
+      ],
+      "protection_faults": [
+        16,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15
+      ],
+      "shared_ttbr1_pa": "0x2012000",
+      "scope": "EL1 high-address diagnostic, block boundary samples; no EL0 or full-byte DRAM test"
+    },
+    "physical_image_load": "0x02000000",
+    "virtual_image_base": "0xffff800000000000",
+    "empty_ttbr0_pa": "0x2013000",
+    "shared_ttbr1_pa": "0x2012000",
+    "expected_faults_total": 121,
+    "usable_bytes": 17134850048,
+    "sampled_blocks_per_allocation_run": 4096,
+    "sgi_all_cpus": true,
+    "low_virtual_address_collision_test": true,
+    "uart_responsive_after_allocation": true,
+    "limits": [
+      "one physical boot with two allocation passes",
+      "EL1-only diagnostic; no scheduler or EL0 services",
+      "RAM check samples block boundaries, not all bytes"
+    ]
   },
   "remaining": [
-    "physical qualification of the retained Orange Pi candidate",
     "full QEMU kernel TTBR1/TTBR0 split and EL0 isolation tests",
     "RK3588 full-kernel resource bindings and eight-core scheduler/VM/Silt qualification"
+  ],
+  "physical_qualification_at_utc": "2026-09-14T11:41:25.774763+00:00",
+  "qualified_source_base_commit": "07b27b8",
+  "superseded_artifacts": {
+    "qemu-virt": {
+      "path": "build-qemu-high/qualified/7ffd44d1a85bc5fa152f62f475577cc23fbfe9143be78c422e08229d0cbfb5df/neva-Image",
+      "sha256": "7ffd44d1a85bc5fa152f62f475577cc23fbfe9143be78c422e08229d0cbfb5df",
+      "crc32": "e8618406",
+      "bytes": 36888,
+      "reserved_bytes": 786432,
+      "physically_booted": false,
+      "qemu_booted": true
+    },
+    "orangepi-5-ultra": {
+      "path": "build-rk3588-high/qualified/992ec190ed1b9ded3b5e1ad53bf2a6772b2263f6607ec1a76fd7c69f78c67550/neva-Image",
+      "sha256": "992ec190ed1b9ded3b5e1ad53bf2a6772b2263f6607ec1a76fd7c69f78c67550",
+      "crc32": "38ea2a27",
+      "bytes": 36888,
+      "reserved_bytes": 786432,
+      "physically_booted": true,
+      "qemu_booted": false,
+      "qualification": "rejected before MMU enable: UART hint incorrectly required"
+    }
+  },
+  "fixes": [
+    "use the board UART binding rather than the legacy name-based DTB hint",
+    "give lrzsz blocking serial I/O during YMODEM, restoring pyserial nonblocking mode afterward"
   ]
 }
