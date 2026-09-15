@@ -1,0 +1,139 @@
+
+fc40c140: 2020400a 0160c93b 20180101 08290085  .@  ;.`.... ..).
+fc40c150: 47822010 04204108 075e8020 03880800  . .G.A . .^.....
+fc40c160: 00820000 4155065a 00000000 20300000  ....Z.UA......0 
+fc40c170: 003f0000 00202041 00000000 00800000  ..?.A  .........
+=> usb reset
+resetting USB...
+USB XHCI 1.10
+USB EHCI 1.00
+USB OHCI 1.0
+USB EHCI 1.00
+USB OHCI 1.0
+USB XHCI 1.10
+Bus usb@fc000000: 2 USB Device(s) found
+Bus usb@fc800000: 1 USB Device(s) found
+Bus usb@fc840000: 1 USB Device(s) found
+Bus usb@fc880000: 1 USB Device(s) found
+Bus usb@fc8c0000: 1 USB Device(s) found
+Bus usb@fc400000: 1 USB Device(s) found
+       scanning usb for storage devices... 0 Storage Device(s) found
+=> usb tree
+USB device tree:
+  1  Hub (5 Gb/s, 0mA)
+  |  U-Boot XHCI Host Controller 
+  |
+  |+-2  Human Interface (12 Mb/s, 500mA)
+       SINO WEALTH Gaming KB  
+     
+  1  Hub (480 Mb/s, 0mA)
+     u-boot EHCI Host Controller 
+   
+  1  Hub (12 Mb/s, 0mA)
+      U-Boot Root Hub 
+   
+  1  Hub (480 Mb/s, 0mA)
+     u-boot EHCI Host Controller 
+   
+  1  Hub (12 Mb/s, 0mA)
+      U-Boot Root Hub 
+   
+  1  Hub (5 Gb/s, 0mA)
+     U-Boot XHCI Host Controller 
+   
+=> usb info
+1: Hub,  USB Revision 3.0
+ - U-Boot XHCI Host Controller 
+ - Class: Hub
+ - PacketSize: 512  Configurations: 1
+ - Vendor: 0x0000  Product 0x0000 Version 1.0
+   Configuration: 1
+   - Interfaces: 1 Self Powered 0mA
+     Interface: 0
+     - Alternate Setting 0, Endpoints: 1
+     - Class Hub
+     - Endpoint 1 In Interrupt MaxPacket 8 Interval 255ms
+
+2: Human Interface,  USB Revision 1.10
+ - SINO WEALTH Gaming KB  
+ - Class: (from Interface) Human Interface
+ - PacketSize: 8  Configurations: 1
+ - Vendor: 0x258a  Product 0x002a Version 18.16
+   Configuration: 1
+   - Interfaces: 2 Bus Powered Remote Wakeup 500mA
+     Interface: 0
+     - Alternate Setting 0, Endpoints: 1
+     - Class Human Interface, Subclass: Boot Keyboard
+     - Endpoint 1 In Interrupt MaxPacket 8 Interval 1ms
+     Interface: 1
+     - Alternate Setting 0, Endpoints: 1
+     - Class Human Interface, Subclass: None
+     - Endpoint 2 In Interrupt MaxPacket 16 Interval 1ms
+
+1: Hub,  USB Revision 2.0
+ - u-boot EHCI Host Controller 
+ - Class: Hub
+ - PacketSize: 64  Configurations: 1
+ - Vendor: 0x0000  Product 0x0000 Version 1.0
+   Configuration: 1
+   - Interfaces: 1 Self Powered 0mA
+     Interface: 0
+     - Alternate Setting 0, Endpoints: 1
+     - Class Hub
+     - Endpoint 1 In Interrupt MaxPacket 8 Interval 255ms
+
+1: Hub,  USB Revision 1.10
+ -  U-Boot Root Hub 
+ - Class: Hub
+ - PacketSize: 8  Configurations: 1
+ - Vendor: 0x0000  Product 0x0000 Version 0.0
+   Configuration: 1
+   - Interfaces: 1 Self Powered 0mA
+     Interface: 0
+     - Alternate Setting 0, Endpoints: 1
+     - Class Hub
+     - Endpoint 1 In Interrupt MaxPacket 2 Interval 255ms
+
+1: Hub,  USB Revision 2.0
+ - u-boot EHCI Host Controller 
+ - Class: Hub
+ - PacketSize: 64  Configurations: 1
+ - Vendor: 0x0000  Product 0x0000 Version 1.0
+   Configuration: 1
+   - Interfaces: 1 Self Powered 0mA
+     Interface: 0
+     - Alternate Setting 0, Endpoints: 1
+     - Class Hub
+     - Endpoint 1 In Interrupt MaxPacket 8 Interval 255ms
+
+1: Hub,  USB Revision 1.10
+ -  U-Boot Root Hub 
+ - Class: Hub
+ - PacketSize: 8  Configurations: 1
+ - Vendor: 0x0000  Product 0x0000 Version 0.0
+   Configuration: 1
+   - Interfaces: 1 Self Powered 0mA
+     Interface: 0
+     - Alternate Setting 0, Endpoints: 1
+     - Class Hub
+     - Endpoint 1 In Interrupt MaxPacket 2 Interval 255ms
+
+1: Hub,  USB Revision 3.0
+ - U-Boot XHCI Host Controller 
+ - Class: Hub
+ - PacketSize: 512  Configurations: 1
+ - Vendor: 0x0000  Product 0x0000 Version 1.0
+   Configuration: 1
+   - Interfaces: 1 Self Powered 0mA
+     Interface: 0
+     - Alternate Setting 0, Endpoints: 1
+     - Class Hub
+     - Endpoint 1 In Interrupt MaxPacket 8 Interval 255ms
+
+=> md.l fc000420 8
+fc000420: 00000603 00000000 00000000 00000000  ................
+fc000430: 002802a0 00000000 00000000 00000000  ..(.............
+=> md.l fc400420 8
+fc400420: 002002a0 00000000 00000000 00000000  .. .............
+fc400430: 002802a0 00000000 00000000 00000000  ..(.............
+=> 

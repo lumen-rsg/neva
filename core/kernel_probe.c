@@ -8,6 +8,9 @@
 #include "panic.h"
 #include "timekeeping.h"
 #include "spinlock.h"
+#if NEVA_USB_PROBE
+#include "usb_probe.h"
+#endif
 
 extern void* kmalloc(size_t size);
 static IConsole* g_probe_console;
@@ -58,6 +61,9 @@ static _Noreturn void probe_worker(uint64_t index) {
             LOG_INFO_U("KERNEL_PROBE: worker rounds=", g_rounds[i]);
         }
         probe_status();
+#if NEVA_USB_PROBE
+        usb_probe_run();
+#endif
         LOG_INFO0("KERNEL_PROBE_READY: scheduler/PMM on all CPUs; h=status\n");
         const IConsoleVTable* console = (const IConsoleVTable*)g_probe_console->base.vtable;
         for (;;) {

@@ -1,0 +1,100 @@
+{
+  "date": "2026-09-15",
+  "base_commit": "be532c3",
+  "status": "physically verified descriptor probe",
+  "board": "Orange Pi 5 Ultra, 16 GiB",
+  "uart": "/dev/ttyUSB0, 1500000 baud 8N1",
+  "connector": "top blue USB3 Type-A, also used for rkdevtool; USB2 root port 1",
+  "controller": {
+    "mmio": "0xfc000000",
+    "xhci_version": "1.10",
+    "context_bytes": 64,
+    "scratchpad_pages": 1,
+    "dma_bits": 32,
+    "mode": "EL1 polling; controller interrupts disabled"
+  },
+  "keyboard": {
+    "vendor": "258a",
+    "product": "002a",
+    "firmware_name": "SINO WEALTH Gaming KB",
+    "speed": "full-speed (12 Mbps)",
+    "configuration_bytes": 59,
+    "interfaces": [
+      {
+        "number": 0,
+        "class": 3,
+        "subclass": 1,
+        "protocol": 1,
+        "endpoints": 1
+      },
+      {
+        "number": 1,
+        "class": 3,
+        "subclass": 0,
+        "protocol": 0,
+        "endpoints": 1
+      }
+    ]
+  },
+  "final": {
+    "image_sha256": "8efd57e2963448056183f9bc0e920519626308e232bc94d19910100adee27f2a",
+    "crc32": "3e2ae7b5",
+    "board_crc_matched": true,
+    "bytes": 1413240,
+    "reserved_bytes": 2994176,
+    "transfer_bytes": 427174,
+    "cpus": 8,
+    "passed": [
+      "USB_PROBE_COMMAND_WRAP_OK: 600 correlated completions",
+      "USB_PROBE_DEVICE_DESCRIPTOR_OK",
+      "USB_PROBE_ENUMERATION_OK",
+      "USB_PROBE_HALTED",
+      "KERNEL_PROBE: execution CPU mask=255",
+      "KERNEL_PROBE: workers completed=16",
+      "smp: online cpus=8"
+    ],
+    "input_interval_ms": 2.0,
+    "scope": "Polled privileged xHCI USB2 descriptor probe; firmware PHY/clock prerequisite; no EL0 USB"
+  },
+  "failed_probe": {
+    "image_sha256": "3fb283c933e81f611a1e30c267180ddfc0d646342dee5d8cb8835fc2ca3946eb",
+    "result": "600 command completions passed, port disconnected because firmware disabled VBUS; controller halted",
+    "log": "hardware-v1.log"
+  },
+  "handoff": {
+    "firmware_setup": "usb start; usb tree; usb stop; verify both xHCI controllers halted",
+    "observed_gpio4_dr": {
+      "usb_started": "0x200",
+      "usb_stopped": "0x0"
+    },
+    "fix": "Restore GPIO4 B1 VBUS, PHY clock/suspend and DWC3 host role; restore inactive electrical state after halt"
+  },
+  "validation": {
+    "host_tests": 41,
+    "sanitizers": "AddressSanitizer and UBSan passed; leak detection disabled because host sandbox uses ptrace; parser allocates no heap",
+    "qemu": "8 CPUs, EL2, 4 GiB, kernel-probe without USB, PASS",
+    "qemu_elf_sha256": "3013a60bdc24b2a22a939338da1e21cc25dda1236d56290d9baa76c3860e03b5",
+    "hardware": "8 CPUs, 16 scheduler/PMM workers, 600 correlated commands with two command/event wraps, descriptor reads, disable slot, halt, UART liveness"
+  },
+  "limitations": [
+    "Firmware initializes clocks, PHY tuning and pin mux; not cold USB bring-up",
+    "One direct USB2 device on controller 0 root port 1; only the keyboard listed above physically tested",
+    "Descriptor reads only; no SET_CONFIGURATION, interrupt endpoint or HID input",
+    "Privileged diagnostic only; no EL0 USB service, IRQ delegation, DMA capability or SMMU integration",
+    "No hubs, SuperSpeed, hotplug service or USB storage transfers; configuration descriptors bounded to 512 bytes and 8 interface/alternate records"
+  ],
+  "storage": "No SD or USB storage writes; flashed Silt image unchanged",
+  "logs_sha256": {
+    "hardware-v1.log": "1d69810f3caa32b7b35ca5a727b6ddcca55e5d8e3dfdd2e9eca2f56bd523e8c4",
+    "hardware-final.log": "9ba912a8a4157404f4338a8e8feaf2d4daf4c3d1b50da275798df5b3d4a8ca36",
+    "hardware-final.json": "7aaa64ac30c5141a42989a45070160baa863e3b6137d6b81e1660d41f6e08a62",
+    "uboot-keyboard.log": "7b5522c9ba866527d2c63270b049ad10b6521e47c30bb6b2b79b01fc171cf034",
+    "uboot-controllers.log": "d1b43c1ee9e33712f0ab01b91f8cee770886c7c5b3a272bc9b718e87aa96c5d2",
+    "uboot-phy.log": "4e3ea9247cd3d2e8e63bdcae8cb218c9995c279ba201a164fb7ebe67aa920b45",
+    "uboot-vbus.log": "ba3abf49f5c77d24347657d70c1d986ee3ff2dd79babad568e3db1a6430ef11e",
+    "qemu-kernel-probe.log": "164f5b961ab86afdbdd6fa0114e7727cdc8086625135ac7730468c3f73a2296a",
+    "host-tests.log": "dae0e44f633c13a078c4288b2b0d5068676f41a4b9bd2bea7517237d8add87cc",
+    "sanitizer.log": "de4fbedc0747dc553e898102e74940632a50d64b10401d85d411f881b94aba70",
+    "build.log": "a39d38576340303d93a5eaf97b5a964de3d43cc4f3d2280c1cf241a8f40e20ed"
+  }
+}

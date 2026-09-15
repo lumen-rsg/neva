@@ -11,6 +11,9 @@
 #include "kernel_address.h"
 #include "kernel_platform.h"
 #include "platform_device.h"
+#if NEVA_USB_PROBE
+#include "usb_probe.h"
+#endif
 #include "fault_access.h"
 #include "asid.h"
 #include "address_space_arch.h"
@@ -1113,6 +1116,13 @@ void mmu_init_boot_map(const BootMemoryMap* memory) {
                          PAGE_SIZE, PTE_DEVICE);
     if (!platform->rk3588)
         map_kernel_range(KERNEL_MMIO_BASE + 0x0a000000, 0x0a000000, 0x4000, PTE_DEVICE);
+#if NEVA_USB_PROBE
+    size_t usb_count;
+    const UsbProbeRange* usb_ranges = usb_probe_ranges(&usb_count);
+    for (size_t i = 0; i < usb_count; i++)
+        map_kernel_range(KERNEL_MMIO_BASE + usb_ranges[i].base, usb_ranges[i].base,
+                         usb_ranges[i].bytes, PTE_DEVICE);
+#endif
     if (vm_quota_system_init(pmm_total_count(), pmm_free_count()) != NEVA_STATUS_OK)
         panic_now("vm-system-reserve");
     mmu_enable(&kernel_as);

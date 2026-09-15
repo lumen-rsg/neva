@@ -1,0 +1,20 @@
+{
+  "image_sha256": "8efd57e2963448056183f9bc0e920519626308e232bc94d19910100adee27f2a",
+  "crc32": "3e2ae7b5",
+  "board_crc_matched": true,
+  "bytes": 1413240,
+  "reserved_bytes": 2994176,
+  "transfer_bytes": 427174,
+  "cpus": 8,
+  "passed": [
+    "USB_PROBE_COMMAND_WRAP_OK: 600 correlated completions",
+    "USB_PROBE_DEVICE_DESCRIPTOR_OK",
+    "USB_PROBE_ENUMERATION_OK",
+    "USB_PROBE_HALTED",
+    "KERNEL_PROBE: execution CPU mask=255",
+    "KERNEL_PROBE: workers completed=16",
+    "smp: online cpus=8"
+  ],
+  "input_interval_ms": 2.0,
+  "scope": "Polled privileged xHCI USB2 descriptor probe; firmware PHY/clock prerequisite; no EL0 USB"
+}

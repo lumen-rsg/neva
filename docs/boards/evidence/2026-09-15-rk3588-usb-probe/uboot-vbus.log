@@ -1,0 +1,48 @@
+
+=> fdt addr ${fdtcontroladdr}
+Working FDT set to edbd1100
+=> fdt print /vcc5v0-usb30-otg
+libfdt fdt_path_offset() returned FDT_ERR_NOTFOUND
+=> fdt print /pinctrl/gpio@fec50000
+gpio@fec50000 {
+	compatible = "rockchip,gpio-bank";
+	reg = <0x00000000 0xfec50000 0x00000000 0x00000100>;
+	interrupts = <0x00000000 0x00000119 0x00000004 0x00000000>;
+	clocks = <0x00000021 0x00000079 0x00000021 0x0000007a>;
+	gpio-controller;
+	gpio-ranges = <0x0000010a 0x00000000 0x00000080 0x00000020>;
+	interrupt-controller;
+	#gpio-cells = <0x00000002>;
+	#interrupt-cells = <0x00000002>;
+	phandle = <0x000000d7>;
+};
+=> usb start
+starting USB...
+USB XHCI 1.10
+USB EHCI 1.00
+USB OHCI 1.0
+USB EHCI 1.00
+USB OHCI 1.0
+USB XHCI 1.10
+Bus usb@fc000000: 2 USB Device(s) found
+Bus usb@fc800000: 1 USB Device(s) found
+Bus usb@fc840000: 1 USB Device(s) found
+Bus usb@fc880000: 1 USB Device(s) found
+Bus usb@fc8c0000: 1 USB Device(s) found
+Bus usb@fc400000: 1 USB Device(s) found
+       scanning usb for storage devices... 0 Storage Device(s) found
+=> md.l fec50000 4
+fec50000: 00000200 00000000 00000200 00000000  ................
+=> md.l fec50070 3
+fec50070: 1f019e00 00000000 0101157c           ........|...
+=> md.l fd5d00c0 1
+fd5d00c0: 00000bc2                             ....
+=> usb stop
+stopping USB..
+=> md.l fec50000 4
+fec50000: 00000000 00000000 00000200 00000000  ................
+=> md.l fec50070 3
+fec50070: 1f019c00 00000000 0101157c           ........|...
+=> md.l fd5d00c0 1
+fd5d00c0: 00000000                             ....
+=> 

@@ -1,0 +1,123 @@
+ninja: Entering directory `/home/cv2/CLionProjects/neva-microkernel/build-meson'
+[1/76] Compiling C object tests/host/usb_descriptor_test.p/.._.._core_usb_descriptor.c.o
+[2/76] Compiling C object tests/host/usb_descriptor_test.p/usb_descriptor_test.c.o
+[3/76] Linking target tests/host/usb_descriptor_test
+[4/76] Generating apps/fsd-object with a custom command
+[5/76] Generating apps/fsd-app with a custom command
+[6/76] Generating item-b-boot-bundle-fixture with a custom command
+[7/76] Generating item-b-boot-bundle-header with a custom command
+[8/76] Compiling C object neva.elf.p/boot_vectors.S.o
+[9/76] Compiling C object neva.elf.p/boot_boot.S.o
+[10/76] Compiling C object neva.elf.p/core_kernel_probe.c.o
+[11/76] Compiling C object neva.elf.p/core_filesystem_service_format.c.o
+[12/76] Compiling C object neva.elf.p/core_service_queue.c.o
+[13/76] Compiling C object neva.elf.p/adapters_kernel_platform.c.o
+[14/76] Compiling C object neva.elf.p/core_boot_pmm.c.o
+[15/76] Compiling C object neva.elf.p/services_initd_src_manifest.c.o
+[16/76] Compiling C object neva.elf.p/core_event_state.c.o
+[17/76] Compiling C object neva.elf.p/core_service_format.c.o
+[18/76] Compiling C object neva.elf.p/core_event.c.o
+[19/76] Compiling C object neva.elf.p/core_ipc_endpoint.c.o
+[20/76] Compiling C object neva.elf.p/core_kmain.c.o
+[21/76] Compiling C object neva.elf.p/core_boot_bundle_format.c.o
+[22/76] Compiling C object neva.elf.p/core_ipc_buffer.c.o
+[23/76] Compiling C object neva.elf.p/adapters_arm64_pl011_uart.c.o
+[24/76] Compiling C object neva.elf.p/core_byte_stream.c.o
+[25/76] Compiling C object neva.elf.p/core_device_resource.c.o
+[26/76] Compiling C object neva.elf.p/adapters_arm64_fault_access.c.o
+[27/76] Compiling C object neva.elf.p/adapters_arm64_fp_context.c.o
+[28/76] Compiling C object neva.elf.p/adapters_arm64_gicv3.c.o
+[29/76] Compiling C object neva.elf.p/core_ipc_console.c.o
+[30/76] Compiling C object neva.elf.p/core_system.c.o
+[31/76] Compiling C object neva.elf.p/core_timekeeping.c.o
+[32/76] Compiling C object neva.elf.p/core_audit_metrics.c.o
+[33/76] Compiling C object neva.elf.p/adapters_arm64_psci.c.o
+[34/76] Compiling C object neva.elf.p/adapters_arm64_generic_timer.c.o
+[35/76] Compiling C object neva.elf.p/core_memory.c.o
+[36/76] Compiling C object neva.elf.p/core_handle.c.o
+[37/76] Compiling C object neva.elf.p/core_lib.c.o
+[38/76] Compiling C object neva.elf.p/adapters_arm64_kernel_address.c.o
+[39/76] Compiling C object neva.elf.p/adapters_arm64_address_space.c.o
+[40/76] Compiling C object neva.elf.p/core_vm_failure.c.o
+[41/76] Compiling C object neva.elf.p/adapters_linear_physical_access.c.o
+[42/76] Compiling C object neva.elf.p/core_asid.c.o
+[43/76] Compiling C object neva.elf.p/core_vm_quota.c.o
+[44/76] Compiling C object neva.elf.p/core_scheduler.c.o
+[45/76] Compiling C object neva.elf.p/core_trap.c.o
+[46/76] Compiling C object neva.elf.p/core_vm_fault.c.o
+[47/76] Compiling C object neva.elf.p/core_pmm.c.o
+[48/76] Compiling C object neva.elf.p/core_pager_dependency.c.o
+[49/76] Compiling C object neva.elf.p/core_vm_object.c.o
+[50/76] Compiling C object neva.elf.p/core_pager_object.c.o
+[51/76] Compiling C object neva.elf.p/core_vm_object_truncate.c.o
+[52/76] Compiling C object neva.elf.p/core_boot_bundle.c.o
+[53/76] Compiling C object neva.elf.p/core_pager_wait.c.o
+[54/76] Compiling C object neva.elf.p/core_user_access.c.o
+[55/76] Compiling C object neva.elf.p/core_sys_vm.c.o
+[56/76] Compiling C object neva.elf.p/core_stack_protector.c.o
+[57/76] Compiling C object neva.elf.p/core_spinlock.c.o
+[58/76] Compiling C object neva.elf.p/core_mmu.c.o
+[59/76] Compiling C object neva.elf.p/core_vm_writeback.c.o
+[60/76] Compiling C object neva.elf.p/core_frame_grant.c.o
+[61/76] Compiling C object neva.elf.p/core_irq.c.o
+[62/76] Compiling C object neva.elf.p/core_signal.c.o
+[63/76] Compiling C object neva.elf.p/core_cpulocal.c.o
+[64/76] Compiling C object neva.elf.p/core_process_authority.c.o
+[65/76] Compiling C object neva.elf.p/core_vm.c.o
+[66/76] Compiling C object neva.elf.p/core_prng.c.o
+[67/76] Compiling C object neva.elf.p/core_kmsg.c.o
+[68/76] Compiling C object neva.elf.p/core_dtb.c.o
+[69/76] Compiling C object neva.elf.p/core_credential.c.o
+[70/76] Compiling C object neva.elf.p/core_shm.c.o
+[71/76] Compiling C object neva.elf.p/adapters_virtio_mmio.c.o
+[72/76] Compiling C object neva.elf.p/core_panic.c.o
+[73/76] Compiling C object neva.elf.p/core_service_runtime.c.o
+[74/76] Compiling C object neva.elf.p/core_pager_request.c.o
+[75/76] Compiling C object neva.elf.p/core_elf.c.o
+[76/76] Linking target neva.elf
+ 1/41 host+initd - neva-microkernel:initd-core          OK              0.03s
+ 2/41 host - neva-microkernel:usb-descriptor            OK              0.02s
+ 3/41 host - neva-microkernel:session-transition        OK              0.02s
+ 4/41 host - neva-microkernel:process-exit-notification OK              0.02s
+ 5/41 host - neva-microkernel:item-c-abi                OK              0.02s
+ 6/41 host - neva-microkernel:item-b-abi                OK              0.02s
+ 7/41 host - neva-microkernel:filesystem-service-format OK              0.01s
+ 8/41 host - neva-microkernel:service-format            OK              0.01s
+ 9/41 host - neva-microkernel:service-queue             OK              0.01s
+10/41 host - neva-microkernel:asid-lifetime             OK              0.04s
+11/41 host+initd - neva-microkernel:initd-unitc         OK              0.05s
+12/41 host - neva-microkernel:boot-bundle               OK              0.03s
+13/41 host - neva-microkernel:pager-dependency          OK              0.02s
+14/41 host - neva-microkernel:signal-return             OK              0.02s
+15/41 host - neva-microkernel:vm                        OK              0.02s
+16/41 host - neva-microkernel:vm-quota                  OK              0.01s
+17/41 host - neva-microkernel:vm-object                 OK              0.01s
+18/41 host - neva-microkernel:pager-object              OK              0.01s
+19/41 host - neva-microkernel:frame-grant               OK              0.01s
+20/41 host - neva-microkernel:user-access               OK              0.01s
+21/41 host - neva-microkernel:handles                   OK              0.02s
+22/41 host - neva-microkernel:event-state               OK              0.04s
+23/41 host - neva-microkernel:elf                       OK              0.03s
+24/41 host - neva-microkernel:virtio-mmio               OK              0.02s
+25/41 host - neva-microkernel:fs-journal                OK              0.02s
+26/41 host - neva-microkernel:timekeeping               OK              0.02s
+27/41 host - neva-microkernel:dtb                       OK              0.02s
+28/41 host - neva-microkernel:process-authority         OK              0.02s
+29/41 host - neva-microkernel:credential                OK              0.02s
+30/41 host - neva-microkernel:logging                   OK              0.03s
+31/41 host - neva-microkernel:parser-boundaries         OK              0.02s
+32/41 host - neva-microkernel:irq                       OK              0.04s
+33/41 host - neva-microkernel:byte-stream               OK              0.02s
+34/41 host - neva-microkernel:cow-copyout               OK              0.01s
+35/41 host - neva-microkernel:dw-sd-protocol            OK              0.01s
+36/41 host - neva-microkernel:kernel-layout             OK              0.03s
+37/41 host - neva-microkernel:pmm                       OK              0.09s
+38/41 host - neva-microkernel:kernel-service-boundary   OK              0.05s
+39/41 neva-microkernel:fsd-tree                         OK              0.06s
+40/41 host - neva-microkernel:gic-distributor           OK              0.08s
+41/41 host - neva-microkernel:memory                    OK              0.30s
+
+Ok:                41  
+Fail:              0   
+
+Full log written to /home/cv2/CLionProjects/neva-microkernel/build-meson/meson-logs/testlog.txt

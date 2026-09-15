@@ -8,7 +8,13 @@ persistence for a directory, copied file, vi-saved file, and the original marker
 `mkdir`, `rm`, `rmdir`, `touch`, `ls`, `cp`, `sync`, and the vi-like editor are in
 the Silt rootfs. The new tree is limited to 16 entries and eight 8 KiB files.
 [Final image and evidence](evidence/2026-09-14-rk3588-silt-fileutils/verification.json)
-record the exact artifact and limits. USB support remains the next driver milestone.
+record the exact artifact and limits.
+
+The optional [USB descriptor probe](../architecture/rk3588-usb-probe.md) now reads
+the connected `258a:002a` keyboard on the top blue Type-A port. It passed 600
+correlated xHCI command completions, device/configuration descriptor reads and
+controller shutdown on eight CPUs. This is a separate polled EL1 diagnostic;
+production Silt USB/HID support and a mediated DMA transport remain open.
 
 The [`silt-sd` profile](../architecture/rk3588-silt-sd.md) boots Silt automatically
 from SD through the existing SPI U-Boot. Its EL0 SDHC PIO driver supplies a bounded

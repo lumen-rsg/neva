@@ -1,0 +1,140 @@
+
+1: Hub,  USB Revision 3.0
+ - U-Boot XHCI Host Controller 
+ - Class: Hub
+ - PacketSize: 512  Configurations: 1
+ - Vendor: 0x0000  Product 0x0000 Version 1.0
+   Configuration: 1
+   - Interfaces: 1 Self Powered 0mA
+     Interface: 0
+     - Alternate Setting 0, Endpoints: 1
+     - Class Hub
+     - Endpoint 1 In Interrupt MaxPacket 8 Interval 255ms
+
+1: Hub,  USB Revision 2.0
+ - u-boot EHCI Host Controller 
+ - Class: Hub
+ - PacketSize: 64  Configurations: 1
+ - Vendor: 0x0000  Product 0x0000 Version 1.0
+   Configuration: 1
+   - Interfaces: 1 Self Powered 0mA
+     Interface: 0
+     - Alternate Setting 0, Endpoints: 1
+     - Class Hub
+     - Endpoint 1 In Interrupt MaxPacket 8 Interval 255ms
+
+1: Hub,  USB Revision 1.10
+ -  U-Boot Root Hub 
+ - Class: Hub
+ - PacketSize: 8  Configurations: 1
+ - Vendor: 0x0000  Product 0x0000 Version 0.0
+   Configuration: 1
+   - Interfaces: 1 Self Powered 0mA
+     Interface: 0
+     - Alternate Setting 0, Endpoints: 1
+     - Class Hub
+     - Endpoint 1 In Interrupt MaxPacket 2 Interval 255ms
+
+1: Hub,  USB Revision 2.0
+ - u-boot EHCI Host Controller 
+ - Class: Hub
+ - PacketSize: 64  Configurations: 1
+ - Vendor: 0x0000  Product 0x0000 Version 1.0
+   Configuration: 1
+   - Interfaces: 1 Self Powered 0mA
+     Interface: 0
+     - Alternate Setting 0, Endpoints: 1
+     - Class Hub
+     - Endpoint 1 In Interrupt MaxPacket 8 Interval 255ms
+
+1: Hub,  USB Revision 1.10
+ -  U-Boot Root Hub 
+ - Class: Hub
+ - PacketSize: 8  Configurations: 1
+ - Vendor: 0x0000  Product 0x0000 Version 0.0
+   Configuration: 1
+   - Interfaces: 1 Self Powered 0mA
+     Interface: 0
+     - Alternate Setting 0, Endpoints: 1
+     - Class Hub
+     - Endpoint 1 In Interrupt MaxPacket 2 Interval 255ms
+
+1: Hub,  USB Revision 3.0
+ - U-Boot XHCI Host Controller 
+ - Class: Hub
+ - PacketSize: 512  Configurations: 1
+ - Vendor: 0x0000  Product 0x0000 Version 1.0
+   Configuration: 1
+   - Interfaces: 1 Self Powered 0mA
+     Interface: 0
+     - Alternate Setting 0, Endpoints: 1
+     - Class Hub
+     - Endpoint 1 In Interrupt MaxPacket 8 Interval 255ms
+
+=> fdt addr ${fdtcontroladdr}
+Working FDT set to edbd1100
+=> fdt print /usb@fc000000
+usb@fc000000 {
+	compatible = "rockchip,rk3588-dwc3", "snps,dwc3";
+	reg = <0x00000000 0xfc000000 0x00000000 0x00400000>;
+	interrupts = <0x00000000 0x000000dc 0x00000004 0x00000000>;
+	clocks = <0x00000021 0x00000194 0x00000021 0x00000193 0x00000021 0x00000192>;
+	clock-names = "ref_clk", "suspend_clk", "bus_clk";
+	dr_mode = "host";
+	phys = <0x00000025 0x00000026 0x00000004>;
+	phy-names = "usb2-phy", "usb3-phy";
+	phy_type = "utmi_wide";
+	power-domains = <0x00000022 0x0000001f>;
+	resets = <0x00000021 0x00000152>;
+	snps,dis_enblslpm_quirk;
+	snps,dis-u1-entry-quirk;
+	snps,dis-u2-entry-quirk;
+	snps,dis-u2-freeclk-exists-quirk;
+	snps,dis-del-phy-power-chg-quirk;
+	snps,dis-tx-ipgap-linecheck-quirk;
+	status = "okay";
+	phandle = <0x00000144>;
+};
+=> fdt print /usb@fc400000
+usb@fc400000 {
+	compatible = "rockchip,rk3588-dwc3", "snps,dwc3";
+	reg = <0x00000000 0xfc400000 0x00000000 0x00400000>;
+	interrupts = <0x00000000 0x000000dd 0x00000004 0x00000000>;
+	clocks = <0x00000021 0x00000197 0x00000021 0x00000196 0x00000021 0x00000195>;
+	clock-names = "ref_clk", "suspend_clk", "bus_clk";
+	dr_mode = "host";
+	phys = <0x00000117 0x00000118 0x00000004>;
+	phy-names = "usb2-phy", "usb3-phy";
+	phy_type = "utmi_wide";
+	power-domains = <0x00000022 0x0000001f>;
+	resets = <0x00000021 0x00000153>;
+	snps,dis_enblslpm_quirk;
+	snps,dis-u2-freeclk-exists-quirk;
+	snps,dis-del-phy-power-chg-quirk;
+	snps,dis-tx-ipgap-linecheck-quirk;
+	status = "okay";
+	phandle = <0x0000038a>;
+};
+=> md.l fc000000 8
+fc000000: 01100020 02000140 0c0000f1 07ff000a   ...@...........
+fc000010: 0220fe64 00000480 00000440 0000002f  d. .....@.../...
+=> md.l fc400000 8
+fc400000: 01100020 02000140 0c0000f1 07ff000a   ...@...........
+fc400010: 0220fe64 00000480 00000440 0000002f  d. .....@.../...
+=> md.l fc000420 8
+fc000420: 002206e1 00000000 00000000 00000000  ..".............
+fc000430: 002802a0 00000000 00000000 00000000  ..(.............
+=> md.l fc400420 8
+fc400420: 002002a0 00000000 00000000 00000000  .. .............
+fc400430: 002802a0 00000000 00000000 00000000  ..(.............
+=> md.l fc00c100 10
+fc00c100: 00000001 00000300 00000000 00000000  ................
+fc00c110: 30c11004 00000000 7e800001 1104018a  ...0.......~....
+fc00c120: 5533300a 00000000 20180101 0a404010  .03U....... .@@.
+fc00c130: 00000000 00000000 00000000 00000000  ................
+=> md.l fc40c100 10
+fc40c100: 00000001 00000300 00000000 00000000  ................
+fc40c110: 30c11004 00000000 7e800001 1104018a  ...0.......~....
+fc40c120: 5533300a 00000000 20180101 0a404010  .03U....... .@@.
+fc40c130: 00000000 00000000 00000000 00000000  ................
+=> 

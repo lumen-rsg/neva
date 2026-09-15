@@ -1,0 +1,203 @@
+
+fd5d00c4: 00000000                             ....
+=> help unzip
+unzip - unzip a memory region
+
+Usage:
+unzip srcaddr dstaddr [dstsize]
+=> usb start
+starting USB...
+USB XHCI 1.10
+USB EHCI 1.00
+USB OHCI 1.0
+USB EHCI 1.00
+USB OHCI 1.0
+USB XHCI 1.10
+Bus usb@fc000000: 2 USB Device(s) found
+Bus usb@fc800000: 1 USB Device(s) found
+Bus usb@fc840000: 1 USB Device(s) found
+Bus usb@fc880000: 1 USB Device(s) found
+Bus usb@fc8c0000: 1 USB Device(s) found
+Bus usb@fc400000: 1 USB Device(s) found
+       scanning usb for storage devices... 0 Storage Device(s) found
+=> usb tree
+USB device tree:
+  1  Hub (5 Gb/s, 0mA)
+  |  U-Boot XHCI Host Controller 
+  |
+  |+-2  Human Interface (12 Mb/s, 500mA)
+       SINO WEALTH Gaming KB  
+     
+  1  Hub (480 Mb/s, 0mA)
+     u-boot EHCI Host Controller 
+   
+  1  Hub (12 Mb/s, 0mA)
+      U-Boot Root Hub 
+   
+  1  Hub (480 Mb/s, 0mA)
+     u-boot EHCI Host Controller 
+   
+  1  Hub (12 Mb/s, 0mA)
+      U-Boot Root Hub 
+   
+  1  Hub (5 Gb/s, 0mA)
+     U-Boot XHCI Host Controller 
+   
+=> usb stop
+stopping USB..
+=> md.l fc000020 2
+fc000020: 00000000 00000001                    ........
+=> md.l fc400020 2
+fc400020: 00000000 00000001                    ........
+=> loady 0x10000000
+## Ready for binary (ymodem) download to 0x10000000 at 1500000 bps...
+C## Total Size      = 0x000684a6 = 427174 Bytes
+## Start Addr      = 0x10000000
+=> crc32 0x10000000 684a6
+crc32 for 10000000 ... 100684a5 ==> 8c32ff46
+=> unzip 0x10000000 0x02000000 159078
+Uncompressed size: 1413240 = 0x159078
+=> crc32 0x02000000 159078
+crc32 for 02000000 ... 02159077 ==> 3e2ae7b5
+=> fdt move ${fdtcontroladdr} 0x12000000 0x40000
+Working FDT set to 12000000
+=> booti 0x02000000 - 0x12000000
+## Flattened Device Tree blob at 12000000
+   Booting using the fdt blob at 0x12000000
+Working FDT set to 12000000
+   Loading Device Tree to 00000000ecb8b000, end 00000000ecbcdfff ... OK
+Working FDT set to ecb8b000
+
+Starting kernel ...
+
+[140.183 cpu=0] [ INF ] booting neva microkernel...
+[140.183 cpu=0] [ INF ] free-list allocator ready..
+[140.196 cpu=0] [ INF ] DTB: RAM size=4024434688
+[140.196 cpu=0] [ INF ] DTB: virtio count=0
+[140.197 cpu=0] [ INF ] DTB: cpu_count=8
+[140.197 cpu=0] [ INF ] DTB: psci_conduit=2
+[140.197 cpu=0] [ INF ] smp: cpu count=8
+[140.210 cpu=0] [ INF ] DTB: RAM size=4024434688
+[140.210 cpu=0] [ INF ] DTB: virtio count=0
+[140.211 cpu=0] [ INF ] DTB: cpu_count=8
+[140.211 cpu=0] [ INF ] DTB: psci_conduit=2
+[141.313 cpu=0] [ INF ] PMM: Buddy allocator online.
+[141.313 cpu=0] [ INF ]   Total pages: 4193792
+[141.314 cpu=0] [ INF ]   Free pages:  4182774
+[141.314 cpu=0] [ INF ] KERNEL_PROBE: RAM banks=4
+[141.314 cpu=0] [ INF ] KERNEL_PROBE: free pages=4182774
+[144.161 cpu=0] [ INF ] MMU: PAN enabled.
+[144.161 cpu=0] [ INF ] MMU: Enabled (shared high TTBR1, empty TTBR0, caches on).
+[144.162 cpu=0] [ INF ] MMU_HIGH_LAYOUT: cpu verified 0
+[144.162 cpu=0] [ INF ] kmalloc: dynamic heap bytes=1048576
+[144.163 cpu=0] [ INF ] GICv3 initialized.
+[144.163 cpu=0] [ INF ] generic timer initialized.
+[144.163 cpu=0] [ INF ] KERNEL_PROBE: production MMU/PMM/GIC/timer ready; no EL0 services
+[144.171 cpu=0] [ INF ] timer: cpu verified 0
+[144.171 cpu=0] [ INF ] smp: starting cpu 1
+[144.171 cpu=1] [ INF ] MMU_HIGH_LAYOUT: cpu verified 1
+[144.173 cpu=0] [ INF ] timer: cpu verified 1
+[144.173 cpu=0] [ INF ] smp: starting cpu 2
+[144.174 cpu=2] [ INF ] MMU_HIGH_LAYOUT: cpu verified 2
+[144.175 cpu=0] [ INF ] timer: cpu verified 2
+[144.175 cpu=0] [ INF ] smp: starting cpu 3
+[144.176 cpu=3] [ INF ] MMU_HIGH_LAYOUT: cpu verified 3
+[144.177 cpu=0] [ INF ] timer: cpu verified 3
+[144.178 cpu=0] [ INF ] smp: starting cpu 4
+[144.178 cpu=4] [ INF ] MMU_HIGH_LAYOUT: cpu verified 4
+[144.180 cpu=0] [ INF ] timer: cpu verified 4
+[144.180 cpu=0] [ INF ] smp: starting cpu 5
+[144.180 cpu=5] [ INF ] MMU_HIGH_LAYOUT: cpu verified 5
+[144.182 cpu=0] [ INF ] timer: cpu verified 5
+[144.182 cpu=0] [ INF ] smp: starting cpu 6
+[144.182 cpu=6] [ INF ] MMU_HIGH_LAYOUT: cpu verified 6
+[144.184 cpu=0] [ INF ] timer: cpu verified 6
+[144.184 cpu=0] [ INF ] smp: starting cpu 7
+[144.185 cpu=7] [ INF ] MMU_HIGH_LAYOUT: cpu verified 7
+[144.186 cpu=0] [ INF ] timer: cpu verified 7
+[144.186 cpu=0] [ INF ] smp: online cpus=8
+[144.688 cpu=1] [ INF ] KERNEL_PROBE: worker rounds=4338
+[144.690 cpu=1] [ INF ] KERNEL_PROBE: worker rounds=12910
+[144.690 cpu=1] [ INF ] KERNEL_PROBE: worker rounds=6235
+[144.691 cpu=1] [ INF ] KERNEL_PROBE: worker rounds=6080
+[144.692 cpu=1] [ INF ] KERNEL_PROBE: worker rounds=6860
+[144.693 cpu=1] [ INF ] KERNEL_PROBE: worker rounds=4876
+[144.693 cpu=1] [ INF ] KERNEL_PROBE: worker rounds=5800
+[144.694 cpu=1] [ INF ] KERNEL_PROBE: worker rounds=6984
+[144.695 cpu=1] [ INF ] KERNEL_PROBE: worker rounds=4039
+[144.695 cpu=1] [ INF ] KERNEL_PROBE: worker rounds=6068
+[144.697 cpu=1] [ INF ] KERNEL_PROBE: worker rounds=12928
+[144.697 cpu=1] [ INF ] KERNEL_PROBE: worker rounds=5044
+[144.698 cpu=1] [ INF ] KERNEL_PROBE: worker rounds=6167
+[144.699 cpu=1] [ INF ] KERNEL_PROBE: worker rounds=4705
+[144.699 cpu=1] [ INF ] KERNEL_PROBE: worker rounds=5808
+[144.700 cpu=1] [ INF ] KERNEL_PROBE: worker rounds=4216
+[144.701 cpu=1] [ INF ] KERNEL_PROBE: workers completed=16
+[144.702 cpu=1] [ INF ] KERNEL_PROBE: execution CPU mask=255
+[144.702 cpu=1] [ INF ] KERNEL_PROBE: free pages=4174296
+[144.704 cpu=1] [ INF ] KERNEL_PROBE: timer CPU=0
+[144.704 cpu=1] [ INF ] KERNEL_PROBE: timer IRQs=526
+[144.705 cpu=1] [ INF ] KERNEL_PROBE: timer CPU=1
+[144.706 cpu=1] [ INF ] KERNEL_PROBE: timer IRQs=520
+[144.706 cpu=1] [ INF ] KERNEL_PROBE: timer CPU=2
+[144.707 cpu=1] [ INF ] KERNEL_PROBE: timer IRQs=519
+[144.708 cpu=1] [ INF ] KERNEL_PROBE: timer CPU=3
+[144.709 cpu=1] [ INF ] KERNEL_PROBE: timer IRQs=518
+[144.709 cpu=1] [ INF ] KERNEL_PROBE: timer CPU=4
+[144.710 cpu=1] [ INF ] KERNEL_PROBE: timer IRQs=516
+[144.711 cpu=1] [ INF ] KERNEL_PROBE: timer CPU=5
+[144.711 cpu=1] [ INF ] KERNEL_PROBE: timer IRQs=514
+[144.713 cpu=1] [ INF ] KERNEL_PROBE: timer CPU=6
+[144.713 cpu=1] [ INF ] KERNEL_PROBE: timer IRQs=515
+[144.713 cpu=1] [ INF ] KERNEL_PROBE: timer CPU=7
+[144.715 cpu=1] [ INF ] KERNEL_PROBE: timer IRQs=521
+[144.715 cpu=1] [ INF ] USB_PROBE_BEGIN: top blue Type-A, USB2, polled EL1
+[144.716 cpu=1] [ INF ] USB_PROBE: cap=0x0000000001100020
+[144.717 cpu=1] [ INF ] USB_PROBE: hcs1=0x0000000002000140
+[144.718 cpu=1] [ INF ] USB_PROBE: hcc=0x000000000220FE64
+[144.718 cpu=1] [ INF ] USB_PROBE: inherited GCTL=0x0000000030C12004
+[144.740 cpu=1] [ INF ] USB_PROBE: PHY status=0x00000000000009C0
+[144.742 cpu=1] [ INF ] USB_PROBE: context bytes=64
+[144.742 cpu=1] [ INF ] USB_PROBE: scratchpad pages=1
+[144.748 cpu=1] [ INF ] USB_PROBE_COMMAND_WRAP_OK: 600 correlated completions
+[145.539 cpu=0] [ INF ] USB_PROBE: port 1 enabled=0x0000000000220603
+[145.539 cpu=0] [ INF ] USB_PROBE: speed id=1
+[145.540 cpu=0] [ INF ] USB_PROBE: addressed slot=1
+[145.542 cpu=0] [ INF ] USB_PROBE: vendor=0x000000000000258A
+[145.543 cpu=0] [ INF ] USB_PROBE: product=0x000000000000002A
+[145.544 cpu=0] [ INF ] USB_PROBE_DEVICE_DESCRIPTOR_OK
+[145.546 cpu=0] [ INF ] USB_PROBE: configuration bytes=59
+[145.547 cpu=0] [ INF ] USB_PROBE: interface descriptors=2
+[145.548 cpu=0] [ INF ] USB_PROBE: interface=0
+[145.548 cpu=0] [ INF ] USB_PROBE: class=3
+[145.549 cpu=0] [ INF ] USB_PROBE: subclass=1
+[145.550 cpu=0] [ INF ] USB_PROBE: protocol=1
+[145.550 cpu=0] [ INF ] USB_PROBE: endpoints=1
+[145.552 cpu=0] [ INF ] USB_PROBE: interface=1
+[145.552 cpu=0] [ INF ] USB_PROBE: class=3
+[145.552 cpu=0] [ INF ] USB_PROBE: subclass=0
+[145.554 cpu=0] [ INF ] USB_PROBE: protocol=0
+[145.554 cpu=0] [ INF ] USB_PROBE: endpoints=1
+[145.554 cpu=0] [ INF ] USB_PROBE_HALTED
+[145.556 cpu=0] [ INF ] USB_PROBE_ENUMERATION_OK
+[145.556 cpu=0] [ INF ] KERNEL_PROBE_READY: scheduler/PMM on all CPUs; h=status
+[145.668 cpu=0] [ INF ] KERNEL_PROBE: workers completed=16
+[145.669 cpu=0] [ INF ] KERNEL_PROBE: execution CPU mask=255
+[145.670 cpu=0] [ INF ] KERNEL_PROBE: free pages=4174296
+[145.671 cpu=0] [ INF ] KERNEL_PROBE: timer CPU=0
+[145.671 cpu=0] [ INF ] KERNEL_PROBE: timer IRQs=1490
+[145.672 cpu=0] [ INF ] KERNEL_PROBE: timer CPU=1
+[145.673 cpu=0] [ INF ] KERNEL_PROBE: timer IRQs=1483
+[145.673 cpu=0] [ INF ] KERNEL_PROBE: timer CPU=2
+[145.675 cpu=0] [ INF ] KERNEL_PROBE: timer IRQs=1486
+[145.675 cpu=0] [ INF ] KERNEL_PROBE: timer CPU=3
+[145.675 cpu=0] [ INF ] KERNEL_PROBE: timer IRQs=1484
+[145.677 cpu=0] [ INF ] KERNEL_PROBE: timer CPU=4
+[145.677 cpu=0] [ INF ] KERNEL_PROBE: timer IRQs=1482
+[145.678 cpu=0] [ INF ] KERNEL_PROBE: timer CPU=5
+[145.679 cpu=0] [ INF ] KERNEL_PROBE: timer IRQs=1481
+[145.679 cpu=0] [ INF ] KERNEL_PROBE: timer CPU=6
+[145.680 cpu=0] [ INF ] KERNEL_PROBE: timer IRQs=1481
+[145.681 cpu=0] [ INF ] KERNEL_PROBE: timer CPU=7
+[145.682 cpu=0] [ INF ] KERNEL_PROBE: timer IRQs=1487
+[145.682 cpu=0] [ INF ] KERNEL_PROBE_ALIVE

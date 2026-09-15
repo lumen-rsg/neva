@@ -67,6 +67,11 @@ if silt_ram and get_option('silt_rootfs') == ''
     error('silt-ram requires -Dsilt_rootfs=/absolute/path/to/silt-rootfs.img')
 endif
 kernel_platform_c_args = ['-DNEVA_KERNEL_PROBE=' + (boot_profile == 'kernel-probe' ? '1' : '0')]
+usb_probe = get_option('usb_probe')
+if usb_probe and (boot_profile != 'kernel-probe' or get_option('platform') != 'orangepi-5-ultra')
+    error('usb_probe requires orangepi-5-ultra with boot_profile=kernel-probe')
+endif
+kernel_platform_c_args += ['-DNEVA_USB_PROBE=' + (usb_probe ? '1' : '0')]
 if get_option('platform') == 'orangepi-5-ultra'
     kernel_platform_c_args += ['-DNEVA_BOARD_RK3588', '-mstrict-align']
     kernel_link_args += ['-Wl,--defsym=__platform_phys_base=0x02000000']
@@ -160,6 +165,9 @@ kernel_sources = files(
 
 if get_option('platform') == 'orangepi-5-ultra'
     kernel_sources += files('adapters/early_dw_apb_uart.c', 'adapters/arm64_dw_apb_uart.c')
+endif
+if usb_probe
+    kernel_sources += files('adapters/rk3588_usb_probe.c', 'core/usb_descriptor.c')
 endif
 
 subdir('apps')

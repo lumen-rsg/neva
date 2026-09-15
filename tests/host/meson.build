@@ -5,6 +5,12 @@ host_test_args = [
     '-Werror',
 ]
 host_include_dirs = include_directories('../../ports', '../../core')
+usb_descriptor_test = executable(
+    'usb_descriptor_test', files('../../core/usb_descriptor.c', 'usb_descriptor_test.c'),
+    native: true, c_args: host_test_args + ['-UNDEBUG'],
+    include_directories: host_include_dirs, install: false,
+)
+test('usb-descriptor', usb_descriptor_test, suite: 'host')
 thread_dependency = dependency('threads', native: true)
 
 physical_access_native = static_library(
