@@ -1,0 +1,11 @@
+ninja: Entering directory `/home/cv2/CLionProjects/neva-microkernel/build-rk3588-usb-service'
+[1/8] Generating apps/usbcheck-object with a custom command
+[2/8] Generating apps/usbcheck-app with a custom command
+[3/8] Generating item-b-boot-bundle-fixture with a custom command
+[4/8] Generating item-b-boot-bundle-header with a custom command
+[5/8] Compiling C object neva.elf.p/core_process_authority.c.o
+[6/8] Compiling C object neva.elf.p/core_boot_bundle.c.o
+[7/8] Linking target neva.elf
+[8/8] Generating kernel-probe-image with a custom command
+INFO: autodetecting backend as ninja
+INFO: calculating backend command to run: /usr/bin/ninja -C /home/cv2/CLionProjects/neva-microkernel/build-rk3588-usb-service neva-Image

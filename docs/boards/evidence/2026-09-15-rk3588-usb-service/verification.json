@@ -1,0 +1,237 @@
+{
+  "date": "2026-09-15",
+  "recorded_at_utc": "2026-09-15T15:17:19.290874+00:00",
+  "base_commit": "e15fdba9a85a85b820d31892151b990dfeb80f47",
+  "scope": "Bounded EL0 USB capability, initd owner restart, independent protected kernel worker and descriptor inspection",
+  "board": "Orange Pi 5 Ultra, 16 GiB, SPI U-Boot 2026.07, top blue Type-A USB2 root port 1",
+  "build_options": {
+    "platform": "orangepi-5-ultra",
+    "boot_profile": "usb-service",
+    "usb_probe": false,
+    "buildtype": "debug"
+  },
+  "image": {
+    "image_sha256": "b8d786b9599d1e0d06446748fc598a0ab8405c21edcff0b60e2fca6580f1d0ba",
+    "crc32": "41560354",
+    "bytes": 1437880,
+    "reserved_bytes": 3018752,
+    "transfer_bytes": 435911
+  },
+  "hardware": {
+    "consecutive_final_image_runs": 2,
+    "cpus": 8,
+    "runs": [
+      {
+        "result": "final-result.json",
+        "log": {
+          "file": "final-hardware.log",
+          "sha256": "b126818a4743718bbc0a4b1cf237a2bb993caaf783ef85f0af85299be10a15b0"
+        }
+      },
+      {
+        "result": "repeat-result.json",
+        "log": {
+          "file": "repeat-hardware.log",
+          "sha256": "eaa55285eb30b3549f6fe514907cf69ae5aae0f2459f66bc40c179ed1ca6cd2c"
+        }
+      }
+    ],
+    "worker_signal_0_stop_kill_denied": true,
+    "owner_exit_while_request_running": true,
+    "initd_replacement_waits_for_halt": true,
+    "forked_process_denied": true,
+    "stale_lease_denied": true,
+    "inspect_only_write_admin_denied": true,
+    "noop_commands_per_run": 600,
+    "repeated_descriptor_reads_per_run": 260,
+    "enumerations_per_run": 2,
+    "automatic_reset_and_parking_each_run": true
+  },
+  "inspection": {
+    "vendor_id": "258a",
+    "product_id": "002a",
+    "configuration_bytes": 59,
+    "interfaces": [
+      {
+        "class": 3,
+        "protocol": 1,
+        "endpoints": 1
+      },
+      {
+        "class": 3,
+        "protocol": 0,
+        "endpoints": 1
+      }
+    ],
+    "matching_enumerations": 2,
+    "origin": "EL0 usbcheck"
+  },
+  "host_tests": [
+    {
+      "profile": "board",
+      "passed": 43,
+      "failed": 0,
+      "log": {
+        "file": "host-board.log",
+        "sha256": "a063e046d4944568fa50ca1ce229c5f4a4493c580c0eaba412aab12def243148"
+      }
+    },
+    {
+      "profile": "qemu",
+      "passed": 43,
+      "failed": 0,
+      "log": {
+        "file": "host-qemu.log",
+        "sha256": "201623e8221780230d1f39cfa11f2da6cb235f84410ae9ede5e5c17905af3287"
+      }
+    }
+  ],
+  "qemu_regressions": [
+    {
+      "cpus": 1,
+      "passed": 95,
+      "failed": 0,
+      "log": {
+        "file": "qemu-smp1.log",
+        "sha256": "70db26885403914a1d781da189d725b308091000e661fa72c42516d42a8df3cf"
+      }
+    },
+    {
+      "cpus": 4,
+      "passed": 101,
+      "failed": 0,
+      "log": {
+        "file": "qemu-smp4.log",
+        "sha256": "214cdaee5eb47e9e74fb175d6efc012a340ac6968ee946facdc915c8a928de15"
+      }
+    },
+    {
+      "cpus": 8,
+      "passed": 109,
+      "failed": 0,
+      "log": {
+        "file": "qemu-smp8.log",
+        "sha256": "ad39180279f80235192659eaf68d72857d11ea478ed20f32bfc8eecaa2e07984"
+      }
+    },
+    {
+      "cpus": 8,
+      "passed": 109,
+      "failed": 0,
+      "log": {
+        "file": "qemu-smp8-repeat.log",
+        "sha256": "e95f3559205acdc7a17752b8cf350cb898006113896c3a7317d3a888a8ad086d"
+      }
+    }
+  ],
+  "qemu_artifacts": {
+    "neva.elf": "a233478e15f5dc807c06d3c307c95b58df76c4e67728b178aef9a7bc599266e4",
+    "nevfs.img": "c086b3c61b82c7e44ac46d71adc720c47f669793ef54c62ee0c9dda3e4d93fcc",
+    "item-b-boot-bundle.bin": "59144d858c3228a76372e8a4fb2a3b3a4556242e6499cebc0f3cbf49f2fdd837"
+  },
+  "sanitizers": {
+    "flags": "ASan + UBSan; ASAN_OPTIONS=detect_leaks=0 (sandbox ptrace restriction)",
+    "logs": [
+      "usb-service-sanitized.log",
+      "process-authority-sanitized.log"
+    ],
+    "allocation_reference_balance_asserted": true
+  },
+  "stack_usage": {
+    "records": [
+      {
+        "file": "usb-stack-usb_service.su",
+        "sha256": "e425ca7caa1bb5dfb40f00689626f62db3f08d7382c463deacd4c996d170ece6"
+      },
+      {
+        "file": "usb-stack-usb_transport.su",
+        "sha256": "955fceb877eab053e10d38f021bc5a3c489d50d8051e83dcf475a428c01a2e86"
+      },
+      {
+        "file": "usb-stack-rk3588_usb_transport.su",
+        "sha256": "f32c0a5a1874216a0f93164933d4837a3e72dc79087eb415e01b0b3f24d43573"
+      }
+    ],
+    "worker_stack_bytes": 16384,
+    "worker_local_bytes": 32,
+    "pump_local_bytes": 1168,
+    "transport_execute_local_bytes": 1168,
+    "lease_rpc_local_bytes": 1248
+  },
+  "pre_acceptance": {
+    "bootstrap_failures": [
+      {
+        "attempt": "service-v1",
+        "image_sha256": "30695c5c94b12fe25b35c1c80fa230d420d3f7b433dc44269ae7d30dc4dfd415",
+        "cause_and_resolution": "EL1 exact BootBundle allowlist lacked usbcheck; fixed profile entry",
+        "log": {
+          "file": "service-v1-bootstrap.log",
+          "sha256": "ae58eca2a8264576c161e0d7e38231c6741e9de88645fc9adc51bde1ca67a472"
+        }
+      },
+      {
+        "attempt": "service-v2",
+        "image_sha256": "55463e9baed1740dee80e203878f980a5c92640e7e44de84dcb07d02a6ab44cf",
+        "cause_and_resolution": "Initd still expected 19 BootBundle artifacts; fixed profile count",
+        "log": {
+          "file": "service-v2-bootstrap.log",
+          "sha256": "d585d1aff74c30d9c6ae49edf0b9e13628d096d163cef928e2fd7c58ae60cc45"
+        }
+      },
+      {
+        "attempt": "service-v3",
+        "image_sha256": "034efeb279b5540c4527d7164142a696b2cc4f1d167d74cc6a0d0529182f7245",
+        "cause_and_resolution": "Initd required VFS even for empty roots; dedicated no-filesystem profile added",
+        "log": {
+          "file": "service-v3-bootstrap.log",
+          "sha256": "43ae26edcfa13dd3bc836a5b8bb3ddb8a555410302a0a8c32abdb79d64f3e3f6"
+        }
+      }
+    ],
+    "reset_collision": "Live sealed rescue consumed monitor input after initd failure; recovered with bounded status/reset batches. Final profile has a sole UART reader and no interactive rescue.",
+    "superseded_successful_image_sha256": "1cd6bcd9b08f55888c971ee351f6c5ed46c927706ef09780fecb8caff82cbcbb",
+    "late_review_fix": "PID signal authority now excludes kernel continuations; both final board runs and full QEMU matrix repeated after this fix."
+  },
+  "boundaries": [
+    "RAM-only qualification; no production Silt USB service or rootfs update",
+    "No SD or USB storage writes; existing SD installation unchanged",
+    "One USB2 device/root port; control transfers at most 512 bytes",
+    "Polling transport with fixed private DMA; no USB3/hubs/hotplug/bulk/HID reports",
+    "Firmware clocks/PHY initialization still required",
+    "Host fake-backend tests cover failed halt quarantine; no physical forced-halt failure claimed",
+    "QEMU matrix covers common kernel/service regressions, not RK3588 USB hardware"
+  ],
+  "source_sha256": {
+    "adapters/rk3588_usb_transport.c": "22c48b9780fc26cb97ef6b8fd549abacd122e7516989d7d971b349ae82477aa0",
+    "apps/meson.build": "8bef8f936f7d876723e7b1f63536d4a6159dc4f84d7d3737c623e67b5046b08b",
+    "apps/usbcheck.c": "b26e8ee7c38ae3e2844fd1d3fce167d2fa8e75cb763938502ad6874e854b070c",
+    "core/boot_bundle.c": "0418dd75401175863c97fd0a14201be6af085191689e88c92a84928d7d0efa92",
+    "core/device_resource.c": "4a00180030edcf7dc2c3db7621f2e8dc8547658f58e08211ae3c5caa7f200b59",
+    "core/device_resource.h": "60895c44aa6d495d1092d8b6b897cf8dde1bf46d4d72d553d8fe6c375c1d58ac",
+    "core/handle.c": "929b0cf55b9c958e37e09bc53717bcb9a4ff1910c6c3a39b739df8bf619143a4",
+    "core/kmain.c": "b9e5e3207279b2685dc98fa09158756a85ef842d080ae054b9442e365a2656c6",
+    "core/mmu.c": "09220ff63f5adacac08258b147cf7b9d259a4621d452fb51982fe66b4bd95695",
+    "core/process_authority.c": "afab9076042ae8c45ae7692c4871b03c9dcfd75b24924d74cda7dafa91fdd741",
+    "core/usb_service.c": "37d909fa970a8a4d95d3e6acf593c9deaa64227c062b986112e7ebc79e159a57",
+    "core/usb_service.h": "8a6f5c774824e9e1904cda408d064292aea5089e641f5f578b02381b746b7e36",
+    "meson.build": "4cf2098dbe2892771fe4e19bf352ebb23cbc7cdee57ab3f7da6f543f21d3d18a",
+    "meson.options": "c724852d927337d13b9dff7d34ae813d639cadee0a14ea8773c9c1fed38174e4",
+    "ports/device_abi.h": "dfa3d2636ce29ff1ec929694dcec1acdb9b34c5e4b96158c223fdaef70536d98",
+    "ports/neva_abi.h": "3aacb441e7d8f26e2d4e4b3627a0f4594f3c5dd6f016fecb49fc0ee5880da474",
+    "ports/object.h": "eaaa85be3d2ba5a658ad338932166893af0710f1d988bb23f706595bfe8234b2",
+    "ports/usb_abi.h": "5fc70599073fd45f60d7d91959d8f191d9c188d3522dcbfefdc05157cd0bd47b",
+    "ports/usb_probe.h": "aee4a10615f2037bd66497331765aded7c25d5311afa41db0101ef236d0b4f5a",
+    "ports/usb_transport.h": "17df8955ba17ffc6235a22b7c3578570f247e472c43043641eb0dc3b9fd05de7",
+    "services/initd/app/capability_backend.c": "8813ca237dd945280e6962dc207fde5fa446cbfa5cb23b1492e7df4ed9cfce01",
+    "services/initd/app/main.c": "e552ce61f4a3f11bbfbf5a31f84f058e723bc88b8ebdc0458582e2807ba5dfa2",
+    "services/initd/meson.build": "5e30c878e6f4d88a2b5458f1577ee29b339018a0ca61f9b19623510ee2da2562",
+    "services/initd/units-usb/default.target.unit": "a08a40374ecf2d78f13b0f3d3693ac1f655661c40ea7292fae15b1ba1b25b4af",
+    "services/initd/units-usb/usbcheck.service.unit": "1877759cabd327d6d4e323e35aba721d89d72831496c117777c48b0f3f3b372e",
+    "tests/host/boot_bundle_test.c": "1141b8a7b4043da48687d6b13dcae23b7be4207f68f6c5c9e6d888e6476e3a21",
+    "tests/host/meson.build": "def57f37ad85c77a9d98e9339d9732bd6770f85ee46fcb26a56ab5bd280e13bf",
+    "tests/host/process_authority_test.c": "e7b0d1694e64cfa05c70b61451c73c3eb9c3d6f02f419bb5d64dcb642a6aa0ff",
+    "tests/host/usb_service_test.c": "bd6bcbc53a7934079d69488a7110c73934a10e0a7eef103ba449f4a6a3ea3478",
+    "tools/menuconfig.py": "d1d90c9a9df3c980bfbcf16a2a8763eef85a8c06c570a8c6e7d301aa754d5593",
+    "tools/test_usb_serial.py": "da86a7b881c47d1241aeda8be179060505e302813cbffc1f20c032ab0d57eeb6"
+  }
+}

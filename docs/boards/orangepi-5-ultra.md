@@ -17,8 +17,11 @@ controller shutdown on eight CPUs. This is a separate polled EL1 diagnostic;
 production Silt USB/HID support remains open. The subsequent
 [DMA transport checkpoint](../architecture/rk3588-usb-transport.md) adds checked
 requests, generation/lifetime handling, transfer-ring reuse, a UART JSON inspector,
-and automatic PSCI reset/U-Boot parking. Its client remains privileged; EL0
-capability publication and ServiceDomain teardown integration are the next boundary.
+and automatic PSCI reset/U-Boot parking. The subsequent
+[EL0 capability checkpoint](../architecture/rk3588-usb-service.md) qualifies a
+process-bound command lease, ServiceDomain death cancellation, initd restart and
+EL0 descriptor inspection in two consecutive eight-CPU board runs. It remains a
+RAM-only test profile; production Silt USB and HID input are still open.
 
 The [`silt-sd` profile](../architecture/rk3588-silt-sd.md) boots Silt automatically
 from SD through the existing SPI U-Boot. Its EL0 SDHC PIO driver supplies a bounded

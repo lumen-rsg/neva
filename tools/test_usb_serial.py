@@ -18,6 +18,43 @@ from board_reset import reset_and_park
 from usb_inspect_serial import inspect_usb
 
 
+def wait_qualification(session, marker, timeout=120):
+    end = time.monotonic() + timeout
+    current = bytearray()
+    failures = (b'PANIC_RECORD', b'Synchronous Abort', b'USB_EL0_FAILED',
+                b'B2_RECOVERY:', b'BootBundle object verification failed', b'Thread fault',
+                b'initd: default transaction failed')
+    while time.monotonic() < end:
+        chunk = session.read()
+        if not chunk:
+            continue
+        current.extend(chunk)
+        session.output.extend(chunk)
+        session.log.write(chunk)
+        session.log.flush()
+        if any(failure in current for failure in failures):
+            raise RuntimeError('USB qualification failed: ' + repr(current[-2000:]))
+        if marker in current:
+            return
+    raise TimeoutError('USB qualification deadline: ' + repr(current[-2000:]))
+
+
+def parse_el0_inspection(output):
+    devices = re.findall(rb'USB_EL0_DEVICE: vid=(\d+) pid=(\d+)', output)
+    configs = re.findall(rb'USB_EL0_CONFIG: bytes=(\d+) interfaces=(\d+)', output)
+    interfaces = re.findall(rb'USB_EL0_INTERFACE: class=(\d+) protocol=(\d+) endpoints=(\d+)', output)
+    if len(devices) != 2 or len(configs) != 2 or devices[0] != devices[1] or configs[0] != configs[1]:
+        raise RuntimeError('expected two matching EL0 USB enumerations')
+    count = int(configs[0][1])
+    if len(interfaces) != count * 2 or interfaces[:count] != interfaces[count:]:
+        raise RuntimeError('EL0 interface reports differ')
+    return {'vendor_id': f'{int(devices[0][0]):04x}', 'product_id': f'{int(devices[0][1]):04x}',
+            'configuration_bytes': int(configs[0][0]),
+            'interfaces': [{'class': int(c), 'protocol': int(p), 'endpoints': int(e)}
+                           for c, p, e in interfaces[:count]],
+            'matching_enumerations': 2, 'origin': 'EL0 usbcheck'}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('image', type=Path)
@@ -25,6 +62,7 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--reset-before', action='store_true', help='reset a responsive kernel-probe first')
     parser.add_argument('--reset-after', action='store_true', help='reset and park after successful checks')
+    parser.add_argument('--service', action='store_true', help='qualify the EL0 USB service profile')
     parser.add_argument('--transport', action='store_true', help='require the structured transport qualification')
     parser.add_argument('--inspect', action='store_true', help='verify two matching UART inspection responses')
     parser.add_argument('--input-interval-ms', type=float, default=2.0,
@@ -32,6 +70,8 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.input_interval_ms <= 100:
         parser.error('input interval must be between 0 and 100 ms')
+    if args.service and (args.transport or args.inspect):
+        parser.error('--service cannot be combined with privileged probe checks')
     data = args.image.read_bytes()
     if len(data) < 64 or struct.unpack_from('<I', data, 56)[0] != 0x644d5241:
         raise ValueError('expected ARM64 Image')
@@ -104,13 +144,22 @@ def main():
         if b'ERROR' in reply or b'libfdt' in reply:
             raise RuntimeError('FDT move failed')
         session.write(b'booti 0x02000000 - 0x12000000\r')
-        session.until(b'KERNEL_PROBE_READY:', 120)
+        wait_qualification(session, b'USB_EL0_QUALIFIED' if args.service else b'KERNEL_PROBE_READY:')
         session.write(b'h')
         session.until(b'KERNEL_PROBE_ALIVE', 10)
         required = [b'USB_PROBE_COMMAND_WRAP_OK: 600 correlated completions',
                     b'USB_PROBE_DEVICE_DESCRIPTOR_OK', b'USB_PROBE_ENUMERATION_OK',
                     b'USB_PROBE_HALTED', b'KERNEL_PROBE: execution CPU mask=255',
                     b'KERNEL_PROBE: workers completed=16', b'smp: online cpus=8']
+        if args.service:
+            if b'USB_SERVICE_INITD_READY' not in session.output:
+                session.until(b'USB_SERVICE_INITD_READY', 10)
+            required = [b'USB_EL0_WORKER_PROTECTED', b'USB_EL0_OWNER_EXIT_ACTIVE', b'USB_EL0_OWNER_RESTART_OK',
+                        b'USB_EL0_AUTHORITY_OK', b'USB_EL0_RING_WRAP_OK',
+                        b'USB_EL0_CLOSE_REOPEN_OK', b'USB_EL0_QUALIFIED',
+                        b'USB_SERVICE_INITD_READY', b'smp: online cpus=8']
+            if b'USB_EL0_FAILED' in session.output:
+                raise RuntimeError('EL0 USB qualification failed')
         if args.transport:
             required += [b'USB_TRANSPORT_REJECTIONS_OK', b'USB_TRANSPORT_SHORT_READ_OK',
                          b'USB_TRANSPORT_NO_DATA_OK', b'USB_TRANSPORT_TRANSFER_WRAP_OK',
@@ -125,7 +174,7 @@ def main():
             assert f'MMU_HIGH_LAYOUT: cpu verified {cpu}'.encode() in session.output
             assert f'timer: cpu verified {cpu}'.encode() in session.output
         passed = [m.decode() for m in required]
-        inspection = None
+        inspection = parse_el0_inspection(session.output) if args.service else None
         if args.inspect:
             inspection = inspect_usb(session)
             if inspect_usb(session) != inspection:
@@ -138,8 +187,11 @@ def main():
               'input_interval_ms': args.input_interval_ms,
               'parked_after_test': args.reset_after,
               'inspection': inspection,
-              'scope': ('Structured USB DMA transport qualification' if args.transport else 'USB descriptor probe')
-                       + '; privileged client; firmware PHY/clock prerequisite; no EL0 USB'}
+              'scope': ('EL0 USB capability, owner-death and descriptor qualification; no Silt integration'
+                        if args.service else
+                        ('Structured USB DMA transport qualification' if args.transport else 'USB descriptor probe')
+                        + '; privileged client; no EL0 USB')
+                       + '; firmware PHY/clock prerequisite'}
     (args.output / 'result.json').write_text(json.dumps(record, indent=2) + '\n')
     print(json.dumps(record, indent=2))
 

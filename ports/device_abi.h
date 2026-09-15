@@ -49,6 +49,7 @@ typedef enum {
     DEVICE_RPC_OPEN_DMA_DOMAIN = 4,
     DEVICE_RPC_RESET = 5,
     DEVICE_RPC_REMOVE = 6,
+    DEVICE_RPC_OPEN_USB = 7,
 } DeviceRpc;
 
 typedef enum {
@@ -85,6 +86,7 @@ typedef enum {
     NEVA_DEVICE_NETWORK = 2,
     NEVA_DEVICE_DISPLAY = 3,
     NEVA_DEVICE_INPUT = 4,
+    NEVA_DEVICE_USB = 5,
 } NevaDeviceClass;
 
 typedef enum {

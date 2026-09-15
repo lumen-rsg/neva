@@ -25,7 +25,7 @@ typedef enum {
 } UsbTransportOperation;
 
 // Internal request contract, not an EL0 ABI. Owner identities come from trusted
-// callers; a future capability binding must supply them, never user integers.
+// callers; the EL0 capability binding supplies them, never user integers.
 // No field can name DMA RAM, an xHCI slot/context/ring, MMIO or a hardware TRB.
 // ATTACH uses root_port; EP0_PACKET uses packet_size; CONTROL uses the setup
 // fields and an inline bounce copy. Unused fields, padding and data must be zero.
@@ -67,5 +67,12 @@ NevaStatus usb_transport_execute(UsbTransport*, uint64_t owner, uint64_t generat
 NevaStatus usb_transport_retire(UsbTransport*, uint64_t owner, uint64_t generation);
 void usb_transport_query(UsbTransport*, UsbTransportInfo*);
 
-// Board-owned singleton. Only the diagnostic client binds it in this checkpoint.
+// Board-owned singleton. Each build selects either the diagnostic or EL0 worker.
 UsbTransport* kernel_usb_transport(void);
+
+// Kernel mapping metadata only. Never returned through Device or USB RPCs.
+typedef struct {
+    uintptr_t base;
+    size_t bytes;
+} UsbMmioRange;
+const UsbMmioRange* kernel_usb_ranges(size_t* count);

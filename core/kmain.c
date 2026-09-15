@@ -26,6 +26,9 @@
 #include "service.h"
 #include "boot_bundle_runtime.h"
 #include "device_resource.h"
+#if NEVA_USB_SERVICE
+#include "usb_service.h"
+#endif
 #include "user_access.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -1048,6 +1051,11 @@ void kmain(uintptr_t dtb_base) {
     // executable authority. Initd is the sole EL1-spawned userspace process;
     // every other boot unit is created through its B1 ProcessFactory.
     service_runtime_init();
+#if NEVA_USB_SERVICE
+    usb_service_init(kernel_usb_transport());
+    if (device_resource_add_usb() < 0) panic_now("usb-device-publication");
+    usb_service_start_worker(g_console, (PsciConduit)hw.psci_conduit);
+#endif
 #ifdef NEVA_B2_RECOVERY_TEST
     if (boot_bundle_corruption_self_test() == 0) {
         LOG_INFO0("B2_CORRUPTION_RECOVERY: PASS\n");
@@ -1061,7 +1069,9 @@ void kmain(uintptr_t dtb_base) {
     } else if (task_spawn_boot_artifact("init", 0) == (uint64_t)-1) {
         LOG_ERROR0("B2_RECOVERY: fixed init launch failed; bootstrap denied\n");
     } else {
-        service_runtime_set_init_recovery(task_spawn_boot_rescue);
+        // The USB qualification monitor is the sole UART reader in its
+        // storage-free profile, including after initd failure.
+        if (!NEVA_USB_SERVICE) service_runtime_set_init_recovery(task_spawn_boot_rescue);
         LOG_INFO0("B2_BOOT_BUNDLE: VERIFIED\n");
         LOG_INFO0("B2_KERNEL_CUTOVER: initd-only PASS\n");
     }

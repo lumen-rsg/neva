@@ -1,0 +1,10 @@
+../ports/spinlock.h:9:20:spinlock_init	16	static
+../core/usb_transport.c:3:6:usb_transport_init	112	static
+../core/usb_transport.c:8:13:unlock	32	static
+../core/usb_transport.c:13:19:identity	32	static
+../core/usb_transport.c:23:19:finish_stop	48	static
+../core/usb_transport.c:36:12:usb_transport_open	80	static
+../core/usb_transport.c:64:12:request_valid	48	static
+../core/usb_transport.c:84:12:usb_transport_execute	1168	static
+../core/usb_transport.c:125:12:usb_transport_retire	64	static
+../core/usb_transport.c:140:6:usb_transport_query	64	static

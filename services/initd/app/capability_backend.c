@@ -358,10 +358,18 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
             break;
         }
     }
-    if (!namespace_port) return INIT_STATUS_BACKEND;
+    if (!namespace_port && !NEVA_USB_SERVICE) return INIT_STATUS_BACKEND;
     for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
         const InitUnit* definition = &manifest->units[unit];
         if (definition->kind != INIT_UNIT_SERVICE) {
+            continue;
+        }
+        if (NEVA_USB_SERVICE) {
+            // The RAM-only qualification profile deliberately launches no VFS.
+            // Absence of authority implements its empty roots; reject policy
+            // that would silently lose requested filesystem access.
+            if (definition->root_mode != INIT_ROOT_EMPTY || definition->private_tmp
+                || manifest->fs_rule_count) return INIT_STATUS_BACKEND;
             continue;
         }
         if (unit_executable_is(manifest, unit, "netd")
@@ -602,7 +610,8 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
         ? NEVA_DOMAIN_FLAG_CRITICAL : 0;
     int vm_failure = unit_name_is(manifest, unit, "vm-failure.service");
     uint32_t max_processes = vm_failure ? 3U
-        : unit_name_is(manifest, unit, "vfs-client.service") ? 2U : 1U;
+        : (unit_name_is(manifest, unit, "vfs-client.service")
+           || (NEVA_USB_SERVICE && unit_name_is(manifest, unit, "usbcheck.service"))) ? 2U : 1U;
     uint32_t domain = create_domain(
         context->factory, flags, max_processes);
     if (!domain) {

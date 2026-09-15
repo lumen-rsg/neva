@@ -68,10 +68,13 @@ static int test_embedded(const char* path) {
                                           NULL, NULL, &view)
                          == NEVA_STATUS_OK,
                      "validate embedded bundle");
-    failed += expect(view.artifact_count == 19, "production artifact count");
+    failed += expect(view.artifact_count == 19 + NEVA_USB_SERVICE, "production artifact count");
     failed += expect(view.bundle_id != 0, "nonzero bundle identity");
 
     NevaBootArtifactView artifact;
+    failed += expect(boot_bundle_find(&view, "usbcheck", 8, &artifact)
+                         == (NEVA_USB_SERVICE ? NEVA_STATUS_OK : NEVA_STATUS_NOT_FOUND),
+                     "USB qualification artifact matches profile");
     failed += expect(boot_bundle_find(&view, "init", 4, &artifact)
                          == NEVA_STATUS_OK,
                      "find executable");

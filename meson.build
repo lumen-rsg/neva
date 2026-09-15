@@ -57,6 +57,7 @@ endif
 if get_option('platform') != 'qemu-virt' and boot_profile == 'kernel'
     error('RK3588 supports boot_profile=diagnostic, high, kernel-probe or silt-ram; see docs/boards/orangepi-5-ultra.md')
 endif
+usb_service = boot_profile == 'usb-service'
 silt_ram = boot_profile == 'silt-ram'
 silt_sd = boot_profile == 'silt-sd'
 silt_minimal = silt_ram or silt_sd
@@ -71,7 +72,11 @@ usb_probe = get_option('usb_probe')
 if usb_probe and (boot_profile != 'kernel-probe' or get_option('platform') != 'orangepi-5-ultra')
     error('usb_probe requires orangepi-5-ultra with boot_profile=kernel-probe')
 endif
-kernel_platform_c_args += ['-DNEVA_USB_PROBE=' + (usb_probe ? '1' : '0')]
+kernel_platform_c_args += ['-DNEVA_USB_PROBE=' + (usb_probe ? '1' : '0'),
+                          '-DNEVA_USB_SERVICE=' + (usb_service ? '1' : '0')]
+if usb_service and get_option('platform') != 'orangepi-5-ultra'
+    error('usb-service currently requires orangepi-5-ultra')
+endif
 if get_option('platform') == 'orangepi-5-ultra'
     kernel_platform_c_args += ['-DNEVA_BOARD_RK3588', '-mstrict-align']
     kernel_link_args += ['-Wl,--defsym=__platform_phys_base=0x02000000']
@@ -166,13 +171,21 @@ kernel_sources = files(
 if get_option('platform') == 'orangepi-5-ultra'
     kernel_sources += files('adapters/early_dw_apb_uart.c', 'adapters/arm64_dw_apb_uart.c')
 endif
+if usb_probe or usb_service
+    kernel_sources += files('adapters/rk3588_usb_transport.c', 'core/usb_transport.c')
+endif
 if usb_probe
-    kernel_sources += files('adapters/rk3588_usb_transport.c', 'core/usb_transport.c',
-                            'core/usb_probe.c', 'core/usb_descriptor.c')
+    kernel_sources += files('core/usb_probe.c', 'core/usb_descriptor.c')
+endif
+if usb_service
+    kernel_sources += files('core/usb_service.c')
 endif
 
 subdir('apps')
 subdir('services/initd')
+
+usb_bundle_inputs = usb_service ? [app_target_by_name['usbcheck']] : []
+usb_bundle_args = usb_service ? ['--artifact', 'usbcheck', 'executable', 'required,recovery', '@INPUT19@'] : []
 
 boot_bundle_fixture = custom_target(
     'item-b-boot-bundle-fixture',
@@ -187,7 +200,7 @@ boot_bundle_fixture = custom_target(
             app_target_by_name['rescue'], app_target_by_name['shell'],
             app_target_by_name['sessiond'], app_target_by_name['tcpipd'],
             app_target_by_name['netd'], app_target_by_name['ttyd'],
-            app_target_by_name['terminal']],
+            app_target_by_name['terminal']] + usb_bundle_inputs,
     output: 'item-b-boot-bundle.bin',
     command: [
         python,
@@ -212,7 +225,7 @@ boot_bundle_fixture = custom_target(
         '--artifact', 'netd', 'executable', 'required,recovery', '@INPUT16@',
         '--artifact', 'ttyd', 'executable', 'required,recovery', '@INPUT17@',
         '--artifact', 'terminal', 'executable', 'required,recovery', '@INPUT18@',
-    ],
+    ] + usb_bundle_args,
     build_by_default: true,
 )
 boot_bundle_blob_header = custom_target(
@@ -256,7 +269,7 @@ kernel = executable(
     install: false,
 )
 
-if boot_profile == 'kernel-probe' or silt_minimal
+if boot_profile == 'kernel-probe' or silt_minimal or usb_service
     kernel_objcopy = find_program('aarch64-none-elf-objcopy')
     kernel_image = custom_target('kernel-probe-image', input: kernel, output: 'neva-Image',
         command: [kernel_objcopy, '-O', 'binary', '@INPUT@', '@OUTPUT@'], build_by_default: true)

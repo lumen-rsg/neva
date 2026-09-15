@@ -1,0 +1,10 @@
+[Unit]
+Name=default.target
+Type=target
+Requires=usbcheck.service
+After=usbcheck.service
+CriticalAction=none
+
+[Filesystem]
+Root=empty
+PrivateTmp=no

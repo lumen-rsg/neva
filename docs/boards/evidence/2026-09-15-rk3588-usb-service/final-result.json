@@ -1,0 +1,42 @@
+{
+  "image_sha256": "b8d786b9599d1e0d06446748fc598a0ab8405c21edcff0b60e2fca6580f1d0ba",
+  "crc32": "41560354",
+  "board_crc_matched": true,
+  "bytes": 1437880,
+  "reserved_bytes": 3018752,
+  "transfer_bytes": 435911,
+  "cpus": 8,
+  "passed": [
+    "USB_EL0_WORKER_PROTECTED",
+    "USB_EL0_OWNER_EXIT_ACTIVE",
+    "USB_EL0_OWNER_RESTART_OK",
+    "USB_EL0_AUTHORITY_OK",
+    "USB_EL0_RING_WRAP_OK",
+    "USB_EL0_CLOSE_REOPEN_OK",
+    "USB_EL0_QUALIFIED",
+    "USB_SERVICE_INITD_READY",
+    "smp: online cpus=8"
+  ],
+  "input_interval_ms": 2.0,
+  "parked_after_test": true,
+  "inspection": {
+    "vendor_id": "258a",
+    "product_id": "002a",
+    "configuration_bytes": 59,
+    "interfaces": [
+      {
+        "class": 3,
+        "protocol": 1,
+        "endpoints": 1
+      },
+      {
+        "class": 3,
+        "protocol": 0,
+        "endpoints": 1
+      }
+    ],
+    "matching_enumerations": 2,
+    "origin": "EL0 usbcheck"
+  },
+  "scope": "EL0 USB capability, owner-death and descriptor qualification; no Silt integration; firmware PHY/clock prerequisite"
+}

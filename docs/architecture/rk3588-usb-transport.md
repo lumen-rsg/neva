@@ -2,6 +2,9 @@
 
 ## Checkpoint
 
+The subsequent [EL0 capability checkpoint](rk3588-usb-service.md) adds owner-bound
+publication and service teardown. This page records the earlier privileged checkpoint.
+
 The descriptor experiment committed as `14d592b` now has a separate checked
 transport manager, an xHCI hardware backend, and a privileged client. The final
 Image is physically qualified on the Orange Pi 5 Ultra with the same `258a:002a`

@@ -6,7 +6,9 @@
 #include <stdint.h>
 
 int process_may_signal(const NevaThread* caller, const NevaThread* target) {
-    if (!caller || !target) return 0;
+    // UID authority applies to EL0 processes, never to kernel continuations
+    // that own device work independently of a service lifetime.
+    if (!caller || !target || !target->address_space) return 0;
     return caller->id == target->id || caller->euid == 0
         || caller->euid == target->uid || caller->euid == target->euid
         || caller->euid == target->suid;

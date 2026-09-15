@@ -1,6 +1,5 @@
 // RK3588 xHCI backend: private DMA rings and structured control requests.
-// Currently bound only by kernel-probe; no EL0 MMIO or physical address exposure.
-#include "usb_probe.h"
+// Bound by either the privileged probe or the EL0 service worker.
 #include "../core/usb_transport.h"
 #include "kernel_address.h"
 #include "timekeeping.h"
@@ -35,7 +34,7 @@ static struct {
     _Alignas(4096) uint8_t scratch[MAX_SCRATCH][4096];
 } g_dma;
 
-static const UsbProbeRange g_ranges[] = {
+static const UsbMmioRange g_ranges[] = {
     {XHCI_BASE, XHCI_BYTES}, {PHY_GRF, 4096}, {GPIO4_BASE, 4096},
 };
 static uint32_t g_op, g_doorbell, g_ir, g_context_bytes;
@@ -45,7 +44,7 @@ static size_t g_cache_line;
 static int g_started;
 static uint32_t g_saved_vbus, g_saved_phy_clock, g_saved_phy_suspend, g_saved_gctl, g_saved_usb2;
 
-const UsbProbeRange* usb_probe_ranges(size_t* count) {
+const UsbMmioRange* kernel_usb_ranges(size_t* count) {
     *count = sizeof(g_ranges) / sizeof(g_ranges[0]);
     return g_ranges;
 }

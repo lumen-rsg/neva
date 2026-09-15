@@ -10,6 +10,7 @@ void device_resource_init_empty(void);
 int device_resource_init_platform(const PlatformDevice* description);
 void device_resource_init(const DtbInfo* hardware);
 NevaObject* device_resource_catalog(void);
+int device_resource_add_usb(void);
 
 // Device mappings are DONTFORK and carry their own object references. They
 // must be removed before an address space is destroyed or replaced.

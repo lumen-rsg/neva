@@ -1,0 +1,22 @@
+ninja: Entering directory `/home/cv2/CLionProjects/neva-microkernel/build-meson'
+[1/9] Compiling C object neva.elf.p/core_process_authority.c.o
+[2/9] Compiling C object tests/host/process_authority_test.p/.._.._core_process_authority.c.o
+[3/9] Generating apps/usb-descriptor-app-object with a custom command
+[4/9] Linking target neva.elf
+[5/9] Compiling C object tests/host/process_authority_test.p/process_authority_test.c.o
+[6/9] Linking target tests/host/process_authority_test
+[7/9] Generating apps/usbcheck-object with a custom command
+[8/9] Generating apps/usbcheck-app with a custom command
+[9/9] Generating nevfs-image with a custom command
+Pre-seeded /etc/passwd, /etc/shadow, /etc/group
+Created /home, /root directories
+Imported 94 app binaries into /bin/
+Populated /lib/ with 7 runtime files
+Populated /include/ with 30 header files
+Created nevfs image: nevfs.img (8MB, 2048 blocks, 1 groups)
+  Inodes: 2048
+  First data block: 19
+  Free blocks: 855
+  Free inodes: 1889
+INFO: autodetecting backend as ninja
+INFO: calculating backend command to run: /usr/bin/ninja -C /home/cv2/CLionProjects/neva-microkernel/build-meson

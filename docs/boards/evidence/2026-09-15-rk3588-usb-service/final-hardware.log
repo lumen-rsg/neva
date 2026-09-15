@@ -1,0 +1,306 @@
+
+NEVA_BOARD_PARKED
+=> help unzip
+unzip - unzip a memory region
+
+Usage:
+unzip srcaddr dstaddr [dstsize]
+=> usb start
+starting USB...
+USB XHCI 1.10
+USB EHCI 1.00
+USB OHCI 1.0
+USB EHCI 1.00
+USB OHCI 1.0
+USB XHCI 1.10
+Bus usb@fc000000: 2 USB Device(s) found
+Bus usb@fc800000: 1 USB Device(s) found
+Bus usb@fc840000: 1 USB Device(s) found
+Bus usb@fc880000: 1 USB Device(s) found
+Bus usb@fc8c0000: 1 USB Device(s) found
+Bus usb@fc400000: 1 USB Device(s) found
+       scanning usb for storage devices... 0 Storage Device(s) found
+=> usb tree
+USB device tree:
+  1  Hub (5 Gb/s, 0mA)
+  |  U-Boot XHCI Host Controller 
+  |
+  |+-2  Human Interface (12 Mb/s, 500mA)
+       SINO WEALTH Gaming KB  
+     
+  1  Hub (480 Mb/s, 0mA)
+     u-boot EHCI Host Controller 
+   
+  1  Hub (12 Mb/s, 0mA)
+      U-Boot Root Hub 
+   
+  1  Hub (480 Mb/s, 0mA)
+     u-boot EHCI Host Controller 
+   
+  1  Hub (12 Mb/s, 0mA)
+      U-Boot Root Hub 
+   
+  1  Hub (5 Gb/s, 0mA)
+     U-Boot XHCI Host Controller 
+   
+=> usb stop
+stopping USB..
+=> md.l fc000020 2
+fc000020: 00000000 00000001                    ........
+=> md.l fc400020 2
+fc400020: 00000000 00000001                    ........
+=> loady 0x10000000
+## Ready for binary (ymodem) download to 0x10000000 at 1500000 bps...
+C## Total Size      = 0x0006a6c7 = 435911 Bytes
+## Start Addr      = 0x10000000
+=> crc32 0x10000000 6a6c7
+crc32 for 10000000 ... 1006a6c6 ==> abb8f6d8
+=> unzip 0x10000000 0x02000000 15f0b8
+Uncompressed size: 1437880 = 0x15F0B8
+=> crc32 0x02000000 15f0b8
+crc32 for 02000000 ... 0215f0b7 ==> 41560354
+=> fdt move ${fdtcontroladdr} 0x12000000 0x40000
+Working FDT set to 12000000
+=> booti 0x02000000 - 0x12000000
+## Flattened Device Tree blob at 12000000
+   Booting using the fdt blob at 0x12000000
+Working FDT set to 12000000
+   Loading Device Tree to 00000000ecb8b000, end 00000000ecbcdfff ... OK
+Working FDT set to ecb8b000
+
+Starting kernel ...
+
+[443.611 cpu=0] [ INF ] booting neva microkernel...
+[443.611 cpu=0] [ INF ] free-list allocator ready..
+[443.624 cpu=0] [ INF ] DTB: RAM size=4024434688
+[443.624 cpu=0] [ INF ] DTB: virtio count=0
+[443.624 cpu=0] [ INF ] DTB: cpu_count=8
+[443.625 cpu=0] [ INF ] DTB: psci_conduit=2
+[443.625 cpu=0] [ INF ] smp: cpu count=8
+[443.638 cpu=0] [ INF ] DTB: RAM size=4024434688
+[443.638 cpu=0] [ INF ] DTB: virtio count=0
+[443.638 cpu=0] [ INF ] DTB: cpu_count=8
+[443.639 cpu=0] [ INF ] DTB: psci_conduit=2
+[444.741 cpu=0] [ INF ] PMM: Buddy allocator online.
+[444.741 cpu=0] [ INF ]   Total pages: 4193792
+[444.741 cpu=0] [ INF ]   Free pages:  4182768
+[444.742 cpu=0] [ INF ] KERNEL_PROBE: RAM banks=4
+[444.742 cpu=0] [ INF ] KERNEL_PROBE: free pages=4182768
+[447.587 cpu=0] [ INF ] MMU: PAN enabled.
+[447.587 cpu=0] [ INF ] MMU: Enabled (shared high TTBR1, empty TTBR0, caches on).
+[447.588 cpu=0] [ INF ] MMU_HIGH_LAYOUT: cpu verified 0
+[447.588 cpu=0] [ INF ] kmalloc: dynamic heap bytes=1048576
+[447.589 cpu=0] [ INF ] GICv3 initialized.
+[447.589 cpu=0] [ INF ] generic timer initialized.
+[447.589 cpu=0] [ INF ] B5_KERNEL_STORAGE_CUTOVER: EL0 providers own disks PASS
+[447.590 cpu=0] [ INF ] B7_KERNEL_DEVICE_CUTOVER: delegated resources PASS
+[447.590 cpu=0] [ INF ] B9_KERNEL_BOUNDARY: retired EL1 services absent PASS
+[447.907 cpu=0] [ INF ] B2_BOOT_BUNDLE: VERIFIED
+[447.907 cpu=0] [ INF ] B2_KERNEL_CUTOVER: initd-only PASS
+[447.909 cpu=0] [ INF ] timer: cpu verified 0
+[447.910 cpu=0] [ INF ] smp: starting cpu 1
+[447.910 cpu=1] [ INF ] MMU_HIGH_LAYOUT: cpu verified 1
+[447.911 cpu=0] [ INF ] timer: cpu verified 1
+[447.912 cpu=0] [ INF ] smp: starting cpu 2
+[447.912 cpu=2] [ INF ] MMU_HIGH_LAYOUT: cpu verified 2
+[447.914 cpu=0] [ INF ] timer: cpu verified 2
+[447.914 cpu=0] [ INF ] smp: starting cpu 3
+[447.914 cpu=3] [ INF ] MMU_HIGH_LAYOUT: cpu verified 3
+[447.916 cpu=0] [ INF ] timer: cpu verified 3
+[447.916 cpu=0] [ INF ] smp: starting cpu 4
+[447.917 cpu=4] [ INF ] MMU_HIGH_LAYOUT: cpu verified 4
+[447.918 cpu=0] [ INF ] timer: cpu verified 4
+[447.918 cpu=0] [ INF ] smp: starting cpu 5
+[447.919 cpu=5] [ INF ] MMU_HIGH_LAYOUT: cpu verified 5
+[447.920 cpu=0] [ INF ] timer: cpu verified 5
+[447.921 cpu=0] [ INF ] smp: starting cpu 6
+[447.921 cpu=6] [ INF ] MMU_HIGH_LAYOUT: cpu verified 6
+[447.922 cpu=0] [ INF ] timer: cpu verified 6
+[447.923 cpu=0] [ INF ] smp: starting cpu 7
+[447.923 cpu=7] [ INF ] MMU_HIGH_LAYOUT: cpu verified 7
+[447.925 cpu=0] [ INF ] timer: cpu verified 7
+[447.925 cpu=0] [ INF ] smp: online cpus=8
+initd: capability-native service manager starting
+B2_BOOT_BUNDLE_OBJECT: PASS
+B9_COMPATIBILITY_REMOVAL: fixed catalog/no path spawn PASS
+initd: start unit=USB_EL0_WORKER_PROTECTEDusbcheck.service
+
+[447.930 cpu=2] [ INF ] USB_PROBE: cap=0x0000000001100020
+[447.930 cpu=2] [ INF ] USB_PROBE: hcs1=0x0000000002000140
+[447.931 cpu=2] [ INF ] USB_PROBE: hcc=0x000000000220FE64
+[447.931 cpu=2] [ INF ] USB_PROBE: inherited GCTL=0x0000000030C12004
+[447.952 cpu=2] [ INF ] USB_PROBE: PHY status=0x00000000000009C0
+[447.953 cpu=2] [ INF ] USB_PROBE: context bytes=64
+[447.954 cpu=2] [ INF ] USB_PROBE: scratchpad pages=1
+USB_EL0_OWNER_EXIT_ACTIVE
+initd: exit unit=usbcheck.service
+USB_EL0_WORKER_PROTECTED
+initd: start unit=usbcheck.service
+[448.747 cpu=2] [ INF ] USB_PROBE: port 1 enabled=0x0000000000220603
+[448.748 cpu=2] [ INF ] USB_PROBE: speed id=1
+[448.748 cpu=2] [ INF ] USB_PROBE: addressed slot=1
+[448.749 cpu=2] [ INF ] USB_PROBE_HALTED
+[448.750 cpu=7] [ INF ] USB_PROBE: cap=0x0000000001100020
+[448.751 cpu=7] [ INF ] USB_PROBE: hcs1=0x0000000002000140
+[448.751 cpu=7] [ INF ] USB_PROBE: hcc=0x000000000220FE64
+[448.752 cpu=7] [ INF ] USB_PROBE: inherited GCTL=0x0000000030C12004
+[448.772 cpu=7] [ INF ] USB_PROBE: PHY status=0x0000000000000BC2
+[448.774 cpu=7] [ INF ] USB_PROBE: context bytes=64
+[448.774 cpu=7] [ INF ] USB_PROBE: scratchpad pages=1
+USB_EL0_OWNER_RESTART_OK
+[448.792 cpu=6] [ INF ] USB_PROBE_HALTED
+[448.793 cpu=5] [ INF ] USB_PROBE: cap=0x0000000001100020
+[448.793 cpu=5] [ INF ] USB_PROBE: hcs1=0x0000000002000140
+[448.794 cpu=5] [ INF ] USB_PROBE: hcc=0x000000000220FE64
+[448.794 cpu=5] [ INF ] USB_PROBE: inherited GCTL=0x0000000030C12004
+[448.815 cpu=5] [ INF ] USB_PROBE: PHY status=0x0000000000000BC2
+[448.816 cpu=5] [ INF ] USB_PROBE: context bytes=64
+[448.817 cpu=5] [ INF ] USB_PROBE: scratchpad pages=1
+USB_EL0_AUTHORITY_OK
+[449.786 cpu=1] [ INF ] USB_PROBE: port 1 enabled=0x0000000000220603
+[449.787 cpu=1] [ INF ] USB_PROBE: speed id=1
+[449.787 cpu=1] [ INF ] USB_PROBE: addressed slot=1
+USB_EL0_DEVICE: vid=9610 pid=42
+USB_EL0_CONFIG: bytes=59 interfaces=2
+USB_EL0_INTERFACE: class=3 protocol=1 endpoints=1
+USB_EL0_INTERFACE: class=3 protocol=0 endpoints=1
+USB_EL0_RING_WRAP_OK
+[450.281 cpu=1] [ INF ] USB_PROBE_HALTED
+[450.283 cpu=7] [ INF ] USB_PROBE: cap=0x0000000001100020
+[450.283 cpu=7] [ INF ] USB_PROBE: hcs1=0x0000000002000140
+[450.284 cpu=7] [ INF ] USB_PROBE: hcc=0x000000000220FE64
+[450.284 cpu=7] [ INF ] USB_PROBE: inherited GCTL=0x0000000030C12004
+[450.305 cpu=7] [ INF ] USB_PROBE: PHY status=0x0000000000000BC2
+[450.306 cpu=7] [ INF ] USB_PROBE: context bytes=64
+[450.307 cpu=7] [ INF ] USB_PROBE: scratchpad pages=1
+[450.322 cpu=0] [ INF ] USB_PROBE_HALTED
+[450.323 cpu=0] [ INF ] USB_PROBE: cap=0x0000000001100020
+[450.324 cpu=0] [ INF ] USB_PROBE: hcs1=0x0000000002000140
+[450.324 cpu=0] [ INF ] USB_PROBE: hcc=0x000000000220FE64
+[450.324 cpu=0] [ INF ] USB_PROBE: inherited GCTL=0x0000000030C12004
+[450.345 cpu=0] [ INF ] USB_PROBE: PHY status=0x0000000000000BC2
+[450.346 cpu=0] [ INF ] USB_PROBE: context bytes=64
+[450.347 cpu=0] [ INF ] USB_PROBE: scratchpad pages=1
+[450.510 cpu=0] [ INF ] USB_PROBE: port 1 enabled=0x0000000000220603
+[450.510 cpu=0] [ INF ] USB_PROBE: speed id=1
+[450.511 cpu=0] [ INF ] USB_PROBE: addressed slot=1
+USB_EL0_DEVICE: vid=9610 pid=42
+USB_EL0_CONFIG: bytes=59 interfaces=2
+USB_EL0_INTERFACE: class=3 protocol=1 endpoints=1
+USB_EL0_INTERFACE: class=3 protocol=0 endpoints=1
+[450.519 cpu=0] [ INF ] USB_PROBE_HALTED
+USB_EL0_CLOSE_REOPEN_OK
+initd: ready unit=usbcheck.service
+B2_INITD_READY: PASSUSB_EL0_QUALIFIED
+
+USB_SERVICE_INITD_READY
+[450.597 cpu=4] [ INF ] KERNEL_PROBE_RESET_READY
+[450.597 cpu=4] [ INF ] KERNEL_PROBE_ALIVE
+[450.700 cpu=7] [ INF ] KERNEL_PROBE_RESET_READY
+[450.701 cpu=7] [ INF ] KERNEL_PROBE_ALIVE
+[450.802 cpu=6] [ INF ] KERNEL_PROBE_RESETTING
+   AtÇßßÿÿÿßÿÏ¿ßŸï¾ÝŸ¿÷Ï¾®ÏœŽ‡”¼œ8áŽ !AÃ8 €! €€   €                   øDDR a4ba73facc cym 26/06/26-12:04:20,fwver: v1.24
+ch0 ttot6
+ch1 ttot6
+ch2 ttot6
+ch3 ttot6
+ch0 ttot6
+CH0 base RX Vref:31.0%
+ch1 ttot6
+CH1 base RX Vref:27.4%
+ch2 ttot6
+CH2 base RX Vref:28.5%
+ch3 ttot6
+CH3 base RX Vref:28.5%
+ch0 ttot7
+LPDDR5, 2400MHz
+channel[0] BW=16 Col=10 Bk=16 CS0 Row=16 CS1 Row=16 CS=2 Die BW=16 Size=4096MB
+ch1 ttot7
+channel[1] BW=16 Col=10 Bk=16 CS0 Row=16 CS1 Row=16 CS=2 Die BW=16 Size=4096MB
+ch2 ttot7
+channel[2] BW=16 Col=10 Bk=16 CS0 Row=16 CS1 Row=16 CS=2 Die BW=16 Size=4096MB
+ch3 ttot7
+channel[3] BW=16 Col=10 Bk=16 CS0 Row=16 CS1 Row=16 CS=2 Die BW=16 Size=4096MB
+Manufacturer ID:0xff
+DQS rds:l0,l0, 
+CH0 RX Vref:29.4%, TX Vref:18.0%,18.0%
+DQ rds:l0 h3 h5 h4 h7 h1 l0 h5 , l2 l0 h5 h3 h3 h7 h4 h3 , h1 h1 
+
+DQS rds:l0,h1, 
+CH1 RX Vref:25.7%, TX Vref:21.0%,21.0%
+DQ rds:h2 h2 h2 l5 h1 h7 l0 h2 , h2 h5 l0 h1 h5 l0 h7 l2 , h1 h1 
+
+DQS rds:l0,l1, 
+CH2 RX Vref:25.7%, TX Vref:22.0%,21.0%
+DQ rds:h1 h7 l0 l2 l0 h6 h2 h1 , l0 l1 h1 l2 h1 l2 h1 h1 , h1 l0 
+
+DQS rds:l0,l0, 
+CH3 RX Vref:25.7%, TX Vref:20.0%,20.0%
+DQ rds:l0 h5 l0 l0 l3 l0 l2 h1 , l1 h6 l1 l0 h1 l0 h4 l0 , h2 h7 
+
+change to F1: 534MHz
+ch0 ttot6
+ch1 ttot6
+ch2 ttot6
+ch3 ttot6
+CH0 rx vref:29.4%
+CH1 rx vref:25.7%
+CH2 rx vref:25.7%
+CH3 rx vref:25.7%
+change to F2: 1320MHz
+ch0 ttot8
+ch1 ttot8
+ch2 ttot8
+ch3 ttot8
+CH0 rx vref:29.4%
+CH1 rx vref:25.7%
+CH2 rx vref:25.7%
+CH3 rx vref:25.7%
+change to F3: 1968MHz
+ch0 ttot6
+ch1 ttot6
+ch2 ttot6
+ch3 ttot6
+CH0 rx vref:29.4%
+CH1 rx vref:25.7%
+CH2 rx vref:25.7%
+CH3 rx vref:25.7%
+change to F0: 2400MHz
+ch0 ttot7
+ch1 ttot7
+ch2 ttot7
+ch3 ttot7
+stride=0x2, ddr_config=0x2
+hash ch_mask0-1 0x20 0x40, bank_mask0-3 0x0 0x2400 0x44800 0x89000, rank_mask0 0x0
+out
+
+U-Boot SPL 2026.07 (Apr 02 2024 - 10:58:58 +0000)
+Trying to boot from SPI
+## Checking hash(es) for config config-1 ... OK
+## Checking hash(es) for Image atf-1 ... sha256+ OK
+## Checking hash(es) for Image u-boot ... sha256+ OK
+## Checking hash(es) for Image fdt-1 ... sha256+ OK
+## Checking hash(es) for Image atf-2 ... sha256+ OK
+## Checking hash(es) for Image atf-3 ... sha256+ OK
+NOTICE:  BL31: v2.15.0(release):
+NOTICE:  BL31: Built : 10:58:58, Apr 02 2024
+
+
+U-Boot 2026.07 (Apr 02 2024 - 10:58:58 +0000)
+
+Model: Xunlong Orange Pi 5 Ultra
+SoC:   RK3588
+DRAM:  16 GiB
+Core:  797 devices, 31 uclasses, devicetree: separate
+MMC:   mmc@fe2c0000: 1, mmc@fe2e0000: 0
+Loading Environment from nowhere... OK
+In:    serial@feb50000
+Out:   serial@feb50000
+Err:   serial@feb50000
+Model: Xunlong Orange Pi 5 Ultra
+SoC:   RK3588
+Net:   No ethernet found.
+[2KHit any key to stop autoboot: 2[2KHit any key to stop autoboot: 0
+=> echo NEVA_BOARD_PARKED
+NEVA_BOARD_PARKED
+=> 

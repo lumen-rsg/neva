@@ -3,6 +3,9 @@
 #include "device_resource.h"
 
 #include "device_abi.h"
+#if NEVA_USB_SERVICE
+#include "usb_service.h"
+#endif
 #include "debug.h"
 #include "event.h"
 #include "gic.h"
@@ -67,6 +70,7 @@ struct NevaDeviceObject {
     uint32_t reset_generation;
     NevaIrqObject* irq;
     uint8_t present;
+    uint8_t usb;
 };
 
 static uint32_t virtio_device_class(uint32_t device_id) {
@@ -384,9 +388,13 @@ static void device_irq_handler(uint32_t intid, void* context) {
 
 void device_resource_domain_stopped(NevaObject* domain) {
     if (!domain) return;
+#if NEVA_USB_SERVICE
+    usb_service_domain_stopped(domain);
+#endif
     for (uint32_t i = 0; i < g_catalog.device_count; i++) {
         NevaDeviceObject* device = g_catalog.devices[i];
         NevaIrqObject* irq = device->irq;
+        if (!irq) continue;
         uint64_t device_state = spinlock_acquire_irqsave(&device->lock);
         spinlock_acquire(&irq->lock);
         // A replacement bind drains the prior deferred pair before it can own
@@ -427,6 +435,7 @@ void device_resource_domain_released(NevaObject* domain) {
     if (!domain) return;
     for (uint32_t i = 0; i < g_catalog.device_count; i++) {
         NevaIrqObject* irq = g_catalog.devices[i]->irq;
+        if (!irq) continue;
         NevaEvent* retired_event = NULL;
         NevaObject* retired_domain = NULL;
         uint64_t irq_state = spinlock_acquire_irqsave(&irq->lock);
@@ -972,14 +981,20 @@ static uint64_t device_rpc(NevaObject* object, const NevaMessage* message) {
             .device_id = device->device_id,
             .vendor_id = device->vendor_id,
             .device_class = device->device_class,
-            .flags = NEVA_DEVICE_FLAG_RESETTABLE
+            .flags = device->usb ? 0 : NEVA_DEVICE_FLAG_RESETTABLE
                 | (device->platform ? 0 : NEVA_DEVICE_FLAG_DMA_CAPABLE),
-            .irq_count = 1,
-            .mmio_count = 1,
-            .dma_mode = device->platform ? NEVA_DMA_NONE : NEVA_DMA_BOUNCE,
+            .irq_count = device->usb ? 0 : 1,
+            .mmio_count = device->usb ? 0 : 1,
+            .dma_mode = device->platform || device->usb ? NEVA_DMA_NONE : NEVA_DMA_BOUNCE,
             .reset_generation = device->reset_generation,
         };
         return copy_result(message, &info, sizeof(info));
+    }
+    if (device->usb) {
+#if NEVA_USB_SERVICE
+        if (message->method == DEVICE_RPC_OPEN_USB) return usb_service_open(message);
+#endif
+        return NEVA_STATUS_NOT_SUPPORTED;
     }
     if (message->method == DEVICE_RPC_OPEN_MMIO) {
         NevaDeviceResourceOpenV1 request;
@@ -1240,7 +1255,7 @@ static uint64_t catalog_rpc(NevaObject* object, const NevaMessage* message) {
                 spinlock_irq_restore(catalog_state);
                 return NEVA_STATUS_BAD_STATE;
             }
-            const char* prefix = device->platform ? device->platform->name
+            const char* prefix = device->usb ? "rk3588-usb" : device->platform ? device->platform->name
                 : virtio_device_name(device->virtio_device_id);
             uint32_t prefix_length = 0;
             while (prefix[prefix_length] != '\0'
@@ -1252,11 +1267,11 @@ static uint64_t catalog_rpc(NevaObject* object, const NevaMessage* message) {
                 (char)('0' + device->transport_index % 10U);
             entries[i].device_id = device->device_id;
             entries[i].device_class = device->device_class;
-            entries[i].flags = NEVA_DEVICE_FLAG_RESETTABLE
+            entries[i].flags = device->usb ? 0 : NEVA_DEVICE_FLAG_RESETTABLE
                 | (device->platform ? 0 : NEVA_DEVICE_FLAG_DMA_CAPABLE);
-            entries[i].irq_count = 1;
-            entries[i].mmio_count = 1;
-            entries[i].dma_mode = device->platform ? NEVA_DMA_NONE : NEVA_DMA_BOUNCE;
+            entries[i].irq_count = device->usb ? 0 : 1;
+            entries[i].mmio_count = device->usb ? 0 : 1;
+            entries[i].dma_mode = device->platform || device->usb ? NEVA_DMA_NONE : NEVA_DMA_BOUNCE;
         }
         request.entry_count = count;
         spinlock_release(&catalog->lock);
@@ -1419,6 +1434,21 @@ int device_resource_init_platform(const PlatformDevice* description) {
     (void)object_acquire(&irq->base);
     g_catalog.devices[0] = (NevaDeviceObject*)object_acquire(&device->base);
     g_catalog.device_count = g_catalog.published_count = 1;
+    return 0;
+}
+
+int device_resource_add_usb(void) {
+    if (g_catalog.device_count >= DEVICE_CATALOG_LIMIT) return -1;
+    NevaDeviceObject* device = &g_devices[g_catalog.device_count];
+    object_init_typed(&device->base, &device_vtable, NEVA_OBJECT_DEVICE);
+    spinlock_init(&device->lock);
+    device->device_id = 0x524b555342000001ULL;
+    device->vendor_id = 0x2207;
+    device->device_class = NEVA_DEVICE_USB;
+    device->reset_generation = 1;
+    device->present = device->usb = 1;
+    g_catalog.devices[g_catalog.device_count++] = (NevaDeviceObject*)object_acquire(&device->base);
+    g_catalog.published_count++;
     return 0;
 }
 

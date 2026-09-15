@@ -17,6 +17,7 @@
 #include "service.h"
 #include "job_control.h"
 #include "device_abi.h"
+#include "usb_abi.h"
 #include "pager.h"
 #ifndef NEVA_HOST_TEST
 #include "service_runtime.h"
@@ -230,6 +231,10 @@ static uint32_t rpc_method_rights(NevaObjectType type, uint32_t method) {
     case NEVA_OBJECT_DEVICE:
         return method == DEVICE_RPC_QUERY ? HANDLE_RIGHT_INSPECT
                                            : HANDLE_RIGHT_ADMIN;
+    case NEVA_OBJECT_USB_HOST:
+        if (method == USB_HOST_RPC_QUERY) return HANDLE_RIGHT_INSPECT;
+        if (method == USB_HOST_RPC_SUBMIT) return HANDLE_RIGHT_WRITE;
+        return HANDLE_RIGHT_ADMIN;
     case NEVA_OBJECT_IRQ:
         return method == IRQ_RPC_QUERY ? HANDLE_RIGHT_INSPECT
                                        : HANDLE_RIGHT_WRITE;

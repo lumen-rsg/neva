@@ -1,0 +1,121 @@
+
+NEVA_BOARD_PARKED
+=> help unzip
+unzip - unzip a memory region
+
+Usage:
+unzip srcaddr dstaddr [dstsize]
+=> usb start
+starting USB...
+USB XHCI 1.10
+USB EHCI 1.00
+USB OHCI 1.0
+USB EHCI 1.00
+USB OHCI 1.0
+USB XHCI 1.10
+Bus usb@fc000000: 2 USB Device(s) found
+Bus usb@fc800000: 1 USB Device(s) found
+Bus usb@fc840000: 1 USB Device(s) found
+Bus usb@fc880000: 1 USB Device(s) found
+Bus usb@fc8c0000: 1 USB Device(s) found
+Bus usb@fc400000: 1 USB Device(s) found
+       scanning usb for storage devices... 0 Storage Device(s) found
+=> usb tree
+USB device tree:
+  1  Hub (5 Gb/s, 0mA)
+  |  U-Boot XHCI Host Controller 
+  |
+  |+-2  Human Interface (12 Mb/s, 500mA)
+       SINO WEALTH Gaming KB  
+     
+  1  Hub (480 Mb/s, 0mA)
+     u-boot EHCI Host Controller 
+   
+  1  Hub (12 Mb/s, 0mA)
+      U-Boot Root Hub 
+   
+  1  Hub (480 Mb/s, 0mA)
+     u-boot EHCI Host Controller 
+   
+  1  Hub (12 Mb/s, 0mA)
+      U-Boot Root Hub 
+   
+  1  Hub (5 Gb/s, 0mA)
+     U-Boot XHCI Host Controller 
+   
+=> usb stop
+stopping USB..
+=> md.l fc000020 2
+fc000020: 00000000 00000001                    ........
+=> md.l fc400020 2
+fc400020: 00000000 00000001                    ........
+=> loady 0x10000000
+## Ready for binary (ymodem) download to 0x10000000 at 1500000 bps...
+C## Total Size      = 0x0006a29f = 434847 Bytes
+## Start Addr      = 0x10000000
+=> crc32 0x10000000 6a29f
+crc32 for 10000000 ... 1006a29e ==> 8d881b3a
+=> unzip 0x10000000 0x02000000 15f0b8
+Uncompressed size: 1437880 = 0x15F0B8
+=> crc32 0x02000000 15f0b8
+crc32 for 02000000 ... 0215f0b7 ==> ce051e15
+=> fdt move ${fdtcontroladdr} 0x12000000 0x40000
+Working FDT set to 12000000
+=> booti 0x02000000 - 0x12000000
+## Flattened Device Tree blob at 12000000
+   Booting using the fdt blob at 0x12000000
+Working FDT set to 12000000
+   Loading Device Tree to 00000000ecb8b000, end 00000000ecbcdfff ... OK
+Working FDT set to ecb8b000
+
+Starting kernel ...
+
+[1461.914 cpu=0] [ INF ] booting neva microkernel...
+[1461.915 cpu=0] [ INF ] free-list allocator ready..
+[1461.927 cpu=0] [ INF ] DTB: RAM size=4024434688
+[1461.928 cpu=0] [ INF ] DTB: virtio count=0
+[1461.928 cpu=0] [ INF ] DTB: cpu_count=8
+[1461.928 cpu=0] [ INF ] DTB: psci_conduit=2
+[1461.929 cpu=0] [ INF ] smp: cpu count=8
+[1461.941 cpu=0] [ INF ] DTB: RAM size=4024434688
+[1461.942 cpu=0] [ INF ] DTB: virtio count=0
+[1461.942 cpu=0] [ INF ] DTB: cpu_count=8
+[1461.942 cpu=0] [ INF ] DTB: psci_conduit=2
+[1463.044 cpu=0] [ INF ] PMM: Buddy allocator online.
+[1463.045 cpu=0] [ INF ]   Total pages: 4193792
+[1463.045 cpu=0] [ INF ]   Free pages:  4182768
+[1463.045 cpu=0] [ INF ] KERNEL_PROBE: RAM banks=4
+[1463.046 cpu=0] [ INF ] KERNEL_PROBE: free pages=4182768
+[1465.890 cpu=0] [ INF ] MMU: PAN enabled.
+[1465.891 cpu=0] [ INF ] MMU: Enabled (shared high TTBR1, empty TTBR0, caches on).
+[1465.891 cpu=0] [ INF ] MMU_HIGH_LAYOUT: cpu verified 0
+[1465.892 cpu=0] [ INF ] kmalloc: dynamic heap bytes=1048576
+[1465.892 cpu=0] [ INF ] GICv3 initialized.
+[1465.893 cpu=0] [ INF ] generic timer initialized.
+[1465.893 cpu=0] [ INF ] B5_KERNEL_STORAGE_CUTOVER: EL0 providers own disks PASS
+[1465.894 cpu=0] [ INF ] B7_KERNEL_DEVICE_CUTOVER: delegated resources PASS
+[1465.894 cpu=0] [ INF ] B9_KERNEL_BOUNDARY: retired EL1 services absent PASS
+[1466.201 cpu=0] [ ERR ] B2_RECOVERY: bundle validation failed; bootstrap denied
+[1466.203 cpu=0] [ INF ] timer: cpu verified 0
+[1466.204 cpu=0] [ INF ] smp: starting cpu 1
+[1466.204 cpu=1] [ INF ] MMU_HIGH_LAYOUT: cpu verified 1
+[1466.206 cpu=0] [ INF ] timer: cpu verified 1
+[1466.206 cpu=0] [ INF ] smp: starting cpu 2
+[1466.206 cpu=2] [ INF ] MMU_HIGH_LAYOUT: cpu verified 2
+[1466.208 cpu=0] [ INF ] timer: cpu verified 2
+[1466.208 cpu=0] [ INF ] smp: starting cpu 3
+[1466.209 cpu=3] [ INF ] MMU_HIGH_LAYOUT: cpu verified 3
+[1466.210 cpu=0] [ INF ] timer: cpu verified 3
+[1466.210 cpu=0] [ INF ] smp: starting cpu 4
+[1466.211 cpu=4] [ INF ] MMU_HIGH_LAYOUT: cpu verified 4
+[1466.212 cpu=0] [ INF ] timer: cpu verified 4
+[1466.213 cpu=0] [ INF ] smp: starting cpu 5
+[1466.213 cpu=5] [ INF ] MMU_HIGH_LAYOUT: cpu verified 5
+[1466.214 cpu=0] [ INF ] timer: cpu verified 5
+[1466.215 cpu=0] [ INF ] smp: starting cpu 6
+[1466.215 cpu=6] [ INF ] MMU_HIGH_LAYOUT: cpu verified 6
+[1466.217 cpu=0] [ INF ] timer: cpu verified 6
+[1466.217 cpu=0] [ INF ] smp: starting cpu 7
+[1466.217 cpu=7] [ INF ] MMU_HIGH_LAYOUT: cpu verified 7
+[1466.219 cpu=0] [ INF ] timer: cpu verified 7
+[1466.219 cpu=0] [ INF ] smp: online cpus=8

@@ -14,6 +14,9 @@ int main(void) {
     NevaThread alice = { 0 };
     NevaThread alice_peer = { 0 };
     NevaThread bob = { 0 };
+    AddressSpace user_space = {0};
+    root.address_space = alice.address_space = alice_peer.address_space = bob.address_space = &user_space;
+    NevaThread worker = {.id = 5};
     root.id = 1;
     root.euid = 0;
     alice.id = 2;
@@ -24,6 +27,9 @@ int main(void) {
     bob.uid = bob.euid = bob.suid = 1001;
 
     int failed = 0;
+    failed += expect(!process_may_signal(&root, &worker), "root cannot signal kernel worker");
+    worker.uid = worker.euid = worker.suid = alice.euid;
+    failed += expect(!process_may_signal(&alice, &worker), "matching uid cannot signal kernel worker");
     failed += expect(process_may_signal(&root, &bob), "root signal authority");
     failed += expect(process_may_signal(&alice, &alice_peer), "same uid signal");
     failed += expect(process_may_signal(&alice, &alice), "self signal");

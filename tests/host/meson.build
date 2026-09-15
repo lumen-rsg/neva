@@ -18,6 +18,13 @@ usb_transport_test = executable(
     include_directories: host_include_dirs, dependencies: thread_dependency, install: false,
 )
 test('usb-transport', usb_transport_test, suite: 'host')
+usb_service_test = executable(
+    'usb_service_test', files('../../core/usb_service.c', '../../core/usb_transport.c',
+                              '../../core/handle.c', '../../core/spinlock.c', 'usb_service_test.c'),
+    native: true, c_args: host_test_args + ['-DNEVA_HOST_TEST', '-UNDEBUG'],
+    include_directories: host_include_dirs, dependencies: thread_dependency, install: false,
+)
+test('usb-service', usb_service_test, suite: 'host')
 
 physical_access_native = static_library(
     'physical_access_native', '../../adapters/linear_physical_access.c',
@@ -121,7 +128,7 @@ boot_bundle_test = executable(
     'boot_bundle_test',
     files('../../core/boot_bundle_format.c', 'boot_bundle_test.c'),
     native: true,
-    c_args: host_test_args,
+    c_args: host_test_args + ['-DNEVA_USB_SERVICE=' + (usb_service ? '1' : '0')],
     include_directories: host_include_dirs,
     install: false,
 )

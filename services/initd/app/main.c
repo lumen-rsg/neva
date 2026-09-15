@@ -75,7 +75,7 @@ static int verify_bundle_object(void) {
         (uint64_t)(uintptr_t)&info, sizeof(info));
     if (status != NEVA_STATUS_OK || info.magic != NEVA_BOOT_INFO_MAGIC
         || info.version != NEVA_SERVICE_ABI_VERSION || info.size != sizeof(info)
-        || info.flags != 0 || info.artifact_count != 19 || info.bundle_id == 0
+        || info.flags != 0 || info.artifact_count != 19 + NEVA_USB_SERVICE || info.bundle_id == 0
         || info.rollback_index != 0) {
         return -1;
     }
@@ -1032,7 +1032,7 @@ void main(void) {
         }
         sys_sleep(1);
     }
-    if (!NEVA_SILT_MINIMAL) {
+    if (!NEVA_SILT_MINIMAL && !NEVA_USB_SERVICE) {
         int restart_check = verify_activation_restart();
         if (restart_check < 0) {
             neva_println("B3_ACTIVATION_RESTART: FAIL");
@@ -1095,6 +1095,8 @@ void main(void) {
             sys_exit(1);
         }
         neva_println("B3_INITD_READY: PASS");
+    } else if (NEVA_USB_SERVICE) {
+        neva_println("USB_SERVICE_INITD_READY");
     } else {
         neva_println(NEVA_SILT_SD ? "SILT_SD_SERVICES_READY: persistent NevFS and UART session"
                                   : "SILT_RAM_SERVICES_READY: volatile NevFS and UART session");

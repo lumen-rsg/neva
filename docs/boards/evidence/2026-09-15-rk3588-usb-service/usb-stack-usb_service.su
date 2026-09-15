@@ -1,0 +1,15 @@
+../ports/object.h:121:20:object_init_typed	32	static
+../ports/object.h:132:20:object_init	32	static
+../ports/spinlock.h:9:20:spinlock_init	16	static
+../ports/debug.h:68:20:_log_output	32	static
+../core/usb_service.c:34:13:unlock	32	static
+../core/usb_service.c:39:13:cancel	48	static
+../core/usb_service.c:45:13:lease_destroy	48	static
+../core/usb_service.c:52:17:lease_rpc	1248	static
+../core/usb_service.c:119:6:usb_service_init	32	static
+../core/usb_service.c:124:10:usb_service_open	688	static
+../core/usb_service.c:173:6:usb_service_domain_stopped	48	static
+../core/usb_service.c:179:5:usb_service_idle	32	static
+../core/usb_service.c:186:6:usb_service_pump	1168	static
+../core/usb_service.c:245:23:usb_worker	32	static
+../core/usb_service.c:268:6:usb_service_start_worker	64	static

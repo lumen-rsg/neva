@@ -46,6 +46,9 @@ if silt_minimal
     )
     initd_unit_sources += silt_sd ? files('units-silt-sd/blockd.service.unit') : files('units-silt-ram/blockd.service.unit')
 endif
+if usb_service
+    initd_unit_sources = files('units-usb/default.target.unit', 'units-usb/usbcheck.service.unit')
+endif
 initd_unitc = files('tools/unitc.py')
 initd_manifest = custom_target(
     'initd.manifest',
@@ -56,7 +59,7 @@ initd_manifest = custom_target(
 )
 
 initd_test_manifest = initd_manifest
-if silt_minimal
+if silt_minimal or usb_service
     initd_test_manifest = custom_target('initd-test.manifest',
         input: initd_test_unit_sources, output: 'initd-test.manifest',
         command: [python, initd_unitc, '--output', '@OUTPUT@', '@INPUT@'],
