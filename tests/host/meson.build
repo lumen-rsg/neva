@@ -12,6 +12,12 @@ usb_descriptor_test = executable(
 )
 test('usb-descriptor', usb_descriptor_test, suite: 'host')
 thread_dependency = dependency('threads', native: true)
+usb_transport_test = executable(
+    'usb_transport_test', files('../../core/usb_transport.c', '../../core/spinlock.c', 'usb_transport_test.c'),
+    native: true, c_args: host_test_args + ['-DNEVA_HOST_TEST', '-UNDEBUG'],
+    include_directories: host_include_dirs, dependencies: thread_dependency, install: false,
+)
+test('usb-transport', usb_transport_test, suite: 'host')
 
 physical_access_native = static_library(
     'physical_access_native', '../../adapters/linear_physical_access.c',

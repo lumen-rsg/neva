@@ -1,0 +1,9 @@
+ninja: Entering directory `/home/cv2/CLionProjects/neva-microkernel/build-rk3588-usb'
+[1/6] Compiling C object neva.elf.p/core_kernel_probe.c.o
+[2/6] Compiling C object neva.elf.p/core_usb_probe.c.o
+[3/6] Compiling C object neva.elf.p/adapters_rk3588_usb_transport.c.o
+[4/6] Compiling C object neva.elf.p/core_mmu.c.o
+[5/6] Linking target neva.elf
+[6/6] Generating kernel-probe-image with a custom command
+INFO: autodetecting backend as ninja
+INFO: calculating backend command to run: /usr/bin/ninja -C /home/cv2/CLionProjects/neva-microkernel/build-rk3588-usb neva-Image

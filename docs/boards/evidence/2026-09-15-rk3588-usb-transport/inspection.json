@@ -1,0 +1,29 @@
+{
+  "port": "top blue Type-A / USB2 root port 1",
+  "interfaces": [
+    {
+      "number": 0,
+      "alternate": 0,
+      "class": 3,
+      "subclass": 1,
+      "protocol": 1,
+      "endpoints": 1
+    },
+    {
+      "number": 1,
+      "alternate": 0,
+      "class": 3,
+      "subclass": 0,
+      "protocol": 0,
+      "endpoints": 1
+    }
+  ],
+  "usb_bcd": 272,
+  "device_class": 0,
+  "configuration": 1,
+  "configuration_bytes": 59,
+  "interface_count": 2,
+  "vendor_id": "258a",
+  "product_id": "002a",
+  "speed_mbps": 12
+}

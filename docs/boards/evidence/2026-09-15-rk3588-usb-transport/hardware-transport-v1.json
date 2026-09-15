@@ -1,0 +1,28 @@
+{
+  "image_sha256": "5d9a4741adc4f30cf77150c14918906d9fa892248798f93d2a9b0d55e446fe57",
+  "crc32": "3f480389",
+  "board_crc_matched": true,
+  "bytes": 1425592,
+  "reserved_bytes": 3006464,
+  "transfer_bytes": 430052,
+  "cpus": 8,
+  "passed": [
+    "USB_PROBE_COMMAND_WRAP_OK: 600 correlated completions",
+    "USB_PROBE_DEVICE_DESCRIPTOR_OK",
+    "USB_PROBE_ENUMERATION_OK",
+    "USB_PROBE_HALTED",
+    "KERNEL_PROBE: execution CPU mask=255",
+    "KERNEL_PROBE: workers completed=16",
+    "smp: online cpus=8",
+    "USB_TRANSPORT_REJECTIONS_OK",
+    "USB_TRANSPORT_SHORT_READ_OK",
+    "USB_TRANSPORT_NO_DATA_OK",
+    "USB_TRANSPORT_TRANSFER_WRAP_OK",
+    "USB_TRANSPORT_REOPEN_OK",
+    "USB_TRANSPORT_ERROR_RECOVERY_OK",
+    "USB_TRANSPORT_QUALIFIED"
+  ],
+  "input_interval_ms": 2.0,
+  "parked_after_test": true,
+  "scope": "Structured USB DMA transport qualification; privileged client; firmware PHY/clock prerequisite; no EL0 USB"
+}

@@ -1,5 +1,9 @@
 # RK3588 USB descriptor checkpoint
 
+This records the initial experiment committed as `14d592b`. The current
+[DMA transport, inspection client and reset automation](rk3588-usb-transport.md)
+supersede its one-shot implementation and reproduction commands.
+
 ## Accepted scope
 
 The optional `usb_probe=true` experiment on `kernel-probe` has physically read

@@ -1,7 +1,7 @@
-// Bounded EL1 experiment: direct USB2 device enumeration on the top blue port.
-// This is deliberately excluded from production Silt and grants no EL0 DMA.
+// RK3588 xHCI backend: private DMA rings and structured control requests.
+// Currently bound only by kernel-probe; no EL0 MMIO or physical address exposure.
 #include "usb_probe.h"
-#include "usb_descriptor.h"
+#include "../core/usb_transport.h"
 #include "kernel_address.h"
 #include "timekeeping.h"
 #include "debug.h"
@@ -39,8 +39,8 @@ static const UsbProbeRange g_ranges[] = {
     {XHCI_BASE, XHCI_BYTES}, {PHY_GRF, 4096}, {GPIO4_BASE, 4096},
 };
 static uint32_t g_op, g_doorbell, g_ir, g_context_bytes;
-static unsigned g_command_next, g_command_cycle, g_event_next, g_event_cycle, g_transfer_next;
-static uint32_t g_slot;
+static unsigned g_command_next, g_command_cycle, g_event_next, g_event_cycle, g_transfer_next, g_transfer_cycle;
+static uint32_t g_slot, g_speed;
 static size_t g_cache_line;
 static int g_started;
 static uint32_t g_saved_vbus, g_saved_phy_clock, g_saved_phy_suspend, g_saved_gctl, g_saved_usb2;
@@ -158,40 +158,67 @@ static int command(uint32_t type, uint64_t parameter, uint32_t slot, Trb* comple
     return -1;
 }
 
-// Only exact-length descriptor reads are accepted. Short/stall/error events fail
-// this experiment and halt the controller before any buffer is reused.
-static int descriptor(uint8_t type, uint16_t length) {
-    if (!length || length > USB_PROBE_CONFIG_MAX || g_transfer_next > TRBS - 4) return -1;
+// Publish the first TRB only after the entire TD (including wrap links) exists.
+static Trb* transfer_append(uint64_t parameter, uint32_t status, uint32_t control, int first) {
+    if (g_transfer_next == TRBS - 1) {
+        Trb* link = &g_dma.transfers[g_transfer_next];
+        *link = (Trb){dma_address(g_dma.transfers), 0, TYPE(6) | 2U | g_transfer_cycle};
+        clean(link, sizeof(*link));
+        g_transfer_next = 0;
+        g_transfer_cycle ^= CYCLE;
+    }
+    Trb* entry = &g_dma.transfers[g_transfer_next++];
+    *entry = (Trb){parameter, status, control | (g_transfer_cycle ^ (first ? CYCLE : 0))};
+    clean(entry, sizeof(*entry));
+    return entry;
+}
+
+static int control_transfer(const UsbTransportRequest* request, UsbTransportResult* result) {
+    uint16_t length = request->length;
+    int input = (request->request_type & 0x80) != 0;
     for (size_t i = 0; i < sizeof(g_dma.data); i++) g_dma.data[i] = 0;
+    if (!input) for (size_t i = 0; i < length; i++) g_dma.data[i] = request->data[i];
     clean(g_dma.data, sizeof(g_dma.data));
-    Trb* t = &g_dma.transfers[g_transfer_next];
-    uint64_t setup = 0x80U | (6UL << 8) | ((uint64_t)type << 24) | ((uint64_t)length << 48);
-    t[0] = (Trb){setup, 8, TYPE(2) | (1U << 6) | (3U << 16)};
-    t[1] = (Trb){dma_address(g_dma.data), length, TYPE(3) | (1U << 16) | (1U << 2) | CYCLE};
-    t[2] = (Trb){0, 0, TYPE(4) | IOC | CYCLE};
-    clean(t, 3 * sizeof(*t));
-    t[0].control |= CYCLE;
-    clean(t, sizeof(*t));
-    g_transfer_next += 3;
-    reg_write(g_doorbell + 4 * g_slot, 1); // Default control endpoint DCI=1.
+    uint64_t setup = request->request_type | ((uint64_t)request->request << 8)
+        | ((uint64_t)request->value << 16) | ((uint64_t)request->index << 32)
+        | ((uint64_t)length << 48);
+    uint32_t transfer_type = length ? (input ? 3U : 2U) : 0;
+    Trb* first = transfer_append(setup, 8, TYPE(2) | (1U << 6) | (transfer_type << 16), 1);
+    Trb* data = NULL;
+    if (length) data = transfer_append(dma_address(g_dma.data), length,
+        TYPE(3) | (input ? (1U << 16) | (1U << 2) : 0), 0);
+    Trb* status = transfer_append(0, 0, TYPE(4) | IOC | ((input && length) ? 0 : (1U << 16)), 0);
+    first->control ^= CYCLE;
+    clean(first, sizeof(*first));
+    reg_write(g_doorbell + 4 * g_slot, 1);
     uint64_t deadline = timekeeping_deadline_after_ms(2000);
     Trb event;
+    uint32_t actual = length;
+    int short_seen = 0;
     while (!next_event(&event, deadline)) {
         if (((event.control >> 10) & 63) == 34) continue;
+        uint32_t code = event.status >> 24, residual = event.status & 0xffffff;
         if (((event.control >> 10) & 63) != 32 || (event.control >> 24) != g_slot
-            || ((event.control >> 16) & 31) != 1 || event.parameter != dma_address(&t[2])
-            || (event.status >> 24) != 1 || (event.status & 0xffffff)) {
-            LOG_INFO_X("USB_PROBE: transfer event status=", event.status);
-            LOG_INFO_X("USB_PROBE: transfer event control=", event.control);
+            || ((event.control >> 16) & 31) != 1) return -1;
+        if (code == 13 && input && data && !short_seen
+            && event.parameter == dma_address(data) && residual <= length) {
+            actual = length - residual;
+            short_seen = 1;
+            continue; // Status stage must also complete before returning buffer ownership.
+        }
+        if (code != 1 || event.parameter != dma_address(status) || residual) {
+            LOG_INFO_X("USB_TRANSPORT: transfer event status=", event.status);
             return -1;
         }
         invalidate(g_dma.data, sizeof(g_dma.data));
+        result->actual_length = actual;
+        if (input) for (size_t i = 0; i < actual; i++) result->data[i] = g_dma.data[i];
         return 0;
     }
     return -1;
 }
 
-static int enumerate(void) {
+static int attach(UsbTransportResult* result) {
     uint32_t port = g_op + 0x400; // Measured top blue connector: USB2 root port 1.
     reg_write(port, (reg_read(port) & 0x0e00c3e0U) | (1U << 9));
     if (wait_bits(port, 1, 1, 2000)) return -1;
@@ -201,6 +228,7 @@ static int enumerate(void) {
     delay_ms(10);
     uint32_t state = reg_read(port);
     uint32_t speed = (state >> 10) & 15;
+    g_speed = speed;
     LOG_INFO_X("USB_PROBE: port 1 enabled=", state);
     LOG_INFO_U("USB_PROBE: speed id=", speed);
     if (speed < 1 || speed > 3) return -1; // Direct USB2 only; no hub/USB3 contexts.
@@ -226,41 +254,22 @@ static int enumerate(void) {
     clean(g_dma.input, sizeof(g_dma.input));
     if (command(11, dma_address(g_dma.input), g_slot, &event)) return -1;
     LOG_INFO_U("USB_PROBE: addressed slot=", g_slot);
-    if (descriptor(1, 8) || g_dma.data[0] != 18 || g_dma.data[1] != 1) return -1;
-    uint32_t actual_packet = g_dma.data[7];
-    if (actual_packet != 8 && actual_packet != 16 && actual_packet != 32 && actual_packet != 64)
-        return -1;
-    if ((speed == 2 && actual_packet != 8) || (speed == 3 && actual_packet != 64)) return -1;
-    if (actual_packet != packet) {
-        invalidate(g_dma.output, sizeof(g_dma.output));
-        const uint32_t* out_ep = (const uint32_t*)(g_dma.output + g_context_bytes);
-        for (size_t i = 0; i < g_context_bytes / 4; i++) ep0[i] = out_ep[i];
-        input[1] = 2; // Evaluate only EP0; retain its hardware dequeue state.
-        ep0[1] = (ep0[1] & 0xffff) | (actual_packet << 16);
-        clean(g_dma.input, sizeof(g_dma.input));
-        if (command(13, dma_address(g_dma.input), g_slot, &event)) return -1;
-    }
-    if (descriptor(1, 18) || g_dma.data[0] != 18 || g_dma.data[1] != 1
-        || g_dma.data[7] != actual_packet || !g_dma.data[17]) return -1;
-    LOG_INFO_X("USB_PROBE: vendor=", g_dma.data[8] | ((uint16_t)g_dma.data[9] << 8));
-    LOG_INFO_X("USB_PROBE: product=", g_dma.data[10] | ((uint16_t)g_dma.data[11] << 8));
-    LOG_INFO0("USB_PROBE_DEVICE_DESCRIPTOR_OK\n");
-    if (descriptor(2, 9) || g_dma.data[0] != 9 || g_dma.data[1] != 2) return -1;
-    uint16_t bytes = g_dma.data[2] | ((uint16_t)g_dma.data[3] << 8);
-    if (bytes < 9 || bytes > USB_PROBE_CONFIG_MAX || descriptor(2, bytes)) return -1;
-    UsbConfigurationSummary configuration;
-    if (usb_configuration_parse(g_dma.data, bytes, &configuration)) return -1;
-    LOG_INFO_U("USB_PROBE: configuration bytes=", bytes);
-    LOG_INFO_U("USB_PROBE: interface descriptors=", configuration.interface_count);
-    for (unsigned i = 0; i < configuration.interface_count; i++) {
-        const UsbInterfaceSummary* interface = &configuration.interfaces[i];
-        LOG_INFO_U("USB_PROBE: interface=", interface->number);
-        LOG_INFO_U("USB_PROBE: class=", interface->class_code);
-        LOG_INFO_U("USB_PROBE: subclass=", interface->subclass);
-        LOG_INFO_U("USB_PROBE: protocol=", interface->protocol);
-        LOG_INFO_U("USB_PROBE: endpoints=", interface->endpoints);
-    }
-    return command(10, 0, g_slot, &event); // Disable slot before controller shutdown.
+    result->speed = speed;
+    return 0;
+}
+
+static int ep0_packet(uint32_t packet) {
+    if ((g_speed == 2 && packet != 8) || (g_speed == 3 && packet != 64)) return -1;
+    uint32_t* input = (uint32_t*)g_dma.input;
+    uint32_t* ep0 = (uint32_t*)(g_dma.input + 2 * g_context_bytes);
+    invalidate(g_dma.output, sizeof(g_dma.output));
+    const uint32_t* out_ep = (const uint32_t*)(g_dma.output + g_context_bytes);
+    for (size_t i = 0; i < g_context_bytes / 4; i++) ep0[i] = out_ep[i];
+    input[1] = 2;
+    ep0[1] = (ep0[1] & 0xffff) | (packet << 16);
+    clean(g_dma.input, sizeof(g_dma.input));
+    Trb event;
+    return command(13, dma_address(g_dma.input), g_slot, &event);
 }
 
 static int start(void) {
@@ -306,8 +315,10 @@ static int start(void) {
         || !(reg_read(g_op + 8) & 1)) return -1;
     for (size_t i = 0; i < sizeof(g_dma); i++) ((uint8_t*)&g_dma)[i] = 0;
     g_command_next = g_event_next = g_transfer_next = 0;
-    g_command_cycle = g_event_cycle = CYCLE;
+    g_command_cycle = g_event_cycle = g_transfer_cycle = CYCLE;
+    g_slot = g_speed = 0;
     g_dma.commands[TRBS - 1] = (Trb){dma_address(g_dma.commands), 0, TYPE(6) | 2 | CYCLE};
+    g_dma.transfers[TRBS - 1] = (Trb){dma_address(g_dma.transfers), 0, TYPE(6) | 2 | CYCLE};
     g_dma.erst[0] = dma_address(g_dma.events);
     g_dma.erst[1] = TRBS;
     if (scratch) {
@@ -327,32 +338,58 @@ static int start(void) {
     if (wait_bits(g_op + 4, 1, 0, 1000)) return -1;
     LOG_INFO_U("USB_PROBE: context bytes=", g_context_bytes);
     LOG_INFO_U("USB_PROBE: scratchpad pages=", scratch);
-    Trb event;
-    // Cross both command-Link and event-cycle boundaries twice on real DMA.
-    for (unsigned i = 0; i < 600; i++) if (command(23, 0, 0, &event)) return -1;
-    LOG_INFO0("USB_PROBE_COMMAND_WRAP_OK: 600 correlated completions\n");
     return 0;
 }
 
-void usb_probe_run(void) {
+static NevaStatus backend_start(void* context) {
+    (void)context;
     uint64_t ctr;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
     g_cache_line = 4UL << ((ctr >> 16) & 15);
-    LOG_INFO0("USB_PROBE_BEGIN: top blue Type-A, USB2, polled EL1\n");
-    int result = start();
-    if (!result) result = enumerate();
-    if (g_started) {
-        if (halt()) { LOG_INFO0("USB_PROBE_HALT_FAILED: DMA pages remain reserved\n"); result = -1; }
-        else {
-            // Restore the firmware's inactive electrical state only after DMA stops.
-            write32(GPIO4_BASE, (VBUS_BIT << 16) | g_saved_vbus);
-            reg_write(0xc200, g_saved_usb2);
-            reg_write(0xc110, g_saved_gctl);
-            write32(PHY_GRF + 12, 0x08000000 | g_saved_phy_suspend);
-            write32(PHY_GRF, 0x00010000 | g_saved_phy_clock);
-            LOG_INFO0("USB_PROBE_HALTED\n");
-        }
+    if (g_cache_line > 4096) return NEVA_STATUS_NOT_SUPPORTED;
+    return start() ? NEVA_STATUS_IO : NEVA_STATUS_OK;
+}
+
+static NevaStatus backend_execute(void* context, const UsbTransportRequest* request,
+                                  UsbTransportResult* result) {
+    (void)context;
+    Trb event;
+    int status;
+    switch (request->operation) {
+    case USB_TRANSPORT_NOOP: status = command(23, 0, 0, &event); break;
+    case USB_TRANSPORT_ATTACH: status = attach(result); break;
+    case USB_TRANSPORT_EP0_PACKET: status = ep0_packet(request->packet_size); break;
+    case USB_TRANSPORT_CONTROL: status = control_transfer(request, result); break;
+    default: return NEVA_STATUS_NOT_SUPPORTED;
     }
-    if (result) LOG_INFO0("USB_PROBE_FAILED\n");
-    else LOG_INFO0("USB_PROBE_ENUMERATION_OK\n");
+    return status ? NEVA_STATUS_IO : NEVA_STATUS_OK;
+}
+
+static NevaStatus backend_stop(void* context) {
+    (void)context;
+    if (!g_started) return NEVA_STATUS_OK;
+    // Halting fences every endpoint even after a stall or timeout. No command
+    // ring completion is required to cancel transfers on a failing controller.
+    if (halt()) {
+        LOG_INFO0("USB_PROBE_HALT_FAILED: DMA pages remain reserved\n");
+        return NEVA_STATUS_IO;
+    }
+    write32(GPIO4_BASE, (VBUS_BIT << 16) | g_saved_vbus);
+    reg_write(0xc200, g_saved_usb2);
+    reg_write(0xc110, g_saved_gctl);
+    write32(PHY_GRF + 12, 0x08000000 | g_saved_phy_suspend);
+    write32(PHY_GRF, 0x00010000 | g_saved_phy_clock);
+    g_started = 0;
+    g_slot = 0;
+    LOG_INFO0("USB_PROBE_HALTED\n");
+    return NEVA_STATUS_OK;
+}
+
+static const UsbTransportBackend g_backend = {
+    .start = backend_start, .execute = backend_execute, .stop = backend_stop,
+};
+static UsbTransport g_transport = {.backend = &g_backend};
+
+UsbTransport* kernel_usb_transport(void) {
+    return &g_transport;
 }

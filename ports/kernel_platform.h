@@ -1,6 +1,7 @@
 #pragma once
 #include "console.h"
 #include "dtb.h"
+#include "psci.h"
 
 typedef struct {
     uintptr_t uart, gicd, gicr;
@@ -15,4 +16,4 @@ void kernel_console_emergency_putc(char value);
 // Build an owned RAM map, excluding firmware, Image and live DTB storage.
 int kernel_boot_memory(uintptr_t dtb, DtbInfo* info, BootMemoryMap* map);
 void kernel_boot_publish(void);
-void kernel_probe_prepare(IConsole* console);
+void kernel_probe_prepare(IConsole* console, PsciConduit reset_conduit);

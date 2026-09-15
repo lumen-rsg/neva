@@ -1,0 +1,71 @@
+#pragma once
+
+#include "neva_abi.h"
+#include <stddef.h>
+#include <stdint.h>
+
+#define USB_TRANSPORT_DATA_MAX 512U
+
+typedef struct UsbTransport UsbTransport;
+
+typedef enum {
+    USB_TRANSPORT_IDLE,
+    USB_TRANSPORT_STARTING,
+    USB_TRANSPORT_READY,
+    USB_TRANSPORT_EXECUTING,
+    USB_TRANSPORT_STOPPING,
+    USB_TRANSPORT_QUARANTINED,
+} UsbTransportState;
+
+typedef enum {
+    USB_TRANSPORT_NOOP = 1,
+    USB_TRANSPORT_ATTACH = 2,
+    USB_TRANSPORT_EP0_PACKET = 3,
+    USB_TRANSPORT_CONTROL = 4,
+} UsbTransportOperation;
+
+// Internal request contract, not an EL0 ABI. Owner identities come from trusted
+// callers; a future capability binding must supply them, never user integers.
+// No field can name DMA RAM, an xHCI slot/context/ring, MMIO or a hardware TRB.
+// ATTACH uses root_port; EP0_PACKET uses packet_size; CONTROL uses the setup
+// fields and an inline bounce copy. Unused fields, padding and data must be zero.
+typedef struct {
+    uint32_t operation;
+    uint16_t root_port, packet_size;
+    uint8_t request_type, request;
+    uint16_t value, index, length;
+    uint32_t reserved;
+    uint8_t data[USB_TRANSPORT_DATA_MAX];
+} UsbTransportRequest;
+
+typedef struct {
+    uint32_t actual_length, speed;
+    uint8_t data[USB_TRANSPORT_DATA_MAX];
+} UsbTransportResult;
+
+typedef struct {
+    uint64_t generation, completed_requests;
+    UsbTransportState state;
+    uint32_t cancellation_pending;
+} UsbTransportInfo;
+
+// Backends accept only validated snapshots and must copy device output into the
+// result before returning. Failure may leave DMA active: the manager always
+// calls stop. A failed stop quarantines the transport permanently. The backend
+// must retain all DMA storage through quarantine. One backend operation at a time.
+typedef struct {
+    NevaStatus (*start)(void* context);
+    NevaStatus (*execute)(void* context, const UsbTransportRequest*, UsbTransportResult*);
+    NevaStatus (*stop)(void* context);
+} UsbTransportBackend;
+
+NevaStatus usb_transport_open(UsbTransport*, uint64_t owner, uint64_t* generation);
+NevaStatus usb_transport_execute(UsbTransport*, uint64_t owner, uint64_t generation,
+                                 const UsbTransportRequest*, UsbTransportResult*);
+// WOULD_BLOCK revokes admission immediately; the active operation owns deferred
+// stop. Observe IDLE before reuse. QUARANTINED never permits reuse or DMA free.
+NevaStatus usb_transport_retire(UsbTransport*, uint64_t owner, uint64_t generation);
+void usb_transport_query(UsbTransport*, UsbTransportInfo*);
+
+// Board-owned singleton. Only the diagnostic client binds it in this checkpoint.
+UsbTransport* kernel_usb_transport(void);

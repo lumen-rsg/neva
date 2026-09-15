@@ -1,6 +1,7 @@
 #include "psci.h"
 
 #define PSCI_0_2_FN64_CPU_ON 0xC4000003ULL
+#define PSCI_0_2_SYSTEM_RESET 0x84000009ULL
 
 static int64_t psci_hvc_call(uint64_t function_id, uint64_t arg0,
                              uint64_t arg1, uint64_t arg2) {
@@ -38,5 +39,11 @@ int64_t psci_cpu_on(PsciConduit conduit, uint64_t target_mpidr,
         return psci_smc_call(PSCI_0_2_FN64_CPU_ON, target_mpidr,
                              entry_point, context_id);
     }
+    return -1;
+}
+
+int64_t psci_system_reset(PsciConduit conduit) {
+    if (conduit == PSCI_CONDUIT_HVC) return psci_hvc_call(PSCI_0_2_SYSTEM_RESET, 0, 0, 0);
+    if (conduit == PSCI_CONDUIT_SMC) return psci_smc_call(PSCI_0_2_SYSTEM_RESET, 0, 0, 0);
     return -1;
 }

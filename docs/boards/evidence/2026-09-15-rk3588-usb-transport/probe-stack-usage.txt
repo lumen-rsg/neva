@@ -1,0 +1,11 @@
+../ports/debug.h:35:19:fmt_uint_to_buf	80	static
+../ports/debug.h:54:19:fmt_hex_to_buf	80	static
+../ports/debug.h:68:20:_log_output	32	static
+../ports/debug.h:74:20:_log_output_u	176	static
+../ports/debug.h:97:20:_log_output_x	176	static
+../core/usb_probe.c:9:19:execute	64	static
+../core/usb_probe.c:14:12:read_descriptor	1136	static
+../core/usb_probe.c:23:12:attach_and_read	1136	static
+../core/usb_probe.c:37:12:probe	2336	static
+../core/usb_probe.c:125:6:usb_probe_run	48	static
+../core/usb_probe.c:138:6:usb_probe_inspect	640	static

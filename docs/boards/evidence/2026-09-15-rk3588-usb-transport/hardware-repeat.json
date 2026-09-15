@@ -1,0 +1,57 @@
+{
+  "image_sha256": "3d4dcf6656562bfb97fe8d5ef160b5291b0b7d01812c611e5b55c611d406b1a8",
+  "crc32": "24b0c762",
+  "board_crc_matched": true,
+  "bytes": 1429688,
+  "reserved_bytes": 3010560,
+  "transfer_bytes": 430657,
+  "cpus": 8,
+  "passed": [
+    "USB_PROBE_COMMAND_WRAP_OK: 600 correlated completions",
+    "USB_PROBE_DEVICE_DESCRIPTOR_OK",
+    "USB_PROBE_ENUMERATION_OK",
+    "USB_PROBE_HALTED",
+    "KERNEL_PROBE: execution CPU mask=255",
+    "KERNEL_PROBE: workers completed=16",
+    "smp: online cpus=8",
+    "USB_TRANSPORT_REJECTIONS_OK",
+    "USB_TRANSPORT_SHORT_READ_OK",
+    "USB_TRANSPORT_NO_DATA_OK",
+    "USB_TRANSPORT_TRANSFER_WRAP_OK",
+    "USB_TRANSPORT_REOPEN_OK",
+    "USB_TRANSPORT_ERROR_RECOVERY_OK",
+    "USB_TRANSPORT_QUALIFIED"
+  ],
+  "input_interval_ms": 2.0,
+  "parked_after_test": true,
+  "inspection": {
+    "port": "top blue Type-A / USB2 root port 1",
+    "interfaces": [
+      {
+        "number": 0,
+        "alternate": 0,
+        "class": 3,
+        "subclass": 1,
+        "protocol": 1,
+        "endpoints": 1
+      },
+      {
+        "number": 1,
+        "alternate": 0,
+        "class": 3,
+        "subclass": 0,
+        "protocol": 0,
+        "endpoints": 1
+      }
+    ],
+    "usb_bcd": 272,
+    "device_class": 0,
+    "configuration": 1,
+    "configuration_bytes": 59,
+    "interface_count": 2,
+    "vendor_id": "258a",
+    "product_id": "002a",
+    "speed_mbps": 12
+  },
+  "scope": "Structured USB DMA transport qualification; privileged client; firmware PHY/clock prerequisite; no EL0 USB"
+}

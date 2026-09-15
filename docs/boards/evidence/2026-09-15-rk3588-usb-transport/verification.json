@@ -1,0 +1,116 @@
+{
+  "date": "2026-09-15",
+  "base_commit": "14d592b",
+  "scope": "Internal structured USB DMA transport, privileged inspection client, PSCI reset and UART parking; no EL0 publication",
+  "board": "Orange Pi 5 Ultra, 16 GiB, top blue Type-A USB2 root port 1",
+  "image": {
+    "image_sha256": "3d4dcf6656562bfb97fe8d5ef160b5291b0b7d01812c611e5b55c611d406b1a8",
+    "crc32": "24b0c762",
+    "bytes": 1429688,
+    "reserved_bytes": 3010560,
+    "transfer_bytes": 430657
+  },
+  "hardware": {
+    "consecutive_final_image_runs": 2,
+    "cpus": 8,
+    "successful_transport_requests_per_run": 876,
+    "command_completions_per_run": 600,
+    "repeated_descriptor_reads_per_run": 260,
+    "inspections_per_run": 2,
+    "observed_stall_code": 6,
+    "automatic_reset_and_parking_each_run": true
+  },
+  "inspection": {
+    "port": "top blue Type-A / USB2 root port 1",
+    "interfaces": [
+      {
+        "number": 0,
+        "alternate": 0,
+        "class": 3,
+        "subclass": 1,
+        "protocol": 1,
+        "endpoints": 1
+      },
+      {
+        "number": 1,
+        "alternate": 0,
+        "class": 3,
+        "subclass": 0,
+        "protocol": 0,
+        "endpoints": 1
+      }
+    ],
+    "usb_bcd": 272,
+    "device_class": 0,
+    "configuration": 1,
+    "configuration_bytes": 59,
+    "interface_count": 2,
+    "vendor_id": "258a",
+    "product_id": "002a",
+    "speed_mbps": 12
+  },
+  "validation": {
+    "host_tests": 42,
+    "asan_ubsan": "passed, leak detector disabled under ptrace sandbox",
+    "qemu": "8 CPUs / 4 GiB, EL1 and EL2 kernel-probe plus PSCI reset, USB disabled",
+    "qemu_elf_sha256": "7015b6065a0795961da99e6adaf1e268e6b739094929db020544565d12039e00",
+    "race_tests": [
+      "retire during startup",
+      "retire during execution",
+      "second caller during stop",
+      "caller request mutated after snapshot",
+      "failed halt quarantine",
+      "generation exhaustion"
+    ],
+    "qemu_psci_conduits": {
+      "EL1": "HVC",
+      "EL2": "SMC"
+    }
+  },
+  "limitations": [
+    "Not an EL0 capability/ABI; trusted internal callers supply owner identities",
+    "No ServiceDomain/process-death teardown binding yet",
+    "Failed halt and concurrent retirement have host-model coverage only",
+    "Hardware-qualified only for this full-speed keyboard, one direct port, EP0",
+    "Bus clocks, PHY tuning and pin mux remain firmware prerequisites",
+    "No IRQ/HID/bulk transport, hubs, SuperSpeed or USB storage tests",
+    "Inspection is through UART diagnostic, not a Silt command",
+    "Software reset requires responsive kernel-probe; no production filesystem shutdown"
+  ],
+  "storage": "SD and SPI unchanged; final board at U-Boot prompt with UART released",
+  "logs_sha256": {
+    "reset-initial.log": "c851befbd02f303d4c5064ae9e67a7798067f490d0e1cc14c4319e33ffc60725",
+    "hardware-transport-v1.log": "0b772be5c46e8b555e9886fbebfd0b4444697262dd9960859e2036610cd81ee1",
+    "hardware-transport-v1.json": "b3c1d8ef3ddf350efc4da3854bd1781dd51959776265c76fe5c612124becb5be",
+    "hardware-final.log": "5433348e6250bb89ecf73c4dd5c86b8222cd7374f3559c29d202a1cb1706b372",
+    "hardware-final.json": "d0a2c6c3a2a9601881e91c3485f25777541b3729176824f5fa9cd114b54c1c74",
+    "hardware-repeat.log": "e7401e409e282ae6b6c999c33fadb541b3772eac753877513572d2f01c23b130",
+    "hardware-repeat.json": "d0a2c6c3a2a9601881e91c3485f25777541b3729176824f5fa9cd114b54c1c74",
+    "qemu-reset-el1.log": "0fdfb43faf53a19148ed15b7f16739dfc6faa12601ce76b8706d02f4559e0d3b",
+    "qemu-reset-el2.log": "cd33d9cf2fb20fb9ab845ced40065faf4def805e352d6a2bcf2c2e0aec6e3f78",
+    "host-tests.log": "c87975505cd6078184769aa44913f37682c4f009469f63a95bb3e5d7e9ee6715",
+    "transport-sanitizer.log": "87bf4d464a857e428310dd33c3e598489c374af8abe6ca18f74c1b6b92c47dc5",
+    "build.log": "10c321ff55e776500119361842e301c085655347fbedfde0afd14265a31569b2",
+    "probe-stack-usage.txt": "446769b5059cc8eacea6d18dfcf9fa07fc8ebf54425b2c5460be3ce7a0b7ead3"
+  },
+  "source_sha256": {
+    "adapters/arm64_psci.c": "27a9490a300e2303682fa4cf6ba84c77e094de55fe42c3c1bf7f826ffb6f89c8",
+    "adapters/rk3588_usb_transport.c": "0bf6ee4a28cd44cf7fd15f6a731a5644d7dec9b359eddc13a24616019694cbb1",
+    "core/usb_transport.c": "92dee06ef2ae446e33c133bf7021d3ba1f2dba8dbbcb82b810eb3a3cd3407910",
+    "core/usb_transport.h": "d01318039930834080eefa180ca6928549c9e5256bfb5c9f6b7360485d1d133b",
+    "core/usb_probe.c": "48df9002dfa085b35ae816e9d07f240b6cb844a1f66a92eca200e1ba080871ae",
+    "core/kernel_probe.c": "ab1c7df584aa8c1e5d8dceefff6f68137922db096f952659f74c63c7f163bb7f",
+    "core/kmain.c": "ee9e906ed3572224b341e3d06183b07356bfd1eeefe61ddeda486a08b334d859",
+    "core/mmu.c": "64c8454be8d4ecdd58127b0dcfa7ddf93562c246ea64ae0a06572170478591e3",
+    "ports/usb_transport.h": "346f653dea944833e4ce46b8c3533948a1aced7af0c0d062260e852dc14d9195",
+    "ports/usb_probe.h": "9b59651320fd3a34fdde1e45f23fb14cb8b08cc9a0ceacbc9eb21d2f072a703c",
+    "ports/psci.h": "0ec2de71ae3c9da8645a681fb58883a0c6e1ee1e6808824ab5ae883e7ac6bb64",
+    "ports/kernel_platform.h": "0c8788f5ef399c5d160b674ba18232f04c7f43dd2c3f6c35687ff34c45ea7cbc",
+    "meson.build": "146a5af1d0d04d96a947d7b2dfe00515253d72b00cc45226046474064c13da08",
+    "tools/board_reset.py": "e7e891d71daa2ef057543ca8c92d0e00b955c9af1bbe46b31ddd1bdfa37663f2",
+    "tools/usb_inspect_serial.py": "44991d9ff37374446c104c67d205bd40b9369fefc349feacb44eb03d1c230a4a",
+    "tools/test_usb_serial.py": "0c30366f4ce5c09e948b34f76e405390dbba697aa6442e5290e9744ebe5d7a2d",
+    "tests/host/usb_transport_test.c": "0b2d6892c61be96626237d5734a8b20df0a405cd9a29231cac293aabcf1a9f2a"
+  },
+  "initial_reset_image_sha256": "eeaf7bb2448a42d8ae558674e8ae42cc4a3ddaef97c1f54e7799daf1acb529bc"
+}

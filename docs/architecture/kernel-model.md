@@ -75,7 +75,7 @@ use delegated IRQ, MMIO, and DMA capabilities once those primitives exist.
 | --- | --- | --- | --- |
 | Fixed `named` bootstrap | EL1 one-slot, owner-bound catalog publication; no inventory or name policy | supervised EL0 `named` | stable ports and capability transfer |
 | VirtIO block | EL0 `blockd`; EL1 retains typed resource mediation only | EL0 `blockd` | IRQ, MMIO, and bounded DMA capabilities |
-| RK3588 USB experiment | Optional EL1 `usb_probe` in `kernel-probe` only; excluded from production Silt | EL0 USB/HID service | Validated xHCI DMA queues/contexts, cache ownership and quiesce/revocation; see [checkpoint](rk3588-usb-probe.md) |
+| RK3588 USB experiment | Checked DMA manager/backend and privileged inspector in optional `kernel-probe`; excluded from production Silt | EL0 USB/HID service | Owner-bound capability publication and ServiceDomain retirement binding to the [transport checkpoint](rk3588-usb-transport.md) |
 | FAT32, ext4, NevFS | supervised EL0 `fsd` instances | EL0 filesystem services | block endpoint and shared-memory/page grants |
 | Mount VFS, devfs, procfs | supervised EL0 `vfsd` | EL0 VFS/policy services | service and process-information capabilities |
 | VirtIO input and GPU | EL0 `compositord`; legacy EL1 sources build-disabled | EL0 `compositord` | IRQ, MMIO, DMA, and framebuffer-memory capabilities |

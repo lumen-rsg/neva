@@ -1026,7 +1026,7 @@ void kmain(uintptr_t dtb_base) {
 
     if (NEVA_KERNEL_PROBE) {
         LOG_INFO0("KERNEL_PROBE: production MMU/PMM/GIC/timer ready; no EL0 services\n");
-        kernel_probe_prepare(g_console);
+        kernel_probe_prepare(g_console, (PsciConduit)hw.psci_conduit);
         pmm_enable_smp();
         kernel_boot_publish();
         smp_boot_secondaries(&hw);

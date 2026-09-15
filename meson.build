@@ -167,7 +167,8 @@ if get_option('platform') == 'orangepi-5-ultra'
     kernel_sources += files('adapters/early_dw_apb_uart.c', 'adapters/arm64_dw_apb_uart.c')
 endif
 if usb_probe
-    kernel_sources += files('adapters/rk3588_usb_probe.c', 'core/usb_descriptor.c')
+    kernel_sources += files('adapters/rk3588_usb_transport.c', 'core/usb_transport.c',
+                            'core/usb_probe.c', 'core/usb_descriptor.c')
 endif
 
 subdir('apps')

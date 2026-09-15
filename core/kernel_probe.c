@@ -14,6 +14,7 @@
 
 extern void* kmalloc(size_t size);
 static IConsole* g_probe_console;
+static PsciConduit g_probe_reset_conduit;
 static uint32_t g_done, g_cpu_mask;
 static SpinLock g_probe_lock;
 static size_t g_free_before;
@@ -64,11 +65,27 @@ static _Noreturn void probe_worker(uint64_t index) {
 #if NEVA_USB_PROBE
         usb_probe_run();
 #endif
-        LOG_INFO0("KERNEL_PROBE_READY: scheduler/PMM on all CPUs; h=status\n");
+        LOG_INFO0("KERNEL_PROBE_READY: scheduler/PMM on all CPUs; h=status, r=reset\n");
+#if NEVA_USB_PROBE
+        LOG_INFO0("USB_INSPECT_READY: i=inspect top USB2 port\n");
+#endif
         const IConsoleVTable* console = (const IConsoleVTable*)g_probe_console->base.vtable;
         for (;;) {
             char c = console->getc(g_probe_console);
-            if (c == 'h') { probe_status(); LOG_INFO0("KERNEL_PROBE_ALIVE\n"); }
+            if (c == 'h') {
+                probe_status();
+                if (g_probe_reset_conduit != PSCI_CONDUIT_NONE)
+                    LOG_INFO0("KERNEL_PROBE_RESET_READY\n");
+                LOG_INFO0("KERNEL_PROBE_ALIVE\n");
+            } else if (c == 'r') {
+                // Probe has no filesystem services and its USB run has completed.
+                LOG_INFO0("KERNEL_PROBE_RESETTING\n");
+                int64_t result = psci_system_reset(g_probe_reset_conduit);
+                LOG_INFO_X("KERNEL_PROBE_RESET_FAILED: ", (uint64_t)result);
+            }
+#if NEVA_USB_PROBE
+            else if (c == 'i') usb_probe_inspect();
+#endif
             else if (c) console->putc(g_probe_console, c);
             __asm__ volatile("wfe");
         }
@@ -76,8 +93,9 @@ static _Noreturn void probe_worker(uint64_t index) {
     for (;;) __asm__ volatile("wfe");
 }
 
-void kernel_probe_prepare(IConsole* console) {
+void kernel_probe_prepare(IConsole* console, PsciConduit reset_conduit) {
     g_probe_console = console;
+    g_probe_reset_conduit = reset_conduit;
     for (uint32_t i = 0; i < 16; i++) {
         NevaThread* thread = kmalloc(sizeof(*thread));
         uint8_t* stack = kmalloc(16384);

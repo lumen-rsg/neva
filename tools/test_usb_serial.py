@@ -14,6 +14,8 @@ import time
 import zlib
 import serial
 from test_silt_ram import Session
+from board_reset import reset_and_park
+from usb_inspect_serial import inspect_usb
 
 
 def main():
@@ -21,6 +23,10 @@ def main():
     parser.add_argument('image', type=Path)
     parser.add_argument('--device', default='/dev/ttyUSB0')
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--reset-before', action='store_true', help='reset a responsive kernel-probe first')
+    parser.add_argument('--reset-after', action='store_true', help='reset and park after successful checks')
+    parser.add_argument('--transport', action='store_true', help='require the structured transport qualification')
+    parser.add_argument('--inspect', action='store_true', help='verify two matching UART inspection responses')
     parser.add_argument('--input-interval-ms', type=float, default=2.0,
                         help='pace console input; bootstrap UART has no flow control')
     args = parser.parse_args()
@@ -52,6 +58,8 @@ def main():
                 if args.input_interval_ms:
                     time.sleep(args.input_interval_ms / 1000)
         session = Session(lambda: port.read(4096), write, log)
+        if args.reset_before:
+            reset_and_park(session)
         def command(text):
             session.write(text.encode() + b'\r')
             return session.until(b'=> ', 10)
@@ -103,6 +111,11 @@ def main():
                     b'USB_PROBE_DEVICE_DESCRIPTOR_OK', b'USB_PROBE_ENUMERATION_OK',
                     b'USB_PROBE_HALTED', b'KERNEL_PROBE: execution CPU mask=255',
                     b'KERNEL_PROBE: workers completed=16', b'smp: online cpus=8']
+        if args.transport:
+            required += [b'USB_TRANSPORT_REJECTIONS_OK', b'USB_TRANSPORT_SHORT_READ_OK',
+                         b'USB_TRANSPORT_NO_DATA_OK', b'USB_TRANSPORT_TRANSFER_WRAP_OK',
+                         b'USB_TRANSPORT_REOPEN_OK', b'USB_TRANSPORT_ERROR_RECOVERY_OK',
+                         b'USB_TRANSPORT_QUALIFIED']
         if b'USB_PROBE_FAILED' in session.output or b'USB_PROBE_HALT_FAILED' in session.output:
             raise RuntimeError('USB probe failed; see hardware.log')
         for marker in required:
@@ -112,11 +125,21 @@ def main():
             assert f'MMU_HIGH_LAYOUT: cpu verified {cpu}'.encode() in session.output
             assert f'timer: cpu verified {cpu}'.encode() in session.output
         passed = [m.decode() for m in required]
+        inspection = None
+        if args.inspect:
+            inspection = inspect_usb(session)
+            if inspect_usb(session) != inspection:
+                raise RuntimeError('consecutive USB inspections differ')
+        if args.reset_after:
+            reset_and_park(session)
     record = {'image_sha256': hashlib.sha256(data).hexdigest(), 'crc32': crc,
               'board_crc_matched': True, 'bytes': len(data), 'reserved_bytes': footprint,
               'transfer_bytes': len(compressed), 'cpus': 8, 'passed': passed,
               'input_interval_ms': args.input_interval_ms,
-              'scope': 'Polled privileged xHCI USB2 descriptor probe; firmware PHY/clock prerequisite; no EL0 USB'}
+              'parked_after_test': args.reset_after,
+              'inspection': inspection,
+              'scope': ('Structured USB DMA transport qualification' if args.transport else 'USB descriptor probe')
+                       + '; privileged client; firmware PHY/clock prerequisite; no EL0 USB'}
     (args.output / 'result.json').write_text(json.dumps(record, indent=2) + '\n')
     print(json.dumps(record, indent=2))
 

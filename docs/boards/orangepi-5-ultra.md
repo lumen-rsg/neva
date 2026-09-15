@@ -14,7 +14,11 @@ The optional [USB descriptor probe](../architecture/rk3588-usb-probe.md) now rea
 the connected `258a:002a` keyboard on the top blue Type-A port. It passed 600
 correlated xHCI command completions, device/configuration descriptor reads and
 controller shutdown on eight CPUs. This is a separate polled EL1 diagnostic;
-production Silt USB/HID support and a mediated DMA transport remain open.
+production Silt USB/HID support remains open. The subsequent
+[DMA transport checkpoint](../architecture/rk3588-usb-transport.md) adds checked
+requests, generation/lifetime handling, transfer-ring reuse, a UART JSON inspector,
+and automatic PSCI reset/U-Boot parking. Its client remains privileged; EL0
+capability publication and ServiceDomain teardown integration are the next boundary.
 
 The [`silt-sd` profile](../architecture/rk3588-silt-sd.md) boots Silt automatically
 from SD through the existing SPI U-Boot. Its EL0 SDHC PIO driver supplies a bounded

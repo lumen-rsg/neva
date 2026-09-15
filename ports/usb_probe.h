@@ -11,3 +11,4 @@ typedef struct {
 
 const UsbProbeRange* usb_probe_ranges(size_t* count);
 void usb_probe_run(void);
+void usb_probe_inspect(void);
