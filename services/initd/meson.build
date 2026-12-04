@@ -44,6 +44,7 @@ if silt_minimal
         'units/tty.endpoint.unit', 'units/ttyd.service.unit',
         'units-silt-ram/default.target.unit',
         'units-silt-ram/vfsd.service.unit', 'units-silt-ram/named.service.unit',
+        'units-silt-ram/sshd.service.unit',
         'units-silt-ram/shell.service.unit',
     )
     initd_unit_sources += silt_sd ? files('units-silt-sd/blockd.service.unit') : files('units-silt-ram/blockd.service.unit')

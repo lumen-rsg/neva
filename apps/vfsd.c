@@ -12,7 +12,8 @@
 #define VFSD_MANIFEST_BUFFER_SIZE (128U * 1024U)
 #define VFSD_TMP_DIRECTORY_BASE 0x100001000ULL
 #define VFSD_TMP_FILE_BASE 0x100001100ULL
-#define VFSD_TMP_DATA_MAX 256U
+#define VFSD_TMP_DATA_MAX 1024U
+#define VFSD_TMP_SLOTS 2U
 #define VFSD_SYSTEM_RO_RIGHTS \
     (HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE | HANDLE_RIGHT_READ_DATA \
      | HANDLE_RIGHT_EXECUTE_MAP | HANDLE_RIGHT_METADATA_READ)
@@ -58,6 +59,7 @@ typedef struct {
     uint8_t present;
     uint8_t name_length;
     uint16_t data_length;
+    uint16_t mode;
     uint32_t generation;
     char name[NEVA_FS_COMPONENT_MAX];
     uint8_t data[VFSD_TMP_DATA_MAX];
@@ -68,7 +70,7 @@ static uint32_t g_activation;
 static uint64_t g_account_root_object_id;
 static uint8_t g_manifest_bytes[VFSD_MANIFEST_BUFFER_SIZE];
 static InitManifest g_manifest;
-static VfsPrivateTmp g_private_tmp[INITD_MAX_UNITS];
+static VfsPrivateTmp g_private_tmp[INITD_MAX_UNITS][VFSD_TMP_SLOTS];
 
 static int unit_namespace_id(uint64_t object_id) {
     return object_id > NEVA_NAMESPACE_UNIT_VIEW_BASE
@@ -312,6 +314,9 @@ static uint32_t private_tmp_file_methods(uint32_t rights) {
             | (1U << (REMOTE_FILE_RPC_RESIZE - 1U))
             | (1U << (REMOTE_FILE_RPC_SYNC - 1U));
     }
+    if ((rights & HANDLE_RIGHT_METADATA_WRITE) != 0) {
+        methods |= 1U << (REMOTE_FILE_RPC_SET_METADATA - 1U);
+    }
     return methods;
 }
 
@@ -529,19 +534,22 @@ static NevaStatus resolve_private_tmp(
                 | (1U << (DIRECTORY_RPC_REMOVE - 1U)));
         return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
     }
-    VfsPrivateTmp* temporary = &g_private_tmp[unit];
-    if (count != 2 || !temporary->present
-        || components[1].length != temporary->name_length
-        || !bytes_equal(components[1].bytes, temporary->name,
-                        components[1].length)) {
-        return NEVA_STATUS_NOT_FOUND;
+    if (count != 2) return NEVA_STATUS_NOT_FOUND;
+    for (uint32_t slot = 0; slot < VFSD_TMP_SLOTS; slot++) {
+        VfsPrivateTmp* temporary = &g_private_tmp[unit][slot];
+        if (!temporary->present || components[1].length != temporary->name_length
+            || !bytes_equal(components[1].bytes, temporary->name, components[1].length)) {
+            continue;
+        }
+        uint32_t methods = private_tmp_file_methods(request->requested_rights);
+        if (!methods) return NEVA_STATUS_ACCESS_DENIED;
+        *reply_handle = mint_object(
+            NEVA_OBJECT_TYPE_REMOTE_FILE, NEVA_FILE_INTERFACE_ID,
+            VFSD_TMP_FILE_BASE + (uint64_t)unit * VFSD_TMP_SLOTS + slot + 1U,
+            methods);
+        return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
     }
-    uint32_t methods = private_tmp_file_methods(request->requested_rights);
-    if (!methods) return NEVA_STATUS_ACCESS_DENIED;
-    *reply_handle = mint_object(
-        NEVA_OBJECT_TYPE_REMOTE_FILE, NEVA_FILE_INTERFACE_ID,
-        VFSD_TMP_FILE_BASE + unit + 1U, methods);
-    return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
+    return NEVA_STATUS_NOT_FOUND;
 }
 
 static NevaStatus resolve_unit_namespace(
@@ -694,6 +702,16 @@ static int private_tmp_unit(uint64_t object_id, uint64_t base) {
         ? (int)(object_id - base - 1U) : -1;
 }
 
+static int private_tmp_file_slot(uint64_t object_id, int* slot_out) {
+    if (object_id <= VFSD_TMP_FILE_BASE
+        || object_id > VFSD_TMP_FILE_BASE + (uint64_t)INITD_MAX_UNITS * VFSD_TMP_SLOTS) {
+        return -1;
+    }
+    uint64_t index = object_id - VFSD_TMP_FILE_BASE - 1U;
+    if (slot_out) *slot_out = (int)(index % VFSD_TMP_SLOTS);
+    return (int)(index / VFSD_TMP_SLOTS);
+}
+
 static int private_tmp_mutation(const NevaServiceInvocation* call,
                                 NevaFsMutationV1** request,
                                 uint8_t** name) {
@@ -723,9 +741,12 @@ static NevaStatus serve_private_tmp_directory(
         || !g_manifest.units[unit].private_tmp) {
         return NEVA_STATUS_STALE;
     }
-    VfsPrivateTmp* temporary = &g_private_tmp[unit];
     if (call->method == DIRECTORY_RPC_QUERY
         && call->payload_length == sizeof(NevaDirectoryInfoV1)) {
+        uint32_t dir_gen = 1U;
+        for (uint32_t slot = 0; slot < VFSD_TMP_SLOTS; slot++) {
+            dir_gen += g_private_tmp[unit][slot].generation;
+        }
         NevaDirectoryInfoV1* info =
             (NevaDirectoryInfoV1*)(uintptr_t)call->arg0;
         *info = (NevaDirectoryInfoV1){
@@ -735,7 +756,7 @@ static NevaStatus serve_private_tmp_directory(
             .volume_id = VFSD_TMP_DIRECTORY_BASE + unit + 1U,
             .object_id = call->object_id,
             .object_generation = 1,
-            .directory_generation = temporary->generation + 1U,
+            .directory_generation = dir_gen,
             .rights = VFSD_WRITABLE_RIGHTS,
         };
         return NEVA_STATUS_OK;
@@ -751,11 +772,7 @@ static NevaStatus serve_private_tmp_directory(
             || request->path_offset != sizeof(*request)
             || request->path_length == 0
             || request->path_length > NEVA_FS_COMPONENT_MAX
-            || call->payload_length != sizeof(*request) + request->path_length
-            || !temporary->present
-            || request->path_length != temporary->name_length
-            || !bytes_equal((uint8_t*)request + request->path_offset,
-                            temporary->name, request->path_length)) {
+            || call->payload_length != sizeof(*request) + request->path_length) {
             return NEVA_STATUS_NOT_FOUND;
         }
         if ((request->requested_rights
@@ -764,10 +781,21 @@ static NevaStatus serve_private_tmp_directory(
         }
         uint32_t methods = private_tmp_file_methods(request->requested_rights);
         if (!methods) return NEVA_STATUS_ACCESS_DENIED;
-        *reply_handle = mint_object(
-            NEVA_OBJECT_TYPE_REMOTE_FILE, NEVA_FILE_INTERFACE_ID,
-            VFSD_TMP_FILE_BASE + unit + 1U, methods);
-        return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
+        for (uint32_t slot = 0; slot < VFSD_TMP_SLOTS; slot++) {
+            VfsPrivateTmp* temporary = &g_private_tmp[unit][slot];
+            if (!temporary->present
+                || request->path_length != temporary->name_length
+                || !bytes_equal((uint8_t*)request + request->path_offset,
+                                temporary->name, request->path_length)) {
+                continue;
+            }
+            *reply_handle = mint_object(
+                NEVA_OBJECT_TYPE_REMOTE_FILE, NEVA_FILE_INTERFACE_ID,
+                VFSD_TMP_FILE_BASE + (uint64_t)unit * VFSD_TMP_SLOTS + slot + 1U,
+                methods);
+            return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
+        }
+        return NEVA_STATUS_NOT_FOUND;
     }
     NevaFsMutationV1* request;
     uint8_t* name;
@@ -780,33 +808,54 @@ static NevaStatus serve_private_tmp_directory(
         if (request->kind != NEVA_FS_KIND_FILE) {
             return NEVA_STATUS_INVALID_ARGUMENT;
         }
-        if (temporary->present) return NEVA_STATUS_ALREADY_EXISTS;
+        int free_slot = -1;
+        for (uint32_t slot = 0; slot < VFSD_TMP_SLOTS; slot++) {
+            VfsPrivateTmp* candidate = &g_private_tmp[unit][slot];
+            if (candidate->present) {
+                if (request->name_length == candidate->name_length
+                    && bytes_equal(name, candidate->name, request->name_length)) {
+                    return NEVA_STATUS_ALREADY_EXISTS;
+                }
+            } else if (free_slot < 0) {
+                free_slot = (int)slot;
+            }
+        }
+        if (free_slot < 0) return NEVA_STATUS_LIMIT_REACHED;
+        VfsPrivateTmp* temporary = &g_private_tmp[unit][free_slot];
         temporary->present = 1;
         temporary->name_length = (uint8_t)request->name_length;
         temporary->data_length = 0;
+        temporary->mode = 0600;
         temporary->generation++;
         memcpy(temporary->name, name, request->name_length);
         *reply_handle = mint_object(
             NEVA_OBJECT_TYPE_REMOTE_FILE, NEVA_FILE_INTERFACE_ID,
-            VFSD_TMP_FILE_BASE + unit + 1U,
+            VFSD_TMP_FILE_BASE + (uint64_t)unit * VFSD_TMP_SLOTS
+                + (uint64_t)free_slot + 1U,
             private_tmp_file_methods(request->requested_rights));
         return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
     }
-    if (!temporary->present || request->name_length != temporary->name_length
-        || !bytes_equal(name, temporary->name, request->name_length)) {
-        return NEVA_STATUS_NOT_FOUND;
+    for (uint32_t slot = 0; slot < VFSD_TMP_SLOTS; slot++) {
+        VfsPrivateTmp* temporary = &g_private_tmp[unit][slot];
+        if (!temporary->present || request->name_length != temporary->name_length
+            || !bytes_equal(name, temporary->name, request->name_length)) {
+            continue;
+        }
+        uint32_t next_gen = temporary->generation + 1U;
+        memset(temporary, 0, sizeof(*temporary));
+        temporary->generation = next_gen;
+        return NEVA_STATUS_OK;
     }
-    memset(temporary, 0, sizeof(*temporary));
-    temporary->generation++;
-    return NEVA_STATUS_OK;
+    return NEVA_STATUS_NOT_FOUND;
 }
 
 static NevaStatus serve_private_tmp_file(const NevaServiceInvocation* call) {
-    int unit = private_tmp_unit(call->object_id, VFSD_TMP_FILE_BASE);
+    int slot = 0;
+    int unit = private_tmp_file_slot(call->object_id, &slot);
     if (unit < 0 || unit >= g_manifest.unit_count
         || !g_manifest.units[unit].private_tmp
-        || !g_private_tmp[unit].present) return NEVA_STATUS_STALE;
-    VfsPrivateTmp* temporary = &g_private_tmp[unit];
+        || !g_private_tmp[unit][slot].present) return NEVA_STATUS_STALE;
+    VfsPrivateTmp* temporary = &g_private_tmp[unit][slot];
     if (call->method == REMOTE_FILE_RPC_QUERY
         && call->payload_length == sizeof(NevaRemoteFileInfoV1)) {
         NevaRemoteFileInfoV1* info =
@@ -819,11 +868,28 @@ static NevaStatus serve_private_tmp_file(const NevaServiceInvocation* call) {
             .object_id = call->object_id,
             .object_generation = temporary->generation,
             .rights = HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_WRITE_DATA
-                | HANDLE_RIGHT_METADATA_READ,
+                | HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_METADATA_WRITE,
             .byte_size = temporary->data_length,
             .change_generation = temporary->generation,
-            .mode = 0600,
+            .mode = temporary->mode ? temporary->mode : 0600,
         };
+        return NEVA_STATUS_OK;
+    }
+    if (call->method == REMOTE_FILE_RPC_SET_METADATA
+        && call->payload_length == sizeof(NevaFileMetadataV1)) {
+        NevaFileMetadataV1* meta =
+            (NevaFileMetadataV1*)(uintptr_t)call->arg0;
+        if (meta->magic != NEVA_FILE_METADATA_MAGIC
+            || meta->version != NEVA_FILESYSTEM_ABI_VERSION
+            || meta->size != sizeof(*meta)
+            || meta->reserved != 0) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        if (meta->expected_change_generation != temporary->generation) {
+            return NEVA_STATUS_STALE;
+        }
+        temporary->mode = (uint16_t)(meta->mode & 0777U);
+        temporary->generation++;
         return NEVA_STATUS_OK;
     }
     if (call->method == REMOTE_FILE_RPC_RESIZE
@@ -991,7 +1057,7 @@ void main(void) {
             : call.interface_id == NEVA_DIRECTORY_INTERFACE_ID
                 ? serve_private_tmp_directory(&call, &reply_handle)
                 : call.interface_id == NEVA_FILE_INTERFACE_ID
-                    ? (private_tmp_unit(call.object_id, VFSD_TMP_FILE_BASE) >= 0
+                    ? (private_tmp_file_slot(call.object_id, NULL) >= 0
                            ? serve_private_tmp_file(&call)
                            : serve_synthetic_file(&call))
                     : NEVA_STATUS_BAD_HANDLE;

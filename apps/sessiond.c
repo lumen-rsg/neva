@@ -8,6 +8,7 @@
 #include "session_control.h"
 
 #define AUTH_SESSION_AUTOLOGIN 2U
+#define INITD_CONTROL_READY 1U
 
 // Kept separately from the initial session leader. A pipeline or dash may own
 // the UART while nsh waits; restoring nsh would steal that job's terminal.
@@ -187,6 +188,66 @@ static int64_t spawn_shell(uint32_t factory, uint32_t executable,
     return sys_factory_spawn(factory, blob, cursor);
 }
 
+static int64_t spawn_sshd_launcher(uint32_t factory, uint32_t executable,
+                                   uint32_t domain, uint32_t console,
+                                   uint32_t system, uint32_t root,
+                                   uint32_t catalog, uint32_t tcpip,
+                                   uint32_t auth) {
+    static const char argv0[] = "sshd-launch";
+    uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES] = { 0 };
+    NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
+    uint16_t count = 7;
+    *spec = (NevaSpawnSpecV1){
+        .magic = NEVA_SPAWN_SPEC_MAGIC,
+        .version = NEVA_SERVICE_ABI_VERSION,
+        .header_size = sizeof(*spec),
+        .executable_handle = executable,
+        .domain_handle = domain,
+        .arguments_offset = sizeof(*spec),
+        .arguments_length = sizeof(argv0),
+        .argument_count = 1,
+        .bindings_offset = sizeof(*spec) + sizeof(argv0),
+        .binding_count = count,
+        .flags = NEVA_SPAWN_FLAG_START_SUSPENDED,
+        .unit_id = 1,
+        .instance_generation = 1,
+    };
+    memcpy(blob + spec->arguments_offset, argv0, sizeof(argv0));
+    uint32_t cursor = spec->bindings_offset
+        + spec->binding_count * sizeof(NevaSpawnHandleV1);
+    spec->names_offset = cursor;
+    if (append_binding(blob, 0, console,
+                       HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
+                           | HANDLE_RIGHT_RPC,
+                       "console", &cursor) < 0
+        || append_binding(blob, 1, system,
+                          HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC,
+                          "system", &cursor) < 0
+        || append_binding(blob, 2, root,
+                          HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+                              | HANDLE_RIGHT_INSPECT,
+                          "fs.root", &cursor) < 0
+        || append_binding(blob, 3, catalog,
+                          HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
+                          "catalog", &cursor) < 0
+        || append_binding(blob, 4, executable,
+                          HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC
+                              | HANDLE_RIGHT_EXECUTE
+                              | HANDLE_RIGHT_EXECUTE_MAP,
+                          "self.exec", &cursor) < 0
+        || append_binding(blob, 5, tcpip,
+                          HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
+                          "tcpip", &cursor) < 0
+        || append_binding(blob, 6, auth,
+                          HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
+                          "auth", &cursor) < 0) {
+        return NEVA_STATUS_BAD_STATE;
+    }
+    spec->names_length = cursor - spec->names_offset;
+    spec->total_size = cursor;
+    return sys_factory_spawn(factory, blob, cursor);
+}
+
 static int64_t foreign_domain_probe(uint32_t factory, uint32_t executable,
                                     uint32_t manager_domain) {
     NevaSpawnSpecV1 spec = {
@@ -344,7 +405,9 @@ static int serve_catalog(uint32_t binding, uint32_t catalog, uint32_t system,
             job_control, JOB_CONTROL_RPC_RECOVER_GROUP, call.handle, target.generation) : 0;
         uint32_t retained = recovered > 0 && recovered <= UINT32_MAX ? (uint32_t)recovered : 0;
         if (status == NEVA_STATUS_OK && !retained) status = NEVA_STATUS_ACCESS_DENIED;
-        if (status == NEVA_STATUS_OK) status = neva_tty_set_foreground(tty, retained);
+        if (status == NEVA_STATUS_OK) {
+            status = tty ? neva_tty_set_foreground(tty, retained) : NEVA_STATUS_NOT_FOUND;
+        }
         if (status == NEVA_STATUS_OK) {
             if (g_foreground_group) (void)sys_handle_close(g_foreground_group);
             g_foreground_group = retained;
@@ -697,7 +760,133 @@ static int recover_live_session(uint32_t job_control, uint32_t manager_domain,
     sys_exit(0);
 }
 
-void main(void) {
+static void run_sshd_service(void) {
+    uint32_t factory = startup_handle(
+        "factory", NEVA_OBJECT_TYPE_PROCESS_FACTORY);
+    uint32_t executable = startup_handle("session.exec", NEVA_OBJECT_TYPE_FILE);
+    uint32_t console = startup_handle("console", 0);
+    uint32_t system = startup_handle("system", 0);
+    uint32_t root = startup_handle(
+        "fs.root", NEVA_OBJECT_TYPE_NAMESPACE_VIEW);
+    uint32_t auth = startup_handle("auth", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
+    uint32_t proof = startup_handle(
+        "autologin", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
+    uint32_t manager_domain = startup_handle(
+        "domain", NEVA_OBJECT_TYPE_SERVICE_DOMAIN);
+    uint32_t job_control = startup_handle(
+        "job.control", NEVA_OBJECT_TYPE_JOB_CONTROL);
+    uint32_t tty_control = startup_handle(
+        "tty.control", NEVA_OBJECT_TYPE_TTY_CONTROLLER);
+    uint32_t tcpip = startup_handle("tcpip", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
+    uint32_t control = startup_handle("control", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
+    NevaStartupHandleV1 forbidden;
+    NevaDomainLimitsV1 limits = session_limits(0);
+    if (!factory || !executable || !console || !system || !root || !auth
+        || !proof || !manager_domain || !job_control || !tty_control
+        || !tcpip || !control
+        || neva_startup_find("bundle", &forbidden) != NEVA_STATUS_NOT_FOUND
+        || neva_startup_find("credential", &forbidden)
+               != NEVA_STATUS_NOT_FOUND
+        || apply_autologin(auth, proof) < 0 || neva_geteuid() != 1000) {
+        neva_println("sshd.service: FAIL bootstrap/auth boundary");
+        sys_exit(1);
+    }
+
+    g_tty_controller = tty_control;
+    int64_t domain_result = sys_factory_create_domain(factory, &limits);
+    if (domain_result <= 0 || domain_result > UINT32_MAX) {
+        neva_println("sshd.service: FAIL domain create");
+        sys_exit(1);
+    }
+    uint32_t domain = (uint32_t)domain_result;
+    uint32_t port = create_catalog(factory);
+    uint32_t binding = port ? bind_catalog(port, manager_domain, 1) : 0;
+    uint32_t catalog = port ? mint_catalog(port) : 0;
+    int64_t empty_result = (int64_t)sys_rpc(
+        domain, SERVICE_DOMAIN_RPC_DUP_EMPTY_EVENT, 0, 0);
+    uint64_t catalog_interface = NEVA_USER_CATALOG_INTERFACE_BASE
+        + neva_geteuid();
+    NevaStatus port_registration = port ? (NevaStatus)(int64_t)sys_rpc(
+        job_control, JOB_CONTROL_RPC_REGISTER_MANAGER_PORT, port,
+        catalog_interface) : NEVA_STATUS_BAD_STATE;
+    if (!port || !binding || !catalog
+        || port_registration != NEVA_STATUS_OK || empty_result <= 0
+        || empty_result > UINT32_MAX) {
+        neva_println("sshd.service: FAIL catalog/domain setup");
+        sys_exit(1);
+    }
+    uint32_t empty_event = (uint32_t)empty_result;
+    int64_t process_result = spawn_sshd_launcher(
+        factory, executable, domain, console, system, root, catalog,
+        tcpip, auth);
+    if (process_result <= 0 || process_result > UINT32_MAX) {
+        neva_println("sshd.service: FAIL launcher spawn");
+        sys_exit(1);
+    }
+    uint32_t process = (uint32_t)process_result;
+    int64_t exit_result = (int64_t)sys_rpc(
+        process, PROCESS_RPC_DUP_EXIT_EVENT, 0, 0);
+    NevaProcessInfoV1 info;
+    if (exit_result <= 0 || exit_result > UINT32_MAX
+        || (NevaStatus)(int64_t)sys_rpc(
+               process, PROCESS_RPC_QUERY, (uint64_t)(uintptr_t)&info,
+               sizeof(info)) != NEVA_STATUS_OK) {
+        neva_println("sshd.service: FAIL process query");
+        sys_exit(1);
+    }
+    NevaProcessGroupCreateV1 group_create = {
+        .magic = NEVA_PROCESS_GROUP_CREATE_MAGIC,
+        .version = NEVA_JOB_CONTROL_ABI_VERSION,
+        .size = sizeof(group_create),
+        .leader_process_handle = process,
+        .session_id = 0x200000001ULL,
+    };
+    int64_t group_result = (int64_t)sys_rpc(
+        job_control, JOB_CONTROL_RPC_CREATE_GROUP,
+        (uint64_t)(uintptr_t)&group_create, sizeof(group_create));
+    if (group_result <= 0 || group_result > UINT32_MAX) {
+        neva_println("sshd.service: FAIL group creation");
+        sys_exit(1);
+    }
+    uint32_t group = (uint32_t)group_result;
+    NevaProcessGroupInfoV1 group_info;
+    if ((NevaStatus)(int64_t)sys_rpc(
+            group, PROCESS_GROUP_RPC_QUERY,
+            (uint64_t)(uintptr_t)&group_info, sizeof(group_info))
+            != NEVA_STATUS_OK
+        || (NevaStatus)(int64_t)sys_rpc(
+               process, PROCESS_RPC_RESUME, 0, 0) != NEVA_STATUS_OK) {
+        neva_println("sshd.service: FAIL resume");
+        sys_exit(1);
+    }
+
+    const NevaStartupInfoV1* startup =
+        (const NevaStartupInfoV1*)(uintptr_t)USER_STARTUP_INFO_BASE;
+    if ((NevaStatus)sys_service_call(
+            control, INITD_CONTROL_READY, startup->unit_id,
+            startup->instance_generation, 0, 0,
+            NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_OK) {
+        neva_println("sshd.service: FAIL control ready");
+        sys_exit(1);
+    }
+
+    uint32_t exit_event = (uint32_t)exit_result;
+    while (sys_event_wait(exit_event, 0, EVENT_WAIT_NONBLOCK)
+           == NEVA_STATUS_WOULD_BLOCK) {
+        (void)serve_catalog(
+            binding, catalog, system, group, job_control, 0, &info, &group_info);
+    }
+    (void)sys_wait_capability(
+        process, WAIT_REPORT_EXITED, NEVA_DEADLINE_INFINITE);
+    (void)sys_rpc(domain, SERVICE_DOMAIN_RPC_TERMINATE, 0, 0);
+    (void)sys_event_wait(empty_event, NEVA_DEADLINE_INFINITE, 0);
+    sys_exit(1);
+}
+
+void main(int argc, char* argv[]) {
+    if (argc >= 1 && strcmp(argv[0], "sshd") == 0) {
+        run_sshd_service();
+    }
     uint32_t factory = startup_handle(
         "factory", NEVA_OBJECT_TYPE_PROCESS_FACTORY);
     uint32_t executable = startup_handle("session.exec", NEVA_OBJECT_TYPE_FILE);
