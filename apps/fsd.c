@@ -2093,8 +2093,13 @@ static NevaStatus serve_pager(FsdState* state, uint32_t port,
         uint32_t pager = state->pager;
         if (node_is_executable(state, node)
             && rounded_size > FSD_QUEUE_DEPTH * USER_PAGE_SIZE) {
-            int64_t dedicated = sys_pager_create(
-                port, FSD_EXECUTABLE_CACHE_LIMIT, 0);
+            uint64_t required_pages = rounded_size / USER_PAGE_SIZE;
+            uint64_t cache_limit = required_pages > FSD_EXECUTABLE_CACHE_LIMIT
+                ? required_pages : FSD_EXECUTABLE_CACHE_LIMIT;
+            if (cache_limit > NEVA_PAGER_MAX_CACHE_PAGES) {
+                cache_limit = NEVA_PAGER_MAX_CACHE_PAGES;
+            }
+            int64_t dedicated = sys_pager_create(port, cache_limit, 0);
             if (dedicated <= 0 || dedicated > UINT32_MAX) {
                 return dedicated < 0
                     ? (NevaStatus)dedicated : NEVA_STATUS_NO_MEMORY;
