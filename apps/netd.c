@@ -117,6 +117,10 @@ static uint64_t g_rx_packets;
 static uint64_t g_rejected_packets;
 static uint32_t g_ring_generation;
 
+static inline uint32_t virtio_net_header_bytes(void) {
+    return g_device.version == 2U ? 12U : NETD_VIRTIO_HEADER_BYTES;
+}
+
 static inline void memory_barrier(void) {
     __asm__ volatile("dmb ish" ::: "memory");
 }
@@ -450,18 +454,19 @@ static int tx_one(const uint8_t* frame, uint32_t length) {
     VringAvailable* available = (VringAvailable*)(
         g_device.dma + NETD_TX_AVAIL_OFFSET);
     VringUsed* used = (VringUsed*)(g_device.dma + NETD_TX_USED_OFFSET);
+    uint32_t header_bytes = virtio_net_header_bytes();
     uint8_t* packet = g_device.dma + NETD_TX_DATA_OFFSET;
-    for (uint32_t i = 0; i < NETD_VIRTIO_HEADER_BYTES; i++) packet[i] = 0;
-    memcpy(packet + NETD_VIRTIO_HEADER_BYTES, frame, length);
+    for (uint32_t i = 0; i < header_bytes; i++) packet[i] = 0;
+    memcpy(packet + header_bytes, frame, length);
     descriptors[0] = (VringDescriptor){
         .address = g_device.dma_address + NETD_TX_DATA_OFFSET,
-        .length = NETD_VIRTIO_HEADER_BYTES,
+        .length = header_bytes,
         .flags = VRING_DESC_F_NEXT,
         .next = 1,
     };
     descriptors[1] = (VringDescriptor){
         .address = g_device.dma_address + NETD_TX_DATA_OFFSET
-            + NETD_VIRTIO_HEADER_BYTES,
+            + header_bytes,
         .length = length,
     };
     available->ring[g_device.tx_available % NETD_QUEUE_SIZE] = 0;
@@ -548,10 +553,11 @@ static void process_rx(void) {
             g_device.rx_used++;
             continue;
         }
+        uint32_t header_bytes = virtio_net_header_bytes();
         uint8_t* packet = g_device.dma + NETD_RX_DATA_OFFSET
             + descriptor * NETD_RX_SLOT_BYTES;
-        uint32_t length = element.length > NETD_VIRTIO_HEADER_BYTES
-            ? element.length - NETD_VIRTIO_HEADER_BYTES : 0;
+        uint32_t length = element.length > header_bytes
+            ? element.length - header_bytes : 0;
         if (g_client.active && ring_valid() && length != 0
             && length <= NEVA_PACKET_BYTES_MAX
             && g_client.ring->rx_producer - g_client.ring->rx_consumer
@@ -560,7 +566,7 @@ static void process_rx(void) {
                 % NEVA_PACKET_RING_DEPTH;
             uint32_t offset = neva_packet_rx_data_offset(slot);
             memcpy((uint8_t*)g_client.ring + offset,
-                   packet + NETD_VIRTIO_HEADER_BYTES, length);
+                   packet + header_bytes, length);
             rx_descriptors()[slot] = (NevaPacketDescriptorV1){
                 .packet_id = (uint32_t)(g_rx_packets + 1U),
                 .length = (uint16_t)length,

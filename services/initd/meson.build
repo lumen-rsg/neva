@@ -38,8 +38,10 @@ initd_test_unit_sources = initd_unit_sources
 if silt_minimal
     initd_unit_sources = files(
         'units/auth.endpoint.unit', 'units/auth.service.unit',
-        'units/nevfsfs.service.unit', 'units/provision.service.unit',
-        'units/root.mount.unit', 'units/tty.endpoint.unit', 'units/ttyd.service.unit',
+        'units/netd.service.unit', 'units/nevfsfs.service.unit',
+        'units/provision.service.unit', 'units/root.mount.unit',
+        'units/tcpip.endpoint.unit', 'units/tcpip.service.unit',
+        'units/tty.endpoint.unit', 'units/ttyd.service.unit',
         'units-silt-ram/default.target.unit',
         'units-silt-ram/vfsd.service.unit', 'units-silt-ram/named.service.unit',
         'units-silt-ram/shell.service.unit',

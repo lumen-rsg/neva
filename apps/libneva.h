@@ -1500,22 +1500,63 @@ static inline uint64_t neva_random(void) {
 // ============================================================================
 
 // Socket types
+#ifndef SOCK_STREAM
 #define SOCK_STREAM     1
+#endif
+#ifndef SOCK_DGRAM
 #define SOCK_DGRAM      2
+#endif
 
 // TCPIP daemon IPC methods
-#define TCPIP_SOCKET     1
-#define TCPIP_BIND       2
-#define TCPIP_LISTEN     3
-#define TCPIP_ACCEPT     4
-#define TCPIP_CONNECT    5
-#define TCPIP_SEND       6
-#define TCPIP_RECV       7
-#define TCPIP_CLOSE      8
-#define TCPIP_SENDTO     9
-#define TCPIP_RECVFROM   10
-#define TCPIP_GETADDR    11
-#define TCPIP_GETMAC     12
+#define TCPIP_SOCKET      1
+#define TCPIP_BIND        2
+#define TCPIP_LISTEN      3
+#define TCPIP_ACCEPT      4
+#define TCPIP_CONNECT     5
+#define TCPIP_SEND        6
+#define TCPIP_RECV        7
+#define TCPIP_CLOSE       8
+#define TCPIP_SENDTO      9
+#define TCPIP_RECVFROM    10
+#define TCPIP_GETADDR     11
+#define TCPIP_GETMAC      12
+#define TCPIP_POLL        13
+#define TCPIP_SHUTDOWN    14
+#define TCPIP_GETSOCKNAME 15
+#define TCPIP_GETPEERNAME 16
+#define TCPIP_GETSTATE    17
+#define TCPIP_DUP_EVENT   18
+#define TCPIP_GETDNS      19
+#define TCPIP_SETOPT      20
+#define TCPIP_ADDREF      21
+
+#define TCPIP_READY_READ  (1U << 0)
+#define TCPIP_READY_WRITE (1U << 1)
+#define TCPIP_READY_HUP   (1U << 2)
+#define TCPIP_READY_ERR   (1U << 3)
+
+#define TCPIP_OPT_REUSEADDR 1U
+#define TCPIP_OPT_NODELAY   2U
+
+#define TCPIP_TCP_CLOSED       0
+#define TCPIP_TCP_LISTEN       1
+#define TCPIP_TCP_SYN_SENT     2
+#define TCPIP_TCP_SYN_RECEIVED 3
+#define TCPIP_TCP_ESTABLISHED  4
+#define TCPIP_TCP_FIN_WAIT_1   5
+#define TCPIP_TCP_FIN_WAIT_2   6
+#define TCPIP_TCP_CLOSING      7
+#define TCPIP_TCP_TIME_WAIT    8
+#define TCPIP_TCP_CLOSE_WAIT   9
+#define TCPIP_TCP_LAST_ACK     10
+
+typedef struct {
+    uint32_t src_ip;
+    uint16_t src_port;
+    uint16_t data_len;
+} NevaTcpipUdpHeaderV1;
+
+_Static_assert(sizeof(NevaTcpipUdpHeaderV1) == 8, "NevaTcpipUdpHeaderV1 layout changed");
 
 // Socket convenience wrappers (communicate with tcpipd via IPC)
 // The endpoint capability must be resolved through the public named catalog.

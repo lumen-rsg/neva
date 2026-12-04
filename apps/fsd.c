@@ -2289,11 +2289,15 @@ static NevaStatus serve_page_fault(FsdState* state,
         || call->payload_length != sizeof(NevaPagerFaultV1)) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    const NevaPagerFaultV1* fault =
-        (const NevaPagerFaultV1*)(uintptr_t)call->arg0;
-    FsdPagerBinding* binding = fault
-        ? pager_binding_find(state, fault->object_id) : NULL;
-    if (!fault || !binding || fault->magic != NEVA_PAGER_FAULT_MAGIC
+    if (!call->arg0) {
+        if (call->handle) (void)sys_handle_close(call->handle);
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    const NevaPagerFaultV1 fault_copy =
+        *(const NevaPagerFaultV1*)(uintptr_t)call->arg0;
+    const NevaPagerFaultV1* fault = &fault_copy;
+    FsdPagerBinding* binding = pager_binding_find(state, fault->object_id);
+    if (!binding || fault->magic != NEVA_PAGER_FAULT_MAGIC
         || fault->version != NEVA_PAGER_ABI_VERSION
         || fault->size != sizeof(*fault)
         || fault->request != call->method

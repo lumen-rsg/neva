@@ -402,7 +402,7 @@ unlock:
     PagerRequestSnapshot snapshot = { 0 };
     status = pager_request_begin(
         pager, object, page_index, pager_access, &snapshot);
-    if (status == NEVA_STATUS_BUSY) {
+    if (status == NEVA_STATUS_BUSY || status == NEVA_STATUS_ALREADY_EXISTS) {
         status = pager_retry_if_mapping_current(
             as, address, virtual_page, backing, object, page_index,
             access, status);

@@ -1,8 +1,8 @@
 [Unit]
 Name=shell.service
 Type=service
-Requires=auth.service,named.service,vfsd.service,ttyd.service
-After=auth.service,named.service,vfsd.service,ttyd.service
+Requires=auth.service,named.service,vfsd.service,tcpip.service,ttyd.service
+After=auth.service,named.service,vfsd.service,tcpip.service,ttyd.service
 
 [Service]
 Exec=sessiond
@@ -17,7 +17,7 @@ StartLimitBurst=5
 StableReadyMs=30000
 
 [Capabilities]
-Require=console=bootstrap.console|read+write+rpc+transfer,system=bootstrap.system|read+rpc+transfer,auth=auth.service|write+rpc,autologin=session.autologin|rpc+inspect+transfer|move,tty.control=tty.service|write+rpc+inspect+transfer
+Require=console=bootstrap.console|read+write+rpc+transfer,system=bootstrap.system|read+rpc+transfer,auth=auth.service|write+rpc,autologin=session.autologin|rpc+inspect+transfer|move,tty.control=tty.service|write+rpc+inspect+transfer,tcpip=tcpip.service|write+rpc+transfer
 Credential=factory=session.factory|rpc+admin|move
 
 [Filesystem]

@@ -196,6 +196,18 @@ static void rollback_preparing(PagerObject* pager,
     release_request(request);
 }
 
+static int object_page_is_resident_locked(const VmObject* object,
+                                          uint64_t page_index) {
+    for (const VmObjectResidentPage* page = object->resident;
+         page; page = page->next) {
+        if (page->object_generation == object->generation
+            && page->page_index == page_index) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 NevaStatus pager_request_begin(PagerObject* pager, VmObject* object,
                                uint64_t page_index, PagerAccess access,
                                PagerRequestSnapshot* snapshot) {
@@ -233,6 +245,8 @@ NevaStatus pager_request_begin(PagerObject* pager, VmObject* object,
     } else if (object->pager_generation != pager->generation
                || page_index >= object->size_bytes / USER_PAGE_SIZE) {
         status = NEVA_STATUS_STALE;
+    } else if (object_page_is_resident_locked(object, page_index)) {
+        status = NEVA_STATUS_ALREADY_EXISTS;
     }
     PagerRequestRecord* existing = status == NEVA_STATUS_OK
         ? find_key_locked(pager, object->object_id, object->generation,

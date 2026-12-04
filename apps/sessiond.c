@@ -131,9 +131,11 @@ static int append_binding(uint8_t* blob, uint16_t index, uint32_t source,
 static int64_t spawn_shell(uint32_t factory, uint32_t executable,
                            uint32_t domain, uint32_t console,
                            uint32_t system, uint32_t root,
-                           uint32_t catalog, uint32_t tty, uint32_t ready) {
+                           uint32_t catalog, uint32_t tty, uint32_t ready,
+                           uint32_t tcpip) {
     uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES] = { 0 };
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
+    uint16_t count = tcpip ? 8 : 7;
     *spec = (NevaSpawnSpecV1){
         .magic = NEVA_SPAWN_SPEC_MAGIC,
         .version = NEVA_SERVICE_ABI_VERSION,
@@ -142,7 +144,7 @@ static int64_t spawn_shell(uint32_t factory, uint32_t executable,
         .domain_handle = domain,
         .arguments_offset = sizeof(*spec),
         .bindings_offset = sizeof(*spec),
-        .binding_count = 7,
+        .binding_count = count,
         .flags = NEVA_SPAWN_FLAG_START_SUSPENDED,
         .unit_id = 1,
         .instance_generation = 1,
@@ -174,7 +176,10 @@ static int64_t spawn_shell(uint32_t factory, uint32_t executable,
                               | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER,
                           "tty", &cursor) < 0
         || append_binding(blob, 6, ready, HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC,
-                          "boot.ready", &cursor) < 0) {
+                          "boot.ready", &cursor) < 0
+        || (tcpip && append_binding(blob, 7, tcpip,
+                                    HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
+                                    "tcpip", &cursor) < 0)) {
         return NEVA_STATUS_BAD_STATE;
     }
     spec->names_length = cursor - spec->names_offset;
@@ -710,6 +715,7 @@ void main(void) {
         "job.control", NEVA_OBJECT_TYPE_JOB_CONTROL);
     uint32_t tty_control = startup_handle(
         "tty.control", NEVA_OBJECT_TYPE_TTY_CONTROLLER);
+    uint32_t tcpip = startup_handle("tcpip", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
     NevaStartupHandleV1 forbidden;
     NevaDomainLimitsV1 limits = session_limits(0);
     if (!factory || !executable || !console || !system || !root || !auth || !ready
@@ -773,7 +779,8 @@ void main(void) {
     }
     uint32_t empty_event = (uint32_t)empty_result;
     int64_t process_result = spawn_shell(
-        factory, executable, domain, console, system, root, catalog, client_tty.handle, ready);
+        factory, executable, domain, console, system, root, catalog,
+        client_tty.handle, ready, tcpip);
     (void)sys_handle_close(client_tty.handle);
     if (process_result <= 0 || process_result > UINT32_MAX) {
         neva_println("B8_SESSION_MANAGER: FAIL shell spawn");

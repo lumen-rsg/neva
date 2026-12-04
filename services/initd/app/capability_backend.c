@@ -476,6 +476,15 @@ static int provider_handle(InitCapabilityBackend* context,
             }
         }
     } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "tcpip.service")) {
+        *handle = NEVA_INVALID_HANDLE;
+        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
+            if (unit_executable_is(manifest, unit, "tcpipd")) {
+                *handle = context->activation_remote[unit];
+                break;
+            }
+        }
+    } else if (init_manifest_string_equals(
                    manifest, capability->provider, "blockd.volume")) {
         *handle = NEVA_INVALID_HANDLE;
         for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {

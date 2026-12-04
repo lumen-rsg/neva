@@ -1288,6 +1288,14 @@ int main(void) {
                      && pager->requests == NULL && scheduler_pins == 0,
                      "successful supply publishes cache owner and wakes cleanly");
     if (cached_physical != 0) (void)pmm_frame_release(cached_physical);
+    PagerRequestSnapshot resident_duplicate = { 0 };
+    failed += expect(pager_request_begin(
+                         pager, object, 1, PAGER_ACCESS_READ,
+                         &resident_duplicate) == NEVA_STATUS_ALREADY_EXISTS
+                     && resident_duplicate.request == NULL
+                     && pager->requests == NULL
+                     && pager->in_flight_requests == 0,
+                     "pager_request_begin rejects pages already resident in the VMO");
     uint64_t evicted_pages = 0;
     failed += expect(vm_object_invalidate_clean(
                          object, USER_PAGE_SIZE, USER_PAGE_SIZE,
