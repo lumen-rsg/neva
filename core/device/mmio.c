@@ -1,0 +1,150 @@
+#include "device_internal.h"
+#include "arch_mmio.h"
+#include "mmu.h"
+#include "user_access.h"
+
+void device_mmio_destroy(NevaObject* object) {
+    NevaMmioObject* region = (NevaMmioObject*)object;
+    object_release(&region->device->base);
+    kfree(region);
+}
+
+static uint64_t mmio_rpc_query(const NevaMmioObject* region,
+                               const NevaMessage* message) {
+    NevaMmioInfoV1 info = {
+        .magic = NEVA_MMIO_INFO_MAGIC,
+        .version = NEVA_DEVICE_ABI_VERSION,
+        .size = sizeof(info),
+        .resource_id = region->resource_id,
+        .byte_length = region->byte_length,
+        .page_offset = region->page_offset,
+        .flags = region->flags,
+        .mapping_generation = region->mapping_generation,
+    };
+    return device_copy_result(message, &info, sizeof(info));
+}
+
+static uint64_t mmio_rpc_map(NevaObject* object, const NevaMmioObject* region,
+                             const NevaMessage* message) {
+    NevaMmioMapV1 request;
+    NevaStatus status = device_copy_request(message, &request, sizeof(request));
+    if (status != NEVA_STATUS_OK) return status;
+    if (request.magic != NEVA_MMIO_MAP_MAGIC
+        || request.version != NEVA_DEVICE_ABI_VERSION
+        || request.size != sizeof(request) || request.reserved != 0
+        || request.offset != 0 || request.length != region->byte_length
+        || request.flags == 0
+        || (request.flags & ~region->flags) != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (device_reserve_mapping_slot(message->caller) < 0) {
+        return NEVA_STATUS_LIMIT_REACHED;
+    }
+    // Supervisor-only leaf: EL0 accesses trap and are confined to the
+    // exact sub-page resource by device_resource_handle_mmio_fault().
+    uintptr_t mapped = device_map_resource(
+        message->caller, object, region->resource_id,
+        region->physical_base & ~(uintptr_t)(PAGE_SIZE - 1), 1,
+        PTE_DEVICE | PTE_NG | PTE_BACKING_DEVICE,
+        (request.flags & NEVA_MMIO_FLAG_WRITE)
+            ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ);
+    return mapped ? mapped + region->page_offset
+                  : (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+}
+
+static uint64_t mmio_rpc_unmap(NevaObject* object, NevaMmioObject* region,
+                               const NevaMessage* message) {
+    NevaResourceGenerationV1 request;
+    NevaStatus status = device_copy_request(message, &request, sizeof(request));
+    if (status != NEVA_STATUS_OK) return status;
+    if (request.magic != NEVA_RESOURCE_GENERATION_MAGIC
+        || request.version != NEVA_DEVICE_ABI_VERSION
+        || request.size != sizeof(request) || request.flags != 0
+        || request.reserved[0] != 0 || request.reserved[1] != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (request.expected_generation != region->mapping_generation) {
+        return NEVA_STATUS_STALE;
+    }
+    status = device_unmap_resource(message->caller, object);
+    if (status == NEVA_STATUS_OK) region->mapping_generation++;
+    return status;
+}
+
+static uint64_t mmio_rpc(NevaObject* object, const NevaMessage* message) {
+    NevaMmioObject* region = (NevaMmioObject*)object;
+    if (!message || !message->caller) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (!device_generation_current(region->device,
+                                   region->reset_generation)) {
+        return NEVA_STATUS_STALE;
+    }
+    switch (message->method) {
+    case MMIO_RPC_QUERY:
+        return mmio_rpc_query(region, message);
+    case MMIO_RPC_MAP:
+        return mmio_rpc_map(object, region, message);
+    case MMIO_RPC_UNMAP:
+        return mmio_rpc_unmap(object, region, message);
+    default:
+        return NEVA_STATUS_NOT_SUPPORTED;
+    }
+}
+
+const INevaObjectVTable g_device_mmio_vtable = {
+    .destroy = device_mmio_destroy,
+    .get_type = NULL,
+    .rpc = mmio_rpc,
+};
+
+int device_resource_handle_mmio_fault(NevaThread* thread, TrapFrame* frame,
+                                      uintptr_t fault_address, uint64_t esr) {
+    if (!thread || !thread->address_space || !frame) return 0;
+    const VmArea* area = vm_area_find(
+        &thread->address_space->vm.areas, fault_address);
+    if (!area || area->kind != VM_AREA_DEVICE || !area->object) return 0;
+    NevaObject* object = (NevaObject*)area->object;
+    if (object->type != NEVA_OBJECT_MMIO_REGION) return 0;
+    NevaMmioObject* region = (NevaMmioObject*)object;
+    if (!device_generation_current(region->device, region->reset_generation)
+        || !region->device->access) {
+        return 0;
+    }
+    uintptr_t resource_start = area->start + region->page_offset;
+    if (fault_address < resource_start
+        || fault_address >= resource_start + region->byte_length) {
+        return 0;
+    }
+    uint32_t instruction = 0;
+    if (copy_from_user(thread->address_space, &instruction,
+                       (uintptr_t)frame->elr_el1, sizeof(instruction)) < 0) {
+        return 0;
+    }
+
+    ArchMmioFaultAccess access;
+    if (arch_mmio_decode_access(frame, instruction, esr, &access) < 0) {
+        return 0;
+    }
+    if (access.effective_address != fault_address
+        || access.effective_address > resource_start + region->byte_length - 4U) {
+        return 0;
+    }
+
+    uint32_t offset = (uint32_t)(access.effective_address - resource_start);
+    if (access.is_write) {
+        if ((region->flags & NEVA_MMIO_FLAG_WRITE) == 0) return 0;
+        uint32_t value = arch_mmio_read_reg(frame, access.target_register);
+        if (region->device->access(region->device->transport_context, offset, 1, &value) < 0) {
+            return 0;
+        }
+        arch_mmio_complete_write(frame, access.instruction_size);
+        return 1;
+    }
+
+    if ((region->flags & NEVA_MMIO_FLAG_READ) == 0) return 0;
+    uint32_t value = 0;
+    if (region->device->access(region->device->transport_context, offset, 0, &value) < 0) {
+        return 0;
+    }
+    arch_mmio_complete_read(frame, access.target_register, value, access.instruction_size);
+    return 1;
+}

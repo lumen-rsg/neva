@@ -1,0 +1,270 @@
+#include "device_internal.h"
+#include "arch_cpu.h"
+#include "handle.h"
+#include "mmu.h"
+#include "physical_access.h"
+#include "pmm.h"
+#include "vm_failure.h"
+
+void device_dma_domain_destroy(NevaObject* object) {
+    NevaDmaDomainObject* domain = (NevaDmaDomainObject*)object;
+    object_release(&domain->device->base);
+    kfree(domain);
+}
+
+static void dma_buffer_destroy(NevaObject* object) {
+    NevaDmaBufferObject* buffer = (NevaDmaBufferObject*)object;
+    NevaDmaDomainObject* domain = buffer->domain;
+    uint64_t irq_state = spinlock_acquire_irqsave(&domain->lock);
+    if (domain->buffer_count > 0) domain->buffer_count--;
+    if (buffer->allocated_bytes <= domain->charged_bytes) {
+        domain->charged_bytes -= buffer->allocated_bytes;
+    }
+    spinlock_release(&domain->lock);
+    spinlock_irq_restore(irq_state);
+    pmm_free_pages(buffer->physical_base, buffer->allocation_order);
+    object_release(&domain->base);
+    kfree(buffer);
+}
+
+static uint64_t dma_buffer_rpc_query(const NevaDmaBufferObject* buffer,
+                                     const NevaMessage* message) {
+    NevaDmaBufferInfoV1 info = {
+        .magic = NEVA_DMA_BUFFER_MAGIC,
+        .version = NEVA_DEVICE_ABI_VERSION,
+        .size = sizeof(info),
+        .buffer_id = buffer->buffer_id,
+        .byte_length = buffer->byte_length,
+        .device_address = buffer->physical_base,
+        .flags = buffer->flags,
+        .sync_generation = buffer->sync_generation,
+    };
+    return device_copy_result(message, &info, sizeof(info));
+}
+
+static uint64_t dma_buffer_rpc_map_cpu(NevaObject* object,
+                                       const NevaDmaBufferObject* buffer,
+                                       const NevaMessage* message) {
+    if (message->arg0 != 0 || message->arg1 != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint32_t page_count = (uint32_t)(buffer->allocated_bytes / PAGE_SIZE);
+    uint64_t flags = PTE_VALID | PTE_AF | PTE_NG | PTE_USER
+        | PTE_INNER_SH | PTE_ATTR_NORMAL_NC | PTE_PXN | PTE_UXN
+        | PTE_BACKING_DEVICE;
+    if ((buffer->flags & NEVA_DMA_FLAG_CPU_WRITE) == 0) flags |= PTE_RO;
+    uintptr_t mapped = device_map_resource(
+        message->caller, object, buffer->buffer_id,
+        buffer->physical_base, page_count, flags,
+        (buffer->flags & NEVA_DMA_FLAG_CPU_WRITE)
+            ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ);
+    return mapped ? mapped : (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+}
+
+static uint64_t dma_buffer_rpc_unmap_cpu(NevaObject* object,
+                                         const NevaDmaBufferObject* buffer,
+                                         const NevaMessage* message) {
+    NevaResourceGenerationV1 request;
+    NevaStatus status = device_copy_request(message, &request, sizeof(request));
+    if (status != NEVA_STATUS_OK) return status;
+    if (request.magic != NEVA_RESOURCE_GENERATION_MAGIC
+        || request.version != NEVA_DEVICE_ABI_VERSION
+        || request.size != sizeof(request) || request.flags != 0
+        || request.reserved[0] != 0 || request.reserved[1] != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (request.expected_generation != buffer->sync_generation) {
+        return NEVA_STATUS_STALE;
+    }
+    return device_unmap_resource(message->caller, object);
+}
+
+static uint64_t dma_buffer_rpc_sync(NevaDmaBufferObject* buffer,
+                                    const NevaMessage* message) {
+    NevaDmaSyncV1 request;
+    NevaStatus status = device_copy_request(message, &request, sizeof(request));
+    if (status != NEVA_STATUS_OK) return status;
+    if (request.magic != NEVA_DMA_SYNC_MAGIC
+        || request.version != NEVA_DEVICE_ABI_VERSION
+        || request.size != sizeof(request)
+        || request.expected_generation != buffer->sync_generation
+        || request.flags != 0 || request.offset > buffer->byte_length
+        || request.length > buffer->byte_length - request.offset) {
+        return request.expected_generation != buffer->sync_generation
+            ? NEVA_STATUS_STALE : NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    arch_memory_barrier_system();
+    buffer->sync_generation++;
+    return NEVA_STATUS_OK;
+}
+
+static uint64_t dma_buffer_rpc(NevaObject* object,
+                               const NevaMessage* message) {
+    NevaDmaBufferObject* buffer = (NevaDmaBufferObject*)object;
+    if (!message || !message->caller) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (!device_generation_current(buffer->domain->device,
+                                   buffer->domain->reset_generation)) {
+        return NEVA_STATUS_STALE;
+    }
+    switch (message->method) {
+    case DMA_BUFFER_RPC_QUERY:
+        return dma_buffer_rpc_query(buffer, message);
+    case DMA_BUFFER_RPC_MAP_CPU:
+        return dma_buffer_rpc_map_cpu(object, buffer, message);
+    case DMA_BUFFER_RPC_UNMAP_CPU:
+        return dma_buffer_rpc_unmap_cpu(object, buffer, message);
+    case DMA_BUFFER_RPC_SYNC_FOR_DEVICE:
+    case DMA_BUFFER_RPC_SYNC_FOR_CPU:
+        return dma_buffer_rpc_sync(buffer, message);
+    default:
+        return NEVA_STATUS_NOT_SUPPORTED;
+    }
+}
+
+static const INevaObjectVTable dma_buffer_vtable = {
+    .destroy = dma_buffer_destroy,
+    .get_type = NULL,
+    .rpc = dma_buffer_rpc,
+};
+
+static uint64_t dma_domain_rpc_query(NevaDmaDomainObject* domain,
+                                     const NevaMessage* message) {
+    NevaDmaDomainInfoV1 info;
+    uint64_t irq_state = spinlock_acquire_irqsave(&domain->lock);
+    info = (NevaDmaDomainInfoV1){
+        .magic = NEVA_DMA_DOMAIN_MAGIC,
+        .version = NEVA_DEVICE_ABI_VERSION,
+        .size = sizeof(info),
+        .domain_id = domain->domain_id,
+        .mode = NEVA_DMA_BOUNCE,
+        .flags = NEVA_DMA_FLAGS_MASK,
+        .buffer_count = domain->buffer_count,
+        .maximum_buffers = domain->maximum_buffers,
+        .charged_bytes = domain->charged_bytes,
+        .maximum_bytes = domain->maximum_bytes,
+    };
+    spinlock_release(&domain->lock);
+    spinlock_irq_restore(irq_state);
+    return device_copy_result(message, &info, sizeof(info));
+}
+
+static NevaStatus dma_validate_allocate_request(const NevaDmaAllocateV1* req,
+                                                int* order_out) {
+    if (req->magic != NEVA_DMA_ALLOC_MAGIC
+        || req->version != NEVA_DEVICE_ABI_VERSION
+        || req->size != sizeof(*req) || req->reserved != 0
+        || req->byte_length == 0
+        || req->byte_length > NEVA_DMA_BUFFER_MAX_BYTES
+        || req->alignment == 0
+        || (req->alignment & (req->alignment - 1U)) != 0
+        || req->alignment > req->byte_length
+        || req->flags == 0
+        || (req->flags & ~NEVA_DMA_FLAGS_MASK) != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint64_t pages = (req->byte_length + PAGE_SIZE - 1U) / PAGE_SIZE;
+    int order = 0;
+    while ((1ULL << order) < pages) order++;
+    if (order > BUDDY_MAX_ORDER) return NEVA_STATUS_LIMIT_REACHED;
+    *order_out = order;
+    return NEVA_STATUS_OK;
+}
+
+static NevaDmaBufferObject* dma_buffer_create(NevaDmaDomainObject* domain,
+                                              const NevaDmaAllocateV1* request,
+                                              int order, uint64_t allocated_bytes) {
+    uintptr_t physical = pmm_alloc_pages(order);
+    NevaDmaBufferObject* buffer = physical
+        && !vm_failure_test_should_fail(VM_FAILURE_RESOURCE)
+        ? (NevaDmaBufferObject*)kmalloc(sizeof(*buffer)) : NULL;
+    if (!physical || !buffer) {
+        if (physical) pmm_free_pages(physical, order);
+        return NULL;
+    }
+    for (uint64_t i = 0; i < allocated_bytes; i++) {
+        ((uint8_t*)physical_to_kernel(physical))[i] = 0;
+    }
+    object_init_typed(&buffer->base, &dma_buffer_vtable,
+                      NEVA_OBJECT_DMA_BUFFER);
+    buffer->domain = (NevaDmaDomainObject*)object_acquire(&domain->base);
+    buffer->physical_base = physical;
+    buffer->buffer_id = device_allocate_identity(&g_device_next_buffer_id);
+    buffer->byte_length = request->byte_length;
+    buffer->allocated_bytes = allocated_bytes;
+    buffer->flags = request->flags;
+    buffer->sync_generation = 1;
+    buffer->allocation_order = order;
+    return buffer;
+}
+
+static uint64_t dma_domain_rpc_allocate(NevaDmaDomainObject* domain,
+                                        const NevaMessage* message) {
+    NevaDmaAllocateV1 request;
+    NevaStatus status = device_copy_request(message, &request, sizeof(request));
+    if (status != NEVA_STATUS_OK) return status;
+    int order = 0;
+    status = dma_validate_allocate_request(&request, &order);
+    if (status != NEVA_STATUS_OK) return status;
+
+    uint64_t allocated_bytes = (1ULL << order) * PAGE_SIZE;
+    uint64_t irq_state = spinlock_acquire_irqsave(&domain->lock);
+    if (domain->reset_generation != domain->device->reset_generation) {
+        status = NEVA_STATUS_STALE;
+    } else if (domain->buffer_count >= domain->maximum_buffers
+               || allocated_bytes > domain->maximum_bytes
+                                      - domain->charged_bytes) {
+        status = NEVA_STATUS_LIMIT_REACHED;
+    } else {
+        domain->buffer_count++;
+        domain->charged_bytes += allocated_bytes;
+        status = NEVA_STATUS_OK;
+    }
+    spinlock_release(&domain->lock);
+    spinlock_irq_restore(irq_state);
+    if (status != NEVA_STATUS_OK) return status;
+
+    NevaDmaBufferObject* buffer = dma_buffer_create(
+        domain, &request, order, allocated_bytes);
+    if (!buffer) {
+        irq_state = spinlock_acquire_irqsave(&domain->lock);
+        domain->buffer_count--;
+        domain->charged_bytes -= allocated_bytes;
+        spinlock_release(&domain->lock);
+        spinlock_irq_restore(irq_state);
+        return NEVA_STATUS_NO_MEMORY;
+    }
+    neva_handle_t handle = vm_failure_test_should_fail(VM_FAILURE_RESOURCE)
+        ? NEVA_INVALID_HANDLE : process_handle_register(
+              message->caller, &buffer->base,
+              HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+                  | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER);
+    if (!handle) {
+        dma_buffer_destroy(&buffer->base);
+        return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+    }
+    return handle;
+}
+
+static uint64_t dma_domain_rpc(NevaObject* object,
+                               const NevaMessage* message) {
+    NevaDmaDomainObject* domain = (NevaDmaDomainObject*)object;
+    if (!message || !message->caller) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (!device_generation_current(domain->device,
+                                   domain->reset_generation)) {
+        return NEVA_STATUS_STALE;
+    }
+    switch (message->method) {
+    case DMA_DOMAIN_RPC_QUERY:
+        return dma_domain_rpc_query(domain, message);
+    case DMA_DOMAIN_RPC_ALLOCATE:
+        return dma_domain_rpc_allocate(domain, message);
+    default:
+        return NEVA_STATUS_NOT_SUPPORTED;
+    }
+}
+
+const INevaObjectVTable g_device_dma_domain_vtable = {
+    .destroy = device_dma_domain_destroy,
+    .get_type = NULL,
+    .rpc = dma_domain_rpc,
+};

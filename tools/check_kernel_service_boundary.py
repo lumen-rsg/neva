@@ -44,7 +44,7 @@ FORBIDDEN_SYMBOLS = {
 }
 
 REQUIRED_SYMBOLS = {
-    "device_resource_init",
+    "device_resource_register",
     "service_bootstrap_catalog_lookup",
     "service_bootstrap_catalog_publish",
     "service_runtime_init",

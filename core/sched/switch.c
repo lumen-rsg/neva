@@ -1,0 +1,240 @@
+#include "sched_internal.h"
+#include "arch_cpu.h"
+#include "cpulocal.h"
+#include "debug.h"
+#include "ipc_buffer.h"
+#include "mmu.h"
+
+extern void scheduler_idle(void);
+[[noreturn]] extern void scheduler_enter_idle_stack(uint64_t sp);
+[[noreturn]] extern void restore_context_and_eret(uint64_t sp);
+
+static void switch_ttbr0(AddressSpace* as) {
+    mmu_activate_address_space(as);
+}
+
+// This is called by the Trap Handler and IRQ Handler!
+uint64_t scheduler_switch(uint64_t current_sp) {
+    sched_reap_deferred();
+    uint64_t ipc_flags = ipc_rendezvous_lock();
+    (void)spinlock_acquire_irqsave(&g_sched_lock);
+
+    if (g_sched_thread_count == 0) {
+        spinlock_release(&g_sched_lock);
+        ipc_rendezvous_unlock(ipc_flags);
+        return current_sp;
+    }
+
+    CpuLocal* cl = cpulocal_get();
+
+    NevaThread* previous = cl->current_thread;
+    PagerRequestWaiter* pager_waiter = NULL;
+    // Save the current stack pointer into the suspended thread.
+    if (previous) {
+        previous->kernel_sp = current_sp;
+        // Protect every outgoing kernel stack, not only dead ones. The old CPU
+        // remains on this stack until the assembly trap epilogue installs the
+        // selected thread's SP.
+        cl->retired_thread = previous;
+        // Only demote to READY if still RUNNING (not killed during this quantum)
+        if (previous->state == THREAD_RUNNING) {
+            previous->state = THREAD_READY;
+            previous->running_cpu = THREAD_CPU_NONE;
+        } else if (previous->state == THREAD_STOPPED) {
+            previous->running_cpu = THREAD_CPU_NONE;
+        } else if (previous->state == THREAD_DYING) {
+            pager_waiter = sched_stop_thread_locked(previous, previous->exit_code);
+        } else {
+            previous->running_cpu = THREAD_CPU_NONE;
+        }
+
+        fp_context_save(&previous->fp_state);
+    }
+
+    // Find the highest-priority alive thread (round-robin)
+    // Start from after current thread if possible, otherwise from 0
+    int start = 0;
+    if (previous) {
+        // Find current thread's index for round-robin
+        for (int i = 0; i < g_sched_thread_count; i++) {
+            if (g_sched_threads[i] == previous) {
+                start = (i + 1) % g_sched_thread_count;
+                break;
+            }
+        }
+    }
+
+    int next = sched_find_next_alive_locked(start);
+    if (next == -1) {
+        uint64_t idle_sp = cl->idle_sp;
+        cl->current_thread = NULL;
+        switch_ttbr0(NULL);
+        spinlock_release(&g_sched_lock);
+        ipc_rendezvous_release();
+        sched_finish_pager_wait_cancel(pager_waiter);
+        // Keep IRQs masked until scheduler_enter_idle_stack installs the
+        // durable per-CPU idle stack.
+        scheduler_enter_idle_stack(idle_sp);
+    }
+
+    cl->current_thread = g_sched_threads[next];
+    cl->current_thread->state = THREAD_RUNNING;
+    cl->current_thread->running_cpu = cl->cpu_id;
+
+    // Switch TTBR0 if the new thread has its own address space
+    switch_ttbr0(cl->current_thread->address_space);
+
+    fp_context_restore(&cl->current_thread->fp_state);
+
+    spinlock_release(&g_sched_lock);
+    ipc_rendezvous_release();
+    sched_finish_pager_wait_cancel(pager_waiter);
+    // Keep IRQs masked until the assembly epilogue installs the selected
+    // kernel stack and eret restores that thread's saved PSTATE.
+
+    // Return the new stack pointer
+    return cl->current_thread->kernel_sp;
+}
+
+[[noreturn]] void scheduler_kill_current(int exit_code) {
+    (void)ipc_rendezvous_lock();
+    (void)spinlock_acquire_irqsave(&g_sched_lock);
+    CpuLocal* cl = cpulocal_get();
+    NevaThread* dead = cl->current_thread;
+    PagerRequestWaiter* pager_waiter = NULL;
+    int start = 0;
+    if (dead) {
+        dead->exit_code = exit_code;
+        for (int i = 0; i < g_sched_thread_count; i++) {
+            if (g_sched_threads[i] == dead) {
+                start = (i + 1) % g_sched_thread_count;
+                break;
+            }
+        }
+        pager_waiter = sched_stop_thread_locked(dead, exit_code);
+        // The reaper must not release this stack until the CPU has resumed on
+        // a different thread or its durable idle stack.
+        cl->retired_thread = dead;
+    }
+
+    int next = sched_find_next_alive_locked(start);
+    uint64_t target_sp = 0;
+    uint64_t idle_sp = cl->idle_sp;
+    if (next >= 0) {
+        cl->current_thread = g_sched_threads[next];
+        cl->current_thread->state = THREAD_RUNNING;
+        cl->current_thread->running_cpu = cl->cpu_id;
+        switch_ttbr0(cl->current_thread->address_space);
+        fp_context_restore(&cl->current_thread->fp_state);
+        target_sp = cl->current_thread->kernel_sp;
+    } else {
+        cl->current_thread = NULL;
+        switch_ttbr0(NULL);
+    }
+    spinlock_release(&g_sched_lock);
+    ipc_rendezvous_release();
+    sched_finish_pager_wait_cancel(pager_waiter);
+    // Keep IRQs masked across both stack handoff paths. eret restores the
+    // selected thread's PSTATE; the idle trampoline unmasks after switching
+    // to the durable per-CPU stack.
+
+    if (target_sp != 0) {
+        restore_context_and_eret(target_sp);
+    }
+    scheduler_enter_idle_stack(idle_sp);
+}
+
+void scheduler_start(void) {
+    spinlock_init(&g_sched_lock);
+    g_scheduler_active = 1;
+    arch_cpu_send_event();
+
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+
+    if (g_sched_thread_count > 0) {
+        // Start the highest-priority thread (not just index 0)
+        int idx = sched_find_next_alive_locked(0);
+        if (idx == -1) {
+            spinlock_release(&g_sched_lock);
+            spinlock_irq_restore(flags);
+            LOG_ERROR0("PANIC: No alive threads to start.\n");
+            while (1) arch_cpu_wait_event();
+        }
+
+        CpuLocal* cl = cpulocal_get();
+
+        // Save the idle stack pointer so scheduler_switch() can return here
+        // when all threads are blocked/dead (mirrors scheduler_idle()).
+        cl->idle_sp = arch_read_stack_pointer();
+
+        cl->current_thread = g_sched_threads[idx];
+        cl->current_thread->state = THREAD_RUNNING;
+        cl->current_thread->running_cpu = cl->cpu_id;
+
+        // Switch TTBR0 if the first thread has its own address space
+        switch_ttbr0(cl->current_thread->address_space);
+        fp_context_restore(&cl->current_thread->fp_state);
+
+        spinlock_release(&g_sched_lock);
+        // NOTE: do NOT restore IRQs here. Keep DAIF.I set so the timer
+        // can't preempt us between this point and the eret. The eret to
+        // EL0 with SPSR=0x340 will unmask IRQs at EL0.
+
+        // Kick off the very first thread by forging a return from trap!
+        restore_context_and_eret(cl->current_thread->kernel_sp);
+    }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+    while(1);
+}
+
+// Idle loop entry point for secondary CPUs.
+// Waits for a runnable thread, then context-switches into it.
+void scheduler_idle(void) {
+    CpuLocal* cl = cpulocal_get();
+
+    // Wait until the primary CPU has started the scheduler
+    while (!g_scheduler_active) {
+        arch_cpu_wait_event();
+    }
+
+    // Keep one stable resume point per CPU. scheduler_enter_idle_stack()
+    // re-enters this function, so replacing idle_sp on every entry would walk
+    // the boot stack downward until timer IRQ frames corrupt adjacent memory.
+    if (cl->idle_sp == 0) {
+        cl->idle_sp = arch_read_stack_pointer();
+    }
+
+    while (1) {
+        sched_reap_deferred();
+        // Check if there's a runnable thread
+        uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+        if (g_sched_thread_count > 0) {
+            int next = sched_find_next_alive_locked(0);
+            if (next != -1) {
+                cl->current_thread = g_sched_threads[next];
+                cl->current_thread->state = THREAD_RUNNING;
+                cl->current_thread->running_cpu = cl->cpu_id;
+
+                switch_ttbr0(cl->current_thread->address_space);
+                fp_context_restore(&cl->current_thread->fp_state);
+                uint64_t target_sp = cl->current_thread->kernel_sp;
+                spinlock_release(&g_sched_lock);
+
+                // Jump into the thread (doesn't return while thread runs;
+                // scheduler_switch re-enters us on the stable idle stack).
+                // Keep IRQs masked until eret restores the thread's PSTATE.
+                restore_context_and_eret(target_sp);
+            }
+        }
+        spinlock_release(&g_sched_lock);
+        spinlock_irq_restore(flags);
+
+        // Lock release sends SEV, including to this CPU. WFE here therefore
+        // consumes our own event and turns idle CPUs into scheduler-lock
+        // spinners. Every online scheduler CPU has a periodic 1 ms timer;
+        // WFI ignores lock events and bounds discovery of newly runnable work
+        // by the next tick, including work published just before this wait.
+        arch_cpu_wait_interrupt();
+    }
+}

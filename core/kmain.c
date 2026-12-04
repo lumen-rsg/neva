@@ -1002,11 +1002,9 @@ void kmain(uintptr_t dtb_base) {
     // Normal boot delegates block transports to blockd; EL1 does not claim
     // queues or parse disk filesystems.
     if (!NEVA_KERNEL_PROBE) {
-        if (kernel_platform()->rk3588) {
-            if (device_resource_init_platform(kernel_platform_device()) < 0)
-                panic_now("platform-device-reset");
-        }
-        else device_resource_init(has_dtb == 0 ? &hw : NULL);
+        device_resource_init_empty();
+        if (platform_devices_discover(has_dtb == 0 ? &hw : NULL) < 0)
+            panic_now("platform-device-reset");
     }
 
     // 2c. Initialize interrupt controller
@@ -1060,7 +1058,7 @@ void kmain(uintptr_t dtb_base) {
     service_runtime_init();
 #if NEVA_USB_SERVICE
     usb_service_init(kernel_usb_transport());
-    if (device_resource_add_usb() < 0) panic_now("usb-device-publication");
+    if (platform_devices_register_usb() < 0) panic_now("usb-device-publication");
     usb_service_start_worker(g_console, (PsciConduit)hw.psci_conduit);
 #endif
 #ifdef NEVA_B2_RECOVERY_TEST

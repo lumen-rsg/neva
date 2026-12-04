@@ -1,0 +1,63 @@
+#ifndef NEVA_CORE_SCHED_INTERNAL_H
+#define NEVA_CORE_SCHED_INTERNAL_H
+
+#include "thread.h"
+#include "spinlock.h"
+#include "pager_request.h"
+#include <stdint.h>
+
+#define SCHED_MAX_THREADS NEVA_MAX_THREADS
+
+typedef struct {
+    NevaThread* parent;
+    NevaThread* child;
+} DeferredWaitCompletion;
+
+extern NevaThread* g_sched_threads[SCHED_MAX_THREADS];
+extern int g_sched_thread_count;
+extern SpinLock g_sched_lock;
+extern volatile int g_scheduler_active;
+extern uint64_t g_sched_next_wait_sequence;
+extern NevaThread* g_sched_deadline_head;
+extern NevaThread* g_sched_deadline_tail;
+
+extern void kfree(void* ptr);
+extern void kfree_thread_owned(NevaThread* owner);
+
+// registry.c
+void sched_make_runnable_locked(NevaThread* thread);
+void sched_mark_blocked_locked(NevaThread* thread);
+int sched_find_next_alive_locked(int start);
+int sched_thread_handed_off_locked(const NevaThread* thread);
+uint32_t sched_thread_owner_cpu_locked(const NevaThread* thread);
+NevaThread* sched_parent_thread_locked(const NevaThread* child);
+int sched_parent_alive_locked(const NevaThread* thread);
+
+// wait.c
+void sched_wait_reset_locked(NevaThread* thread);
+void sched_deadline_enqueue_locked(NevaThread* thread);
+void sched_deadline_unlink_locked(NevaThread* thread);
+PagerRequestWaiter* sched_wait_cancel_locked(NevaThread* thread,
+                                             NevaStatus status,
+                                             int make_runnable);
+void sched_finish_pager_wait_cancel(PagerRequestWaiter* waiter);
+
+// signal.c
+int sched_deliverable_signal_locked(const NevaThread* thread);
+void sched_notify_sigchld_locked(NevaThread* child);
+NevaStatus sched_apply_job_signal_locked(NevaThread* thread, int signal_number,
+                                         int capacity_checked, int* changed_out);
+
+// child_wait.c
+void sched_complete_parent_wait_locked(NevaThread* child,
+                                       DeferredWaitCompletion* completion);
+void sched_complete_parent_nonterminal_wait_locked(NevaThread* child);
+int sched_transition_report_capacity_locked(const NevaThread* thread);
+void sched_enqueue_transition_report_locked(NevaThread* thread, uint32_t kind,
+                                            int32_t status, uint64_t sequence);
+
+// reap.c
+PagerRequestWaiter* sched_stop_thread_locked(NevaThread* thread, int exit_code);
+void sched_reap_deferred(void);
+
+#endif

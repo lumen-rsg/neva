@@ -112,7 +112,12 @@ kernel_sources = files(
     'core/boot_bundle.c',
     'services/initd/src/manifest.c',
     'core/filesystem_service_format.c',
-    'core/device_resource.c',
+    'core/device/mapping.c',
+    'core/device/irq.c',
+    'core/device/mmio.c',
+    'core/device/dma.c',
+    'core/device/device.c',
+    'core/device/catalog.c',
     'core/service_format.c',
     'core/service/service_runtime.c',
     'core/service/port.c',
@@ -166,7 +171,16 @@ kernel_sources = files(
     'adapters/arm64_pl011_uart.c',
     'adapters/arm64_fault_access.c',
     'adapters/arm64_fp_context.c',
-    'core/scheduler.c',
+    'adapters/arch/arm64/cpu.c',
+    'adapters/arch/arm64/mmio_decode.c',
+    'adapters/platform/device_discovery.c',
+    'core/sched/registry.c',
+    'core/sched/wait.c',
+    'core/sched/event.c',
+    'core/sched/child_wait.c',
+    'core/sched/signal.c',
+    'core/sched/reap.c',
+    'core/sched/switch.c',
     'core/timekeeping.c',
     'core/lib.c',
     'core/memory.c',
@@ -298,7 +312,44 @@ boot_bundle_external_fixture = custom_target(
     build_by_default: false,
 )
 
-kernel_sources += [boot_bundle_blob_header]
+core_hexagonal_stamp = custom_target(
+    'core-hexagonal-check',
+    output: 'core-hexagonal-check.stamp',
+    command: [
+        python,
+        files('tools/check_core_hexagonal.py'),
+        '--root', meson.project_source_root(),
+        '--output', '@OUTPUT@',
+    ],
+    build_always_stale: true,
+)
+
+core_platformless_sources = files(
+    'core/device/mapping.c',
+    'core/device/irq.c',
+    'core/device/mmio.c',
+    'core/device/dma.c',
+    'core/device/device.c',
+    'core/device/catalog.c',
+    'core/sched/registry.c',
+    'core/sched/wait.c',
+    'core/sched/event.c',
+    'core/sched/child_wait.c',
+    'core/sched/signal.c',
+    'core/sched/reap.c',
+    'core/sched/switch.c',
+)
+
+neva_core_platformless_check = static_library(
+    'neva_core_platformless_check',
+    core_platformless_sources,
+    include_directories: include_directories('ports', 'core'),
+    c_args: kernel_base_c_args + ['-DLOG_LEVEL=1', '-DNEVA_USB_SERVICE=0', '-DNEVA_CORE_PLATFORMLESS=1'],
+    build_by_default: true,
+    install: false,
+)
+
+kernel_sources += [boot_bundle_blob_header, core_hexagonal_stamp]
 
 kernel = executable(
     'neva',
@@ -445,6 +496,14 @@ test(
     args: [files('tools/check_kernel_service_boundary.py'),
            '--nm', cross_nm.full_path(), kernel],
     depends: kernel,
+    suite: 'host',
+)
+
+test(
+    'hexagonal-core-boundary',
+    python,
+    args: [files('tools/check_core_hexagonal.py'),
+           '--root', meson.project_source_root()],
     suite: 'host',
 )
 
