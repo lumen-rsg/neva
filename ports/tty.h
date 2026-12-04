@@ -95,6 +95,8 @@ typedef enum {
 #define NEVA_TTY_FLAG_ECHO_ERASE (1U << 5)
 #define NEVA_TTY_FLAG_ECHO_KILL (1U << 6)
 #define NEVA_TTY_FLAG_ECHO_NEWLINE (1U << 7)
+#define NEVA_TTY_FLAG_OPOST (1U << 8)
+#define NEVA_TTY_FLAG_ONLCR (1U << 9)
 #define NEVA_TTY_INPUT_CR_TO_NL (1U << 0)
 #define NEVA_TTY_INPUT_NL_TO_CR (1U << 1)
 #define NEVA_TTY_INPUT_IGNORE_CR (1U << 2)
@@ -103,7 +105,8 @@ typedef enum {
 #define NEVA_TTY_FLAGS_MASK (NEVA_TTY_FLAG_CANONICAL | NEVA_TTY_FLAG_ECHO \
                              | NEVA_TTY_FLAG_SIGNALS | NEVA_TTY_FLAG_TOSTOP | NEVA_TTY_FLAG_NOFLSH \
                              | NEVA_TTY_FLAG_ECHO_ERASE | NEVA_TTY_FLAG_ECHO_KILL \
-                             | NEVA_TTY_FLAG_ECHO_NEWLINE)
+                             | NEVA_TTY_FLAG_ECHO_NEWLINE \
+                             | NEVA_TTY_FLAG_OPOST | NEVA_TTY_FLAG_ONLCR)
 
 #define NEVA_TTY_STATE_HUNG_UP (1U << 0)
 #define NEVA_TTY_STATE_UART    (1U << 1)

@@ -180,7 +180,28 @@ static NevaStatus tty_write_output(TtyState* tty, const uint8_t* bytes,
         }
         return NEVA_STATUS_OK;
     }
-    if (output_push(tty, bytes, count) < 0) return NEVA_STATUS_WOULD_BLOCK;
+    int onlcr = (tty->flags & (NEVA_TTY_FLAG_OPOST | NEVA_TTY_FLAG_ONLCR))
+        == (NEVA_TTY_FLAG_OPOST | NEVA_TTY_FLAG_ONLCR);
+    uint32_t expanded = count;
+    if (onlcr) {
+        for (uint32_t i = 0; i < count; i++) {
+            if (bytes[i] == '\n') expanded++;
+        }
+    }
+    if (expanded > NEVA_TTY_OUTPUT_CAPACITY) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (expanded > NEVA_TTY_OUTPUT_CAPACITY - tty->output.count) {
+        if (tty->output_queue_rejects != UINT32_MAX) {
+            tty->output_queue_rejects++;
+        }
+        return NEVA_STATUS_WOULD_BLOCK;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (onlcr && bytes[i] == '\n') {
+            static const uint8_t cr = '\r';
+            (void)output_push(tty, &cr, 1);
+        }
+        (void)output_push(tty, &bytes[i], 1);
+    }
     state_changed();
     return NEVA_STATUS_OK;
 }
@@ -627,7 +648,8 @@ static void serve_controller(const NevaServiceInvocation* call) {
                 .owner_uid = identity.uid, .minimum = 1, .quit = 0x1c,
                 .input_flags = NEVA_TTY_INPUT_CR_TO_NL };
             if (g_pair_owners[i].posix) {
-                g_pairs[i].flags |= NEVA_TTY_FLAG_ECHO_ERASE | NEVA_TTY_FLAG_ECHO_KILL;
+                g_pairs[i].flags |= NEVA_TTY_FLAG_ECHO_ERASE | NEVA_TTY_FLAG_ECHO_KILL
+                    | NEVA_TTY_FLAG_OPOST | NEVA_TTY_FLAG_ONLCR;
             }
             uint32_t master = mint_master(terminal_id - 1U);
             if (!master) memset(&g_pairs[i], 0, sizeof(g_pairs[i]));
@@ -697,7 +719,7 @@ static void serve_master(const NevaServiceInvocation* call) {
             NevaStatus status = NEVA_STATUS_OK;
             while (accepted < call->payload_length) {
                 // Reserve the largest possible echo for this input byte.
-                uint32_t echo = 3U;
+                uint32_t echo = 4U;
                 if ((tty->flags & (NEVA_TTY_FLAG_ECHO | NEVA_TTY_FLAG_ECHO_NEWLINE))
                     && echo > NEVA_TTY_OUTPUT_CAPACITY - tty->output.count) {
                     status = NEVA_STATUS_WOULD_BLOCK; break;
