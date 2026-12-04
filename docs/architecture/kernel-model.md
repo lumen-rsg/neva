@@ -176,3 +176,7 @@ Every migration report must:
 The initial figures are QEMU-relative and do not support physical ARM64 claims.
 The performance model grounds implementation and exception decisions without
 deferring the accepted microkernel boundary.
+
+See [principles.md](principles.md) for Neva's broader engineering thesis (minimal
+footprint for future MCU targets, academic microkernel discipline, Linux source
+compatibility, and strict assembly-free hexagonal `core/`).

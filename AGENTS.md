@@ -22,7 +22,8 @@
 microkernel model. The current implementation is a modular, capability-oriented
 kernel while drivers, filesystems, and other services are migrated from EL1 to
 isolated EL0 processes. The accepted boundary is documented in
-`docs/architecture/kernel-model.md`.
+`docs/architecture/kernel-model.md`, and the four-pillar design thesis and
+assembly-free `core/` rule are documented in `docs/architecture/principles.md`.
 
 Neva targets the QEMU virt machine (`0x40000000`, Cortex-A72) and is written in
 freestanding C23 with ARM64 assembly for boot and trap handling.
@@ -224,8 +225,8 @@ inherited by ordinary children. Non-root nameserver registrations are confined t
 | Directory | Purpose | Rules |
 |-----------|---------|-------|
 | `ports/` | Pure interface definitions | **No implementation. No state. No `#include` of `core/` or `adapters/`.** |
-| `core/` | Kernel business logic | Implements `ports/` interfaces. May include `ports/` headers. |
-| `adapters/` | Hardware-specific code | Implements `ports/` interfaces for specific hardware. |
+| `core/` | Kernel business logic | **Platformless, assembly-free C only** (no inline assembly or board code; target state per `principles.md`). Implements `ports/` interfaces. |
+| `adapters/` | Architecture & hardware backends | Implements `ports/` interfaces for specific architectures (`arch/`) and hardware/boards. |
 | `boot/` | Assembly bootstrap | `.S` files only. Must not depend on C headers. |
 | `apps/` | User-space programs | No access to kernel internals. Use raw `svc` instructions. |
 
