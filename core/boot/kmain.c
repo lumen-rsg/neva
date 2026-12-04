@@ -2,13 +2,13 @@
 #include "arch_cpu.h"
 #include "cpulocal.h"
 #include "debug.h"
+#include "device_info.h"
 #include "device_resource.h"
-#include "dtb.h"
 #include "fault_access.h"
-#include "gic.h"
 #include "handle.h"
 #include "hw_rng.h"
 #include "irq.h"
+#include "irq_controller.h"
 #include "kernel_address.h"
 #include "kernel_platform.h"
 #include "kmsg.h"
@@ -48,10 +48,9 @@ static void run_fault_access_self_test(void) {
 }
 #endif
 
-static uintptr_t boot_init_early_core(uintptr_t dtb_base) {
+static void boot_init_early_core(void) {
     physical_access_init(KERNEL_DIRECT_BASE);
     mmio_access_init(KERNEL_MMIO_BASE);
-    if (dtb_base) dtb_base = (uintptr_t)physical_to_kernel(dtb_base);
 
     cpulocal_init(0);
     g_cpu_locals[0].online = 1;
@@ -67,46 +66,24 @@ static uintptr_t boot_init_early_core(uintptr_t dtb_base) {
 
     LOG_INFO0("booting neva microkernel...\n");
     LOG_INFO0("free-list allocator ready..\n");
-    return dtb_base;
 }
 
-static uintptr_t boot_scan_fdt_fallback(uintptr_t dtb_base) {
-    if (dtb_base != 0) return dtb_base;
-    uintptr_t scan = (uintptr_t)physical_to_kernel(kernel_image_to_physical(__end));
-    scan = (scan + 3) & ~3UL;
-    for (uintptr_t addr = scan; addr < scan + 0x100000; addr += 4) {
-        if (*(volatile uint32_t*)addr == 0xEDFE0DD0U) {
-            return addr;
-        }
-    }
-    return 0;
-}
-
-static int boot_discover_hardware(uintptr_t* dtb_base, DtbInfo* hw) {
-    *dtb_base = boot_scan_fdt_fallback(*dtb_base);
-    int has_dtb = (*dtb_base != 0) ? dtb_parse(*dtb_base, hw) : -1;
-    boot_configure_cpu_topology(hw, has_dtb);
+static void boot_discover_hardware(uintptr_t boot_arg, DeviceInfo* info) {
+    (void)platform_boot_discover(boot_arg, info);
+    boot_configure_cpu_topology(info);
     LOG_INFO_U("smp: cpu count=", g_cpu_count);
-    return has_dtb;
 }
 
-static void boot_init_memory(uintptr_t dtb_base, DtbInfo* hw, int has_dtb) {
+static void boot_init_memory(const DeviceInfo* info) {
     const KernelPlatform* platform = kernel_platform();
-    uintptr_t ram_base = (has_dtb == 0 && hw->ram_base != 0)
-        ? hw->ram_base : platform->fallback_ram_base;
-    size_t ram_size = (has_dtb == 0 && hw->ram_size != 0)
-        ? hw->ram_size : platform->fallback_ram_size;
+    uintptr_t ram_base = (info->valid && info->ram_base != 0)
+        ? info->ram_base : platform->fallback_ram_base;
+    size_t ram_size = (info->valid && info->ram_size != 0)
+        ? info->ram_size : platform->fallback_ram_size;
 
     if (NEVA_KERNEL_PROBE || platform->require_boot_memory_map) {
-        if (has_dtb != 0 || hw->gicd_base != platform->gicd
-            || hw->gicr_base != platform->gicr
-            || hw->gicd_size != platform->gicd_size
-            || hw->gicr_size < platform->gicr_size
-            || hw->timer_intid != 30) {
-            panic_now("kernel-platform-resources");
-        }
         static BootMemoryMap memory;
-        if (kernel_boot_memory(dtb_base, hw, &memory) < 0) {
+        if (kernel_boot_memory(info, &memory) < 0) {
             panic_now("kernel-boot-memory");
         }
         LOG_INFO_U("KERNEL_PROBE: RAM banks=", memory.bank_count);
@@ -133,16 +110,15 @@ static void boot_init_memory(uintptr_t dtb_base, DtbInfo* hw, int has_dtb) {
     kmalloc_init_dynamic();
 }
 
-static void boot_init_platform_services(const DtbInfo* hw, int has_dtb) {
+static void boot_init_platform_services(const DeviceInfo* info) {
     if (!NEVA_KERNEL_PROBE) {
         device_resource_init_empty();
-        if (platform_devices_discover(has_dtb == 0 ? hw : NULL) < 0) {
+        if (platform_devices_discover(info) < 0) {
             panic_now("platform-device-reset");
         }
     }
 
-    if (gic_init() < 0) panic_now("kernel-gic-init");
-    LOG_INFO0("GICv3 initialized.\n");
+    if (irq_controller_init() < 0) panic_now("kernel-irq-controller-init");
     if (kernel_console_enable_rx_irq() < 0) {
         LOG_ERROR0("Console RX interrupt initialization failed.\n");
     }
@@ -152,36 +128,36 @@ static void boot_init_platform_services(const DtbInfo* hw, int has_dtb) {
 
     prng_seed(arch_counter_read());
     if (!NEVA_KERNEL_PROBE
-        && platform_hw_rng_init(has_dtb == 0 ? hw : NULL) == 0
+        && platform_hw_rng_init(info) == 0
         && prng_attach_hw_rng(platform_hw_rng_read) == 0) {
         LOG_INFO0("csprng: hardware entropy source attached\n");
     }
 }
 
-static void boot_finish_smp_and_schedule(const DtbInfo* hw) {
+static void boot_finish_smp_and_schedule(const DeviceInfo* info) {
     pmm_enable_smp();
     kernel_boot_publish();
-    boot_start_secondaries(hw);
+    boot_start_secondaries(info);
     scheduler_start();
 }
 
-void kmain(uintptr_t dtb_base) {
-    dtb_base = boot_init_early_core(dtb_base);
+void kmain(uintptr_t boot_arg) {
+    boot_init_early_core();
 
-    static DtbInfo hw;
-    int has_dtb = boot_discover_hardware(&dtb_base, &hw);
+    static DeviceInfo info;
+    boot_discover_hardware(boot_arg, &info);
 
-    boot_init_memory(dtb_base, &hw, has_dtb);
-    boot_init_platform_services(&hw, has_dtb);
+    boot_init_memory(&info);
+    boot_init_platform_services(&info);
 
     if (NEVA_KERNEL_PROBE) {
-        LOG_INFO0("KERNEL_PROBE: production MMU/PMM/GIC/timer ready; no user services\n");
-        kernel_probe_prepare(g_console, (PsciConduit)hw.psci_conduit);
-        boot_finish_smp_and_schedule(&hw);
+        LOG_INFO0("KERNEL_PROBE: production MMU/PMM/IRQ/timer ready; no user services\n");
+        kernel_probe_prepare(g_console, (PsciConduit)info.reset_method);
+        boot_finish_smp_and_schedule(&info);
     }
 
-    boot_launch_initial_service(&hw);
-    boot_finish_smp_and_schedule(&hw);
+    boot_launch_initial_service(&info);
+    boot_finish_smp_and_schedule(&info);
 
     while (1) arch_cpu_wait_event();
 }

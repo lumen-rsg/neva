@@ -1,7 +1,7 @@
 #include "trap_internal.h"
 #include "cpulocal.h"
-#include "gic.h"
 #include "irq.h"
+#include "irq_controller.h"
 
 // ============================================================================
 // IRQ Handler — called from irq_handler in vectors.S
@@ -15,7 +15,7 @@ volatile uint32_t g_irq75_seen;      // INTID 75 acknowledged in handle_irq
 volatile uint32_t g_irq_nontimer;    // count of non-timer (INTID!=30) IRQs
 
 uint64_t handle_irq(TrapFrame* frame) {
-    uint32_t intid = gic_acknowledge();
+    uint32_t intid = irq_controller_acknowledge();
 
     CpuLocal* cl = cpulocal_get();
     cl->preempt_requested = 0;
@@ -25,7 +25,7 @@ uint64_t handle_irq(TrapFrame* frame) {
 
     if (intid == 1) {
         cl->preempt_requested = 1;
-        gic_end_of_interrupt(intid);
+        irq_controller_eoi(intid);
         extern volatile int g_scheduler_active;
         if (g_scheduler_active && cl->current_thread) {
             return scheduler_switch((uint64_t)frame);
@@ -41,7 +41,7 @@ uint64_t handle_irq(TrapFrame* frame) {
     }
 
     irq_dispatch(intid);
-    gic_end_of_interrupt(intid);
+    irq_controller_eoi(intid);
 
     if (cl->preempt_requested) {
         cl->preempt_requested = 0;

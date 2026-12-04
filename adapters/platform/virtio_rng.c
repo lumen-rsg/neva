@@ -1,4 +1,5 @@
 #include "hw_rng.h"
+#include "dtb.h"
 #include "kernel_address.h"
 #include "kernel_platform.h"
 #include "physical_access.h"
@@ -139,13 +140,15 @@ static size_t vrng_read_locked(uint8_t* dst, uint32_t req_len) {
     return 0;
 }
 
-int platform_hw_rng_init(const DtbInfo* hw) {
+int platform_hw_rng_init(const DeviceInfo* info) {
     if (kernel_platform()->rk3588) return -1;
     if (!g_vrng_lock_init) {
         spinlock_init(&g_vrng_lock);
         g_vrng_lock_init = 1;
     }
 
+    const DtbInfo* hw =
+        (info && info->valid) ? (const DtbInfo*)info->platform_handle : NULL;
     uintptr_t base = (hw && hw->virtio_mmio_base) ? hw->virtio_mmio_base : VRNG_MMIO_FALLBACK_BASE;
     uint32_t count = (hw && hw->virtio_mmio_count) ? hw->virtio_mmio_count : 32U;
     if (count > 32U) count = 32U;

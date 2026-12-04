@@ -1,7 +1,7 @@
 #include "sched_internal.h"
 #include "arch_cpu.h"
 #include "audit_metrics.h"
-#include "gic.h"
+#include "irq_controller.h"
 #include "service_runtime.h"
 #include "signal_runtime.h"
 
@@ -72,7 +72,7 @@ uint32_t scheduler_signal_mask(NevaThread* thread, int operation, uint32_t mask)
     }
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
-    if (changed) { service_process_signal_state(thread); gic_send_reschedule(); }
+    if (changed) { service_process_signal_state(thread); irq_controller_send_reschedule(); }
     return old;
 }
 
@@ -215,7 +215,7 @@ static int scheduler_signal_thread_mode(NevaThread* thread, int signal_number, i
     sched_finish_pager_wait_cancel(pager_waiter);
     if (changed) service_process_signal_state(thread);
     if (status == NEVA_STATUS_OK) {
-        if (changed) gic_send_reschedule();
+        if (changed) irq_controller_send_reschedule();
         arch_cpu_send_event();
         return 0;
     }
@@ -312,7 +312,7 @@ NevaStatus scheduler_signal_process_group(NevaThread* const* members,
         service_process_signal_state(members[i]);
         reschedule = 1;
     }
-    if (reschedule) gic_send_reschedule();
+    if (reschedule) irq_controller_send_reschedule();
     arch_cpu_send_event();
     return NEVA_STATUS_OK;
 }

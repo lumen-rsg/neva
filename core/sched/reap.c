@@ -4,9 +4,9 @@
 #include "debug.h"
 #include "device_resource.h"
 #include "frame_grant.h"
-#include "gic.h"
 #include "handle.h"
 #include "ipc_buffer.h"
+#include "irq_controller.h"
 #include "mmu.h"
 #include "service_runtime.h"
 #include "shm.h"
@@ -235,7 +235,7 @@ static int scheduler_request_kill_cause(uint32_t pid, int exit_code, uint32_t si
     ipc_rendezvous_unlock(ipc_flags);
     sched_finish_pager_wait_cancel(pager_waiter);
     if (result == 0) {
-        gic_send_reschedule();
+        irq_controller_send_reschedule();
         arch_cpu_send_event();
     }
     return result;

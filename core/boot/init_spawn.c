@@ -263,8 +263,8 @@ static void task_spawn_boot_rescue(void) {
 }
 #endif
 
-void boot_launch_initial_service(const DtbInfo* hw) {
-    (void)hw;
+void boot_launch_initial_service(const DeviceInfo* info) {
+    (void)info;
     LOG_INFO0("B5_KERNEL_STORAGE_CUTOVER: userspace providers own disks PASS\n");
     LOG_INFO0("B7_KERNEL_DEVICE_CUTOVER: delegated resources PASS\n");
     LOG_INFO0("B9_KERNEL_BOUNDARY: retired kernel services absent PASS\n");
@@ -273,7 +273,7 @@ void boot_launch_initial_service(const DtbInfo* hw) {
 #if NEVA_USB_SERVICE
     usb_service_init(kernel_usb_transport());
     if (platform_devices_register_usb() < 0) panic_now("usb-device-publication");
-    usb_service_start_worker(g_console, (PsciConduit)hw->psci_conduit);
+    usb_service_start_worker(g_console, (PsciConduit)info->reset_method);
 #endif
 #ifdef NEVA_B2_RECOVERY_TEST
     if (boot_bundle_corruption_self_test() == 0) {

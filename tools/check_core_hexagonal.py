@@ -43,9 +43,16 @@ ARCH_PATTERNS = [
 
 PLATFORM_PATTERNS = [
     (
-        re.compile(r"\b(?:virtio\w*|rk3588\w*|pl011\w*|dw_apb\w*|qemu\w*)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:virtio\w*|rk3588\w*|pl011\w*|dw_apb\w*|qemu\w*|"
+            r"DtbInfo|dtb_parse\w*|gic_init\w*|gic_acknowledge|"
+            r"gic_end_of_interrupt|gic_enable_spi\w*|gic_disable_spi|"
+            r"gic_unmask_spi|gic_send_reschedule|GICv3)\b",
+            re.IGNORECASE,
+        ),
         "platform/bus-specific symbol",
     ),
+    (re.compile(r'#\s*include\s*"(?:dtb|gic)\.h"'), "platform/bus-specific header"),
     (re.compile(r"\bNEVA_BOARD_\w*"), "board macro"),
 ]
 

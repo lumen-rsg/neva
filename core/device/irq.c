@@ -2,8 +2,8 @@
 #if NEVA_USB_SERVICE
 #include "usb_service.h"
 #endif
-#include "gic.h"
 #include "handle.h"
+#include "irq_controller.h"
 #include "panic.h"
 
 void device_irq_detach_locked(NevaIrqObject* irq, uint32_t new_reset_gen,
@@ -31,7 +31,7 @@ void device_irq_detach_locked(NevaIrqObject* irq, uint32_t new_reset_gen,
     irq->generation++;
     if (irq->generation == 0) irq->generation++;
     irq->reset_generation = new_reset_gen;
-    gic_disable_spi(irq->intid);
+    irq_controller_disable_line(irq->intid);
 }
 
 void device_irq_release_detached(const DetachedIrqRefs* refs) {
@@ -59,7 +59,7 @@ void device_irq_handler(uint32_t intid, void* context) {
         event = irq->event
             ? (NevaEvent*)object_acquire(&irq->event->base) : NULL;
     }
-    if (mask) gic_disable_spi(intid);
+    if (mask) irq_controller_disable_line(intid);
     spinlock_release(&irq->lock);
     spinlock_irq_restore(irq_state);
     if (event) {
@@ -183,8 +183,7 @@ static uint64_t irq_rpc_bind_event(NevaIrqObject* irq,
     uint32_t generation = irq->generation;
     // Publish hardware and ownership together; an old disable must never
     // run after a replacement provider has completed its new bind.
-    if (irq->device->level_irq) gic_enable_spi_level(irq->intid, 0xA0);
-    else gic_enable_spi(irq->intid, 0xA0);
+    irq_controller_enable_line(irq->intid, 0xA0, irq->device->level_irq);
     spinlock_release(&irq->lock);
     spinlock_irq_restore(irq_state);
     device_irq_release_detached(&detached);
@@ -228,8 +227,8 @@ static uint64_t irq_rpc_control(NevaIrqObject* irq,
         }
         irq->masked = message->method == IRQ_RPC_MASK;
     }
-    if (irq->masked) gic_disable_spi(irq->intid);
-    else gic_unmask_spi(irq->intid);
+    if (irq->masked) irq_controller_disable_line(irq->intid);
+    else irq_controller_unmask_line(irq->intid);
     spinlock_release(&irq->lock);
     spinlock_irq_restore(irq_state);
     device_irq_release_detached(&detached);
@@ -252,7 +251,7 @@ static uint64_t irq_rpc_complete(NevaIrqObject* irq,
         && irq->owner_domain == (NevaObject*)message->caller->service_domain;
     if (valid) {
         irq->masked = 0;
-        gic_unmask_spi(irq->intid);
+        irq_controller_unmask_line(irq->intid);
     }
     spinlock_release(&irq->lock);
     spinlock_irq_restore(irq_state);

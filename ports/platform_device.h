@@ -1,5 +1,5 @@
 #pragma once
-#include "dtb.h"
+#include "device_info.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -39,5 +39,5 @@ typedef struct DeviceDescriptor {
     int (*access)(void* context, uint32_t offset, int write, uint32_t* value);
 } DeviceDescriptor;
 
-int platform_devices_discover(const DtbInfo* hardware);
+int platform_devices_discover(const DeviceInfo* info);
 int platform_devices_register_usb(void);

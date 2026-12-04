@@ -1,9 +1,18 @@
 #include "kernel_platform.h"
+#include "device_info.h"
+#include "dtb.h"
 #include "kernel_address.h"
 #include "physical_access.h"
 #include "early_console.h"
 #include "boot_pmm.h"
 #include "pmm.h"
+#include "psci.h"
+
+#define FDT_MAGIC_BE            0xEDFE0DD0U
+#define FDT_FALLBACK_SCAN_BYTES 0x100000UL
+
+static DtbInfo g_boot_dtb;
+static uintptr_t g_boot_dtb_va;
 
 extern IConsole* pl011_uart_init(void);
 extern int pl011_uart_enable_rx_irq(void);
@@ -54,8 +63,66 @@ void kernel_console_emergency_putc(char value) {
 #endif
 }
 
-int kernel_boot_memory(uintptr_t dtb, DtbInfo* info, BootMemoryMap* map) {
-    if (!dtb || !info || dtb_parse_memory(dtb, info->dtb_size, info, map) < 0
+static uintptr_t scan_fdt_fallback(uintptr_t boot_arg) {
+    if (boot_arg != 0) {
+        return (uintptr_t)physical_to_kernel(boot_arg);
+    }
+    uintptr_t scan = (uintptr_t)physical_to_kernel(kernel_image_to_physical(__end));
+    scan = (scan + 3U) & ~3UL;
+    for (uintptr_t addr = scan; addr < scan + FDT_FALLBACK_SCAN_BYTES; addr += 4) {
+        if (*(volatile uint32_t*)addr == FDT_MAGIC_BE) {
+            return addr;
+        }
+    }
+    return 0;
+}
+
+int platform_boot_discover(uintptr_t boot_arg, DeviceInfo* out_info) {
+    if (!out_info) return -1;
+    *out_info = (DeviceInfo){ 0 };
+    g_boot_dtb_va = scan_fdt_fallback(boot_arg);
+    if (g_boot_dtb_va == 0 || dtb_parse(g_boot_dtb_va, &g_boot_dtb) < 0) {
+        g_boot_dtb_va = 0;
+        return -1;
+    }
+
+    out_info->valid = 1;
+    out_info->ram_base = g_boot_dtb.ram_base;
+    out_info->ram_size = g_boot_dtb.ram_size;
+    uint32_t count = g_boot_dtb.cpu_count;
+    if (count > DEVICE_INFO_MAX_CPUS) count = DEVICE_INFO_MAX_CPUS;
+    out_info->cpu_count = count;
+    for (uint32_t i = 0; i < count; i++) {
+        out_info->cpu_ids[i] = g_boot_dtb.cpu_mpidr[i];
+        out_info->cpu_startable[i] =
+            (g_boot_dtb.cpu_enable_method[i] == DTB_CPU_ENABLE_PSCI) ? 1U : 0U;
+    }
+    out_info->reset_method = g_boot_dtb.psci_conduit;
+    out_info->platform_handle = &g_boot_dtb;
+    return 0;
+}
+
+int platform_cpu_start(const DeviceInfo* info, uint64_t hw_cpu_id,
+                       uintptr_t entry_physical, uint32_t logical_cpu_id) {
+    PsciConduit conduit = (PsciConduit)(info ? info->reset_method : 0U);
+    int64_t result = psci_cpu_on(conduit, hw_cpu_id, entry_physical, logical_cpu_id);
+    if (result == PSCI_SUCCESS || result == PSCI_ON_PENDING
+        || result == PSCI_ALREADY_ON) {
+        return 0;
+    }
+    return -1;
+}
+
+int kernel_boot_memory(const DeviceInfo* info, BootMemoryMap* map) {
+    if (!info || !info->valid || g_boot_dtb_va == 0 || !map) return -1;
+    if (g_boot_dtb.gicd_base != g_platform.gicd
+        || g_boot_dtb.gicr_base != g_platform.gicr
+        || g_boot_dtb.gicd_size != g_platform.gicd_size
+        || g_boot_dtb.gicr_size < g_platform.gicr_size
+        || g_boot_dtb.timer_intid != 30) {
+        return -1;
+    }
+    if (dtb_parse_memory(g_boot_dtb_va, g_boot_dtb.dtb_size, &g_boot_dtb, map) < 0
         || !pmm_metadata_size(map)) return -1;
     uintptr_t image = kernel_image_to_physical((void*)KERNEL_IMAGE_BASE);
     uintptr_t end = kernel_image_to_physical(__end);
@@ -63,7 +130,8 @@ int kernel_boot_memory(uintptr_t dtb, DtbInfo* info, BootMemoryMap* map) {
         if (map->banks[i].base + map->banks[i].size > (32UL << 30)) return -1;
     }
     if (boot_memory_reserve(map, image, end - image) < 0
-        || boot_memory_reserve(map, kernel_to_physical((void*)dtb), info->dtb_size) < 0) return -1;
+        || boot_memory_reserve(map, kernel_to_physical((void*)g_boot_dtb_va),
+                               g_boot_dtb.dtb_size) < 0) return -1;
     size_t bytes = pmm_metadata_size(map);
     if (!bytes) return -1;
     for (size_t bank = 0; bank < map->bank_count; bank++) {

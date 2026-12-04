@@ -1,0 +1,42 @@
+#include "irq_controller.h"
+#include "debug.h"
+#include "gic.h"
+
+int irq_controller_init(void) {
+    if (gic_init() < 0) return -1;
+    LOG_INFO0("GICv3 initialized.\n");
+    return 0;
+}
+
+int irq_controller_init_cpu(void) {
+    return gic_init_cpu();
+}
+
+uint32_t irq_controller_acknowledge(void) {
+    return gic_acknowledge();
+}
+
+void irq_controller_eoi(uint32_t intid) {
+    gic_end_of_interrupt(intid);
+}
+
+void irq_controller_enable_line(uint32_t intid, uint8_t priority,
+                                int level_triggered) {
+    if (level_triggered) {
+        gic_enable_spi_level(intid, priority);
+    } else {
+        gic_enable_spi(intid, priority);
+    }
+}
+
+void irq_controller_disable_line(uint32_t intid) {
+    gic_disable_spi(intid);
+}
+
+void irq_controller_unmask_line(uint32_t intid) {
+    gic_unmask_spi(intid);
+}
+
+void irq_controller_send_reschedule(void) {
+    gic_send_reschedule();
+}

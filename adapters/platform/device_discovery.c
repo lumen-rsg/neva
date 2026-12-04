@@ -3,6 +3,7 @@
 #include "debug.h"
 #include "device_abi.h"
 #include "device_resource.h"
+#include "dtb.h"
 #include "kernel_address.h"
 #include "kernel_platform.h"
 #include "mmu.h"
@@ -155,10 +156,12 @@ static int discover_virtio_devices(const DtbInfo* hardware) {
     return 0;
 }
 
-int platform_devices_discover(const DtbInfo* hardware) {
+int platform_devices_discover(const DeviceInfo* info) {
     if (kernel_platform()->rk3588) {
         return discover_platform_device(kernel_platform_device());
     }
+    const DtbInfo* hardware =
+        (info && info->valid) ? (const DtbInfo*)info->platform_handle : NULL;
     return discover_virtio_devices(hardware);
 }
 

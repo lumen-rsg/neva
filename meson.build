@@ -176,6 +176,7 @@ kernel_sources = files(
     'adapters/arm64_fault_access.c',
     'adapters/arm64_fp_context.c',
     'adapters/arch/arm64/cpu.c',
+    'adapters/arch/arm64/irq_controller.c',
     'adapters/arch/arm64/mmio_decode.c',
     'adapters/arch/arm64/mmu_hw.c',
     'adapters/arch/arm64/spinlock.c',

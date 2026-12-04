@@ -2,12 +2,11 @@
 #include "arch_cpu.h"
 #include "cpulocal.h"
 #include "debug.h"
-#include "gic.h"
 #include "irq.h"
+#include "irq_controller.h"
 #include "kernel_address.h"
 #include "mmu.h"
 #include "panic.h"
-#include "psci.h"
 #include "thread.h"
 #include "timekeeping.h"
 #include "timer.h"
@@ -26,40 +25,40 @@ static int wait_for_flag_ms(const volatile uint32_t* flag, uint64_t timeout_ms) 
     return *flag != 0;
 }
 
-void boot_configure_cpu_topology(DtbInfo* hw, int has_dtb) {
+void boot_configure_cpu_topology(DeviceInfo* info) {
     g_cpu_count = 1;
-    if (has_dtb != 0 || hw->cpu_count == 0) {
-        LOG_WARN0("smp: no valid DTB topology; keeping boot CPU only.\n");
+    if (!info || !info->valid || info->cpu_count == 0) {
+        LOG_WARN0("smp: no valid platform topology; keeping boot CPU only.\n");
         return;
     }
 
-    uint64_t boot_mpidr = arch_cpu_affinity_id();
-    uint32_t boot_slot = hw->cpu_count;
-    for (uint32_t i = 0; i < hw->cpu_count; i++) {
-        if (hw->cpu_mpidr[i] == boot_mpidr) {
+    uint64_t boot_cpu_id = arch_cpu_affinity_id();
+    uint32_t boot_slot = info->cpu_count;
+    for (uint32_t i = 0; i < info->cpu_count; i++) {
+        if (info->cpu_ids[i] == boot_cpu_id) {
             boot_slot = i;
             break;
         }
     }
-    if (boot_slot == hw->cpu_count) {
-        LOG_ERROR_X("smp: boot MPIDR absent from DTB ", boot_mpidr);
+    if (boot_slot == info->cpu_count) {
+        LOG_ERROR_X("smp: boot CPU ID absent from platform topology ", boot_cpu_id);
         return;
     }
 
     if (boot_slot != 0) {
-        uint64_t saved_mpidr = hw->cpu_mpidr[0];
-        uint32_t saved_method = hw->cpu_enable_method[0];
-        hw->cpu_mpidr[0] = hw->cpu_mpidr[boot_slot];
-        hw->cpu_enable_method[0] = hw->cpu_enable_method[boot_slot];
-        hw->cpu_mpidr[boot_slot] = saved_mpidr;
-        hw->cpu_enable_method[boot_slot] = saved_method;
+        uint64_t saved_id = info->cpu_ids[0];
+        uint8_t saved_startable = info->cpu_startable[0];
+        info->cpu_ids[0] = info->cpu_ids[boot_slot];
+        info->cpu_startable[0] = info->cpu_startable[boot_slot];
+        info->cpu_ids[boot_slot] = saved_id;
+        info->cpu_startable[boot_slot] = saved_startable;
     }
 
-    if (hw->cpu_count > MAX_CPUS) {
-        LOG_WARN_U("smp: topology exceeds kernel CPU capacity ", hw->cpu_count);
+    if (info->cpu_count > MAX_CPUS) {
+        LOG_WARN_U("smp: topology exceeds kernel CPU capacity ", info->cpu_count);
         g_cpu_count = MAX_CPUS;
     } else {
-        g_cpu_count = hw->cpu_count;
+        g_cpu_count = info->cpu_count;
     }
 }
 
@@ -72,21 +71,18 @@ static void verify_primary_timer(void) {
     }
 }
 
-static int start_secondary_cpu(const DtbInfo* hw, uint32_t cpu_id) {
-    if (hw->cpu_enable_method[cpu_id] != DTB_CPU_ENABLE_PSCI) {
+static int start_secondary_cpu(const DeviceInfo* info, uint32_t cpu_id) {
+    if (!info->cpu_startable[cpu_id]) {
         LOG_ERROR_U("smp: unsupported enable method for cpu ", cpu_id);
         return -1;
     }
 
     LOG_INFO_U("smp: starting cpu ", cpu_id);
     arch_memory_barrier_store();
-    int64_t result = psci_cpu_on((PsciConduit)hw->psci_conduit,
-                                 hw->cpu_mpidr[cpu_id],
-                                 kernel_image_to_physical(secondary_entry),
-                                 cpu_id);
-    if (result != PSCI_SUCCESS && result != PSCI_ON_PENDING
-        && result != PSCI_ALREADY_ON) {
-        LOG_ERROR_U("smp: PSCI CPU_ON failed for cpu ", cpu_id);
+    if (platform_cpu_start(info, info->cpu_ids[cpu_id],
+                           kernel_image_to_physical(secondary_entry),
+                           cpu_id) < 0) {
+        LOG_ERROR_U("smp: CPU start failed for cpu ", cpu_id);
         return -1;
     }
 
@@ -98,9 +94,9 @@ static int start_secondary_cpu(const DtbInfo* hw, uint32_t cpu_id) {
     return 0;
 }
 
-// Start each DTB-selected CPU with PSCI and wait until its local architectural
+// Start each platform-selected CPU and wait until its local architectural
 // timer has delivered an interrupt. CPUs that fail either gate remain offline.
-void boot_start_secondaries(const DtbInfo* hw) {
+void boot_start_secondaries(const DeviceInfo* info) {
     verify_primary_timer();
 
     if (g_cpu_count <= 1) {
@@ -111,7 +107,7 @@ void boot_start_secondaries(const DtbInfo* hw) {
 
     uint32_t online_count = 1;
     for (uint32_t i = 1; i < g_cpu_count; i++) {
-        if (start_secondary_cpu(hw, i) == 0) {
+        if (start_secondary_cpu(info, i) == 0) {
             online_count++;
         }
     }
@@ -133,8 +129,8 @@ void kmain_secondary(uint32_t cpu_id) {
     }
     LOG_INFO_U("MMU_HIGH_LAYOUT: cpu verified ", cpu_id);
 
-    if (gic_init_cpu() < 0) {
-        LOG_ERROR_U("smp: GIC redistributor missing for cpu ", cpu_id);
+    if (irq_controller_init_cpu() < 0) {
+        LOG_ERROR_U("smp: IRQ controller init failed for cpu ", cpu_id);
         while (1) arch_cpu_wait_event();
     }
     if (timer_init_cpu() < 0) {
