@@ -170,7 +170,8 @@ test('pager-dependency', pager_dependency_test, suite: 'host')
 
 signal_return_test = executable(
     'signal_return_test',
-    files('../../core/signal.c', 'signal_return_test.c'),
+    files('../../core/signal.c', '../../adapters/arch/arm64/trap_frame.c',
+          'signal_return_test.c'),
     native: true,
     c_args: host_test_args,
     include_directories: host_include_dirs,

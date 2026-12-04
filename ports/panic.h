@@ -17,14 +17,14 @@ typedef struct {
     uint32_t cpu_id;
     uint32_t register_count;
     char reason[PANIC_REASON_MAX];
-    uint64_t esr;
-    uint64_t far;
+    uint64_t fault_syndrome;
+    uint64_t fault_address;
     uint64_t kernel_sp;
-    uint64_t x[30];
-    uint64_t lr;
-    uint64_t sp_el0;
-    uint64_t elr_el1;
-    uint64_t spsr_el1;
+    uint64_t regs[30];
+    uint64_t return_address;
+    uint64_t user_sp;
+    uint64_t fault_pc;
+    uint64_t cpu_status;
     uint64_t backtrace[PANIC_BACKTRACE_MAX];
     uint32_t backtrace_count;
     uint32_t complete;
@@ -35,7 +35,7 @@ typedef struct {
 const PanicRecord* panic_record_get(uint32_t cpu_id);
 
 [[noreturn]] void panic_from_trap(const char* reason, const TrapFrame* frame,
-                                  uint64_t esr, uint64_t far);
+                                  uint64_t syndrome, uintptr_t fault_address);
 [[noreturn]] void panic_now(const char* reason);
 [[noreturn]] void panic_assert(const char* expression, const char* file,
                                uint32_t line, const char* message);

@@ -1,4 +1,6 @@
 #include "kernel_platform.h"
+#include "arch_cpu.h"
+#include "arch_trap.h"
 #include "kernel_address.h"
 #include "physical_access.h"
 #include "thread.h"
@@ -8,9 +10,7 @@
 #include "panic.h"
 #include "timekeeping.h"
 #include "spinlock.h"
-#if NEVA_USB_PROBE
 #include "usb_probe.h"
-#endif
 
 extern void* kmalloc(size_t size);
 static IConsole* g_probe_console;
@@ -53,7 +53,7 @@ static _Noreturn void probe_worker(uint64_t index) {
     spinlock_release(&g_probe_lock);
     spinlock_irq_restore(flags);
     if (index == 0) {
-        while (__atomic_load_n(&g_done, __ATOMIC_ACQUIRE) != 16) __asm__ volatile("wfe");
+        while (__atomic_load_n(&g_done, __ATOMIC_ACQUIRE) != 16) arch_cpu_wait_event();
         if (pmm_free_count() != g_free_before) panic_now("probe-pmm-accounting");
         if (__atomic_load_n(&g_cpu_mask, __ATOMIC_ACQUIRE) != (1U << g_cpu_count) - 1)
             panic_now("probe-scheduler-cpu-coverage");
@@ -62,13 +62,9 @@ static _Noreturn void probe_worker(uint64_t index) {
             LOG_INFO_U("KERNEL_PROBE: worker rounds=", g_rounds[i]);
         }
         probe_status();
-#if NEVA_USB_PROBE
-        usb_probe_run();
-#endif
+        if (usb_probe_enabled()) usb_probe_run();
         LOG_INFO0("KERNEL_PROBE_READY: scheduler/PMM on all CPUs; h=status, r=reset\n");
-#if NEVA_USB_PROBE
-        LOG_INFO0("USB_INSPECT_READY: i=inspect top USB2 port\n");
-#endif
+        if (usb_probe_enabled()) LOG_INFO0("USB_INSPECT_READY: i=inspect top USB2 port\n");
         const IConsoleVTable* console = (const IConsoleVTable*)g_probe_console->base.vtable;
         for (;;) {
             char c = console->getc(g_probe_console);
@@ -82,15 +78,13 @@ static _Noreturn void probe_worker(uint64_t index) {
                 LOG_INFO0("KERNEL_PROBE_RESETTING\n");
                 int64_t result = psci_system_reset(g_probe_reset_conduit);
                 LOG_INFO_X("KERNEL_PROBE_RESET_FAILED: ", (uint64_t)result);
-            }
-#if NEVA_USB_PROBE
-            else if (c == 'i') usb_probe_inspect();
-#endif
-            else if (c) console->putc(g_probe_console, c);
-            __asm__ volatile("wfe");
+            } else if (usb_probe_enabled() && c == 'i') {
+                usb_probe_inspect();
+            } else if (c) console->putc(g_probe_console, c);
+            arch_cpu_wait_event();
         }
     }
-    for (;;) __asm__ volatile("wfe");
+    for (;;) arch_cpu_wait_event();
 }
 
 void kernel_probe_prepare(IConsole* console, PsciConduit reset_conduit) {
@@ -104,9 +98,7 @@ void kernel_probe_prepare(IConsole* console, PsciConduit reset_conduit) {
         thread->id = scheduler_alloc_pid();
         thread->k_stack = stack;
         TrapFrame* frame = (TrapFrame*)(stack + 16384 - sizeof(*frame));
-        frame->elr_el1 = (uintptr_t)probe_worker;
-        frame->spsr_el1 = 0x345; // EL1h with IRQs unmasked; privileged test threads only.
-        frame->x[0] = i;
+        arch_trap_frame_init_kernel(frame, (uintptr_t)probe_worker, i);
         thread->kernel_sp = (uintptr_t)frame;
         if (scheduler_add_thread(thread) < 0) panic_now("probe-thread-publication");
     }

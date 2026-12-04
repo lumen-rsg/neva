@@ -1,4 +1,5 @@
 #include "trap_internal.h"
+#include "arch_trap.h"
 #include "neva_abi.h"
 #include "process_authority.h"
 #include "signal.h"
@@ -19,7 +20,7 @@ void trap_sys_signal_unwind(TrapFrame* frame) {
     NevaThread* current = scheduler_current_thread();
     uint64_t flags = scheduler_signal_state_lock();
     if (current->signals.in_signal
-        && frame->x[0] >= current->signals.saved_frame.sp_el0
+        && frame->x[0] >= arch_trap_frame_user_sp(&current->signals.saved_frame)
         && frame->x[0] <= USER_STACK_TOP) {
         current->signals.in_signal = 0;
         current->signals.blocked = current->signals.saved_mask;

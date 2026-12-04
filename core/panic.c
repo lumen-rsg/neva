@@ -1,6 +1,8 @@
 #include "kernel_address.h"
 #include "kernel_platform.h"
 #include "panic.h"
+#include "arch_cpu.h"
+#include "arch_trap.h"
 #include "cpulocal.h"
 #include "mmu.h"
 #include <stddef.h>
@@ -44,6 +46,21 @@ static void emergency_hex(uint64_t value) {
     for (int shift = 60; shift >= 0; shift -= 4) {
         emergency_putc(digits[(value >> shift) & 0xFU]);
     }
+}
+
+static void emit_kv_str(const char* key, const char* value) {
+    emergency_write(key);
+    emergency_write(value);
+}
+
+static void emit_kv_u64(const char* key, uint64_t value) {
+    emergency_write(key);
+    emergency_u64(value);
+}
+
+static void emit_kv_hex(const char* key, uint64_t value) {
+    emergency_write(key);
+    emergency_hex(value);
 }
 
 static uint32_t panic_cpu_id(void) {
@@ -100,50 +117,42 @@ static void capture_backtrace(PanicRecord* record, uintptr_t pc, uintptr_t lr,
     }
 }
 
-static const char* fault_address_kind(uint64_t far) {
-    if (far < 0x08000000ULL) return "user";
-    if (far < 0x40000000ULL) return "device-or-unmapped";
-    if (far >= KERNEL_MMIO_BASE) return "kernel-mmio";
-    if (far >= KERNEL_IMAGE_BASE) return "kernel-image";
-    if (far >= KERNEL_DIRECT_BASE) return "kernel-ram";
-    return "unmapped";
+static void emit_panic_header(const PanicRecord* record) {
+    emit_kv_u64("\nPANIC_RECORD version=", record->version);
+    emit_kv_u64(" sequence=", record->sequence);
+    emit_kv_u64(" cpu=", record->cpu_id);
+    emit_kv_str(" reason=", record->reason);
 }
 
-static void emit_record(const PanicRecord* record) {
-    emergency_write("\nPANIC_RECORD version=");
-    emergency_u64(record->version);
-    emergency_write(" sequence=");
-    emergency_u64(record->sequence);
-    emergency_write(" cpu=");
-    emergency_u64(record->cpu_id);
-    emergency_write(" reason=");
-    emergency_write(record->reason);
-    emergency_write("\nPANIC_SYNDROME esr=");
-    emergency_hex(record->esr);
-    emergency_write(" ec=");
-    emergency_u64((record->esr >> 26) & 0x3FU);
-    emergency_write(" far=");
-    emergency_hex(record->far);
-    emergency_write(" far_kind=");
-    emergency_write(fault_address_kind(record->far));
-    emergency_write(" x0=");
-    emergency_hex(record->x[0]);
-    emergency_write(" x1=");
-    emergency_hex(record->x[1]);
-    emergency_write("\nPANIC_CONTEXT registers=");
-    emergency_u64(record->register_count);
-    emergency_write(" backtrace=");
-    emergency_u64(record->backtrace_count);
-    emergency_write("\n");
+static void emit_panic_syndrome(const PanicRecord* record) {
+    emit_kv_hex("\nPANIC_SYNDROME syndrome=", record->fault_syndrome);
+    emit_kv_u64(" class=", arch_trap_syndrome_class(record->fault_syndrome));
+    emit_kv_hex(" addr=", record->fault_address);
+    emit_kv_str(" addr_kind=", arch_fault_address_kind((uintptr_t)record->fault_address));
+    emit_kv_hex(" arg0=", record->regs[0]);
+    emit_kv_hex(" arg1=", record->regs[1]);
+}
 
+static void emit_panic_context(const PanicRecord* record) {
+    emit_kv_u64("\nPANIC_CONTEXT registers=", record->register_count);
+    emit_kv_u64(" backtrace=", record->backtrace_count);
+    emergency_write("\n");
+}
+
+static void emit_panic_backtrace(const PanicRecord* record) {
     for (uint32_t i = 0; i < record->backtrace_count; i++) {
-        emergency_write("PANIC_BT index=");
-        emergency_u64(i);
-        emergency_write(" text_offset=");
-        emergency_hex(record->backtrace[i] - (uintptr_t)__text_start);
+        emit_kv_u64("PANIC_BT index=", i);
+        emit_kv_hex(" text_offset=", record->backtrace[i] - (uintptr_t)__text_start);
         emergency_write("\n");
     }
     emergency_write("PANIC_RECORD complete=1\n");
+}
+
+static void emit_record(const PanicRecord* record) {
+    emit_panic_header(record);
+    emit_panic_syndrome(record);
+    emit_panic_context(record);
+    emit_panic_backtrace(record);
 }
 
 static void copy_reason(char destination[PANIC_REASON_MAX], const char* reason) {
@@ -173,10 +182,10 @@ static void halt_with_record(PanicRecord* record)
     __attribute__((noreturn, no_stack_protector));
 
 static void halt_with_record(PanicRecord* record) {
-    __asm__ volatile("msr daifset, #0xf" ::: "memory");
+    arch_irq_disable_all();
     __atomic_store_n(&record->complete, 1U, __ATOMIC_RELEASE);
     emit_record(record);
-    while (1) __asm__ volatile("wfe");
+    while (1) arch_cpu_wait_event();
 }
 
 const PanicRecord* panic_record_get(uint32_t cpu_id) {
@@ -188,39 +197,32 @@ const PanicRecord* panic_record_get(uint32_t cpu_id) {
 }
 
 [[noreturn]] __attribute__((no_stack_protector)) void panic_from_trap(
-    const char* reason, const TrapFrame* frame, uint64_t esr, uint64_t far) {
+    const char* reason, const TrapFrame* frame, uint64_t syndrome,
+    uintptr_t fault_address) {
     uint32_t cpu_id = panic_cpu_id();
     PanicRecord* record = &g_panic_records[cpu_id];
     initialize_record(record, reason);
-    record->esr = esr;
-    record->far = far;
-    record->kernel_sp = (uintptr_t)frame + sizeof(*frame);
-    for (size_t i = 0; i < 30; i++) record->x[i] = frame->x[i];
-    record->lr = frame->lr;
-    record->sp_el0 = frame->sp_el0;
-    record->elr_el1 = frame->elr_el1;
-    record->spsr_el1 = frame->spsr_el1;
-    record->register_count = 31;
-    capture_backtrace(record, frame->elr_el1, frame->lr, frame->x[29]);
+    record->fault_syndrome = syndrome;
+    record->fault_address = fault_address;
+    arch_panic_capture_trap(record, frame);
+    uintptr_t pc = 0;
+    uintptr_t lr = 0;
+    uintptr_t fp = 0;
+    arch_trap_frame_unwind_info(frame, &pc, &lr, &fp);
+    capture_backtrace(record, pc, lr, fp);
     halt_with_record(record);
 }
 
 [[noreturn]] __attribute__((no_stack_protector)) void panic_now(const char* reason) {
-    uintptr_t sp;
-    uintptr_t fp;
-    uintptr_t lr;
-    __asm__ volatile("mov %0, sp" : "=r"(sp));
-    __asm__ volatile("mov %0, x29" : "=r"(fp));
-    __asm__ volatile("mov %0, x30" : "=r"(lr));
+    uintptr_t sp = 0;
+    uintptr_t fp = 0;
+    uintptr_t lr = 0;
+    arch_capture_call_context(&sp, &fp, &lr);
 
     uint32_t cpu_id = panic_cpu_id();
     PanicRecord* record = &g_panic_records[cpu_id];
     initialize_record(record, reason);
-    record->kernel_sp = sp;
-    record->x[29] = fp;
-    record->lr = lr;
-    record->elr_el1 = lr;
-    record->register_count = 3;
+    arch_panic_capture_current(record, sp, fp, lr);
     capture_backtrace(record, lr, lr, fp);
     halt_with_record(record);
 }

@@ -1,4 +1,5 @@
 #include "cpulocal.h"
+#include "arch_cpu.h"
 
 CpuLocal g_cpu_locals[MAX_CPUS];
 uint32_t g_cpu_count = 1;  // Default to 1 CPU until DTB is parsed
@@ -19,9 +20,6 @@ void cpulocal_init(uint32_t cpu_id) {
     cl->timer_verified = 0;
     cl->retired_thread = NULL;
 
-    // Read our MPIDR affinity for reference
-    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(cl->mpidr));
-
-    // Wire TPIDR_EL1 to this CPU's CpuLocal
-    __asm__ volatile("msr tpidr_el1, %0" : : "r"((uint64_t)cl) : "memory");
+    cl->mpidr = arch_cpu_read_id();
+    arch_cpu_set_local(cl);
 }

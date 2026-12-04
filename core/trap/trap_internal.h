@@ -20,7 +20,7 @@ static inline TrapSyscallResult trap_syscall_switch(uint64_t next_sp) {
 
 // Entry / fault / dispatch
 TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame);
-TrapSyscallResult trap_handle_user_fault(TrapFrame* frame, uint64_t esr);
+TrapSyscallResult trap_handle_user_fault(TrapFrame* frame, uint64_t syndrome);
 
 // RPC
 TrapSyscallResult trap_sys_rpc(TrapFrame* frame);

@@ -6,6 +6,8 @@
 
 #define PROBE_OWNER 0x555342U
 
+int usb_probe_enabled(void) { return 1; }
+
 static NevaStatus execute(UsbTransport* transport, uint64_t generation,
                           UsbTransportRequest request, UsbTransportResult* result) {
     return usb_transport_execute(transport, PROBE_OWNER, generation, &request, result);

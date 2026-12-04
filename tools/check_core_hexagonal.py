@@ -25,20 +25,10 @@ SLICE5_LEGACY_ALLOWLIST = {
     "core/bringup.c",
     "core/bringup_high.c",
     "core/bringup_vm.c",
-    "core/cpulocal.c",
     "core/dtb.c",
-    "core/kernel_probe.c",
     "core/kmain.c",
-    "core/kmsg.c",
     "core/mmu.c",
-    "core/panic.c",
     "core/prng.c",
-    "core/signal.c",
-    "core/spinlock.c",
-    "core/trap/entry.c",
-    "core/trap/fault.c",
-    "core/trap/proc/exec.c",
-    "core/usb_service.c",
 }
 
 ASM_PATTERNS = [
@@ -50,7 +40,7 @@ ASM_PATTERNS = [
 ARCH_PATTERNS = [
     (
         re.compile(
-            r"\b(?:esr_el1|far_el1|spsr_el1|ttbr0_el1|ttbr1_el1|"
+            r"\b(?:esr_el1|far_el1|elr_el1|sp_el0|spsr_el1|ttbr0_el1|ttbr1_el1|"
             r"mpidr_el1|tpidr_el1|cntpct_el0|cntfrq_el0|cntvct_el0|"
             r"sctlr_el1|vbar_el1|daifset|daifclr|id_aa64\w*|aarch64)\b"
         ),
@@ -187,6 +177,17 @@ def main() -> int:
                 )
         else:
             errors.extend(violations)
+
+    for port_header in sorted((root / "ports").glob("*.h")):
+        rel_path = port_header.relative_to(root).as_posix()
+        stripped = strip_comments_preserve_lines(
+            port_header.read_text(encoding="utf-8", errors="replace")
+        )
+        for lineno, line in enumerate(stripped.splitlines(), start=1):
+            for regex, label in ASM_PATTERNS:
+                m = regex.search(line)
+                if m:
+                    errors.append(f"{rel_path}:{lineno}: {label}: `{m.group(0)}`")
 
     if errors:
         print("Hexagonal core/ boundary check FAILED:", file=sys.stderr)

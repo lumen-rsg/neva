@@ -6,6 +6,8 @@
 #include "thread.h"
 #include "user_access.h"
 #ifndef NEVA_HOST_TEST
+#include "arch_cpu.h"
+#include "arch_trap.h"
 #include "panic.h"
 #include "debug.h"
 #endif
@@ -49,52 +51,32 @@ static void lease_destroy(NevaObject* object) {
     kfree(lease);
 }
 
-static uint64_t lease_rpc(NevaObject* object, const NevaMessage* message) {
-    UsbLease* lease = (UsbLease*)object;
-    if (!message || !message->caller
-        || (NevaObject*)message->caller->service_process != lease->process)
-        return NEVA_STATUS_ACCESS_DENIED;
+static uint64_t lease_rpc_submit(const UsbLease* lease,
+                                   const NevaMessage* message) {
     NevaUsbRequestV1 input;
-    if (message->method == USB_HOST_RPC_SUBMIT) {
-        if (message->arg1 != sizeof(input) || message->arg2)
-            return NEVA_STATUS_INVALID_ARGUMENT;
-        if (copy_from_rpc(message, &input, message->arg0, sizeof(input)) < 0)
-            return NEVA_STATUS_FAULT;
-        if (input.magic != NEVA_USB_REQUEST_MAGIC || input.version != NEVA_USB_ABI_VERSION
-            || input.size != sizeof(input) || input.reserved)
-            return NEVA_STATUS_INVALID_ARGUMENT;
-    } else if (message->method == USB_HOST_RPC_QUERY) {
-        if (message->arg1 != sizeof(NevaUsbResultV1) || message->arg2)
-            return NEVA_STATUS_INVALID_ARGUMENT;
-    } else if (message->method != USB_HOST_RPC_RETIRE || message->arg0
-               || message->arg1 || message->arg2) return NEVA_STATUS_NOT_SUPPORTED;
+    if (message->arg1 != sizeof(input) || message->arg2) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (copy_from_rpc(message, &input, message->arg0, sizeof(input)) < 0) {
+        return NEVA_STATUS_FAULT;
+    }
+    if (input.magic != NEVA_USB_REQUEST_MAGIC
+        || input.version != NEVA_USB_ABI_VERSION
+        || input.size != sizeof(input) || input.reserved) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
     uint64_t flags = spinlock_acquire_irqsave(&g_usb.lock);
-    if (lease->generation != g_usb.generation) {
-        unlock(flags);
-        return NEVA_STATUS_STALE;
-    }
-    if (message->method == USB_HOST_RPC_QUERY) {
-        NevaUsbResultV1 result = g_usb.result;
-        if (g_usb.cancel) {
-            result.status = NEVA_STATUS_CANCELLED;
-            result.actual_length = result.speed = 0;
-            for (size_t i = 0; i < sizeof(result.data); i++) result.data[i] = 0;
-        }
-        unlock(flags);
-        return copy_to_rpc(message, message->arg0, &result, sizeof(result)) < 0
-            ? NEVA_STATUS_FAULT : NEVA_STATUS_OK;
-    }
-    if (message->method == USB_HOST_RPC_RETIRE) {
-        if (g_usb.active) g_usb.cancel = 1;
-        unlock(flags);
-        return NEVA_STATUS_OK;
-    }
     NevaStatus status = NEVA_STATUS_OK;
-    if (!g_usb.active || g_usb.cancel) status = NEVA_STATUS_STALE;
-    else if (g_usb.result.state != NEVA_USB_READY && g_usb.result.state != NEVA_USB_DONE)
+    if (lease->generation != g_usb.generation || !g_usb.active || g_usb.cancel) {
+        status = NEVA_STATUS_STALE;
+    } else if (g_usb.result.state != NEVA_USB_READY
+               && g_usb.result.state != NEVA_USB_DONE) {
         status = NEVA_STATUS_BUSY;
-    else if (g_usb.result.sequence == UINT64_MAX) status = NEVA_STATUS_LIMIT_REACHED;
-    else if (input.sequence != g_usb.result.sequence + 1) status = NEVA_STATUS_STALE;
+    } else if (g_usb.result.sequence == UINT64_MAX) {
+        status = NEVA_STATUS_LIMIT_REACHED;
+    } else if (input.sequence != g_usb.result.sequence + 1) {
+        status = NEVA_STATUS_STALE;
+    }
     if (status == NEVA_STATUS_OK) {
         g_usb.request = (UsbTransportRequest){
             .operation = input.operation, .root_port = input.root_port,
@@ -114,6 +96,60 @@ static uint64_t lease_rpc(NevaObject* object, const NevaMessage* message) {
     return status;
 }
 
+static uint64_t lease_rpc_query(const UsbLease* lease,
+                                  const NevaMessage* message) {
+    if (message->arg1 != sizeof(NevaUsbResultV1) || message->arg2) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint64_t flags = spinlock_acquire_irqsave(&g_usb.lock);
+    if (lease->generation != g_usb.generation) {
+        unlock(flags);
+        return NEVA_STATUS_STALE;
+    }
+    NevaUsbResultV1 result = g_usb.result;
+    if (g_usb.cancel) {
+        result.status = NEVA_STATUS_CANCELLED;
+        result.actual_length = result.speed = 0;
+        for (size_t i = 0; i < sizeof(result.data); i++) result.data[i] = 0;
+    }
+    unlock(flags);
+    return copy_to_rpc(message, message->arg0, &result, sizeof(result)) < 0
+        ? NEVA_STATUS_FAULT : NEVA_STATUS_OK;
+}
+
+static uint64_t lease_rpc_retire(const UsbLease* lease,
+                                   const NevaMessage* message) {
+    if (message->arg0 || message->arg1 || message->arg2) {
+        return NEVA_STATUS_NOT_SUPPORTED;
+    }
+    uint64_t flags = spinlock_acquire_irqsave(&g_usb.lock);
+    if (lease->generation != g_usb.generation) {
+        unlock(flags);
+        return NEVA_STATUS_STALE;
+    }
+    if (g_usb.active) g_usb.cancel = 1;
+    unlock(flags);
+    return NEVA_STATUS_OK;
+}
+
+static uint64_t lease_rpc(NevaObject* object, const NevaMessage* message) {
+    UsbLease* lease = (UsbLease*)object;
+    if (!message || !message->caller
+        || (NevaObject*)message->caller->service_process != lease->process) {
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+    switch (message->method) {
+    case USB_HOST_RPC_SUBMIT:
+        return lease_rpc_submit(lease, message);
+    case USB_HOST_RPC_QUERY:
+        return lease_rpc_query(lease, message);
+    case USB_HOST_RPC_RETIRE:
+        return lease_rpc_retire(lease, message);
+    default:
+        return NEVA_STATUS_NOT_SUPPORTED;
+    }
+}
+
 static const INevaObjectVTable g_lease_vtable = {.rpc = lease_rpc, .destroy = lease_destroy};
 
 void usb_service_init(UsbTransport* transport) {
@@ -121,18 +157,55 @@ void usb_service_init(UsbTransport* transport) {
     spinlock_init(&g_usb.lock);
 }
 
-uint64_t usb_service_open(const NevaMessage* message) {
+static NevaStatus usb_validate_open_request(const NevaMessage* message,
+                                            NevaDeviceResourceOpenV1* request) {
     if (!message || !message->caller || !message->caller->service_process
-        || !message->caller->service_domain || !g_usb.transport) return NEVA_STATUS_BAD_STATE;
-    NevaDeviceResourceOpenV1 request;
-    if (message->arg1 != sizeof(request) || message->arg2) return NEVA_STATUS_INVALID_ARGUMENT;
-    if (copy_from_rpc(message, &request, message->arg0, sizeof(request)) < 0) return NEVA_STATUS_FAULT;
-    const uint32_t allowed = HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_ADMIN;
-    if (request.magic != NEVA_DEVICE_RESOURCE_OPEN_MAGIC || request.version != NEVA_DEVICE_ABI_VERSION
-        || request.size != sizeof(request) || request.resource_index || request.flags || request.reserved
-        || !request.requested_rights || (request.requested_rights & ~allowed))
+        || !message->caller->service_domain || !g_usb.transport) {
+        return NEVA_STATUS_BAD_STATE;
+    }
+    if (message->arg1 != sizeof(*request) || message->arg2) {
         return NEVA_STATUS_INVALID_ARGUMENT;
-    if (request.expected_reset_generation != 1) return NEVA_STATUS_STALE;
+    }
+    if (copy_from_rpc(message, request, message->arg0, sizeof(*request)) < 0) {
+        return NEVA_STATUS_FAULT;
+    }
+    const uint32_t allowed = HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT
+        | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_ADMIN;
+    if (request->magic != NEVA_DEVICE_RESOURCE_OPEN_MAGIC
+        || request->version != NEVA_DEVICE_ABI_VERSION
+        || request->size != sizeof(*request) || request->resource_index
+        || request->flags || request->reserved
+        || !request->requested_rights || (request->requested_rights & ~allowed)) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (request->expected_reset_generation != 1) return NEVA_STATUS_STALE;
+    return NEVA_STATUS_OK;
+}
+
+static NevaStatus usb_claim_lease_locked(UsbLease* lease, NevaObject** domain) {
+    if (g_usb.active) return NEVA_STATUS_BUSY;
+    if (g_usb.result.state == NEVA_USB_QUARANTINED) return NEVA_STATUS_IO;
+    if (g_usb.generation == UINT64_MAX) return NEVA_STATUS_LIMIT_REACHED;
+
+    lease->generation = ++g_usb.generation;
+    g_usb.domain = *domain;
+    *domain = NULL;
+    g_usb.active = 1;
+    g_usb.cancel = 0;
+    g_usb.transport_generation = 0;
+    g_usb.result = (NevaUsbResultV1){
+        .magic = NEVA_USB_RESULT_MAGIC, .version = NEVA_USB_ABI_VERSION,
+        .size = sizeof(g_usb.result), .generation = lease->generation,
+        .state = NEVA_USB_OPENING, .status = NEVA_STATUS_WOULD_BLOCK,
+    };
+    return NEVA_STATUS_OK;
+}
+
+uint64_t usb_service_open(const NevaMessage* message) {
+    NevaDeviceResourceOpenV1 request;
+    NevaStatus status = usb_validate_open_request(message, &request);
+    if (status != NEVA_STATUS_OK) return status;
+
     UsbLease* lease = kmalloc(sizeof(*lease));
     if (!lease) return NEVA_STATUS_NO_MEMORY;
     object_init_typed(&lease->base, &g_lease_vtable, NEVA_OBJECT_USB_HOST);
@@ -141,29 +214,16 @@ uint64_t usb_service_open(const NevaMessage* message) {
     // Keep an unpublished local reference until register succeeds or rollback
     // completes. No capability operation nests under the USB admission lock.
     object_acquire(&lease->base);
+
     uint64_t flags = spinlock_acquire_irqsave(&g_usb.lock);
-    NevaStatus status = NEVA_STATUS_OK;
-    if (g_usb.active) status = NEVA_STATUS_BUSY;
-    else if (g_usb.result.state == NEVA_USB_QUARANTINED) status = NEVA_STATUS_IO;
-    else if (g_usb.generation == UINT64_MAX) status = NEVA_STATUS_LIMIT_REACHED;
-    if (status == NEVA_STATUS_OK) {
-        lease->generation = ++g_usb.generation;
-        g_usb.domain = domain;
-        domain = NULL;
-        g_usb.active = 1;
-        g_usb.cancel = 0;
-        g_usb.transport_generation = 0;
-        g_usb.result = (NevaUsbResultV1){
-            .magic = NEVA_USB_RESULT_MAGIC, .version = NEVA_USB_ABI_VERSION,
-            .size = sizeof(g_usb.result), .generation = lease->generation,
-            .state = NEVA_USB_OPENING, .status = NEVA_STATUS_WOULD_BLOCK,
-        };
-    }
+    status = usb_claim_lease_locked(lease, &domain);
     unlock(flags);
     object_release(domain);
+
     uint64_t handle = status;
     if (status == NEVA_STATUS_OK) {
-        handle = process_handle_register(message->caller, &lease->base, request.requested_rights);
+        handle = process_handle_register(
+            message->caller, &lease->base, request.requested_rights);
         if (!handle) handle = (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
     }
     object_release(&lease->base);
@@ -259,9 +319,7 @@ static _Noreturn void usb_worker(void) {
         }
         // SVC saves this EL1 thread's continuation before blocking, just as
         // for EL0. WFE alone consumes our own lock-release SEV and busy-loops.
-        register uint64_t milliseconds __asm__("x0") = 1;
-        register uint64_t syscall __asm__("x8") = SYS_SLEEP;
-        __asm__ volatile("svc #0" : "+r"(milliseconds) : "r"(syscall) : "memory");
+        arch_kernel_sleep_ms(1);
     }
 }
 
@@ -275,8 +333,7 @@ void usb_service_start_worker(IConsole* console, PsciConduit conduit) {
     thread->id = scheduler_alloc_pid();
     thread->k_stack = stack;
     TrapFrame* frame = (TrapFrame*)(stack + 16384 - sizeof(*frame));
-    frame->elr_el1 = (uintptr_t)usb_worker;
-    frame->spsr_el1 = 0x345;
+    arch_trap_frame_init_kernel(frame, (uintptr_t)usb_worker, 0);
     thread->kernel_sp = (uintptr_t)frame;
     if (scheduler_add_thread(thread) < 0) panic_now("usb-worker-publication");
 }

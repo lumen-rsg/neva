@@ -1,4 +1,5 @@
 #include "kmsg.h"
+#include "arch_cpu.h"
 #include "spinlock.h"
 #include "console.h"
 #include "cpulocal.h"
@@ -33,15 +34,11 @@ static struct {
 // Console for dual-output
 extern IConsole* g_console;
 
-// Read the ARM generic timer counter directly. This is a free-running
-// 64-bit counter that starts at power-on, independent of timer IRQs.
 static inline uint64_t read_cntpct(void) {
 #ifdef NEVA_HOST_TEST
     return 0;
 #else
-    uint64_t val;
-    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(val));
-    return val;
+    return arch_counter_read();
 #endif
 }
 
@@ -139,8 +136,7 @@ void kmsg_init(void) {
 #ifdef NEVA_HOST_TEST
         g_timer_freq_khz = 1;
 #else
-        uint64_t freq;
-        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        uint64_t freq = arch_counter_frequency();
         g_timer_freq_khz = (uint32_t)(freq / 1000);
 #endif
     }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "arch_cpu.h"
 #include "thread.h"
 #include <stdint.h>
 
@@ -31,11 +32,9 @@ extern uint32_t g_cpu_count;
 // Initialize per-CPU data for the given CPU. Sets TPIDR_EL1.
 void cpulocal_init(uint32_t cpu_id);
 
-// Returns pointer to this CPU's CpuLocal (reads TPIDR_EL1).
+// Returns pointer to this CPU's CpuLocal.
 static inline CpuLocal* cpulocal_get(void) {
-    uint64_t val;
-    __asm__ volatile("mrs %0, tpidr_el1" : "=r"(val));
-    return (CpuLocal*)val;
+    return (CpuLocal*)arch_cpu_get_local();
 }
 
 // Convenience: current thread on this CPU.

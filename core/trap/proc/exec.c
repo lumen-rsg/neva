@@ -1,4 +1,5 @@
 #include "../trap_internal.h"
+#include "arch_trap.h"
 #include "debug.h"
 #include "device_resource.h"
 #include "elf.h"
@@ -17,6 +18,17 @@
 #define SYSCALL_ARGV_MAX 128
 
 extern void kfree(void* ptr);
+
+typedef struct ExecRequest {
+    NevaObject* executable;
+    int file_executable;
+    int vmo_executable;
+    char argv_buf[SYSCALL_ARGV_MAX];
+    size_t argv_len;
+    uint16_t argument_count;
+    uintptr_t exec_info;
+    size_t exec_info_length;
+} ExecRequest;
 
 static int copy_syscall_argv(NevaThread* current, uintptr_t user_argv,
                              size_t user_argv_len, char* kernel_argv,
@@ -37,24 +49,13 @@ static int copy_syscall_argv(NevaThread* current, uintptr_t user_argv,
     return 0;
 }
 
-void trap_sys_exec(TrapFrame* frame, uint64_t syscall_nr) {
-    NevaThread* current = scheduler_current_thread();
-    if (!current || !current->address_space) {
-        frame->x[0] = (uint64_t)-1;
-        return;
-    }
+static int exec_parse_request(NevaThread* current, const TrapFrame* frame,
+                              uint64_t syscall_nr, ExecRequest* out) {
+    if (frame->x[0] == 0 || frame->x[0] > UINT32_MAX) return -1;
 
-    // Pin the caller-selected executable capability and copy all
-    // user input before preparing replacement mappings. EL1 never
-    // performs pathname lookup on this path.
-    if (frame->x[0] == 0 || frame->x[0] > UINT32_MAX) {
-        frame->x[0] = (uint64_t)-1;
-        return;
-    }
-    neva_handle_t executable_handle = (neva_handle_t)frame->x[0];
     uint32_t executable_rights = 0;
     NevaObject* executable = process_handle_acquire(
-        current, executable_handle,
+        current, (neva_handle_t)frame->x[0],
         HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC,
         &executable_rights);
     int file_executable = executable
@@ -67,108 +68,92 @@ void trap_sys_exec(TrapFrame* frame, uint64_t syscall_nr) {
         && (executable_rights & HANDLE_RIGHT_EXECUTE_MAP) != 0;
     if (!file_executable && !vmo_executable) {
         object_release(executable);
-        frame->x[0] = (uint64_t)-1;
-        return;
+        return -1;
     }
+
     size_t argv_len = (size_t)frame->x[2];
     uint64_t argument_count_raw = frame->x[3];
     if (argument_count_raw > 16U
         || (argument_count_raw != 0 && argv_len == 0)) {
         object_release(executable);
-        frame->x[0] = (uint64_t)-1;
-        return;
+        return -1;
     }
-    uint16_t argument_count = (uint16_t)argument_count_raw;
+
     uintptr_t exec_info = (uintptr_t)frame->x[4];
     size_t exec_info_length = (size_t)frame->x[5];
-    if (syscall_nr == SYS_EXEC
-        || exec_info_length == 0) {
+    if (syscall_nr == SYS_EXEC || exec_info_length == 0) {
         exec_info = 0;
         exec_info_length = 0;
     } else if (!exec_info || exec_info_length > USER_PAGE_SIZE) {
         object_release(executable);
-        frame->x[0] = (uint64_t)-1;
-        return;
-    }
-    char argv_buf[SYSCALL_ARGV_MAX];
-    if (copy_syscall_argv(current, (uintptr_t)frame->x[1], argv_len,
-                             argv_buf, sizeof(argv_buf)) < 0) {
-        object_release(executable);
-        frame->x[0] = (uint64_t)-1;
-        return;
+        return -1;
     }
 
+    if (copy_syscall_argv(current, (uintptr_t)frame->x[1], argv_len,
+                          out->argv_buf, sizeof(out->argv_buf)) < 0) {
+        object_release(executable);
+        return -1;
+    }
+
+    out->executable = executable;
+    out->file_executable = file_executable;
+    out->vmo_executable = vmo_executable;
+    out->argv_len = argv_len;
+    out->argument_count = (uint16_t)argument_count_raw;
+    out->exec_info = exec_info;
+    out->exec_info_length = exec_info_length;
+    return 0;
+}
+
+static AddressSpace* exec_build_address_space(NevaThread* current,
+                                              const ExecRequest* req,
+                                              ElfLoadResult* elf_out,
+                                              int* actual_argc_out) {
     void* code_mem = NULL;
     uint32_t file_size = 0;
-    if (file_executable && service_read_boot_image(
-            executable, &code_mem, &file_size) != NEVA_STATUS_OK) {
-        object_release(executable);
-        frame->x[0] = (uint64_t)-1;
-        return;
+    if (req->file_executable && service_read_boot_image(
+            req->executable, &code_mem, &file_size) != NEVA_STATUS_OK) {
+        return NULL;
     }
 
-    // Prepare the complete replacement in an unpublished address
-    // space. Until this succeeds, the running image is untouched.
+    // Prepare the complete replacement in an unpublished address space.
+    // Until this succeeds, the running image is untouched.
     AddressSpace* new_as = mmu_create_address_space();
-    ElfLoadResult elf_result;
-    int actual_argc = 0;
     int load_status = -1;
     if (new_as) {
-        load_status = vmo_executable
-            ? elf_load_vmo(new_as, (VmObject*)executable, 0,
-                           &elf_result)
-            : elf_load(new_as, code_mem, file_size, 0,
-                       &elf_result);
+        load_status = req->vmo_executable
+            ? elf_load_vmo(new_as, (VmObject*)req->executable, 0, elf_out)
+            : elf_load(new_as, code_mem, file_size, 0, elf_out);
     }
-    if (!new_as
-        || load_status < 0
-        || (argument_count == 0
+
+    int setup_ok = new_as && load_status >= 0
+        && (req->argument_count == 0
             ? process_setup_user_address_space(
-                new_as, argv_len > 0 ? argv_buf : NULL,
-                argv_len, &actual_argc)
+                new_as, req->argv_len > 0 ? req->argv_buf : NULL,
+                req->argv_len, actual_argc_out)
             : process_setup_user_address_space_vector(
-                new_as, (const uint8_t*)argv_buf, argv_len,
-                argument_count, &actual_argc)) < 0
-        || process_copy_startup_info(
+                new_as, (const uint8_t*)req->argv_buf, req->argv_len,
+                req->argument_count, actual_argc_out)) >= 0
+        && process_copy_startup_info(
             new_as, current->address_space, current->id,
-            current->capability_sandboxed) < 0
-        || (exec_info_length != 0
-            && process_copy_exec_info(
-                new_as, current->address_space, exec_info,
-                exec_info_length) < 0)) {
-        if (load_status < 0) {
-            LOG_ERROR_U("EXEC: image load failed type=", executable->type);
-        }
-        kfree(code_mem);
-        object_release(executable);
-        trap_destroy_address_space(new_as);
-        frame->x[0] = (uint64_t)-1;
-        return;
-    }
+            current->capability_sandboxed) >= 0
+        && (req->exec_info_length == 0
+            || process_copy_exec_info(
+                new_as, current->address_space, req->exec_info,
+                req->exec_info_length) >= 0);
+
     kfree(code_mem);
-    object_release(executable);
+    if (!setup_ok) {
+        if (load_status < 0) {
+            LOG_ERROR_U("EXEC: image load failed type=", req->executable->type);
+        }
+        trap_destroy_address_space(new_as);
+        return NULL;
+    }
+    return new_as;
+}
 
-    service_process_exec_committed(current);
-
-    // Point of no return. Release external mappings while the old
-    // address space is still active, then switch TTBR0 before
-    // reclaiming any of its page-table pages.
-    shm_unmap_all(current);
-    frame_grant_unmap_all(current);
-    device_resource_unmap_all(current);
-    ipc_buffer_cleanup_thread(current);
-
-    current->brk_floor = elf_result.brk_base;
-    current->brk_base = elf_result.brk_base;
-    current->brk_limit = elf_result.brk_base + (2048 * MMU_PAGE_SIZE);
-
-    // All fallible image preparation is complete. Detach the
-    // process-local CLOEXEC set and publish the new address space
-    // at one commit point. TTBR0 changes with local IRQs masked;
-    // final destructors run afterward without the capability lock.
-    AddressSpace* old_as = process_handle_exec_commit(current, new_as);
-    trap_destroy_address_space(old_as);
-
+static void exec_reset_signals(NevaThread* current) {
     // Exec preserves ignored dispositions, pending signals, and the mask.
     uint64_t signal_flags = scheduler_signal_state_lock();
     uint32_t inherited_mask = current->signals.blocked;
@@ -189,8 +174,9 @@ void trap_sys_exec(TrapFrame* frame, uint64_t syscall_nr) {
         }
     }
     scheduler_signal_state_unlock(signal_flags);
+}
 
-    // Reset IPC state
+static void exec_reset_thread_state(NevaThread* current) {
     current->ipc_peer = 0;
     current->ipc_state = IPC_NONE;
     current->ipc_transfer_handle = 0;
@@ -203,36 +189,72 @@ void trap_sys_exec(TrapFrame* frame, uint64_t syscall_nr) {
     current->ipc_recv_async = 0;
     current->wait.reason = BLOCK_REASON_NONE;
 
-    // Reset async IPC state
     for (int a = 0; a < IPC_ASYNC_SLOTS; a++) {
         current->async_slots[a].target_pid = 0;
     }
     current->async_count = 0;
     current->ipc_wait_slot = 0xFF;
 
-    // Ensure stale mapping metadata cannot survive a corrupt or
-    // concurrently revoked SHM handle at the commit boundary.
+    // Ensure stale mapping metadata cannot survive a corrupt or concurrently
+    // revoked SHM handle at the commit boundary.
     for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
         current->shm_mappings[i].handle = 0;
         current->shm_mappings[i].vaddr = 0;
         current->shm_mappings[i].page_count = 0;
     }
 
-    // A replacement image starts with a clean architectural FP
-    // environment. Clear the live bank as well as the scheduler
-    // image because this exec path may return without switching.
+    // A replacement image starts with a clean architectural FP environment.
+    // Clear the live bank as well as the scheduler image because this exec
+    // path may return without switching.
     uint8_t* fp_state = (uint8_t*)&current->fp_state;
     for (size_t i = 0; i < sizeof(NevaFpState); i++) fp_state[i] = 0;
     fp_context_restore(&current->fp_state);
+}
 
-    // Forge new TrapFrame on current kernel stack
-    uint8_t* fp = (uint8_t*)frame;
-    for (size_t i = 0; i < sizeof(TrapFrame); i++) fp[i] = 0;
-    frame->elr_el1 = elf_result.entry_point;
-    frame->sp_el0 = USER_STACK_TOP;
-    frame->spsr_el1 = 0x340;  // EL0t, IRQ unmasked
-    frame->lr = USER_TRAMPOLINE_BASE;
-    frame->x[0] = (uint64_t)actual_argc;
-    frame->x[1] = (actual_argc > 0) ? USER_ARGV_BASE : 0;
-    frame->x[2] = exec_info_length ? USER_EXEC_INFO_BASE : 0;
+void trap_sys_exec(TrapFrame* frame, uint64_t syscall_nr) {
+    NevaThread* current = scheduler_current_thread();
+    if (!current || !current->address_space) {
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
+
+    ExecRequest req = { 0 };
+    if (exec_parse_request(current, frame, syscall_nr, &req) < 0) {
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
+
+    ElfLoadResult elf_result = { 0 };
+    int actual_argc = 0;
+    AddressSpace* new_as = exec_build_address_space(
+        current, &req, &elf_result, &actual_argc);
+    object_release(req.executable);
+    if (!new_as) {
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
+
+    service_process_exec_committed(current);
+
+    // Point of no return. Release external mappings while the old address space
+    // is still active, then switch active space before reclaiming tables.
+    shm_unmap_all(current);
+    frame_grant_unmap_all(current);
+    device_resource_unmap_all(current);
+    ipc_buffer_cleanup_thread(current);
+
+    current->brk_floor = elf_result.brk_base;
+    current->brk_base = elf_result.brk_base;
+    current->brk_limit = elf_result.brk_base + (2048 * MMU_PAGE_SIZE);
+
+    AddressSpace* old_as = process_handle_exec_commit(current, new_as);
+    trap_destroy_address_space(old_as);
+
+    exec_reset_signals(current);
+    exec_reset_thread_state(current);
+
+    arch_trap_frame_init_user(
+        frame, elf_result.entry_point, USER_STACK_TOP, USER_TRAMPOLINE_BASE,
+        (uint64_t)actual_argc, (actual_argc > 0) ? USER_ARGV_BASE : 0,
+        req.exec_info_length ? USER_EXEC_INFO_BASE : 0);
 }

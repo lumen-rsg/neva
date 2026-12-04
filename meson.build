@@ -173,6 +173,8 @@ kernel_sources = files(
     'adapters/arm64_fp_context.c',
     'adapters/arch/arm64/cpu.c',
     'adapters/arch/arm64/mmio_decode.c',
+    'adapters/arch/arm64/spinlock.c',
+    'adapters/arch/arm64/trap_frame.c',
     'adapters/platform/device_discovery.c',
     'core/sched/registry.c',
     'core/sched/wait.c',
@@ -215,7 +217,6 @@ kernel_sources = files(
     'core/dtb.c',
     'core/stack_protector.c',
     'core/signal.c',
-    'core/spinlock.c',
     'core/cpulocal.c',
     'core/credential.c',
     'core/process_authority.c',
@@ -233,6 +234,8 @@ if usb_probe or usb_service
 endif
 if usb_probe
     kernel_sources += files('core/usb_probe.c', 'core/usb_descriptor.c')
+else
+    kernel_sources += files('adapters/usb_probe_stub.c')
 endif
 if usb_service
     kernel_sources += files('core/usb_service.c')
@@ -338,6 +341,29 @@ core_platformless_sources = files(
     'core/sched/signal.c',
     'core/sched/reap.c',
     'core/sched/switch.c',
+    'core/trap/entry.c',
+    'core/trap/fault.c',
+    'core/trap/irq.c',
+    'core/trap/dispatch.c',
+    'core/trap/rpc.c',
+    'core/trap/signal.c',
+    'core/trap/cap.c',
+    'core/trap/cred.c',
+    'core/trap/sync.c',
+    'core/trap/proc/wait.c',
+    'core/trap/proc/fork.c',
+    'core/trap/proc/exec.c',
+    'core/trap/ipc/call.c',
+    'core/trap/ipc/recv.c',
+    'core/trap/ipc/reply.c',
+    'core/trap/ipc/wait.c',
+    'core/trap/vm/map.c',
+    'core/trap/vm/pager.c',
+    'core/signal.c',
+    'core/cpulocal.c',
+    'core/kmsg.c',
+    'core/panic.c',
+    'core/kernel_probe.c',
 )
 
 neva_core_platformless_check = static_library(

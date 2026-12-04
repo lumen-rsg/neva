@@ -6,6 +6,7 @@
 
 #include "signal.h"
 #include "signal_runtime.h"
+#include "arch_trap.h"
 #include "service_runtime.h"
 #include "thread.h"
 #include "mmu.h"
@@ -69,14 +70,9 @@ uint64_t signal_deliver(TrapFrame* frame, int sig, NevaThread* t) {
     t->signals.synchronous &= ~(1U << sig);
 
     // Forge new frame to enter signal handler
-    uint8_t* fp = (uint8_t*)frame;
-    for (size_t i = 0; i < sizeof(TrapFrame); i++) fp[i] = 0;
-
-    frame->elr_el1 = (uintptr_t)handler;           // Enter handler
-    frame->x[0] = (uint64_t)sig;                    // Argument: signal number
-    frame->lr = USER_SIGTRAMP_BASE;                  // Return to trampoline → sigreturn
-    frame->sp_el0 = t->signals.saved_frame.sp_el0;  // Keep same stack
-    frame->spsr_el1 = 0x340;                         // EL0t, IRQ unmasked
+    arch_trap_frame_init_signal(
+        frame, (uintptr_t)handler, sig, USER_SIGTRAMP_BASE,
+        arch_trap_frame_user_sp(&t->signals.saved_frame));
 
     return (uint64_t)frame;
 }
@@ -90,7 +86,7 @@ static int lowest_signal(uint32_t pending) {
 
 int signal_prepare_user_frame(TrapFrame* frame, NevaThread* thread) {
     if (!frame || !thread || !thread->address_space
-        || (frame->spsr_el1 & 0xFU) != 0) {
+        || !arch_trap_frame_is_user(frame)) {
         return 0;
     }
 
@@ -109,10 +105,10 @@ int signal_prepare_user_frame(TrapFrame* frame, NevaThread* thread) {
         }
         thread->signals.synchronous &= ~bit;
         (void)signal_deliver(frame, sig, thread);
-        // Neva's legacy handler-return extension skips one A64 instruction.
+        // Neva's legacy handler-return extension skips one instruction.
         // Portable fault handlers must escape or terminate instead of relying
         // on this (in particular for invalid PC/SP faults).
-        thread->signals.saved_frame.elr_el1 += 4;
+        arch_trap_frame_advance_pc(&thread->signals.saved_frame);
         return 0;
     }
 
@@ -145,7 +141,7 @@ uint64_t signal_prepare_user_return(TrapFrame* frame) {
     service_process_refresh_job_control(scheduler_current_thread());
     uint64_t flags = scheduler_signal_state_lock();
     NevaThread* current = scheduler_current_thread();
-    if (current && (frame->spsr_el1 & 0xFU) == 0 && current->state == THREAD_STOPPED) {
+    if (current && arch_trap_frame_is_user(frame) && current->state == THREAD_STOPPED) {
         scheduler_signal_state_unlock(flags);
         return scheduler_switch((uint64_t)frame);
     }

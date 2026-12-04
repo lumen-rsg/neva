@@ -1,4 +1,5 @@
 #pragma once
+#include "arch_cpu.h"
 #include <stdint.h>
 
 // Maximum number of registered IRQ handlers
@@ -24,12 +25,11 @@ void irq_dispatch(uint32_t intid);
 // Returns non-zero when an immutable handler registration exists.
 int irq_has_handler(uint32_t intid);
 
-// IRQ masking helpers (DAIF register)
-// DAIFSet/DAIFClr immediate: bit3=D, bit2=A, bit1=I(IRQ), bit0=F.
+// IRQ masking helpers.
 static inline void irq_disable(void) {
-    __asm__ volatile("msr daifset, #2" ::: "memory");
+    arch_irq_disable();
 }
 
 static inline void irq_enable(void) {
-    __asm__ volatile("msr daifclr, #2" ::: "memory");
+    arch_irq_enable();
 }

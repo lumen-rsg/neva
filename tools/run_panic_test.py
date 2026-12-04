@@ -11,7 +11,7 @@ import time
 
 REQUIRED = (
     b"PANIC_RECORD version=1",
-    b"cpu=0 reason=el1-sync-fault",
+    b"cpu=0 reason=kernel-sync-fault",
     b"PANIC_CONTEXT registers=31 backtrace=",
     b"PANIC_BT index=0 text_offset=0x",
     b"PANIC_RECORD complete=1\n",

@@ -1,5 +1,6 @@
 #include "device_internal.h"
 #include "arch_mmio.h"
+#include "arch_trap.h"
 #include "mmu.h"
 #include "user_access.h"
 
@@ -116,7 +117,7 @@ int device_resource_handle_mmio_fault(NevaThread* thread, TrapFrame* frame,
     }
     uint32_t instruction = 0;
     if (copy_from_user(thread->address_space, &instruction,
-                       (uintptr_t)frame->elr_el1, sizeof(instruction)) < 0) {
+                       arch_trap_frame_pc(frame), sizeof(instruction)) < 0) {
         return 0;
     }
 
