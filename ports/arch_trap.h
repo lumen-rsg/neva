@@ -2,6 +2,7 @@
 
 #include "thread.h"
 #include "panic.h"
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct ArchUserFaultInfo {
@@ -35,6 +36,9 @@ void arch_trap_frame_init_signal(TrapFrame* frame, uintptr_t handler,
                                  uintptr_t user_sp);
 void arch_trap_frame_init_kernel(TrapFrame* frame, uintptr_t entry,
                                  uint64_t arg0);
+
+const uint8_t* arch_user_exit_trampoline(size_t* out_size);
+const uint8_t* arch_user_signal_trampoline(size_t* out_size);
 
 void arch_panic_capture_trap(PanicRecord* record, const TrapFrame* frame);
 void arch_panic_capture_current(PanicRecord* record, uintptr_t sp,

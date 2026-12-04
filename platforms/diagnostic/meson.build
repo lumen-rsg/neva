@@ -8,11 +8,11 @@ if get_option('platform') == 'orangepi-5-ultra'
 endif
 diagnostic = executable(
     'neva-diagnostic',
-    files('../../boot/diagnostic.S', '../../core/bringup.c', '../../core/dtb.c',
-          '../../core/lib.c', '../../core/boot_pmm.c', '../../core/pmm.c', '../../core/spinlock.c',
+    files('../../boot/diagnostic.S', '../../adapters/arch/arm64/bringup.c', '../../adapters/platform/dtb.c',
+          '../../core/lib.c', '../../core/boot_pmm.c', '../../core/pmm.c', '../../adapters/arch/arm64/spinlock.c',
           '../../adapters/linear_physical_access.c', '../../adapters/arm64_boot_mmu.c',
           '../../adapters/arm64_boot_gic.c', '../../adapters/arm64_psci.c', '../../adapters/arm64_address_space.c',
-          '../../core/asid.c', '../../core/bringup_vm.c', diagnostic_uart),
+          '../../core/asid.c', '../../adapters/arch/arm64/bringup_vm.c', diagnostic_uart),
     name_suffix: 'elf',
     pie: false,
     include_directories: include_directories('../../ports'),

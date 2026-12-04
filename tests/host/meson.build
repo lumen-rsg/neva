@@ -396,7 +396,7 @@ test('timekeeping', timekeeping_test, suite: 'host')
 
 dtb_test = executable(
     'dtb_test',
-    files('../../core/dtb.c', 'dtb_test.c'),
+    files('../../adapters/platform/dtb.c', 'dtb_test.c'),
     native: true,
     c_args: host_test_args + ['-DLOG_LEVEL=4'],
     include_directories: host_include_dirs,

@@ -1,7 +1,7 @@
 //
 // Cryptographic Pseudo-Random Number Generator Interface for Neva OS
 // ChaCha20 fast-key-erasure CSPRNG seeded from architectural counters and
-// optional VirtIO-RNG hardware entropy.
+// optional hardware entropy.
 //
 
 #pragma once
@@ -14,9 +14,10 @@
 // Seed the PRNG state. Should be called once at boot with an entropy source.
 void prng_seed(uint64_t seed);
 
-// Probe VirtIO-MMIO transports for VirtIO-RNG (device ID 4) and mix initial
-// hardware entropy into the CSPRNG pool. Safe no-op if no VirtIO-RNG exists.
-void prng_init_virtio_rng(uintptr_t virtio_mmio_base, uint32_t virtio_mmio_count);
+// Attach an optional hardware entropy reader and mix initial hardware entropy
+// into the CSPRNG pool. Returns 0 on success, -1 if unavailable.
+typedef size_t (*PrngHwReadFn)(uint8_t* dst, size_t len);
+int prng_attach_hw_rng(PrngHwReadFn read_fn);
 
 // Mix additional entropy bytes into the CSPRNG state.
 void prng_mix_entropy(const uint8_t* data, size_t len);

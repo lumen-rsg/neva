@@ -149,6 +149,26 @@ void arch_trap_frame_init_kernel(TrapFrame* frame, uintptr_t entry,
     frame->x[0] = arg0;
 }
 
+const uint8_t* arch_user_exit_trampoline(size_t* out_size) {
+    // mov x8, #4; svc #0 (SYS_EXIT)
+    static const uint8_t trampoline[] = {
+        0x48, 0x00, 0x80, 0xd2,
+        0x01, 0x00, 0x00, 0xd4,
+    };
+    if (out_size) *out_size = sizeof(trampoline);
+    return trampoline;
+}
+
+const uint8_t* arch_user_signal_trampoline(size_t* out_size) {
+    // mov x8, #15; svc #0 (SYS_SIGRETURN)
+    static const uint8_t trampoline[] = {
+        0xE8, 0x01, 0x80, 0xD2,
+        0x01, 0x00, 0x00, 0xD4,
+    };
+    if (out_size) *out_size = sizeof(trampoline);
+    return trampoline;
+}
+
 void arch_panic_capture_trap(PanicRecord* record, const TrapFrame* frame) {
     if (!record || !frame) return;
     record->kernel_sp = (uintptr_t)frame + sizeof(*frame);

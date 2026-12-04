@@ -1,9 +1,13 @@
 #pragma once
 
 #include "mmu.h"
+#include "vm.h"
 
 #include <stddef.h>
 #include <stdint.h>
+
+// Publish a VMA reservation into an address space under its VM lock.
+int process_publish_area(AddressSpace* as, const VmAreaSpec* spec);
 
 // Populate stack, trampolines, and argv in a fresh address space. The caller
 // owns the address space and tears it down if construction fails.

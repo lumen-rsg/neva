@@ -17,6 +17,10 @@ void arch_memory_barrier_system(void) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+void arch_memory_barrier_store(void) {
+    __asm__ volatile("dsb ishst" ::: "memory");
+}
+
 uintptr_t arch_read_stack_pointer(void) {
     uintptr_t sp;
     __asm__ volatile("mov %0, sp" : "=r"(sp));
@@ -27,6 +31,10 @@ uint64_t arch_cpu_read_id(void) {
     uint64_t mpidr;
     __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
     return mpidr;
+}
+
+uint64_t arch_cpu_affinity_id(void) {
+    return arch_cpu_read_id() & 0x000000FF00FFFFFFULL;
 }
 
 void* arch_cpu_get_local(void) {
@@ -54,6 +62,12 @@ void arch_irq_disable_all(void) {
 uint64_t arch_counter_read(void) {
     uint64_t val;
     __asm__ volatile("mrs %0, cntpct_el0" : "=r"(val));
+    return val;
+}
+
+uint64_t arch_virtual_counter_read(void) {
+    uint64_t val;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(val));
     return val;
 }
 

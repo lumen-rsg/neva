@@ -8,9 +8,9 @@ if get_option('platform') == 'orangepi-5-ultra'
 endif
 high_kernel = executable(
     'neva-high',
-    files('../../boot/diagnostic.S', '../../boot/high.S', '../../core/bringup_high.c',
-          '../../core/dtb.c', '../../core/lib.c', '../../core/boot_pmm.c', '../../core/pmm.c',
-          '../../core/spinlock.c', '../../adapters/linear_physical_access.c',
+    files('../../boot/diagnostic.S', '../../boot/high.S', '../../adapters/arch/arm64/bringup_high.c',
+          '../../adapters/platform/dtb.c', '../../core/lib.c', '../../core/boot_pmm.c', '../../core/pmm.c',
+          '../../adapters/arch/arm64/spinlock.c', '../../adapters/linear_physical_access.c',
           '../../adapters/arm64_high_boot.c', '../../adapters/arm64_boot_gic.c',
           '../../adapters/arm64_psci.c', high_uart),
     name_suffix: 'elf', pie: false,

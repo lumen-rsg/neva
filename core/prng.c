@@ -1,6 +1,6 @@
 //
 // ChaCha20 Fast-Key-Erasure CSPRNG for Neva OS
-// Seeded from architectural counters and optional VirtIO-RNG (device ID 4).
+// Seeded from architectural counters and optional hardware entropy.
 //
 
 #include "prng.h"
@@ -9,9 +9,7 @@
 #include <stdint.h>
 
 #if !defined(NEVA_HOST_TEST)
-#include "kernel_address.h"
-#include "physical_access.h"
-#include "pmm.h"
+#include "arch_cpu.h"
 #include "spinlock.h"
 #endif
 
@@ -57,10 +55,8 @@ static void secure_zero(volatile void* ptr, size_t len) {
 }
 
 static uint64_t read_arch_counter(void) {
-#if defined(__aarch64__) && !defined(NEVA_HOST_TEST)
-    uint64_t cnt;
-    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cnt));
-    return cnt;
+#if !defined(NEVA_HOST_TEST)
+    return arch_counter_read();
 #else
     return 0;
 #endif
@@ -173,260 +169,29 @@ static void mix_entropy_locked(const uint8_t* data, size_t len) {
 }
 
 // ============================================================================
-// VirtIO-RNG Driver (VirtIO Device ID 4, MMIO v1/v2)
+// Hardware Entropy Hook
 // ============================================================================
 
-#if !defined(NEVA_HOST_TEST)
+#define PRNG_HW_RESEED_INTERVAL 65536ULL
 
-#define VRNG_MMIO_FALLBACK_BASE   0x0A000000UL
-#define VRNG_MMIO_STRIDE          0x200UL
-#define VRNG_MMIO_MAGIC           0x000U
-#define VRNG_MMIO_VERSION         0x004U
-#define VRNG_MMIO_DEVICE_ID       0x008U
-#define VRNG_MMIO_DEV_FEAT        0x010U
-#define VRNG_MMIO_DEV_FEAT_SEL    0x014U
-#define VRNG_MMIO_DRV_FEAT        0x020U
-#define VRNG_MMIO_DRV_FEAT_SEL    0x024U
-#define VRNG_MMIO_GUEST_PAGE_SIZE 0x028U
-#define VRNG_MMIO_QUEUE_SEL       0x030U
-#define VRNG_MMIO_QUEUE_NUM_MAX   0x034U
-#define VRNG_MMIO_QUEUE_NUM       0x038U
-#define VRNG_MMIO_QUEUE_ALIGN     0x03CU
-#define VRNG_MMIO_QUEUE_PFN       0x040U
-#define VRNG_MMIO_QUEUE_READY     0x044U
-#define VRNG_MMIO_QUEUE_NOTIFY    0x050U
-#define VRNG_MMIO_INT_STATUS      0x060U
-#define VRNG_MMIO_INT_ACK         0x064U
-#define VRNG_MMIO_STATUS          0x070U
-#define VRNG_MMIO_DESC_LOW        0x080U
-#define VRNG_MMIO_DESC_HIGH       0x084U
-#define VRNG_MMIO_AVAIL_LOW       0x090U
-#define VRNG_MMIO_AVAIL_HIGH      0x094U
-#define VRNG_MMIO_USED_LOW        0x0A0U
-#define VRNG_MMIO_USED_HIGH       0x0A4U
+static PrngHwReadFn g_hw_rng_read = NULL;
 
-#define VRNG_MAGIC_VALUE          0x74726976U
-#define VRNG_DEVICE_ID_ENTROPY    4U
-#define VRNG_STATUS_ACK           1U
-#define VRNG_STATUS_DRIVER        2U
-#define VRNG_STATUS_DRIVER_OK     4U
-#define VRNG_STATUS_FEATURES_OK   8U
-#define VRNG_STATUS_FAILED        128U
-#define VRNG_F_VERSION_1          (1ULL << 32)
-#define VRNG_DESC_F_WRITE         2U
-#define VRNG_QUEUE_DESIRED        8U
-#define VRNG_DMA_BUF_OFFSET       5120U
-#define VRNG_DMA_BUF_MAX          64U
-#define VRNG_RESEED_INTERVAL      65536U
+int prng_attach_hw_rng(PrngHwReadFn read_fn) {
+    if (!read_fn) return -1;
+    ensure_lock_init();
+    uint8_t hw_seed[32];
+    size_t got = read_fn(hw_seed, sizeof(hw_seed));
+    if (got == 0) return -1;
 
-typedef struct {
-    uint64_t addr;
-    uint32_t len;
-    uint16_t flags;
-    uint16_t next;
-} VrngDesc;
-
-typedef struct {
-    uint16_t flags;
-    uint16_t idx;
-    uint16_t ring[VRNG_QUEUE_DESIRED];
-    uint16_t used_event;
-} VrngAvail;
-
-typedef struct {
-    uint32_t id;
-    uint32_t len;
-} VrngUsedElem;
-
-typedef struct {
-    uint16_t flags;
-    uint16_t idx;
-    VrngUsedElem ring[VRNG_QUEUE_DESIRED];
-} VrngUsed;
-
-static uintptr_t g_vrng_mmio_phys = 0;
-static uintptr_t g_vrng_ring_phys = 0;
-static uint8_t* g_vrng_ring_va = NULL;
-static uint32_t g_vrng_queue_num = 0;
-static uint16_t g_vrng_avail_idx = 0;
-static uint16_t g_vrng_used_idx = 0;
-static int g_vrng_active = 0;
-
-static inline uint32_t vrng_read32(uintptr_t phys, uint32_t offset) {
-    return *(volatile uint32_t*)mmio_to_kernel(phys + offset);
-}
-
-static inline void vrng_write32(uintptr_t phys, uint32_t offset, uint32_t val) {
-    *(volatile uint32_t*)mmio_to_kernel(phys + offset) = val;
-}
-
-static int vrng_reset(uintptr_t phys) {
-    vrng_write32(phys, VRNG_MMIO_STATUS, 0);
-    for (int i = 0; i < 1000000; i++) {
-        if (vrng_read32(phys, VRNG_MMIO_STATUS) == 0) return 0;
-    }
-    return -1;
-}
-
-static size_t vrng_read_locked(uint8_t* dst, uint32_t req_len) {
-    if (!g_vrng_active || !dst || req_len == 0) return 0;
-    if (req_len > VRNG_DMA_BUF_MAX) req_len = VRNG_DMA_BUF_MAX;
-
-    volatile VrngDesc* desc = (volatile VrngDesc*)g_vrng_ring_va;
-    volatile VrngAvail* avail = (volatile VrngAvail*)(g_vrng_ring_va + 128U);
-    volatile VrngUsed* used = (volatile VrngUsed*)(g_vrng_ring_va + 4096U);
-    uint8_t* dma_va = g_vrng_ring_va + VRNG_DMA_BUF_OFFSET;
-    uintptr_t dma_phys = g_vrng_ring_phys + VRNG_DMA_BUF_OFFSET;
-
-    desc[0].addr = (uint64_t)dma_phys;
-    desc[0].len = req_len;
-    desc[0].flags = VRNG_DESC_F_WRITE;
-    desc[0].next = 0;
-
-    avail->ring[g_vrng_avail_idx % g_vrng_queue_num] = 0;
-    __asm__ volatile("dmb ish" ::: "memory");
-    g_vrng_avail_idx++;
-    avail->idx = g_vrng_avail_idx;
-    __asm__ volatile("dsb sy" ::: "memory");
-
-    vrng_write32(g_vrng_mmio_phys, VRNG_MMIO_QUEUE_NOTIFY, 0);
-
-    for (int i = 0; i < 2000000; i++) {
-        __asm__ volatile("dmb ish" ::: "memory");
-        if (used->idx != g_vrng_used_idx) {
-            uint32_t u_len = used->ring[g_vrng_used_idx % g_vrng_queue_num].len;
-            g_vrng_used_idx++;
-            uint32_t ack = vrng_read32(g_vrng_mmio_phys, VRNG_MMIO_INT_STATUS);
-            if (ack) vrng_write32(g_vrng_mmio_phys, VRNG_MMIO_INT_ACK, ack);
-            if (u_len > req_len) u_len = req_len;
-            for (uint32_t j = 0; j < u_len; j++) dst[j] = dma_va[j];
-            secure_zero(dma_va, VRNG_DMA_BUF_MAX);
-            return u_len;
-        }
-    }
+    uint64_t flags = prng_lock_acquire(&g_prng_lock);
+    mix_entropy_locked(hw_seed, got);
+    g_hw_rng_read = read_fn;
+    g_entropy_flags |= NEVA_ENTROPY_STATUS_READY | NEVA_ENTROPY_STATUS_HW_RNG;
+    g_bytes_since_reseed = 0;
+    prng_lock_release(&g_prng_lock, flags);
+    secure_zero(hw_seed, sizeof(hw_seed));
     return 0;
 }
-
-void prng_init_virtio_rng(uintptr_t virtio_mmio_base, uint32_t virtio_mmio_count) {
-    ensure_lock_init();
-    uintptr_t base = virtio_mmio_base ? virtio_mmio_base : VRNG_MMIO_FALLBACK_BASE;
-    uint32_t count = virtio_mmio_count ? virtio_mmio_count : 32U;
-    if (count > 32U) count = 32U;
-
-    for (uint32_t i = 0; i < count; i++) {
-        uintptr_t phys = base + (uintptr_t)i * VRNG_MMIO_STRIDE;
-        if (vrng_read32(phys, VRNG_MMIO_MAGIC) != VRNG_MAGIC_VALUE) continue;
-        uint32_t ver = vrng_read32(phys, VRNG_MMIO_VERSION);
-        if (ver != 1U && ver != 2U) continue;
-        if (vrng_read32(phys, VRNG_MMIO_DEVICE_ID) != VRNG_DEVICE_ID_ENTROPY) continue;
-
-        if (vrng_reset(phys) < 0) continue;
-        vrng_write32(phys, VRNG_MMIO_STATUS, VRNG_STATUS_ACK);
-        vrng_write32(phys, VRNG_MMIO_STATUS, VRNG_STATUS_ACK | VRNG_STATUS_DRIVER);
-
-        if (ver == 2U) {
-            vrng_write32(phys, VRNG_MMIO_DEV_FEAT_SEL, 1);
-            uint32_t hi = vrng_read32(phys, VRNG_MMIO_DEV_FEAT);
-            if (!(hi & 1U)) {
-                vrng_write32(phys, VRNG_MMIO_STATUS, VRNG_STATUS_FAILED);
-                continue;
-            }
-            vrng_write32(phys, VRNG_MMIO_DRV_FEAT_SEL, 0);
-            vrng_write32(phys, VRNG_MMIO_DRV_FEAT, 0);
-            vrng_write32(phys, VRNG_MMIO_DRV_FEAT_SEL, 1);
-            vrng_write32(phys, VRNG_MMIO_DRV_FEAT, 1U);
-            vrng_write32(phys, VRNG_MMIO_STATUS,
-                         VRNG_STATUS_ACK | VRNG_STATUS_DRIVER | VRNG_STATUS_FEATURES_OK);
-            if (!(vrng_read32(phys, VRNG_MMIO_STATUS) & VRNG_STATUS_FEATURES_OK)) {
-                vrng_write32(phys, VRNG_MMIO_STATUS, VRNG_STATUS_FAILED);
-                continue;
-            }
-        } else {
-            vrng_write32(phys, VRNG_MMIO_DRV_FEAT_SEL, 0);
-            vrng_write32(phys, VRNG_MMIO_DRV_FEAT, 0);
-        }
-
-        vrng_write32(phys, VRNG_MMIO_QUEUE_SEL, 0);
-        uint32_t qmax = vrng_read32(phys, VRNG_MMIO_QUEUE_NUM_MAX);
-        if (qmax == 0) {
-            vrng_write32(phys, VRNG_MMIO_STATUS, VRNG_STATUS_FAILED);
-            continue;
-        }
-        uint32_t qnum = qmax < VRNG_QUEUE_DESIRED ? qmax : VRNG_QUEUE_DESIRED;
-        // Round down to power of two if needed
-        uint32_t p2 = 1U;
-        while ((p2 << 1U) <= qnum) p2 <<= 1U;
-        qnum = p2;
-
-        uintptr_t vring_phys = pmm_alloc_pages(1); // 2 pages = 8 KiB
-        if (!vring_phys) {
-            vrng_write32(phys, VRNG_MMIO_STATUS, VRNG_STATUS_FAILED);
-            return;
-        }
-        uint8_t* vring_va = (uint8_t*)physical_to_kernel(vring_phys);
-        secure_zero(vring_va, 8192U);
-
-        vrng_write32(phys, VRNG_MMIO_QUEUE_NUM, qnum);
-        if (ver == 1U) {
-            vrng_write32(phys, VRNG_MMIO_GUEST_PAGE_SIZE, 4096U);
-            vrng_write32(phys, VRNG_MMIO_QUEUE_ALIGN, 4096U);
-            vrng_write32(phys, VRNG_MMIO_QUEUE_PFN, (uint32_t)(vring_phys >> 12));
-        } else {
-            uint64_t desc_p = (uint64_t)vring_phys;
-            uint64_t avail_p = (uint64_t)(vring_phys + 128U);
-            uint64_t used_p = (uint64_t)(vring_phys + 4096U);
-            vrng_write32(phys, VRNG_MMIO_DESC_LOW, (uint32_t)desc_p);
-            vrng_write32(phys, VRNG_MMIO_DESC_HIGH, (uint32_t)(desc_p >> 32));
-            vrng_write32(phys, VRNG_MMIO_AVAIL_LOW, (uint32_t)avail_p);
-            vrng_write32(phys, VRNG_MMIO_AVAIL_HIGH, (uint32_t)(avail_p >> 32));
-            vrng_write32(phys, VRNG_MMIO_USED_LOW, (uint32_t)used_p);
-            vrng_write32(phys, VRNG_MMIO_USED_HIGH, (uint32_t)(used_p >> 32));
-            vrng_write32(phys, VRNG_MMIO_QUEUE_READY, 1U);
-        }
-
-        vrng_write32(phys, VRNG_MMIO_STATUS,
-                     VRNG_STATUS_ACK | VRNG_STATUS_DRIVER | VRNG_STATUS_DRIVER_OK
-                     | (ver == 2U ? VRNG_STATUS_FEATURES_OK : 0U));
-
-        uint64_t flags = prng_lock_acquire(&g_prng_lock);
-        g_vrng_mmio_phys = phys;
-        g_vrng_ring_phys = vring_phys;
-        g_vrng_ring_va = vring_va;
-        g_vrng_queue_num = qnum;
-        g_vrng_avail_idx = 0;
-        g_vrng_used_idx = 0;
-        g_vrng_active = 1;
-
-        uint8_t hw_seed[64];
-        size_t got = vrng_read_locked(hw_seed, sizeof(hw_seed));
-        if (got > 0) {
-            mix_entropy_locked(hw_seed, got);
-            g_entropy_flags |= NEVA_ENTROPY_STATUS_READY | NEVA_ENTROPY_STATUS_HW_RNG;
-            g_bytes_since_reseed = 0;
-            secure_zero(hw_seed, sizeof(hw_seed));
-            prng_lock_release(&g_prng_lock, flags);
-            return;
-        }
-
-        g_vrng_active = 0;
-        g_vrng_ring_va = NULL;
-        g_vrng_ring_phys = 0;
-        g_vrng_mmio_phys = 0;
-        prng_lock_release(&g_prng_lock, flags);
-
-        (void)vrng_reset(phys);
-        pmm_free_pages(vring_phys, 1);
-    }
-}
-
-#else
-
-void prng_init_virtio_rng(uintptr_t virtio_mmio_base, uint32_t virtio_mmio_count) {
-    (void)virtio_mmio_base;
-    (void)virtio_mmio_count;
-}
-
-#endif
 
 // ============================================================================
 // Public CSPRNG API
@@ -445,16 +210,10 @@ void prng_seed(uint64_t seed) {
     ensure_lock_init();
     uint64_t material[4];
     material[0] = seed;
-#if defined(__aarch64__) && !defined(NEVA_HOST_TEST)
-    uint64_t cntpct = 0;
-    uint64_t cntvct = 0;
-    uint64_t mpidr = 0;
-    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cntpct));
-    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cntvct));
-    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
-    material[1] = cntpct;
-    material[2] = cntvct;
-    material[3] = mpidr;
+#if !defined(NEVA_HOST_TEST)
+    material[1] = arch_counter_read();
+    material[2] = arch_virtual_counter_read();
+    material[3] = arch_cpu_read_id();
 #else
     material[1] = seed ^ 0x9E3779B97F4A7C15ULL;
     material[2] = ~seed;
@@ -480,17 +239,15 @@ int prng_fill_bytes(uint8_t* out, size_t len) {
         g_entropy_flags |= NEVA_ENTROPY_STATUS_READY;
     }
 
-#if !defined(NEVA_HOST_TEST)
-    if (g_vrng_active && g_bytes_since_reseed >= VRNG_RESEED_INTERVAL) {
+    if (g_hw_rng_read && g_bytes_since_reseed >= PRNG_HW_RESEED_INTERVAL) {
         uint8_t hw_buf[32];
-        size_t got = vrng_read_locked(hw_buf, sizeof(hw_buf));
+        size_t got = g_hw_rng_read(hw_buf, sizeof(hw_buf));
         if (got > 0) {
             mix_entropy_locked(hw_buf, got);
             secure_zero(hw_buf, sizeof(hw_buf));
             g_bytes_since_reseed = 0;
         }
     }
-#endif
 
     // Fast-key-erasure: block 0 rotates g_key with bytes [0..31] and yields
     // the first 32 output bytes in [32..63]; subsequent blocks use req_key.

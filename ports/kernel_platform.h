@@ -6,6 +6,11 @@
 typedef struct {
     uintptr_t uart, gicd, gicr;
     size_t gicd_size, gicr_size;
+    uintptr_t fallback_ram_base;
+    size_t fallback_ram_size;
+    uintptr_t extra_mmio_base;
+    size_t extra_mmio_size;
+    int require_boot_memory_map;
     int rk3588;
 } KernelPlatform;
 

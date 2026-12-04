@@ -32,7 +32,7 @@ TARGETS = {
         "tests/fuzz/elf_fuzz.c",
         "-DNEVA_HOST_TEST",
     ],
-    "dtb": ["core/dtb.c", "tests/fuzz/dtb_fuzz.c", "-DLOG_LEVEL=4"],
+    "dtb": ["adapters/platform/dtb.c", "tests/fuzz/dtb_fuzz.c", "-DLOG_LEVEL=4"],
     "filesystem": ["core/fs_format.c", "tests/fuzz/fs_format_fuzz.c"],
     "init-manifest": [
         "services/initd/src/manifest.c",

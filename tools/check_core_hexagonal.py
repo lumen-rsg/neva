@@ -21,15 +21,7 @@ from pathlib import Path
 
 # Pre-Slice-5 legacy files only. Zero files from core/sched/, core/device/,
 # core/service/, or core/proc/ may appear here.
-SLICE5_LEGACY_ALLOWLIST = {
-    "core/bringup.c",
-    "core/bringup_high.c",
-    "core/bringup_vm.c",
-    "core/dtb.c",
-    "core/kmain.c",
-    "core/mmu.c",
-    "core/prng.c",
-}
+SLICE5_LEGACY_ALLOWLIST: set[str] = set()
 
 ASM_PATTERNS = [
     (re.compile(r"\b__asm__\b"), "inline-asm (__asm__)"),

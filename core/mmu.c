@@ -7,6 +7,7 @@
 //
 
 #include "mmu.h"
+#include "arch_mmu.h"
 #include "physical_access.h"
 #include "kernel_address.h"
 #include "kernel_platform.h"
@@ -27,73 +28,11 @@
 #include <stddef.h>
 
 // ============================================================================
-// MAIR_EL1 Configuration
-// ============================================================================
-
-// Attribute encoding for MAIR_EL1 (each attribute is 8 bits):
-//   attr[0] = 0x00 → Device-nGnRnE
-//   attr[1] = 0xFF → Normal Write-Back Read-Allocate Write-Allocate
-//   attr[2] = 0x44 → Normal Non-Cacheable
-//   attr[3] = 0xFF → Normal WB (alias for future use)
-
-#define MAIR_EL1_VALUE \
-    ((0x00ULL << 0)  |  \
-     (0xFFULL << 8)  |  \
-     (0x44ULL << 16) |  \
-     (0xFFULL << 24))
-
-// ============================================================================
-// TCR_EL1 Configuration
-// ============================================================================
-
-// 48-bit VA, 4 KB granule, Inner Shareable, Write-Back cacheable walks
-// T0SZ=16 (2^48 user VA), T1SZ=16 (kernel VA)
-// TG0=4KB, TG1=4KB, IPS=48-bit physical addresses
-#define TCR_EL1_VALUE \
-    ((16ULL)          |  /* T0SZ */       \
-     (16ULL << 16)    |  /* T1SZ */       \
-     (1ULL << 8)      |  /* IRGN0: WB */  \
-     (1ULL << 10)     |  /* ORGN0: WB */  \
-     (3ULL << 12)     |  /* SH0: Inner */ \
-     (1ULL << 24)     |  /* IRGN1: WB */  \
-     (1ULL << 26)     |  /* ORGN1: WB */  \
-     (3ULL << 28)     |  /* SH1: Inner */ \
-     (0ULL << 14)     |  /* TG0: 4KB */   \
-     (2ULL << 30)     |  /* TG1: 4KB */   \
-     (5ULL << 32))       /* IPS: 48-bit PA */
-
-#define ID_AA64MMFR1_PAN_SHIFT 20U
-#define ID_AA64MMFR1_PAN_MASK  0xFULL
-#define SCTLR_EL1_SPAN         (1ULL << 23)
-
-// ============================================================================
 // Internal State
 // ============================================================================
 
 static AddressSpace kernel_as = { 0 }; // Empty TTBR0 for idle/kernel threads.
 static AddressSpace kernel_mappings = { 0 }; // Shared TTBR1, never process-owned.
-
-static int enable_pan_if_supported(void) {
-    uint64_t mmfr1;
-    __asm__ volatile("mrs %0, id_aa64mmfr1_el1" : "=r"(mmfr1));
-    if (((mmfr1 >> ID_AA64MMFR1_PAN_SHIFT) & ID_AA64MMFR1_PAN_MASK) == 0) {
-        return 0;
-    }
-
-    // SPAN=0 makes exceptions from EL0 enter EL1 with PSTATE.PAN set. Set PAN
-    // for the current EL1 context as well. The raw encoding keeps the baseline
-    // compiler target at ARMv8-A while execution remains feature-gated.
-    uint64_t sctlr;
-    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
-    sctlr &= ~SCTLR_EL1_SPAN;
-    __asm__ volatile(
-        "msr sctlr_el1, %0\n"
-        "isb\n"
-        ".inst 0xd500419f\n" // msr pan, #1
-        "isb\n"
-        : : "r"(sctlr) : "memory");
-    return 1;
-}
 
 // ============================================================================
 // Page Table Helpers
@@ -347,7 +286,7 @@ int mmu_remap_page(AddressSpace* as, uintptr_t vaddr, uint64_t flags) {
         *pte = 0;
         mmu_tlb_invalidate_page(as, vaddr);
         *pte = new_pte;
-        __asm__ volatile("dsb ishst\nisb" ::: "memory");
+        arch_mmu_publish_pte();
     } else {
         *pte = new_pte;
         // Complete permission maintenance before returning to the caller.
@@ -407,7 +346,7 @@ int mmu_resolve_cow_page(AddressSpace* as, uintptr_t vaddr,
         *pte = 0;
         mmu_tlb_invalidate_page(as, vaddr);
         *pte = new_pte;
-        __asm__ volatile("dsb ishst\nisb" ::: "memory");
+        arch_mmu_publish_pte();
         mapping_frame_release(expected_paddr,
                               PTE_USER_PRIVATE_RO | PTE_SW_COW);
     } else {
@@ -902,22 +841,7 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
 // ============================================================================
 
 void mmu_sync_instruction_page(uintptr_t paddr) {
-    uint64_t ctr = 0;
-    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    uintptr_t data_line_bytes = 4ULL << ((ctr >> 16) & 0xFULL);
-    uintptr_t instruction_line_bytes = 4ULL << (ctr & 0xFULL);
-    uintptr_t address = (uintptr_t)physical_to_kernel(paddr);
-    uintptr_t end = address + MMU_PAGE_SIZE;
-    uintptr_t line = address & ~(data_line_bytes - 1U);
-    for (; line < end; line += data_line_bytes) {
-        __asm__ volatile("dc cvau, %0" : : "r"(line) : "memory");
-    }
-    __asm__ volatile("dsb ish" ::: "memory");
-    line = address & ~(instruction_line_bytes - 1U);
-    for (; line < end; line += instruction_line_bytes) {
-        __asm__ volatile("ic ivau, %0" : : "r"(line) : "memory");
-    }
-    __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+    arch_mmu_sync_instruction_page((uintptr_t)physical_to_kernel(paddr), MMU_PAGE_SIZE);
 }
 
 void mmu_tlb_invalidate_all(void) {
@@ -944,47 +868,7 @@ void mmu_tlb_invalidate_address_space(AddressSpace* as) {
 void mmu_enable(AddressSpace* as) {
     if (!as || !as->pgd) return;
 
-    uint64_t mair  = MAIR_EL1_VALUE;
-    uint64_t features;
-    __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(features));
-    uint64_t ips = features & 15U;
-    if (ips > 5) ips = 5;
-    uint64_t tcr = (TCR_EL1_VALUE & ~(7UL << 32)) | (ips << 32);
-    uint64_t ttbr0 = ((uint64_t)as->asid << 48) | as->pgd_physical;
-    uint64_t ttbr1 = kernel_mappings.pgd_physical;
-
-    // All MMU configuration in a single asm block to prevent the compiler
-    // from inserting memory accesses between system register writes.
-    uint64_t sctlr;
-    __asm__ volatile(
-        // 1. Configure memory attributes
-        "dsb ishst\n"
-        "msr mair_el1, %[mair]\n"
-        "isb\n"
-        // 2. Configure translation control
-        "msr tcr_el1, %[tcr]\n"
-        "isb\n"
-        // 3. Set page table roots
-        "msr ttbr0_el1, %[ttbr0]\n"
-        "isb\n"
-        "msr ttbr1_el1, %[ttbr1]\n"
-        "isb\n"
-        // 4. Flush stale TLB entries
-        "tlbi vmalle1is\n"
-        "dsb ish\n"
-        "isb\n"
-        // 5. Enable MMU + caches (read-modify-write to preserve SPAN etc.)
-        "mrs %[sctlr], sctlr_el1\n"
-        "orr %[sctlr], %[sctlr], %[mmu_bits]\n"
-        "msr sctlr_el1, %[sctlr]\n"
-        "isb\n"
-        : [sctlr] "=&r"(sctlr)
-        : [mair] "r"(mair), [tcr] "r"(tcr),
-          [ttbr0] "r"(ttbr0), [ttbr1] "r"(ttbr1),
-          [mmu_bits] "r"((uint64_t)((1ULL << 0) | (1ULL << 2) | (1ULL << 12) | (1ULL << 19)))
-        : "memory"
-    );
-    if (enable_pan_if_supported()) {
+    if (arch_mmu_enable(as->asid, as->pgd_physical, kernel_mappings.pgd_physical)) {
         LOG_INFO0("MMU: PAN enabled.\n");
     } else {
         LOG_WARN0("MMU: PAN unavailable on this CPU.\n");
@@ -994,41 +878,7 @@ void mmu_enable(AddressSpace* as) {
 // Enable MMU on a secondary CPU using the shared kernel page tables.
 // Called after the physical trampoline has entered the temporary high view.
 void mmu_enable_secondary(void) {
-    AddressSpace* as = &kernel_as;
-    uint64_t mair  = MAIR_EL1_VALUE;
-    uint64_t features;
-    __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(features));
-    uint64_t ips = features & 15U;
-    if (ips > 5) ips = 5;
-    uint64_t tcr = (TCR_EL1_VALUE & ~(7UL << 32)) | (ips << 32);
-    uint64_t ttbr0 = ((uint64_t)as->asid << 48) | as->pgd_physical;
-    uint64_t ttbr1 = kernel_mappings.pgd_physical;
-
-    uint64_t sctlr;
-    __asm__ volatile(
-        "dsb ishst\n"
-        "msr mair_el1, %[mair]\n"
-        "isb\n"
-        "msr tcr_el1, %[tcr]\n"
-        "isb\n"
-        "msr ttbr0_el1, %[ttbr0]\n"
-        "isb\n"
-        "msr ttbr1_el1, %[ttbr1]\n"
-        "isb\n"
-        "tlbi vmalle1is\n"
-        "dsb ish\n"
-        "isb\n"
-        "mrs %[sctlr], sctlr_el1\n"
-        "orr %[sctlr], %[sctlr], %[mmu_bits]\n"
-        "msr sctlr_el1, %[sctlr]\n"
-        "isb\n"
-        : [sctlr] "=&r"(sctlr)
-        : [mair] "r"(mair), [tcr] "r"(tcr),
-          [ttbr0] "r"(ttbr0), [ttbr1] "r"(ttbr1),
-          [mmu_bits] "r"((uint64_t)((1ULL << 0) | (1ULL << 2) | (1ULL << 12) | (1ULL << 19)))
-        : "memory"
-    );
-    (void)enable_pan_if_supported();
+    (void)arch_mmu_enable(kernel_as.asid, kernel_as.pgd_physical, kernel_mappings.pgd_physical);
 }
 
 AddressSpace* mmu_kernel_address_space(void) {
@@ -1114,8 +964,10 @@ void mmu_init_boot_map(const BootMemoryMap* memory) {
     if (device)
         map_kernel_range(KERNEL_MMIO_BASE + device->mmio_base, device->mmio_base,
                          PAGE_SIZE, PTE_DEVICE);
-    if (!platform->rk3588)
-        map_kernel_range(KERNEL_MMIO_BASE + 0x0a000000, 0x0a000000, 0x4000, PTE_DEVICE);
+    if (platform->extra_mmio_size > 0)
+        map_kernel_range(KERNEL_MMIO_BASE + platform->extra_mmio_base,
+                         platform->extra_mmio_base, platform->extra_mmio_size,
+                         PTE_DEVICE);
 #if NEVA_USB_PROBE || NEVA_USB_SERVICE
     size_t usb_count;
     const UsbMmioRange* usb_ranges = kernel_usb_ranges(&usb_count);
@@ -1130,12 +982,14 @@ void mmu_init_boot_map(const BootMemoryMap* memory) {
 }
 
 int mmu_verify_kernel_layout(void) {
-    uint64_t lower, upper, stack, vectors, sctlr;
-    __asm__ volatile("mrs %0, ttbr0_el1\nmrs %1, ttbr1_el1\nmov %2, sp\nmrs %3, vbar_el1\nmrs %4, sctlr_el1"
-                     : "=r"(lower), "=r"(upper), "=r"(stack), "=r"(vectors), "=r"(sctlr));
-    if (lower != kernel_as.pgd_physical || upper != kernel_mappings.pgd_physical
-        || stack < KERNEL_IMAGE_BASE || vectors < KERNEL_IMAGE_BASE || !(sctlr & (1UL << 19))
-        || !table_is_empty(kernel_as.pgd)) return -1;
+    ArchMmuLayoutSnapshot snap;
+    arch_mmu_read_layout(&snap);
+    if (snap.lower_root_physical != kernel_as.pgd_physical
+        || snap.upper_root_physical != kernel_mappings.pgd_physical
+        || snap.stack_pointer < KERNEL_IMAGE_BASE || snap.vector_base < KERNEL_IMAGE_BASE
+        || !snap.wxn_enabled || !table_is_empty(kernel_as.pgd)) {
+        return -1;
+    }
     uint8_t value;
     if (fault_access_load_u8((const uint8_t*)kernel_image_to_physical((void*)KERNEL_IMAGE_BASE), &value) != -1
         || fault_access_load_u8((const uint8_t*)kernel_platform()->uart, &value) != -1) return -1;
