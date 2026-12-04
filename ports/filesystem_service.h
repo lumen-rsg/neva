@@ -45,6 +45,7 @@
 #define NEVA_FILE_INFO_MAGIC 0x3149464EU // "NFI1"
 #define NEVA_FILE_IO_MAGIC 0x314F494EU // "NIO1"
 #define NEVA_FILE_RESIZE_MAGIC 0x315A464EU // "NFZ1"
+#define NEVA_FILE_METADATA_MAGIC 0x314D464EU // "NFM1"
 #define NEVA_MOUNT_PROVIDER_MAGIC 0x31504D4EU // "NMP1"
 #define NEVA_MOUNT_HEALTH_MAGIC 0x31484D4EU // "NMH1"
 #define NEVA_PAGER_FILE_MAGIC 0x3146504EU // "NPF1"
@@ -163,6 +164,10 @@ typedef enum {
 #define NEVA_PAGER_FLAGS_MASK \
     (NEVA_PAGER_FLAG_READ | NEVA_PAGER_FLAG_WRITE_SHARED | NEVA_PAGER_FLAG_EXECUTE)
 
+#define NEVA_METADATA_FIELD_MODE (1U << 0)
+#define NEVA_METADATA_FIELDS_MASK NEVA_METADATA_FIELD_MODE
+#define NEVA_DIRECTORY_INFO_FLAG_HAS_MODE (1U << 0)
+
 typedef struct {
     uint32_t magic;
     uint16_t version;
@@ -239,7 +244,9 @@ typedef struct {
     uint32_t directory_generation;
     uint32_t rights;
     uint32_t flags;
-    uint64_t reserved[3];
+    uint32_t mode;
+    uint32_t reserved0;
+    uint64_t reserved[2];
 } NevaDirectoryInfoV1;
 
 typedef struct {
@@ -310,6 +317,16 @@ typedef struct {
     uint32_t flags;
     uint32_t reserved;
 } NevaFileResizeV1;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t fields;
+    uint32_t mode;
+    uint64_t expected_change_generation;
+    uint64_t reserved;
+} NevaFileMetadataV1;
 
 typedef struct {
     uint32_t magic;
@@ -389,6 +406,8 @@ _Static_assert(sizeof(NevaFileIoV1) == 56,
                "NevaFileIoV1 layout changed");
 _Static_assert(sizeof(NevaFileResizeV1) == 32,
                "NevaFileResizeV1 layout changed");
+_Static_assert(sizeof(NevaFileMetadataV1) == 32,
+               "NevaFileMetadataV1 layout changed");
 _Static_assert(sizeof(NevaMountProviderInfoV1) == 64,
                "NevaMountProviderInfoV1 layout changed");
 _Static_assert(sizeof(NevaMountHealthV1) == 48,

@@ -1192,6 +1192,10 @@ static uint32_t file_method_mask(const FsdState* state, uint32_t node,
             | (1U << (REMOTE_FILE_RPC_RESIZE - 1U))
             | (1U << (REMOTE_FILE_RPC_SYNC - 1U));
     }
+    if (state->kind == FSD_NEVFS && node >= FSD_TREE_NODE_BASE
+        && (requested_rights & HANDLE_RIGHT_METADATA_WRITE) != 0) {
+        methods |= 1U << (REMOTE_FILE_RPC_SET_METADATA - 1U);
+    }
     if (node_is_executable(state, node)
         && (requested_rights & HANDLE_RIGHT_EXECUTE_MAP) != 0) {
         methods |= 1U << (REMOTE_FILE_RPC_OPEN_PAGER - 1U);
@@ -1229,6 +1233,10 @@ static uint32_t directory_method_mask(const FsdState* state,
         && (requested_rights & HANDLE_RIGHT_RENAME_LINK) != 0) {
         methods |= (1U << (DIRECTORY_RPC_RENAME - 1U))
             | (1U << (DIRECTORY_RPC_LINK - 1U));
+    }
+    if (state->kind == FSD_NEVFS
+        && (requested_rights & HANDLE_RIGHT_METADATA_WRITE) != 0) {
+        methods |= 1U << (DIRECTORY_RPC_SET_METADATA - 1U);
     }
     return methods;
 }
@@ -1482,8 +1490,94 @@ static NevaStatus mutate_create_remove(FsdState* state, uint32_t port,
     return NEVA_STATUS_OK;
 }
 
+static int valid_file_metadata(const NevaServiceInvocation* call,
+                               const NevaFileMetadataV1** meta_out) {
+    if (call->payload_length != sizeof(NevaFileMetadataV1)) return 0;
+    const NevaFileMetadataV1* meta =
+        (const NevaFileMetadataV1*)(uintptr_t)call->arg0;
+    if (meta->magic != NEVA_FILE_METADATA_MAGIC
+        || meta->version != NEVA_FILESYSTEM_ABI_VERSION
+        || meta->size != sizeof(*meta)
+        || meta->fields != NEVA_METADATA_FIELD_MODE
+        || (meta->mode & ~0777U) != 0
+        || meta->reserved != 0) {
+        return 0;
+    }
+    *meta_out = meta;
+    return 1;
+}
+
+static NevaStatus tree_rename(FsdState* state, uint32_t parent,
+                              uint32_t dst_parent,
+                              const NevaFsRenameV1* request,
+                              const uint8_t* source,
+                              const uint8_t* target) {
+    FsdTree* tree = &state->tree;
+    if (tree->failed) return NEVA_STATUS_IO;
+    if (request->source_generation != state->directory_generation
+        || (dst_parent != parent
+            && request->target_generation != state->directory_generation)) {
+        return NEVA_STATUS_STALE;
+    }
+    int src_child = find_child(state, parent, source, request->source_name_length);
+    if (src_child < 0) return NEVA_STATUS_NOT_FOUND;
+    if ((uint32_t)src_child < FSD_TREE_NODE_BASE) return NEVA_STATUS_ACCESS_DENIED;
+    int dst_child = find_child(state, dst_parent, target, request->target_name_length);
+    if (dst_child == src_child) return NEVA_STATUS_OK;
+    tree->next = tree->current;
+    if (dst_child >= 0) {
+        if ((uint32_t)dst_child < FSD_TREE_NODE_BASE) return NEVA_STATUS_ACCESS_DENIED;
+        if (state->nodes[src_child].kind != state->nodes[dst_child].kind) {
+            return NEVA_STATUS_BAD_STATE;
+        }
+        if (state->nodes[dst_child].kind == NEVA_FS_KIND_DIRECTORY) {
+            for (uint32_t i = 1; i < FSD_NODE_MAX; i++) {
+                if (state->nodes[i].active && state->nodes[i].parent == (uint32_t)dst_child) {
+                    return NEVA_STATUS_BUSY;
+                }
+            }
+        }
+        tree->next.nodes[(uint32_t)dst_child - FSD_TREE_NODE_BASE].kind = 0;
+    }
+    if (state->nodes[src_child].kind == NEVA_FS_KIND_DIRECTORY) {
+        uint32_t walk = dst_parent;
+        while (walk >= FSD_TREE_NODE_BASE) {
+            if (walk == (uint32_t)src_child) return NEVA_STATUS_INVALID_ARGUMENT;
+            walk = state->nodes[walk].parent;
+        }
+    }
+    FsdTreeNode* moved = &tree->next.nodes[(uint32_t)src_child - FSD_TREE_NODE_BASE];
+    moved->parent = (uint16_t)dst_parent;
+    memset(moved->name, 0, sizeof(moved->name));
+    memcpy(moved->name, target, request->target_name_length);
+    if (fsd_tree_commit(tree)) return NEVA_STATUS_IO;
+    tree_publish(state);
+    state->directory_generation++;
+    return NEVA_STATUS_OK;
+}
+
 static NevaStatus mutate_rename_link(FsdState* state, uint32_t parent,
                                      const NevaServiceInvocation* call) {
+    uint32_t dst_parent = parent;
+    if (call->handle != NEVA_INVALID_HANDLE) {
+        NevaRemoteObjectInfoV2 remote = { 0 };
+        NevaStatus q = (NevaStatus)(int64_t)sys_rpc(
+            call->handle, REMOTE_OBJECT_RPC_QUERY,
+            (uint64_t)(uintptr_t)&remote, sizeof(remote));
+        (void)sys_handle_close(call->handle);
+        if (q != NEVA_STATUS_OK
+            || remote.magic != NEVA_REMOTE_INFO_MAGIC
+            || remote.version != NEVA_SERVICE_ABI_VERSION
+            || remote.size != sizeof(remote)
+            || remote.object_type != NEVA_OBJECT_TYPE_DIRECTORY
+            || remote.interface_id != NEVA_DIRECTORY_INTERFACE_ID
+            || (remote.rights & (1U << (DIRECTORY_RPC_RENAME - 1U))) == 0) {
+            return NEVA_STATUS_BAD_HANDLE;
+        }
+        int dst = directory_node(state, remote.object_id);
+        if (dst < 0) return NEVA_STATUS_STALE;
+        dst_parent = (uint32_t)dst;
+    }
     if (call->payload_length < sizeof(NevaFsRenameV1)) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
@@ -1516,6 +1610,19 @@ static NevaStatus mutate_rename_link(FsdState* state, uint32_t parent,
             return NEVA_STATUS_INVALID_ARGUMENT;
         }
     }
+    if ((request->source_name_length == 1 && source[0] == '.')
+        || (request->source_name_length == 2 && source[0] == '.' && source[1] == '.')
+        || (request->target_name_length == 1 && target[0] == '.')
+        || (request->target_name_length == 2 && target[0] == '.' && target[1] == '.')) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (call->method == DIRECTORY_RPC_RENAME && state->tree.enabled) {
+        int src_child = find_child(state, parent, source, request->source_name_length);
+        if (src_child != FSD_OVERLAY_NODE) {
+            return tree_rename(state, parent, dst_parent, request, source, target);
+        }
+    }
+    if (dst_parent != parent) return NEVA_STATUS_NOT_SUPPORTED;
     if (!overlay_lookup(state, parent, source, request->source_name_length)) {
         return NEVA_STATUS_NOT_FOUND;
     }
@@ -1568,8 +1675,32 @@ static NevaStatus serve_directory(FsdState* state, uint32_t port,
                 | (state->kind == FSD_NEVFS
                        ? HANDLE_RIGHT_CREATE | HANDLE_RIGHT_REMOVE
                            | HANDLE_RIGHT_RENAME_LINK | HANDLE_RIGHT_WRITE_DATA
+                           | HANDLE_RIGHT_METADATA_WRITE
                        : 0),
+            .flags = (uint32_t)parent >= FSD_TREE_NODE_BASE
+                ? NEVA_DIRECTORY_INFO_FLAG_HAS_MODE : 0,
+            .mode = (uint32_t)parent >= FSD_TREE_NODE_BASE
+                ? (state->nodes[parent].mode & 0777U) : 0,
         };
+        return NEVA_STATUS_OK;
+    }
+    if (call->method == DIRECTORY_RPC_SET_METADATA) {
+        if (state->kind != FSD_NEVFS || (uint32_t)parent < FSD_TREE_NODE_BASE) {
+            return NEVA_STATUS_ACCESS_DENIED;
+        }
+        const NevaFileMetadataV1* meta = NULL;
+        if (!valid_file_metadata(call, &meta)) return NEVA_STATUS_INVALID_ARGUMENT;
+        FsdTree* tree = &state->tree;
+        if (tree->failed) return NEVA_STATUS_IO;
+        if (meta->expected_change_generation != state->directory_generation) {
+            return NEVA_STATUS_STALE;
+        }
+        uint32_t index = (uint32_t)parent - FSD_TREE_NODE_BASE;
+        tree->next = tree->current;
+        tree->next.nodes[index].mode = (uint16_t)(meta->mode & 0777U);
+        if (fsd_tree_commit(tree)) return NEVA_STATUS_IO;
+        tree_publish(state);
+        state->directory_generation++;
         return NEVA_STATUS_OK;
     }
     if (call->method == DIRECTORY_RPC_ENUMERATE) {
@@ -1637,6 +1768,18 @@ static NevaStatus tree_file(FsdState* state, uint32_t node, const NevaServiceInv
         tree_publish(state);
         return NEVA_STATUS_OK;
     }
+    if (call->method == REMOTE_FILE_RPC_SET_METADATA) {
+        const NevaFileMetadataV1* meta = NULL;
+        if (!valid_file_metadata(call, &meta)) return NEVA_STATUS_INVALID_ARGUMENT;
+        if (meta->expected_change_generation != tree->current.generation) {
+            return NEVA_STATUS_STALE;
+        }
+        tree->next = tree->current;
+        tree->next.nodes[index].mode = (uint16_t)(meta->mode & 0777U);
+        if (fsd_tree_commit(tree)) return NEVA_STATUS_IO;
+        tree_publish(state);
+        return NEVA_STATUS_OK;
+    }
     int write = call->method == REMOTE_FILE_RPC_WRITE_AT;
     if ((!write && call->method != REMOTE_FILE_RPC_READ_AT) || call->payload_length != sizeof(NevaFileIoV1)
         || !call->handle) return NEVA_STATUS_NOT_SUPPORTED;
@@ -1686,6 +1829,8 @@ static NevaStatus serve_file(FsdState* state, uint32_t port,
             .object_generation = state->nodes[node].generation,
             .rights = HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ
                 | (node == FSD_OVERLAY_NODE ? HANDLE_RIGHT_WRITE_DATA : 0)
+                | (node >= FSD_TREE_NODE_BASE
+                    ? (HANDLE_RIGHT_WRITE_DATA | HANDLE_RIGHT_METADATA_WRITE) : 0)
                 | (node_is_executable(state, node)
                     ? HANDLE_RIGHT_EXECUTE_MAP : 0),
             .byte_size = byte_size,

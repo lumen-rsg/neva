@@ -266,6 +266,7 @@ ABI_ASSERT(sizeof(NevaDirectoryEntryV1) == 48U);
 ABI_ASSERT(sizeof(NevaRemoteFileInfoV1) == 64U);
 ABI_ASSERT(sizeof(NevaFileIoV1) == 56U);
 ABI_ASSERT(sizeof(NevaFileResizeV1) == 32U);
+ABI_ASSERT(sizeof(NevaFileMetadataV1) == 32U);
 ABI_ASSERT(sizeof(NevaMountProviderInfoV1) == 64U);
 ABI_ASSERT(sizeof(NevaMountHealthV1) == 48U);
 ABI_ASSERT(sizeof(NevaPagerFileInfoV1) == 64U);
