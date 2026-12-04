@@ -77,6 +77,24 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
         object_release(&event->base);
         return handle ? handle : (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
     }
+    if (msg->method == BYTE_STREAM_RPC_QUERY) {
+        if (msg->arg0 || msg->arg1 || msg->arg2) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
+        uint32_t bits = 0;
+        if (reader) {
+            if (stream->count > 0) bits |= NEVA_BYTE_STREAM_READABLE;
+            if (!stream->writer_alive) bits |= NEVA_BYTE_STREAM_PEER_CLOSED;
+        } else {
+            if (!stream->reader_alive) bits |= NEVA_BYTE_STREAM_PEER_CLOSED;
+            else if (stream->count < NEVA_BYTE_STREAM_CAPACITY) {
+                bits |= NEVA_BYTE_STREAM_WRITABLE;
+            }
+        }
+        stream_unlock(stream, flags);
+        return (uint64_t)bits;
+    }
     if (msg->method != (reader ? BYTE_STREAM_RPC_READ : BYTE_STREAM_RPC_WRITE)) {
         return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
     }

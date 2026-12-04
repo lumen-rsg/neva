@@ -16,6 +16,7 @@
 #include "mmu.h"
 #include "timekeeping.h"
 #include "audit_metrics.h"
+#include "prng.h"
 #include <stdint.h>
 
 // Process info entry: 24 bytes
@@ -145,6 +146,28 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
                    msg, (uintptr_t)msg->arg0,
                    &diagnostics, sizeof(diagnostics)) == 0
             ? NEVA_STATUS_OK : (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+    }
+    if (msg->method == SYSTEM_RPC_ENTROPY) {
+        if (msg->arg2 != 0 || msg->arg1 > NEVA_SYSTEM_ENTROPY_MAX) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        size_t len = (size_t)msg->arg1;
+        if (len == 0) return 0;
+        uint8_t buf[NEVA_SYSTEM_ENTROPY_MAX];
+        if (prng_fill_bytes(buf, len) < 0) {
+            return (uint64_t)(int64_t)NEVA_STATUS_IO;
+        }
+        int copied = system_copy_to_caller(msg, (uintptr_t)msg->arg0, buf, len);
+        for (volatile size_t i = 0; i < len; i++) {
+            ((volatile uint8_t*)buf)[i] = 0;
+        }
+        return copied == 0 ? (uint64_t)len : (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+    }
+    if (msg->method == SYSTEM_RPC_ENTROPY_STATUS) {
+        if (msg->arg0 != 0 || msg->arg1 != 0 || msg->arg2 != 0) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        return (uint64_t)prng_entropy_status();
     }
     return (uint64_t)-1;
 }

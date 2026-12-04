@@ -7,10 +7,15 @@
 #define NEVA_BYTE_STREAM_CAPACITY 4096U
 #define NEVA_BYTE_STREAM_IO_MAX 512U
 
+#define NEVA_BYTE_STREAM_READABLE    (1U << 0)
+#define NEVA_BYTE_STREAM_WRITABLE    (1U << 1)
+#define NEVA_BYTE_STREAM_PEER_CLOSED (1U << 2)
+
 typedef enum {
     BYTE_STREAM_RPC_READ = 1,
     BYTE_STREAM_RPC_WRITE = 2,
     // Snapshot a one-shot broadcast Event BEFORE retrying nonblocking I/O.
     // Wait only if the retry returns WOULD_BLOCK. Close the snapshot afterward.
     BYTE_STREAM_RPC_DUP_CHANGE_EVENT = 3,
+    BYTE_STREAM_RPC_QUERY = 4,
 } ByteStreamRpc;

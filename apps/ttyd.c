@@ -654,10 +654,25 @@ static void serve_master(const NevaServiceInvocation* call) {
     if (call->method == PTY_MASTER_RPC_GET_METADATA) {
         reply_metadata(call, tty, 1);
     } else if (call->method == PTY_MASTER_RPC_QUERY) {
-        uint64_t packed = ((uint64_t)tty->rows << 48)
-            | ((uint64_t)tty->columns << 32)
-            | ((uint64_t)tty->input.count << 16) | tty->output.count;
-        (void)sys_service_reply(g_binding, call->invocation, packed, 0);
+        if (call->arg0 == NEVA_TTY_QUERY_READINESS) {
+            TtyOwnership* owner = tty_owner(tty);
+            int slave_closed = owner->posix && owner->slave_opened
+                && sys_rpc(g_port, SERVICE_PORT_RPC_COUNT_REMOTE, tty->terminal_id,
+                           NEVA_OBJECT_TYPE_PTY_SLAVE) == 0;
+            uint64_t ready = 0;
+            if (tty->output.count > 0) ready |= NEVA_TTY_READY_READABLE;
+            if (!tty->hung_up && !slave_closed
+                && tty->input.count < NEVA_TTY_INPUT_CAPACITY) {
+                ready |= NEVA_TTY_READY_WRITABLE;
+            }
+            if (tty->hung_up || slave_closed) ready |= NEVA_TTY_READY_HUNG_UP;
+            (void)sys_service_reply(g_binding, call->invocation, ready, 0);
+        } else {
+            uint64_t packed = ((uint64_t)tty->rows << 48)
+                | ((uint64_t)tty->columns << 32)
+                | ((uint64_t)tty->input.count << 16) | tty->output.count;
+            (void)sys_service_reply(g_binding, call->invocation, packed, 0);
+        }
     } else if (call->method == PTY_MASTER_RPC_GET_SLAVE_ID) {
         (void)sys_service_reply(g_binding, call->invocation, tty->terminal_id, 0);
     } else if (call->method == PTY_MASTER_RPC_GRANT || call->method == PTY_MASTER_RPC_UNLOCK) {
@@ -800,11 +815,21 @@ static void serve_slave(const NevaServiceInvocation* call) {
     if (call->method == PTY_SLAVE_RPC_GET_METADATA) {
         reply_metadata(call, tty, 0);
     } else if (call->method == PTY_SLAVE_RPC_QUERY) {
-        uint64_t packed = ((uint64_t)tty->flags << 32)
-            | (tty->hung_up ? NEVA_TTY_STATE_HUNG_UP : 0)
-            | (tty->uart ? NEVA_TTY_STATE_UART : 0)
-            | (tty->foreground_group ? NEVA_TTY_STATE_FOREGROUND : 0);
-        (void)sys_service_reply(g_binding, call->invocation, packed, 0);
+        if (call->arg0 == NEVA_TTY_QUERY_READINESS) {
+            uint64_t ready = 0;
+            if (tty->input.count > 0 || tty->eof_pending) ready |= NEVA_TTY_READY_READABLE;
+            if (!tty->hung_up && tty->output.count < NEVA_TTY_OUTPUT_CAPACITY) {
+                ready |= NEVA_TTY_READY_WRITABLE;
+            }
+            if (tty->hung_up) ready |= NEVA_TTY_READY_HUNG_UP;
+            (void)sys_service_reply(g_binding, call->invocation, ready, 0);
+        } else {
+            uint64_t packed = ((uint64_t)tty->flags << 32)
+                | (tty->hung_up ? NEVA_TTY_STATE_HUNG_UP : 0)
+                | (tty->uart ? NEVA_TTY_STATE_UART : 0)
+                | (tty->foreground_group ? NEVA_TTY_STATE_FOREGROUND : 0);
+            (void)sys_service_reply(g_binding, call->invocation, packed, 0);
+        }
     } else if (call->method == PTY_SLAVE_RPC_READ) {
         // The service invocation supplies the kernel-authenticated caller PID,
         // but only the caller's transferred ProcessGroup capability authorizes

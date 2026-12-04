@@ -1020,11 +1020,18 @@ void kmain(uintptr_t dtb_base) {
     timer_init();
     LOG_INFO0("generic timer initialized.\n");
 
-    // 2d-1. Seed PRNG from hardware timer counter for ASLR
+    // 2d-1. Seed CSPRNG from hardware timer counter and optional VirtIO-RNG
     {
         uint64_t cntpct;
         __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cntpct));
         prng_seed(cntpct);
+        if (!NEVA_KERNEL_PROBE && !kernel_platform()->rk3588) {
+            prng_init_virtio_rng(has_dtb == 0 ? hw.virtio_mmio_base : 0,
+                                 has_dtb == 0 ? hw.virtio_mmio_count : 0);
+            if ((prng_entropy_status() & NEVA_ENTROPY_STATUS_HW_RNG) != 0) {
+                LOG_INFO0("csprng: virtio-rng hardware entropy attached\n");
+            }
+        }
     }
 
     if (NEVA_KERNEL_PROBE) {
