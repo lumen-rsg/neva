@@ -28,13 +28,13 @@ static NevaDomainLimitsV1 session_limits(uint32_t flags) {
         .version = NEVA_SERVICE_ABI_VERSION,
         .size = sizeof(NevaDomainLimitsV1),
         .flags = flags,
-        .max_processes = 8,
-        .max_handles = 128,
-        .max_reserved_pages = 1024,
-        .max_committed_private_pages = 512,
-        .max_resident_pages = 512,
-        .max_shared_mapped_pages = 128,
-        .max_pinned_pages = 32,
+        .max_processes = 16,
+        .max_handles = 256,
+        .max_reserved_pages = 16384,
+        .max_committed_private_pages = 2048,
+        .max_resident_pages = 4096,
+        .max_shared_mapped_pages = 512,
+        .max_pinned_pages = 128,
     };
 }
 

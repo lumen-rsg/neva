@@ -9,8 +9,8 @@ import tempfile
 compiler, source, output = sys.argv[1:]
 source = Path(source).resolve()
 size = source.stat().st_size
-if size == 0 or size > 8 * 1024 * 1024 or size % 512:
-    raise ValueError('RAM seed must be sector aligned and at most 8 MiB')
+if size == 0 or size > 14 * 1024 * 1024 or size % 512:
+    raise ValueError('RAM seed must be sector aligned and at most 14 MiB')
 with tempfile.TemporaryDirectory() as temporary:
     assembly = Path(temporary) / 'ram.S'
     assembly.write_text('.section .data.ram_seed,"aw"\n.balign 4096\n'
