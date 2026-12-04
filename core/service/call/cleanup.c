@@ -1,0 +1,88 @@
+#include "service/service_internal.h"
+
+int service_pair_payload_valid(uintptr_t payload, uint32_t length,
+                               neva_handle_t first,
+                               neva_handle_t second) {
+    if (!payload || length < 16U) return 0;
+    const uint32_t* words = physical_to_kernel(payload);
+    return words[2] == first && words[3] == second;
+}
+
+int service_deadline_expired(uint64_t deadline) {
+    return deadline != NEVA_DEADLINE_INFINITE
+        && deadline <= scheduler_uptime_ms() * 1000000ULL;
+}
+
+void service_release_payload(NevaServicePort* port, uintptr_t paddr,
+                             uint32_t length) {
+    if (paddr) ipc_buffer_release(paddr);
+    uint64_t flags = spinlock_acquire_irqsave(&g_port_registry_lock);
+    if (length <= g_service_payload_bytes) g_service_payload_bytes -= length;
+    spinlock_release(&g_port_registry_lock);
+    spinlock_irq_restore(flags);
+    flags = spinlock_acquire_irqsave(&port->lock);
+    if (length <= port->payload_bytes) port->payload_bytes -= length;
+    spinlock_release(&port->lock);
+    spinlock_irq_restore(flags);
+}
+
+void service_release_call_resources(NevaServicePort* port,
+                                    const ServiceCall* call) {
+    if (!call) return;
+    service_release_payload(port, call->payload_paddr, call->payload_length);
+    for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
+        object_release(call->transfer_objects[i]);
+    }
+}
+
+void service_release_borrowed_handles(NevaThread* server) {
+    if (!server) return;
+    for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
+        neva_handle_t handle = server->service_borrowed_handles[i];
+        server->service_borrowed_handles[i] = NEVA_INVALID_HANDLE;
+        if (handle != NEVA_INVALID_HANDLE) {
+            (void)process_handle_release(server, handle);
+        }
+    }
+}
+
+static void release_durable_handles(NevaThread* server) {
+    if (!server) return;
+    for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
+        neva_handle_t handle = server->service_durable_handles[i];
+        server->service_durable_handles[i] = NEVA_INVALID_HANDLE;
+        if (handle != NEVA_INVALID_HANDLE) {
+            (void)process_handle_release(server, handle);
+        }
+    }
+}
+
+void service_forget_durable_handles(NevaThread* server) {
+    if (!server) return;
+    for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
+        server->service_durable_handles[i] = NEVA_INVALID_HANDLE;
+    }
+}
+
+void service_abort_received_handles(NevaThread* server) {
+    service_release_borrowed_handles(server);
+    release_durable_handles(server);
+}
+
+void service_notify_kernel_completion(const ServiceCall* call,
+                                      NevaStatus status,
+                                      NevaThread* server) {
+    if (!call || !call->pager_delivery || !call->kernel_completion) return;
+    call->kernel_completion(call->kernel_context, status, server);
+}
+
+void service_wake_sync_caller(uint32_t pid, NevaStatus status,
+                              neva_handle_t reply_handle) {
+    NevaThread* caller = scheduler_find_by_pid(pid);
+    if (!caller) return;
+    TrapFrame* frame = (TrapFrame*)caller->kernel_sp;
+    frame->x[0] = (uint64_t)(int64_t)status;
+    frame->x[1] = reply_handle;
+    scheduler_unblock(caller);
+    scheduler_thread_release(caller);
+}

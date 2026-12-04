@@ -1,6 +1,6 @@
 // White-box coverage of the real reaper notification helper. Section GC keeps
 // unrelated service runtime dependencies out of this focused host executable.
-#include "../../core/service_runtime.c"
+#include "../../core/proc/process/object.c"
 
 #include <assert.h>
 #include <stdio.h>

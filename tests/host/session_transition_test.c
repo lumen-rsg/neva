@@ -1,6 +1,8 @@
 // Exercise the real allocation-free membership commit, including refusal
 // before publication. Section GC removes unrelated service runtime code.
-#include "../../core/service_runtime.c"
+#include "../../core/proc/group/move.c"
+#include "../../core/proc/job/orphans.c"
+#include "../../core/proc/process/object.c"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
