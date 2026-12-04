@@ -68,6 +68,10 @@ if silt_ram and get_option('silt_rootfs') == ''
     error('silt-ram requires -Dsilt_rootfs=/absolute/path/to/silt-rootfs.img')
 endif
 kernel_platform_c_args = ['-DNEVA_KERNEL_PROBE=' + (boot_profile == 'kernel-probe' ? '1' : '0')]
+usb_hid_test = get_option('usb_hid_test')
+if usb_hid_test and not usb_service
+    error('usb_hid_test requires boot_profile=usb-service')
+endif
 usb_probe = get_option('usb_probe')
 if usb_probe and (boot_profile != 'kernel-probe' or get_option('platform') != 'orangepi-5-ultra')
     error('usb_probe requires orangepi-5-ultra with boot_profile=kernel-probe')

@@ -11,6 +11,10 @@ usb_descriptor_test = executable(
     include_directories: host_include_dirs, install: false,
 )
 test('usb-descriptor', usb_descriptor_test, suite: 'host')
+usb_keyboard_test = executable('usb_keyboard_test',
+    files('../../core/usb_keyboard.c', '../../core/usb_descriptor.c', 'usb_keyboard_test.c'),
+    native: true, include_directories: host_include_dirs, c_args: host_test_args + ['-UNDEBUG'])
+test('usb-keyboard', usb_keyboard_test, suite: 'host')
 thread_dependency = dependency('threads', native: true)
 usb_transport_test = executable(
     'usb_transport_test', files('../../core/usb_transport.c', '../../core/spinlock.c', 'usb_transport_test.c'),

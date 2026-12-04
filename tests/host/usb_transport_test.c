@@ -8,7 +8,7 @@
 
 typedef struct {
     atomic_int starts, executes, stops, entered, release;
-    int block_start, block_execute, block_stop, bad_result;
+    int block_start, block_execute, block_stop, bad_result, idle, pending;
     NevaStatus start_status, execute_status, stop_status;
     UsbTransportRequest observed;
 } Fake;
@@ -32,6 +32,10 @@ static NevaStatus run(void* context, const UsbTransportRequest* request, UsbTran
     f->observed = *request;
     *result = (UsbTransportResult){.actual_length = f->bad_result ? 513U : request->length,
                                    .speed = request->operation == USB_TRANSPORT_ATTACH ? 1U : 0U};
+    if (request->operation == USB_TRANSPORT_INTERRUPT_POLL) {
+        f->pending = f->idle;
+        if (f->idle) result->actual_length = 0;
+    }
     memset(result->data, 0xc5, sizeof(result->data));
     return f->execute_status;
 }
@@ -40,6 +44,7 @@ static NevaStatus stop(void* context) {
     Fake* f = context;
     atomic_fetch_add(&f->stops, 1);
     if (f->block_stop) block(f);
+    if (f->stop_status == NEVA_STATUS_OK) f->pending = 0;
     return f->stop_status;
 }
 
@@ -201,7 +206,53 @@ static void test_stop_quarantine(void) {
     assert(info.state == USB_TRANSPORT_QUARANTINED && atomic_load(&failed.stops) == 1);
 }
 
+static void test_interrupt(void) {
+    Fake f = {0}; UsbTransport t;
+    usb_transport_init(&t, &backend, &f);
+    uint64_t generation = open_attached(&t);
+    UsbTransportResult result;
+    UsbTransportRequest config = {.operation = USB_TRANSPORT_INTERRUPT_CONFIGURE,
+        .index = 0x81, .packet_size = 8, .value = 10};
+    UsbTransportRequest poll = {.operation = USB_TRANSPORT_INTERRUPT_POLL, .length = 8};
+    assert(usb_transport_execute(&t, 17, generation, &poll, &result) == NEVA_STATUS_BAD_STATE);
+    UsbTransportRequest bad = config; bad.index = 1;
+    assert(usb_transport_execute(&t, 17, generation, &bad, &result) == NEVA_STATUS_INVALID_ARGUMENT);
+    bad = config; bad.packet_size = 65;
+    assert(usb_transport_execute(&t, 17, generation, &bad, &result) == NEVA_STATUS_INVALID_ARGUMENT);
+    bad = config; bad.value = 0;
+    assert(usb_transport_execute(&t, 17, generation, &bad, &result) == NEVA_STATUS_INVALID_ARGUMENT);
+    assert(usb_transport_execute(&t, 17, generation, &config, &result) == NEVA_STATUS_OK);
+    assert(usb_transport_execute(&t, 17, generation, &config, &result) == NEVA_STATUS_BAD_STATE);
+    UsbTransportRequest control = {.operation = USB_TRANSPORT_CONTROL};
+    assert(usb_transport_execute(&t, 17, generation, &control, &result) == NEVA_STATUS_BAD_STATE);
+    bad = poll; bad.length = 64;
+    assert(usb_transport_execute(&t, 17, generation, &bad, &result) == NEVA_STATUS_BAD_STATE);
+    f.idle = 1;
+    for (unsigned i = 0; i < 1000; i++) {
+        assert(usb_transport_execute(&t, 17, generation, &poll, &result) == NEVA_STATUS_OK);
+        assert(!result.actual_length && f.pending && !atomic_load(&f.stops));
+        for (size_t j = 0; j < sizeof(result.data); j++) assert(!result.data[j]);
+    }
+    f.idle = 0;
+    assert(usb_transport_execute(&t, 17, generation, &poll, &result) == NEVA_STATUS_OK);
+    assert(result.actual_length == 8 && result.data[0] == 0xc5 && !result.data[8]);
+    f.idle = 1;
+    assert(usb_transport_execute(&t, 17, generation, &poll, &result) == NEVA_STATUS_OK && f.pending);
+    f.block_stop = 1;
+    Worker w = {.t = &t, .retiring = 1, .generation = generation};
+    pthread_t thread; assert(!pthread_create(&thread, NULL, work, &w));
+    while (!atomic_load(&f.entered)) sched_yield();
+    uint64_t ignored;
+    assert(usb_transport_open(&t, 18, &ignored) == NEVA_STATUS_BUSY && f.pending);
+    atomic_store(&f.release, 1); assert(!pthread_join(thread, NULL));
+    assert(w.status == NEVA_STATUS_OK && !f.pending);
+    assert(usb_transport_open(&t, 18, &ignored) == NEVA_STATUS_OK);
+    assert(!t.interrupt_packet);
+    assert(usb_transport_retire(&t, 18, ignored) == NEVA_STATUS_OK);
+}
+
 int main(void) {
+    test_interrupt();
     test_admission();
     test_requests();
     test_revoke_inflight(0);

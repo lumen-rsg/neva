@@ -23,7 +23,7 @@ static NevaStatus identity(UsbTransport* t, uint64_t owner, uint64_t generation)
 static NevaStatus finish_stop(UsbTransport* t) {
     NevaStatus status = t->backend->stop(t->context);
     uint64_t flags = spinlock_acquire_irqsave(&t->lock);
-    t->attached = 0;
+    t->attached = t->interrupt_packet = t->speed = 0;
     t->cancel = 0;
     if (status == NEVA_STATUS_OK) {
         t->state = USB_TRANSPORT_IDLE;
@@ -63,6 +63,14 @@ NevaStatus usb_transport_open(UsbTransport* t, uint64_t owner, uint64_t* generat
 
 static int request_valid(const UsbTransportRequest* r) {
     if (r->reserved || r->length > USB_TRANSPORT_DATA_MAX) return 0;
+    if (r->operation == USB_TRANSPORT_INTERRUPT_CONFIGURE || r->operation == USB_TRANSPORT_INTERRUPT_POLL) {
+        if (r->root_port || r->request_type || r->request) return 0;
+        for (size_t i = 0; i < sizeof(r->data); i++) if (r->data[i]) return 0;
+        if (r->operation == USB_TRANSPORT_INTERRUPT_CONFIGURE)
+            return r->index >= 0x81 && r->index <= 0x8f && r->packet_size >= 1
+                && r->packet_size <= 64 && r->value >= 1 && r->value <= 255 && !r->length;
+        return !r->index && !r->packet_size && !r->value && r->length >= 1 && r->length <= 64;
+    }
     if (r->operation != USB_TRANSPORT_CONTROL) {
         if (r->request_type || r->request || r->value || r->index || r->length) return 0;
         for (size_t i = 0; i < sizeof(r->data); i++) if (r->data[i]) return 0;
@@ -95,6 +103,13 @@ NevaStatus usb_transport_execute(UsbTransport* t, uint64_t owner, uint64_t gener
         status = NEVA_STATUS_BAD_STATE;
     if (status == NEVA_STATUS_OK && snapshot.operation >= USB_TRANSPORT_EP0_PACKET && !t->attached)
         status = NEVA_STATUS_BAD_STATE;
+    if (status == NEVA_STATUS_OK && t->interrupt_packet
+        && snapshot.operation != USB_TRANSPORT_INTERRUPT_POLL) status = NEVA_STATUS_BAD_STATE;
+    if (status == NEVA_STATUS_OK && snapshot.operation == USB_TRANSPORT_INTERRUPT_POLL
+        && (!t->interrupt_packet || snapshot.length != t->interrupt_packet)) status = NEVA_STATUS_BAD_STATE;
+    if (status == NEVA_STATUS_OK && snapshot.operation == USB_TRANSPORT_INTERRUPT_CONFIGURE
+        && (t->speed == 3 || (t->speed == 2 && snapshot.packet_size > 8)))
+        status = NEVA_STATUS_NOT_SUPPORTED;
     if (status != NEVA_STATUS_OK) { unlock(t, flags); return status; }
     t->state = USB_TRANSPORT_EXECUTING;
     unlock(t, flags);
@@ -110,13 +125,15 @@ NevaStatus usb_transport_execute(UsbTransport* t, uint64_t owner, uint64_t gener
         unlock(t, flags);
         return finish_stop(t) == NEVA_STATUS_OK ? status : NEVA_STATUS_IO;
     }
-    if (snapshot.operation == USB_TRANSPORT_ATTACH) t->attached = 1;
+    if (snapshot.operation == USB_TRANSPORT_ATTACH) { t->attached = 1; t->speed = output.speed; }
+    if (snapshot.operation == USB_TRANSPORT_INTERRUPT_CONFIGURE) t->interrupt_packet = snapshot.packet_size;
     t->state = USB_TRANSPORT_READY;
     if (t->completed_requests != UINT64_MAX) t->completed_requests++;
     // Publish only after completion and cancellation validation; never publish
     // unused DMA bytes or caller OUT data as device input.
     *result = (UsbTransportResult){.actual_length = output.actual_length, .speed = output.speed};
-    if (snapshot.operation == USB_TRANSPORT_CONTROL && (snapshot.request_type & 0x80))
+    if ((snapshot.operation == USB_TRANSPORT_CONTROL && (snapshot.request_type & 0x80))
+        || snapshot.operation == USB_TRANSPORT_INTERRUPT_POLL)
         for (size_t i = 0; i < output.actual_length; i++) result->data[i] = output.data[i];
     unlock(t, flags);
     return NEVA_STATUS_OK;

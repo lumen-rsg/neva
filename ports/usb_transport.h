@@ -22,8 +22,16 @@ typedef enum {
     USB_TRANSPORT_ATTACH = 2,
     USB_TRANSPORT_EP0_PACKET = 3,
     USB_TRANSPORT_CONTROL = 4,
+    USB_TRANSPORT_INTERRUPT_CONFIGURE = 5,
+    USB_TRANSPORT_INTERRUPT_POLL = 6,
 } UsbTransportOperation;
 
+// INTERRUPT_CONFIGURE uses index=USB IN endpoint address, packet_size=1..64,
+// value=bInterval (1..255 frames). Only direct low/full-speed interrupt endpoints.
+// INTERRUPT_POLL uses length=the configured packet size. OK with actual_length=0
+// means no report: one private DMA transfer may remain armed between polls.
+// After configuration only POLL is admitted; RETIRE halts even an idle endpoint.
+// All other request fields must be zero. These opcodes append to the V1 layout.
 // Internal request contract, not an EL0 ABI. Owner identities come from trusted
 // callers; the EL0 capability binding supplies them, never user integers.
 // No field can name DMA RAM, an xHCI slot/context/ring, MMIO or a hardware TRB.

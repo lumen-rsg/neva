@@ -2,6 +2,11 @@
 #include "device_abi.h"
 #include "usb_abi.h"
 #include "usb_descriptor.h"
+#include "usb_keyboard.h"
+
+#if NEVA_USB_HID_TEST
+static UsbBootKeyboard g_keyboard;
+#endif
 
 static uint32_t g_device, g_lease;
 static uint64_t g_sequence;
@@ -122,9 +127,93 @@ static void enumerate(void) {
         neva_print(" endpoints="); neva_print_int(summary.interfaces[i].endpoints);
         neva_putc('\n');
     }
+#if NEVA_USB_HID_TEST
+    check(!usb_boot_keyboard_find(g_result.data, g_result.actual_length, &g_keyboard), "boot keyboard selection");
+#endif
     for (uint32_t i = g_result.actual_length; i < sizeof(g_result.data); i++)
         check(!g_result.data[i], "short response tail");
 }
+
+#if NEVA_USB_HID_TEST
+static void keyboard_configure(uint16_t idle) {
+    execute((NevaUsbRequestV1){.operation = NEVA_USB_CONTROL, .request = 9,
+                              .value = g_keyboard.configuration});
+    execute((NevaUsbRequestV1){.operation = NEVA_USB_CONTROL, .request_type = 0x21,
+                              .request = 11, .index = g_keyboard.interface_number});
+    execute((NevaUsbRequestV1){.operation = NEVA_USB_CONTROL, .request_type = 0x21,
+                              .request = 10, .value = idle << 8, .index = g_keyboard.interface_number});
+    execute((NevaUsbRequestV1){.operation = NEVA_USB_INTERRUPT_CONFIGURE,
+        .packet_size = g_keyboard.packet_size, .index = g_keyboard.endpoint, .value = g_keyboard.interval});
+    neva_print("USB_HID_ENDPOINT: address="); neva_print_int(g_keyboard.endpoint);
+    neva_print(" packet="); neva_print_int(g_keyboard.packet_size);
+    neva_print(" interval="); neva_print_int(g_keyboard.interval); neva_putc('\n');
+}
+
+static void keyboard_poll(void) {
+    execute((NevaUsbRequestV1){.operation = NEVA_USB_INTERRUPT_POLL, .length = g_keyboard.packet_size});
+}
+
+static void keyboard_idle_test(void) {
+    keyboard_configure(0);
+    unsigned reports = 0, idle = 0;
+    for (unsigned i = 0; i < 1000; i++) {
+        keyboard_poll();
+        if (!g_result.actual_length) idle++;
+        else { check(g_result.actual_length == 8, "boot report size"); reports++;
+            if (reports <= 3) neva_println("USB_HID_REPORT_RECEIVED"); }
+        sys_sleep(1);
+    }
+    neva_print("USB_HID_REPORTS: "); neva_print_int(reports);
+    neva_print(" idle="); neva_print_int(idle); neva_putc('\n');
+    check(idle > 10, "idle poll without retirement");
+    neva_println("USB_HID_IDLE_OK");
+    // Leave a TD armed, then close admission and require the normal halt fence.
+    for (unsigned i = 0; i < 1000; i++) {
+        keyboard_poll();
+        if (!g_result.actual_length) break;
+    }
+    check(!g_result.actual_length, "arm before retirement");
+    neva_println("USB_HID_RETIRE_ARMED");
+}
+
+static void keyboard_input_test(void) {
+    keyboard_configure(0);
+    UsbKeyboardState state = {0};
+    unsigned matched = 0, idle = 0, releases = 0, reports = 0;
+    const char expected[] = "NevaNeva\n";
+    neva_println("USB_HID_READY: type NevaNeva then Enter on the USB keyboard");
+    for (unsigned i = 0; i < 150000; i++) {
+        keyboard_poll();
+        if (!g_result.actual_length) { idle++; sys_sleep(2); continue; }
+        reports++;
+        UsbKeyChanges changes;
+        if (usb_boot_keyboard_report(&state, g_result.data, g_result.actual_length, &changes)) {
+            neva_println("USB_HID_REPORT_REJECTED");
+            continue;
+        }
+        for (unsigned j = 0; j < changes.count; j++) {
+            UsbKeyEvent* event = &changes.events[j];
+            if (!event->pressed) releases++;
+            neva_print("USB_HID_KEY: usage="); neva_print_int(event->usage);
+            neva_print(" down="); neva_print_int(event->pressed);
+            neva_print(" modifiers="); neva_print_int(event->modifiers); neva_putc('\n');
+            char value = usb_keyboard_ascii(event);
+            if (value && matched < sizeof(expected) - 1)
+                matched = value == expected[matched] ? matched + 1 : (value == expected[0] ? 1U : 0U);
+        }
+        int held = state.modifiers != 0;
+        for (unsigned j = 0; j < 6; j++) held |= state.keys[j] != 0;
+        if (matched == sizeof(expected) - 1 && !held && idle > 10 && releases >= 9 && reports >= 16) {
+            neva_println("USB_HID_INPUT_OK: NevaNeva+Enter press release shift idle");
+            neva_println("USB_HID_RING_WRAP_OK: at least 16 reports on 15-entry ring");
+            // Arm an idle TD again so final retirement fences pending DMA too.
+            keyboard_poll();
+            return;
+        }
+    }
+    check(0, "keyboard input deadline");
+}
+#endif
 
 void main(void) {
     // This profile publishes its worker before initd. Discover its actual PID
@@ -206,6 +295,13 @@ void main(void) {
     enumerate();
     for (unsigned i = 0; i < 260; i++) descriptor(0x100, 18);
     neva_println("USB_EL0_RING_WRAP_OK");
+#if NEVA_USB_HID_TEST
+    uint32_t control = startup("control");
+    const NevaStartupInfoV1* boot = (const NevaStartupInfoV1*)(uintptr_t)USER_STARTUP_INFO_BASE;
+    check(sys_service_call(control, 1, boot->unit_id, boot->instance_generation,
+                           0, 0, NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_OK, "ready notify");
+    keyboard_idle_test();
+#endif
     retire();
     (void)sys_handle_close(g_lease);
     // An inspect-only lease can query completion but cannot submit or retire.
@@ -222,13 +318,21 @@ void main(void) {
     (void)sys_handle_close(g_lease);
     acquire();
     enumerate();
+#if NEVA_USB_HID_TEST
+    keyboard_input_test();
+#endif
     retire();
     (void)sys_handle_close(g_lease);
     neva_println("USB_EL0_CLOSE_REOPEN_OK");
+#if !NEVA_USB_HID_TEST
     uint32_t control = startup("control");
     const NevaStartupInfoV1* boot = (const NevaStartupInfoV1*)(uintptr_t)USER_STARTUP_INFO_BASE;
     check(sys_service_call(control, 1, boot->unit_id, boot->instance_generation,
                            0, 0, NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_OK, "ready notify");
+#endif
+#if NEVA_USB_HID_TEST
+    neva_println("USB_HID_QUALIFIED");
+#endif
     neva_println("USB_EL0_QUALIFIED");
     for (;;) sys_sleep(1000);
 }

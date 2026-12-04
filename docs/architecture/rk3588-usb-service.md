@@ -12,7 +12,9 @@ The previous [transport checkpoint](rk3588-usb-transport.md) established the
 private DMA rings, cache maintenance, control transfers and firmware handoff.
 Those hardware limits remain: top blue Type-A port, USB2 root port 1, one device,
 512-byte control requests, polling and firmware-provided clocks/PHY initialization.
-USB3, hubs, hotplug, HID reports, bulk transfers and Silt integration remain later work.
+USB3, hubs, hotplug, bulk transfers and Silt integration remain later work.
+The opt-in [boot keyboard checkpoint](rk3588-usb-keyboard.md) extends this transport
+with one polled interrupt-IN endpoint and EL0 HID reports.
 
 ## Authority and ABI
 

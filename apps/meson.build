@@ -247,11 +247,21 @@ usb_descriptor_object = custom_target('usb-descriptor-app-object',
         '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@', '-c', '@INPUT@', '-o', '@OUTPUT@'],
 )
 
+usb_keyboard_object = custom_target('usb-keyboard-app-object',
+    input: '../core/usb_keyboard.c', output: 'usb_keyboard.o', depfile: 'usb_keyboard.o.d',
+    command: [cross_cc] + app_c_args + ['-Wextra', '-Wpedantic', '-Werror',
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@', '-c', '@INPUT@', '-o', '@OUTPUT@'],
+)
+
 foreach app_name : app_names
     if app_name == 'test_silt' or app_name == 'tcc'
         continue
     endif
-    extra_warnings = app_name == 'usbcheck' ? ['-Wextra', '-Wpedantic', '-Werror'] : []
+    extra_warnings = []
+    if app_name == 'usbcheck'
+        extra_warnings = ['-Wextra', '-Wpedantic', '-Werror',
+            '-DNEVA_USB_HID_TEST=' + (usb_hid_test ? '1' : '0')]
+    endif
     app_object = custom_target(
         app_name + '-object',
         input: app_name + '.c',
@@ -267,7 +277,7 @@ foreach app_name : app_names
     target_id = app_name == 'test' ? 'neva-test-app' : app_name + '-app'
     app_inputs = [crt0_object, libneva_object, app_object]
     if app_name == 'usbcheck'
-        app_inputs += [usb_descriptor_object]
+        app_inputs += [usb_descriptor_object, usb_keyboard_object]
     endif
     if app_name == 'fsd'
         app_inputs += [fsd_tree_object]

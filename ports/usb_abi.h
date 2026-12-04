@@ -33,8 +33,16 @@ typedef enum {
     NEVA_USB_ATTACH = 2,
     NEVA_USB_EP0_PACKET = 3,
     NEVA_USB_CONTROL = 4,
+    NEVA_USB_INTERRUPT_CONFIGURE = 5,
+    NEVA_USB_INTERRUPT_POLL = 6,
 } NevaUsbOperation;
 
+// INTERRUPT_CONFIGURE uses index=USB IN endpoint address, packet_size=1..64,
+// value=bInterval (1..255 frames). Only direct low/full-speed interrupt endpoints.
+// INTERRUPT_POLL uses length=the configured packet size. OK with actual_length=0
+// means no report: one private DMA transfer may remain armed between polls.
+// After configuration only POLL is admitted; RETIRE halts even an idle endpoint.
+// All other request fields must be zero. These opcodes append to the V1 layout.
 typedef struct {
     uint32_t magic;
     uint16_t version, size;
@@ -47,6 +55,12 @@ typedef struct {
     uint8_t data[NEVA_USB_DATA_MAX];
 } NevaUsbRequestV1;
 
+// INTERRUPT_CONFIGURE uses index=USB IN endpoint address, packet_size=1..64,
+// value=bInterval (1..255 frames). Only direct low/full-speed interrupt endpoints.
+// INTERRUPT_POLL uses length=the configured packet size. OK with actual_length=0
+// means no report: one private DMA transfer may remain armed between polls.
+// After configuration only POLL is admitted; RETIRE halts even an idle endpoint.
+// All other request fields must be zero. These opcodes append to the V1 layout.
 typedef struct {
     uint32_t magic;
     uint16_t version, size;

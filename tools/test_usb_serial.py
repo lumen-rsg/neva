@@ -62,6 +62,7 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--reset-before', action='store_true', help='reset a responsive kernel-probe first')
     parser.add_argument('--reset-after', action='store_true', help='reset and park after successful checks')
+    parser.add_argument('--hid', action='store_true', help='require boot keyboard input qualification')
     parser.add_argument('--service', action='store_true', help='qualify the EL0 USB service profile')
     parser.add_argument('--transport', action='store_true', help='require the structured transport qualification')
     parser.add_argument('--inspect', action='store_true', help='verify two matching UART inspection responses')
@@ -70,6 +71,8 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.input_interval_ms <= 100:
         parser.error('input interval must be between 0 and 100 ms')
+    if args.hid and not args.service:
+        parser.error('--hid requires --service')
     if args.service and (args.transport or args.inspect):
         parser.error('--service cannot be combined with privileged probe checks')
     data = args.image.read_bytes()
@@ -144,7 +147,8 @@ def main():
         if b'ERROR' in reply or b'libfdt' in reply:
             raise RuntimeError('FDT move failed')
         session.write(b'booti 0x02000000 - 0x12000000\r')
-        wait_qualification(session, b'USB_EL0_QUALIFIED' if args.service else b'KERNEL_PROBE_READY:')
+        wait_qualification(session, b'USB_EL0_QUALIFIED' if args.service else b'KERNEL_PROBE_READY:',
+                           timeout=600 if args.hid else 120)
         session.write(b'h')
         session.until(b'KERNEL_PROBE_ALIVE', 10)
         required = [b'USB_PROBE_COMMAND_WRAP_OK: 600 correlated completions',
@@ -160,6 +164,9 @@ def main():
                         b'USB_SERVICE_INITD_READY', b'smp: online cpus=8']
             if b'USB_EL0_FAILED' in session.output:
                 raise RuntimeError('EL0 USB qualification failed')
+        if args.hid:
+            required += [b'USB_HID_IDLE_OK', b'USB_HID_RING_WRAP_OK: at least 16 reports on 15-entry ring', b'USB_HID_RETIRE_ARMED',
+                         b'USB_HID_INPUT_OK: NevaNeva+Enter press release shift idle', b'USB_HID_QUALIFIED']
         if args.transport:
             required += [b'USB_TRANSPORT_REJECTIONS_OK', b'USB_TRANSPORT_SHORT_READ_OK',
                          b'USB_TRANSPORT_NO_DATA_OK', b'USB_TRANSPORT_TRANSFER_WRAP_OK',
@@ -184,7 +191,7 @@ def main():
     record = {'image_sha256': hashlib.sha256(data).hexdigest(), 'crc32': crc,
               'board_crc_matched': True, 'bytes': len(data), 'reserved_bytes': footprint,
               'transfer_bytes': len(compressed), 'cpus': 8, 'passed': passed,
-              'input_interval_ms': args.input_interval_ms,
+              'input_interval_ms': args.input_interval_ms, 'hid_qualified': args.hid,
               'parked_after_test': args.reset_after,
               'inspection': inspection,
               'scope': ('EL0 USB capability, owner-death and descriptor qualification; no Silt integration'

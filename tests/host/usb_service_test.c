@@ -37,7 +37,7 @@ int copy_to_rpc(const NevaMessage* m, uintptr_t dst, const void* src, size_t byt
 
 static atomic_int pause_stage, entered, resume_worker;
 static unsigned starts, executes, stops;
-static int fail_start, fail_execute, fail_stop;
+static int fail_start, fail_execute, fail_stop, pending_dma;
 static void pause_at(int stage) {
     if (atomic_load(&pause_stage) != stage) return;
     atomic_store(&entered, 1);
@@ -49,12 +49,13 @@ static NevaStatus start(void* context) {
 }
 static NevaStatus execute(void* context, const UsbTransportRequest* r, UsbTransportResult* out) {
     (void)context; executes++; pause_at(2);
-    assert(r->operation == USB_TRANSPORT_NOOP || r->operation == USB_TRANSPORT_ATTACH);
+    if (r->operation == USB_TRANSPORT_INTERRUPT_POLL) pending_dma = 1;
     *out = (UsbTransportResult){.speed = r->operation == USB_TRANSPORT_ATTACH ? 1 : 0};
     return fail_execute ? NEVA_STATUS_IO : NEVA_STATUS_OK;
 }
 static NevaStatus stop(void* context) {
     (void)context; stops++; pause_at(3);
+    if (!fail_stop) pending_dma = 0;
     return fail_stop ? NEVA_STATUS_IO : NEVA_STATUS_OK;
 }
 static const UsbTransportBackend backend = {.start = start, .execute = execute, .stop = stop};
@@ -177,6 +178,24 @@ int main(void) {
     thread = paused_pump(2); close_lease(h);
     assert(open_lease() == NEVA_STATUS_BUSY);
     finish(thread); assert(usb_service_idle() && allocations == baseline);
+    // An idle completion does not return DMA ownership. Closing the last lease
+    // must still stop the backend before a replacement or domain release.
+    h = (uint32_t)open_lease(); usb_service_pump();
+    NevaUsbRequestV1 interrupt[] = {
+        {.operation = NEVA_USB_ATTACH, .root_port = 1},
+        {.operation = NEVA_USB_INTERRUPT_CONFIGURE, .index = 0x81, .packet_size = 8, .value = 10},
+        {.operation = NEVA_USB_INTERRUPT_POLL, .length = 8},
+    };
+    for (unsigned i = 0; i < 3; i++) {
+        NevaUsbRequestV1* r = &interrupt[i];
+        r->magic = NEVA_USB_REQUEST_MAGIC; r->version = 1; r->size = sizeof(*r); r->sequence = i + 1;
+        assert(rpc(&owner,h,USB_HOST_RPC_SUBMIT,r,sizeof(*r)) == 0);
+        usb_service_pump(); assert(query(h).state == NEVA_USB_DONE && query(h).status == 0);
+    }
+    assert(pending_dma && !query(h).actual_length);
+    close_lease(h); thread = paused_pump(3);
+    assert(pending_dma && open_lease() == NEVA_STATUS_BUSY);
+    finish(thread); assert(!pending_dma && usb_service_idle() && allocations == baseline);
     fail_start = 1; h = (uint32_t)open_lease(); usb_service_pump();
     assert(query(h).state == NEVA_USB_RETIRED); close_lease(h); fail_start = 0;
     h = (uint32_t)open_lease(); usb_service_pump();

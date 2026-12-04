@@ -24,5 +24,6 @@ option(
 option('silt_rootfs', type: 'string', value: '',
        description: 'Existing Silt NevFS image embedded in the silt-ram EL0 block service')
 
+option('usb_hid_test', type: 'boolean', value: false, description: 'RAM-only EL0 boot keyboard qualification')
 option('usb_probe', type: 'boolean', value: false,
        description: 'Privileged, polled RK3588 USB enumeration diagnostic (kernel-probe only)')

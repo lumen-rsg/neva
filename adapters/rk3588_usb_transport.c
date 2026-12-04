@@ -11,6 +11,7 @@
 #define GPIO4_BASE 0xfec50000UL
 #define VBUS_BIT (1U << 9)
 #define TRBS 256U
+#define INTERRUPT_TRBS 16U
 #define TYPE(n) ((uint32_t)(n) << 10)
 #define CYCLE 1U
 #define IOC (1U << 5)
@@ -25,6 +26,8 @@ static struct {
     _Alignas(4096) Trb commands[TRBS];
     _Alignas(4096) Trb events[TRBS];
     _Alignas(4096) Trb transfers[TRBS];
+    _Alignas(4096) Trb interrupt[INTERRUPT_TRBS];
+    _Alignas(4096) uint8_t interrupt_data[4096];
     _Alignas(4096) uint64_t dcbaa[256];
     _Alignas(4096) uint64_t erst[2];
     _Alignas(4096) uint8_t input[4096];
@@ -39,7 +42,9 @@ static const UsbMmioRange g_ranges[] = {
 };
 static uint32_t g_op, g_doorbell, g_ir, g_context_bytes;
 static unsigned g_command_next, g_command_cycle, g_event_next, g_event_cycle, g_transfer_next, g_transfer_cycle;
-static uint32_t g_slot, g_speed;
+static uint32_t g_slot, g_speed, g_interrupt_id, g_interrupt_packet;
+static unsigned g_interrupt_next, g_interrupt_cycle;
+static Trb* g_interrupt_pending;
 static size_t g_cache_line;
 static int g_started;
 static uint32_t g_saved_vbus, g_saved_phy_clock, g_saved_phy_suspend, g_saved_gctl, g_saved_usb2;
@@ -107,19 +112,26 @@ static int halt(void) {
     return wait_bits(g_op + 4, 1, 1, 1000);
 }
 
+// A nonblocking poll leaves an idle interrupt TD owned by the controller.
+// 0 = event, 1 = no event, -1 = controller fault.
+static int poll_event(Trb* out) {
+    volatile Trb* source = &g_dma.events[g_event_next];
+    invalidate((const void*)source, sizeof(*source));
+    uint32_t control = source->control;
+    if ((control & CYCLE) == g_event_cycle) {
+        __asm__ volatile("dmb oshld" ::: "memory");
+        *out = (Trb){source->parameter, source->status, control};
+        if (++g_event_next == TRBS) { g_event_next = 0; g_event_cycle ^= CYCLE; }
+        reg_write64(g_ir + 24, dma_address(&g_dma.events[g_event_next]) | (1U << 3));
+        return 0;
+    }
+    return (reg_read(g_op + 4) & ((1U << 2) | (1U << 12))) ? -1 : 1;
+}
+
 static int next_event(Trb* out, uint64_t deadline) {
     do {
-        volatile Trb* source = &g_dma.events[g_event_next];
-        invalidate((const void*)source, sizeof(*source));
-        uint32_t control = source->control;
-        if ((control & CYCLE) == g_event_cycle) {
-            __asm__ volatile("dmb oshld" ::: "memory");
-            *out = (Trb){source->parameter, source->status, control};
-            if (++g_event_next == TRBS) { g_event_next = 0; g_event_cycle ^= CYCLE; }
-            reg_write64(g_ir + 24, dma_address(&g_dma.events[g_event_next]) | (1U << 3));
-            return 0;
-        }
-        if (reg_read(g_op + 4) & ((1U << 2) | (1U << 12))) return -1;
+        int status = poll_event(out);
+        if (status != 1) return status;
         __asm__ volatile("yield");
     } while (!timekeeping_deadline_reached(timekeeping_monotonic_ticks(), deadline));
     LOG_INFO_X("USB_PROBE: event timeout status=", reg_read(g_op + 4));
@@ -271,6 +283,84 @@ static int ep0_packet(uint32_t packet) {
     return command(13, dma_address(g_dma.input), g_slot, &event);
 }
 
+static int interrupt_configure(const UsbTransportRequest* request) {
+    if (g_interrupt_id || (g_speed != 1 && g_speed != 2)) return -1;
+    uint32_t id = 2 * (request->index & 15) + 1;
+    uint32_t interval = 3;
+    for (uint32_t frames = request->value; frames > 1; frames >>= 1) interval++;
+    // Copy only the slot context; EP0 is unchanged. Context Entries names the
+    // highest enabled endpoint, not the number of endpoints.
+    invalidate(g_dma.output, sizeof(g_dma.output));
+    for (size_t i = 0; i < sizeof(g_dma.input); i++) g_dma.input[i] = 0;
+    uint32_t* input = (uint32_t*)g_dma.input;
+    uint32_t* slot = (uint32_t*)(g_dma.input + g_context_bytes);
+    for (size_t i = 0; i < g_context_bytes; i++) ((uint8_t*)slot)[i] = g_dma.output[i];
+    input[1] = 1U | (1U << id);
+    slot[0] = (slot[0] & ~(31U << 27)) | (id << 27);
+    uint32_t* ep = (uint32_t*)(g_dma.input + (id + 1) * g_context_bytes);
+    ep[0] = interval << 16;
+    ep[1] = (request->packet_size << 16) | (7U << 3) | (3U << 1);
+    uint64_t dequeue = dma_address(g_dma.interrupt) | CYCLE;
+    ep[2] = (uint32_t)dequeue;
+    ep[3] = (uint32_t)(dequeue >> 32);
+    ep[4] = request->packet_size | ((uint32_t)request->packet_size << 16);
+    clean(g_dma.input, sizeof(g_dma.input));
+    Trb event;
+    if (command(12, dma_address(g_dma.input), g_slot, &event)) return -1;
+    invalidate(g_dma.output, sizeof(g_dma.output));
+    LOG_INFO_X("USB_HID: endpoint state=", ((uint32_t*)(g_dma.output + id * g_context_bytes))[0]);
+    g_interrupt_id = id;
+    g_interrupt_packet = request->packet_size;
+    return 0;
+}
+
+static int interrupt_poll(const UsbTransportRequest* request, UsbTransportResult* result) {
+    if (!g_interrupt_id || request->length != g_interrupt_packet) return -1;
+    if (!g_interrupt_pending) {
+        if (g_interrupt_next == INTERRUPT_TRBS - 1) {
+            Trb* link = &g_dma.interrupt[g_interrupt_next];
+            *link = (Trb){dma_address(g_dma.interrupt), 0, TYPE(6) | 2U | g_interrupt_cycle};
+            clean(link, sizeof(*link));
+            g_interrupt_next = 0;
+            g_interrupt_cycle ^= CYCLE;
+        }
+        // Only reuse this buffer after the preceding TD's matching completion.
+        for (size_t i = 0; i < sizeof(g_dma.interrupt_data); i++) g_dma.interrupt_data[i] = 0;
+        clean(g_dma.interrupt_data, sizeof(g_dma.interrupt_data));
+        g_interrupt_pending = &g_dma.interrupt[g_interrupt_next++];
+        uint32_t control = TYPE(1) | IOC | (1U << 2) | g_interrupt_cycle;
+        *g_interrupt_pending = (Trb){dma_address(g_dma.interrupt_data), request->length, control ^ CYCLE};
+        clean(g_interrupt_pending, sizeof(*g_interrupt_pending));
+        g_interrupt_pending->control = control;
+        clean(g_interrupt_pending, sizeof(*g_interrupt_pending));
+        reg_write(g_doorbell + 4 * g_slot, g_interrupt_id);
+    }
+    // Bound even a stream of port events. Disconnect retires the whole lease.
+    for (unsigned i = 0; i < TRBS; i++) {
+        Trb event;
+        int status = poll_event(&event);
+        if (status == 1) return 0;
+        if (status) return -1;
+        uint32_t type = (event.control >> 10) & 63;
+        if (type == 34) {
+            if ((reg_read(g_op + 0x400) & 3) != 3) return -1;
+            continue;
+        }
+        uint32_t code = event.status >> 24, residual = event.status & 0xffffff;
+        if (type != 32 || (event.control >> 24) != g_slot
+            || ((event.control >> 16) & 31) != g_interrupt_id
+            || event.parameter != dma_address(g_interrupt_pending)
+            || (code != 1 && code != 13) || residual > request->length
+            || (code == 1 && residual)) return -1;
+        invalidate(g_dma.interrupt_data, sizeof(g_dma.interrupt_data));
+        result->actual_length = request->length - residual;
+        for (size_t n = 0; n < result->actual_length; n++) result->data[n] = g_dma.interrupt_data[n];
+        g_interrupt_pending = NULL;
+        return 0;
+    }
+    return -1;
+}
+
 static int start(void) {
     uint32_t cap = reg_read(0), hcs1 = reg_read(4), hcs2 = reg_read(8), hcc = reg_read(16);
     LOG_INFO_X("USB_PROBE: cap=", cap);
@@ -315,7 +405,9 @@ static int start(void) {
     for (size_t i = 0; i < sizeof(g_dma); i++) ((uint8_t*)&g_dma)[i] = 0;
     g_command_next = g_event_next = g_transfer_next = 0;
     g_command_cycle = g_event_cycle = g_transfer_cycle = CYCLE;
-    g_slot = g_speed = 0;
+    g_slot = g_speed = g_interrupt_id = g_interrupt_packet = g_interrupt_next = 0;
+    g_interrupt_pending = NULL;
+    g_interrupt_cycle = CYCLE;
     g_dma.commands[TRBS - 1] = (Trb){dma_address(g_dma.commands), 0, TYPE(6) | 2 | CYCLE};
     g_dma.transfers[TRBS - 1] = (Trb){dma_address(g_dma.transfers), 0, TYPE(6) | 2 | CYCLE};
     g_dma.erst[0] = dma_address(g_dma.events);
@@ -359,6 +451,8 @@ static NevaStatus backend_execute(void* context, const UsbTransportRequest* requ
     case USB_TRANSPORT_ATTACH: status = attach(result); break;
     case USB_TRANSPORT_EP0_PACKET: status = ep0_packet(request->packet_size); break;
     case USB_TRANSPORT_CONTROL: status = control_transfer(request, result); break;
+    case USB_TRANSPORT_INTERRUPT_CONFIGURE: status = interrupt_configure(request); break;
+    case USB_TRANSPORT_INTERRUPT_POLL: status = interrupt_poll(request, result); break;
     default: return NEVA_STATUS_NOT_SUPPORTED;
     }
     return status ? NEVA_STATUS_IO : NEVA_STATUS_OK;
