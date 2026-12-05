@@ -149,6 +149,7 @@ def main():
     bin_dir = None
     apps_list = []
     extra_apps = []
+    extra_libs = []
     hardlinks = []
     executable_paths = set()
     init_manifest_path = None
@@ -173,6 +174,10 @@ def main():
             if idx + 2 >= len(sys.argv):
                 raise ValueError('--extra-app requires a name and path')
             extra_apps.append((sys.argv[idx + 1], sys.argv[idx + 2]))
+        elif argument == '--extra-lib':
+            if idx + 2 >= len(sys.argv):
+                raise ValueError('--extra-lib requires a name and path')
+            extra_libs.append((sys.argv[idx + 1], sys.argv[idx + 2]))
 
     for idx, argument in enumerate(sys.argv):
         if argument == '--hardlink':
@@ -737,6 +742,13 @@ def main():
             raise ValueError(f"invalid extra application: {app_name}={app_path}")
         with open(app_path, 'rb') as app_file:
             write_path('bin/' + app_name, app_file.read(),
+                       mode=0o755, uid=0, gid=0)
+
+    for lib_name, lib_path in extra_libs:
+        if not lib_name or '/' in lib_name or not os.path.isfile(lib_path):
+            raise ValueError(f"invalid extra library: {lib_name}={lib_path}")
+        with open(lib_path, 'rb') as lib_file:
+            write_path('lib/' + lib_name, lib_file.read(),
                        mode=0o755, uid=0, gid=0)
 
     # Write init.cfg

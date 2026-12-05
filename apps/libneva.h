@@ -1105,7 +1105,7 @@ static inline void sys_sleep(uint64_t ms) {
 }
 
 // ============================================================================
-// String Functions (implemented in libneva.c)
+// String Functions (implemented in apps/libc/)
 // ============================================================================
 
 size_t strlen(const char* s);
@@ -1117,7 +1117,7 @@ int memcmp(const void* s1, const void* s2, size_t n);
 void* memmove(void* dest, const void* src, size_t n);
 
 // ============================================================================
-// I/O Wrappers (implemented in libneva.c)
+// I/O Wrappers (implemented in apps/libc/)
 // ============================================================================
 
 void neva_print(const char* s);
@@ -1137,13 +1137,13 @@ void neva_put_at(char c, uint32_t row, uint32_t col);
 void neva_show_cursor(int visible);
 
 // ============================================================================
-// String Tokenization (implemented in libneva.c)
+// String Tokenization (implemented in apps/libc/)
 // ============================================================================
 
 int str_split(char* input, char* tokens[], int max_tokens);
 
 // ============================================================================
-// Number Formatting (implemented in libneva.c)
+// Number Formatting (implemented in apps/libc/)
 // ============================================================================
 
 void int_to_str_buf(uint64_t val, char* buf, int bufsize);

@@ -86,25 +86,71 @@ crt0_object = custom_target(
     build_by_default: true,
 )
 
-libneva_object = custom_target(
-    'libneva-object',
-    input: 'libneva.c',
-    output: 'libneva.o',
-    depfile: 'libneva.o.d',
-    command: [
-        cross_cc,
-    ] + app_c_args + [
-        '-ffunction-sections', '-fdata-sections',
-        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
-        '-c', '@INPUT@', '-o', '@OUTPUT@',
-    ],
-)
+libneva_shards = [
+    'string',
+    'format',
+    'tty',
+    'console',
+    'exec_vmo',
+    'benchmark',
+    'stack_chk',
+    'crypto',
+]
+
+libneva_objects = []
+libneva_pic_objects = []
+foreach shard : libneva_shards
+    libneva_objects += [custom_target(
+        'libneva-' + shard + '-object',
+        input: 'libc/' + shard + '.c',
+        output: 'libneva_' + shard + '.o',
+        depfile: 'libneva_' + shard + '.o.d',
+        command: [
+            cross_cc,
+        ] + app_c_args + [
+            '-Wextra', '-Wpedantic', '-Werror',
+            '-ffunction-sections', '-fdata-sections',
+            '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+            '-c', '@INPUT@', '-o', '@OUTPUT@',
+        ],
+    )]
+    libneva_pic_objects += [custom_target(
+        'libneva-' + shard + '-pic-object',
+        input: 'libc/' + shard + '.c',
+        output: 'libneva_' + shard + '_pic.o',
+        depfile: 'libneva_' + shard + '_pic.o.d',
+        command: [
+            cross_cc,
+        ] + app_c_args + [
+            '-Wextra', '-Wpedantic', '-Werror',
+            '-fPIC', '-ffunction-sections', '-fdata-sections',
+            '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+            '-c', '@INPUT@', '-o', '@OUTPUT@',
+        ],
+    )]
+endforeach
 
 libneva_runtime = custom_target(
     'neva-runtime',
-    input: libneva_object,
+    input: libneva_objects,
     output: 'libneva.a',
-    command: [cross_ar, 'rcsD', '@OUTPUT@', '@INPUT@'],
+    command: [
+        'sh', '-c',
+        'ar="$1"; out="$2"; shift 2; rm -f "$out" && exec "$ar" rcsD "$out" "$@"',
+        '_', cross_ar, '@OUTPUT@', '@INPUT@',
+    ],
+    build_by_default: true,
+)
+
+libneva_pic_runtime = custom_target(
+    'neva-pic-runtime',
+    input: libneva_pic_objects,
+    output: 'libneva_pic.a',
+    command: [
+        'sh', '-c',
+        'ar="$1"; out="$2"; shift 2; rm -f "$out" && exec "$ar" rcsD "$out" "$@"',
+        '_', cross_ar, '@OUTPUT@', '@INPUT@',
+    ],
     build_by_default: true,
 )
 
@@ -142,7 +188,7 @@ foreach app_name : app_names
         ],
     )
     target_id = app_name == 'test' ? 'neva-test-app' : app_name + '-app'
-    app_inputs = [crt0_object, libneva_object, app_object]
+    app_inputs = [crt0_object] + libneva_objects + [app_object]
     if app_name == 'usbcheck'
         app_inputs += [usb_descriptor_object, usb_keyboard_object]
     endif
