@@ -107,6 +107,41 @@ logical_device_test = executable(
 )
 test('logical-device', logical_device_test, suite: 'host')
 
+driver_host_include_dirs = [
+    host_include_dirs,
+    include_directories(
+        '../../adapters/drivers/common',
+        '../../adapters/drivers/block/ram_blk',
+    ),
+]
+
+net_port_test = executable(
+    'net_port_test',
+    files(
+        '../../adapters/drivers/common/net_port/net_port.c',
+        'net_port_test.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST', '-UNDEBUG'],
+    include_directories: driver_host_include_dirs,
+    install: false,
+)
+test('net-port', net_port_test, suite: 'host')
+
+block_port_test = executable(
+    'block_port_test',
+    files(
+        '../../adapters/drivers/common/block_port/block_port.c',
+        '../../adapters/drivers/block/ram_blk/ram_blk_core.c',
+        'block_port_test.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST', '-UNDEBUG'],
+    include_directories: driver_host_include_dirs,
+    install: false,
+)
+test('block-port', block_port_test, suite: 'host')
+
 filesystem_service_format_test = executable(
     'filesystem_service_format_test',
     files(

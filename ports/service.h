@@ -107,6 +107,7 @@ typedef enum {
     BOOT_BUNDLE_RPC_OPEN_MANIFEST = 2,
     BOOT_BUNDLE_RPC_LIST = 3,
     BOOT_BUNDLE_RPC_VERIFY = 4,
+    BOOT_BUNDLE_RPC_OPEN_DATA = 5,
 } BootBundleRpc;
 
 typedef enum {

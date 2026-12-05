@@ -1,0 +1,673 @@
+#include "block_port.h"
+
+#ifdef NEVA_HOST_TEST
+#include <string.h>
+#else
+#include "libneva.h"
+#endif
+
+#define INITD_CONTROL_READY 1U
+
+typedef struct {
+    uint32_t pid;
+    uint32_t state;
+    uint32_t parent_pid;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t reserved;
+} BlockPortProcessInfo;
+
+#ifndef NEVA_HOST_TEST
+static uint32_t default_handle_dup(void* ctx, uint32_t handle, uint32_t rights) {
+    (void)ctx;
+    return sys_handle_dup(handle, rights);
+}
+
+static void default_handle_close(void* ctx, uint32_t handle) {
+    (void)ctx;
+    (void)sys_handle_close(handle);
+}
+
+static void* default_shm_map(void* ctx, uint32_t handle) {
+    (void)ctx;
+    return sys_shm_map(handle);
+}
+
+static void default_shm_unmap(void* ctx, uint32_t handle) {
+    (void)ctx;
+    (void)sys_shm_unmap(handle);
+}
+
+static uint32_t default_mint_queue_remote(void* ctx, uint32_t activation_port,
+                                          uint64_t object_id, uint32_t methods) {
+    (void)ctx;
+    NevaRemoteMintV2 mint = {
+        .magic = NEVA_REMOTE_MINT_MAGIC,
+        .version = NEVA_SERVICE_ABI_VERSION,
+        .size = sizeof(mint),
+        .rights = methods,
+        .flags = 0,
+        .object_type = NEVA_OBJECT_TYPE_REMOTE_OBJECT,
+        .interface_id = NEVA_BLOCK_QUEUE_INTERFACE_ID,
+        .object_id = object_id,
+    };
+    int64_t result = (int64_t)sys_rpc(
+        activation_port, SERVICE_PORT_RPC_MINT_REMOTE_V2,
+        (uint64_t)(uintptr_t)&mint, sizeof(mint));
+    return result > 0 && result <= UINT32_MAX ? (uint32_t)result
+                                              : NEVA_INVALID_HANDLE;
+}
+
+static int default_process_alive(void* ctx, uint32_t system_handle,
+                                 uint32_t pid) {
+    (void)ctx;
+    if (!system_handle) return 1;
+    BlockPortProcessInfo processes[64];
+    int64_t count = (int64_t)sys_rpc(
+        system_handle, SYSTEM_RPC_PROC_LIST,
+        (uint64_t)(uintptr_t)processes, sizeof(processes));
+    if (count < 0 || count > 64) return 1;
+    for (int64_t i = 0; i < count; i++) {
+        if (processes[i].pid == pid) return 1;
+    }
+    return 0;
+}
+
+static void default_memory_barrier(void* ctx) {
+    (void)ctx;
+    neva_memory_barrier();
+}
+#endif
+
+static void block_barrier(const NevaBlockPort* port) {
+    if (port && port->runtime.memory_barrier) {
+        port->runtime.memory_barrier(port->runtime.ctx);
+    }
+}
+
+static void copy_logical_name(char dst[NEVA_LOGICAL_DEVICE_NAME_MAX],
+                              const char* src) {
+    size_t i = 0;
+    if (src) {
+        while (i + 1U < NEVA_LOGICAL_DEVICE_NAME_MAX && src[i] != '\0') {
+            dst[i] = src[i];
+            i++;
+        }
+    }
+    while (i < NEVA_LOGICAL_DEVICE_NAME_MAX) {
+        dst[i++] = '\0';
+    }
+}
+
+void neva_block_port_init(NevaBlockPort* port, const NevaBlockHwOps* hw_ops,
+                          void* hw_ctx, uint64_t logical_id,
+                          const char* logical_name, uint32_t activation_port,
+                          uint32_t system_handle,
+                          const NevaBlockPortRuntime* runtime) {
+    if (!port) return;
+    memset(port, 0, sizeof(*port));
+    port->hw_ops = hw_ops;
+    port->hw_ctx = hw_ctx;
+    port->logical_id = logical_id;
+    copy_logical_name(port->logical_name, logical_name);
+    port->activation_port = activation_port;
+    port->system_handle = system_handle;
+    port->next_queue_id = 16ULL;
+    if (runtime) {
+        port->runtime = *runtime;
+    } else {
+#ifndef NEVA_HOST_TEST
+        port->runtime = (NevaBlockPortRuntime){
+            .handle_dup = default_handle_dup,
+            .handle_close = default_handle_close,
+            .shm_map = default_shm_map,
+            .shm_unmap = default_shm_unmap,
+            .mint_queue_remote = default_mint_queue_remote,
+            .process_alive = default_process_alive,
+            .memory_barrier = default_memory_barrier,
+            .ctx = NULL,
+        };
+#endif
+    }
+}
+
+static void close_client_queue(NevaBlockPort* port,
+                               NevaBlockClientQueue* queue) {
+    if (!port || !queue || !queue->active) return;
+    if (queue->ring && port->runtime.shm_unmap) {
+        port->runtime.shm_unmap(port->runtime.ctx, queue->ring_handle);
+    }
+    if (queue->ring_handle && port->runtime.handle_close) {
+        port->runtime.handle_close(port->runtime.ctx, queue->ring_handle);
+    }
+    if (queue->data && port->runtime.shm_unmap) {
+        port->runtime.shm_unmap(port->runtime.ctx, queue->data_handle);
+    }
+    if (queue->data_handle && port->runtime.handle_close) {
+        port->runtime.handle_close(port->runtime.ctx, queue->data_handle);
+    }
+    *queue = (NevaBlockClientQueue){ 0 };
+}
+
+void neva_block_port_close_all(NevaBlockPort* port) {
+    if (!port) return;
+    for (uint32_t i = 0; i < NEVA_BLOCK_PORT_QUEUE_MAX; i++) {
+        close_client_queue(port, &port->queues[i]);
+    }
+}
+
+static void reclaim_dead_callers(NevaBlockPort* port) {
+    if (!port->runtime.process_alive) return;
+    for (uint32_t i = 0; i < NEVA_BLOCK_PORT_QUEUE_MAX; i++) {
+        NevaBlockClientQueue* queue = &port->queues[i];
+        if (!queue->active) continue;
+        if (port->runtime.process_alive(port->runtime.ctx,
+                                        port->system_handle,
+                                        queue->owner_pid)) {
+            continue;
+        }
+        close_client_queue(port, queue);
+        port->reclaimed_queues++;
+    }
+}
+
+static NevaBlockClientQueue* find_client_queue(NevaBlockPort* port,
+                                               uint64_t object_id) {
+    for (uint32_t i = 0; i < NEVA_BLOCK_PORT_QUEUE_MAX; i++) {
+        if (port->queues[i].active && port->queues[i].object_id == object_id) {
+            return &port->queues[i];
+        }
+    }
+    return NULL;
+}
+
+static int volume_matches(const NevaBlockHwInfo* hw_info, uint64_t object_id) {
+    if (!hw_info || hw_info->sector_count == 0) return 0;
+    return object_id == hw_info->volume_id
+        || (hw_info->volume_id == 1ULL && object_id == 1ULL);
+}
+
+static int descriptor_valid(const NevaBlockClientQueue* queue,
+                            const NevaBlockDescriptorV1* descriptor) {
+    if (!queue || !descriptor || descriptor->reserved0 != 0
+        || descriptor->reserved1 != 0 || descriptor->reserved2 != 0
+        || descriptor->request_id == 0
+        || (descriptor->flags & ~NEVA_BLOCK_REQUEST_FLAGS_MASK) != 0) {
+        return 0;
+    }
+    if (descriptor->opcode == NEVA_BLOCK_OP_FLUSH) {
+        return descriptor->flags == 0 && descriptor->sector_count == 0
+            && descriptor->data_offset == 0 && descriptor->data_length == 0;
+    }
+    if (descriptor->opcode != NEVA_BLOCK_OP_READ
+        && descriptor->opcode != NEVA_BLOCK_OP_WRITE) {
+        return 0;
+    }
+    uint64_t byte_length = (uint64_t)descriptor->sector_count * 512U;
+    return (descriptor->opcode == NEVA_BLOCK_OP_WRITE
+            || descriptor->flags == 0)
+        && (descriptor->opcode != NEVA_BLOCK_OP_WRITE
+            || (queue->flags & NEVA_BLOCK_QUEUE_FLAG_READ_ONLY) == 0)
+        && descriptor->sector_count != 0
+        && descriptor->sector_count <= queue->maximum_request_sectors
+        && descriptor->start_sector < queue->sector_count
+        && descriptor->sector_count
+               <= queue->sector_count - descriptor->start_sector
+        && descriptor->data_length == byte_length
+        && descriptor->data_offset <= NEVA_BLOCK_PORT_DATA_BYTES
+        && byte_length <= NEVA_BLOCK_PORT_DATA_BYTES - descriptor->data_offset;
+}
+
+static void process_descriptor(NevaBlockPort* port,
+                               NevaBlockClientQueue* queue,
+                               const NevaBlockHwInfo* hw_info,
+                               NevaBlockDescriptorV1* descriptor) {
+    descriptor->transferred_bytes = 0;
+    if (!descriptor_valid(queue, descriptor)) {
+        descriptor->status = NEVA_BLOCK_STATUS_INVALID;
+        return;
+    }
+    int flush_supported =
+        (hw_info->volume_flags & NEVA_BLOCK_VOLUME_FLAG_FLUSH) != 0
+        && port->hw_ops->flush != NULL;
+    if (descriptor->opcode == NEVA_BLOCK_OP_FLUSH) {
+        descriptor->status = flush_supported
+            && port->hw_ops->flush(port->hw_ctx) == 0
+            ? NEVA_BLOCK_STATUS_OK : NEVA_BLOCK_STATUS_IO;
+        return;
+    }
+    if (descriptor->opcode == NEVA_BLOCK_OP_WRITE) {
+        if (!port->hw_ops->write_sector
+            || (hw_info->volume_flags & NEVA_BLOCK_VOLUME_FLAG_WRITE) == 0) {
+            descriptor->status = NEVA_BLOCK_STATUS_READ_ONLY;
+            return;
+        }
+        uint8_t write_snapshot[NEVA_BLOCK_PORT_DATA_BYTES];
+        memcpy(write_snapshot, queue->data + descriptor->data_offset,
+               descriptor->data_length);
+        for (uint32_t sector = 0; sector < descriptor->sector_count; sector++) {
+            const uint8_t* src = write_snapshot + sector * 512U;
+            if (port->hw_ops->write_sector(
+                    port->hw_ctx, descriptor->start_sector + sector, src) < 0) {
+                descriptor->status = NEVA_BLOCK_STATUS_IO;
+                return;
+            }
+            descriptor->transferred_bytes += 512U;
+        }
+        if ((descriptor->flags & NEVA_BLOCK_REQUEST_FLAG_FUA) != 0
+            && (!flush_supported || port->hw_ops->flush(port->hw_ctx) < 0)) {
+            descriptor->status = NEVA_BLOCK_STATUS_IO;
+            return;
+        }
+        descriptor->status = NEVA_BLOCK_STATUS_OK;
+        return;
+    }
+    if (!port->hw_ops->read_sector) {
+        descriptor->status = NEVA_BLOCK_STATUS_IO;
+        return;
+    }
+    for (uint32_t sector = 0; sector < descriptor->sector_count; sector++) {
+        uint8_t* dst = queue->data + descriptor->data_offset + sector * 512U;
+        if (port->hw_ops->read_sector(
+                port->hw_ctx, descriptor->start_sector + sector, dst) < 0) {
+            descriptor->status = NEVA_BLOCK_STATUS_IO;
+            return;
+        }
+        descriptor->transferred_bytes += 512U;
+    }
+    descriptor->status = NEVA_BLOCK_STATUS_OK;
+}
+
+static NevaStatus kick_client_queue(NevaBlockPort* port,
+                                    NevaBlockClientQueue* queue,
+                                    const NevaBlockHwInfo* hw_info) {
+    NevaBlockRingHeaderV1* ring = queue->ring;
+    if (!ring || ring->magic != NEVA_BLOCK_RING_MAGIC
+        || ring->version != NEVA_BLOCK_ABI_VERSION
+        || ring->header_size != sizeof(*ring)
+        || ring->descriptor_size != sizeof(NevaBlockDescriptorV1)
+        || ring->queue_depth != queue->queue_depth
+        || ring->flags != 0 || ring->reserved0 != 0
+        || ring->reserved[0] != 0 || ring->reserved[1] != 0
+        || ring->queue_generation != queue->generation
+        || ring->volume_id != queue->volume_id) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    block_barrier(port);
+    uint32_t pending = ring->request_producer - ring->request_consumer;
+    if (pending > ring->queue_depth
+        || ring->completion_producer - ring->completion_consumer
+               > ring->queue_depth) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    NevaBlockDescriptorV1* descriptors =
+        (NevaBlockDescriptorV1*)((uint8_t*)ring + sizeof(*ring));
+    NevaBlockDescriptorV1 snapshots[NEVA_BLOCK_QUEUE_DEPTH_MAX];
+    uint32_t base = ring->request_consumer;
+    for (uint32_t i = 0; i < pending; i++) {
+        snapshots[i] = descriptors[(base + i) % ring->queue_depth];
+    }
+    for (uint32_t i = 0; i < pending; i++) {
+        int conflict = 0;
+        for (uint32_t j = 0; j < pending; j++) {
+            if (i == j) continue;
+            const NevaBlockDescriptorV1* first = &snapshots[i];
+            const NevaBlockDescriptorV1* second = &snapshots[j];
+            if (first->request_id != 0
+                && first->request_id == second->request_id) {
+                conflict = 1;
+                break;
+            }
+            if (first->opcode == NEVA_BLOCK_OP_FLUSH
+                || second->opcode == NEVA_BLOCK_OP_FLUSH) {
+                continue;
+            }
+            uint64_t first_end = (uint64_t)first->data_offset
+                + first->data_length;
+            uint64_t second_end = (uint64_t)second->data_offset
+                + second->data_length;
+            if (first->data_offset < second_end
+                && second->data_offset < first_end) {
+                conflict = 1;
+                break;
+            }
+        }
+        if (conflict) {
+            snapshots[i].status = NEVA_BLOCK_STATUS_INVALID;
+            snapshots[i].transferred_bytes = 0;
+        } else {
+            process_descriptor(port, queue, hw_info, &snapshots[i]);
+        }
+        uint32_t index = (base + i) % ring->queue_depth;
+        descriptors[index].status = snapshots[i].status;
+        descriptors[index].transferred_bytes = snapshots[i].transferred_bytes;
+        descriptors[index].completion_generation++;
+        block_barrier(port);
+        ring->request_consumer++;
+        ring->completion_producer++;
+    }
+    block_barrier(port);
+    return NEVA_STATUS_OK;
+}
+
+static NevaStatus serve_volume_open_queue(NevaBlockPort* port,
+                                          const NevaBlockHwInfo* hw_info,
+                                          const NevaServiceInvocation* call,
+                                          uint32_t* reply_handle) {
+    if (!call || !reply_handle
+        || call->payload_length != sizeof(NevaBlockQueueOpenV1)
+        || call->handle == NEVA_INVALID_HANDLE
+        || call->second_handle == NEVA_INVALID_HANDLE) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (!port->runtime.handle_dup || !port->runtime.shm_map
+        || !port->runtime.mint_queue_remote) {
+        return NEVA_STATUS_NOT_SUPPORTED;
+    }
+    const NevaBlockQueueOpenV1* open =
+        (const NevaBlockQueueOpenV1*)(uintptr_t)call->arg0;
+    if (open->magic != NEVA_BLOCK_QUEUE_OPEN_MAGIC
+        || open->version != NEVA_BLOCK_ABI_VERSION
+        || open->size != sizeof(*open)
+        || open->request_ring_handle == 0 || open->data_region_handle == 0
+        || open->request_ring_handle == open->data_region_handle
+        || open->queue_depth == 0
+        || open->queue_depth > NEVA_BLOCK_QUEUE_DEPTH_MAX
+        || open->maximum_request_sectors == 0
+        || open->maximum_request_sectors > NEVA_BLOCK_PORT_SECTORS_MAX
+        || (open->flags & ~NEVA_BLOCK_QUEUE_FLAGS_MASK) != 0
+        || open->reserved0 != 0 || open->reserved1 != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    for (uint32_t i = 0; i < NEVA_BLOCK_PORT_QUEUE_MAX; i++) {
+        if (port->queues[i].active
+            && port->queues[i].volume_id == hw_info->volume_id) {
+            close_client_queue(port, &port->queues[i]);
+        }
+    }
+    NevaBlockClientQueue* queue = NULL;
+    for (uint32_t i = 0; i < NEVA_BLOCK_PORT_QUEUE_MAX; i++) {
+        if (!port->queues[i].active) {
+            queue = &port->queues[i];
+            break;
+        }
+    }
+    if (!queue) return NEVA_STATUS_LIMIT_REACHED;
+    uint32_t ring_handle = port->runtime.handle_dup(
+        port->runtime.ctx, call->handle,
+        HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE);
+    uint32_t data_handle = port->runtime.handle_dup(
+        port->runtime.ctx, call->second_handle,
+        HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE);
+    if (!ring_handle || !data_handle) {
+        if (ring_handle && port->runtime.handle_close) {
+            port->runtime.handle_close(port->runtime.ctx, ring_handle);
+        }
+        if (data_handle && port->runtime.handle_close) {
+            port->runtime.handle_close(port->runtime.ctx, data_handle);
+        }
+        return NEVA_STATUS_NO_MEMORY;
+    }
+    void* ring_mapping = port->runtime.shm_map(port->runtime.ctx, ring_handle);
+    void* data_mapping = port->runtime.shm_map(port->runtime.ctx, data_handle);
+    if (!ring_mapping || ring_mapping == (void*)(intptr_t)-1
+        || !data_mapping || data_mapping == (void*)(intptr_t)-1) {
+        if (ring_mapping && ring_mapping != (void*)(intptr_t)-1
+            && port->runtime.shm_unmap) {
+            port->runtime.shm_unmap(port->runtime.ctx, ring_handle);
+        }
+        if (data_mapping && data_mapping != (void*)(intptr_t)-1
+            && port->runtime.shm_unmap) {
+            port->runtime.shm_unmap(port->runtime.ctx, data_handle);
+        }
+        if (port->runtime.handle_close) {
+            port->runtime.handle_close(port->runtime.ctx, ring_handle);
+            port->runtime.handle_close(port->runtime.ctx, data_handle);
+        }
+        return NEVA_STATUS_BAD_HANDLE;
+    }
+    uint64_t object_id = port->next_queue_id++;
+    uint32_t methods = (1U << (BLOCK_QUEUE_RPC_QUERY - 1U))
+        | (1U << (BLOCK_QUEUE_RPC_KICK - 1U))
+        | (1U << (BLOCK_QUEUE_RPC_CLOSE - 1U));
+    uint32_t remote = port->runtime.mint_queue_remote(
+        port->runtime.ctx, port->activation_port, object_id, methods);
+    if (!remote) {
+        if (port->runtime.shm_unmap) {
+            port->runtime.shm_unmap(port->runtime.ctx, ring_handle);
+            port->runtime.shm_unmap(port->runtime.ctx, data_handle);
+        }
+        if (port->runtime.handle_close) {
+            port->runtime.handle_close(port->runtime.ctx, ring_handle);
+            port->runtime.handle_close(port->runtime.ctx, data_handle);
+        }
+        return NEVA_STATUS_NO_MEMORY;
+    }
+    *queue = (NevaBlockClientQueue){
+        .active = 1,
+        .ring_handle = ring_handle,
+        .data_handle = data_handle,
+        .generation = (uint32_t)object_id,
+        .volume_generation = hw_info->reset_generation,
+        .flags = open->flags,
+        .queue_depth = open->queue_depth,
+        .maximum_request_sectors = open->maximum_request_sectors,
+        .object_id = object_id,
+        .volume_id = hw_info->volume_id,
+        .owner_pid = call->caller_pid,
+        .sector_count = hw_info->sector_count,
+        .ring = (NevaBlockRingHeaderV1*)ring_mapping,
+        .data = (uint8_t*)data_mapping,
+    };
+    memset(ring_mapping, 0, 4096U);
+    memset(data_mapping, 0, NEVA_BLOCK_PORT_DATA_BYTES);
+    *queue->ring = (NevaBlockRingHeaderV1){
+        .magic = NEVA_BLOCK_RING_MAGIC,
+        .version = NEVA_BLOCK_ABI_VERSION,
+        .header_size = sizeof(NevaBlockRingHeaderV1),
+        .descriptor_size = sizeof(NevaBlockDescriptorV1),
+        .queue_depth = open->queue_depth,
+        .queue_generation = queue->generation,
+        .volume_id = hw_info->volume_id,
+    };
+    *reply_handle = remote;
+    return NEVA_STATUS_OK;
+}
+
+NevaStatus neva_block_port_serve_call(NevaBlockPort* port,
+                                      const NevaServiceInvocation* call,
+                                      uint32_t* reply_handle) {
+    if (!port || !port->hw_ops || !port->hw_ops->query_info || !call
+        || !reply_handle) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    *reply_handle = NEVA_INVALID_HANDLE;
+    if (call->object_type != NEVA_OBJECT_TYPE_REMOTE_OBJECT) {
+        return NEVA_STATUS_BAD_HANDLE;
+    }
+    NevaBlockHwInfo hw_info;
+    if (port->hw_ops->query_info(port->hw_ctx, &hw_info) < 0) {
+        return NEVA_STATUS_IO;
+    }
+    if (call->interface_id == NEVA_LOGICAL_DEVICE_INTERFACE_ID) {
+        if (call->method == LDEV_RPC_QUERY
+            && call->payload_length == sizeof(NevaLogicalDeviceInfoV1)) {
+            NevaLogicalDeviceInfoV1* info =
+                (NevaLogicalDeviceInfoV1*)(uintptr_t)call->arg0;
+            *info = (NevaLogicalDeviceInfoV1){
+                .magic = NEVA_LOGICAL_DEVICE_INFO_MAGIC,
+                .version = NEVA_LOGICAL_DEVICE_ABI_VERSION,
+                .size = sizeof(*info),
+                .logical_id = port->logical_id,
+                .interface_id = NEVA_BLOCK_VOLUME_INTERFACE_ID,
+                .capabilities = hw_info.capabilities,
+                .device_class = NEVA_DEVICE_BLOCK,
+                .state = NEVA_LDEV_STATE_ONLINE,
+                .generation = hw_info.reset_generation,
+            };
+            memcpy(info->name, port->logical_name, sizeof(info->name));
+            return NEVA_STATUS_OK;
+        }
+        return NEVA_STATUS_NOT_SUPPORTED;
+    }
+    if (call->interface_id == NEVA_BLOCK_VOLUME_INTERFACE_ID) {
+        if (!volume_matches(&hw_info, call->object_id)) {
+            return NEVA_STATUS_STALE;
+        }
+        if (call->method == BLOCK_VOLUME_RPC_QUERY
+            && call->payload_length == sizeof(NevaBlockVolumeInfoV1)) {
+            NevaBlockVolumeInfoV1* info =
+                (NevaBlockVolumeInfoV1*)(uintptr_t)call->arg0;
+            *info = (NevaBlockVolumeInfoV1){
+                .magic = NEVA_BLOCK_VOLUME_MAGIC,
+                .version = NEVA_BLOCK_ABI_VERSION,
+                .size = sizeof(*info),
+                .volume_id = hw_info.volume_id,
+                .generation = hw_info.reset_generation,
+                .flags = hw_info.volume_flags,
+                .logical_block_size = hw_info.logical_block_size,
+                .physical_block_size = hw_info.physical_block_size,
+                .sector_count = hw_info.sector_count,
+                .maximum_request_sectors = NEVA_BLOCK_PORT_SECTORS_MAX,
+                .maximum_queue_depth = NEVA_BLOCK_QUEUE_DEPTH_MAX,
+            };
+            return NEVA_STATUS_OK;
+        }
+        if (call->method == BLOCK_VOLUME_RPC_OPEN_QUEUE) {
+            return serve_volume_open_queue(port, &hw_info, call, reply_handle);
+        }
+        if (call->method == BLOCK_VOLUME_RPC_FLUSH
+            && call->payload_length == sizeof(NevaBlockFlushV1)) {
+            const NevaBlockFlushV1* flush =
+                (const NevaBlockFlushV1*)(uintptr_t)call->arg0;
+            if (flush->magic != NEVA_BLOCK_FLUSH_MAGIC
+                || flush->version != NEVA_BLOCK_ABI_VERSION
+                || flush->size != sizeof(*flush)
+                || flush->expected_volume_generation
+                       != hw_info.reset_generation
+                || flush->flags != 0 || flush->reserved != 0) {
+                return NEVA_STATUS_INVALID_ARGUMENT;
+            }
+            if ((hw_info.volume_flags & NEVA_BLOCK_VOLUME_FLAG_FLUSH) == 0
+                || !port->hw_ops->flush) {
+                return NEVA_STATUS_IO;
+            }
+            return port->hw_ops->flush(port->hw_ctx) == 0
+                ? NEVA_STATUS_OK : NEVA_STATUS_IO;
+        }
+        if (call->method == BLOCK_VOLUME_RPC_QUEUE_STATS
+            && call->payload_length == sizeof(NevaBlockQueueStatsV1)) {
+            reclaim_dead_callers(port);
+            NevaBlockQueueStatsV1* stats =
+                (NevaBlockQueueStatsV1*)(uintptr_t)call->arg0;
+            *stats = (NevaBlockQueueStatsV1){
+                .magic = NEVA_BLOCK_QUEUE_STATS_MAGIC,
+                .version = NEVA_BLOCK_ABI_VERSION,
+                .size = sizeof(*stats),
+                .volume_id = hw_info.volume_id,
+                .volume_generation = hw_info.reset_generation,
+                .reclaimed_queues = port->reclaimed_queues,
+            };
+            for (uint32_t i = 0; i < NEVA_BLOCK_PORT_QUEUE_MAX; i++) {
+                const NevaBlockClientQueue* queue = &port->queues[i];
+                if (!queue->active || queue->volume_id != hw_info.volume_id) {
+                    continue;
+                }
+                stats->active_queues++;
+                stats->charged_bytes += 8192U;
+                stats->inflight_requests += (uint16_t)(
+                    queue->ring->request_producer
+                    - queue->ring->completion_consumer);
+            }
+            return NEVA_STATUS_OK;
+        }
+        return NEVA_STATUS_NOT_SUPPORTED;
+    }
+    if (call->interface_id != NEVA_BLOCK_QUEUE_INTERFACE_ID) {
+        return NEVA_STATUS_BAD_HANDLE;
+    }
+    NevaBlockClientQueue* queue = find_client_queue(port, call->object_id);
+    if (!queue || queue->volume_generation != hw_info.reset_generation) {
+        return NEVA_STATUS_STALE;
+    }
+    if (call->method == BLOCK_QUEUE_RPC_QUERY
+        && call->payload_length == sizeof(NevaBlockQueueInfoV1)) {
+        NevaBlockQueueInfoV1* info =
+            (NevaBlockQueueInfoV1*)(uintptr_t)call->arg0;
+        *info = (NevaBlockQueueInfoV1){
+            .magic = NEVA_BLOCK_QUEUE_INFO_MAGIC,
+            .version = NEVA_BLOCK_ABI_VERSION,
+            .size = sizeof(*info),
+            .volume_id = queue->volume_id,
+            .volume_generation = queue->volume_generation,
+            .queue_generation = queue->generation,
+            .queue_depth = queue->ring->queue_depth,
+            .inflight_requests = (uint16_t)(queue->ring->request_producer
+                - queue->ring->completion_consumer),
+            .maximum_request_sectors = queue->maximum_request_sectors,
+            .flags = queue->flags,
+            .charged_bytes = 8192U,
+        };
+        return NEVA_STATUS_OK;
+    }
+    if (call->method == BLOCK_QUEUE_RPC_KICK && call->payload_length == 0) {
+        return kick_client_queue(port, queue, &hw_info);
+    }
+    if (call->method == BLOCK_QUEUE_RPC_CLOSE && call->payload_length == 0) {
+        close_client_queue(port, queue);
+        return NEVA_STATUS_OK;
+    }
+    return NEVA_STATUS_NOT_SUPPORTED;
+}
+
+#ifndef NEVA_HOST_TEST
+static uint32_t block_startup_handle(const char* name, uint32_t type) {
+    NevaStartupHandleV1 record;
+    if (neva_startup_find(name, &record) != NEVA_STATUS_OK
+        || (type != 0 && record.object_type != type)) {
+        return NEVA_INVALID_HANDLE;
+    }
+    return record.handle;
+}
+
+static int block_notify_ready(void) {
+    uint32_t control = block_startup_handle(
+        "control", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
+    if (!control) return 1;
+    const NevaStartupInfoV1* startup =
+        (const NevaStartupInfoV1*)(uintptr_t)USER_STARTUP_INFO_BASE;
+    NevaServiceResult result = sys_service_call(
+        control, INITD_CONTROL_READY, startup->unit_id,
+        startup->instance_generation, 0, 0, NEVA_DEADLINE_INFINITE);
+    return result.status == NEVA_STATUS_OK;
+}
+
+int neva_block_port_run_service(const NevaBlockHwOps* hw_ops, void* hw_ctx,
+                                const char* logical_name) {
+    uint32_t activation = block_startup_handle(
+        "activation", NEVA_OBJECT_TYPE_SERVICE_PORT);
+    uint32_t binding = neva_activation_bind();
+    if (!activation || !binding || !block_notify_ready()) return -1;
+    uint32_t system_handle = block_startup_handle("system", 0);
+    NevaBlockPort port;
+    neva_block_port_init(&port, hw_ops, hw_ctx, 1ULL, logical_name,
+                         activation, system_handle, NULL);
+    while (1) {
+        NevaServiceInvocation call = sys_service_recv(
+            binding, NEVA_DEADLINE_INFINITE);
+        if (call.status == NEVA_STATUS_WOULD_BLOCK) continue;
+        if (call.status != NEVA_STATUS_OK) {
+            neva_block_port_close_all(&port);
+            return -1;
+        }
+        uint32_t reply_handle = NEVA_INVALID_HANDLE;
+        NevaStatus status = neva_block_port_serve_call(
+            &port, &call, &reply_handle);
+        if (sys_service_reply(binding, call.invocation,
+                              (uint64_t)(int64_t)status, reply_handle)
+            != NEVA_STATUS_OK) {
+            if (reply_handle) (void)sys_handle_close(reply_handle);
+        }
+    }
+}
+#endif

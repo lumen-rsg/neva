@@ -127,6 +127,8 @@ static uint64_t bundle_open(BootBundleObject* bundle,
     if (kind == NEVA_BOOT_ARTIFACT_EXECUTABLE) {
         rights |= HANDLE_RIGHT_EXECUTE | HANDLE_RIGHT_EXECUTE_MAP
             | HANDLE_RIGHT_TRANSFER;
+    } else if (kind == NEVA_BOOT_ARTIFACT_DATA) {
+        rights |= HANDLE_RIGHT_TRANSFER;
     }
     neva_handle_t handle = process_handle_register(
         message->caller, &file->interface.base, rights);
@@ -147,6 +149,9 @@ static uint64_t bundle_rpc(NevaObject* object, const NevaMessage* message) {
     }
     if (message->method == BOOT_BUNDLE_RPC_OPEN_MANIFEST) {
         return bundle_open(bundle, message, NEVA_BOOT_ARTIFACT_MANIFEST);
+    }
+    if (message->method == BOOT_BUNDLE_RPC_OPEN_DATA) {
+        return bundle_open(bundle, message, NEVA_BOOT_ARTIFACT_DATA);
     }
     if (message->method == BOOT_BUNDLE_RPC_VERIFY) {
         if (message->arg1 != sizeof(NevaBootBundleInfoV1)) {

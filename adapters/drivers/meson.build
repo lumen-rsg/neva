@@ -1,0 +1,121 @@
+driver_c_args = app_c_args + [
+    '-Wextra',
+    '-Wpedantic',
+    '-Werror',
+    '-I' + source_root / 'adapters/drivers/common',
+]
+
+net_port_object = custom_target(
+    'drv-common-net-port-object',
+    input: 'common/net_port/net_port.c',
+    output: 'drv_common_net_port.o',
+    depfile: 'drv_common_net_port.o.d',
+    command: [
+        cross_cc,
+    ] + driver_c_args + [
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+        '-c', '@INPUT@', '-o', '@OUTPUT@',
+    ],
+)
+
+block_port_object = custom_target(
+    'drv-common-block-port-object',
+    input: 'common/block_port/block_port.c',
+    output: 'drv_common_block_port.o',
+    depfile: 'drv_common_block_port.o.d',
+    command: [
+        cross_cc,
+    ] + driver_c_args + [
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+        '-c', '@INPUT@', '-o', '@OUTPUT@',
+    ],
+)
+
+virtio_net_object = custom_target(
+    'drv-virtio-net-object',
+    input: 'net/virtio_net/virtio_net.c',
+    output: 'drv_virtio_net.o',
+    depfile: 'drv_virtio_net.o.d',
+    command: [
+        cross_cc,
+    ] + driver_c_args + [
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+        '-c', '@INPUT@', '-o', '@OUTPUT@',
+    ],
+)
+
+virtio_net_elf = custom_target(
+    'drv-virtio-net',
+    input: [crt0_object, virtio_net_object, net_port_object, libneva_runtime],
+    output: 'drv-virtio-net.elf',
+    command: [cross_ld] + app_link_args + ['@INPUT@', '-o', '@OUTPUT@'],
+    build_by_default: true,
+)
+
+virtio_blk_object = custom_target(
+    'drv-virtio-blk-object',
+    input: 'block/virtio_blk/virtio_blk.c',
+    output: 'drv_virtio_blk.o',
+    depfile: 'drv_virtio_blk.o.d',
+    command: [
+        cross_cc,
+    ] + driver_c_args + [
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+        '-c', '@INPUT@', '-o', '@OUTPUT@',
+    ],
+)
+
+virtio_blk_elf = custom_target(
+    'drv-virtio-blk',
+    input: [crt0_object, virtio_blk_object, block_port_object, libneva_runtime],
+    output: 'drv-virtio-blk.elf',
+    command: [cross_ld] + app_link_args + ['@INPUT@', '-o', '@OUTPUT@'],
+    build_by_default: true,
+)
+
+ram_blk_core_object = custom_target(
+    'drv-ram-blk-core-object',
+    input: 'block/ram_blk/ram_blk_core.c',
+    output: 'drv_ram_blk_core.o',
+    depfile: 'drv_ram_blk_core.o.d',
+    command: [
+        cross_cc,
+    ] + driver_c_args + [
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+        '-c', '@INPUT@', '-o', '@OUTPUT@',
+    ],
+)
+
+ram_blk_main_object = custom_target(
+    'drv-ram-blk-main-object',
+    input: 'block/ram_blk/main.c',
+    output: 'drv_ram_blk_main.o',
+    depfile: 'drv_ram_blk_main.o.d',
+    command: [
+        cross_cc,
+    ] + driver_c_args + [
+        '-I' + source_root / 'adapters/drivers/block/ram_blk',
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+        '-c', '@INPUT@', '-o', '@OUTPUT@',
+    ],
+)
+
+ram_blk_elf = custom_target(
+    'drv-ram-blk',
+    input: [
+        crt0_object,
+        ram_blk_main_object,
+        ram_blk_core_object,
+        block_port_object,
+        libneva_runtime,
+    ],
+    output: 'drv-ram-blk.elf',
+    command: [cross_ld] + app_link_args + ['@INPUT@', '-o', '@OUTPUT@'],
+    build_by_default: true,
+)
+
+neva_driver_targets = {
+    'virtio-net': virtio_net_elf,
+    'virtio-blk': virtio_blk_elf,
+    'ram-blk': ram_blk_elf,
+}

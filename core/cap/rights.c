@@ -76,6 +76,7 @@ static uint32_t boot_bundle_method_rights(uint32_t method) {
     case BOOT_BUNDLE_RPC_OPEN_EXECUTABLE:
         return HANDLE_RIGHT_EXECUTE;
     case BOOT_BUNDLE_RPC_OPEN_MANIFEST:
+    case BOOT_BUNDLE_RPC_OPEN_DATA:
         return HANDLE_RIGHT_READ;
     case BOOT_BUNDLE_RPC_LIST:
         return HANDLE_RIGHT_ENUMERATE;

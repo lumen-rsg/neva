@@ -254,6 +254,7 @@ if usb_service
 endif
 
 subdir('apps')
+subdir('adapters/drivers')
 
 minimal_manifest = custom_target(
     'minimal.manifest',
