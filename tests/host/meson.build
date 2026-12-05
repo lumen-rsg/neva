@@ -22,9 +22,16 @@ usb_transport_test = executable(
     include_directories: host_include_dirs, dependencies: thread_dependency, install: false,
 )
 test('usb-transport', usb_transport_test, suite: 'host')
+cap_host_sources = files(
+    '../../core/cap/global.c',
+    '../../core/cap/rights.c',
+    '../../core/cap/table.c',
+    '../../core/cap/transfer.c',
+    '../../core/cap/lifecycle.c',
+)
 usb_service_test = executable(
     'usb_service_test', files('../../core/usb_service.c', '../../core/usb_transport.c',
-                              '../../core/handle.c', '../../core/spinlock.c', 'usb_service_test.c'),
+                              '../../core/spinlock.c', 'usb_service_test.c') + cap_host_sources,
     native: true, c_args: host_test_args + ['-DNEVA_HOST_TEST', '-UNDEBUG'],
     include_directories: host_include_dirs, dependencies: thread_dependency, install: false,
 )
@@ -281,11 +288,10 @@ test('user-access', user_access_test, suite: 'host')
 handle_test = executable(
     'handle_test',
     files(
-        '../../core/handle.c',
         '../../core/spinlock.c',
         '../../core/vm_object.c',
         'handle_test.c',
-    ),
+    ) + cap_host_sources,
     native: true,
     c_args: host_test_args + ['-DNEVA_HOST_TEST'],
     include_directories: host_include_dirs,

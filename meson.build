@@ -147,7 +147,11 @@ kernel_sources = files(
     'core/proc/group/move.c',
     'core/proc/group/rpc.c',
     'core/service_queue.c',
-    'core/handle.c',
+    'core/cap/global.c',
+    'core/cap/rights.c',
+    'core/cap/table.c',
+    'core/cap/transfer.c',
+    'core/cap/lifecycle.c',
     'core/event.c',
     'core/byte_stream.c',
     'core/event_state.c',
@@ -378,6 +382,11 @@ core_platformless_sources = files(
     'core/boot/init_spawn.c',
     'core/proc/image.c',
     'core/proc/construct.c',
+    'core/cap/global.c',
+    'core/cap/rights.c',
+    'core/cap/table.c',
+    'core/cap/transfer.c',
+    'core/cap/lifecycle.c',
 )
 
 neva_core_platformless_check = static_library(
