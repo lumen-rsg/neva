@@ -169,7 +169,7 @@ out:
 NevaStatus sys_vm_mprotect(NevaThread* current, uintptr_t address,
                            size_t length, VmProt prot) {
     uintptr_t end = 0;
-    NevaStatus status = vm_mmap_arena_range(address, length, &end);
+    NevaStatus status = vm_mprotect_range(address, length, &end);
     if (status != NEVA_STATUS_OK) return status;
 
     uint32_t prot_value = (uint32_t)prot;

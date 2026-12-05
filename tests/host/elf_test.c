@@ -244,11 +244,12 @@ int main(void) {
     REJECT_CASE("bad magic", ((Elf64_Ehdr*)g_image)->e_ident[0] = 0);
     REJECT_CASE("ident version", ((Elf64_Ehdr*)g_image)->e_ident[EI_VERSION] = 0);
     REJECT_CASE("format version", ((Elf64_Ehdr*)g_image)->e_version = 0);
-    REJECT_CASE("file type", ((Elf64_Ehdr*)g_image)->e_type = 3);
+    REJECT_CASE("file type", ((Elf64_Ehdr*)g_image)->e_type = 1);
 
     reset_environment();
     make_valid_image();
-    if (expect_rejected("load bias", sizeof(g_image), MMU_PAGE_SIZE) < 0) return 1;
+    if (expect_rejected("ET_EXEC non-zero load bias", sizeof(g_image),
+                        MMU_PAGE_SIZE) < 0) return 1;
 
     REJECT_CASE("machine", ((Elf64_Ehdr*)g_image)->e_machine = 0);
     REJECT_CASE("ELF header size", ((Elf64_Ehdr*)g_image)->e_ehsize = 0);
@@ -335,6 +336,86 @@ int main(void) {
         puts("elf_test: existing mapping preservation failed");
         return 1;
     }
+
+    // ET_DYN with p_vaddr=0 and load_bias=0 defaults to USER_ET_DYN_BASE.
+    reset_environment();
+    make_valid_image();
+    {
+        Elf64_Ehdr* dyn_hdr = (Elf64_Ehdr*)g_image;
+        dyn_hdr->e_type = ET_DYN;
+        dyn_hdr->e_entry = 0;
+        Elf64_Phdr* ph = (Elf64_Phdr*)(g_image + dyn_hdr->e_phoff);
+        ph[0].p_vaddr = 0;
+        ph[1].p_vaddr = MMU_PAGE_SIZE;
+        result = (ElfLoadResult){ 0 };
+        if (elf_load(&g_address_space, g_image, sizeof(g_image), 0, &result) != 0
+            || result.load_bias != USER_ET_DYN_BASE
+            || result.entry_point != USER_ET_DYN_BASE
+            || result.brk_base != USER_ET_DYN_BASE + 2 * MMU_PAGE_SIZE
+            || active_mapping_count() != 2) {
+            puts("elf_test: ET_DYN default load bias failed");
+            return 1;
+        }
+        TestMapping* dyn_text = find_mapping(USER_ET_DYN_BASE);
+        TestMapping* dyn_data = find_mapping(USER_ET_DYN_BASE + MMU_PAGE_SIZE);
+        if (!dyn_text || !dyn_data
+            || dyn_text->flags != PTE_USER_PRIVATE_RX
+            || dyn_data->flags != PTE_USER_PRIVATE_RW) {
+            puts("elf_test: ET_DYN W^X flags failed");
+            return 1;
+        }
+    }
+
+    // ET_DYN with explicit page-aligned load_bias and sub-page congruent data.
+    reset_environment();
+    make_valid_image();
+    {
+        Elf64_Ehdr* dyn_hdr = (Elf64_Ehdr*)g_image;
+        dyn_hdr->e_type = ET_DYN;
+        dyn_hdr->e_entry = 0;
+        Elf64_Phdr* ph = (Elf64_Phdr*)(g_image + dyn_hdr->e_phoff);
+        ph[0].p_vaddr = 0;
+        ph[1].p_offset = 0x2100;
+        ph[1].p_vaddr = 0x1100;
+        ph[1].p_filesz = 4;
+        ph[1].p_memsz = 0x200;
+        memset(&g_image[0x2000], 0, MMU_PAGE_SIZE);
+        g_image[0x2100] = 0x55;
+        g_image[0x2101] = 0x66;
+        g_image[0x2102] = 0x77;
+        g_image[0x2103] = 0x88;
+        uintptr_t explicit_bias = 0x01000000ULL;
+        result = (ElfLoadResult){ 0 };
+        if (elf_load(&g_address_space, g_image, sizeof(g_image),
+                     explicit_bias, &result) != 0
+            || result.load_bias != explicit_bias
+            || result.entry_point != explicit_bias
+            || result.brk_base != explicit_bias + 2 * MMU_PAGE_SIZE) {
+            puts("elf_test: ET_DYN explicit bias failed");
+            return 1;
+        }
+        TestMapping* dyn_data = find_mapping(explicit_bias + MMU_PAGE_SIZE);
+        if (!dyn_data
+            || ((uint8_t*)dyn_data->paddr)[0x0FF] != 0
+            || ((uint8_t*)dyn_data->paddr)[0x100] != 0x55
+            || ((uint8_t*)dyn_data->paddr)[0x103] != 0x88
+            || ((uint8_t*)dyn_data->paddr)[0x104] != 0) {
+            puts("elf_test: ET_DYN sub-page data copy failed");
+            return 1;
+        }
+    }
+
+    // ET_DYN negative cases: unaligned bias and bias exceeding USER_IMAGE_LIMIT.
+    reset_environment();
+    make_valid_image();
+    ((Elf64_Ehdr*)g_image)->e_type = ET_DYN;
+    ((Elf64_Ehdr*)g_image)->e_entry = 0;
+    ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[0].p_vaddr = 0;
+    ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[1].p_vaddr = MMU_PAGE_SIZE;
+    if (expect_rejected("ET_DYN unaligned bias", sizeof(g_image),
+                        USER_CODE_BASE + 1) < 0) return 1;
+    if (expect_rejected("ET_DYN above image limit", sizeof(g_image),
+                        USER_IMAGE_LIMIT) < 0) return 1;
 
     puts("elf_test: PASS");
     return 0;

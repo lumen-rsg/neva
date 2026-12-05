@@ -262,6 +262,8 @@ NevaStatus vm_mmap_select_range(const VmAreaMap* map, uintptr_t hint,
 // Validates a page-aligned syscall range wholly inside the ordinary mmap arena.
 NevaStatus vm_mmap_arena_range(uintptr_t address, size_t length,
                                uintptr_t* rounded_end);
+NevaStatus vm_mprotect_range(uintptr_t address, size_t length,
+                             uintptr_t* rounded_end);
 
 NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec);
 NevaStatus vm_area_remove_prepare(VmAreaMap* map, uintptr_t start,

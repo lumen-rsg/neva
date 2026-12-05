@@ -149,6 +149,7 @@ void mmu_activate_address_space(AddressSpace* as);
 
 _Static_assert(USER_PAGE_SIZE == MMU_PAGE_SIZE, "public and MMU page sizes differ");
 _Static_assert((USER_CODE_BASE % USER_PAGE_SIZE) == 0
+               && (USER_ET_DYN_BASE % USER_PAGE_SIZE) == 0
                && (USER_IMAGE_LIMIT % USER_PAGE_SIZE) == 0
                && (USER_SHM_BASE % USER_PAGE_SIZE) == 0
                && (USER_SHM_TOP % USER_PAGE_SIZE) == 0
@@ -164,7 +165,8 @@ _Static_assert((USER_CODE_BASE % USER_PAGE_SIZE) == 0
                && (USER_STACK_BASE % USER_PAGE_SIZE) == 0
                && (USER_STACK_TOP % USER_PAGE_SIZE) == 0,
                "Item C user layout must be page aligned");
-_Static_assert(USER_CODE_BASE < USER_IMAGE_LIMIT
+_Static_assert(USER_CODE_BASE <= USER_ET_DYN_BASE
+               && USER_ET_DYN_BASE < USER_IMAGE_LIMIT
                && USER_IMAGE_LIMIT < USER_SHM_BASE
                && USER_SHM_BASE < USER_SHM_TOP
                && USER_SHM_TOP == USER_IPCBUF_BASE

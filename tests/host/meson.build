@@ -30,6 +30,20 @@ cap_host_sources = files(
     '../../core/cap/transfer.c',
     '../../core/cap/lifecycle.c',
 )
+vm_host_sources = files(
+    '../../core/vm/pool.c',
+    '../../core/vm/backing.c',
+    '../../core/vm/lifetime.c',
+    '../../core/vm/layout.c',
+    '../../core/vm/area_map.c',
+    '../../core/vm/protect.c',
+    '../../core/vm/retained.c',
+)
+elf_host_sources = files(
+    '../../core/elf/validate.c',
+    '../../core/elf/load_buffer.c',
+    '../../core/elf/load_vmo.c',
+)
 usb_service_test = executable(
     'usb_service_test', files('../../core/usb_service.c', '../../core/usb_transport.c',
                               '../../core/spinlock.c', 'usb_service_test.c') + cap_host_sources,
@@ -265,11 +279,10 @@ test('signal-return', signal_return_test, suite: 'host')
 vm_test = executable(
     'vm_test',
     files(
-        '../../core/vm.c',
         '../../core/vm_quota.c',
         '../../core/spinlock.c',
         'vm_test.c',
-    ),
+    ) + vm_host_sources,
     native: true,
     c_args: host_test_args + ['-DNEVA_HOST_TEST'],
     include_directories: host_include_dirs,
@@ -281,11 +294,10 @@ test('vm', vm_test, suite: 'host')
 vm_quota_test = executable(
     'vm_quota_test',
     files(
-        '../../core/vm.c',
         '../../core/vm_quota.c',
         '../../core/spinlock.c',
         'vm_quota_test.c',
-    ),
+    ) + vm_host_sources,
     native: true,
     c_args: host_test_args + ['-DNEVA_HOST_TEST'],
     include_directories: host_include_dirs,
@@ -332,11 +344,10 @@ frame_grant_test = executable(
         '../../core/pager_object.c',
         '../../core/vm_object.c',
         '../../core/vm_object_truncate.c',
-        '../../core/vm.c',
         '../../core/vm_quota.c',
         '../../core/spinlock.c',
         'frame_grant_test.c',
-    ),
+    ) + vm_host_sources,
     native: true,
     c_args: host_test_args + ['-DNEVA_HOST_TEST'],
     include_directories: host_include_dirs,
@@ -379,12 +390,10 @@ test('handles', handle_test, suite: 'host')
 elf_test = executable(
     'elf_test',
     files(
-        '../../core/elf.c',
-        '../../core/vm.c',
         '../../core/vm_quota.c',
         '../../core/spinlock.c',
         'elf_test.c',
-    ),
+    ) + elf_host_sources + vm_host_sources,
     native: true,
     c_args: host_test_args + ['-DNEVA_HOST_TEST'],
     include_directories: host_include_dirs,
@@ -559,8 +568,8 @@ test('gic-distributor', gic_distributor_test, suite: 'host')
 
 cow_copyout_test = executable(
     'cow_copyout_test',
-    files('cow_copyout_test.c', '../../core/user_access.c', '../../core/vm.c',
-          '../../core/vm_quota.c', '../../core/spinlock.c'),
+    files('cow_copyout_test.c', '../../core/user_access.c',
+          '../../core/vm_quota.c', '../../core/spinlock.c') + vm_host_sources,
     native: true,
     c_args: host_test_args + ['-DNEVA_HOST_TEST', '-UNDEBUG', '-ffunction-sections', '-fdata-sections'],
     link_args: ['-Wl,--gc-sections'],

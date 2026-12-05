@@ -23,6 +23,7 @@ typedef struct VmObject VmObject;
 
 // File and format versions
 #define ET_EXEC     2
+#define ET_DYN      3
 #define EV_CURRENT  1
 
 // Machine types
@@ -70,6 +71,7 @@ typedef struct {
 typedef struct {
     uintptr_t entry_point;
     uintptr_t brk_base;     // End of loaded segments (for SBRK)
+    uintptr_t load_bias;    // Effective load bias applied to ET_DYN images
 } ElfLoadResult;
 
 // Load an ELF image into the given address space.

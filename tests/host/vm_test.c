@@ -123,6 +123,15 @@ static int test_range_and_layout(void) {
                                          2 * USER_PAGE_SIZE, &end)
                          == NEVA_STATUS_ACCESS_DENIED,
                      "ordinary mmap range rejects arena crossing");
+    failed += expect(vm_mprotect_range(USER_MMAP_BASE, USER_PAGE_SIZE, &end)
+                         == NEVA_STATUS_OK
+                     && vm_mprotect_range(USER_CODE_BASE, USER_PAGE_SIZE, &end)
+                         == NEVA_STATUS_OK
+                     && vm_mprotect_range(USER_STACK_BASE, USER_PAGE_SIZE, &end)
+                         == NEVA_STATUS_ACCESS_DENIED
+                     && vm_mprotect_range(USER_SHM_BASE, USER_PAGE_SIZE, &end)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "mprotect range allows mmap and image arenas only");
     return failed;
 }
 
@@ -520,7 +529,8 @@ static int test_pool_exhaustion_rollback(void) {
     failed += expect(vm_area_insert(&maps[0], &target) == NEVA_STATUS_OK,
                      "insert pool rollback target");
     for (size_t map_index = 1; map_index < 17; map_index++) {
-        size_t count = map_index == 16 ? 63 : VM_MAX_AREAS_PER_PROCESS;
+        size_t count = map_index == 16 ? (VM_MAX_AREAS_PER_PROCESS - 1U)
+                                       : VM_MAX_AREAS_PER_PROCESS;
         for (size_t area_index = 0; area_index < count; area_index++) {
             VmAreaSpec spec = anonymous_area(TEST_PAGE(area_index * 2),
                                              TEST_PAGE(area_index * 2 + 1),
@@ -888,7 +898,8 @@ static int test_fork_clone_pool_rollback(void) {
                          "fill fork source map");
     }
     for (size_t map = 0; map < 15; map++) {
-        size_t count = map == 14 ? 54 : VM_MAX_AREAS_PER_PROCESS;
+        size_t count = map == 14 ? (VM_MAX_AREAS_PER_PROCESS - 10U)
+                                 : VM_MAX_AREAS_PER_PROCESS;
         for (size_t area = 0; area < count; area++) {
             VmAreaSpec spec = anonymous_area(TEST_PAGE(area * 2),
                                              TEST_PAGE(area * 2 + 1),
@@ -1036,6 +1047,83 @@ static int test_executable_address_policy(void) {
     return failed;
 }
 
+static int test_image_relro_mprotect(void) {
+    vm_area_pool_init();
+    VmAreaMap map;
+    vm_area_map_init(&map);
+    int failed = 0;
+
+    VmAreaSpec rw_image = {
+        .start = USER_CODE_BASE,
+        .end = USER_CODE_BASE + 3 * USER_PAGE_SIZE,
+        .prot = VM_PROT_READ | VM_PROT_WRITE,
+        .max_prot = VM_PROT_READ | VM_PROT_WRITE,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
+        .attributes = VM_AREA_RESERVED,
+        .kind = VM_AREA_IMAGE,
+        .owner_id = 1,
+    };
+    failed += expect(vm_area_insert(&map, &rw_image) == NEVA_STATUS_OK,
+                     "insert writable image segment for RELRO");
+
+    VmAreaProtection protection = { 0 };
+    failed += expect(vm_area_protect_prepare(
+                         &map, USER_CODE_BASE + USER_PAGE_SIZE,
+                         USER_CODE_BASE + 2 * USER_PAGE_SIZE,
+                         VM_PROT_READ, &protection) == NEVA_STATUS_OK,
+                     "prepare sub-range RELRO downgrade");
+    vm_area_protect_commit(&protection);
+    failed += expect(map.area_count == 3
+                     && map.head->prot == (VM_PROT_READ | VM_PROT_WRITE)
+                     && map.head->next->prot == VM_PROT_READ
+                     && map.head->next->max_prot
+                         == (VM_PROT_READ | VM_PROT_WRITE)
+                     && (map.head->next->attributes & VM_AREA_RESERVED) != 0
+                     && map.head->next->next->prot
+                         == (VM_PROT_READ | VM_PROT_WRITE),
+                     "RELRO downgrade splits and preserves max_prot/reserved");
+
+    failed += expect(vm_area_protect_prepare(
+                         &map, USER_CODE_BASE + USER_PAGE_SIZE,
+                         USER_CODE_BASE + 2 * USER_PAGE_SIZE,
+                         VM_PROT_READ | VM_PROT_WRITE, &protection)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "RELRO rejects restoring write permission");
+    failed += expect(vm_area_protect_prepare(
+                         &map, USER_CODE_BASE,
+                         USER_CODE_BASE + USER_PAGE_SIZE,
+                         VM_PROT_NONE, &protection) == NEVA_STATUS_ACCESS_DENIED,
+                     "RELRO rejects VM_PROT_NONE on image");
+    failed += expect(vm_area_protect_prepare(
+                         &map, USER_CODE_BASE,
+                         USER_CODE_BASE + USER_PAGE_SIZE,
+                         VM_PROT_READ | VM_PROT_EXEC, &protection)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "RELRO rejects VM_PROT_EXEC on image");
+
+    VmAreaSpec heap = {
+        .start = USER_CODE_BASE + 3 * USER_PAGE_SIZE,
+        .end = USER_CODE_BASE + 4 * USER_PAGE_SIZE,
+        .prot = VM_PROT_READ | VM_PROT_WRITE,
+        .max_prot = VM_PROT_READ | VM_PROT_WRITE,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
+        .attributes = VM_AREA_RESERVED,
+        .kind = VM_AREA_HEAP,
+        .owner_id = VM_OWNER_HEAP,
+    };
+    failed += expect(vm_area_insert(&map, &heap) == NEVA_STATUS_OK,
+                     "insert heap area");
+    failed += expect(vm_area_protect_prepare(
+                         &map, heap.start, heap.end, VM_PROT_READ, &protection)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "mprotect rejects VM_AREA_HEAP");
+
+    vm_area_map_destroy(&map);
+    failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
+                     "RELRO test returns every node");
+    return failed;
+}
+
 int main(void) {
     int failed = 0;
     failed += test_range_and_layout();
@@ -1053,6 +1141,7 @@ int main(void) {
     failed += test_randomized_reference_model();
     failed += test_fault_claim_cancellation();
     failed += test_executable_address_policy();
+    failed += test_image_relro_mprotect();
     if (failed == 0) puts("vm_test: PASS");
     return failed == 0 ? 0 : 1;
 }

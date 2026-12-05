@@ -1,0 +1,97 @@
+#include "vm_internal.h"
+
+#include "spinlock.h"
+#include "vm_failure.h"
+
+static VmArea g_vm_area_nodes[VM_GLOBAL_AREA_NODES];
+static VmArea* g_vm_area_free;
+static size_t g_vm_area_free_count;
+static SpinLock g_vm_area_pool_lock;
+static VmRetainedPage g_vm_retained_nodes[VM_LIMIT_RESIDENT_PAGES * 2U];
+static VmRetainedPage* g_vm_retained_free;
+static size_t g_vm_retained_free_count;
+static SpinLock g_vm_retained_pool_lock;
+
+VmArea* vm_area_node_acquire(void) {
+    if (vm_failure_test_should_fail(VM_FAILURE_METADATA)) return NULL;
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_area_pool_lock);
+    VmArea* node = g_vm_area_free;
+    if (node) {
+        g_vm_area_free = node->next;
+        g_vm_area_free_count--;
+        node->next = NULL;
+    }
+    spinlock_release(&g_vm_area_pool_lock);
+    spinlock_irq_restore(irq_state);
+    return node;
+}
+
+void vm_area_node_release(VmArea* node) {
+    if (!node) return;
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_area_pool_lock);
+    node->next = g_vm_area_free;
+    g_vm_area_free = node;
+    g_vm_area_free_count++;
+    spinlock_release(&g_vm_area_pool_lock);
+    spinlock_irq_restore(irq_state);
+}
+
+VmRetainedPage* vm_retained_node_acquire(void) {
+    if (vm_failure_test_should_fail(VM_FAILURE_METADATA)) return NULL;
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_retained_pool_lock);
+    VmRetainedPage* node = g_vm_retained_free;
+    if (node) {
+        g_vm_retained_free = node->next;
+        g_vm_retained_free_count--;
+        node->next = NULL;
+    }
+    spinlock_release(&g_vm_retained_pool_lock);
+    spinlock_irq_restore(irq_state);
+    return node;
+}
+
+void vm_retained_node_release(VmRetainedPage* node) {
+    if (!node) return;
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_retained_pool_lock);
+    node->next = g_vm_retained_free;
+    g_vm_retained_free = node;
+    g_vm_retained_free_count++;
+    spinlock_release(&g_vm_retained_pool_lock);
+    spinlock_irq_restore(irq_state);
+}
+
+void vm_area_pool_init(void) {
+    spinlock_init(&g_vm_area_pool_lock);
+    g_vm_area_free = NULL;
+    g_vm_area_free_count = 0;
+    for (size_t i = 0; i < VM_GLOBAL_AREA_NODES; i++) {
+        g_vm_area_nodes[i].next = g_vm_area_free;
+        g_vm_area_free = &g_vm_area_nodes[i];
+        g_vm_area_free_count++;
+    }
+    spinlock_init(&g_vm_retained_pool_lock);
+    vm_backing_pool_init();
+    g_vm_retained_free = NULL;
+    g_vm_retained_free_count = 0;
+    for (size_t i = 0; i < VM_LIMIT_RESIDENT_PAGES * 2U; i++) {
+        g_vm_retained_nodes[i].next = g_vm_retained_free;
+        g_vm_retained_free = &g_vm_retained_nodes[i];
+        g_vm_retained_free_count++;
+    }
+}
+
+size_t vm_area_pool_available(void) {
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_area_pool_lock);
+    size_t count = g_vm_area_free_count;
+    spinlock_release(&g_vm_area_pool_lock);
+    spinlock_irq_restore(irq_state);
+    return count;
+}
+
+size_t vm_retained_pool_available(void) {
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_retained_pool_lock);
+    size_t count = g_vm_retained_free_count;
+    spinlock_release(&g_vm_retained_pool_lock);
+    spinlock_irq_restore(irq_state);
+    return count;
+}

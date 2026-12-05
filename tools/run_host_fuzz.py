@@ -25,8 +25,16 @@ COMMON = [
 ]
 TARGETS = {
     "elf": [
-        "core/elf.c",
-        "core/vm.c",
+        "core/elf/validate.c",
+        "core/elf/load_buffer.c",
+        "core/elf/load_vmo.c",
+        "core/vm/pool.c",
+        "core/vm/backing.c",
+        "core/vm/lifetime.c",
+        "core/vm/layout.c",
+        "core/vm/area_map.c",
+        "core/vm/protect.c",
+        "core/vm/retained.c",
         "core/vm_quota.c",
         "core/spinlock.c",
         "tests/fuzz/elf_fuzz.c",
