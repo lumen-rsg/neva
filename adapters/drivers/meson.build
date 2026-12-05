@@ -115,6 +115,42 @@ ram_blk_elf = custom_target(
 )
 
 neva_driver_targets = {
+    'devd': custom_target(
+        'devd',
+        input: [
+            crt0_object,
+            custom_target(
+                'devd-main-object',
+                input: 'devd/main.c',
+                output: 'devd_main.o',
+                depfile: 'devd_main.o.d',
+                command: [
+                    cross_cc,
+                ] + driver_c_args + [
+                    '-I' + source_root / 'adapters/drivers/devd',
+                    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+                    '-c', '@INPUT@', '-o', '@OUTPUT@',
+                ],
+            ),
+            custom_target(
+                'devd-core-object',
+                input: 'devd/devd_core.c',
+                output: 'devd_core.o',
+                depfile: 'devd_core.o.d',
+                command: [
+                    cross_cc,
+                ] + driver_c_args + [
+                    '-I' + source_root / 'adapters/drivers/devd',
+                    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+                    '-c', '@INPUT@', '-o', '@OUTPUT@',
+                ],
+            ),
+            libneva_runtime,
+        ],
+        output: 'devd.elf',
+        command: [cross_ld] + app_link_args + ['@INPUT@', '-o', '@OUTPUT@'],
+        build_by_default: true,
+    ),
     'virtio-net': virtio_net_elf,
     'virtio-blk': virtio_blk_elf,
     'ram-blk': ram_blk_elf,

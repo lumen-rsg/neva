@@ -14,8 +14,14 @@ typedef void (*ServiceKernelCallCompletion)(void* context,
 void service_runtime_init(void);
 void service_runtime_set_init_recovery(void (*handler)(void));
 int service_runtime_is_bootstrap_init(const NevaThread* thread);
+int service_bootstrap_create_devmgr_channel(NevaObject** port_out,
+                                            NevaObject** remote_out);
+int service_bootstrap_devd_process(NevaThread* thread,
+                                   NevaObject* boot_bundle,
+                                   NevaObject* devmgr_port);
 int service_bootstrap_init_process(NevaThread* thread,
-                                   NevaObject* boot_bundle);
+                                   NevaObject* boot_bundle,
+                                   NevaObject* devmgr_remote);
 NevaStatus service_bootstrap_catalog_publish(NevaThread* thread,
                                              NevaObject* object,
                                              uint32_t rights);

@@ -158,10 +158,17 @@ static void reset_boot_thread_runtime_state(NevaThread* t, uint32_t pid) {
     t->ngroups = 0;
 }
 
-static int bind_boot_process_handles(NevaThread* t, int recovery_mode) {
+typedef enum {
+    BOOT_ROLE_INIT = 0,
+    BOOT_ROLE_RECOVERY = 1,
+    BOOT_ROLE_DEVD = 2,
+} BootProcessRole;
+
+static int bind_boot_process_handles(NevaThread* t, BootProcessRole role,
+                                     NevaObject* devmgr_obj) {
     if (handle_table_init(t) < 0) return -1;
 
-    if (recovery_mode) {
+    if (role == BOOT_ROLE_RECOVERY) {
         NevaObject* recovery_console = handle_acquire(1);
         neva_handle_t recovery_handle = process_handle_register(
             t, recovery_console,
@@ -170,15 +177,19 @@ static int bind_boot_process_handles(NevaThread* t, int recovery_mode) {
         if (recovery_handle == NEVA_INVALID_HANDLE) return -1;
         return process_map_recovery_startup_info(t, recovery_handle);
     }
+    if (role == BOOT_ROLE_DEVD) {
+        return service_bootstrap_devd_process(t, g_boot_bundle, devmgr_obj);
+    }
 
-    return service_bootstrap_init_process(t, g_boot_bundle);
+    return service_bootstrap_init_process(t, g_boot_bundle, devmgr_obj);
 }
 
-// Load the fixed init or sealed rescue artifact selected from the verified boot
-// bundle. No normal-runtime path or filesystem object reaches this boundary.
+// Load the fixed init, devd, or sealed rescue artifact selected from the
+// verified boot bundle. No normal-runtime path reaches this boundary.
 static uint64_t task_spawn_boot_image(const char* argv_buf, size_t argv_len,
                                       void* code_mem, uint32_t file_size,
-                                      int recovery_mode) {
+                                      BootProcessRole role,
+                                      NevaObject* devmgr_obj) {
     if (!code_mem || file_size == 0) {
         kfree(code_mem);
         return (uint64_t)-1;
@@ -215,7 +226,7 @@ static uint64_t task_spawn_boot_image(const char* argv_buf, size_t argv_len,
 
     if (setup_user_thread(t, elf_result.entry_point, as, k_stack, pid,
                           elf_result.brk_base, argv_buf, argv_len) < 0
-        || bind_boot_process_handles(t, recovery_mode) < 0) {
+        || bind_boot_process_handles(t, role, devmgr_obj) < 0) {
         process_destroy_unpublished(t);
         return (uint64_t)-1;
     }
@@ -238,7 +249,8 @@ static uint64_t task_spawn_boot_image(const char* argv_buf, size_t argv_len,
 }
 
 static uint64_t task_spawn_boot_artifact(const char* artifact_name,
-                                         int recovery_mode) {
+                                         BootProcessRole role,
+                                         NevaObject* devmgr_obj) {
     const uint8_t* image = NULL;
     size_t image_size = 0;
     if (boot_bundle_kernel_artifact(
@@ -253,11 +265,12 @@ static uint64_t task_spawn_boot_artifact(const char* artifact_name,
         ((uint8_t*)copy)[index] = image[index];
     }
     return task_spawn_boot_image(NULL, 0, copy, (uint32_t)image_size,
-                                 recovery_mode);
+                                 role, devmgr_obj);
 }
 
 static void task_spawn_boot_rescue(void) {
-    if (task_spawn_boot_artifact("rescue", 1) == (uint64_t)-1) {
+    if (task_spawn_boot_artifact("rescue", BOOT_ROLE_RECOVERY, NULL)
+        == (uint64_t)-1) {
         LOG_ERROR0("B2_RESCUE_MODE: launch failed\n");
     }
 }
@@ -285,16 +298,42 @@ void boot_launch_initial_service(const DeviceInfo* info) {
     g_boot_bundle = boot_bundle_init_embedded();
     if (!g_boot_bundle) {
         LOG_ERROR0("B2_RECOVERY: bundle validation failed; bootstrap denied\n");
-    } else if (task_spawn_boot_artifact("init", 0) == (uint64_t)-1) {
-        LOG_ERROR0("B2_RECOVERY: fixed init launch failed; bootstrap denied\n");
     } else {
-        // The USB qualification monitor is the sole UART reader in its
-        // storage-free profile, including after initd failure.
-        if (!NEVA_USB_SERVICE) {
-            service_runtime_set_init_recovery(task_spawn_boot_rescue);
+        const uint8_t* devd_img = NULL;
+        size_t devd_size = 0;
+        int has_devd = boot_bundle_kernel_artifact(
+            g_boot_bundle, "devd", NEVA_BOOT_ARTIFACT_EXECUTABLE,
+            &devd_img, &devd_size) == 0;
+        NevaObject* devmgr_port = NULL;
+        NevaObject* devmgr_remote = NULL;
+        int init_ok = 0;
+        if (has_devd) {
+            if (service_bootstrap_create_devmgr_channel(
+                    &devmgr_port, &devmgr_remote) == 0
+                && task_spawn_boot_artifact("devd", BOOT_ROLE_DEVD, devmgr_port)
+                    != (uint64_t)-1
+                && task_spawn_boot_artifact("init", BOOT_ROLE_INIT,
+                                            devmgr_remote) != (uint64_t)-1) {
+                init_ok = 1;
+                LOG_INFO0("DEVD_BOOTSTRAP: logical devmgr channel attached PASS\n");
+            }
+            object_release(devmgr_port);
+            object_release(devmgr_remote);
+        } else if (task_spawn_boot_artifact("init", BOOT_ROLE_INIT, NULL)
+                   != (uint64_t)-1) {
+            init_ok = 1;
         }
-        LOG_INFO0("B2_BOOT_BUNDLE: VERIFIED\n");
-        LOG_INFO0("B2_KERNEL_CUTOVER: initd-only PASS\n");
+        if (!init_ok) {
+            LOG_ERROR0("B2_RECOVERY: fixed init launch failed; bootstrap denied\n");
+        } else {
+            // The USB qualification monitor is the sole UART reader in its
+            // storage-free profile, including after initd failure.
+            if (!NEVA_USB_SERVICE) {
+                service_runtime_set_init_recovery(task_spawn_boot_rescue);
+            }
+            LOG_INFO0("B2_BOOT_BUNDLE: VERIFIED\n");
+            LOG_INFO0("B2_KERNEL_CUTOVER: initd-only PASS\n");
+        }
     }
 #endif
 }

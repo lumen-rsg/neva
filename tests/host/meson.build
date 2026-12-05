@@ -142,6 +142,22 @@ block_port_test = executable(
 )
 test('block-port', block_port_test, suite: 'host')
 
+devd_test = executable(
+    'devd_test',
+    files(
+        '../../adapters/drivers/devd/devd_core.c',
+        'devd_test.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST', '-UNDEBUG'],
+    include_directories: [
+        host_include_dirs,
+        include_directories('../../adapters/drivers/devd'),
+    ],
+    install: false,
+)
+test('devd-core', devd_test, suite: 'host')
+
 filesystem_service_format_test = executable(
     'filesystem_service_format_test',
     files(
