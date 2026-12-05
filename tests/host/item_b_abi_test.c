@@ -3,6 +3,7 @@
 #include "device_abi.h"
 #include "device_service.h"
 #include "filesystem_service.h"
+#include "logical_device.h"
 #include "neva_abi.h"
 #include "named.h"
 #include "object.h"
@@ -158,8 +159,32 @@ ABI_ASSERT(NEVA_DEVICE_INFO_MAGIC == 0x3145444EU);
 ABI_ASSERT(sizeof(NevaDeviceCatalogInfoV1) == 32U);
 ABI_ASSERT(sizeof(NevaDeviceCatalogListV1) == 32U);
 ABI_ASSERT(sizeof(NevaDeviceCatalogEntryV1) == 64U);
+ABI_ASSERT(offsetof(NevaDeviceCatalogEntryV1, vendor_id) == 56U);
+ABI_ASSERT(offsetof(NevaDeviceCatalogEntryV1, hardware_id) == 60U);
 ABI_ASSERT(sizeof(NevaDeviceCatalogOpenV1) == 32U);
 ABI_ASSERT(sizeof(NevaDeviceInfoV1) == 64U);
+ABI_ASSERT(offsetof(NevaDeviceInfoV1, hardware_id) == 44U);
+ABI_ASSERT(NEVA_HARDWARE_ID(NEVA_BUS_VIRTIO_MMIO, 1U) == NEVA_HW_ID_VIRTIO_NET);
+ABI_ASSERT(NEVA_HARDWARE_BUS(NEVA_HW_ID_VIRTIO_BLK) == NEVA_BUS_VIRTIO_MMIO);
+ABI_ASSERT(NEVA_HARDWARE_CODE(NEVA_HW_ID_VIRTIO_BLK) == 2U);
+ABI_ASSERT(NEVA_LOGICAL_DEVICE_ABI_VERSION == 1U);
+ABI_ASSERT(NEVA_DEVICE_MANAGER_INTERFACE_ID == 0x4E4556414445564DULL);
+ABI_ASSERT(NEVA_LOGICAL_DEVICE_INTERFACE_ID == 0x4E4556414C444556ULL);
+ABI_ASSERT(DEVMGR_RPC_QUERY == 1);
+ABI_ASSERT(DEVMGR_RPC_LIST == 2);
+ABI_ASSERT(DEVMGR_RPC_OPEN == 3);
+ABI_ASSERT(LDEV_RPC_QUERY == 1);
+ABI_ASSERT(NEVA_DEVICE_AUDIO == 6);
+ABI_ASSERT(NEVA_DEVICE_SERIAL == 7);
+ABI_ASSERT(sizeof(NevaDeviceManagerInfoV1) == 32U);
+ABI_ASSERT(sizeof(NevaDeviceManagerListV1) == 40U);
+ABI_ASSERT(sizeof(NevaLogicalDeviceEntryV1) == 80U);
+ABI_ASSERT(sizeof(NevaDeviceManagerOpenV1) == 40U);
+ABI_ASSERT(sizeof(NevaLogicalDeviceInfoV1) == 88U);
+ABI_ASSERT(offsetof(NevaDeviceManagerListV1, required_capabilities) == 16U);
+ABI_ASSERT(offsetof(NevaLogicalDeviceEntryV1, logical_id) == 32U);
+ABI_ASSERT(offsetof(NevaLogicalDeviceEntryV1, capabilities) == 48U);
+ABI_ASSERT(offsetof(NevaLogicalDeviceInfoV1, logical_id) == 40U);
 ABI_ASSERT(sizeof(NevaDeviceResourceOpenV1) == 32U);
 ABI_ASSERT(sizeof(NevaDeviceResetV1) == 32U);
 ABI_ASSERT(sizeof(NevaIrqInfoV1) == 32U);

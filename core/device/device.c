@@ -62,6 +62,7 @@ static uint64_t device_rpc_query(const NevaDeviceObject* device,
         .mmio_count = device->has_mmio ? 1 : 0,
         .dma_mode = device->dma_mode,
         .reset_generation = device->reset_generation,
+        .hardware_id = device->hardware_id,
     };
     return device_copy_result(message, &info, sizeof(info));
 }

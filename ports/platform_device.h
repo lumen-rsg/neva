@@ -10,7 +10,7 @@ typedef struct {
     uintptr_t mmio_base;
     size_t mmio_bytes;
     uint64_t device_id;
-    uint32_t vendor_id, device_class, intid;
+    uint32_t vendor_id, hardware_id, device_class, intid;
     int level_irq;
     int (*quiesce)(void);
     int (*access)(uint32_t offset, int write, uint32_t* value);
@@ -26,6 +26,7 @@ typedef struct DeviceDescriptor {
     size_t mmio_bytes;
     uint64_t device_id;
     uint32_t vendor_id;
+    uint32_t hardware_id;
     uint32_t device_class;
     uint32_t intid;
     uint32_t dma_mode;

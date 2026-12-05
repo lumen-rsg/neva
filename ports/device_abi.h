@@ -1,5 +1,6 @@
 #pragma once
 
+#include "logical_device.h"
 #include "neva_abi.h"
 
 #include <stddef.h>
@@ -81,13 +82,29 @@ typedef enum {
 } DmaBufferRpc;
 
 typedef enum {
-    NEVA_DEVICE_OTHER = 0,
-    NEVA_DEVICE_BLOCK = 1,
-    NEVA_DEVICE_NETWORK = 2,
-    NEVA_DEVICE_DISPLAY = 3,
-    NEVA_DEVICE_INPUT = 4,
-    NEVA_DEVICE_USB = 5,
-} NevaDeviceClass;
+    NEVA_BUS_UNKNOWN = 0,
+    NEVA_BUS_PLATFORM = 1,
+    NEVA_BUS_VIRTIO_MMIO = 2,
+    NEVA_BUS_PCI = 3,
+    NEVA_BUS_USB = 4,
+    NEVA_BUS_VIRTUAL = 5,
+} NevaHardwareBus;
+
+#define NEVA_HARDWARE_ID(bus, device_code) \
+    ((((uint32_t)(bus) & 0xFFU) << 24) \
+     | ((uint32_t)(device_code) & 0x00FFFFFFU))
+#define NEVA_HARDWARE_BUS(hardware_id) (((uint32_t)(hardware_id) >> 24) & 0xFFU)
+#define NEVA_HARDWARE_CODE(hardware_id) ((uint32_t)(hardware_id) & 0x00FFFFFFU)
+#define NEVA_MATCH_ANY_VENDOR 0xFFFFFFFFU
+#define NEVA_MATCH_ANY_HARDWARE 0xFFFFFFFFU
+
+#define NEVA_HW_ID_VIRTIO_NET NEVA_HARDWARE_ID(NEVA_BUS_VIRTIO_MMIO, 1U)
+#define NEVA_HW_ID_VIRTIO_BLK NEVA_HARDWARE_ID(NEVA_BUS_VIRTIO_MMIO, 2U)
+#define NEVA_HW_ID_VIRTIO_GPU NEVA_HARDWARE_ID(NEVA_BUS_VIRTIO_MMIO, 16U)
+#define NEVA_HW_ID_VIRTIO_INPUT NEVA_HARDWARE_ID(NEVA_BUS_VIRTIO_MMIO, 18U)
+#define NEVA_HW_ID_RK3588_SDMMC NEVA_HARDWARE_ID(NEVA_BUS_PLATFORM, 0x0001U)
+#define NEVA_HW_ID_RK3588_USB NEVA_HARDWARE_ID(NEVA_BUS_PLATFORM, 0x0002U)
+#define NEVA_HW_ID_RAM_DISK NEVA_HARDWARE_ID(NEVA_BUS_VIRTUAL, 0x0001U)
 
 typedef enum {
     NEVA_IRQ_EDGE = 1,
@@ -161,7 +178,8 @@ typedef struct {
     uint16_t irq_count;
     uint16_t mmio_count;
     uint32_t dma_mode;
-    uint64_t reserved;
+    uint32_t vendor_id;
+    uint32_t hardware_id;
 } NevaDeviceCatalogEntryV1;
 
 typedef struct {
@@ -188,7 +206,7 @@ typedef struct {
     uint32_t mmio_count;
     uint32_t dma_mode;
     uint32_t reset_generation;
-    uint32_t reserved0;
+    uint32_t hardware_id;
     uint64_t reserved[2];
 } NevaDeviceInfoV1;
 

@@ -97,6 +97,16 @@ item_b_abi_test = executable(
 )
 test('item-b-abi', item_b_abi_test, suite: 'host')
 
+logical_device_test = executable(
+    'logical_device_test',
+    files('logical_device_test.c'),
+    native: true,
+    c_args: host_test_args + ['-UNDEBUG'],
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('logical-device', logical_device_test, suite: 'host')
+
 filesystem_service_format_test = executable(
     'filesystem_service_format_test',
     files(

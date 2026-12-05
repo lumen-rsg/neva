@@ -38,6 +38,7 @@ struct NevaDeviceObject {
     size_t mmio_bytes;
     uint64_t device_id;
     uint32_t vendor_id;
+    uint32_t hardware_id;
     uint32_t device_class;
     uint32_t dma_mode;
     uint32_t flags;

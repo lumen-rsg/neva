@@ -95,6 +95,8 @@ static uint64_t catalog_rpc_list(NevaDeviceCatalogObject* catalog,
         entries[i].irq_count = device->has_irq ? 1 : 0;
         entries[i].mmio_count = device->has_mmio ? 1 : 0;
         entries[i].dma_mode = device->dma_mode;
+        entries[i].vendor_id = device->vendor_id;
+        entries[i].hardware_id = device->hardware_id;
     }
     request.entry_count = count;
     spinlock_release(&catalog->lock);
@@ -219,6 +221,7 @@ static void device_object_init(NevaDeviceObject* device,
     device->mmio_bytes = desc->mmio_bytes;
     device->device_id = desc->device_id;
     device->vendor_id = desc->vendor_id;
+    device->hardware_id = desc->hardware_id;
     device->device_class = desc->device_class;
     device->dma_mode = desc->dma_mode;
     device->flags = desc->flags;

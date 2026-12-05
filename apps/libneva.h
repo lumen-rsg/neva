@@ -13,6 +13,7 @@
 #include "pager.h"
 #include "job_control.h"
 #include "service.h"
+#include "logical_device.h"
 #include "system.h"
 #include "session_control.h"
 #include "tty.h"

@@ -207,6 +207,7 @@ const PlatformDevice* kernel_platform_device(void) {
     static const PlatformDevice sd = {
         .name = "rk3588-sdmmc", .mmio_base = 0xfe2c0000, .mmio_bytes = 0x204,
         .device_id = 0x524b534400000001ULL, .vendor_id = 0x2207,
+        .hardware_id = NEVA_HW_ID_RK3588_SDMMC,
         .device_class = NEVA_DEVICE_BLOCK, .intid = 235, .level_irq = 1,
         .quiesce = sd_quiesce, .access = sd_access,
     };

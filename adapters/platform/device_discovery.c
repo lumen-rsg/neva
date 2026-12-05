@@ -97,6 +97,7 @@ static int discover_platform_device(const PlatformDevice* description) {
         .mmio_bytes = description->mmio_bytes,
         .device_id = description->device_id,
         .vendor_id = description->vendor_id,
+        .hardware_id = description->hardware_id,
         .device_class = description->device_class,
         .intid = description->intid,
         .dma_mode = NEVA_DMA_NONE,
@@ -138,6 +139,7 @@ static int discover_virtio_devices(const DtbInfo* hardware) {
             .device_id = 0x5649525400000000ULL
                 | ((uint64_t)virtio_id << 32) | ((uint64_t)i + 1U),
             .vendor_id = virtio_mmio_read32(transport, VIRTIO_MMIO_VENDOR_ID),
+            .hardware_id = NEVA_HARDWARE_ID(NEVA_BUS_VIRTIO_MMIO, virtio_id),
             .device_class = device_class,
             .intid = (hardware && hardware->virtio_spi_base
                           ? hardware->virtio_spi_base : 48U) + i,
@@ -173,6 +175,7 @@ int platform_devices_register_usb(void) {
         .mmio_bytes = 0,
         .device_id = 0x524b555342000001ULL,
         .vendor_id = 0x2207,
+        .hardware_id = NEVA_HW_ID_RK3588_USB,
         .device_class = NEVA_DEVICE_USB,
         .intid = 0,
         .dma_mode = NEVA_DMA_NONE,
