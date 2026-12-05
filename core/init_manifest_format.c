@@ -1,4 +1,4 @@
-#include "initd/manifest.h"
+#include "init_manifest.h"
 
 // The wire format is decoded byte-wise. Initd must not depend on host packing,
 // alignment, or endianness when validating an untrusted manifest.

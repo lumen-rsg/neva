@@ -1,4 +1,4 @@
-#include "initd/manifest.h"
+#include "init_manifest.h"
 
 #include <stddef.h>
 #include <stdint.h>

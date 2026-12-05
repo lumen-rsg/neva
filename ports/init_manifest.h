@@ -1,10 +1,27 @@
 #pragma once
 
-#include "status.h"
 #include "neva_abi.h"
 
 #include <stddef.h>
 #include <stdint.h>
+
+typedef enum {
+    INIT_STATUS_OK = 0,
+    INIT_STATUS_INVALID_ARGUMENT = -1,
+    INIT_STATUS_BOUNDS = -2,
+    INIT_STATUS_CORRUPT = -3,
+    INIT_STATUS_NOT_FOUND = -4,
+    INIT_STATUS_ALREADY_EXISTS = -5,
+    INIT_STATUS_CYCLE = -6,
+    INIT_STATUS_CONFLICT = -7,
+    INIT_STATUS_BAD_STATE = -8,
+    INIT_STATUS_BACKEND = -9,
+    INIT_STATUS_TIMED_OUT = -10,
+    INIT_STATUS_STALE = -11,
+    INIT_STATUS_BUSY = -12,
+    INIT_STATUS_DEPENDENCY = -13,
+    INIT_STATUS_RATE_LIMITED = -14,
+} InitStatus;
 
 #define INITD_MANIFEST_MAGIC 0x314D494EU // "NIM1" in little-endian order
 #define INITD_MANIFEST_VERSION 1U

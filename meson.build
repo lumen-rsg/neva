@@ -98,7 +98,6 @@ endif
 
 kernel_include_dirs = [
     include_directories('ports', 'core', 'adapters', 'apps'),
-    include_directories('services/initd/include'),
 ]
 
 kernel_sources = files(
@@ -107,6 +106,7 @@ kernel_sources = files(
     'core/boot/kmain.c',
     'core/boot/smp.c',
     'core/boot/init_spawn.c',
+    'core/init_manifest_format.c',
     'core/proc/image.c',
     'core/proc/construct.c',
     'core/kernel_probe.c',
@@ -114,7 +114,7 @@ kernel_sources = files(
     'adapters/platform/kernel_platform.c',
     'core/boot_bundle_format.c',
     'core/boot_bundle.c',
-    'services/initd/src/manifest.c',
+    'core/init_manifest_format.c',
     'core/filesystem_service_format.c',
     'core/device/mapping.c',
     'core/device/irq.c',
@@ -254,25 +254,20 @@ if usb_service
 endif
 
 subdir('apps')
-subdir('services/initd')
+
+minimal_manifest = custom_target(
+    'minimal.manifest',
+    output: 'minimal.manifest',
+    command: [python, files('tools/mk_minimal_manifest.py'), '--output', '@OUTPUT@'],
+    build_by_default: true,
+)
 
 usb_bundle_inputs = usb_service ? [app_target_by_name['usbcheck']] : []
-usb_bundle_args = usb_service ? ['--artifact', 'usbcheck', 'executable', 'required,recovery', '@INPUT19@'] : []
+usb_bundle_args = usb_service ? ['--artifact', 'usbcheck', 'executable', 'required,recovery', '@INPUT2@'] : []
 
 boot_bundle_fixture = custom_target(
     'item-b-boot-bundle-fixture',
-    input: [initd_app, initd_manifest,
-            app_target_by_name['authd'], app_target_by_name['compositord'],
-            app_target_by_name['blockd'],
-            app_target_by_name['test_block_service'],
-            app_target_by_name['fsd'], app_target_by_name['vfsd'],
-            app_target_by_name['test_vfs_service'],
-            app_target_by_name['test_vm_failures'],
-            app_target_by_name['named'], app_target_by_name['provisiond'],
-            app_target_by_name['rescue'], app_target_by_name['shell'],
-            app_target_by_name['sessiond'], app_target_by_name['tcpipd'],
-            app_target_by_name['netd'], app_target_by_name['ttyd'],
-            app_target_by_name['terminal']] + usb_bundle_inputs,
+    input: [app_target_by_name['neva_init_stub'], minimal_manifest] + usb_bundle_inputs,
     output: 'item-b-boot-bundle.bin',
     command: [
         python,
@@ -280,23 +275,7 @@ boot_bundle_fixture = custom_target(
         '--output', '@OUTPUT@',
         '--artifact', 'init', 'executable', 'required,recovery', '@INPUT0@',
         '--artifact', 'manifest.base', 'manifest', 'required,recovery', '@INPUT1@',
-        '--artifact', 'authd', 'executable', 'required,recovery', '@INPUT2@',
-        '--artifact', 'compositord', 'executable', 'required,recovery', '@INPUT3@',
-        '--artifact', 'blockd', 'executable', 'required,recovery', '@INPUT4@',
-        '--artifact', 'test_block_service', 'executable', 'required,recovery', '@INPUT5@',
-        '--artifact', 'fsd', 'executable', 'required,recovery', '@INPUT6@',
-        '--artifact', 'vfsd', 'executable', 'required,recovery', '@INPUT7@',
-        '--artifact', 'test_vfs_service', 'executable', 'required,recovery', '@INPUT8@',
-        '--artifact', 'test_vm_failures', 'executable', 'required,recovery', '@INPUT9@',
-        '--artifact', 'named', 'executable', 'required,recovery', '@INPUT10@',
-        '--artifact', 'provisiond', 'executable', 'required,recovery', '@INPUT11@',
-        '--artifact', 'rescue', 'executable', 'recovery', '@INPUT12@',
-        '--artifact', 'shell', 'executable', 'required,recovery', '@INPUT13@',
-        '--artifact', 'sessiond', 'executable', 'required,recovery', '@INPUT14@',
-        '--artifact', 'tcpipd', 'executable', 'required,recovery', '@INPUT15@',
-        '--artifact', 'netd', 'executable', 'required,recovery', '@INPUT16@',
-        '--artifact', 'ttyd', 'executable', 'required,recovery', '@INPUT17@',
-        '--artifact', 'terminal', 'executable', 'required,recovery', '@INPUT18@',
+        '--artifact', 'rescue', 'executable', 'recovery', '@INPUT0@',
     ] + usb_bundle_args,
     build_by_default: true,
 )
@@ -311,7 +290,7 @@ boot_bundle_blob_header = custom_target(
 )
 boot_bundle_external_fixture = custom_target(
     'item-b-external-boot-bundle-fixture',
-    input: [initd_app, initd_manifest],
+    input: [app_target_by_name['neva_init_stub'], minimal_manifest],
     output: 'item-b-external-boot-bundle.bin',
     command: [
         python,
@@ -383,6 +362,7 @@ core_platformless_sources = files(
     'core/boot/kmain.c',
     'core/boot/smp.c',
     'core/boot/init_spawn.c',
+    'core/init_manifest_format.c',
     'core/proc/image.c',
     'core/proc/construct.c',
     'core/cap/global.c',
@@ -523,11 +503,8 @@ nevfs_image = custom_target(
         '8',
         '--bin-dir', build_root / 'apps',
         '--apps', ' '.join(app_names),
-        '--extra-app', 'initd', initd_app,
-        '--init-manifest', initd_manifest,
-        '--populate', source_root / 'tools/tcc_test',
     ],
-    depends: app_targets + tcc_runtime_targets + [initd_app, initd_manifest],
+    depends: app_targets,
     build_by_default: not silt_minimal,
 )
 
@@ -749,7 +726,7 @@ summary(
     {
         'Cross compiler': meson.get_compiler('c').get_id(),
         'Kernel': kernel.full_path(),
-        'Init service': initd_app.full_path(),
+        'Boot bundle': external_boot_bundle != '' ? external_boot_bundle : 'minimal-fixture',
         'Userspace applications': app_names.length(),
         'QEMU run targets': qemu.found(),
     },

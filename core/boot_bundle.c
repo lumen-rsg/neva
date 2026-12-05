@@ -3,7 +3,7 @@
 #include "boot_bundle_format.h"
 #include "boot_bundle_blob.h"
 #include "handle.h"
-#include "initd/manifest.h"
+#include "init_manifest.h"
 #include "user_access.h"
 #include "vfs.h"
 

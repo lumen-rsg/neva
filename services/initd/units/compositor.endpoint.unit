@@ -1,7 +1,0 @@
-[Unit]
-Name=compositor.endpoint
-Type=endpoint
-
-[Filesystem]
-Root=empty
-PrivateTmp=no

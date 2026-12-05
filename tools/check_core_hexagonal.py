@@ -181,8 +181,6 @@ def main() -> int:
 
     for port_header in sorted((root / "ports").rglob("*.h")):
         rel_path = port_header.relative_to(root).as_posix()
-        if rel_path.startswith("ports/tcc/"):
-            continue
         stripped = strip_comments_preserve_lines(
             port_header.read_text(encoding="utf-8", errors="replace")
         )

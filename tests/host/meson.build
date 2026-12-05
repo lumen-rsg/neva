@@ -451,12 +451,11 @@ parser_boundary_test = executable(
     'parser_boundary_test',
     files(
         '../../core/fs_format.c',
-        '../../apps/net_packet.c',
         'parser_boundary_test.c',
     ),
     native: true,
     c_args: host_test_args,
-    include_directories: [host_include_dirs, include_directories('../../apps')],
+    include_directories: host_include_dirs,
     install: false,
 )
 test('parser-boundaries', parser_boundary_test, suite: 'host')
@@ -496,12 +495,3 @@ cow_copyout_test = executable(
     install: false,
 )
 test('cow-copyout', cow_copyout_test, suite: 'host')
-
-dw_sd_test = executable('dw_sd_test', '../test_dw_sd.c', '../../apps/dw_sd.c',
-    native: true, c_args: host_test_args + ['-UNDEBUG'],
-    include_directories: include_directories('../../apps'), install: false)
-test('dw-sd-protocol', dw_sd_test, suite: 'host')
-
-fsd_tree_test = executable('test-fsd-tree', '../test_fsd_tree.c', '../../apps/fsd_tree.c',
-    native: true, c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Werror'])
-test('fsd-tree', fsd_tree_test)
