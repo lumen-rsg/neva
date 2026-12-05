@@ -96,6 +96,13 @@ int main(void) {
                          "stable unique identity");
         failed += expect(info.generation == 1 && info.resident_pages == 0
                          && info.pager_id == 0, "initial state");
+        failed += expect(vm_object_resize_anonymous(first, 3 * USER_PAGE_SIZE)
+                             == NEVA_STATUS_OK, "anonymous grow");
+        vm_object_get_info(first, &info);
+        failed += expect(info.size_bytes == 3 * USER_PAGE_SIZE, "grown size");
+        failed += expect(vm_object_resize_anonymous(second, 2 * USER_PAGE_SIZE)
+                             == NEVA_STATUS_INVALID_ARGUMENT,
+                         "non-resizable rejected");
     }
     if (first) first->base.vtable->destroy(&first->base);
     if (second) second->base.vtable->destroy(&second->base);

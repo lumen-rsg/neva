@@ -2,6 +2,7 @@
 #include "../ports/byte_stream.h"
 #include "event.h"
 #include "fault_access.h"
+#include "handle.h"
 #include "physical_access.h"
 #include "spinlock.h"
 #include "user_access.h"
@@ -10,13 +11,22 @@ extern void* kmalloc(size_t size);
 extern void kfree(void* pointer);
 
 typedef struct {
+    NevaObject* object;
+    uint32_t rights;
+    uint64_t tag;
+} ByteStreamHandleItem;
+
+typedef struct {
     SpinLock lock;
     uint32_t head;
     uint32_t count;
+    uint32_t handle_head;
+    uint32_t handle_count;
     uint8_t reader_alive;
     uint8_t writer_alive;
     NevaEvent* change;
     uint8_t bytes[NEVA_BYTE_STREAM_CAPACITY];
+    ByteStreamHandleItem handles[NEVA_BYTE_STREAM_HANDLE_CAP];
 } ByteStream;
 
 typedef struct {
@@ -45,13 +55,27 @@ static void stream_notify(NevaEvent* event) {
 
 static void stream_endpoint_destroy(NevaObject* object) {
     ByteStream* stream = ((ByteStreamEndpoint*)object)->stream;
+    ByteStreamHandleItem drained[NEVA_BYTE_STREAM_HANDLE_CAP];
+    uint32_t drained_count = 0;
     uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
-    if (object->type == NEVA_OBJECT_BYTE_STREAM_READER) stream->reader_alive = 0;
-    else stream->writer_alive = 0;
+    if (object->type == NEVA_OBJECT_BYTE_STREAM_READER) {
+        stream->reader_alive = 0;
+        while (stream->handle_count > 0) {
+            drained[drained_count++] = stream->handles[stream->handle_head];
+            stream->handle_head =
+                (stream->handle_head + 1U) % NEVA_BYTE_STREAM_HANDLE_CAP;
+            stream->handle_count--;
+        }
+    } else {
+        stream->writer_alive = 0;
+    }
     int dead = !stream->reader_alive && !stream->writer_alive;
     NevaEvent* event = stream_changed_locked(stream);
     stream_unlock(stream, flags);
     stream_notify(event);
+    for (uint32_t i = 0; i < drained_count; i++) {
+        object_release(drained[i].object);
+    }
     // No access to stream after unlocking unless both endpoint lifetimes ended.
     if (dead) kfree(stream);
     kfree(object);
@@ -85,6 +109,7 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
         uint32_t bits = 0;
         if (reader) {
             if (stream->count > 0) bits |= NEVA_BYTE_STREAM_READABLE;
+            if (stream->handle_count > 0) bits |= NEVA_BYTE_STREAM_HANDLE_READY;
             if (!stream->writer_alive) bits |= NEVA_BYTE_STREAM_PEER_CLOSED;
         } else {
             if (!stream->reader_alive) bits |= NEVA_BYTE_STREAM_PEER_CLOSED;
@@ -94,6 +119,76 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
         }
         stream_unlock(stream, flags);
         return (uint64_t)bits;
+    }
+    if (msg->method == BYTE_STREAM_RPC_SEND_HANDLE) {
+        if (reader) return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+        if (!msg->caller || msg->arg0 == 0 || msg->arg0 > UINT32_MAX || msg->arg2) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        uint32_t rights = 0;
+        NevaObject* target = process_handle_acquire(
+            msg->caller, (neva_handle_t)msg->arg0, HANDLE_RIGHT_TRANSFER,
+            &rights);
+        if (!target) return (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+
+        uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
+        NevaStatus status;
+        NevaEvent* event = NULL;
+        if (!stream->reader_alive) {
+            status = NEVA_STATUS_PEER_CLOSED;
+        } else if (stream->handle_count >= NEVA_BYTE_STREAM_HANDLE_CAP) {
+            status = NEVA_STATUS_WOULD_BLOCK;
+        } else {
+            uint32_t tail = (stream->handle_head + stream->handle_count)
+                % NEVA_BYTE_STREAM_HANDLE_CAP;
+            stream->handles[tail] = (ByteStreamHandleItem){
+                .object = target,
+                .rights = rights,
+                .tag = msg->arg1,
+            };
+            stream->handle_count++;
+            status = NEVA_STATUS_OK;
+            event = stream_changed_locked(stream);
+        }
+        stream_unlock(stream, flags);
+        if (status != NEVA_STATUS_OK) {
+            object_release(target);
+            return (uint64_t)(int64_t)status;
+        }
+        stream_notify(event);
+        return (uint64_t)(int64_t)NEVA_STATUS_OK;
+    }
+    if (msg->method == BYTE_STREAM_RPC_RECV_HANDLE) {
+        if (!reader) return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+        if (!msg->caller || msg->arg1 || msg->arg2) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
+        if (stream->handle_count == 0) {
+            int64_t empty_status = stream->writer_alive
+                ? NEVA_STATUS_WOULD_BLOCK : 0;
+            stream_unlock(stream, flags);
+            return (uint64_t)empty_status;
+        }
+        ByteStreamHandleItem item = stream->handles[stream->handle_head];
+        stream->handle_head =
+            (stream->handle_head + 1U) % NEVA_BYTE_STREAM_HANDLE_CAP;
+        stream->handle_count--;
+        NevaEvent* event = stream_changed_locked(stream);
+        stream_unlock(stream, flags);
+        stream_notify(event);
+
+        neva_handle_t received = process_handle_register(
+            msg->caller, item.object, item.rights);
+        object_release(item.object);
+        if (!received) return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+        if (msg->arg0 != 0
+            && copy_to_rpc(msg, (uintptr_t)msg->arg0, &item.tag,
+                           sizeof(item.tag)) != 0) {
+            (void)process_handle_release(msg->caller, received);
+            return (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+        }
+        return (uint64_t)received;
     }
     if (msg->method != (reader ? BYTE_STREAM_RPC_READ : BYTE_STREAM_RPC_WRITE)) {
         return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;

@@ -19,6 +19,7 @@
 
 typedef enum {
     VM_OBJECT_RPC_QUERY = 1,
+    VM_OBJECT_RPC_RESIZE = 2,
 } VmObjectRpc;
 
 typedef enum {

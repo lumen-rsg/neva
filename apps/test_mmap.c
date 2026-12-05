@@ -53,12 +53,26 @@ static void run_mmap_checks(void) {
         || vmo_info.max_prot != (VM_PROT_READ | VM_PROT_WRITE)
         || vmo_info.object_id == 0 || vmo_info.generation != 1
         || vmo_info.size_bytes != 2 * USER_PAGE_SIZE
-        || vmo_info.resident_pages != 0 || vmo_info.pager_id != 0
-        || sys_mmap_raw(NULL, USER_PAGE_SIZE, VM_PROT_READ,
-                        VM_MAP_SHARED | VM_MAP_INHERIT, vmo, 0)
-            != NEVA_STATUS_NOT_SUPPORTED
-        || sys_handle_close(vmo) != 0) {
+        || vmo_info.resident_pages != 0 || vmo_info.pager_id != 0) {
         fail("VMO contract");
+    }
+    uint8_t* shared_vmo = (uint8_t*)sys_mmap(
+        NULL, 2 * USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+        VM_MAP_SHARED | VM_MAP_INHERIT, vmo, 0);
+    if (shared_vmo == NEVA_MAP_FAILED) fail("VMO shared mmap");
+    shared_vmo[0] = 0xA5U;
+    shared_vmo[USER_PAGE_SIZE] = 0x5AU;
+    if (sys_munmap(shared_vmo, 2 * USER_PAGE_SIZE) != NEVA_STATUS_OK
+        || (NevaStatus)(int64_t)sys_rpc(
+               vmo, VM_OBJECT_RPC_RESIZE, 3 * USER_PAGE_SIZE, 0)
+               != NEVA_STATUS_OK
+        || (NevaStatus)(int64_t)sys_rpc(
+               vmo, VM_OBJECT_RPC_QUERY,
+               (uint64_t)(uintptr_t)&vmo_info, sizeof(vmo_info))
+               != NEVA_STATUS_OK
+        || vmo_info.size_bytes != 3 * USER_PAGE_SIZE
+        || sys_handle_close(vmo) != 0) {
+        fail("VMO resize");
     }
 
     if (sys_mmap_raw(NULL, 0, VM_PROT_READ, flags, 0, 0)

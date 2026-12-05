@@ -190,6 +190,25 @@ def main() -> int:
                 if m:
                     errors.append(f"{rel_path}:{lineno}: {label}: `{m.group(0)}`")
 
+    libneva_files: list[Path] = []
+    if (root / "apps/libneva.h").is_file():
+        libneva_files.append(root / "apps/libneva.h")
+    if (root / "apps/libneva").is_dir():
+        libneva_files.extend(sorted((root / "apps/libneva").rglob("*.h")))
+    if (root / "apps/libc").is_dir():
+        libneva_files.extend(sorted((root / "apps/libc").rglob("*.c")))
+        libneva_files.extend(sorted((root / "apps/libc").rglob("*.h")))
+    for lib_file in libneva_files:
+        rel_path = lib_file.relative_to(root).as_posix()
+        stripped = strip_comments_preserve_lines(
+            lib_file.read_text(encoding="utf-8", errors="replace")
+        )
+        for lineno, line in enumerate(stripped.splitlines(), start=1):
+            for regex, label in ASM_PATTERNS + ARCH_PATTERNS:
+                m = regex.search(line)
+                if m:
+                    errors.append(f"{rel_path}:{lineno}: {label}: `{m.group(0)}`")
+
     if errors:
         print("Hexagonal core/ boundary check FAILED:", file=sys.stderr)
         for err in errors:

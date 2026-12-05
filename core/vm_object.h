@@ -59,6 +59,10 @@ void vm_object_get_info(const VmObject* object, NevaVmObjectInfoV1* info);
 NevaStatus vm_object_resident_acquire(VmObject* object, uint64_t page_index,
                                       uintptr_t* physical_address_out,
                                       uint64_t* generation_out);
+NevaStatus vm_object_anonymous_resident_get_or_alloc(
+    VmObject* object, uint64_t page_index,
+    uintptr_t* physical_address_out, uint64_t* generation_out);
+NevaStatus vm_object_resize_anonymous(VmObject* object, uint64_t new_size);
 // On success, the VMO owns both page metadata and the caller's frame owner.
 NevaStatus vm_object_resident_commit_owned(VmObject* object,
                                            VmObjectResidentPage* page);

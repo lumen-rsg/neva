@@ -176,7 +176,9 @@ uint32_t cap_rpc_method_rights(NevaObjectType type, uint32_t method) {
         return method == REMOTE_OBJECT_RPC_SET_OPEN_FLAGS
             ? HANDLE_RIGHT_WRITE : HANDLE_RIGHT_INSPECT;
     case NEVA_OBJECT_VM_OBJECT:
-        return method == VM_OBJECT_RPC_QUERY ? HANDLE_RIGHT_INSPECT : 0;
+        if (method == VM_OBJECT_RPC_QUERY) return HANDLE_RIGHT_INSPECT;
+        if (method == VM_OBJECT_RPC_RESIZE) return HANDLE_RIGHT_WRITE;
+        return 0;
     case NEVA_OBJECT_PAGER:
         return method == PAGER_RPC_QUERY || method == PAGER_RPC_QUERY_STATS
             ? HANDLE_RIGHT_INSPECT : 0;

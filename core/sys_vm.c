@@ -36,7 +36,14 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
         spinlock_release(&object->lock);
         spinlock_irq_restore(object_irq_state);
 
-        if ((object_flags & VM_OBJECT_FLAG_PAGER_BACKED) == 0) {
+        if ((object_flags & (VM_OBJECT_FLAG_PAGER_BACKED
+                             | VM_OBJECT_FLAG_ANONYMOUS)) == 0) {
+            object_release(base);
+            return NEVA_STATUS_NOT_SUPPORTED;
+        }
+        if ((object_flags & VM_OBJECT_FLAG_ANONYMOUS) != 0
+            && (map_flags & VM_MAP_PRIVATE) != 0
+            && (prot & VM_PROT_WRITE) != 0) {
             object_release(base);
             return NEVA_STATUS_NOT_SUPPORTED;
         }

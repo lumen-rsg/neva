@@ -71,6 +71,13 @@ static uint64_t pager_cached_pte_flags(const VmArea* area) {
     if (area && (area->prot & VM_PROT_EXEC) != 0) {
         return PTE_USER_VM_OBJECT_RX;
     }
+    if (area && area->object
+        && (((const VmObject*)area->object)->flags
+            & VM_OBJECT_FLAG_ANONYMOUS) != 0
+        && (area->map_flags & VM_MAP_SHARED) != 0
+        && (area->prot & VM_PROT_WRITE) != 0) {
+        return PTE_USER_VM_OBJECT_RW;
+    }
     return PTE_USER_VM_OBJECT_RO;
 }
 
@@ -361,12 +368,48 @@ unlock:
         spinlock_irq_restore(object_irq_state);
         (void)pmm_frame_release(cached_physical);
         if (status == NEVA_STATUS_OK) {
-            pager_object_record_cache_hit(object->pager);
+            if (object->pager) pager_object_record_cache_hit(object->pager);
             audit_metric_add(AUDIT_METRIC_PAGER_FAULT, 1);
         }
         goto out;
     }
     if (status != NEVA_STATUS_NOT_FOUND) goto out;
+
+    if ((object->flags & VM_OBJECT_FLAG_ANONYMOUS) != 0) {
+        status = vm_object_anonymous_resident_get_or_alloc(
+            object, page_index, &cached_physical, &cached_generation);
+        if (status == NEVA_STATUS_OK) {
+            uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
+            irq_state = vm_address_lock(&as->vm);
+            area = vm_area_find(&as->vm.areas, address);
+            int still_valid = pager_area_matches(
+                area, virtual_page, backing, object, page_index, access)
+                && object->generation == cached_generation
+                && page_index < object->size_bytes / USER_PAGE_SIZE
+                && mmu_get_physical(as, virtual_page) == 0
+                && vm_retained_find(&as->vm, virtual_page) == 0;
+            if (!still_valid) {
+                status = NEVA_STATUS_STALE;
+            } else if (mmu_prepare_user_tables(
+                           as, virtual_page,
+                           virtual_page + USER_PAGE_SIZE) < 0
+                       || mmu_map_page(
+                              as, virtual_page, cached_physical,
+                              pager_cached_pte_flags(area)) < 0) {
+                mmu_prune_empty_user_tables(
+                    as, virtual_page, virtual_page + USER_PAGE_SIZE);
+                status = NEVA_STATUS_NO_MEMORY;
+            }
+            vm_address_unlock(&as->vm, irq_state);
+            spinlock_release(&object->lock);
+            spinlock_irq_restore(object_irq_state);
+            (void)pmm_frame_release(cached_physical);
+            if (status == NEVA_STATUS_OK) {
+                audit_metric_add(AUDIT_METRIC_MINOR_FAULT, 1);
+            }
+        }
+        goto out;
+    }
 
     PagerObject* pager = object->pager;
     pager_object_record_cache_miss(pager);

@@ -43,7 +43,7 @@ static void ipc_deliver_sync_sender(TrapFrame* frame, NevaThread* receiver,
     if (sender->ipc_transfer_handle != 0) {
         frame->x[4] = process_handle_transfer(
             sender, receiver, sender->ipc_transfer_handle,
-            HANDLE_RIGHT_ALL);
+            HANDLE_RIGHT_KNOWN_MASK);
     } else {
         frame->x[4] = 0;
     }
@@ -77,7 +77,7 @@ static void ipc_deliver_async_sender(TrapFrame* frame, NevaThread* receiver,
     if (slot->transfer_handle != 0) {
         frame->x[4] = process_handle_transfer(
             async_sender, receiver, slot->transfer_handle,
-            HANDLE_RIGHT_ALL);
+            HANDLE_RIGHT_KNOWN_MASK);
     } else {
         frame->x[4] = 0;
     }

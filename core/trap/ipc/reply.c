@@ -53,7 +53,7 @@ void trap_sys_ipc_reply(TrapFrame* frame) {
         neva_handle_t caller_new_handle = 0;
         if (reply_handle != 0) {
             caller_new_handle = process_handle_transfer(
-                replier, caller, reply_handle, HANDLE_RIGHT_ALL);
+                replier, caller, reply_handle, HANDLE_RIGHT_KNOWN_MASK);
         }
 
         // Unblock the caller with the return value and optional handle

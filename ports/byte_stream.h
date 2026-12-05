@@ -6,10 +6,12 @@
 // lifetime follows capabilities; readiness Events never own an endpoint.
 #define NEVA_BYTE_STREAM_CAPACITY 4096U
 #define NEVA_BYTE_STREAM_IO_MAX 512U
+#define NEVA_BYTE_STREAM_HANDLE_CAP 16U
 
-#define NEVA_BYTE_STREAM_READABLE    (1U << 0)
-#define NEVA_BYTE_STREAM_WRITABLE    (1U << 1)
-#define NEVA_BYTE_STREAM_PEER_CLOSED (1U << 2)
+#define NEVA_BYTE_STREAM_READABLE     (1U << 0)
+#define NEVA_BYTE_STREAM_WRITABLE     (1U << 1)
+#define NEVA_BYTE_STREAM_PEER_CLOSED  (1U << 2)
+#define NEVA_BYTE_STREAM_HANDLE_READY (1U << 3)
 
 typedef enum {
     BYTE_STREAM_RPC_READ = 1,
@@ -18,4 +20,6 @@ typedef enum {
     // Wait only if the retry returns WOULD_BLOCK. Close the snapshot afterward.
     BYTE_STREAM_RPC_DUP_CHANGE_EVENT = 3,
     BYTE_STREAM_RPC_QUERY = 4,
+    BYTE_STREAM_RPC_SEND_HANDLE = 5,
+    BYTE_STREAM_RPC_RECV_HANDLE = 6,
 } ByteStreamRpc;

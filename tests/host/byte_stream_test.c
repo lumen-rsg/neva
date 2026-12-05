@@ -75,6 +75,24 @@ int process_handle_release(NevaThread* caller, neva_handle_t handle) {
     return 0;
 }
 
+NevaObject* process_handle_acquire(NevaThread* caller, neva_handle_t handle,
+                                   uint32_t required_rights,
+                                   uint32_t* rights_out) {
+    (void)caller;
+    if (handle == 0 || handle >= 16 || !g_handles[handle]) return NULL;
+    if ((g_rights[handle] & required_rights) != required_rights) return NULL;
+    if (rights_out) *rights_out = g_rights[handle];
+    return object_acquire(g_handles[handle]);
+}
+
+int copy_to_rpc(const NevaMessage* msg, uintptr_t destination,
+                const void* source, size_t size) {
+    (void)msg;
+    if (!destination) return -1;
+    memcpy((void*)destination, source, size);
+    return 0;
+}
+
 static void test_event_destroy(NevaObject* object) { kfree(object); }
 static const INevaObjectVTable test_event_vtable = { .destroy = test_event_destroy };
 
@@ -214,9 +232,37 @@ int main(void) {
         .arg0 = (uintptr_t)pages, .arg1 = sizeof(input) };
     assert(stream_rpc(g_handles[reader], &msg) == sizeof(input));
     assert(memcmp(input, pages, sizeof(input)) == 0);
+
+    // Handle transfer (SCM_RIGHTS) and reader-death cleanup.
+    uint32_t pass_r, pass_w;
+    assert(byte_stream_create(NULL, &pass_r, &pass_w) == NEVA_STATUS_OK);
+    NevaThread caller = { 0 };
+    NevaMessage send_h = {
+        .method = BYTE_STREAM_RPC_SEND_HANDLE,
+        .arg0 = pass_r,
+        .arg1 = 0x123456789ABCDEF0ULL,
+        .caller = &caller,
+    };
+    assert(stream_rpc(g_handles[writer], &send_h) == NEVA_STATUS_OK);
+    assert(call(reader, BYTE_STREAM_RPC_QUERY, NULL, 0)
+           == NEVA_BYTE_STREAM_HANDLE_READY);
+    uint64_t recv_tag = 0;
+    NevaMessage recv_h = {
+        .method = BYTE_STREAM_RPC_RECV_HANDLE,
+        .arg0 = (uintptr_t)&recv_tag,
+        .caller = &caller,
+    };
+    uint32_t dup_r = (uint32_t)stream_rpc(g_handles[reader], &recv_h);
+    assert(dup_r > 0 && recv_tag == 0x123456789ABCDEF0ULL);
+    process_handle_release(NULL, dup_r);
+    // Queue another handle and close reader to verify drained release.
+    assert(stream_rpc(g_handles[writer], &send_h) == NEVA_STATUS_OK);
     process_handle_release(NULL, reader);
+    assert((int64_t)stream_rpc(g_handles[writer], &send_h) == NEVA_STATUS_PEER_CLOSED);
+    process_handle_release(NULL, pass_r);
+    process_handle_release(NULL, pass_w);
     process_handle_release(NULL, writer);
     assert(!g_allocations);
-    puts("Byte stream lifetime, readiness, atomic I/O, rollback, non-identity/cross-page reads: PASS");
+    puts("Byte stream lifetime, readiness, atomic I/O, handle transfer, non-identity/cross-page reads: PASS");
     return 0;
 }

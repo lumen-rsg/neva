@@ -88,7 +88,7 @@ TrapSyscallResult trap_sys_ipc_call(TrapFrame* frame) {
         if (transfer_requested) {
             target->ipc_transfer_handle =
                 process_handle_transfer(caller, target, transfer_h,
-                                        HANDLE_RIGHT_ALL);
+                                        HANDLE_RIGHT_KNOWN_MASK);
         } else {
             target->ipc_transfer_handle = 0;
         }
@@ -218,7 +218,7 @@ void trap_sys_ipc_async_call(TrapFrame* frame) {
         if (slot->transfer_handle != 0) {
             target_frame->x[4] = process_handle_transfer(
                 caller, target, slot->transfer_handle,
-                HANDLE_RIGHT_ALL);
+                HANDLE_RIGHT_KNOWN_MASK);
         } else {
             target_frame->x[4] = 0;
         }

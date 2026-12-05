@@ -97,8 +97,56 @@ libneva_shards = [
     'crypto',
 ]
 
+libneva_arch_map = {
+    'aarch64': 'arm64',
+}
+if not libneva_arch_map.has_key(host_machine.cpu_family())
+    error('Unsupported userspace architecture: ' + host_machine.cpu_family())
+endif
+libneva_arch = libneva_arch_map[host_machine.cpu_family()]
+
+libneva_arch_units = [
+    'user_syscall',
+    'user_primitives',
+]
+
 libneva_objects = []
 libneva_pic_objects = []
+foreach unit : libneva_arch_units
+    src = '../adapters/arch/' + libneva_arch + '/' + unit + '.c'
+    libneva_objects += [custom_target(
+        'libneva-arch-' + unit + '-object',
+        input: src,
+        output: 'libneva_arch_' + unit + '.o',
+        depfile: 'libneva_arch_' + unit + '.o.d',
+        command: [
+            cross_cc,
+        ] + app_c_args + [
+            '-fno-stack-protector',
+            '-Wextra', '-Wpedantic', '-Werror',
+            '-ffunction-sections', '-fdata-sections',
+            '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+            '-c', '@INPUT@', '-o', '@OUTPUT@',
+        ],
+    )]
+    libneva_pic_objects += [custom_target(
+        'libneva-arch-' + unit + '-pic-object',
+        input: src,
+        output: 'libneva_arch_' + unit + '_pic.o',
+        depfile: 'libneva_arch_' + unit + '_pic.o.d',
+        command: [
+            cross_cc,
+        ] + app_c_args + [
+            '-fno-stack-protector',
+            '-Wextra', '-Wpedantic', '-Werror',
+            '-fPIC', '-ffunction-sections', '-fdata-sections',
+            '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+            '-c', '@INPUT@', '-o', '@OUTPUT@',
+        ],
+        build_by_default: true,
+    )]
+endforeach
+
 foreach shard : libneva_shards
     libneva_objects += [custom_target(
         'libneva-' + shard + '-object',

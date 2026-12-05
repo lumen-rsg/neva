@@ -5,6 +5,7 @@
 #include "handle.h"
 #include "pager_object.h"
 #include "pager_request.h"
+#include "physical_access.h"
 #include "pmm.h"
 #include "user_access.h"
 #include "vm.h"
@@ -291,6 +292,13 @@ static uint64_t vm_object_rpc(NevaObject* base, const NevaMessage* message) {
     if (!base || !message || !message->caller) {
         return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
     }
+    if (message->method == VM_OBJECT_RPC_RESIZE) {
+        if (message->arg1 != 0 || message->arg2 != 0) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        return (uint64_t)(int64_t)vm_object_resize_anonymous(
+            (VmObject*)base, message->arg0);
+    }
     if (message->method != VM_OBJECT_RPC_QUERY) {
         return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
     }
@@ -302,6 +310,165 @@ static uint64_t vm_object_rpc(NevaObject* base, const NevaMessage* message) {
     return copy_to_rpc(message, (uintptr_t)message->arg0,
                        &info, sizeof(info)) == 0
         ? NEVA_STATUS_OK : (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+}
+
+#ifndef NEVA_HOST_TEST
+NevaStatus vm_object_anonymous_resident_get_or_alloc(
+        VmObject* object, uint64_t page_index,
+        uintptr_t* physical_address_out, uint64_t* generation_out) {
+    if (!object || !physical_address_out || *physical_address_out != 0
+        || !generation_out || *generation_out != 0
+        || (object->flags & VM_OBJECT_FLAG_ANONYMOUS) == 0
+        || object->pager != NULL) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint64_t irq_state = spinlock_acquire_irqsave(&object->lock);
+    if (page_index >= object->size_bytes / USER_PAGE_SIZE) {
+        spinlock_release(&object->lock);
+        spinlock_irq_restore(irq_state);
+        return NEVA_STATUS_NOT_FOUND;
+    }
+    for (VmObjectResidentPage* page = object->resident;
+         page; page = page->next) {
+        if (page->object_generation == object->generation
+            && page->page_index == page_index) {
+            NevaStatus status = pmm_frame_acquire(page->physical_address) == 0
+                ? NEVA_STATUS_OK : NEVA_STATUS_BAD_STATE;
+            if (status == NEVA_STATUS_OK) {
+                *physical_address_out = page->physical_address;
+                *generation_out = object->generation;
+            }
+            spinlock_release(&object->lock);
+            spinlock_irq_restore(irq_state);
+            return status;
+        }
+    }
+    spinlock_release(&object->lock);
+    spinlock_irq_restore(irq_state);
+
+    uintptr_t physical = pmm_alloc_page();
+    if (physical == 0) return NEVA_STATUS_NO_MEMORY;
+#ifndef NEVA_HOST_TEST
+    uint64_t* words = physical_to_kernel(physical);
+    for (size_t i = 0; i < USER_PAGE_SIZE / sizeof(uint64_t); i++) {
+        words[i] = 0;
+    }
+#endif
+    VmObjectResidentPage* node =
+        (VmObjectResidentPage*)kmalloc(sizeof(VmObjectResidentPage));
+    if (!node) {
+        (void)pmm_frame_release(physical);
+        return NEVA_STATUS_NO_MEMORY;
+    }
+
+    irq_state = spinlock_acquire_irqsave(&object->lock);
+    if (page_index >= object->size_bytes / USER_PAGE_SIZE) {
+        spinlock_release(&object->lock);
+        spinlock_irq_restore(irq_state);
+        kfree(node);
+        (void)pmm_frame_release(physical);
+        return NEVA_STATUS_NOT_FOUND;
+    }
+    for (VmObjectResidentPage* existing = object->resident;
+         existing; existing = existing->next) {
+        if (existing->object_generation == object->generation
+            && existing->page_index == page_index) {
+            NevaStatus status = pmm_frame_acquire(existing->physical_address) == 0
+                ? NEVA_STATUS_OK : NEVA_STATUS_BAD_STATE;
+            if (status == NEVA_STATUS_OK) {
+                *physical_address_out = existing->physical_address;
+                *generation_out = object->generation;
+            }
+            spinlock_release(&object->lock);
+            spinlock_irq_restore(irq_state);
+            kfree(node);
+            (void)pmm_frame_release(physical);
+            return status;
+        }
+    }
+    if (pmm_frame_acquire(physical) != 0) {
+        spinlock_release(&object->lock);
+        spinlock_irq_restore(irq_state);
+        kfree(node);
+        (void)pmm_frame_release(physical);
+        return NEVA_STATUS_BAD_STATE;
+    }
+    *node = (VmObjectResidentPage){
+        .physical_address = physical,
+        .object_generation = object->generation,
+        .page_index = page_index,
+        .next = object->resident,
+    };
+    object->resident = node;
+    object->resident_pages++;
+    *physical_address_out = physical;
+    *generation_out = object->generation;
+    spinlock_release(&object->lock);
+    spinlock_irq_restore(irq_state);
+    return NEVA_STATUS_OK;
+}
+#endif
+
+NevaStatus vm_object_resize_anonymous(VmObject* object, uint64_t new_size) {
+    if (!object
+        || (object->flags & (VM_OBJECT_FLAG_ANONYMOUS | VM_OBJECT_FLAG_RESIZABLE))
+               != (VM_OBJECT_FLAG_ANONYMOUS | VM_OBJECT_FLAG_RESIZABLE)
+        || object->pager != NULL
+        || new_size < USER_PAGE_SIZE || new_size > NEVA_VMO_MAX_SIZE
+        || (new_size & (USER_PAGE_SIZE - 1U)) != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+
+    uint64_t irq_state = spinlock_acquire_irqsave(&object->lock);
+    if (new_size >= object->size_bytes) {
+        object->size_bytes = new_size;
+        spinlock_release(&object->lock);
+        spinlock_irq_restore(irq_state);
+        return NEVA_STATUS_OK;
+    }
+
+    uint64_t keep_pages = new_size / USER_PAGE_SIZE;
+    for (const VmObjectResidentPage* page = object->resident;
+         page; page = page->next) {
+        if (page->page_index >= keep_pages
+            && (pmm_frame_refcount(page->physical_address) != 1
+                || pmm_frame_pincount(page->physical_address) != 0)) {
+            spinlock_release(&object->lock);
+            spinlock_irq_restore(irq_state);
+            return NEVA_STATUS_BUSY;
+        }
+    }
+
+    VmObjectResidentPage* dropped = NULL;
+    VmObjectResidentPage** link = &object->resident;
+    uint64_t dropped_count = 0;
+    while (*link) {
+        VmObjectResidentPage* page = *link;
+        if (page->page_index >= keep_pages) {
+            *link = page->next;
+            page->next = dropped;
+            dropped = page;
+            dropped_count++;
+        } else {
+            link = &page->next;
+        }
+    }
+    object->size_bytes = new_size;
+    if (object->resident_pages >= dropped_count) {
+        object->resident_pages -= dropped_count;
+    } else {
+        object->resident_pages = 0;
+    }
+    spinlock_release(&object->lock);
+    spinlock_irq_restore(irq_state);
+
+    while (dropped) {
+        VmObjectResidentPage* next = dropped->next;
+        (void)pmm_frame_release(dropped->physical_address);
+        kfree(dropped);
+        dropped = next;
+    }
+    return NEVA_STATUS_OK;
 }
 
 static const INevaObjectVTable vm_object_vtable = {
