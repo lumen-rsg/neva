@@ -1,6 +1,6 @@
 #include "console.h"
 #include "dtb.h"
-#include "psci.h"
+#include "arch/arm64/psci.h"
 
 #include <stdint.h>
 #include <stdio.h>

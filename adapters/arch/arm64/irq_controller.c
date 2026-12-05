@@ -1,6 +1,6 @@
 #include "irq_controller.h"
 #include "debug.h"
-#include "gic.h"
+#include "arch/arm64/gic.h"
 
 int irq_controller_init(void) {
     if (gic_init() < 0) return -1;

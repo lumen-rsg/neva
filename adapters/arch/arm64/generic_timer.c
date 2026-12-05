@@ -8,7 +8,7 @@
 
 #include "driver.h"
 #include "irq.h"
-#include "gic.h"
+#include "arch/arm64/gic.h"
 #include "thread.h"
 #include "cpulocal.h"
 #include "timekeeping.h"

@@ -9,7 +9,7 @@
 
 #if defined(__aarch64__)
 #ifndef GIC_TEST_SOURCE
-#define GIC_TEST_SOURCE "../../adapters/arm64_gicv3.c"
+#define GIC_TEST_SOURCE "../../adapters/arch/arm64/gicv3.c"
 #endif
 #include GIC_TEST_SOURCE
 

@@ -3,6 +3,7 @@ host_test_args = [
     '-Wextra',
     '-Wpedantic',
     '-Werror',
+    '-DNEVA_ARCH_ARM64',
 ]
 host_include_dirs = include_directories('../../ports', '../../core')
 usb_descriptor_test = executable(
@@ -38,8 +39,9 @@ usb_service_test = executable(
 test('usb-service', usb_service_test, suite: 'host')
 
 physical_access_native = static_library(
-    'physical_access_native', '../../adapters/linear_physical_access.c',
-    native: true, include_directories: host_include_dirs, c_args: host_test_args,
+    'physical_access_native', '../../adapters/generic/linear_physical_access.c',
+    native: true, include_directories: host_include_dirs,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST'],
 )
 
 asid_test = executable(
@@ -367,7 +369,7 @@ test('irq', irq_test, suite: 'host')
 virtio_mmio_test = executable(
     'virtio_mmio_test',
     files(
-        '../../adapters/virtio_mmio.c',
+        '../../adapters/drivers/virtio/virtio_mmio.c',
         'virtio_mmio_test.c',
     ),
     native: true,
@@ -402,7 +404,7 @@ test('timekeeping', timekeeping_test, suite: 'host')
 
 dtb_test = executable(
     'dtb_test',
-    files('../../adapters/platform/dtb.c', 'dtb_test.c'),
+    files('../../adapters/drivers/fdt/dtb.c', 'dtb_test.c'),
     native: true,
     c_args: host_test_args + ['-DLOG_LEVEL=4'],
     include_directories: host_include_dirs,

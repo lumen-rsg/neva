@@ -273,7 +273,7 @@ void boot_launch_initial_service(const DeviceInfo* info) {
 #if NEVA_USB_SERVICE
     usb_service_init(kernel_usb_transport());
     if (platform_devices_register_usb() < 0) panic_now("usb-device-publication");
-    usb_service_start_worker(g_console, (PsciConduit)info->reset_method);
+    usb_service_start_worker(g_console, info->reset_method);
 #endif
 #ifdef NEVA_B2_RECOVERY_TEST
     if (boot_bundle_corruption_self_test() == 0) {

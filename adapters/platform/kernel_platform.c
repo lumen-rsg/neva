@@ -6,7 +6,7 @@
 #include "early_console.h"
 #include "boot_pmm.h"
 #include "pmm.h"
-#include "psci.h"
+#include "arch/arm64/psci.h"
 
 #define FDT_MAGIC_BE            0xEDFE0DD0U
 #define FDT_FALLBACK_SCAN_BYTES 0x100000UL
@@ -111,6 +111,10 @@ int platform_cpu_start(const DeviceInfo* info, uint64_t hw_cpu_id,
         return 0;
     }
     return -1;
+}
+
+int64_t platform_system_reset(uint32_t reset_method) {
+    return psci_system_reset((PsciConduit)reset_method);
 }
 
 int kernel_boot_memory(const DeviceInfo* info, BootMemoryMap* map) {

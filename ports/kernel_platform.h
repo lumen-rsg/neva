@@ -2,7 +2,6 @@
 #include "boot_memory.h"
 #include "console.h"
 #include "device_info.h"
-#include "psci.h"
 
 typedef struct {
     uintptr_t uart, gicd, gicr;
@@ -22,4 +21,4 @@ void kernel_console_emergency_putc(char value);
 // Build an owned RAM map, excluding firmware, image, and boot table storage.
 int kernel_boot_memory(const DeviceInfo* info, BootMemoryMap* map);
 void kernel_boot_publish(void);
-void kernel_probe_prepare(IConsole* console, PsciConduit reset_conduit);
+void kernel_probe_prepare(IConsole* console, uint32_t reset_method);

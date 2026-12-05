@@ -26,7 +26,7 @@ app_link_args = [
     '-static',
 ]
 
-if silt_ram
+if silt_ram and get_option('silt_rootfs') != ''
     ram_image_object = custom_target('silt-ram-image-object',
         input: get_option('silt_rootfs'), output: 'silt_ram_image.o',
         command: [python, files('../tools/embed_ram_image.py'), cross_cc,
@@ -282,7 +282,7 @@ foreach app_name : app_names
     if app_name == 'fsd'
         app_inputs += [fsd_tree_object]
     endif
-    if app_name == 'blockd' and silt_ram
+    if app_name == 'blockd' and silt_ram and get_option('silt_rootfs') != ''
         app_inputs += [ram_image_object]
     endif
     if app_name == 'blockd' and silt_sd

@@ -4,7 +4,7 @@
 
 #include "dtb.h"
 #include "debug.h"
-#include "psci.h"
+#include "arch/arm64/psci.h"
 
 #include <stddef.h>
 #include <stdint.h>

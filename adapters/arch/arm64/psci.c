@@ -1,4 +1,4 @@
-#include "psci.h"
+#include "arch/arm64/psci.h"
 
 #define PSCI_0_2_FN64_CPU_ON 0xC4000003ULL
 #define PSCI_0_2_SYSTEM_RESET 0x84000009ULL

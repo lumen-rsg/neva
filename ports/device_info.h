@@ -18,3 +18,4 @@ typedef struct DeviceInfo {
 int platform_boot_discover(uintptr_t boot_arg, DeviceInfo* out_info);
 int platform_cpu_start(const DeviceInfo* info, uint64_t hw_cpu_id,
                        uintptr_t entry_physical, uint32_t logical_cpu_id);
+int64_t platform_system_reset(uint32_t reset_method);

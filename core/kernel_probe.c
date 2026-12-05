@@ -14,7 +14,7 @@
 
 extern void* kmalloc(size_t size);
 static IConsole* g_probe_console;
-static PsciConduit g_probe_reset_conduit;
+static uint32_t g_probe_reset_method;
 static uint32_t g_done, g_cpu_mask;
 static SpinLock g_probe_lock;
 static size_t g_free_before;
@@ -70,13 +70,13 @@ static _Noreturn void probe_worker(uint64_t index) {
             char c = console->getc(g_probe_console);
             if (c == 'h') {
                 probe_status();
-                if (g_probe_reset_conduit != PSCI_CONDUIT_NONE)
+                if (g_probe_reset_method != 0U)
                     LOG_INFO0("KERNEL_PROBE_RESET_READY\n");
                 LOG_INFO0("KERNEL_PROBE_ALIVE\n");
             } else if (c == 'r') {
                 // Probe has no filesystem services and its USB run has completed.
                 LOG_INFO0("KERNEL_PROBE_RESETTING\n");
-                int64_t result = psci_system_reset(g_probe_reset_conduit);
+                int64_t result = platform_system_reset(g_probe_reset_method);
                 LOG_INFO_X("KERNEL_PROBE_RESET_FAILED: ", (uint64_t)result);
             } else if (usb_probe_enabled() && c == 'i') {
                 usb_probe_inspect();
@@ -87,9 +87,9 @@ static _Noreturn void probe_worker(uint64_t index) {
     for (;;) arch_cpu_wait_event();
 }
 
-void kernel_probe_prepare(IConsole* console, PsciConduit reset_conduit) {
+void kernel_probe_prepare(IConsole* console, uint32_t reset_method) {
     g_probe_console = console;
-    g_probe_reset_conduit = reset_conduit;
+    g_probe_reset_method = reset_method;
     for (uint32_t i = 0; i < 16; i++) {
         NevaThread* thread = kmalloc(sizeof(*thread));
         uint8_t* stack = kmalloc(16384);

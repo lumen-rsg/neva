@@ -1,4 +1,4 @@
-#include "virtio_mmio.h"
+#include "drivers/virtio/virtio_mmio.h"
 #include "pmm.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -121,9 +121,11 @@ void pmm_free_pages(uintptr_t paddr, int order) {
     last_order = -1;
 }
 
-void gic_enable_spi(uint32_t intid, uint8_t priority) {
+void irq_controller_enable_line(uint32_t intid, uint8_t priority,
+                                int level_triggered) {
     (void)intid;
     (void)priority;
+    (void)level_triggered;
 }
 
 int irq_register(uint32_t intid, void (*handler)(uint32_t, void*), void* ctx) {

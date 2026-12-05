@@ -1,17 +1,17 @@
-diagnostic_uart = '../../adapters/early_pl011.c'
+diagnostic_uart = '../../adapters/drivers/uart/early_pl011.c'
 diagnostic_platform_args = ['-DNEVA_DIAG_UART_BASE=0x09000000UL', '-DNEVA_DIAG_GICD_BASE=0x08000000UL',
                            '-DNEVA_DIAG_GICR_BASE=0x080A0000UL']
 if get_option('platform') == 'orangepi-5-ultra'
-    diagnostic_uart = '../../adapters/early_dw_apb_uart.c'
+    diagnostic_uart = '../../adapters/drivers/uart/early_dw_apb.c'
     diagnostic_platform_args = ['-DNEVA_DIAG_UART_BASE=0xFEB50000UL',
                                '-DNEVA_DIAG_GICD_BASE=0xFE600000UL', '-DNEVA_DIAG_GICR_BASE=0xFE680000UL']
 endif
 diagnostic = executable(
     'neva-diagnostic',
-    files('../../boot/diagnostic.S', '../../adapters/arch/arm64/bringup.c', '../../adapters/platform/dtb.c',
+    files('../../boot/diagnostic.S', '../../adapters/arch/arm64/bringup.c', '../../adapters/drivers/fdt/dtb.c',
           '../../core/lib.c', '../../core/boot_pmm.c', '../../core/pmm.c', '../../adapters/arch/arm64/spinlock.c',
-          '../../adapters/linear_physical_access.c', '../../adapters/arm64_boot_mmu.c',
-          '../../adapters/arm64_boot_gic.c', '../../adapters/arm64_psci.c', '../../adapters/arm64_address_space.c',
+          '../../adapters/generic/linear_physical_access.c', '../../adapters/arch/arm64/boot_mmu.c',
+          '../../adapters/arch/arm64/boot_gic.c', '../../adapters/arch/arm64/psci.c', '../../adapters/arch/arm64/address_space.c',
           '../../core/asid.c', '../../adapters/arch/arm64/bringup_vm.c', diagnostic_uart),
     name_suffix: 'elf',
     pie: false,
@@ -27,7 +27,7 @@ diagnostic = executable(
 )
 objcopy = find_program('aarch64-none-elf-objcopy')
 boot_mmu_test = executable(
-    'boot_mmu_test', files('../../adapters/arm64_boot_mmu.c', '../../tests/host/boot_mmu_test.c'),
+    'boot_mmu_test', files('../../adapters/arch/arm64/boot_mmu.c', '../../tests/host/boot_mmu_test.c'),
     native: true, c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Werror', '-DNEVA_HOST_TEST', '-UNDEBUG'],
     include_directories: include_directories('../../ports'), install: false,
 )

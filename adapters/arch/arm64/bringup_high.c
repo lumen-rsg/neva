@@ -6,7 +6,7 @@
 #include "thread.h"
 #include "pmm.h"
 #include "boot_pmm.h"
-#include "psci.h"
+#include "arch/arm64/psci.h"
 
 #include <stddef.h>
 #include <stdint.h>

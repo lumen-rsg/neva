@@ -64,8 +64,8 @@ silt_minimal = silt_ram or silt_sd
 if silt_sd and get_option('platform') != 'orangepi-5-ultra'
     error('silt-sd requires platform=orangepi-5-ultra')
 endif
-if silt_ram and get_option('silt_rootfs') == ''
-    error('silt-ram requires -Dsilt_rootfs=/absolute/path/to/silt-rootfs.img')
+if silt_ram and get_option('silt_rootfs') == '' and get_option('boot_bundle') == ''
+    error('silt-ram requires -Dsilt_rootfs=/absolute/path/to/silt-rootfs.img or -Dboot_bundle=/absolute/path/to/boot-bundle.bin')
 endif
 kernel_platform_c_args = ['-DNEVA_KERNEL_PROBE=' + (boot_profile == 'kernel-probe' ? '1' : '0')]
 usb_hid_test = get_option('usb_hid_test')
@@ -111,7 +111,7 @@ kernel_sources = files(
     'core/proc/construct.c',
     'core/kernel_probe.c',
     'core/boot_pmm.c',
-    'adapters/kernel_platform.c',
+    'adapters/platform/kernel_platform.c',
     'core/boot_bundle_format.c',
     'core/boot_bundle.c',
     'services/initd/src/manifest.c',
@@ -176,9 +176,10 @@ kernel_sources = files(
     'core/ipc_console.c',
     'core/ipc_buffer.c',
     'core/ipc_endpoint.c',
-    'adapters/arm64_pl011_uart.c',
-    'adapters/arm64_fault_access.c',
-    'adapters/arm64_fp_context.c',
+    'adapters/generic/uart_console.c',
+    'adapters/drivers/uart/pl011.c',
+    'adapters/arch/arm64/fault_access.c',
+    'adapters/arch/arm64/fp_context.c',
     'adapters/arch/arm64/cpu.c',
     'adapters/arch/arm64/irq_controller.c',
     'adapters/arch/arm64/mmio_decode.c',
@@ -186,7 +187,7 @@ kernel_sources = files(
     'adapters/arch/arm64/spinlock.c',
     'adapters/arch/arm64/trap_frame.c',
     'adapters/platform/device_discovery.c',
-    'adapters/platform/virtio_rng.c',
+    'adapters/drivers/virtio/virtio_rng.c',
     'core/sched/registry.c',
     'core/sched/wait.c',
     'core/sched/event.c',
@@ -199,15 +200,15 @@ kernel_sources = files(
     'core/memory.c',
     'core/system.c',
     'core/audit_metrics.c',
-    'adapters/arm64_gicv3.c',
-    'adapters/arm64_generic_timer.c',
-    'adapters/arm64_psci.c',
+    'adapters/arch/arm64/gicv3.c',
+    'adapters/arch/arm64/generic_timer.c',
+    'adapters/arch/arm64/psci.c',
     'core/pmm.c',
-    'adapters/linear_physical_access.c',
-    'adapters/arm64_kernel_address.c',
+    'adapters/generic/linear_physical_access.c',
+    'adapters/arch/arm64/kernel_address.c',
     'core/mmu.c',
     'core/asid.c',
-    'adapters/arm64_address_space.c',
+    'adapters/arch/arm64/address_space.c',
     'core/vm.c',
     'core/vm_quota.c',
     'core/vm_failure.c',
@@ -223,9 +224,9 @@ kernel_sources = files(
     'core/sys_vm.c',
     'core/user_access.c',
     'core/elf.c',
-    'adapters/virtio_mmio.c',
+    'adapters/drivers/virtio/virtio_mmio.c',
     'core/irq.c',
-    'adapters/platform/dtb.c',
+    'adapters/drivers/fdt/dtb.c',
     'core/stack_protector.c',
     'core/signal.c',
     'core/cpulocal.c',
@@ -238,15 +239,15 @@ kernel_sources = files(
 )
 
 if get_option('platform') == 'orangepi-5-ultra'
-    kernel_sources += files('adapters/early_dw_apb_uart.c', 'adapters/arm64_dw_apb_uart.c')
+    kernel_sources += files('adapters/drivers/uart/early_dw_apb.c', 'adapters/drivers/uart/dw_apb.c')
 endif
 if usb_probe or usb_service
-    kernel_sources += files('adapters/rk3588_usb_transport.c', 'core/usb_transport.c')
+    kernel_sources += files('adapters/platform/rk3588/usb_transport.c', 'core/usb_transport.c')
 endif
 if usb_probe
     kernel_sources += files('core/usb_probe.c', 'core/usb_descriptor.c')
 else
-    kernel_sources += files('adapters/usb_probe_stub.c')
+    kernel_sources += files('adapters/generic/usb_probe_stub.c')
 endif
 if usb_service
     kernel_sources += files('core/usb_service.c')
@@ -299,9 +300,11 @@ boot_bundle_fixture = custom_target(
     ] + usb_bundle_args,
     build_by_default: true,
 )
+external_boot_bundle = get_option('boot_bundle')
+boot_bundle_input = external_boot_bundle != '' ? files(external_boot_bundle) : boot_bundle_fixture
 boot_bundle_blob_header = custom_target(
     'item-b-boot-bundle-header',
-    input: boot_bundle_fixture,
+    input: boot_bundle_input,
     output: 'boot_bundle_blob.h',
     command: [python, files('tools/embed_blob.py'),
               '--symbol', 'neva_boot_bundle_blob', '@INPUT@', '@OUTPUT@'],

@@ -1,4 +1,5 @@
 #include "usb_service.h"
+#include "device_info.h"
 #include "usb_abi.h"
 #include "device_abi.h"
 #include "handle.h"
@@ -300,7 +301,7 @@ void usb_service_pump(void) {
 
 #ifndef NEVA_HOST_TEST
 static IConsole* g_usb_console;
-static PsciConduit g_conduit;
+static uint32_t g_reset_method;
 
 static _Noreturn void usb_worker(void) {
     for (;;) {
@@ -308,14 +309,14 @@ static _Noreturn void usb_worker(void) {
         const IConsoleVTable* console = (const IConsoleVTable*)g_usb_console->base.vtable;
         char c = console->getc(g_usb_console);
         if (c == 'h') {
-            if (usb_service_idle() && g_conduit != PSCI_CONDUIT_NONE)
+            if (usb_service_idle() && g_reset_method != 0U)
                 LOG_INFO0("KERNEL_PROBE_RESET_READY\n");
             LOG_INFO0("KERNEL_PROBE_ALIVE\n");
         } else if (c == 'r' && usb_service_idle()) {
             // This profile has no storage or filesystem services. Never enable
             // this UART reset path in the Silt SD profile without shutdown/flush.
             LOG_INFO0("KERNEL_PROBE_RESETTING\n");
-            (void)psci_system_reset(g_conduit);
+            (void)platform_system_reset(g_reset_method);
         }
         // SVC saves this EL1 thread's continuation before blocking, just as
         // for EL0. WFE alone consumes our own lock-release SEV and busy-loops.
@@ -323,9 +324,9 @@ static _Noreturn void usb_worker(void) {
     }
 }
 
-void usb_service_start_worker(IConsole* console, PsciConduit conduit) {
+void usb_service_start_worker(IConsole* console, uint32_t reset_method) {
     g_usb_console = console;
-    g_conduit = conduit;
+    g_reset_method = reset_method;
     NevaThread* thread = kmalloc(sizeof(*thread));
     uint8_t* stack = kmalloc(16384);
     if (!thread || !stack) panic_now("usb-worker-allocation");

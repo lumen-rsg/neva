@@ -38,7 +38,8 @@ ARCH_PATTERNS = [
         ),
         "arch-specific register/symbol",
     ),
-    (re.compile(r'#\s*include\s*"arm64_fault\.h"'), "arch-specific header"),
+    (re.compile(r'#\s*include\s*"(?:.*/)?(?:arm64_fault|fault)\.h"'), "arch-specific header"),
+    (re.compile(r'#\s*include\s*"arch/arm64/.*\.h"'), "arch-specific header"),
 ]
 
 PLATFORM_PATTERNS = [
@@ -47,12 +48,13 @@ PLATFORM_PATTERNS = [
             r"\b(?:virtio\w*|rk3588\w*|pl011\w*|dw_apb\w*|qemu\w*|"
             r"DtbInfo|dtb_parse\w*|gic_init\w*|gic_acknowledge|"
             r"gic_end_of_interrupt|gic_enable_spi\w*|gic_disable_spi|"
-            r"gic_unmask_spi|gic_send_reschedule|GICv3)\b",
+            r"gic_unmask_spi|gic_send_reschedule|GICv3|"
+            r"PsciConduit|psci_cpu_on|psci_system_reset|PSCI_CONDUIT_\w*)\b",
             re.IGNORECASE,
         ),
         "platform/bus-specific symbol",
     ),
-    (re.compile(r'#\s*include\s*"(?:dtb|gic)\.h"'), "platform/bus-specific header"),
+    (re.compile(r'#\s*include\s*"(?:.*/)?(?:dtb|gic|psci)\.h"'), "platform/bus-specific header"),
     (re.compile(r"\bNEVA_BOARD_\w*"), "board macro"),
 ]
 
@@ -177,8 +179,10 @@ def main() -> int:
         else:
             errors.extend(violations)
 
-    for port_header in sorted((root / "ports").glob("*.h")):
+    for port_header in sorted((root / "ports").rglob("*.h")):
         rel_path = port_header.relative_to(root).as_posix()
+        if rel_path.startswith("ports/tcc/"):
+            continue
         stripped = strip_comments_preserve_lines(
             port_header.read_text(encoding="utf-8", errors="replace")
         )

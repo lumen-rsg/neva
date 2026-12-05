@@ -1,12 +1,6 @@
 #pragma once
 #include <stdint.h>
-
-#define KERNEL_DIRECT_BASE 0xffff000000000000UL
-#define KERNEL_IMAGE_BASE 0xffff800000000000UL
-#define KERNEL_MMIO_BASE 0xffff900000000000UL
-#define KERNEL_DIRECT_LIMIT (1UL << 47)
-#define CPU_BOOT_STACK_BYTES 0x10000UL
-#define CPU_BOOT_STACK_STRIDE 0x11000UL
+#include "arch/kernel_address.h"
 
 // Existing kernel-owned MMIO mappings only, never a DMA bus-address conversion.
 void* mmio_to_kernel(uintptr_t physical);

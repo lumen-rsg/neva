@@ -5,10 +5,10 @@
 // virtqueue management shared by all virtio device drivers.
 //
 
-#include "virtio_mmio.h"
+#include "drivers/virtio/virtio_mmio.h"
 #include "debug.h"
 #include "pmm.h"
-#include "gic.h"
+#include "irq_controller.h"
 #include "irq.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -403,7 +403,7 @@ int virtio_register_irq(VirtioTransport* vt, uint32_t spi_base,
                          void (*handler)(uint32_t intid, void* ctx), void* ctx) {
     uint32_t spi_id = spi_base + vt->transport_idx;
     if (irq_register(spi_id, handler, ctx) < 0) return -1;
-    gic_enable_spi(spi_id, 0xA0);
+    irq_controller_enable_line(spi_id, 0xA0, 0);
     return 0;
 }
 

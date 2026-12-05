@@ -152,7 +152,7 @@ void kmain(uintptr_t boot_arg) {
 
     if (NEVA_KERNEL_PROBE) {
         LOG_INFO0("KERNEL_PROBE: production MMU/PMM/IRQ/timer ready; no user services\n");
-        kernel_probe_prepare(g_console, (PsciConduit)info.reset_method);
+        kernel_probe_prepare(g_console, info.reset_method);
         boot_finish_smp_and_schedule(&info);
     }
 

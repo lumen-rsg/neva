@@ -14,11 +14,19 @@ void early_console_init(void) {
     // U-Boot owns the clock, pinmux and baud-rate setup for this milestone.
 }
 
+static inline void early_io_barrier(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
 int early_console_putc(char value) {
     for (unsigned int i = 0; i < 1000000U; i++) {
         if (UART_LSR & UART_TX_EMPTY) {
             UART_RBR_THR = (uint8_t)value;
-            __asm__ volatile("dsb sy" ::: "memory");
+            early_io_barrier();
             return 0;
         }
     }

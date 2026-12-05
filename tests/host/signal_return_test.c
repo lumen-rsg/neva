@@ -1,5 +1,5 @@
 #include "signal_runtime.h"
-#include "../../adapters/arm64_fault.h"
+#include "../../adapters/arch/arm64/fault.h"
 
 #include <setjmp.h>
 #include <stdint.h>

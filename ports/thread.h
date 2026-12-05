@@ -6,6 +6,7 @@
 #include "job_control.h"
 #include "signal.h"
 #include "shm.h"
+#include "arch/trap_frame.h"
 #include <stdint.h>
 
 // Thread lifecycle states
@@ -29,14 +30,7 @@ typedef enum {
     THREAD_PRIORITY_COUNT      // Number of priority levels
 } ThreadPriority;
 
-// This exactly matches our ARM64 Assembly stack layout.
-typedef struct {
-    uint64_t x[30];    // x0-x29 (240 bytes)
-    uint64_t lr;       // x30    (8 bytes)
-    uint64_t sp_el0;   // User Stack Pointer (8 bytes)
-    uint64_t elr_el1;  // Program Counter (8 bytes)
-    uint64_t spsr_el1; // CPU State (8 bytes)
-} TrapFrame; // Total: 272 bytes (Perfectly aligned to 16 bytes!)
+// TrapFrame is defined by ports/arch/trap_frame.h.
 
 // Per-thread signal state
 typedef struct {

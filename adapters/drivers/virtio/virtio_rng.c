@@ -1,4 +1,5 @@
 #include "hw_rng.h"
+#include "arch_cpu.h"
 #include "dtb.h"
 #include "kernel_address.h"
 #include "kernel_platform.h"
@@ -117,15 +118,15 @@ static size_t vrng_read_locked(uint8_t* dst, uint32_t req_len) {
     desc[0].next = 0;
 
     avail->ring[g_vrng_avail_idx % g_vrng_queue_num] = 0;
-    __asm__ volatile("dmb ish" ::: "memory");
+    arch_memory_barrier_system();
     g_vrng_avail_idx++;
     avail->idx = g_vrng_avail_idx;
-    __asm__ volatile("dsb sy" ::: "memory");
+    arch_memory_barrier_system();
 
     vrng_write32(g_vrng_mmio_phys, VRNG_MMIO_QUEUE_NOTIFY, 0);
 
     for (int i = 0; i < 2000000; i++) {
-        __asm__ volatile("dmb ish" ::: "memory");
+        arch_memory_barrier_system();
         if (used->idx != g_vrng_used_idx) {
             uint32_t u_len = used->ring[g_vrng_used_idx % g_vrng_queue_num].len;
             g_vrng_used_idx++;

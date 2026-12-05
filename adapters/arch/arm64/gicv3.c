@@ -7,7 +7,7 @@
 // Supports per-CPU redistributor initialization for SMP.
 //
 
-#include "gic.h"
+#include "arch/arm64/gic.h"
 #include "cpulocal.h"
 #include "dtb.h"
 #include "spinlock.h"
