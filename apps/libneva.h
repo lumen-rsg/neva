@@ -7,6 +7,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "arch/primitives.h"
 #include "neva_abi.h"
 #include "named.h"
 #include "pager.h"
