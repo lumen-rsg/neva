@@ -714,6 +714,7 @@ def main():
     ensure_dir('root')
     ensure_dir('var/lib/shell')
     ensure_dir('var/lib/vfs-client')
+    ensure_dir('var/lib/wayland')
 
     print("Pre-seeded /etc/passwd, /etc/shadow, /etc/group")
     print("Created /home, /root directories")

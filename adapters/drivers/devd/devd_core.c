@@ -1,4 +1,6 @@
 #include "devd_core.h"
+#include "display_service.h"
+#include "input_service.h"
 
 #ifdef NEVA_HOST_TEST
 #include <string.h>
@@ -16,6 +18,16 @@
      | (1U << (BLOCK_VOLUME_RPC_FLUSH - 1U)) \
      | (1U << (BLOCK_VOLUME_RPC_DISCARD - 1U)) \
      | (1U << (BLOCK_VOLUME_RPC_QUEUE_STATS - 1U)))
+
+#define DISPLAY_METHODS_MASK \
+    ((1U << (DISPLAY_DRIVER_RPC_QUERY - 1U)) \
+     | (1U << (DISPLAY_DRIVER_RPC_OPEN_FB - 1U)) \
+     | (1U << (DISPLAY_DRIVER_RPC_FLUSH - 1U)))
+
+#define INPUT_METHODS_MASK \
+    ((1U << (INPUT_DRIVER_RPC_QUERY - 1U)) \
+     | (1U << (INPUT_DRIVER_RPC_DUP_EVENT - 1U)) \
+     | (1U << (INPUT_DRIVER_RPC_READ_EVENTS - 1U)))
 
 static const NevaDriverMatchRule g_hw_rules[] = {
     {
@@ -38,6 +50,26 @@ static const NevaDriverMatchRule g_hw_rules[] = {
         .method_rights = BLOCK_METHODS_MASK,
         .driver_artifact = "drv-virtio-blk",
         .name_prefix = "blk",
+    },
+    {
+        .vendor_id = NEVA_MATCH_ANY_VENDOR,
+        .hardware_id = NEVA_HW_ID_VIRTIO_GPU,
+        .device_class = NEVA_DEVICE_DISPLAY,
+        .interface_id = NEVA_DISPLAY_DRIVER_INTERFACE_ID,
+        .capabilities = NEVA_DISPLAY_CAP_FRAMEBUFFER,
+        .method_rights = DISPLAY_METHODS_MASK,
+        .driver_artifact = "drv-virtio-gpu",
+        .name_prefix = "disp",
+    },
+    {
+        .vendor_id = NEVA_MATCH_ANY_VENDOR,
+        .hardware_id = NEVA_HW_ID_VIRTIO_INPUT,
+        .device_class = NEVA_DEVICE_INPUT,
+        .interface_id = NEVA_INPUT_DRIVER_INTERFACE_ID,
+        .capabilities = NEVA_INPUT_CAPS_MASK,
+        .method_rights = INPUT_METHODS_MASK,
+        .driver_artifact = "drv-virtio-input",
+        .name_prefix = "input",
     },
 };
 

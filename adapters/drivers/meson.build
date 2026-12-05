@@ -114,6 +114,48 @@ ram_blk_elf = custom_target(
     build_by_default: true,
 )
 
+virtio_gpu_object = custom_target(
+    'drv-virtio-gpu-object',
+    input: 'display/virtio_gpu/virtio_gpu.c',
+    output: 'drv_virtio_gpu.o',
+    depfile: 'drv_virtio_gpu.o.d',
+    command: [
+        cross_cc,
+    ] + driver_c_args + [
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+        '-c', '@INPUT@', '-o', '@OUTPUT@',
+    ],
+)
+
+virtio_gpu_elf = custom_target(
+    'drv-virtio-gpu',
+    input: [crt0_object, virtio_gpu_object, libneva_runtime],
+    output: 'drv-virtio-gpu.elf',
+    command: [cross_ld] + app_link_args + ['@INPUT@', '-o', '@OUTPUT@'],
+    build_by_default: true,
+)
+
+virtio_input_object = custom_target(
+    'drv-virtio-input-object',
+    input: 'input/virtio_input/virtio_input.c',
+    output: 'drv_virtio_input.o',
+    depfile: 'drv_virtio_input.o.d',
+    command: [
+        cross_cc,
+    ] + driver_c_args + [
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+        '-c', '@INPUT@', '-o', '@OUTPUT@',
+    ],
+)
+
+virtio_input_elf = custom_target(
+    'drv-virtio-input',
+    input: [crt0_object, virtio_input_object, libneva_runtime],
+    output: 'drv-virtio-input.elf',
+    command: [cross_ld] + app_link_args + ['@INPUT@', '-o', '@OUTPUT@'],
+    build_by_default: true,
+)
+
 neva_driver_targets = {
     'devd': custom_target(
         'devd',
@@ -154,4 +196,6 @@ neva_driver_targets = {
     'virtio-net': virtio_net_elf,
     'virtio-blk': virtio_blk_elf,
     'ram-blk': ram_blk_elf,
+    'virtio-gpu': virtio_gpu_elf,
+    'virtio-input': virtio_input_elf,
 }
