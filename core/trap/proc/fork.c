@@ -4,6 +4,7 @@
 #include "process_image.h"
 #include "service_runtime.h"
 #include "signal_runtime.h"
+#include "tls_context.h"
 
 extern void* kmalloc(size_t size);
 extern void kfree(void* ptr);
@@ -64,6 +65,8 @@ void trap_sys_fork(TrapFrame* frame) {
     // Snapshot it at the fork point before cloning child state.
     fp_context_save(&parent->fp_state);
     child->fp_state = parent->fp_state;
+    tls_context_save(&parent->tls_base);
+    child->tls_base = parent->tls_base;
 
     // Initialize child thread struct
     object_init(&child->base, NULL);

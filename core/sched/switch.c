@@ -4,6 +4,7 @@
 #include "debug.h"
 #include "ipc_buffer.h"
 #include "mmu.h"
+#include "tls_context.h"
 
 extern void scheduler_idle(void);
 [[noreturn]] extern void scheduler_enter_idle_stack(uint64_t sp);
@@ -49,6 +50,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         }
 
         fp_context_save(&previous->fp_state);
+        tls_context_save(&previous->tls_base);
     }
 
     // Find the highest-priority alive thread (round-robin)
@@ -69,6 +71,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         uint64_t idle_sp = cl->idle_sp;
         cl->current_thread = NULL;
         switch_ttbr0(NULL);
+        tls_context_restore(0);
         spinlock_release(&g_sched_lock);
         ipc_rendezvous_release();
         sched_finish_pager_wait_cancel(pager_waiter);
@@ -85,6 +88,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     switch_ttbr0(cl->current_thread->address_space);
 
     fp_context_restore(&cl->current_thread->fp_state);
+    tls_context_restore(cl->current_thread->tls_base);
 
     spinlock_release(&g_sched_lock);
     ipc_rendezvous_release();
@@ -126,10 +130,12 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         cl->current_thread->running_cpu = cl->cpu_id;
         switch_ttbr0(cl->current_thread->address_space);
         fp_context_restore(&cl->current_thread->fp_state);
+    tls_context_restore(cl->current_thread->tls_base);
         target_sp = cl->current_thread->kernel_sp;
     } else {
         cl->current_thread = NULL;
         switch_ttbr0(NULL);
+        tls_context_restore(0);
     }
     spinlock_release(&g_sched_lock);
     ipc_rendezvous_release();
@@ -174,6 +180,7 @@ void scheduler_start(void) {
         // Switch TTBR0 if the first thread has its own address space
         switch_ttbr0(cl->current_thread->address_space);
         fp_context_restore(&cl->current_thread->fp_state);
+    tls_context_restore(cl->current_thread->tls_base);
 
         spinlock_release(&g_sched_lock);
         // NOTE: do NOT restore IRQs here. Keep DAIF.I set so the timer
@@ -218,6 +225,7 @@ void scheduler_idle(void) {
 
                 switch_ttbr0(cl->current_thread->address_space);
                 fp_context_restore(&cl->current_thread->fp_state);
+    tls_context_restore(cl->current_thread->tls_base);
                 uint64_t target_sp = cl->current_thread->kernel_sp;
                 spinlock_release(&g_sched_lock);
 

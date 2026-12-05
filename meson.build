@@ -180,6 +180,7 @@ kernel_sources = files(
     'adapters/drivers/uart/pl011.c',
     'adapters/arch/arm64/fault_access.c',
     'adapters/arch/arm64/fp_context.c',
+    'adapters/arch/arm64/tls_context.c',
     'adapters/arch/arm64/cpu.c',
     'adapters/arch/arm64/irq_controller.c',
     'adapters/arch/arm64/mmio_decode.c',

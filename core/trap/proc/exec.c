@@ -12,6 +12,7 @@
 #include "shm.h"
 #include "signal.h"
 #include "signal_runtime.h"
+#include "tls_context.h"
 #include "user_access.h"
 #include "vm_object.h"
 
@@ -209,6 +210,8 @@ static void exec_reset_thread_state(NevaThread* current) {
     uint8_t* fp_state = (uint8_t*)&current->fp_state;
     for (size_t i = 0; i < sizeof(NevaFpState); i++) fp_state[i] = 0;
     fp_context_restore(&current->fp_state);
+    current->tls_base = 0;
+    tls_context_restore(0);
 }
 
 void trap_sys_exec(TrapFrame* frame, uint64_t syscall_nr) {

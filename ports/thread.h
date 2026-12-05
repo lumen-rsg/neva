@@ -167,6 +167,9 @@ typedef struct NevaThread {
     // Eagerly switched FP/Advanced SIMD registers plus FPCR and FPSR.
     NevaFpState fp_state;
 
+    // Per-thread TLS base (TPIDR_EL0 on AArch64).
+    uint64_t tls_base;
+
     // Shared memory mapping tracking
     ShmMapping shm_mappings[SHM_MAX_MAPPINGS]; // Active SHM mappings
 
