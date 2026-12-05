@@ -23,7 +23,49 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame) {
 
     case SYS_GETPID: {
         NevaThread* current = scheduler_current_thread();
-        frame->x[0] = current->id;
+        frame->x[0] = current ? current->tgid : 0;
+        break;
+    }
+
+    case SYS_GETTID: {
+        NevaThread* current = scheduler_current_thread();
+        frame->x[0] = current ? current->id : 0;
+        break;
+    }
+
+    case SYS_THREAD_CREATE:
+        trap_sys_thread_create(frame);
+        break;
+
+    case SYS_SET_TID_ADDRESS:
+        trap_sys_set_tid_address(frame);
+        break;
+
+    case SYS_THREAD_EXIT:
+        trap_sys_thread_exit(frame);
+        break;
+
+    case SYS_FUTEX: {
+        NevaThread* current = scheduler_current_thread();
+        uintptr_t uaddr = (uintptr_t)frame->x[0];
+        uint32_t op = (uint32_t)frame->x[1];
+        uint32_t cmd = op & NEVA_FUTEX_CMD_MASK;
+        uint32_t val = (uint32_t)frame->x[2];
+        if (cmd == NEVA_FUTEX_WAIT) {
+            int blocked = 0;
+            NevaStatus st = scheduler_futex_wait(
+                current, uaddr, op, val, frame->x[3], frame, &blocked);
+            if (blocked) return trap_syscall_switch(scheduler_switch((uint64_t)frame));
+            frame->x[0] = (uint64_t)(int64_t)st;
+        } else if (cmd == NEVA_FUTEX_WAKE) {
+            frame->x[0] = (uint64_t)scheduler_futex_wake(current, uaddr, op, val);
+        } else if (cmd == NEVA_FUTEX_REQUEUE) {
+            frame->x[0] = (uint64_t)scheduler_futex_requeue(
+                current, uaddr, op, val, (uint32_t)frame->x[3],
+                (uintptr_t)frame->x[4]);
+        } else {
+            frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+        }
         break;
     }
 

@@ -44,8 +44,30 @@ static inline void __attribute__((noreturn)) sys_exit(int code) {
     neva_arch_syscall1_noreturn(SYS_EXIT, (uint64_t)(int64_t)code);
 }
 
+static inline void __attribute__((noreturn)) sys_thread_exit(
+    int code, uintptr_t unmap_base, size_t unmap_size) {
+    neva_arch_syscall3(
+        SYS_THREAD_EXIT, (uint64_t)(int64_t)code,
+        (uint64_t)unmap_base, (uint64_t)unmap_size);
+    for (;;) {}
+}
+
 static inline uint32_t sys_getpid(void) {
     return (uint32_t)neva_arch_syscall0(SYS_GETPID);
+}
+
+static inline uint32_t sys_gettid(void) {
+    return (uint32_t)neva_arch_syscall0(SYS_GETTID);
+}
+
+static inline int64_t sys_thread_create(const NevaThreadCreateV1* req) {
+    return (int64_t)neva_arch_syscall1(
+        SYS_THREAD_CREATE, (uint64_t)(uintptr_t)req);
+}
+
+static inline uint32_t sys_set_tid_address(uintptr_t clear_tid_va) {
+    return (uint32_t)neva_arch_syscall1(
+        SYS_SET_TID_ADDRESS, (uint64_t)clear_tid_va);
 }
 
 // Sleep for the specified duration in milliseconds.

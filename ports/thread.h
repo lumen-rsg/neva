@@ -21,7 +21,7 @@ typedef enum {
 } ThreadState;
 
 #define THREAD_CPU_NONE UINT32_MAX
-#define NEVA_MAX_THREADS 48
+#define NEVA_MAX_THREADS 96
 
 // Thread priority levels
 typedef enum {
@@ -77,6 +77,7 @@ typedef enum {
     BLOCK_REASON_CHILD,
     BLOCK_REASON_PAGER,
     BLOCK_REASON_SIGNAL,
+    BLOCK_REASON_FUTEX,
 } BlockReason;
 
 struct NevaThread;
@@ -97,6 +98,8 @@ typedef struct {
     uint32_t child_selector_type;
     uint32_t child_selector_generation;
     uint64_t child_selector_id;
+    void* futex_key_space;
+    uintptr_t futex_key_addr;
 } SchedulerWaitRecord;
 
 typedef struct {
@@ -219,12 +222,28 @@ typedef struct NevaThread {
     neva_handle_t intrinsic_process_handle;
     neva_handle_t service_borrowed_handles[NEVA_SERVICE_TRANSFER_MAX];
     neva_handle_t service_durable_handles[NEVA_SERVICE_TRANSFER_MAX];
+
+    // Thread-group sharing (POSIX threads). Standalone/leader threads have
+    // thread_group_leader == NULL and tgid == id.
+    struct NevaThread* thread_group_leader;
+    uint32_t tgid;
+    uint32_t tg_live_threads;
+    uint32_t tg_unreaped_siblings;
+    uint8_t  tg_exiting;
+    uint8_t  tg_leader_exited_early;
+    uintptr_t clear_tid_va;
 } NevaThread;
+
+static inline NevaThread* thread_process_leader(NevaThread* thread) {
+    return (thread && thread->thread_group_leader)
+        ? thread->thread_group_leader : thread;
+}
 
 // Scheduler Contract
 // Publishes a constructed thread, or returns -1 without taking ownership.
 int scheduler_add_thread(NevaThread* thread);
 int scheduler_add_thread_mode(NevaThread* thread, int start_suspended);
+int scheduler_add_group_thread(NevaThread* leader, NevaThread* sibling);
 // Reserve publication capacity before an all-or-nothing spawn commit. A
 // successful reservation must be consumed or cancelled exactly once.
 int scheduler_reserve_thread(void);
@@ -233,6 +252,7 @@ void scheduler_cancel_thread_reservation(void);
 uint64_t scheduler_switch(uint64_t current_sp);
 [[noreturn]] void scheduler_start(void);
 [[noreturn]] void scheduler_kill_current(int exit_code);
+[[noreturn]] void scheduler_exit_current_thread(int exit_code);
 NevaThread* scheduler_current_thread(void);
 uint32_t scheduler_alloc_pid(void);
 int scheduler_thread_count(void);
@@ -283,6 +303,18 @@ NevaStatus scheduler_wait_child_capability(
     uint32_t selector_generation, uint32_t options, uint64_t deadline_ns,
     TrapFrame* frame, int* blocked_out);
 void scheduler_sleep_current(NevaThread* thread, uint64_t milliseconds);
+
+NevaStatus scheduler_futex_wait(NevaThread* thread, uintptr_t uaddr, uint32_t op,
+                                uint32_t expected, uint64_t deadline_ns,
+                                TrapFrame* frame, int* blocked_out);
+int64_t scheduler_futex_wake(NevaThread* thread, uintptr_t uaddr, uint32_t op,
+                             uint32_t max_wake);
+int64_t scheduler_futex_requeue(NevaThread* thread, uintptr_t uaddr,
+                                uint32_t op, uint32_t max_wake,
+                                uint32_t max_requeue, uintptr_t uaddr2);
+void scheduler_futex_wake_private(AddressSpace* as, uintptr_t uaddr,
+                                  uint32_t max_wake);
+void scheduler_futex_clear_and_wake(NevaThread* thread, uintptr_t uaddr);
 
 // Per-CPU timer tick — check system-wide monotonic sleep deadlines.
 void scheduler_tick(void);

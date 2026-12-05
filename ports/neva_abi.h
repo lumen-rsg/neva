@@ -103,6 +103,33 @@ typedef enum {
 #define SYS_SIGNAL_SUSPEND        70
 #define SYS_SIGNAL_UNWIND         71
 #define SYS_BYTE_STREAM_CREATE    72
+#define SYS_GETTID                73
+#define SYS_THREAD_CREATE         74
+#define SYS_SET_TID_ADDRESS       75
+#define SYS_THREAD_EXIT           76
+#define SYS_FUTEX                 77
+
+#define NEVA_THREAD_CREATE_MAGIC   0x4E544852U // "NTHR"
+#define NEVA_THREAD_CREATE_VERSION 1U
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    uint32_t flags;
+    uint64_t entry;
+    uint64_t stack;
+    uint64_t arg;
+    uint64_t tls_base;
+    uint64_t parent_tid_va;
+    uint64_t clear_tid_va;
+} NevaThreadCreateV1;
+
+#define NEVA_FUTEX_WAIT           0U
+#define NEVA_FUTEX_WAKE           1U
+#define NEVA_FUTEX_REQUEUE        3U
+#define NEVA_FUTEX_CMD_MASK       0x7FU
+#define NEVA_FUTEX_PRIVATE        128U
 
 #define NEVA_FORK_START_SUSPENDED (1U << 0)
 #define NEVA_FORK_FLAGS_MASK      NEVA_FORK_START_SUSPENDED

@@ -216,7 +216,9 @@ static void exec_reset_thread_state(NevaThread* current) {
 
 void trap_sys_exec(TrapFrame* frame, uint64_t syscall_nr) {
     NevaThread* current = scheduler_current_thread();
-    if (!current || !current->address_space) {
+    if (!current || !current->address_space
+        || current->thread_group_leader != NULL
+        || current->tg_live_threads > 1U) {
         frame->x[0] = (uint64_t)-1;
         return;
     }

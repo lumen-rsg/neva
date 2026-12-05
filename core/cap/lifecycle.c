@@ -58,6 +58,7 @@ static void finish_close_batch(NevaThread* t, HandleCloseBatch* batch) {
 }
 
 int process_handle_release(NevaThread* t, neva_handle_t handle) {
+    t = cap_owner(t);
     uint64_t irq_state = cap_lock();
     HandleEntry* entry = cap_entry_locked(t, handle);
     if (!entry) {
@@ -86,6 +87,8 @@ int process_handle_release(NevaThread* t, neva_handle_t handle) {
 }
 
 int process_handle_clone_all(NevaThread* destination, const NevaThread* source) {
+    if (source && source->thread_group_leader) source = source->thread_group_leader;
+    destination = cap_owner(destination);
     uint64_t irq_state = cap_lock();
     if (!destination || !destination->handles || !source || !source->handles
         || destination->handle_count != 1) {
@@ -128,6 +131,7 @@ int process_handle_clone_all(NevaThread* destination, const NevaThread* source) 
 }
 
 void process_handle_close_on_exec(NevaThread* t) {
+    t = cap_owner(t);
     if (!t) return;
 
     HandleCloseBatch batch = { 0 };
@@ -139,6 +143,7 @@ void process_handle_close_on_exec(NevaThread* t) {
 
 #ifndef NEVA_HOST_TEST
 AddressSpace* process_handle_exec_commit(NevaThread* t, AddressSpace* new_as) {
+    t = cap_owner(t);
     if (!t || !new_as) return NULL;
 
     HandleCloseBatch batch = { 0 };
@@ -159,7 +164,7 @@ AddressSpace* process_handle_exec_commit(NevaThread* t, AddressSpace* new_as) {
 #endif
 
 void process_handle_release_all(NevaThread* t) {
-    if (!t) return;
+    if (!t || t->thread_group_leader != NULL) return;
     NevaObject* destroy[PROCESS_MAX_HANDLES - 1] = { 0 };
     uint32_t destroy_count = 0;
     uint32_t domain_accounted_count = 0;

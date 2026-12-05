@@ -3,6 +3,7 @@
 #include "cpulocal.h"
 #include "debug.h"
 #include "ipc_buffer.h"
+#include "irq_controller.h"
 #include "mmu.h"
 #include "tls_context.h"
 
@@ -100,12 +101,13 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     return cl->current_thread->kernel_sp;
 }
 
-[[noreturn]] void scheduler_kill_current(int exit_code) {
+[[noreturn]] static void scheduler_exit_common(int exit_code, int whole_group) {
     (void)ipc_rendezvous_lock();
     (void)spinlock_acquire_irqsave(&g_sched_lock);
     CpuLocal* cl = cpulocal_get();
     NevaThread* dead = cl->current_thread;
-    PagerRequestWaiter* pager_waiter = NULL;
+    PagerRequestWaiter* pager_waiters[SCHED_MAX_THREADS] = { 0 };
+    uint32_t waiter_count = 0;
     int start = 0;
     if (dead) {
         dead->exit_code = exit_code;
@@ -115,7 +117,56 @@ uint64_t scheduler_switch(uint64_t current_sp) {
                 break;
             }
         }
-        pager_waiter = sched_stop_thread_locked(dead, exit_code);
+        if (whole_group) {
+            NevaThread* leader = thread_process_leader(dead);
+            leader->tg_exiting = 1;
+            for (int i = 0; i < g_sched_thread_count; i++) {
+                NevaThread* member = g_sched_threads[i];
+                if (!member || member == dead || member->tgid != leader->id
+                    || member->state >= THREAD_DYING) {
+                    continue;
+                }
+                uint32_t owner_cpu = sched_thread_owner_cpu_locked(member);
+                if (member->state == THREAD_RUNNING && owner_cpu != THREAD_CPU_NONE) {
+                    member->state = THREAD_DYING;
+                    member->exit_code = exit_code;
+                    member->running_cpu = owner_cpu;
+                } else {
+                    PagerRequestWaiter* pw = sched_stop_thread_locked(member, exit_code);
+                    if (pw && waiter_count < SCHED_MAX_THREADS) {
+                        pager_waiters[waiter_count++] = pw;
+                    }
+                }
+            }
+            if (dead->thread_group_leader != NULL && leader->state < THREAD_DYING) {
+                uint32_t owner_cpu = sched_thread_owner_cpu_locked(leader);
+                if (leader->state == THREAD_RUNNING && owner_cpu != THREAD_CPU_NONE) {
+                    leader->state = THREAD_DYING;
+                    leader->exit_code = exit_code;
+                    leader->running_cpu = owner_cpu;
+                } else if (leader->state < THREAD_ZOMBIE) {
+                    PagerRequestWaiter* pw = sched_stop_thread_locked(leader, exit_code);
+                    if (pw && waiter_count < SCHED_MAX_THREADS) {
+                        pager_waiters[waiter_count++] = pw;
+                    }
+                }
+            }
+            PagerRequestWaiter* self_pw = sched_stop_thread_locked(dead, exit_code);
+            if (self_pw && waiter_count < SCHED_MAX_THREADS) {
+                pager_waiters[waiter_count++] = self_pw;
+            }
+        } else if (dead->thread_group_leader == NULL && dead->tg_live_threads > 1U) {
+            // Leader exiting early via SYS_THREAD_EXIT while siblings remain alive.
+            dead->tg_live_threads--;
+            dead->tg_leader_exited_early = 1;
+            dead->state = THREAD_ZOMBIE;
+            dead->running_cpu = THREAD_CPU_NONE;
+        } else {
+            PagerRequestWaiter* self_pw = sched_stop_thread_locked(dead, exit_code);
+            if (self_pw && waiter_count < SCHED_MAX_THREADS) {
+                pager_waiters[waiter_count++] = self_pw;
+            }
+        }
         // The reaper must not release this stack until the CPU has resumed on
         // a different thread or its durable idle stack.
         cl->retired_thread = dead;
@@ -130,7 +181,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         cl->current_thread->running_cpu = cl->cpu_id;
         switch_ttbr0(cl->current_thread->address_space);
         fp_context_restore(&cl->current_thread->fp_state);
-    tls_context_restore(cl->current_thread->tls_base);
+        tls_context_restore(cl->current_thread->tls_base);
         target_sp = cl->current_thread->kernel_sp;
     } else {
         cl->current_thread = NULL;
@@ -139,7 +190,10 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     }
     spinlock_release(&g_sched_lock);
     ipc_rendezvous_release();
-    sched_finish_pager_wait_cancel(pager_waiter);
+    for (uint32_t i = 0; i < waiter_count; i++) {
+        sched_finish_pager_wait_cancel(pager_waiters[i]);
+    }
+    if (whole_group) irq_controller_send_reschedule();
     // Keep IRQs masked across both stack handoff paths. eret restores the
     // selected thread's PSTATE; the idle trampoline unmasks after switching
     // to the durable per-CPU stack.
@@ -148,6 +202,14 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         restore_context_and_eret(target_sp);
     }
     scheduler_enter_idle_stack(idle_sp);
+}
+
+[[noreturn]] void scheduler_kill_current(int exit_code) {
+    scheduler_exit_common(exit_code, 1);
+}
+
+[[noreturn]] void scheduler_exit_current_thread(int exit_code) {
+    scheduler_exit_common(exit_code, 0);
 }
 
 void scheduler_start(void) {

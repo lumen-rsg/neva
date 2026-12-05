@@ -118,6 +118,7 @@ NevaStatus process_handle_commit_spawn(
     NevaObject* domain_object, const SpawnHandleTransfer* transfers,
     uint16_t transfer_count, neva_handle_t* child_handles,
     neva_handle_t* caller_process_handle) {
+    source = cap_owner(source);
     if (!source || !destination || !destination->handles || !process_object
         || !domain_object || !child_handles || !caller_process_handle
         || transfer_count > NEVA_SPAWN_MAX_HANDLES
@@ -195,6 +196,7 @@ NevaStatus process_handle_commit_fork(
     NevaThread* parent, NevaThread* child, neva_handle_t child_intrinsic_handle,
     NevaObject* expected_parent_process, NevaObject* child_process,
     neva_handle_t* parent_process_handle) {
+    parent = cap_owner(parent);
     if (!parent || !child || !expected_parent_process || !child_process
         || !parent_process_handle) {
         return NEVA_STATUS_INVALID_ARGUMENT;

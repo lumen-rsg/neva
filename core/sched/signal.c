@@ -25,11 +25,13 @@ void sched_notify_sigchld_locked(NevaThread* child) {
 
 int sched_deliverable_signal_locked(const NevaThread* thread) {
     if (!thread || thread->signals.in_signal) return 0;
+    const NevaThread* leader = thread->thread_group_leader
+        ? thread->thread_group_leader : thread;
     uint32_t pending = thread->signals.pending & ~thread->signals.blocked;
     for (int signal_number = 1; signal_number < NSIG; signal_number++) {
         if ((pending & (1U << signal_number)) != 0
-            && thread->signals.handlers[signal_number] != SIG_IGN) {
-            if (thread->signals.handlers[signal_number] == SIG_DFL
+            && leader->signals.handlers[signal_number] != SIG_IGN) {
+            if (leader->signals.handlers[signal_number] == SIG_DFL
                 && (signal_number == SIGCHLD || signal_number == SIGCONT)) continue;
             return signal_number;
         }
@@ -39,14 +41,22 @@ int sched_deliverable_signal_locked(const NevaThread* thread) {
 
 void scheduler_signal_action(NevaThread* thread, int sig, sighandler_t handler,
                              uint32_t mask, int update, TrapFrame* frame) {
+    NevaThread* leader = thread_process_leader(thread);
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
-    frame->x[0] = (uintptr_t)thread->signals.handlers[sig];
-    frame->x[1] = thread->signals.handler_masks[sig];
+    frame->x[0] = (uintptr_t)leader->signals.handlers[sig];
+    frame->x[1] = leader->signals.handler_masks[sig];
     if (update) {
-        thread->signals.handlers[sig] = handler;
-        thread->signals.handler_masks[sig] = mask
+        leader->signals.handlers[sig] = handler;
+        leader->signals.handler_masks[sig] = mask
             & (((1U << NSIG) - 2U) & ~((1U << SIGKILL) | (1U << SIGSTOP)));
-        if (handler == SIG_IGN) thread->signals.pending &= ~(1U << sig);
+        if (handler == SIG_IGN) {
+            for (int i = 0; i < g_sched_thread_count; i++) {
+                NevaThread* member = g_sched_threads[i];
+                if (member && member->tgid == leader->id) {
+                    member->signals.pending &= ~(1U << sig);
+                }
+            }
+        }
     }
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
@@ -59,11 +69,12 @@ uint32_t scheduler_signal_mask(NevaThread* thread, int operation, uint32_t mask)
     if (operation == 0) thread->signals.blocked |= mask;
     if (operation == 1) thread->signals.blocked &= ~mask;
     if (operation == 2) thread->signals.blocked = mask;
+    NevaThread* leader = thread_process_leader(thread);
     int changed = 0;
     uint32_t stops = thread->signals.pending & ~thread->signals.blocked
         & ((1U << SIGTSTP) | (1U << SIGTTIN) | (1U << SIGTTOU));
     for (int sig = SIGTSTP; sig <= SIGTTOU; sig++) {
-        if ((stops & (1U << sig)) && thread->signals.handlers[sig] == SIG_DFL) {
+        if ((stops & (1U << sig)) && leader->signals.handlers[sig] == SIG_DFL) {
             if (sched_apply_job_signal_locked(thread, sig, 0, &changed) == NEVA_STATUS_OK) {
                 thread->signals.pending &= ~(1U << sig);
             }
@@ -106,7 +117,9 @@ static int signal_stops_by_default(const NevaThread* thread,
     if (signal_number != SIGTSTP && signal_number != SIGTTIN
         && signal_number != SIGTTOU) return 0;
     if (thread->signals.blocked & (1U << signal_number)) return 0;
-    return thread->signals.handlers[signal_number] == SIG_DFL;
+    const NevaThread* leader = thread->thread_group_leader
+        ? thread->thread_group_leader : thread;
+    return leader->signals.handlers[signal_number] == SIG_DFL;
 }
 
 NevaStatus sched_apply_job_signal_locked(NevaThread* thread,
@@ -134,7 +147,7 @@ NevaStatus sched_apply_job_signal_locked(NevaThread* thread,
                 thread, WAIT_KIND_CONTINUED, SIGCONT, sequence);
             *changed_out = 1;
         }
-        sighandler_t handler = thread->signals.handlers[SIGCONT];
+        sighandler_t handler = thread_process_leader(thread)->signals.handlers[SIGCONT];
         if (handler != SIG_DFL && handler != SIG_IGN) {
             thread->signals.pending |= 1U << SIGCONT;
         }
@@ -163,7 +176,7 @@ NevaStatus sched_apply_job_signal_locked(NevaThread* thread,
         *changed_out = 1;
         return NEVA_STATUS_OK;
     }
-    if (thread->signals.handlers[signal_number] == SIG_IGN) {
+    if (thread_process_leader(thread)->signals.handlers[signal_number] == SIG_IGN) {
         return NEVA_STATUS_OK;
     }
     thread->signals.pending |= 1U << signal_number;
@@ -190,6 +203,7 @@ static int scheduler_signal_thread_mode(NevaThread* thread, int signal_number, i
             || (thread->state == THREAD_STOPPED
                 && thread->wait.reason != BLOCK_REASON_NONE))) {
         if (thread->wait.reason == BLOCK_REASON_EVENT
+            || thread->wait.reason == BLOCK_REASON_FUTEX
             || thread->wait.reason == BLOCK_REASON_SIGNAL
             || thread->wait.reason == BLOCK_REASON_CHILD) {
             if (thread->wait.reason == BLOCK_REASON_EVENT) {
@@ -197,7 +211,7 @@ static int scheduler_signal_thread_mode(NevaThread* thread, int signal_number, i
             }
             pager_waiter = sched_wait_cancel_locked(
                 thread, NEVA_STATUS_INTERRUPTED, 1);
-        } else if (thread->signals.handlers[deliverable] == SIG_DFL
+        } else if (thread_process_leader(thread)->signals.handlers[deliverable] == SIG_DFL
                    || (thread->wait.reason != BLOCK_REASON_IPC_CALL
                    && thread->wait.reason != BLOCK_REASON_IPC_RECEIVE
                    && thread->wait.reason != BLOCK_REASON_IPC_ASYNC)) {

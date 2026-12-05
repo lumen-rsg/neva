@@ -39,7 +39,8 @@ int signal_check_pending(NevaThread* t) {
 // Deliver a signal by modifying the trap frame.
 // Saves the current frame, forges a new one to enter the signal handler.
 uint64_t signal_deliver(TrapFrame* frame, int sig, NevaThread* t) {
-    sighandler_t handler = t->signals.handlers[sig];
+    NevaThread* leader = thread_process_leader(t);
+    sighandler_t handler = leader->signals.handlers[sig];
 
     if (handler == SIG_IGN) {
         t->signals.pending &= ~(1U << sig);
@@ -65,7 +66,7 @@ uint64_t signal_deliver(TrapFrame* frame, int sig, NevaThread* t) {
     t->signals.saved_mask = t->signals.suspended_mask
         ? t->signals.suspend_mask : t->signals.blocked;
     t->signals.suspended_mask = 0;
-    t->signals.blocked |= t->signals.handler_masks[sig] | (1U << sig);
+    t->signals.blocked |= leader->signals.handler_masks[sig] | (1U << sig);
     t->signals.pending &= ~(1U << sig);
     t->signals.synchronous &= ~(1U << sig);
 
@@ -90,12 +91,13 @@ int signal_prepare_user_frame(TrapFrame* frame, NevaThread* thread) {
         return 0;
     }
 
+    NevaThread* leader = thread_process_leader(thread);
     uint32_t synchronous = thread->signals.pending
         & thread->signals.synchronous;
     int sig = lowest_signal(synchronous);
     if (sig > 0) {
         uint32_t bit = 1U << sig;
-        sighandler_t handler = thread->signals.handlers[sig];
+        sighandler_t handler = leader->signals.handlers[sig];
         if (thread->signals.in_signal
             || (thread->signals.blocked & bit) != 0
             || handler == SIG_DFL || handler == SIG_IGN) {
@@ -115,18 +117,18 @@ int signal_prepare_user_frame(TrapFrame* frame, NevaThread* thread) {
     for (;;) {
         sig = signal_check_pending(thread);
         if (sig <= 0) return 0;
-        if ((thread->signals.handlers[sig] == SIG_DFL
+        if ((leader->signals.handlers[sig] == SIG_DFL
                 && (sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU)
-                && __atomic_load_n(&thread->service_group_orphaned, __ATOMIC_ACQUIRE))
-            || thread->signals.handlers[sig] == SIG_IGN
-            || (thread->signals.handlers[sig] == SIG_DFL
+                && __atomic_load_n(&leader->service_group_orphaned, __ATOMIC_ACQUIRE))
+            || leader->signals.handlers[sig] == SIG_IGN
+            || (leader->signals.handlers[sig] == SIG_DFL
                 && (sig == SIGCHLD || sig == SIGCONT))) {
             thread->signals.pending &= ~(1U << sig);
             continue;
         }
         break;
     }
-    if (thread->signals.handlers[sig] == SIG_DFL) {
+    if (leader->signals.handlers[sig] == SIG_DFL) {
         if (sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU) {
             return -sig;
         }

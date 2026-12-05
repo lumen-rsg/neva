@@ -252,17 +252,17 @@ out:
 }
 
 uint64_t sys_vm_sbrk(NevaThread* current, int64_t increment) {
-    if (!current) return UINT64_MAX;
-    if (increment == 0) return current->brk_base;
-    if (!current->address_space) return UINT64_MAX;
+    NevaThread* owner = thread_process_leader(current);
+    if (!owner || !owner->address_space) return UINT64_MAX;
+    if (increment == 0) return owner->brk_base;
 
-    AddressSpace* as = current->address_space;
+    AddressSpace* as = owner->address_space;
     if (vm_address_pin(&as->vm) != NEVA_STATUS_OK) return UINT64_MAX;
 
     uint64_t irq_state = vm_address_lock(&as->vm);
-    uintptr_t old_brk = current->brk_base;
+    uintptr_t old_brk = owner->brk_base;
     uintptr_t new_brk = 0;
-    if (vm_brk_adjust(old_brk, current->brk_floor, current->brk_limit,
+    if (vm_brk_adjust(old_brk, owner->brk_floor, owner->brk_limit,
                       increment, &new_brk) != NEVA_STATUS_OK) {
         vm_address_unlock(&as->vm, irq_state);
         vm_address_unpin(&as->vm);
@@ -299,7 +299,7 @@ uint64_t sys_vm_sbrk(NevaThread* current, int64_t increment) {
         }
         mmu_prune_empty_user_tables(as, new_page_end, old_page_end);
         vm_area_remove_commit(&removal);
-        current->brk_base = new_brk;
+        owner->brk_base = new_brk;
         vm_address_unlock(&as->vm, irq_state);
         vm_address_unpin(&as->vm);
         return old_brk;
@@ -323,7 +323,7 @@ uint64_t sys_vm_sbrk(NevaThread* current, int64_t increment) {
         }
     }
 
-    current->brk_base = new_brk;
+    owner->brk_base = new_brk;
     vm_address_unlock(&as->vm, irq_state);
     vm_address_unpin(&as->vm);
     return old_brk;

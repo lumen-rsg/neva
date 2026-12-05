@@ -87,6 +87,13 @@ static int scheduler_add_thread_locked(NevaThread* thread,
     thread->resources_released = 0;
     thread->reap_requested = 0;
     thread->wait_sequence = 0;
+    if (!thread->thread_group_leader) {
+        thread->tgid = thread->id;
+        thread->tg_live_threads = 1;
+        thread->tg_unreaped_siblings = 0;
+        thread->tg_exiting = 0;
+        thread->tg_leader_exited_early = 0;
+    }
     sched_wait_reset_locked(thread);
     g_sched_threads[slot] = thread;
     return 0;
@@ -107,6 +114,24 @@ int scheduler_add_thread_mode(NevaThread* thread, int start_suspended) {
 
     // Wake any idle secondary CPUs so they can pick up the new thread
     if (result == 0 && !start_suspended) arch_cpu_send_event();
+    return result;
+}
+
+int scheduler_add_group_thread(NevaThread* leader, NevaThread* sibling) {
+    if (!leader || !sibling) return -1;
+    if (g_scheduler_active) sched_reap_deferred();
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    int result = -1;
+    if (!leader->tg_exiting
+        && (leader->state < THREAD_DYING || leader->tg_leader_exited_early)
+        && leader->tg_live_threads > 0
+        && scheduler_add_thread_locked(sibling, 0) == 0) {
+        leader->tg_live_threads++;
+        leader->tg_unreaped_siblings++;
+        result = 0;
+    }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
     return result;
 }
 

@@ -1,6 +1,7 @@
 #include "cap_internal.h"
 
 HandleEntry* cap_entry_locked(NevaThread* t, neva_handle_t handle) {
+    t = cap_owner(t);
     if (!t || !t->handles || handle == NEVA_INVALID_HANDLE) return NULL;
 
     uint32_t slot = cap_handle_slot(handle);
@@ -15,6 +16,7 @@ HandleEntry* cap_entry_locked(NevaThread* t, neva_handle_t handle) {
 
 neva_handle_t cap_process_register_locked(NevaThread* t, NevaObject* obj,
                                           uint32_t rights) {
+    t = cap_owner(t);
     if (!t || !t->handles) return cap_global_register_locked(obj);
 
     uint32_t slot = 0;
@@ -65,6 +67,7 @@ int handle_table_init(NevaThread* t) {
 neva_handle_t process_handle_register(NevaThread* t, NevaObject* obj,
                                       uint32_t rights) {
     if (!obj) return NEVA_INVALID_HANDLE;
+    t = cap_owner(t);
     int account = t && t->handles && t->service_domain;
     if (account && cap_reserve_domain_handles(t, 1) != NEVA_STATUS_OK) {
         return NEVA_INVALID_HANDLE;
@@ -85,6 +88,7 @@ neva_handle_t process_handle_register(NevaThread* t, NevaObject* obj,
 NevaObject* process_handle_acquire(NevaThread* t, neva_handle_t handle,
                                    uint32_t required_rights,
                                    uint32_t* rights_out) {
+    t = cap_owner(t);
     uint64_t irq_state = cap_lock();
     NevaObject* obj = NULL;
     uint32_t rights = HANDLE_RIGHT_ALL;
@@ -183,6 +187,7 @@ NevaStatus process_handle_set_flags(NevaThread* t, neva_handle_t handle,
 
 int process_handle_attenuate(NevaThread* t, neva_handle_t handle,
                              uint32_t requested_rights) {
+    t = cap_owner(t);
     uint64_t irq_state = cap_lock();
     HandleEntry* entry = cap_entry_locked(t, handle);
     if (!entry) {
@@ -205,6 +210,7 @@ int process_handle_attenuate(NevaThread* t, neva_handle_t handle,
 
 neva_handle_t process_handle_copy(NevaThread* t, neva_handle_t src,
                                   uint32_t attenuated_rights) {
+    t = cap_owner(t);
     int account = t && t->handles && t->service_domain;
     if (account && cap_reserve_domain_handles(t, 1) != NEVA_STATUS_OK) {
         return NEVA_INVALID_HANDLE;
@@ -235,6 +241,8 @@ neva_handle_t process_handle_transfer(NevaThread* source,
                                       NevaThread* destination,
                                       neva_handle_t source_handle,
                                       uint32_t requested_rights) {
+    source = cap_owner(source);
+    destination = cap_owner(destination);
     if (!source || !destination) return NEVA_INVALID_HANDLE;
     int account = destination->handles && destination->service_domain;
     if (account

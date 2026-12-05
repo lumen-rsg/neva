@@ -13,14 +13,15 @@ extern void kfree_thread_owned(NevaThread* owner);
 
 void trap_sys_fork(TrapFrame* frame) {
     NevaThread* parent = scheduler_current_thread();
+    NevaThread* owner = thread_process_leader(parent);
     uint32_t fork_flags = (uint32_t)frame->x[0];
-    if (!parent || !parent->address_space
+    if (!parent || !owner || !owner->address_space
         || frame->x[0] > UINT32_MAX
         || (fork_flags & ~NEVA_FORK_FLAGS_MASK) != 0) {
         frame->x[0] = (uint64_t)-1;
         return;
     }
-    if (scheduler_thread_count() >= 32) {
+    if (scheduler_thread_count() >= (NEVA_MAX_THREADS - 16)) {
         frame->x[0] = (uint64_t)-1;
         return;
     }
@@ -71,19 +72,19 @@ void trap_sys_fork(TrapFrame* frame) {
     // Initialize child thread struct
     object_init(&child->base, NULL);
     child->id = scheduler_alloc_pid();
-    child->parent_pid = parent->id;
+    child->parent_pid = owner->id;
     child->address_space = child_as;
-    child->brk_floor = parent->brk_floor;
-    child->brk_base = parent->brk_base;
-    child->brk_limit = parent->brk_limit;
+    child->brk_floor = owner->brk_floor;
+    child->brk_base = owner->brk_base;
+    child->brk_limit = owner->brk_limit;
     child->k_stack = child_kstack;
     child->kernel_sp = (uint64_t)child_frame;
-    child->priority = parent->priority;
+    child->priority = owner->priority;
     child->state = THREAD_READY;
 
     if (process_copy_startup_info(
-            child_as, parent->address_space, child->id,
-            parent->capability_sandboxed) < 0) {
+            child_as, owner->address_space, child->id,
+            owner->capability_sandboxed) < 0) {
         trap_destroy_address_space(child_as);
         kfree(child);
         kfree(child_kstack);
@@ -114,7 +115,7 @@ void trap_sys_fork(TrapFrame* frame) {
     // Preserve exact opaque handle values across fork, including
     // generations and empty slots retained in the copied image.
     if (handle_table_init(child) < 0
-        || process_handle_clone_all(child, parent) < 0) {
+        || process_handle_clone_all(child, owner) < 0) {
         process_handle_release_all(child);
         trap_destroy_address_space(child_as);
         kfree(child);
@@ -122,7 +123,7 @@ void trap_sys_fork(TrapFrame* frame) {
         frame->x[0] = (uint64_t)-1;
         return;
     }
-    child->intrinsic_process_handle = parent->intrinsic_process_handle;
+    child->intrinsic_process_handle = owner->intrinsic_process_handle;
 
     // Initialize SHM mapping tracking (fork does not inherit SHM mappings)
     for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
@@ -133,25 +134,29 @@ void trap_sys_fork(TrapFrame* frame) {
     // its copied signal frame. Pending signals are not inherited.
     uint64_t signal_flags = scheduler_signal_state_lock();
     child->signals = parent->signals;
+    for (int sig = 0; sig < NSIG; sig++) {
+        child->signals.handlers[sig] = owner->signals.handlers[sig];
+        child->signals.handler_masks[sig] = owner->signals.handler_masks[sig];
+    }
     child->signals.pending = 0;
     child->signals.synchronous = 0;
     scheduler_signal_state_unlock(signal_flags);
 
     // Inherit credentials from parent
-    child->uid = parent->uid;
-    child->gid = parent->gid;
-    child->euid = parent->euid;
-    child->egid = parent->egid;
-    child->suid = parent->suid;
-    child->sgid = parent->sgid;
-    child->ngroups = parent->ngroups;
-    child->capability_sandboxed = parent->capability_sandboxed;
-    for (int gi = 0; gi < parent->ngroups && gi < 16; gi++)
-        child->groups[gi] = parent->groups[gi];
+    child->uid = owner->uid;
+    child->gid = owner->gid;
+    child->euid = owner->euid;
+    child->egid = owner->egid;
+    child->suid = owner->suid;
+    child->sgid = owner->sgid;
+    child->ngroups = owner->ngroups;
+    child->capability_sandboxed = owner->capability_sandboxed;
+    for (int gi = 0; gi < owner->ngroups && gi < 16; gi++)
+        child->groups[gi] = owner->groups[gi];
 
     neva_handle_t child_process_handle = NEVA_INVALID_HANDLE;
     NevaStatus fork_status = service_process_prepare_fork(
-        parent, child,
+        owner, child,
         (fork_flags & NEVA_FORK_START_SUSPENDED) != 0,
         &child_process_handle);
     if (fork_status != NEVA_STATUS_OK) {
@@ -173,7 +178,7 @@ void trap_sys_fork(TrapFrame* frame) {
             child, (fork_flags & NEVA_FORK_START_SUSPENDED) != 0)
         < 0) {
         service_process_abort_fork(
-            parent, child, child_process_handle);
+            owner, child, child_process_handle);
         process_handle_release_all(child);
         trap_destroy_address_space(child_as);
         kfree_thread_owned(child);

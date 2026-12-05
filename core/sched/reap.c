@@ -80,9 +80,28 @@ PagerRequestWaiter* sched_stop_thread_locked(NevaThread* thread,
     PagerRequestWaiter* pager_waiter = sched_wait_cancel_locked(
         thread, NEVA_STATUS_CANCELLED, 0);
     thread->exit_code = exit_code;
+    thread->running_cpu = THREAD_CPU_NONE;
+    if (thread->thread_group_leader != NULL) {
+        NevaThread* leader = thread->thread_group_leader;
+        thread->state = THREAD_REAPABLE;
+        thread->resources_released = 1;
+        thread->reap_requested = 1;
+        if (leader->tg_live_threads > 0) leader->tg_live_threads--;
+        if (leader->tg_live_threads == 0 && leader->tg_leader_exited_early) {
+            leader->exit_code = exit_code;
+            leader->wait_sequence = g_sched_next_wait_sequence++;
+            if (g_sched_next_wait_sequence == 0) g_sched_next_wait_sequence = 1;
+            leader->state = sched_parent_alive_locked(leader)
+                ? THREAD_ZOMBIE : THREAD_REAPABLE;
+            leader->reap_requested = leader->state == THREAD_REAPABLE;
+            service_process_stopped(leader, exit_code);
+        }
+        return pager_waiter;
+    }
+
+    if (thread->tg_live_threads > 0) thread->tg_live_threads--;
     thread->wait_sequence = g_sched_next_wait_sequence++;
     if (g_sched_next_wait_sequence == 0) g_sched_next_wait_sequence = 1;
-    thread->running_cpu = THREAD_CPU_NONE;
     thread->state = sched_parent_alive_locked(thread)
         ? THREAD_ZOMBIE : THREAD_REAPABLE;
     thread->reap_requested = thread->state == THREAD_REAPABLE;
@@ -147,6 +166,9 @@ void sched_reap_deferred(void) {
             if (!thread || thread->state < THREAD_ZOMBIE
                 || thread->lifecycle_refs != 0
                 || sched_thread_handed_off_locked(thread)
+                || (!thread->thread_group_leader
+                    && (thread->tg_live_threads > 0
+                        || thread->tg_unreaped_siblings > 0))
                 || (thread->resources_released
                     && thread->state != THREAD_REAPABLE)) {
                 continue;
@@ -173,14 +195,20 @@ void sched_reap_deferred(void) {
         candidate->resources_released = 1;
         candidate->lifecycle_refs--;
         DeferredWaitCompletion completion = { 0 };
-        if (needs_resource_release) sched_notify_sigchld_locked(candidate);
-        sched_complete_parent_wait_locked(candidate, &completion);
+        if (candidate->thread_group_leader == NULL) {
+            if (needs_resource_release) sched_notify_sigchld_locked(candidate);
+            sched_complete_parent_wait_locked(candidate, &completion);
+        }
         NevaThread* reaped = completion.child ? completion.child : candidate;
         if (reaped->state == THREAD_REAPABLE
             && reaped->lifecycle_refs == 0
             && !sched_thread_handed_off_locked(reaped)) {
             for (int i = 0; i < g_sched_thread_count; i++) {
                 if (g_sched_threads[i] == reaped) {
+                    if (reaped->thread_group_leader
+                        && reaped->thread_group_leader->tg_unreaped_siblings > 0) {
+                        reaped->thread_group_leader->tg_unreaped_siblings--;
+                    }
                     g_sched_threads[i] = NULL;
                     free_thread = 1;
                     break;
@@ -215,25 +243,44 @@ static int scheduler_request_kill_cause(uint32_t pid, int exit_code, uint32_t si
     uint64_t ipc_flags = ipc_rendezvous_lock();
     (void)spinlock_acquire_irqsave(&g_sched_lock);
     int result = -1;
-    PagerRequestWaiter* pager_waiter = NULL;
+    PagerRequestWaiter* pager_waiters[SCHED_MAX_THREADS] = { 0 };
+    uint32_t waiter_count = 0;
+    NevaThread* target = NULL;
     for (int i = 0; i < g_sched_thread_count; i++) {
-        NevaThread* target = g_sched_threads[i];
-        if (!target || target->id != pid || target->state >= THREAD_DYING) continue;
-        target->exit_signal = signal_number;
-        uint32_t owner_cpu = sched_thread_owner_cpu_locked(target);
-        if (target->state == THREAD_RUNNING && owner_cpu != THREAD_CPU_NONE) {
-            target->state = THREAD_DYING;
-            target->exit_code = exit_code;
-            target->running_cpu = owner_cpu;
-        } else {
-            pager_waiter = sched_stop_thread_locked(target, exit_code);
+        NevaThread* candidate = g_sched_threads[i];
+        if (candidate && candidate->id == pid && candidate->state < THREAD_DYING) {
+            target = candidate;
+            break;
+        }
+    }
+    if (target) {
+        NevaThread* leader = thread_process_leader(target);
+        leader->tg_exiting = 1;
+        for (int i = 0; i < g_sched_thread_count; i++) {
+            NevaThread* member = g_sched_threads[i];
+            if (!member || member->tgid != leader->id || member->state >= THREAD_DYING) {
+                continue;
+            }
+            member->exit_signal = signal_number;
+            uint32_t owner_cpu = sched_thread_owner_cpu_locked(member);
+            if (member->state == THREAD_RUNNING && owner_cpu != THREAD_CPU_NONE) {
+                member->state = THREAD_DYING;
+                member->exit_code = exit_code;
+                member->running_cpu = owner_cpu;
+            } else {
+                PagerRequestWaiter* pw = sched_stop_thread_locked(member, exit_code);
+                if (pw && waiter_count < SCHED_MAX_THREADS) {
+                    pager_waiters[waiter_count++] = pw;
+                }
+            }
         }
         result = 0;
-        break;
     }
     spinlock_release(&g_sched_lock);
     ipc_rendezvous_unlock(ipc_flags);
-    sched_finish_pager_wait_cancel(pager_waiter);
+    for (uint32_t i = 0; i < waiter_count; i++) {
+        sched_finish_pager_wait_cancel(pager_waiters[i]);
+    }
     if (result == 0) {
         irq_controller_send_reschedule();
         arch_cpu_send_event();

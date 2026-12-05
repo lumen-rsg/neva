@@ -20,6 +20,10 @@
 extern void* kmalloc(size_t size);
 extern void kfree(void* ptr);
 
+static inline NevaThread* cap_owner(NevaThread* t) {
+    return thread_process_leader(t);
+}
+
 static inline uint32_t cap_handle_slot(neva_handle_t handle) {
     return handle & PROCESS_HANDLE_SLOT_MASK;
 }

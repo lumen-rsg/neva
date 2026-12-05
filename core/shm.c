@@ -125,6 +125,7 @@ ShmRegion* shm_create_from_pages(uintptr_t* pages, uint32_t page_count) {
 
 uintptr_t shm_map(NevaThread* t, ShmRegion* shm, uint32_t handle,
                   uint32_t rights) {
+    t = thread_process_leader(t);
     if (!t || !t->address_space || !shm) return 0;
 
     // Find a free mapping slot
@@ -234,6 +235,7 @@ uintptr_t shm_map(NevaThread* t, ShmRegion* shm, uint32_t handle,
 }
 
 int shm_unmap(NevaThread* t, uint32_t handle) {
+    t = thread_process_leader(t);
     if (!t || !t->address_space) return -1;
     if (handle == NEVA_INVALID_HANDLE) return -1;
 
@@ -290,7 +292,7 @@ int shm_unmap(NevaThread* t, uint32_t handle) {
 }
 
 void shm_unmap_all(NevaThread* t) {
-    if (!t || !t->address_space) return;
+    if (!t || t->thread_group_leader != NULL || !t->address_space) return;
     for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
         ShmMapping* mapping = &t->shm_mappings[i];
         if (!mapping->region) continue;

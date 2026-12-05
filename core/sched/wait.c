@@ -74,6 +74,7 @@ PagerRequestWaiter* sched_wait_cancel_locked(NevaThread* thread,
         event_unlink_waiter_locked((NevaEvent*)thread->wait.source, thread);
     }
     if (thread->kernel_sp && (thread->wait.reason == BLOCK_REASON_EVENT
+                              || thread->wait.reason == BLOCK_REASON_FUTEX
                               || thread->wait.reason == BLOCK_REASON_SIGNAL
                               || thread->wait.reason == BLOCK_REASON_CHILD
                               || (status != NEVA_STATUS_OK
@@ -201,6 +202,9 @@ static void tick_expire_one_locked(NevaThread* thread,
         break;
     case BLOCK_REASON_EVENT:
         audit_metric_add(AUDIT_METRIC_EVENT_WAKE_TIMED_OUT, 1);
+        sched_wait_cancel_locked(thread, NEVA_STATUS_TIMED_OUT, 1);
+        break;
+    case BLOCK_REASON_FUTEX:
         sched_wait_cancel_locked(thread, NEVA_STATUS_TIMED_OUT, 1);
         break;
     case BLOCK_REASON_CHILD:
