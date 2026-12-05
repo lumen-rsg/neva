@@ -43,23 +43,26 @@ void main(void) {
     size_t map_bytes = (size_t)((image_size + 4095U) & ~4095ULL);
     uint8_t* backing = (uint8_t*)sys_mmap(
         NULL, map_bytes, VM_PROT_READ | VM_PROT_WRITE,
-        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, NEVA_INVALID_HANDLE, 0);
-    if (!backing) {
+        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_DONTFORK,
+        NEVA_INVALID_HANDLE, 0);
+    if (!backing || backing == NEVA_MAP_FAILED) {
         neva_println("DRV_RAM_BLK: mmap failed");
         sys_exit(1);
     }
 
+    static uint8_t chunk_buf[FILE_RPC_IO_MAX];
     size_t offset = 0;
     while (offset < (size_t)image_size) {
         size_t chunk = (size_t)image_size - offset;
-        if (chunk > FILE_RPC_IO_MAX) chunk = FILE_RPC_IO_MAX;
+        if (chunk > sizeof(chunk_buf)) chunk = sizeof(chunk_buf);
         uint64_t got = sys_rpc(
             image, FILE_RPC_READ,
-            (uint64_t)(uintptr_t)(backing + offset), chunk);
-        if (got == (uint64_t)-1 || got == 0) {
+            (uint64_t)(uintptr_t)chunk_buf, chunk);
+        if (got == (uint64_t)-1 || got == 0 || got > chunk) {
             neva_println("DRV_RAM_BLK: image read failed");
             sys_exit(1);
         }
+        memcpy(backing + offset, chunk_buf, (size_t)got);
         offset += (size_t)got;
     }
     (void)sys_handle_close(image);

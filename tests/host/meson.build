@@ -158,6 +158,19 @@ devd_test = executable(
 )
 test('devd-core', devd_test, suite: 'host')
 
+dw_sd_test = executable(
+    'dw_sd_test',
+    files(
+        '../../adapters/drivers/block/dw_sd/dw_sd.c',
+        'dw_sd_test.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-UNDEBUG'],
+    include_directories: include_directories('../../adapters/drivers/block/dw_sd'),
+    install: false,
+)
+test('dw-sd-protocol', dw_sd_test, suite: 'host')
+
 filesystem_service_format_test = executable(
     'filesystem_service_format_test',
     files(

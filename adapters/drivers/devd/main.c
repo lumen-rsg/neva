@@ -171,11 +171,11 @@ static int spawn_driver(DevdContext* ctx, NevaDevMgr* mgr,
         .domain_handle = (uint32_t)drv_domain,
         .arguments_offset = sizeof(*spec),
         .bindings_offset = sizeof(*spec),
+        .names_offset = sizeof(*spec) + 5U * sizeof(NevaSpawnHandleV1),
         .unit_id = unit_id,
         .instance_generation = 1,
     };
-    uint32_t name_cursor = spec->bindings_offset
-        + NEVA_SPAWN_MAX_HANDLES * sizeof(NevaSpawnHandleV1);
+    uint32_t name_cursor = spec->names_offset;
     uint16_t binding_count = 0;
     if (append_binding(blob, &binding_count, &name_cursor, ctx->console,
                        HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC, "console") < 0
@@ -202,6 +202,8 @@ static int spawn_driver(DevdContext* ctx, NevaDevMgr* mgr,
     (void)sys_handle_close(port);
     (void)sys_handle_close((uint32_t)drv_domain);
     if (proc <= 0 || proc > UINT32_MAX) {
+        neva_print("DEVD: spawn failed for ");
+        neva_println(rule->driver_artifact);
         (void)sys_handle_close(remote);
         return -1;
     }
@@ -230,14 +232,14 @@ static void probe_hardware_devices(DevdContext* ctx, NevaDevMgr* mgr) {
     }
     struct {
         NevaDeviceCatalogListV1 header;
-        NevaDeviceCatalogEntryV1 entries[16];
+        NevaDeviceCatalogEntryV1 entries[8];
     } listing = {
         .header = {
             .magic = NEVA_DEVICE_CATALOG_LIST_MAGIC,
             .version = NEVA_DEVICE_ABI_VERSION,
             .size = sizeof(NevaDeviceCatalogListV1),
             .expected_generation = cat_info.generation,
-            .entry_capacity = 16,
+            .entry_capacity = 8,
         },
     };
     if ((NevaStatus)(int64_t)sys_rpc(
