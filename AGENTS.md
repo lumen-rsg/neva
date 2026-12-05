@@ -40,7 +40,7 @@ dispatch via SVC syscalls.
 
 ```
 ports/       Interface definitions (pure contracts — no implementation, no state)
-adapters/    Hardware-specific implementations of port interfaces
+adapters/    Architecture, platform, and isolated unprivileged driver adapters (adapters/drivers/)
 core/        Kernel business logic (scheduler, memory, VFS, handle table, syscalls, ELF loader)
 boot/        ARM64 assembly: reset vector, exception vector table, context save/restore
 apps/        User-space applications (built as ELF binaries, embedded into ramfs)
@@ -80,10 +80,19 @@ apps/        User-space applications (built as ELF binaries, embedded into ramfs
 └─────────────────────────────────────────────┘
 ```
 
-> **Note:** The kernel launches only the fixed initd image from the verified
-> BootBundle; initd supervises the EL0 service graph and sessiond launches the
-> shell. All user processes run at EL0 with per-process
+> **Note:** The kernel launches `devd` (receives the raw `devices` hardware catalog
+> and `devmgr` activation port, with no credential authority) alongside the fixed
+> `initd` image from the verified BootBundle (`initd` receives the logical `devmgr`
+> remote and no raw `devices` catalog). `devd` spawns per-hardware driver adapters
+> (`drv-virtio-net`, `drv-virtio-blk`, `drv-ram-blk`, etc.) in isolated domains and
+> exposes only logical `NevaDevice` capabilities via `bootstrap.devmgr`. `initd`
+> supervises the Silt service graph and `sessiond` launches the shell. All user
+> processes run unprivileged (EL0 on AArch64) with per-process
 > address spaces and W^X enforcement (`PTE_USER_RX` for code, `PTE_USER_RW` for data).
+> Three automated Hard Rules govern the boundary: `hexagonal-core-boundary`
+> (assembly-free, platformless `core/`), `silt-no-app-asm` (zero assembly in Silt
+> apps/services/app-tests), and `silt-no-hw-in-silt` (zero hardware drivers or raw
+> hardware-delegation ABI in Silt).
 > Each user process has its own TTBR0 page table, 128-slot handle table, and signal state.
 > Path-based kernel spawn is retired; process creation uses ProcessFactory plus
 > an explicit executable capability.
@@ -172,8 +181,9 @@ outside the lock.
 
 ProcessFactory spawn publishes only the capabilities named in its validated spawn
 specification; there are no implicit console, VFS, System, parent, or fixed-slot
-handles. Kernel global handles are 1=early console and 2=System. Initd receives an
-explicit eight-capability bootstrap page and no VFS. The kernel retains only one
+handles. Kernel global handles are 1=early console and 2=System. Kernel launches `devd`
+(raw `devices` catalog + `devmgr` activation port) and `initd` (explicit
+bootstrap page with logical `devmgr` remote, no raw `devices` or VFS). The kernel retains only one
 owner-bound exact `named` bootstrap slot; service inventory and discovery policy
 live in supervised EL0 `named`. Filesystem access uses explicit namespace and
 remote-file capabilities supplied by the manifest or session manager. Ordinary
@@ -226,7 +236,7 @@ inherited by ordinary children. Non-root nameserver registrations are confined t
 |-----------|---------|-------|
 | `ports/` | Pure interface definitions | **No implementation. No state. No `#include` of `core/` or `adapters/`.** |
 | `core/` | Kernel business logic | **Platformless, assembly-free C only** (no inline assembly or board code; target state per `principles.md`). Implements `ports/` interfaces. |
-| `adapters/` | Architecture & hardware backends | Implements `ports/` interfaces for specific architectures (`arch/`) and hardware/boards. |
+| `adapters/` | Architecture, hardware & driver backends | Implements `ports/` interfaces for architectures (`arch/`), boards (`platform/`), and isolated driven hardware driver adapters + `devd` supervisor (`drivers/`). |
 | `boot/` | Assembly bootstrap | `.S` files only. Must not depend on C headers. |
 | `apps/` | User-space programs | No access to kernel internals. Use raw `svc` instructions. |
 

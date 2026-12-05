@@ -4,7 +4,9 @@ Status: accepted 2026-08-09
 
 ## Decision
 
-Neva targets a capability-oriented microkernel. The target EL1 trust boundary is
+Neva targets a capability-oriented microkernel. The microkernel isolation boundary
+is architecture-neutral (privileged kernel core vs. isolated unprivileged domains;
+mapped to EL1/EL0 on AArch64). The privileged kernel trust boundary is
 limited to mechanisms that establish isolation and safely multiplex hardware:
 
 - boot, exception entry, and architecture-specific context management;
@@ -74,12 +76,13 @@ use delegated IRQ, MMIO, and DMA capabilities once those primitives exist.
 | Functionality | Present location | Target owner | Required kernel mechanism |
 | --- | --- | --- | --- |
 | Fixed `named` bootstrap | EL1 one-slot, owner-bound catalog publication; no inventory or name policy | supervised EL0 `named` | stable ports and capability transfer |
-| VirtIO block | EL0 `blockd`; EL1 retains typed resource mediation only | EL0 `blockd` | IRQ, MMIO, and bounded DMA capabilities |
+| Device supervision & hardware matching | Neva-owned isolated `devd` (`adapters/drivers/devd/`), sole consumer of raw `bootstrap.devices` | Neva `devd` exposing logical `DeviceManager` (`bootstrap.devmgr`) to Silt `initd` | device catalog, domain creation, capability transfer |
+| Block devices | Neva-owned isolated block driver adapters (`adapters/drivers/block/{virtio_blk,ram_blk,dw_sd}`) supervised by `devd`; exposed to Silt as logical `devmgr.blk*` | Neva isolated block drivers via `devd` | IRQ, MMIO, bounded DMA, and BootBundle data capabilities |
 | RK3588 USB experiment | Checked DMA manager/backend and privileged inspector in optional `kernel-probe`; excluded from production Silt | EL0 USB/HID service | Owner-bound capability publication and ServiceDomain retirement binding to the [transport checkpoint](rk3588-usb-transport.md) |
-| FAT32, ext4, NevFS | supervised EL0 `fsd` instances | EL0 filesystem services | block endpoint and shared-memory/page grants |
+| FAT32, ext4, NevFS | supervised EL0 `fsd` instances | EL0 filesystem services | logical block endpoint and shared-memory/page grants |
 | Mount VFS, devfs, procfs | supervised EL0 `vfsd` | EL0 VFS/policy services | service and process-information capabilities |
 | VirtIO input and GPU | EL0 `compositord`; legacy EL1 sources build-disabled | EL0 `compositord` | IRQ, MMIO, DMA, and framebuffer-memory capabilities |
-| VirtIO network device | EL0 `netd`; legacy EL1 source build-disabled | EL0 `netd` feeding `tcpipd` | IRQ, MMIO, DMA, and packet rings |
+| Network devices | Neva-owned isolated `adapters/drivers/net/virtio_net` supervised by `devd`; exposed to Silt as logical `devmgr.net*` feeding `tcpipd` | Neva isolated network drivers via `devd` | IRQ, MMIO, DMA, and packet rings |
 | Authentication policy | EL0 `authd`; EL1 enforcement | EL0 `authd` | PID-bound, one-shot credentials |
 | User session policy | supervised EL0 `sessiond` | EL0 per-session manager | derived user factory, typed process/domain events |
 | TTY/PTY and terminal policy | supervised EL0 `ttyd`; compositor-backed EL0 terminal emulator | EL0 terminal services | typed remotes, Events, ProcessGroup signal authority, UART IRQ |
@@ -88,6 +91,9 @@ use delegated IRQ, MMIO, and DMA capabilities once those primitives exist.
 
 The nameserver, block/filesystem boundary, device migrations, user-session
 policy, and transitional compatibility removal are complete through Item B B9.
+Hardware drivers live in Neva's `adapters/drivers/` as isolated unprivileged
+processes (neither in privileged kernel space nor in Silt OS), preserving both
+true microkernel fault containment and true hexagonal hardware abstraction.
 The production kernel does not link the retired nameserver, ramfs/mount VFS,
 devfs/procfs, FAT32/ext4/NevFS, block, journal/format, normal VirtIO block, or
 VirtIO console implementations. `SYS_SPAWN` and `SYS_SPAWN_WITH_CONSOLE` fail
