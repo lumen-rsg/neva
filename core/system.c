@@ -169,6 +169,24 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
         }
         return (uint64_t)prng_entropy_status();
     }
+
+    if (msg->method == SYSTEM_RPC_REALTIME_NS) {
+        if (msg->arg0 != 0 || msg->arg1 != 0 || msg->arg2 != 0) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        return timekeeping_realtime_ns();
+    }
+
+    if (msg->method == SYSTEM_RPC_RTC_STATUS) {
+        if (msg->arg0 != 0 || msg->arg1 != 0 || msg->arg2 != 0) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        uint64_t flags = 0;
+        if (timekeeping_realtime_valid()) {
+            flags |= NEVA_RTC_STATUS_READY | NEVA_RTC_STATUS_HW_RTC;
+        }
+        return flags;
+    }
     return (uint64_t)-1;
 }
 

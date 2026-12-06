@@ -11,6 +11,9 @@
 static uint64_t g_frequency_hz;
 static uint64_t g_epoch;
 static TimeCounterReader g_counter_reader;
+static uint64_t g_realtime_epoch_sec;
+static uint64_t g_realtime_anchor_ns;
+static int g_realtime_valid;
 
 static uint64_t saturating_add(uint64_t left, uint64_t right) {
     if (right > UINT64_MAX - left) return UINT64_MAX;
@@ -29,6 +32,9 @@ int timekeeping_init(uint64_t frequency_hz, uint64_t epoch,
     g_frequency_hz = frequency_hz;
     g_epoch = epoch;
     g_counter_reader = reader;
+    g_realtime_epoch_sec = 0;
+    g_realtime_anchor_ns = 0;
+    g_realtime_valid = 0;
     return 0;
 }
 
@@ -103,4 +109,28 @@ uint64_t timekeeping_deadline_after_ms_ns(uint64_t milliseconds) {
         return UINT64_MAX;
     }
     return saturating_add(now, milliseconds * NANOSECONDS_PER_MILLISECOND);
+}
+
+int timekeeping_set_realtime_anchor(uint64_t epoch_seconds) {
+    if (g_frequency_hz == 0) return -1;
+    if (epoch_seconds > UINT64_MAX / NANOSECONDS_PER_SECOND) return -1;
+
+    g_realtime_epoch_sec = epoch_seconds;
+    g_realtime_anchor_ns = timekeeping_monotonic_ns();
+    g_realtime_valid = 1;
+    return 0;
+}
+
+int timekeeping_realtime_valid(void) {
+    return g_realtime_valid;
+}
+
+uint64_t timekeeping_realtime_ns(void) {
+    if (!g_realtime_valid) return 0;
+
+    uint64_t now_ns = timekeeping_monotonic_ns();
+    uint64_t delta_ns = (now_ns >= g_realtime_anchor_ns)
+        ? (now_ns - g_realtime_anchor_ns)
+        : 0;
+    return saturating_add(g_realtime_epoch_sec * NANOSECONDS_PER_SECOND, delta_ns);
 }

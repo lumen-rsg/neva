@@ -15,6 +15,9 @@ uint64_t timekeeping_uptime_ticks(void);
 uint64_t timekeeping_uptime_ms(void);
 uint64_t timekeeping_monotonic_ns(void);
 uint64_t timekeeping_deadline_after_ms_ns(uint64_t milliseconds);
+int timekeeping_set_realtime_anchor(uint64_t epoch_seconds);
+int timekeeping_realtime_valid(void);
+uint64_t timekeeping_realtime_ns(void);
 
 // Deadlines use the architectural counter domain, not timer-interrupt counts.
 uint64_t timekeeping_ticks_from_ms(uint64_t milliseconds);

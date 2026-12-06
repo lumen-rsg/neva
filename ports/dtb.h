@@ -16,6 +16,7 @@ typedef struct {
     char primary_compatible[128];
     char stdout_path[128];
     uintptr_t uart_base;
+    uintptr_t rtc_base;
     uintptr_t gicd_base;
     uintptr_t gicr_base;
     // Root-bus GICv3 resources validated by compatible and 2/2 reg cells.

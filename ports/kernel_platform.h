@@ -4,7 +4,7 @@
 #include "device_info.h"
 
 typedef struct {
-    uintptr_t uart, gicd, gicr;
+    uintptr_t uart, rtc, gicd, gicr;
     size_t gicd_size, gicr_size;
     uintptr_t fallback_ram_base;
     size_t fallback_ram_size;

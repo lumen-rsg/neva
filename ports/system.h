@@ -21,12 +21,19 @@ typedef enum {
     SYSTEM_RPC_ITEM_C_DIAGNOSTICS = 9, // arg0=NevaItemCDiagnosticsV1*, arg1=size
     SYSTEM_RPC_ENTROPY = 10, // arg0=buf, arg1=len (0..256), arg2=flags (0)
     SYSTEM_RPC_ENTROPY_STATUS = 11, // returns NEVA_ENTROPY_STATUS_* bitmask
+    SYSTEM_RPC_REALTIME_NS = 12, // returns Unix epoch nanoseconds or 0 if unset
+    SYSTEM_RPC_RTC_STATUS = 13, // returns NEVA_RTC_STATUS_* bitmask
 } SystemRpc;
 
 #define NEVA_SYSTEM_ENTROPY_MAX 256U
 #ifndef NEVA_ENTROPY_STATUS_READY
 #define NEVA_ENTROPY_STATUS_READY  (1U << 0)
 #define NEVA_ENTROPY_STATUS_HW_RNG (1U << 1)
+#endif
+
+#ifndef NEVA_RTC_STATUS_READY
+#define NEVA_RTC_STATUS_READY  (1U << 0)
+#define NEVA_RTC_STATUS_HW_RTC (1U << 1)
 #endif
 
 #define NEVA_ITEM_C_DIAGNOSTICS_MAGIC 0x3144434EU // "NCD1"

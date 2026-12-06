@@ -189,6 +189,7 @@ kernel_sources = files(
     'adapters/arch/arm64/spinlock.c',
     'adapters/arch/arm64/trap_frame.c',
     'adapters/platform/device_discovery.c',
+    'adapters/drivers/rtc/pl031.c',
     'adapters/drivers/virtio/virtio_rng.c',
     'core/sched/registry.c',
     'core/sched/wait.c',

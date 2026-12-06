@@ -464,6 +464,10 @@ static int parse(uintptr_t dtb_base, size_t available, DtbInfo* info, BootMemory
                         || node_name_matches(node, "uart"))
                        && string_equals(property_name, property_name_length, "reg")) {
                 if (property_length >= 16) info->uart_base = (uintptr_t)be64(data);
+            } else if ((node_name_matches(node, "pl031")
+                        || node_name_matches(node, "rtc"))
+                       && string_equals(property_name, property_name_length, "reg")) {
+                if (property_length >= 16) info->rtc_base = (uintptr_t)be64(data);
             } else if (node_name_matches(node, "intc")
                        && string_equals(property_name, property_name_length, "reg")) {
                 if (property_length >= 32) {

@@ -59,6 +59,25 @@ int main(void) {
                        "rejected a non-round frequency");
     failures += expect(timekeeping_ticks_from_ms(1) == 2,
                        "fractional quantum was not rounded up");
+    failures += expect(!timekeeping_realtime_valid(),
+                       "realtime was valid before anchor");
+    failures += expect(timekeeping_realtime_ns() == 0,
+                       "realtime_ns was non-zero before anchor");
+
+    counter = 0;
+    failures += expect(timekeeping_init(1000, 0, read_counter) == 0,
+                       "could not reinitialize clock for realtime test");
+    counter = 500; // 500 ms monotonic at anchor time
+    failures += expect(timekeeping_set_realtime_anchor(1796601600ULL) == 0,
+                       "rejected valid realtime anchor");
+    failures += expect(timekeeping_realtime_valid(),
+                       "realtime not marked valid after anchor");
+    counter = 1750; // +1250 ms elapsed since anchor
+    failures += expect(timekeeping_realtime_ns() ==
+                           1796601601ULL * 1000000000ULL + 250000000ULL,
+                       "realtime_ns did not advance by monotonic delta");
+    failures += expect(timekeeping_set_realtime_anchor(UINT64_MAX) < 0,
+                       "accepted overflowing realtime epoch");
 
     if (failures != 0) return 1;
     puts("timekeeping_test: PASS");

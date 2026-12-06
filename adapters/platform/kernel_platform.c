@@ -20,13 +20,13 @@ extern char __image_phys_base[], __end[], __cpu_stack_slots_start[];
 
 static const KernelPlatform g_platform = {
 #ifdef NEVA_BOARD_RK3588
-    .uart = 0xfeb50000, .gicd = 0xfe600000, .gicr = 0xfe680000,
+    .uart = 0xfeb50000, .rtc = 0, .gicd = 0xfe600000, .gicr = 0xfe680000,
     .gicd_size = 0x10000, .gicr_size = 0x100000,
     .fallback_ram_base = 0, .fallback_ram_size = 0,
     .extra_mmio_base = 0, .extra_mmio_size = 0,
     .require_boot_memory_map = 1, .rk3588 = 1,
 #else
-    .uart = 0x09000000, .gicd = 0x08000000, .gicr = 0x080a0000,
+    .uart = 0x09000000, .rtc = 0x09010000, .gicd = 0x08000000, .gicr = 0x080a0000,
     .gicd_size = 0x10000, .gicr_size = 0x100000,
     .fallback_ram_base = 0x40000000UL, .fallback_ram_size = 128U * 1024 * 1024,
     .extra_mmio_base = 0x0a000000UL, .extra_mmio_size = 0x4000,

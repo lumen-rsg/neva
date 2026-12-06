@@ -165,7 +165,8 @@ typedef enum {
     (NEVA_PAGER_FLAG_READ | NEVA_PAGER_FLAG_WRITE_SHARED | NEVA_PAGER_FLAG_EXECUTE)
 
 #define NEVA_METADATA_FIELD_MODE (1U << 0)
-#define NEVA_METADATA_FIELDS_MASK NEVA_METADATA_FIELD_MODE
+#define NEVA_METADATA_FIELD_MTIME (1U << 1)
+#define NEVA_METADATA_FIELDS_MASK (NEVA_METADATA_FIELD_MODE | NEVA_METADATA_FIELD_MTIME)
 #define NEVA_DIRECTORY_INFO_FLAG_HAS_MODE (1U << 0)
 
 typedef struct {
@@ -246,7 +247,8 @@ typedef struct {
     uint32_t flags;
     uint32_t mode;
     uint32_t reserved0;
-    uint64_t reserved[2];
+    uint64_t mtime_sec;
+    uint64_t ctime_sec;
 } NevaDirectoryInfoV1;
 
 typedef struct {
@@ -291,7 +293,7 @@ typedef struct {
     uint16_t uid;
     uint16_t gid;
     uint32_t flags;
-    uint32_t reserved;
+    uint32_t mtime_sec;
 } NevaRemoteFileInfoV1;
 
 typedef struct {
@@ -325,7 +327,7 @@ typedef struct {
     uint32_t fields;
     uint32_t mode;
     uint64_t expected_change_generation;
-    uint64_t reserved;
+    uint64_t mtime_sec;
 } NevaFileMetadataV1;
 
 typedef struct {

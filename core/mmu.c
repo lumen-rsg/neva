@@ -958,6 +958,9 @@ void mmu_init_boot_map(const BootMemoryMap* memory) {
 
     const KernelPlatform* platform = kernel_platform();
     map_kernel_range(KERNEL_MMIO_BASE + platform->uart, platform->uart, 0x1000, PTE_DEVICE);
+    if (platform->rtc != 0) {
+        map_kernel_range(KERNEL_MMIO_BASE + platform->rtc, platform->rtc, 0x1000, PTE_DEVICE);
+    }
     map_kernel_range(KERNEL_MMIO_BASE + platform->gicd, platform->gicd, platform->gicd_size, PTE_DEVICE);
     map_kernel_range(KERNEL_MMIO_BASE + platform->gicr, platform->gicr, platform->gicr_size, PTE_DEVICE);
     const PlatformDevice* device = kernel_platform_device();

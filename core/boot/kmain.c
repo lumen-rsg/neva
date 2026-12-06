@@ -7,6 +7,7 @@
 #include "fault_access.h"
 #include "handle.h"
 #include "hw_rng.h"
+#include "hw_rtc.h"
 #include "irq.h"
 #include "irq_controller.h"
 #include "kernel_address.h"
@@ -19,6 +20,7 @@
 #include "prng.h"
 #include "system.h"
 #include "thread.h"
+#include "timekeeping.h"
 #include "timer.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -125,6 +127,13 @@ static void boot_init_platform_services(const DeviceInfo* info) {
 
     timer_init();
     LOG_INFO0("generic timer initialized.\n");
+
+    uint64_t rtc_epoch = 0;
+    if (platform_hw_rtc_init(info) == 0 && platform_hw_rtc_read_epoch(&rtc_epoch) == 0) {
+        if (timekeeping_set_realtime_anchor(rtc_epoch) == 0) {
+            LOG_INFO0("pl031 rtc initialized.\n");
+        }
+    }
 
     prng_seed(arch_counter_read());
     if (!NEVA_KERNEL_PROBE
