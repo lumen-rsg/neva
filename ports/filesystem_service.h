@@ -181,7 +181,10 @@ typedef struct {
     uint16_t grant_count;
     uint64_t root_provider_id;
     uint64_t root_object_id;
-    uint64_t reserved[2];
+    uint32_t total_blocks;
+    uint32_t free_blocks;
+    uint32_t total_inodes;
+    uint32_t free_inodes;
 } NevaNamespaceInfoV1;
 
 // Path bytes live in the call payload at path_offset and are not NUL-terminated.
@@ -353,7 +356,10 @@ typedef struct {
     int32_t last_error;
     uint32_t flags;
     uint64_t dirty_bytes;
-    uint64_t reserved[2];
+    uint32_t total_blocks;
+    uint32_t free_blocks;
+    uint32_t total_inodes;
+    uint32_t free_inodes;
 } NevaMountHealthV1;
 
 typedef struct {
