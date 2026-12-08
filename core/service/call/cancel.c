@@ -17,7 +17,6 @@ void service_cancel_calls(uint32_t process_id) {
         NevaServicePort* port = ports[p];
         ServiceCall cancelled[NEVA_SERVICE_CALLS_PER_PROCESS_MAX] = { 0 };
         uint32_t cancelled_count = 0;
-        uint32_t server_pid = 0;
         uint64_t flags = spinlock_acquire_irqsave(&port->lock);
         for (uint32_t i = 0; i < port->inflight_limit; i++) {
             ServiceCall* call = &port->calls[i];
@@ -31,9 +30,6 @@ void service_cancel_calls(uint32_t process_id) {
             if (call->state == SERVICE_CALL_DISPATCHED
                 && port->inflight_calls > 0) {
                 port->inflight_calls--;
-                if (port->current_binding) {
-                    server_pid = port->current_binding->owner_pid;
-                }
             }
             if (cancelled_count < NEVA_SERVICE_CALLS_PER_PROCESS_MAX) {
                 cancelled[cancelled_count++] = *call;
@@ -42,17 +38,6 @@ void service_cancel_calls(uint32_t process_id) {
         }
         spinlock_release(&port->lock);
         spinlock_irq_restore(flags);
-        if (server_pid) {
-            NevaThread* server = scheduler_find_by_pid(server_pid);
-            if (server) {
-                ipc_window_unmap(server);
-                service_abort_received_handles(server);
-                server->service_binding = NULL;
-                server->service_invocation_id = 0;
-                server->service_pager_id = 0;
-                scheduler_thread_release(server);
-            }
-        }
         for (uint32_t i = 0; i < cancelled_count; i++) {
             service_release_call_resources(port, &cancelled[i]);
             object_release(&port->base);

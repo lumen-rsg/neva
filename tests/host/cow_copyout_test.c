@@ -34,6 +34,9 @@ int mmu_translate_user(AddressSpace* as, uintptr_t address, int write, uintptr_t
     *out = g_mapping + address - USER_MMAP_BASE;
     return 0;
 }
+int mmu_user_executable(AddressSpace* as, uintptr_t address) {
+    (void)as; (void)address; return 0;
+}
 int mmu_get_cow_page(AddressSpace* as, uintptr_t address, uintptr_t* source) {
     (void)as;
     if (address != USER_MMAP_BASE || g_writable) return -1;

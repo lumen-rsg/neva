@@ -30,8 +30,20 @@ int service_syscall_reply(TrapFrame* frame, NevaThread* server) {
         || binding->generation != call->binding_generation
         || server->service_binding != binding
         || server->service_invocation_id != invocation) {
+        int was_cancelled = (!call && server->service_binding == binding
+                             && server->service_invocation_id == invocation);
         spinlock_release(&port->lock);
         spinlock_irq_restore(flags);
+        if (was_cancelled) {
+            ipc_window_unmap(server);
+            server->service_binding = NULL;
+            server->service_invocation_id = 0;
+            server->service_pager_id = 0;
+            service_abort_received_handles(server);
+        } else if (!server->service_binding
+                   && server->service_invocation_id == 0) {
+            ipc_window_unmap(server);
+        }
         object_release(object);
         frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_STALE;
         return 0;

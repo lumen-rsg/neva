@@ -93,7 +93,6 @@ int service_wait_timed_out(NevaThread* caller, BlockReason reason) {
     for (uint32_t p = 0; p < port_count; p++) {
         NevaServicePort* port = ports[p];
         ServiceCall timed_out = { 0 };
-        uint32_t server_pid = 0;
         uint64_t flags = spinlock_acquire_irqsave(&port->lock);
         for (uint32_t i = 0; i < port->inflight_limit; i++) {
             ServiceCall* call = &port->calls[i];
@@ -109,9 +108,6 @@ int service_wait_timed_out(NevaThread* caller, BlockReason reason) {
             if (call->state == SERVICE_CALL_DISPATCHED
                 && port->inflight_calls > 0) {
                 port->inflight_calls--;
-                if (port->current_binding) {
-                    server_pid = port->current_binding->owner_pid;
-                }
             }
             *call = (ServiceCall){ 0 };
             cancelled = 1;
@@ -119,18 +115,6 @@ int service_wait_timed_out(NevaThread* caller, BlockReason reason) {
         }
         spinlock_release(&port->lock);
         spinlock_irq_restore(flags);
-        if (server_pid) {
-            NevaThread* server = scheduler_find_by_pid(server_pid);
-            if (server && server->service_invocation_id
-                              == timed_out.invocation_id) {
-                ipc_window_unmap(server);
-                service_abort_received_handles(server);
-                server->service_binding = NULL;
-                server->service_invocation_id = 0;
-                server->service_pager_id = 0;
-            }
-            if (server) scheduler_thread_release(server);
-        }
         if (timed_out.invocation_id) {
             service_release_call_resources(port, &timed_out);
             object_release(&port->base); // Call ownership.

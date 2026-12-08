@@ -47,6 +47,17 @@ static int area_allows(const VmArea* area, VmAccessType access) {
     return (area->prot & VM_PROT_READ) != 0;
 }
 
+static int page_already_satisfies_access(AddressSpace* as,
+                                         uintptr_t virtual_page,
+                                         VmAccessType access) {
+    if (access == VM_ACCESS_EXECUTE) {
+        return mmu_user_executable(as, virtual_page) != 0;
+    }
+    uintptr_t translated = 0;
+    return mmu_translate_user(
+        as, virtual_page, access == VM_ACCESS_WRITE, &translated) == 0;
+}
+
 static int area_is_lazy_private(const VmArea* area) {
     return area && (area->map_flags & VM_MAP_PRIVATE) != 0
         && (area->max_prot & VM_PROT_WRITE) != 0
@@ -104,16 +115,15 @@ static NevaStatus pager_retry_if_mapping_current(
     int current = pager_area_matches(
         area, virtual_page, backing, object, page_index, access)
         && vm_retained_find(&as->vm, virtual_page) == 0;
-    uintptr_t mapped_physical = current
-        ? mmu_get_physical(as, virtual_page) : 0;
+    int satisfied = current
+        && page_already_satisfies_access(as, virtual_page, access);
     vm_address_unlock(&as->vm, irq_state);
     if (!current) return terminal_status;
     // A matching request can be PREPARING on another CPU, or can complete
     // between snapshot acquisition and waiter attachment. Yield without
     // holding VM/pager locks; the retry either joins the ACTIVE request, maps
     // its resident page, or observes an authoritative mapping change.
-    return mapped_physical != 0
-        ? NEVA_STATUS_OK : NEVA_STATUS_WOULD_BLOCK;
+    return satisfied ? NEVA_STATUS_OK : NEVA_STATUS_WOULD_BLOCK;
 }
 
 typedef struct {
@@ -305,11 +315,17 @@ NevaStatus vm_fault_admit_pager(NevaThread* thread, uintptr_t address,
         goto unlock;
     }
     uintptr_t mapped_physical = mmu_get_physical(as, virtual_page);
-    if (mapped_physical != 0
-        && (access != VM_ACCESS_WRITE
-            || (area->map_flags & VM_MAP_SHARED) == 0)) {
-        status = NEVA_STATUS_BAD_STATE;
-        goto unlock;
+    if (mapped_physical != 0) {
+        if (page_already_satisfies_access(as, virtual_page, access)) {
+            // A peer thread already mapped this page with sufficient rights.
+            status = NEVA_STATUS_OK;
+            goto unlock;
+        }
+        if (access != VM_ACCESS_WRITE
+            || (area->map_flags & VM_MAP_SHARED) == 0) {
+            status = NEVA_STATUS_BAD_STATE;
+            goto unlock;
+        }
     }
     if (vm_retained_find(&as->vm, virtual_page) != 0) {
         status = NEVA_STATUS_BAD_STATE;
@@ -352,7 +368,14 @@ unlock:
             && mmu_get_physical(as, virtual_page) == 0
             && vm_retained_find(&as->vm, virtual_page) == 0;
         if (!still_valid) {
-            status = NEVA_STATUS_STALE;
+            if (pager_area_matches(area, virtual_page, backing, object,
+                                   page_index, access)
+                && vm_retained_find(&as->vm, virtual_page) == 0) {
+                status = page_already_satisfies_access(as, virtual_page, access)
+                    ? NEVA_STATUS_OK : NEVA_STATUS_WOULD_BLOCK;
+            } else {
+                status = NEVA_STATUS_STALE;
+            }
         } else if (mmu_prepare_user_tables(
                        as, virtual_page,
                        virtual_page + USER_PAGE_SIZE) < 0
@@ -389,7 +412,15 @@ unlock:
                 && mmu_get_physical(as, virtual_page) == 0
                 && vm_retained_find(&as->vm, virtual_page) == 0;
             if (!still_valid) {
-                status = NEVA_STATUS_STALE;
+                if (pager_area_matches(area, virtual_page, backing, object,
+                                       page_index, access)
+                    && vm_retained_find(&as->vm, virtual_page) == 0) {
+                    status = page_already_satisfies_access(
+                                 as, virtual_page, access)
+                        ? NEVA_STATUS_OK : NEVA_STATUS_WOULD_BLOCK;
+                } else {
+                    status = NEVA_STATUS_STALE;
+                }
             } else if (mmu_prepare_user_tables(
                            as, virtual_page,
                            virtual_page + USER_PAGE_SIZE) < 0
@@ -467,7 +498,9 @@ unlock:
                 NEVA_STATUS_CANCELLED, NULL);
         }
         pager_request_snapshot_release(&snapshot);
-        status = NEVA_STATUS_STALE;
+        status = pager_retry_if_mapping_current(
+            as, address, virtual_page, backing, object, page_index,
+            access, NEVA_STATUS_STALE);
         goto out;
     }
 
@@ -585,6 +618,14 @@ VmFaultResult vm_fault_resolve(AddressSpace* as, uintptr_t address,
             audit_metric_add(AUDIT_METRIC_COW_FAULT, 1);
         }
         return result;
+    }
+
+    if (mmu_get_physical(as, virtual_page) != 0
+        && vm_retained_find(&as->vm, virtual_page) == 0
+        && page_already_satisfies_access(as, virtual_page, access)) {
+        vm_address_unlock(&as->vm, irq_state);
+        vm_address_unpin(&as->vm);
+        return VM_FAULT_RESOLVED;
     }
 
     if (!area_is_lazy_private(area)

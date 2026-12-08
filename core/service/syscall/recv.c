@@ -22,6 +22,7 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
         frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BUSY;
         return 0;
     }
+    ipc_window_unmap(server);
     uint64_t flags = spinlock_acquire_irqsave(&port->lock);
     if (binding->owner_pid != server->id
         || binding->state != NEVA_SERVICE_BINDING_CURRENT

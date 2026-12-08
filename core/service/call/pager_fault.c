@@ -170,13 +170,6 @@ NevaStatus service_port_cancel_pager_fault(NevaObject* object,
     if (!cancelled.invocation_id) return NEVA_STATUS_NOT_FOUND;
 
     NevaThread* server = server_pid ? scheduler_find_by_pid(server_pid) : NULL;
-    if (server && server->service_invocation_id == cancelled.invocation_id) {
-        ipc_window_unmap(server);
-        service_abort_received_handles(server);
-        server->service_binding = NULL;
-        server->service_invocation_id = 0;
-        server->service_pager_id = 0;
-    }
     service_notify_kernel_completion(&cancelled, NEVA_STATUS_CANCELLED, server);
     service_release_call_resources(port, &cancelled);
     object_release(&port->base);
