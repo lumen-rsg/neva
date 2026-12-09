@@ -118,9 +118,13 @@ TrapSyscallResult trap_sys_ipc_recv(TrapFrame* frame) {
     } else {
         // No sender waiting — block until one arrives
         receiver->ipc_state = IPC_RECEIVING;
+        receiver->kernel_sp = (uint64_t)frame;
         scheduler_block_thread(receiver, BLOCK_REASON_IPC_RECEIVE);
         ipc_rendezvous_unlock(ipc_irq_state);
-        return trap_syscall_switch(scheduler_switch((uint64_t)frame));
+        if (scheduler_commit_current_block(receiver)) {
+            return trap_syscall_switch(scheduler_switch((uint64_t)frame));
+        }
+        return trap_syscall_continue();
     }
 
     ipc_rendezvous_unlock(ipc_irq_state);

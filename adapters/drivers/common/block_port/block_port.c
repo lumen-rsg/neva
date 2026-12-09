@@ -214,9 +214,11 @@ static int descriptor_valid(const NevaBlockClientQueue* queue,
         && descriptor->sector_count
                <= queue->sector_count - descriptor->start_sector
         && descriptor->data_length == byte_length
-        && descriptor->data_offset <= NEVA_BLOCK_PORT_DATA_BYTES
-        && byte_length <= NEVA_BLOCK_PORT_DATA_BYTES - descriptor->data_offset;
+        && descriptor->data_offset <= queue->data_bytes
+        && byte_length <= queue->data_bytes - descriptor->data_offset;
 }
+
+static uint8_t s_write_snapshot[NEVA_BLOCK_PORT_DATA_BYTES_MAX];
 
 static void process_descriptor(NevaBlockPort* port,
                                NevaBlockClientQueue* queue,
@@ -237,22 +239,33 @@ static void process_descriptor(NevaBlockPort* port,
         return;
     }
     if (descriptor->opcode == NEVA_BLOCK_OP_WRITE) {
-        if (!port->hw_ops->write_sector
+        if ((!port->hw_ops->write_sectors && !port->hw_ops->write_sector)
             || (hw_info->volume_flags & NEVA_BLOCK_VOLUME_FLAG_WRITE) == 0) {
             descriptor->status = NEVA_BLOCK_STATUS_READ_ONLY;
             return;
         }
-        uint8_t write_snapshot[NEVA_BLOCK_PORT_DATA_BYTES];
-        memcpy(write_snapshot, queue->data + descriptor->data_offset,
+        memcpy(s_write_snapshot, queue->data + descriptor->data_offset,
                descriptor->data_length);
-        for (uint32_t sector = 0; sector < descriptor->sector_count; sector++) {
-            const uint8_t* src = write_snapshot + sector * 512U;
-            if (port->hw_ops->write_sector(
-                    port->hw_ctx, descriptor->start_sector + sector, src) < 0) {
+        if (port->hw_ops->write_sectors) {
+            if (port->hw_ops->write_sectors(
+                    port->hw_ctx, descriptor->start_sector,
+                    descriptor->sector_count, s_write_snapshot) < 0) {
                 descriptor->status = NEVA_BLOCK_STATUS_IO;
                 return;
             }
-            descriptor->transferred_bytes += 512U;
+            descriptor->transferred_bytes = descriptor->data_length;
+        } else {
+            for (uint32_t sector = 0; sector < descriptor->sector_count;
+                 sector++) {
+                const uint8_t* src = s_write_snapshot + sector * 512U;
+                if (port->hw_ops->write_sector(
+                        port->hw_ctx, descriptor->start_sector + sector, src)
+                    < 0) {
+                    descriptor->status = NEVA_BLOCK_STATUS_IO;
+                    return;
+                }
+                descriptor->transferred_bytes += 512U;
+            }
         }
         if ((descriptor->flags & NEVA_BLOCK_REQUEST_FLAG_FUA) != 0
             && (!flush_supported || port->hw_ops->flush(port->hw_ctx) < 0)) {
@@ -262,18 +275,29 @@ static void process_descriptor(NevaBlockPort* port,
         descriptor->status = NEVA_BLOCK_STATUS_OK;
         return;
     }
-    if (!port->hw_ops->read_sector) {
+    if (!port->hw_ops->read_sectors && !port->hw_ops->read_sector) {
         descriptor->status = NEVA_BLOCK_STATUS_IO;
         return;
     }
-    for (uint32_t sector = 0; sector < descriptor->sector_count; sector++) {
-        uint8_t* dst = queue->data + descriptor->data_offset + sector * 512U;
-        if (port->hw_ops->read_sector(
-                port->hw_ctx, descriptor->start_sector + sector, dst) < 0) {
+    if (port->hw_ops->read_sectors) {
+        if (port->hw_ops->read_sectors(
+                port->hw_ctx, descriptor->start_sector,
+                descriptor->sector_count,
+                queue->data + descriptor->data_offset) < 0) {
             descriptor->status = NEVA_BLOCK_STATUS_IO;
             return;
         }
-        descriptor->transferred_bytes += 512U;
+        descriptor->transferred_bytes = descriptor->data_length;
+    } else {
+        for (uint32_t sector = 0; sector < descriptor->sector_count; sector++) {
+            uint8_t* dst = queue->data + descriptor->data_offset + sector * 512U;
+            if (port->hw_ops->read_sector(
+                    port->hw_ctx, descriptor->start_sector + sector, dst) < 0) {
+                descriptor->status = NEVA_BLOCK_STATUS_IO;
+                return;
+            }
+            descriptor->transferred_bytes += 512U;
+        }
     }
     descriptor->status = NEVA_BLOCK_STATUS_OK;
 }
@@ -379,6 +403,14 @@ static NevaStatus serve_volume_open_queue(NevaBlockPort* port,
         || open->reserved0 != 0 || open->reserved1 != 0) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
+    uint32_t req_bytes = open->maximum_request_sectors * 512U;
+    uint32_t data_bytes = (req_bytes + 4095U) & ~4095U;
+    if (data_bytes < NEVA_BLOCK_PORT_DATA_BYTES) {
+        data_bytes = NEVA_BLOCK_PORT_DATA_BYTES;
+    }
+    if (data_bytes > NEVA_BLOCK_PORT_DATA_BYTES_MAX) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
     for (uint32_t i = 0; i < NEVA_BLOCK_PORT_QUEUE_MAX; i++) {
         if (port->queues[i].active
             && port->queues[i].volume_id == hw_info->volume_id) {
@@ -452,6 +484,7 @@ static NevaStatus serve_volume_open_queue(NevaBlockPort* port,
         .flags = open->flags,
         .queue_depth = open->queue_depth,
         .maximum_request_sectors = open->maximum_request_sectors,
+        .data_bytes = data_bytes,
         .object_id = object_id,
         .volume_id = hw_info->volume_id,
         .owner_pid = call->caller_pid,
@@ -460,7 +493,7 @@ static NevaStatus serve_volume_open_queue(NevaBlockPort* port,
         .data = (uint8_t*)data_mapping,
     };
     memset(ring_mapping, 0, 4096U);
-    memset(data_mapping, 0, NEVA_BLOCK_PORT_DATA_BYTES);
+    memset(data_mapping, 0, data_bytes);
     *queue->ring = (NevaBlockRingHeaderV1){
         .magic = NEVA_BLOCK_RING_MAGIC,
         .version = NEVA_BLOCK_ABI_VERSION,
@@ -574,7 +607,7 @@ NevaStatus neva_block_port_serve_call(NevaBlockPort* port,
                     continue;
                 }
                 stats->active_queues++;
-                stats->charged_bytes += 8192U;
+                stats->charged_bytes += 4096U + queue->data_bytes;
                 stats->inflight_requests += (uint16_t)(
                     queue->ring->request_producer
                     - queue->ring->completion_consumer);
@@ -606,7 +639,7 @@ NevaStatus neva_block_port_serve_call(NevaBlockPort* port,
                 - queue->ring->completion_consumer),
             .maximum_request_sectors = queue->maximum_request_sectors,
             .flags = queue->flags,
-            .charged_bytes = 8192U,
+            .charged_bytes = 4096U + queue->data_bytes,
         };
         return NEVA_STATUS_OK;
     }

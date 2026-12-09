@@ -17,6 +17,7 @@ extern NevaThread* g_sched_threads[SCHED_MAX_THREADS];
 extern int g_sched_thread_count;
 extern SpinLock g_sched_lock;
 extern volatile int g_scheduler_active;
+extern uint32_t g_sched_idle_cpu_mask;
 extern uint64_t g_sched_next_wait_sequence;
 extern NevaThread* g_sched_deadline_head;
 extern NevaThread* g_sched_deadline_tail;
@@ -25,6 +26,8 @@ extern void kfree(void* ptr);
 extern void kfree_thread_owned(NevaThread* owner);
 
 // registry.c
+int sched_pick_idle_cpu_locked(void);
+void sched_wake_idle_cpu_if_needed(int target_cpu);
 void sched_make_runnable_locked(NevaThread* thread);
 void sched_mark_blocked_locked(NevaThread* thread);
 int sched_find_next_alive_locked(int start);

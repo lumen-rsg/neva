@@ -278,6 +278,9 @@ void scheduler_idle(void) {
         sched_reap_deferred();
         // Check if there's a runnable thread
         uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+        if (cl->cpu_id < 32U) {
+            g_sched_idle_cpu_mask &= ~(1U << cl->cpu_id);
+        }
         if (g_sched_thread_count > 0) {
             int next = sched_find_next_alive_locked(0);
             if (next != -1) {
@@ -297,14 +300,15 @@ void scheduler_idle(void) {
                 restore_context_and_eret(target_sp);
             }
         }
+        if (cl->cpu_id < 32U) {
+            g_sched_idle_cpu_mask |= (1U << cl->cpu_id);
+        }
         spinlock_release(&g_sched_lock);
         spinlock_irq_restore(flags);
 
         // Lock release sends SEV, including to this CPU. WFE here therefore
         // consumes our own event and turns idle CPUs into scheduler-lock
-        // spinners. Every online scheduler CPU has a periodic 1 ms timer;
-        // WFI ignores lock events and bounds discovery of newly runnable work
-        // by the next tick, including work published just before this wait.
+        // spinners. Wakeups send a targeted reschedule SGI when idle CPUs are parked.
         arch_cpu_wait_interrupt();
     }
 }

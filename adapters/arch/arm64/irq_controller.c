@@ -40,3 +40,7 @@ void irq_controller_unmask_line(uint32_t intid) {
 void irq_controller_send_reschedule(void) {
     gic_send_reschedule();
 }
+
+void irq_controller_wake_cpu(uint32_t cpu_id) {
+    gic_send_reschedule_cpu(cpu_id);
+}

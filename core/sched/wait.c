@@ -110,12 +110,15 @@ NevaStatus scheduler_pager_wait_complete(PagerRequestWaiter* waiter,
     if (!waiter) return NEVA_STATUS_INVALID_ARGUMENT;
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     NevaStatus status = pager_wait_state_complete(waiter, terminal_status);
+    int wake_cpu = (status == NEVA_STATUS_OK)
+        ? sched_pick_idle_cpu_locked() : -1;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
     if (status == NEVA_STATUS_OK) {
         pager_dependency_release(waiter->thread);
         pager_request_waiter_unpin(waiter);
         arch_cpu_send_event();
+        sched_wake_idle_cpu_if_needed(wake_cpu);
     }
     return status;
 }
@@ -175,13 +178,17 @@ void scheduler_unblock(NevaThread* t) {
     if (!t) return;
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     PagerRequestWaiter* pager_waiter = NULL;
+    int woke = 0;
     if (t->state == THREAD_BLOCKED || (t->state == THREAD_STOPPED
                                        && t->wait.reason != BLOCK_REASON_NONE)) {
         pager_waiter = sched_wait_cancel_locked(t, NEVA_STATUS_OK, 1);
+        woke = (t->state == THREAD_READY);
     }
+    int wake_cpu = woke ? sched_pick_idle_cpu_locked() : -1;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
     sched_finish_pager_wait_cancel(pager_waiter);
+    sched_wake_idle_cpu_if_needed(wake_cpu);
 }
 
 // ============================================================================

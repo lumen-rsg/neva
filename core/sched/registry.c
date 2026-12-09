@@ -2,12 +2,31 @@
 #include "arch_cpu.h"
 #include "cpulocal.h"
 #include "debug.h"
+#include "irq_controller.h"
 
 NevaThread* g_sched_threads[SCHED_MAX_THREADS];
 int g_sched_thread_count = 0;
 SpinLock g_sched_lock;
 volatile int g_scheduler_active = 0;
+uint32_t g_sched_idle_cpu_mask = 0;
 uint64_t g_sched_next_wait_sequence = 1;
+
+int sched_pick_idle_cpu_locked(void) {
+    uint32_t mask = g_sched_idle_cpu_mask;
+    if (mask == 0) return -1;
+    uint32_t self = cpulocal_get()->cpu_id;
+    uint32_t candidate = (self < 32U) ? (mask & ~(1U << self)) : mask;
+    if (candidate == 0) return -1;
+    uint32_t cpu = (uint32_t)__builtin_ctz(candidate);
+    g_sched_idle_cpu_mask &= ~(1U << cpu);
+    return (int)cpu;
+}
+
+void sched_wake_idle_cpu_if_needed(int target_cpu) {
+    if (target_cpu >= 0 && g_scheduler_active) {
+        irq_controller_wake_cpu((uint32_t)target_cpu);
+    }
+}
 
 static uint32_t reserved_thread_slots = 0;
 static uint32_t next_pid = 10;
@@ -109,11 +128,16 @@ int scheduler_add_thread_mode(NevaThread* thread, int start_suspended) {
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     int result = scheduler_add_thread_locked(thread, start_suspended);
     if (result < 0) LOG_ERROR0("sched: no thread slots!\n");
+    int wake_cpu = (result == 0 && !start_suspended)
+        ? sched_pick_idle_cpu_locked() : -1;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
 
     // Wake any idle secondary CPUs so they can pick up the new thread
-    if (result == 0 && !start_suspended) arch_cpu_send_event();
+    if (result == 0 && !start_suspended) {
+        arch_cpu_send_event();
+        sched_wake_idle_cpu_if_needed(wake_cpu);
+    }
     return result;
 }
 
@@ -130,8 +154,13 @@ int scheduler_add_group_thread(NevaThread* leader, NevaThread* sibling) {
         leader->tg_unreaped_siblings++;
         result = 0;
     }
+    int wake_cpu = (result == 0) ? sched_pick_idle_cpu_locked() : -1;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
+    if (result == 0) {
+        arch_cpu_send_event();
+        sched_wake_idle_cpu_if_needed(wake_cpu);
+    }
     return result;
 }
 
@@ -163,9 +192,14 @@ int scheduler_add_reserved_thread(NevaThread* thread, int start_suspended) {
     // The consumed reservation makes this insertion infallible unless the
     // scheduler's own accounting is corrupt.
     int result = scheduler_add_thread_locked(thread, start_suspended);
+    int wake_cpu = (result == 0 && !start_suspended)
+        ? sched_pick_idle_cpu_locked() : -1;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
-    if (result == 0 && !start_suspended) arch_cpu_send_event();
+    if (result == 0 && !start_suspended) {
+        arch_cpu_send_event();
+        sched_wake_idle_cpu_if_needed(wake_cpu);
+    }
     return result;
 }
 

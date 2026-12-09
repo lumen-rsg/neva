@@ -137,6 +137,16 @@ void gic_send_reschedule(void) {
                      : : "r"(sgi) : "memory");
 }
 
+void gic_send_reschedule_cpu(uint32_t cpu_id) {
+    if (cpu_id >= 16U) {
+        gic_send_reschedule();
+        return;
+    }
+    uint64_t sgi = ((uint64_t)RESCHEDULE_SGI_ID << 24) | (1ULL << cpu_id);
+    __asm__ volatile("dsb ishst\nmsr ICC_SGI1R_EL1, %0\nisb"
+                     : : "r"(sgi) : "memory");
+}
+
 uint32_t gic_acknowledge(void) {
     uint64_t intid;
     __asm__ volatile("mrs %0, ICC_IAR1_EL1" : "=r"(intid));

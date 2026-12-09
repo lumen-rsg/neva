@@ -77,10 +77,15 @@ TrapSyscallResult trap_sys_ipc_call(TrapFrame* frame) {
             ? buf_va : 0;
     caller->ipc_transfer_handle = transfer_h;
     caller->ipc_state = IPC_CALLING;
+    caller->kernel_sp = (uint64_t)frame;
     scheduler_block_thread(caller, BLOCK_REASON_IPC_CALL);
 
-    if (target->state == THREAD_BLOCKED && target->ipc_state == IPC_RECEIVING) {
+    if (target->state == THREAD_BLOCKED
+        && target->wait.reason == BLOCK_REASON_IPC_RECEIVE
+        && target->ipc_state == IPC_RECEIVING) {
         // Target is already waiting — deliver immediately
+        target->ipc_state = IPC_NONE;
+        target->ipc_recv_async = 0;
         target->ipc_msg = caller->ipc_msg;
         target->ipc_peer = caller->id;
 
@@ -94,16 +99,19 @@ TrapSyscallResult trap_sys_ipc_call(TrapFrame* frame) {
         }
 
         // Map buffer page into target's address space if present
-        if (caller->ipc_buf_paddr
-            && ipc_window_map(target, caller->ipc_buf_paddr,
-                              caller->ipc_buf_len) < 0) {
-            caller->ipc_state = IPC_NONE;
-            scheduler_cancel_current_block(caller);
-            ipc_buffer_cleanup_thread(caller);
-            scheduler_thread_release(target);
-            frame->x[0] = (uint64_t)-1;
-            ipc_rendezvous_unlock(ipc_irq_state);
-            return trap_syscall_continue();
+        if (caller->ipc_buf_paddr) {
+            if (ipc_window_map(target, caller->ipc_buf_paddr,
+                               caller->ipc_buf_len) < 0) {
+                caller->ipc_state = IPC_NONE;
+                scheduler_cancel_current_block(caller);
+                ipc_buffer_cleanup_thread(caller);
+                scheduler_thread_release(target);
+                frame->x[0] = (uint64_t)-1;
+                ipc_rendezvous_unlock(ipc_irq_state);
+                return trap_syscall_continue();
+            }
+        } else {
+            ipc_window_unmap(target);
         }
 
         // Deliver results to target's trap frame
@@ -121,8 +129,10 @@ TrapSyscallResult trap_sys_ipc_call(TrapFrame* frame) {
     ipc_rendezvous_unlock(ipc_irq_state);
     scheduler_thread_release(target);
 
-    // Switch to next runnable thread
-    return trap_syscall_switch(scheduler_switch((uint64_t)frame));
+    if (scheduler_commit_current_block(caller)) {
+        return trap_syscall_switch(scheduler_switch((uint64_t)frame));
+    }
+    return trap_syscall_continue();
 }
 
 void trap_sys_ipc_async_call(TrapFrame* frame) {
@@ -207,7 +217,10 @@ void trap_sys_ipc_async_call(TrapFrame* frame) {
     caller->async_count++;
 
     // If target is already RECEIVING, deliver immediately
-    if (target->state == THREAD_BLOCKED && target->ipc_state == IPC_RECEIVING) {
+    if (target->state == THREAD_BLOCKED
+        && target->wait.reason == BLOCK_REASON_IPC_RECEIVE
+        && target->ipc_state == IPC_RECEIVING) {
+        target->ipc_state = IPC_NONE;
         TrapFrame* target_frame = (TrapFrame*)(target->kernel_sp);
         target_frame->x[0] = caller->id;
         target_frame->x[1] = slot->msg.method;

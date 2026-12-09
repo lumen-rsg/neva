@@ -112,6 +112,9 @@ static int ring_valid(const NevaNetPort* port) {
 
 void neva_net_port_close_client(NevaNetPort* port) {
     if (!port) return;
+    if (port->hw_ops && port->hw_ops->set_client_event) {
+        port->hw_ops->set_client_event(port->hw_ctx, 0);
+    }
     if (port->client.ring && port->runtime.shm_unmap) {
         port->runtime.shm_unmap(port->runtime.ctx, port->client.ring_handle);
     }
@@ -168,8 +171,19 @@ void neva_net_port_process_rx(NevaNetPort* port) {
     if (!port || !port->hw_ops || !port->hw_ops->rx_poll) return;
     uint8_t rx_buf[NEVA_PACKET_BYTES_MAX];
     uint32_t length = 0;
-    while (port->hw_ops->rx_poll(port->hw_ctx, rx_buf, sizeof(rx_buf),
-                                 &length) > 0) {
+    uint64_t delivered = 0;
+    int polled = 0;
+    while (1) {
+        if (port->client.active && ring_valid(port)
+            && port->client.ring->rx_producer - port->client.ring->rx_consumer
+                   >= NEVA_PACKET_RING_DEPTH) {
+            break;
+        }
+        if (port->hw_ops->rx_poll(port->hw_ctx, rx_buf, sizeof(rx_buf),
+                                  &length) <= 0) {
+            break;
+        }
+        polled = 1;
         if (port->client.active && ring_valid(port) && length != 0
             && length <= NEVA_PACKET_BYTES_MAX
             && port->client.ring->rx_producer - port->client.ring->rx_consumer
@@ -191,13 +205,17 @@ void neva_net_port_process_rx(NevaNetPort* port) {
             net_barrier(port);
             port->client.ring->rx_producer++;
             port->rx_packets++;
-            if (port->runtime.event_signal) {
-                port->runtime.event_signal(port->runtime.ctx,
-                                           port->client.event_handle, 1);
-            }
+            delivered++;
         } else if (length != 0) {
             port->rejected_packets++;
         }
+    }
+    if (polled && port->hw_ops->rx_notify) {
+        port->hw_ops->rx_notify(port->hw_ctx);
+    }
+    if (delivered > 0 && port->runtime.event_signal && port->client.active) {
+        port->runtime.event_signal(port->runtime.ctx,
+                                   port->client.event_handle, delivered);
     }
 }
 
@@ -266,6 +284,10 @@ static NevaStatus open_ring(NevaNetPort* port,
         .generation = port->client.generation,
         .driver_epoch = hw_info->reset_generation,
     };
+    if (port->hw_ops && port->hw_ops->set_client_event) {
+        port->hw_ops->set_client_event(port->hw_ctx,
+                                       port->client.event_handle);
+    }
     return NEVA_STATUS_OK;
 }
 
@@ -330,6 +352,7 @@ NevaStatus neva_net_port_serve_call(NevaNetPort* port,
     }
     if (call->method == NET_DRIVER_RPC_KICK && call->payload_length == 0) {
         NevaStatus status = neva_net_port_process_tx(port);
+        if (port->hw_ops->service_irq) port->hw_ops->service_irq(port->hw_ctx);
         neva_net_port_process_rx(port);
         return status;
     }
@@ -369,13 +392,26 @@ int neva_net_port_run_service(const NevaNetHwOps* hw_ops, void* hw_ctx,
     NevaNetPort port;
     neva_net_port_init(&port, hw_ops, hw_ctx, 1ULL, logical_name, NULL);
     uint32_t system_handle = net_startup_handle("system", 0);
+    uint64_t counter_freq = system_handle
+        ? sys_rpc(system_handle, SYSTEM_RPC_COUNTER_FREQUENCY, 0, 0) : 0;
     while (1) {
         if (hw_ops->service_irq) hw_ops->service_irq(hw_ctx);
         neva_net_port_process_rx(&port);
-        uint64_t now = system_handle
-            ? sys_rpc(system_handle, SYSTEM_RPC_UPTIME, 0, 0) : 0;
+        uint64_t now_ns = 0;
+        if (system_handle) {
+            if (counter_freq != 0) {
+                uint64_t ticks = sys_rpc(
+                    system_handle, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+                now_ns = (ticks / counter_freq) * 1000000000ULL
+                    + ((ticks % counter_freq) * 1000000000ULL)
+                          / counter_freq;
+            } else {
+                now_ns = sys_rpc(system_handle, SYSTEM_RPC_UPTIME, 0, 0)
+                    * 1000000ULL;
+            }
+        }
         NevaServiceInvocation call = sys_service_recv(
-            binding, (now + 1U) * 1000000ULL);
+            binding, now_ns + 10000000ULL);
         if (call.status == NEVA_STATUS_WOULD_BLOCK
             || call.status == NEVA_STATUS_TIMED_OUT) {
             continue;

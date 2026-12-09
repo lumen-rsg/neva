@@ -110,9 +110,11 @@ int64_t scheduler_futex_wake(NevaThread* thread, uintptr_t uaddr, uint32_t op,
 
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     uint32_t woken = futex_wake_key_locked(key_space, key_addr, max_wake);
+    int wake_cpu = (woken > 0) ? sched_pick_idle_cpu_locked() : -1;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
     if (woken > 0) arch_cpu_send_event();
+    sched_wake_idle_cpu_if_needed(wake_cpu);
     return (int64_t)woken;
 }
 
@@ -147,9 +149,11 @@ int64_t scheduler_futex_requeue(NevaThread* thread, uintptr_t uaddr,
         t->wait.futex_key_addr = key_addr2;
         requeued++;
     }
+    int wake_cpu = (woken > 0) ? sched_pick_idle_cpu_locked() : -1;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
     if (woken > 0) arch_cpu_send_event();
+    sched_wake_idle_cpu_if_needed(wake_cpu);
     return (int64_t)(woken + requeued);
 }
 
@@ -158,9 +162,11 @@ void scheduler_futex_wake_private(AddressSpace* as, uintptr_t uaddr,
     if (!as || (uaddr & 3U) != 0) return;
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     uint32_t woken = futex_wake_key_locked(as, uaddr, max_wake);
+    int wake_cpu = (woken > 0) ? sched_pick_idle_cpu_locked() : -1;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
     if (woken > 0) arch_cpu_send_event();
+    sched_wake_idle_cpu_if_needed(wake_cpu);
 }
 
 void scheduler_futex_clear_and_wake(NevaThread* thread, uintptr_t uaddr) {
@@ -183,7 +189,9 @@ void scheduler_futex_clear_and_wake(NevaThread* thread, uintptr_t uaddr) {
     if (woken == 0) {
         woken = futex_wake_key_locked(as, uaddr, 1);
     }
+    int wake_cpu = (woken > 0) ? sched_pick_idle_cpu_locked() : -1;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
     if (woken > 0) arch_cpu_send_event();
+    sched_wake_idle_cpu_if_needed(wake_cpu);
 }

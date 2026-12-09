@@ -32,7 +32,8 @@ typedef struct {
 
 #define NEVA_BLOCK_PORT_QUEUE_MAX 4U
 #define NEVA_BLOCK_PORT_DATA_BYTES 4096U
-#define NEVA_BLOCK_PORT_SECTORS_MAX 8U
+#define NEVA_BLOCK_PORT_DATA_BYTES_MAX 65536U
+#define NEVA_BLOCK_PORT_SECTORS_MAX 128U
 
 typedef struct {
     uint64_t volume_id;
@@ -49,6 +50,10 @@ typedef struct {
     int (*read_sector)(void* ctx, uint64_t sector, uint8_t* out_512);
     int (*write_sector)(void* ctx, uint64_t sector, const uint8_t* in_512);
     int (*flush)(void* ctx);
+    int (*read_sectors)(void* ctx, uint64_t start_sector, uint32_t sector_count,
+                        uint8_t* out);
+    int (*write_sectors)(void* ctx, uint64_t start_sector,
+                         uint32_t sector_count, const uint8_t* in);
 } NevaBlockHwOps;
 
 typedef struct {
@@ -72,6 +77,7 @@ typedef struct {
     uint32_t flags;
     uint32_t queue_depth;
     uint32_t maximum_request_sectors;
+    uint32_t data_bytes;
     uint64_t object_id;
     uint64_t volume_id;
     uint32_t owner_pid;

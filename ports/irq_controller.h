@@ -10,3 +10,4 @@ void irq_controller_enable_line(uint32_t intid, uint8_t priority,
 void irq_controller_disable_line(uint32_t intid);
 void irq_controller_unmask_line(uint32_t intid);
 void irq_controller_send_reschedule(void);
+void irq_controller_wake_cpu(uint32_t cpu_id);

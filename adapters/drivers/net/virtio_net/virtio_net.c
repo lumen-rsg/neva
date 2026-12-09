@@ -42,17 +42,17 @@
 
 #define VRING_DESC_F_NEXT 1U
 #define VRING_DESC_F_WRITE 2U
-#define VNET_QUEUE_SIZE 16U
-#define VNET_DMA_BYTES 65536U
+#define VNET_QUEUE_SIZE 64U
+#define VNET_DMA_BYTES 131072U
 #define VNET_RX_DESC_OFFSET 0U
-#define VNET_RX_AVAIL_OFFSET 256U
+#define VNET_RX_AVAIL_OFFSET 1024U
 #define VNET_RX_USED_OFFSET 4096U
-#define VNET_RX_DATA_OFFSET 8192U
+#define VNET_TX_DESC_OFFSET 8192U
+#define VNET_TX_AVAIL_OFFSET 9216U
+#define VNET_TX_USED_OFFSET 12288U
+#define VNET_TX_DATA_OFFSET 16384U
+#define VNET_RX_DATA_OFFSET 20480U
 #define VNET_RX_SLOT_BYTES 1536U
-#define VNET_TX_DESC_OFFSET 32768U
-#define VNET_TX_AVAIL_OFFSET 33024U
-#define VNET_TX_USED_OFFSET 36864U
-#define VNET_TX_DATA_OFFSET 40960U
 #define VNET_HEADER_LEGACY_BYTES 10U
 #define VNET_HEADER_MODERN_BYTES 12U
 
@@ -96,11 +96,15 @@ typedef struct {
     uint16_t tx_available;
     uint16_t tx_used;
     uint64_t irq_count;
+    uint32_t client_event;
+    uint32_t irq_pending;
+    int irq_thread_started;
     uint8_t mac[6];
     uint8_t link_up;
 } VirtioNetDevice;
 
 static VirtioNetDevice g_dev;
+static uint8_t g_irq_stack[16384] __attribute__((aligned(16)));
 
 static uint32_t startup_handle(const char* name, uint32_t type) {
     NevaStartupHandleV1 record;
@@ -473,7 +477,7 @@ static int virtio_net_tx_frame(void* ctx, const uint8_t* frame,
             dev->tx_used = used->index;
             return 0;
         }
-        if ((spin & 0xFFFFU) == 0) sys_yield();
+        if (spin != 0 && (spin & 0xFFFFU) == 0) sys_yield();
     }
     return -1;
 }
@@ -507,16 +511,43 @@ static int virtio_net_rx_poll(void* ctx, uint8_t* frame_buf, uint32_t max_len,
         neva_memory_barrier();
         available->index++;
         neva_memory_barrier();
-        reg_write(dev, VIRTIO_MMIO_QUEUE_NOTIFY, 0);
         if (copied) return 1;
     }
     return 0;
 }
 
+static void virtio_net_rx_notify(void* ctx) {
+    VirtioNetDevice* dev = (VirtioNetDevice*)ctx;
+    if (dev) reg_write(dev, VIRTIO_MMIO_QUEUE_NOTIFY, 0);
+}
+
+static void virtio_net_set_client_event(void* ctx, uint32_t event_handle) {
+    VirtioNetDevice* dev = (VirtioNetDevice*)ctx;
+    if (dev) __atomic_store_n(&dev->client_event, event_handle, __ATOMIC_RELEASE);
+}
+
+static void virtio_net_irq_thread(uint64_t arg) {
+    VirtioNetDevice* dev = (VirtioNetDevice*)(uintptr_t)arg;
+    while (1) {
+        if (sys_event_wait(dev->irq_event, NEVA_DEADLINE_INFINITE, 0)
+            == NEVA_STATUS_OK) {
+            __atomic_store_n(&dev->irq_pending, 1U, __ATOMIC_RELEASE);
+            uint32_t ev = __atomic_load_n(&dev->client_event, __ATOMIC_ACQUIRE);
+            if (ev != 0) (void)sys_event_signal(ev, 1);
+        }
+    }
+}
+
 static void virtio_net_service_irq(void* ctx) {
     VirtioNetDevice* dev = (VirtioNetDevice*)ctx;
-    if (!dev || !dev->irq_handle
-        || sys_event_wait(dev->irq_event, 0, WAIT_NOHANG) != NEVA_STATUS_OK) {
+    if (!dev || !dev->irq_handle) return;
+    if (dev->irq_thread_started) {
+        if (__atomic_load_n(&dev->irq_pending, __ATOMIC_ACQUIRE) == 0) {
+            return;
+        }
+        __atomic_store_n(&dev->irq_pending, 0U, __ATOMIC_RELEASE);
+    } else if (sys_event_wait(dev->irq_event, 0, EVENT_WAIT_NONBLOCK)
+               != NEVA_STATUS_OK) {
         return;
     }
     uint32_t interrupt = reg_read(dev, VIRTIO_MMIO_INTERRUPT_STATUS);
@@ -538,11 +569,24 @@ static const NevaNetHwOps g_virtio_net_ops = {
     .tx_frame = virtio_net_tx_frame,
     .rx_poll = virtio_net_rx_poll,
     .service_irq = virtio_net_service_irq,
+    .rx_notify = virtio_net_rx_notify,
+    .set_client_event = virtio_net_set_client_event,
 };
 
 void main(void) {
     if (open_device_resources(&g_dev) < 0 || setup_device(&g_dev) < 0) {
         sys_exit(1);
+    }
+    NevaThreadCreateV1 irq_req = {
+        .magic = NEVA_THREAD_CREATE_MAGIC,
+        .version = NEVA_THREAD_CREATE_VERSION,
+        .size = sizeof(irq_req),
+        .entry = (uint64_t)(uintptr_t)virtio_net_irq_thread,
+        .stack = (uint64_t)(uintptr_t)(g_irq_stack + sizeof(g_irq_stack)),
+        .arg = (uint64_t)(uintptr_t)&g_dev,
+    };
+    if (sys_thread_create(&irq_req) > 0) {
+        g_dev.irq_thread_started = 1;
     }
     neva_println("DRV_VIRTIO_NET: ready");
     if (neva_net_port_run_service(&g_virtio_net_ops, &g_dev, "net0") < 0) {

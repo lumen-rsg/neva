@@ -40,10 +40,12 @@ NevaStatus scheduler_event_signal(NevaEvent* event, uint64_t count) {
         NevaThread* waiter = event->wait_head;
         event_complete_locked(waiter, NEVA_STATUS_OK);
     }
+    int wake_cpu = (delivered != 0) ? sched_pick_idle_cpu_locked() : -1;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
     audit_metric_add(AUDIT_METRIC_EVENT_WAKE_SIGNALED, delivered);
     if (delivered != 0) arch_cpu_send_event();
+    sched_wake_idle_cpu_if_needed(wake_cpu);
     return NEVA_STATUS_OK;
 }
 
@@ -62,10 +64,12 @@ NevaStatus scheduler_event_complete(NevaEvent* event, NevaStatus status) {
         event_complete_locked(event->wait_head, status);
         woke++;
     }
+    int wake_cpu = (woke > 0) ? sched_pick_idle_cpu_locked() : -1;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
     audit_metric_add(AUDIT_METRIC_EVENT_WAKE_COMPLETED, woke);
     if (woke) arch_cpu_send_event();
+    sched_wake_idle_cpu_if_needed(wake_cpu);
     return result;
 }
 
@@ -131,10 +135,12 @@ void scheduler_event_destroy(NevaEvent* event) {
         event_complete_locked(event->wait_head, NEVA_STATUS_PEER_CLOSED);
         woke++;
     }
+    int wake_cpu = (woke > 0) ? sched_pick_idle_cpu_locked() : -1;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
     audit_metric_add(AUDIT_METRIC_EVENT_WAKE_REVOKED, woke);
     if (woke) arch_cpu_send_event();
+    sched_wake_idle_cpu_if_needed(wake_cpu);
 }
 
 void scheduler_event_capability_removed(NevaEvent* event,
@@ -145,10 +151,12 @@ void scheduler_event_capability_removed(NevaEvent* event,
          waiter = waiter->wait.queue_next) {
         if (waiter->id == holder_pid) {
             event_complete_locked(waiter, NEVA_STATUS_PEER_CLOSED);
+            int wake_cpu = sched_pick_idle_cpu_locked();
             spinlock_release(&g_sched_lock);
             spinlock_irq_restore(flags);
             audit_metric_add(AUDIT_METRIC_EVENT_WAKE_REVOKED, 1);
             arch_cpu_send_event();
+            sched_wake_idle_cpu_if_needed(wake_cpu);
             return;
         }
     }

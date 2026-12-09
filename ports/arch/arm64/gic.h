@@ -11,3 +11,4 @@ void     gic_enable_spi_level(uint32_t spi_id, uint8_t priority);
 void     gic_disable_spi(uint32_t spi_id);
 void     gic_unmask_spi(uint32_t spi_id);
 void     gic_send_reschedule(void);
+void     gic_send_reschedule_cpu(uint32_t cpu_id);

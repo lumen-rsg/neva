@@ -25,9 +25,13 @@ TrapSyscallResult trap_sys_ipc_wait(TrapFrame* frame) {
         // No completed slot yet — block
         waiter->ipc_state = IPC_ASYNC_WAITING;
         waiter->ipc_wait_slot = 0xFF;
+        waiter->kernel_sp = (uint64_t)frame;
         scheduler_block_thread(waiter, BLOCK_REASON_IPC_ASYNC);
         ipc_rendezvous_unlock(ipc_irq_state);
-        return trap_syscall_switch(scheduler_switch((uint64_t)frame));
+        if (scheduler_commit_current_block(waiter)) {
+            return trap_syscall_switch(scheduler_switch((uint64_t)frame));
+        }
+        return trap_syscall_continue();
     }
 
     int s = (int)slot_param;
@@ -51,7 +55,11 @@ TrapSyscallResult trap_sys_ipc_wait(TrapFrame* frame) {
     // Block waiting for this specific slot
     waiter->ipc_state = IPC_ASYNC_WAITING;
     waiter->ipc_wait_slot = (uint8_t)s;
+    waiter->kernel_sp = (uint64_t)frame;
     scheduler_block_thread(waiter, BLOCK_REASON_IPC_ASYNC);
     ipc_rendezvous_unlock(ipc_irq_state);
-    return trap_syscall_switch(scheduler_switch((uint64_t)frame));
+    if (scheduler_commit_current_block(waiter)) {
+        return trap_syscall_switch(scheduler_switch((uint64_t)frame));
+    }
+    return trap_syscall_continue();
 }
