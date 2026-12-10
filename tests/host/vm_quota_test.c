@@ -56,7 +56,15 @@ static void parent_release(void* context, const VmQuota* delta) {
 int main(void) {
     int failed = 0;
     vm_area_pool_init();
-    failed += expect(vm_quota_system_init(32768, 10000) == NEVA_STATUS_OK,
+    uint64_t managed_pages = VM_LIMIT_COMMITTED_PRIVATE_PAGES * 4ULL;
+    uint64_t reserve_pages = managed_pages / 16U;
+    if (reserve_pages < VM_SYSTEM_RESERVE_MIN_PAGES) {
+        reserve_pages = VM_SYSTEM_RESERVE_MIN_PAGES;
+    }
+    uint64_t available_pages = reserve_pages
+        + VM_LIMIT_COMMITTED_PRIVATE_PAGES + 3856ULL;
+    failed += expect(vm_quota_system_init(managed_pages, available_pages)
+                         == NEVA_STATUS_OK,
                      "global quota initialization");
 
     VmAddressState first;
