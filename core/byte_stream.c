@@ -7,6 +7,12 @@
 #include "spinlock.h"
 #include "user_access.h"
 
+#ifdef NEVA_HOST_TEST
+#include <string.h>
+#else
+extern void* memcpy(void* dest, const void* src, size_t n);
+#endif
+
 extern void* kmalloc(size_t size);
 extern void kfree(void* pointer);
 
@@ -233,13 +239,25 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
         } else {
             if (size > stream->count) size = stream->count;
             result = size;
-            for (uint32_t i = 0; i < size; i++) {
-                uintptr_t destination = i < first ? destinations[0] + i : destinations[1] + i - first;
-                if (fault_access_store_u8((uint8_t*)destination,
-                        stream->bytes[(stream->head + i) % NEVA_BYTE_STREAM_CAPACITY]) < 0) {
+            size_t done = 0;
+            while (done < size) {
+                uint32_t ring_pos = (stream->head + (uint32_t)done)
+                    % NEVA_BYTE_STREAM_CAPACITY;
+                size_t contig = NEVA_BYTE_STREAM_CAPACITY - ring_pos;
+                size_t page_rem = done < first
+                    ? (first - done) : (size - done);
+                size_t chunk = size - done;
+                if (contig < chunk) chunk = contig;
+                if (page_rem < chunk) chunk = page_rem;
+                uintptr_t destination = done < first
+                    ? destinations[0] + done
+                    : destinations[1] + (done - first);
+                if (fault_access_copy((void*)destination,
+                                      &stream->bytes[ring_pos], chunk) < 0) {
                     result = NEVA_STATUS_FAULT;
                     break;
                 }
+                done += chunk;
             }
             if (result > 0) {
                 stream->head = (stream->head + size) % NEVA_BYTE_STREAM_CAPACITY;
@@ -253,9 +271,13 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
         // Every request up to IO_MAX is indivisible, including a full buffer.
         result = NEVA_STATUS_WOULD_BLOCK;
     } else {
-        uint32_t tail = (stream->head + stream->count) % NEVA_BYTE_STREAM_CAPACITY;
-        for (uint32_t i = 0; i < size; i++) {
-            stream->bytes[(tail + i) % NEVA_BYTE_STREAM_CAPACITY] = input[i];
+        uint32_t tail = (stream->head + stream->count)
+            % NEVA_BYTE_STREAM_CAPACITY;
+        size_t first_part = NEVA_BYTE_STREAM_CAPACITY - tail;
+        if (first_part > size) first_part = size;
+        memcpy(&stream->bytes[tail], input, first_part);
+        if (first_part < size) {
+            memcpy(&stream->bytes[0], input + first_part, size - first_part);
         }
         stream->count += size;
         result = size;

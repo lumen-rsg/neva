@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define TEST_PAGE_0 0x0000000000010000ULL
 #define TEST_PAGE_1 (TEST_PAGE_0 + MMU_PAGE_SIZE)
@@ -34,6 +35,13 @@ int fault_access_load_u8(const uint8_t* source, uint8_t* value) {
 int fault_access_store_u8(uint8_t* destination, uint8_t value) {
     if (!destination) return -1;
     *destination = value;
+    return 0;
+}
+
+int fault_access_copy(void* destination, const void* source, size_t size) {
+    if (size == 0) return 0;
+    if (!destination || !source) return -1;
+    memcpy(destination, source, size);
     return 0;
 }
 

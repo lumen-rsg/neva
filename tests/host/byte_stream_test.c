@@ -137,6 +137,13 @@ int fault_access_store_u8(uint8_t* destination, uint8_t value) {
     return 0;
 }
 
+int fault_access_copy(void* destination, const void* source, size_t size) {
+    assert(g_locked);
+    if (g_copy_fault) return -1;
+    if (size > 0) memcpy(destination, source, size);
+    return 0;
+}
+
 static int64_t call(uint32_t handle, uint32_t method, void* buffer, uint64_t size) {
     NevaThread caller = { 0 };
     NevaMessage msg = { .method = method, .arg0 = (uintptr_t)buffer, .arg1 = size, .caller = &caller };

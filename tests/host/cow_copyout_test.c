@@ -17,6 +17,12 @@ void kfree(void* ptr) { free(ptr); }
 void object_release(NevaObject* object) { (void)object; }
 int fault_access_load_u8(const uint8_t* source, uint8_t* value) { *value = *source; return 0; }
 int fault_access_store_u8(uint8_t* destination, uint8_t value) { *destination = value; return 0; }
+int fault_access_copy(void* destination, const void* source, size_t size) {
+    if (size == 0) return 0;
+    if (!destination || !source) return -1;
+    memcpy(destination, source, size);
+    return 0;
+}
 uint32_t pmm_frame_refcount(uintptr_t page) { assert(page == (uintptr_t)g_source); return g_refs; }
 int pmm_cow_claim(uintptr_t page) {
     assert(page == (uintptr_t)g_source);

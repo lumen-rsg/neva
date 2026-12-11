@@ -36,12 +36,16 @@ IConsole* g_console = NULL;
 #ifdef NEVA_FAULT_ACCESS_SELF_TEST
 static void run_fault_access_self_test(void) {
     uint8_t value = 0;
+    uint8_t scratch[16] = { 0 };
     uint8_t* unmapped = (uint8_t*)0x50000000UL;
     int load_result = fault_access_load_u8(unmapped, &value);
     int store_result = fault_access_store_u8(unmapped, 0xA5);
+    int copy_in_result = fault_access_copy(scratch, unmapped, sizeof(scratch));
+    int copy_out_result = fault_access_copy(unmapped, scratch, sizeof(scratch));
     CpuLocal* cpu = cpulocal_get();
 
     if (load_result == -1 && store_result == -1
+        && copy_in_result == -1 && copy_out_result == -1
         && cpu && cpu->user_access_fixup == 0) {
         LOG_INFO0("FAULT_ACCESS_TEST: PASS\n");
     } else {

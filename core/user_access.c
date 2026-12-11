@@ -8,6 +8,12 @@
 #include "thread.h"
 #include "vm_fault.h"
 
+#ifdef NEVA_HOST_TEST
+#include <string.h>
+#else
+extern void* memcpy(void* dest, const void* src, size_t n);
+#endif
+
 static int user_range_valid(uintptr_t address, size_t size) {
     if (size == 0) return 1;
     if (address > MMU_USER_VA_TOP) return 0;
@@ -43,7 +49,10 @@ int user_range_accessible(AddressSpace* as, uintptr_t address, size_t size,
 int copy_from_user(AddressSpace* as, void* kernel_dst, uintptr_t user_src,
                    size_t size) {
     if (size == 0) return 0;
-    if (!kernel_dst || !user_range_accessible(as, user_src, size, 0)) return -1;
+    if (!kernel_dst || !as || !user_range_valid(user_src, size)
+        || vm_user_range_prepare(as, user_src, size, 0) != NEVA_STATUS_OK) {
+        return -1;
+    }
 
     uint8_t* dst = (uint8_t*)kernel_dst;
     size_t copied = 0;
@@ -54,11 +63,7 @@ int copy_from_user(AddressSpace* as, void* kernel_dst, uintptr_t user_src,
 
         size_t chunk = page_chunk_size(current, size - copied);
         const uint8_t* src = physical_to_kernel(paddr);
-        for (size_t i = 0; i < chunk; i++) {
-            uint8_t value;
-            if (fault_access_load_u8(&src[i], &value) < 0) return -1;
-            dst[copied + i] = value;
-        }
+        if (fault_access_copy(&dst[copied], src, chunk) < 0) return -1;
         copied += chunk;
     }
     return 0;
@@ -67,7 +72,10 @@ int copy_from_user(AddressSpace* as, void* kernel_dst, uintptr_t user_src,
 int copy_to_user(AddressSpace* as, uintptr_t user_dst, const void* kernel_src,
                  size_t size) {
     if (size == 0) return 0;
-    if (!kernel_src || !user_range_accessible(as, user_dst, size, 1)) return -1;
+    if (!kernel_src || !as || !user_range_valid(user_dst, size)
+        || vm_user_range_prepare(as, user_dst, size, 1) != NEVA_STATUS_OK) {
+        return -1;
+    }
 
     const uint8_t* src = (const uint8_t*)kernel_src;
     size_t copied = 0;
@@ -78,9 +86,7 @@ int copy_to_user(AddressSpace* as, uintptr_t user_dst, const void* kernel_src,
 
         size_t chunk = page_chunk_size(current, size - copied);
         uint8_t* dst = physical_to_kernel(paddr);
-        for (size_t i = 0; i < chunk; i++) {
-            if (fault_access_store_u8(&dst[i], src[copied + i]) < 0) return -1;
-        }
+        if (fault_access_copy(dst, &src[copied], chunk) < 0) return -1;
         copied += chunk;
     }
     return 0;
@@ -99,7 +105,8 @@ int copy_string_from_user(AddressSpace* as, char* kernel_dst, size_t dst_size,
         return -1;
     }
 
-    for (size_t copied = 0; copied < readable; copied++) {
+    size_t copied = 0;
+    while (copied < readable) {
         uintptr_t current = user_src + copied;
         if (current < user_src || current > MMU_USER_VA_TOP) {
             kernel_dst[copied] = '\0';
@@ -112,14 +119,19 @@ int copy_string_from_user(AddressSpace* as, char* kernel_dst, size_t dst_size,
             return -1;
         }
 
-        uint8_t byte;
-        if (fault_access_load_u8(physical_to_kernel(paddr), &byte) < 0) {
-            kernel_dst[copied] = '\0';
-            return -1;
+        const uint8_t* page_src = physical_to_kernel(paddr);
+        size_t chunk = page_chunk_size(current, readable - copied);
+        for (size_t i = 0; i < chunk; i++) {
+            uint8_t byte;
+            if (fault_access_load_u8(&page_src[i], &byte) < 0) {
+                kernel_dst[copied + i] = '\0';
+                return -1;
+            }
+            char value = (char)byte;
+            kernel_dst[copied + i] = value;
+            if (value == '\0') return (int)(copied + i);
         }
-        char value = (char)byte;
-        kernel_dst[copied] = value;
-        if (value == '\0') return (int)copied;
+        copied += chunk;
     }
 
     kernel_dst[readable < dst_size ? readable : dst_size - 1] = '\0';
@@ -134,9 +146,8 @@ int copy_from_rpc(const NevaMessage* msg, void* kernel_dst, uintptr_t source,
     }
 
     const uint8_t* src = (const uint8_t*)source;
-    uint8_t* dst = (uint8_t*)kernel_dst;
     if (size > 0 && !src) return -1;
-    for (size_t i = 0; i < size; i++) dst[i] = src[i];
+    if (size > 0) memcpy(kernel_dst, src, size);
     return 0;
 }
 
@@ -150,7 +161,7 @@ int copy_to_rpc(const NevaMessage* msg, uintptr_t destination,
     uint8_t* dst = (uint8_t*)destination;
     const uint8_t* src = (const uint8_t*)kernel_src;
     if (size > 0 && !dst) return -1;
-    for (size_t i = 0; i < size; i++) dst[i] = src[i];
+    if (size > 0) memcpy(dst, src, size);
     return 0;
 }
 
