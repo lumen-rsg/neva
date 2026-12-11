@@ -305,6 +305,82 @@ uint64_t mmu_private_page_flags(uintptr_t paddr, VmProt prot) {
     return flags;
 }
 
+void mmu_remap_private_range(AddressSpace* as, uintptr_t start,
+                             uintptr_t end, VmProt prot) {
+    if (!as || !as->pgd || start >= end) return;
+    start &= ~((uintptr_t)MMU_PAGE_SIZE - 1);
+    uintptr_t pending[4];
+    uint32_t pending_count = 0U;
+    int flush_asid = 0;
+    uint64_t memory_type_mask = 7ULL << 2;
+    uintptr_t va = start;
+    while (va < end) {
+        uint64_t pte0 = as->pgd[pgd_index(va)];
+        if (!is_table(pte0)) {
+            uintptr_t next = ((va >> MMU_PGD_SHIFT) + 1ULL) << MMU_PGD_SHIFT;
+            if (next <= va || next >= end) break;
+            va = next;
+            continue;
+        }
+        uint64_t* pud = physical_to_kernel(pte_to_paddr(pte0));
+        uint64_t pte1 = pud[pud_index(va)];
+        if (!is_table(pte1)) {
+            uintptr_t next = ((va >> MMU_PUD_SHIFT) + 1ULL) << MMU_PUD_SHIFT;
+            if (next <= va || next >= end) break;
+            va = next;
+            continue;
+        }
+        uint64_t* pmd = physical_to_kernel(pte_to_paddr(pte1));
+        uint64_t pte2 = pmd[pmd_index(va)];
+        if (!is_table(pte2)) {
+            uintptr_t next = ((va >> MMU_PMD_SHIFT) + 1ULL) << MMU_PMD_SHIFT;
+            if (next <= va || next >= end) break;
+            va = next;
+            continue;
+        }
+        uint64_t* pte_table = physical_to_kernel(pte_to_paddr(pte2));
+        uintptr_t pmd_end = ((va >> MMU_PMD_SHIFT) + 1ULL) << MMU_PMD_SHIFT;
+        uintptr_t slice_end = (pmd_end > va && pmd_end < end) ? pmd_end : end;
+        while (va < slice_end) {
+            uint64_t* pte = &pte_table[pte_index(va)];
+            if (*pte & PTE_VALID) {
+                uintptr_t paddr = pte_to_paddr(*pte);
+                uint64_t old_flags = *pte & ~0x0000FFFFFFFFF000ULL;
+                uint64_t new_flags = mmu_private_page_flags(paddr, prot);
+                if ((old_flags & PTE_BACKING_MASK) == (new_flags & PTE_BACKING_MASK)
+                    && user_mapping_matches_area(as, va, new_flags)) {
+                    uint64_t new_pte = make_page_entry(paddr, new_flags);
+                    if ((*pte & memory_type_mask) != (new_pte & memory_type_mask)) {
+                        // Break-before-make when memory type attributes differ.
+                        *pte = 0;
+                        mmu_tlb_invalidate_page(as, va);
+                        *pte = new_pte;
+                        arch_mmu_publish_pte();
+                    } else if (*pte != new_pte) {
+                        *pte = new_pte;
+                        if (pending_count < 4U) {
+                            pending[pending_count++] = va;
+                        } else {
+                            flush_asid = 1;
+                        }
+                    }
+                }
+            }
+            uintptr_t next = va + MMU_PAGE_SIZE;
+            if (next <= va) goto flush;
+            va = next;
+        }
+    }
+flush:
+    if (flush_asid) {
+        mmu_tlb_invalidate_address_space(as);
+    } else {
+        for (uint32_t i = 0; i < pending_count; i++) {
+            mmu_tlb_invalidate_page(as, pending[i]);
+        }
+    }
+}
+
 int mmu_get_cow_page(AddressSpace* as, uintptr_t vaddr,
                      uintptr_t* out_paddr) {
     if (!as || !as->pgd || !out_paddr) return -1;

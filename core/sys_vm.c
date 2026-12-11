@@ -208,6 +208,12 @@ NevaStatus sys_vm_mprotect(NevaThread* current, uintptr_t address,
                                      &protection);
     if (status != NEVA_STATUS_OK) goto out;
 
+    if (as->vm.retained_count == 0U && prot != VM_PROT_NONE) {
+        vm_area_protect_commit(&protection);
+        mmu_remap_private_range(as, address, end, prot);
+        goto out;
+    }
+
     size_t retain_count = 0;
     for (uintptr_t va = address; va < end; va += USER_PAGE_SIZE) {
         uintptr_t hidden = vm_retained_find(&as->vm, va);

@@ -62,6 +62,10 @@ void mmu_sync_instruction_page(uintptr_t paddr);
 // Remap a single page under the same VM-lock/VMA precondition.
 int mmu_remap_page(AddressSpace* as, uintptr_t vaddr, uint64_t flags);
 
+// Remap private resident leaves across [start, end) with batched TLB maintenance.
+void mmu_remap_private_range(AddressSpace* as, uintptr_t start,
+                             uintptr_t end, VmProt prot);
+
 // Derive private leaf permissions from VMA protection and the frame's current
 // sharing state. A writable mapping stays read-only+COW while another frame
 // reference exists.

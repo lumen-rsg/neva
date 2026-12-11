@@ -209,8 +209,8 @@ uintptr_t shm_map(NevaThread* t, ShmRegion* shm, uint32_t handle,
         int rc = mmu_map_page(as, vaddr + i * PAGE_SIZE,
                               shm->pages[i], mapping_flags);
         if (rc != 0) {
-            for (uint32_t j = 0; j < i; j++) {
-                (void)mmu_unmap_page(as, vaddr + j * PAGE_SIZE);
+            if (i > 0U) {
+                mmu_unmap_range(as, vaddr, vaddr + (uintptr_t)i * PAGE_SIZE);
             }
             mmu_prune_empty_user_tables(as, vaddr, end);
             vm_area_remove_commit(&rollback);
@@ -272,9 +272,7 @@ int shm_unmap(NevaThread* t, uint32_t handle) {
         vm_address_unpin(&as->vm);
         return -1;
     }
-    for (uint32_t i = 0; i < mapping->page_count; i++) {
-        (void)mmu_unmap_page(as, mapping->vaddr + i * PAGE_SIZE);
-    }
+    mmu_unmap_range(as, mapping->vaddr, end);
     mmu_prune_empty_user_tables(as, mapping->vaddr, end);
     vm_area_remove_commit(&removal);
     vm_address_unlock(&as->vm, irq_state);
