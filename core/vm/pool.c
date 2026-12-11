@@ -3,6 +3,15 @@
 #include "spinlock.h"
 #include "vm_failure.h"
 
+#define VM_RETAINED_TABLE_POOL_COUNT 16U
+
+typedef struct VmRetainedTableSlot {
+    union {
+        VmRetainedPage* buckets[VM_RETAINED_DYNAMIC_BUCKETS];
+        struct VmRetainedTableSlot* next;
+    };
+} VmRetainedTableSlot;
+
 static VmArea g_vm_area_nodes[VM_GLOBAL_AREA_NODES];
 static VmArea* g_vm_area_free;
 static size_t g_vm_area_free_count;
@@ -11,6 +20,9 @@ static VmRetainedPage g_vm_retained_nodes[VM_LIMIT_RESIDENT_PAGES * 2U];
 static VmRetainedPage* g_vm_retained_free;
 static size_t g_vm_retained_free_count;
 static SpinLock g_vm_retained_pool_lock;
+static VmRetainedTableSlot g_vm_retained_tables[VM_RETAINED_TABLE_POOL_COUNT];
+static VmRetainedTableSlot* g_vm_retained_table_free;
+static SpinLock g_vm_retained_table_lock;
 
 VmArea* vm_area_node_acquire(void) {
     if (vm_failure_test_should_fail(VM_FAILURE_METADATA)) return NULL;
@@ -43,7 +55,9 @@ VmRetainedPage* vm_retained_node_acquire(void) {
     if (node) {
         g_vm_retained_free = node->next;
         g_vm_retained_free_count--;
+        node->prev = NULL;
         node->next = NULL;
+        node->hash_next = NULL;
     }
     spinlock_release(&g_vm_retained_pool_lock);
     spinlock_irq_restore(irq_state);
@@ -52,11 +66,38 @@ VmRetainedPage* vm_retained_node_acquire(void) {
 
 void vm_retained_node_release(VmRetainedPage* node) {
     if (!node) return;
+    node->prev = NULL;
+    node->hash_next = NULL;
     uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_retained_pool_lock);
     node->next = g_vm_retained_free;
     g_vm_retained_free = node;
     g_vm_retained_free_count++;
     spinlock_release(&g_vm_retained_pool_lock);
+    spinlock_irq_restore(irq_state);
+}
+
+VmRetainedPage** vm_retained_table_acquire(void) {
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_retained_table_lock);
+    VmRetainedTableSlot* slot = g_vm_retained_table_free;
+    if (slot) {
+        g_vm_retained_table_free = slot->next;
+    }
+    spinlock_release(&g_vm_retained_table_lock);
+    spinlock_irq_restore(irq_state);
+    if (!slot) return NULL;
+    for (size_t i = 0; i < VM_RETAINED_DYNAMIC_BUCKETS; i++) {
+        slot->buckets[i] = NULL;
+    }
+    return slot->buckets;
+}
+
+void vm_retained_table_release(VmRetainedPage** table) {
+    if (!table) return;
+    VmRetainedTableSlot* slot = (VmRetainedTableSlot*)(void*)table;
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_retained_table_lock);
+    slot->next = g_vm_retained_table_free;
+    g_vm_retained_table_free = slot;
+    spinlock_release(&g_vm_retained_table_lock);
     spinlock_irq_restore(irq_state);
 }
 
@@ -70,6 +111,7 @@ void vm_area_pool_init(void) {
         g_vm_area_free_count++;
     }
     spinlock_init(&g_vm_retained_pool_lock);
+    spinlock_init(&g_vm_retained_table_lock);
     vm_backing_pool_init();
     g_vm_retained_free = NULL;
     g_vm_retained_free_count = 0;
@@ -77,6 +119,11 @@ void vm_area_pool_init(void) {
         g_vm_retained_nodes[i].next = g_vm_retained_free;
         g_vm_retained_free = &g_vm_retained_nodes[i];
         g_vm_retained_free_count++;
+    }
+    g_vm_retained_table_free = NULL;
+    for (size_t i = 0; i < VM_RETAINED_TABLE_POOL_COUNT; i++) {
+        g_vm_retained_tables[i].next = g_vm_retained_table_free;
+        g_vm_retained_table_free = &g_vm_retained_tables[i];
     }
 }
 

@@ -120,6 +120,7 @@ void vm_area_protect_commit(VmAreaProtection* protection) {
         protection->split_nodes = next;
     }
 
+    vm_area_map_rebuild_index(map);
     protection->map = NULL;
 }
 

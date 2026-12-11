@@ -88,12 +88,17 @@ struct VmArea {
     VmArea* next;
 };
 
+#define VM_RETAINED_INLINE_BUCKETS  16U
+#define VM_RETAINED_DYNAMIC_BUCKETS 512U
+
 struct VmRetainedPage {
     uintptr_t virtual_address;
     uintptr_t physical_address;
     uint64_t claim_id;
     uint8_t state;
+    VmRetainedPage* prev;
     VmRetainedPage* next;
+    VmRetainedPage* hash_next;
 };
 
 typedef enum {
@@ -115,8 +120,12 @@ typedef struct {
     uint64_t owner_id;
 } VmAreaSpec;
 
+#define VM_AREA_INDEX_SLOTS 32U
+
 typedef struct {
     VmArea* head;
+    const VmArea* find_index[VM_AREA_INDEX_SLOTS];
+    uint32_t find_index_count;
     uint32_t area_count;
     VmQuota* quota;
 } VmAreaMap;
@@ -153,6 +162,11 @@ typedef struct {
 typedef struct {
     VmAreaMap areas;
     VmRetainedPage* retained_pages;
+    VmRetainedPage* retained_inline_buckets[VM_RETAINED_INLINE_BUCKETS];
+    VmRetainedPage** retained_buckets;
+    uint32_t retained_bucket_mask;
+    uint32_t retained_count;
+    uint32_t faulting_count;
     VmQuota quota;
     SpinLock lock;
     SpinLock lifetime_lock;

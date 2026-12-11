@@ -198,14 +198,8 @@ static void rollback_preparing(PagerObject* pager,
 
 static int object_page_is_resident_locked(const VmObject* object,
                                           uint64_t page_index) {
-    for (const VmObjectResidentPage* page = object->resident;
-         page; page = page->next) {
-        if (page->object_generation == object->generation
-            && page->page_index == page_index) {
-            return 1;
-        }
-    }
-    return 0;
+    return vm_object_resident_find_locked(
+        object, object->generation, page_index) != NULL;
 }
 
 NevaStatus pager_request_begin(PagerObject* pager, VmObject* object,

@@ -223,16 +223,13 @@ static NevaStatus writeback_spaces_collect(WritebackSpace* spaces,
 static VmObjectResidentPage* resident_find(
         VmObject* object, uint64_t object_generation,
         uint64_t page_index, uintptr_t physical_address) {
-    for (VmObjectResidentPage* page = object->resident;
-         page; page = page->next) {
-        if (page->object_generation == object_generation
-            && page->page_index == page_index
-            && (physical_address == 0
-                || page->physical_address == physical_address)) {
-            return page;
-        }
+    VmObjectResidentPage* page = vm_object_resident_find_locked(
+        object, object_generation, page_index);
+    if (!page) return NULL;
+    if (physical_address != 0 && page->physical_address != physical_address) {
+        return NULL;
     }
-    return NULL;
+    return page;
 }
 
 static void writeback_invalidate_counts_reset(VmObject* object) {
@@ -397,19 +394,18 @@ static NevaStatus writeback_invalidate_clean_range(
         }
     }
     if (status == NEVA_STATUS_OK) {
-        VmObjectResidentPage** link = &object->resident;
-        while (*link) {
-            VmObjectResidentPage* page = *link;
+        VmObjectResidentPage* page = object->resident;
+        while (page) {
+            VmObjectResidentPage* next = page->next;
             page->eviction_mappings = 0;
             if (page->object_generation == expected_generation
                 && page->page_index >= first_page
                 && page->page_index < end_page) {
-                *link = page->next;
+                vm_object_resident_unlink_locked(object, page);
                 page->next = evicted;
                 evicted = page;
-            } else {
-                link = &page->next;
             }
+            page = next;
         }
         object->resident_pages -= evicted_pages;
         object->pager->resident_pages -= evicted_pages;

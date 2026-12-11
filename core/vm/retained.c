@@ -1,5 +1,105 @@
 #include "vm_internal.h"
 
+static inline size_t retained_hash(uintptr_t virtual_address, uint32_t mask) {
+    uintptr_t page = virtual_address >> 12;
+    page ^= page >> 11;
+    return (size_t)(page & mask);
+}
+
+static void retained_ensure_table(VmAddressState* state) {
+    if (state->retained_buckets) return;
+    for (size_t i = 0; i < VM_RETAINED_INLINE_BUCKETS; i++) {
+        state->retained_inline_buckets[i] = NULL;
+    }
+    state->retained_buckets = state->retained_inline_buckets;
+    state->retained_bucket_mask = VM_RETAINED_INLINE_BUCKETS - 1U;
+}
+
+static void retained_maybe_grow(VmAddressState* state) {
+    if (state->retained_count < 32U
+        || state->retained_buckets != state->retained_inline_buckets) {
+        return;
+    }
+    VmRetainedPage** table = vm_retained_table_acquire();
+    if (!table) return;
+    uint32_t new_mask = VM_RETAINED_DYNAMIC_BUCKETS - 1U;
+    for (VmRetainedPage* page = state->retained_pages; page;
+         page = page->next) {
+        size_t bucket = retained_hash(page->virtual_address, new_mask);
+        page->hash_next = table[bucket];
+        table[bucket] = page;
+    }
+    for (size_t i = 0; i < VM_RETAINED_INLINE_BUCKETS; i++) {
+        state->retained_inline_buckets[i] = NULL;
+    }
+    state->retained_buckets = table;
+    state->retained_bucket_mask = new_mask;
+}
+
+static VmRetainedPage* retained_find_node(const VmAddressState* state,
+                                          uintptr_t virtual_address) {
+    if (!state || !state->retained_pages) return NULL;
+    VmRetainedPage* const* buckets = state->retained_buckets
+        ? state->retained_buckets : state->retained_inline_buckets;
+    uint32_t mask = state->retained_buckets
+        ? state->retained_bucket_mask : (VM_RETAINED_INLINE_BUCKETS - 1U);
+    size_t bucket = retained_hash(virtual_address, mask);
+    for (VmRetainedPage* page = buckets[bucket]; page; page = page->hash_next) {
+        if (page->virtual_address == virtual_address) return page;
+    }
+    return NULL;
+}
+
+static void retained_link(VmAddressState* state, VmRetainedPage* node) {
+    retained_ensure_table(state);
+    node->prev = NULL;
+    node->next = state->retained_pages;
+    if (state->retained_pages) state->retained_pages->prev = node;
+    state->retained_pages = node;
+
+    size_t bucket = retained_hash(node->virtual_address,
+                                  state->retained_bucket_mask);
+    node->hash_next = state->retained_buckets[bucket];
+    state->retained_buckets[bucket] = node;
+
+    state->retained_count++;
+    if (node->state == VM_PAGE_FAULTING) state->faulting_count++;
+    retained_maybe_grow(state);
+}
+
+static void retained_unlink(VmAddressState* state, VmRetainedPage* node) {
+    if (node->prev) node->prev->next = node->next;
+    else state->retained_pages = node->next;
+    if (node->next) node->next->prev = node->prev;
+
+    size_t bucket = retained_hash(node->virtual_address,
+                                  state->retained_bucket_mask);
+    VmRetainedPage** hash_link = &state->retained_buckets[bucket];
+    while (*hash_link) {
+        if (*hash_link == node) {
+            *hash_link = node->hash_next;
+            break;
+        }
+        hash_link = &(*hash_link)->hash_next;
+    }
+
+    if (node->state == VM_PAGE_FAULTING && state->faulting_count > 0) {
+        state->faulting_count--;
+    }
+    if (state->retained_count > 0) state->retained_count--;
+
+    node->prev = NULL;
+    node->next = NULL;
+    node->hash_next = NULL;
+
+    if (state->retained_count == 0 && state->retained_buckets != NULL
+        && state->retained_buckets != state->retained_inline_buckets) {
+        vm_retained_table_release(state->retained_buckets);
+        state->retained_buckets = state->retained_inline_buckets;
+        state->retained_bucket_mask = VM_RETAINED_INLINE_BUCKETS - 1U;
+    }
+}
+
 NevaStatus vm_retained_reserve(size_t count,
                                VmRetainedReservation* reservation) {
     if (!reservation || reservation->nodes || reservation->count != 0) {
@@ -36,11 +136,7 @@ NevaStatus vm_retained_publish(VmAddressState* state,
         || physical_address == 0) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    VmRetainedPage** link = &state->retained_pages;
-    while (*link && (*link)->virtual_address < virtual_address) {
-        link = &(*link)->next;
-    }
-    if (*link && (*link)->virtual_address == virtual_address) {
+    if (retained_find_node(state, virtual_address) != NULL) {
         return NEVA_STATUS_ALREADY_EXISTS;
     }
     VmRetainedPage* node = reservation->nodes;
@@ -49,37 +145,23 @@ NevaStatus vm_retained_publish(VmAddressState* state,
     node->virtual_address = virtual_address;
     node->physical_address = physical_address;
     node->state = VM_PAGE_RETAINED;
-    node->next = *link;
-    *link = node;
+    retained_link(state, node);
     return NEVA_STATUS_OK;
 }
 
 uintptr_t vm_retained_find(const VmAddressState* state,
                            uintptr_t virtual_address) {
-    if (!state) return 0;
-    for (const VmRetainedPage* page = state->retained_pages;
-         page && page->virtual_address <= virtual_address; page = page->next) {
-        if (page->virtual_address == virtual_address) {
-            return page->state == VM_PAGE_RETAINED
-                ? page->physical_address : 0;
-        }
-    }
-    return 0;
+    const VmRetainedPage* page = retained_find_node(state, virtual_address);
+    if (!page || page->state != VM_PAGE_RETAINED) return 0;
+    return page->physical_address;
 }
 
 uintptr_t vm_retained_take(VmAddressState* state, uintptr_t virtual_address) {
     if (!state) return 0;
-    VmRetainedPage** link = &state->retained_pages;
-    while (*link && (*link)->virtual_address < virtual_address) {
-        link = &(*link)->next;
-    }
-    if (!*link || (*link)->virtual_address != virtual_address
-        || (*link)->state != VM_PAGE_RETAINED) {
-        return 0;
-    }
-    VmRetainedPage* page = *link;
+    VmRetainedPage* page = retained_find_node(state, virtual_address);
+    if (!page || page->state != VM_PAGE_RETAINED) return 0;
     uintptr_t physical = page->physical_address;
-    *link = page->next;
+    retained_unlink(state, page);
     vm_retained_node_release(page);
     return physical;
 }
@@ -91,11 +173,7 @@ NevaStatus vm_fault_page_claim(VmAddressState* state,
         || (virtual_address & (USER_PAGE_SIZE - 1)) != 0) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    VmRetainedPage** link = &state->retained_pages;
-    while (*link && (*link)->virtual_address < virtual_address) {
-        link = &(*link)->next;
-    }
-    if (*link && (*link)->virtual_address == virtual_address) {
+    if (retained_find_node(state, virtual_address) != NULL) {
         return NEVA_STATUS_BUSY;
     }
     VmRetainedPage* page = vm_retained_node_acquire();
@@ -105,8 +183,7 @@ NevaStatus vm_fault_page_claim(VmAddressState* state,
     page->claim_id++;
     if (page->claim_id == 0) page->claim_id++;
     page->state = VM_PAGE_FAULTING;
-    page->next = *link;
-    *link = page;
+    retained_link(state, page);
     *claim_id = page->claim_id;
     return NEVA_STATUS_OK;
 }
@@ -114,37 +191,52 @@ NevaStatus vm_fault_page_claim(VmAddressState* state,
 int vm_fault_page_release(VmAddressState* state, uintptr_t virtual_address,
                           uint64_t claim_id) {
     if (!state) return 0;
-    VmRetainedPage** link = &state->retained_pages;
-    while (*link && (*link)->virtual_address < virtual_address) {
-        link = &(*link)->next;
-    }
-    if (!*link || (*link)->virtual_address != virtual_address
-        || (*link)->state != VM_PAGE_FAULTING
-        || (*link)->claim_id != claim_id) {
+    VmRetainedPage* page = retained_find_node(state, virtual_address);
+    if (!page || page->state != VM_PAGE_FAULTING
+        || page->claim_id != claim_id) {
         return 0;
     }
-    VmRetainedPage* page = *link;
-    *link = page->next;
+    retained_unlink(state, page);
     vm_retained_node_release(page);
     return 1;
 }
 
 size_t vm_fault_page_cancel_range(VmAddressState* state, uintptr_t start,
                                   uintptr_t end) {
-    if (!state || start >= end) return 0;
+    if (!state || start >= end || state->faulting_count == 0) return 0;
     size_t cancelled = 0;
-    VmRetainedPage** link = &state->retained_pages;
-    while (*link) {
-        VmRetainedPage* page = *link;
-        if (page->virtual_address >= end) break;
-        if (page->virtual_address < start
-            || page->state != VM_PAGE_FAULTING) {
-            link = &page->next;
-            continue;
+    if ((end - start) <= 16U * USER_PAGE_SIZE) {
+        uintptr_t offset = start & (USER_PAGE_SIZE - 1U);
+        uintptr_t va = start;
+        if (offset != 0) {
+            uintptr_t advance = USER_PAGE_SIZE - offset;
+            if (advance >= end - start) return 0;
+            va = start + advance;
         }
-        *link = page->next;
-        vm_retained_node_release(page);
-        cancelled++;
+        while (va < end && state->faulting_count != 0) {
+            VmRetainedPage* page = retained_find_node(state, va);
+            if (page && page->state == VM_PAGE_FAULTING) {
+                retained_unlink(state, page);
+                vm_retained_node_release(page);
+                cancelled++;
+            }
+            if (end - va <= USER_PAGE_SIZE) break;
+            va += USER_PAGE_SIZE;
+        }
+        return cancelled;
+    }
+
+    VmRetainedPage* page = state->retained_pages;
+    while (page && state->faulting_count != 0) {
+        VmRetainedPage* next = page->next;
+        if (page->state == VM_PAGE_FAULTING
+            && page->virtual_address >= start
+            && page->virtual_address < end) {
+            retained_unlink(state, page);
+            vm_retained_node_release(page);
+            cancelled++;
+        }
+        page = next;
     }
     return cancelled;
 }

@@ -1124,6 +1124,90 @@ static int test_image_relro_mprotect(void) {
     return failed;
 }
 
+static int test_retained_and_area_scaling(void) {
+    enum { SCALING_PAGES = 2048, SCALING_AREAS = 512 };
+    vm_area_pool_init();
+    VmAddressState state;
+    vm_address_state_init(&state);
+    size_t retained_before = vm_retained_pool_available();
+    int failed = 0;
+
+    VmRetainedReservation reservation = { 0 };
+    failed += expect(vm_retained_reserve(SCALING_PAGES, &reservation)
+                         == NEVA_STATUS_OK,
+                     "reserve 2048 retained nodes");
+    for (size_t i = 0; i < SCALING_PAGES; i++) {
+        uintptr_t va = TEST_PAGE(i);
+        uintptr_t pa = (uintptr_t)(0x80000000ULL + (i + 1U) * USER_PAGE_SIZE);
+        failed += expect(vm_retained_publish(&state, &reservation, va, pa)
+                             == NEVA_STATUS_OK,
+                         "publish scaling retained page");
+    }
+    failed += expect(state.retained_count == SCALING_PAGES
+                     && state.retained_bucket_mask
+                            == VM_RETAINED_DYNAMIC_BUCKETS - 1U,
+                     "retained hash table upgraded to dynamic buckets");
+    for (size_t i = 0; i < SCALING_PAGES; i++) {
+        uintptr_t expected_pa =
+            (uintptr_t)(0x80000000ULL + (i + 1U) * USER_PAGE_SIZE);
+        failed += expect(vm_retained_find(&state, TEST_PAGE(i)) == expected_pa,
+                         "find scaling retained page");
+    }
+
+    uint64_t claim = 0;
+    uintptr_t claim_va = TEST_PAGE(SCALING_PAGES + 2U);
+    failed += expect(vm_fault_page_claim(&state, claim_va, &claim)
+                         == NEVA_STATUS_OK,
+                     "claim page above scaling table");
+    failed += expect(state.faulting_count == 1U, "faulting count tracks claim");
+    failed += expect(vm_fault_page_cancel_range(
+                         &state, claim_va, claim_va + USER_PAGE_SIZE) == 1U,
+                     "small cancel range cancels claim via hash");
+    failed += expect(state.faulting_count == 0U, "faulting count returns to 0");
+
+    for (size_t i = 0; i < SCALING_PAGES; i++) {
+        uintptr_t expected_pa =
+            (uintptr_t)(0x80000000ULL + (i + 1U) * USER_PAGE_SIZE);
+        failed += expect(vm_retained_take(&state, TEST_PAGE(i)) == expected_pa,
+                         "take scaling retained page");
+    }
+    failed += expect(state.retained_count == 0U
+                     && state.retained_pages == NULL
+                     && state.retained_buckets == state.retained_inline_buckets,
+                     "draining returns dynamic table to pool");
+    failed += expect(vm_retained_pool_available() == retained_before,
+                     "scaling retained nodes returned");
+
+    for (size_t i = 0; i < SCALING_AREAS; i++) {
+        VmAreaSpec spec = anonymous_area(TEST_PAGE(i * 2U),
+                                         TEST_PAGE(i * 2U + 1U),
+                                         (uint64_t)(i + 1U));
+        failed += expect(vm_area_insert(&state.areas, &spec) == NEVA_STATUS_OK,
+                         "insert scaling VMA");
+    }
+    failed += expect(state.areas.find_index_count > 0U,
+                     "area skip index built");
+    failed += expect(vm_area_check_invariants(&state.areas) == 0,
+                     "scaling VMA invariants hold");
+    failed += expect(vm_area_find(&state.areas, TEST_PAGE(0) - USER_PAGE_SIZE)
+                         == NULL,
+                     "find before first VMA returns NULL");
+    for (size_t i = 0; i < SCALING_AREAS; i++) {
+        const VmArea* area = vm_area_find(&state.areas, TEST_PAGE(i * 2U));
+        failed += expect(area != NULL && area->owner_id == (uint64_t)(i + 1U),
+                         "find scaling VMA via index");
+        failed += expect(
+            vm_area_find(&state.areas, TEST_PAGE(i * 2U + 1U)) == NULL,
+            "find scaling gap returns NULL");
+    }
+    failed += expect(vm_address_begin_destroy(&state) == NEVA_STATUS_OK
+                     && vm_address_finish_destroy(&state) == NEVA_STATUS_OK,
+                     "destroy scaling address state");
+    failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
+                     "scaling VMA nodes returned");
+    return failed;
+}
+
 int main(void) {
     int failed = 0;
     failed += test_range_and_layout();
@@ -1142,6 +1226,7 @@ int main(void) {
     failed += test_fault_claim_cancellation();
     failed += test_executable_address_policy();
     failed += test_image_relro_mprotect();
+    failed += test_retained_and_area_scaling();
     if (failed == 0) puts("vm_test: PASS");
     return failed == 0 ? 0 : 1;
 }

@@ -8,6 +8,13 @@ void vm_address_state_init(VmAddressState* state) {
     state->quota = (VmQuota){ 0 };
     state->areas.quota = &state->quota;
     state->retained_pages = NULL;
+    for (size_t i = 0; i < VM_RETAINED_INLINE_BUCKETS; i++) {
+        state->retained_inline_buckets[i] = NULL;
+    }
+    state->retained_buckets = state->retained_inline_buckets;
+    state->retained_bucket_mask = VM_RETAINED_INLINE_BUCKETS - 1U;
+    state->retained_count = 0;
+    state->faulting_count = 0;
     spinlock_init(&state->lock);
     spinlock_init(&state->lifetime_lock);
     state->lifetime_state = 1U;
@@ -75,6 +82,14 @@ NevaStatus vm_address_finish_destroy(VmAddressState* state) {
     spinlock_irq_restore(irq_state);
     if (status != NEVA_STATUS_OK) return status;
     vm_area_map_destroy(&state->areas);
+    if (state->retained_buckets != NULL
+        && state->retained_buckets != state->retained_inline_buckets) {
+        vm_retained_table_release(state->retained_buckets);
+    }
+    state->retained_buckets = state->retained_inline_buckets;
+    state->retained_bucket_mask = VM_RETAINED_INLINE_BUCKETS - 1U;
+    state->retained_count = 0;
+    state->faulting_count = 0;
     vm_area_backing_reap_deferred();
     return NEVA_STATUS_OK;
 }

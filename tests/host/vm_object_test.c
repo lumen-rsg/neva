@@ -53,6 +53,57 @@ static int expect(int condition, const char* name) {
     return 1;
 }
 
+static int test_resident_scaling(void) {
+    int failed = 0;
+    const uint64_t pages = 512;
+    VmObject* obj = vm_object_create_anonymous(
+        pages * USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+        VM_OBJECT_FLAG_RESIZABLE);
+    failed += expect(obj != NULL, "scaling object created");
+    if (!obj) return failed;
+
+    for (uint64_t i = 0; i < pages; i++) {
+        VmObjectResidentPage* node = (VmObjectResidentPage*)kmalloc(
+            sizeof(VmObjectResidentPage));
+        failed += expect(node != NULL, "scaling node alloc");
+        if (!node) break;
+        node->physical_address = (uintptr_t)((0x10000ULL + i) * USER_PAGE_SIZE);
+        node->object_generation = obj->generation;
+        node->page_index = i;
+        vm_object_resident_insert_locked(obj, node);
+        obj->resident_pages++;
+    }
+    for (uint64_t i = 0; i < pages; i++) {
+        VmObjectResidentPage* found = vm_object_resident_find_locked(
+            obj, obj->generation, i);
+        failed += expect(
+            found != NULL
+                && found->physical_address
+                       == (uintptr_t)((0x10000ULL + i) * USER_PAGE_SIZE),
+            "scaling resident lookup");
+    }
+    failed += expect(
+        vm_object_resident_find_locked(obj, obj->generation, pages) == NULL,
+        "scaling resident miss");
+    failed += expect(vm_object_resize_anonymous(obj, (pages / 2) * USER_PAGE_SIZE)
+                         == NEVA_STATUS_OK,
+                     "scaling shrink unlinks upper half");
+    failed += expect(obj->resident_pages == pages / 2,
+                     "scaling resident count after shrink");
+    for (uint64_t i = 0; i < pages / 2; i++) {
+        failed += expect(
+            vm_object_resident_find_locked(obj, obj->generation, i) != NULL,
+            "scaling lower half retained");
+    }
+    for (uint64_t i = pages / 2; i < pages; i++) {
+        failed += expect(
+            vm_object_resident_find_locked(obj, obj->generation, i) == NULL,
+            "scaling upper half removed");
+    }
+    obj->base.vtable->destroy(&obj->base);
+    return failed;
+}
+
 int main(void) {
     int failed = 0;
     failed += expect(vm_object_validate_anonymous(
@@ -106,6 +157,7 @@ int main(void) {
     }
     if (first) first->base.vtable->destroy(&first->base);
     if (second) second->base.vtable->destroy(&second->base);
+    failed += test_resident_scaling();
 
     if (failed != 0) return 1;
     puts("vm_object_test: PASS");

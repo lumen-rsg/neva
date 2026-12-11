@@ -77,9 +77,30 @@ int vm_area_merges_after(const VmAreaSpec* spec, const VmArea* area) {
                                      area->backing_offset, area->object);
 }
 
+void vm_area_map_rebuild_index(VmAreaMap* map) {
+    if (!map) return;
+    if (map->area_count <= 8U || !map->head) {
+        map->find_index_count = 0;
+        return;
+    }
+    uint32_t stride = (map->area_count + VM_AREA_INDEX_SLOTS - 1U)
+        / VM_AREA_INDEX_SLOTS;
+    if (stride == 0U) stride = 1U;
+    uint32_t index = 0;
+    uint32_t count = 0;
+    for (const VmArea* area = map->head;
+         area && count < VM_AREA_INDEX_SLOTS; area = area->next, index++) {
+        if ((index % stride) == 0U) {
+            map->find_index[count++] = area;
+        }
+    }
+    map->find_index_count = count;
+}
+
 void vm_area_map_init(VmAreaMap* map) {
     if (!map) return;
     map->head = NULL;
+    map->find_index_count = 0;
     map->area_count = 0;
     map->quota = NULL;
 }
@@ -97,6 +118,7 @@ void vm_area_map_destroy(VmAreaMap* map) {
         area = next;
     }
     map->head = NULL;
+    map->find_index_count = 0;
     map->area_count = 0;
 }
 
@@ -153,6 +175,7 @@ NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec) {
             map->area_count--;
             vm_area_release_backing(next);
             vm_area_node_release(next);
+            vm_area_map_rebuild_index(map);
         }
         return NEVA_STATUS_OK;
     }
@@ -167,6 +190,7 @@ NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec) {
     if (previous) previous->next = inserted;
     else map->head = inserted;
     map->area_count++;
+    vm_area_map_rebuild_index(map);
     return NEVA_STATUS_OK;
 }
 
@@ -305,6 +329,7 @@ void vm_area_remove_commit(VmAreaRemoval* removal) {
 
     vm_area_release_backing(split_node);
     vm_area_node_release(split_node);
+    vm_area_map_rebuild_index(map);
     removal->map = NULL;
     removal->split_node = NULL;
 }
@@ -353,8 +378,20 @@ NevaStatus vm_area_clone_inheritable(VmAreaMap* destination,
 }
 
 const VmArea* vm_area_find(const VmAreaMap* map, uintptr_t address) {
-    if (!map) return NULL;
-    for (const VmArea* area = map->head; area; area = area->next) {
+    if (!map || !map->head) return NULL;
+    const VmArea* start = map->head;
+    if (map->find_index_count > 0U) {
+        if (address < map->find_index[0]->start) return NULL;
+        uint32_t lo = 0U;
+        uint32_t hi = map->find_index_count;
+        while (lo + 1U < hi) {
+            uint32_t mid = lo + (hi - lo) / 2U;
+            if (map->find_index[mid]->start <= address) lo = mid;
+            else hi = mid;
+        }
+        start = map->find_index[lo];
+    }
+    for (const VmArea* area = start; area; area = area->next) {
         if (address < area->start) return NULL;
         if (address < area->end) return area;
     }
@@ -362,7 +399,19 @@ const VmArea* vm_area_find(const VmAreaMap* map, uintptr_t address) {
 }
 
 int vm_area_check_invariants(const VmAreaMap* map) {
-    if (!map || map->area_count > VM_MAX_AREAS_PER_PROCESS) return -1;
+    if (!map || map->area_count > VM_MAX_AREAS_PER_PROCESS
+        || map->find_index_count > VM_AREA_INDEX_SLOTS) {
+        return -1;
+    }
+    if (map->find_index_count > 0U) {
+        if (!map->head || map->find_index[0] != map->head) return -1;
+        for (uint32_t i = 1U; i < map->find_index_count; i++) {
+            if (!map->find_index[i]
+                || map->find_index[i]->start <= map->find_index[i - 1U]->start) {
+                return -1;
+            }
+        }
+    }
     uint32_t count = 0;
     uintptr_t previous_end = 0;
     for (const VmArea* area = map->head; area; area = area->next) {

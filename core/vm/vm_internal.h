@@ -17,7 +17,11 @@ VmAreaSpec vm_area_spec_from_area(const VmArea* area);
 int vm_area_merges_before(const VmArea* area, const VmAreaSpec* spec);
 int vm_area_merges_after(const VmAreaSpec* spec, const VmArea* area);
 
+void vm_area_map_rebuild_index(VmAreaMap* map);
+
 VmArea* vm_area_node_acquire(void);
 void vm_area_node_release(VmArea* node);
 VmRetainedPage* vm_retained_node_acquire(void);
 void vm_retained_node_release(VmRetainedPage* node);
+VmRetainedPage** vm_retained_table_acquire(void);
+void vm_retained_table_release(VmRetainedPage** table);

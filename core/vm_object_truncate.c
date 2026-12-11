@@ -68,14 +68,7 @@ static NevaStatus truncate_spaces_collect(VmObjectTruncateSpace* spaces,
 
 static VmObjectResidentPage* truncate_resident_find(
         VmObject* object, uint64_t generation, uint64_t page_index) {
-    for (VmObjectResidentPage* page = object->resident;
-         page; page = page->next) {
-        if (page->object_generation == generation
-            && page->page_index == page_index) {
-            return page;
-        }
-    }
-    return NULL;
+    return vm_object_resident_find_locked(object, generation, page_index);
 }
 
 static NevaStatus truncate_space_suffix(
@@ -271,18 +264,18 @@ NevaStatus vm_object_truncate(VmObject* object, uint64_t offset,
     }
 
     if (status == NEVA_STATUS_OK) {
-        VmObjectResidentPage** link = &object->resident;
-        while (*link) {
-            VmObjectResidentPage* page = *link;
+        VmObjectResidentPage* page = object->resident;
+        while (page) {
+            VmObjectResidentPage* next = page->next;
             page->eviction_mappings = 0;
             if (page->page_index >= new_page_count) {
-                *link = page->next;
+                vm_object_resident_unlink_locked(object, page);
                 page->next = evicted;
                 evicted = page;
             } else {
                 page->object_generation = new_generation;
-                link = &page->next;
             }
+            page = next;
         }
         object->resident_pages -= evicted_pages;
         object->pager->resident_pages -= evicted_pages;

@@ -9,6 +9,9 @@
 struct PagerObject;
 struct VmAreaBacking;
 
+#define VM_OBJECT_INLINE_BUCKETS 8U
+#define VM_OBJECT_DYNAMIC_BUCKETS (USER_PAGE_SIZE / sizeof(void*))
+
 typedef struct VmObjectResidentPage {
     uintptr_t physical_address;
     uint64_t object_generation;
@@ -18,7 +21,9 @@ typedef struct VmObjectResidentPage {
     uint64_t writeback_generation;
     NevaStatus dirty_error;
     uint32_t eviction_mappings;
+    struct VmObjectResidentPage* prev;
     struct VmObjectResidentPage* next;
+    struct VmObjectResidentPage* hash_next;
 } VmObjectResidentPage;
 
 typedef struct VmObject {
@@ -40,6 +45,9 @@ typedef struct VmObject {
     VmProt max_prot;
     uint32_t flags;
     VmObjectResidentPage* resident;
+    VmObjectResidentPage* resident_inline_buckets[VM_OBJECT_INLINE_BUCKETS];
+    VmObjectResidentPage** resident_buckets;
+    uint32_t resident_bucket_mask;
 } VmObject;
 
 NevaStatus vm_object_validate_anonymous(uint64_t size_bytes,
@@ -70,6 +78,15 @@ NevaStatus vm_object_invalidate_clean(VmObject* object, uint64_t offset,
                                       uint64_t length,
                                       uint64_t expected_generation,
                                       uint64_t* evicted_pages_out);
+// Lookup, insertion, and unlinking helpers for callers holding object->lock.
+// When generation is zero, find matches any object_generation on the VMO.
+VmObjectResidentPage* vm_object_resident_find_locked(
+    const VmObject* object, uint64_t generation, uint64_t page_index);
+void vm_object_resident_insert_locked(VmObject* object,
+                                      VmObjectResidentPage* page);
+void vm_object_resident_unlink_locked(VmObject* object,
+                                      VmObjectResidentPage* page);
+
 NevaStatus vm_object_truncate(VmObject* object, uint64_t offset,
                               uint64_t length, uint64_t new_size,
                               uint64_t expected_generation,

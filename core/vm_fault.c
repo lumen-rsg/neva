@@ -140,15 +140,12 @@ static void pager_dirty_delivery_complete(void* opaque, NevaStatus status,
     if (status != NEVA_STATUS_OK) {
         uint64_t irq_state = spinlock_acquire_irqsave(
             &delivery->object->lock);
-        for (VmObjectResidentPage* page = delivery->object->resident;
-             page; page = page->next) {
-            if (page->page_index == delivery->page_index
-                && (page->dirty_generation == delivery->dirty_generation
-                    || page->pending_dirty_generation
-                           == delivery->dirty_generation)) {
-                page->dirty_error = status;
-                break;
-            }
+        VmObjectResidentPage* page = vm_object_resident_find_locked(
+            delivery->object, 0, delivery->page_index);
+        if (page && (page->dirty_generation == delivery->dirty_generation
+                     || page->pending_dirty_generation
+                            == delivery->dirty_generation)) {
+            page->dirty_error = status;
         }
         spinlock_release(&delivery->object->lock);
         spinlock_irq_restore(irq_state);
@@ -174,19 +171,14 @@ static NevaStatus pager_mark_shared_dirty(
     if (!delivery) return NEVA_STATUS_NO_MEMORY;
 
     uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
-    VmObjectResidentPage* resident = NULL;
+    VmObjectResidentPage* resident = vm_object_resident_find_locked(
+        object, object->generation, page_index);
+    if (resident && resident->physical_address != mapped_physical) {
+        resident = NULL;
+    }
     int delivery_prepared = 0;
     int delivery_queued = 0;
     uint64_t prepared_generation = 0;
-    for (VmObjectResidentPage* page = object->resident;
-         page; page = page->next) {
-        if (page->object_generation == object->generation
-            && page->page_index == page_index
-            && page->physical_address == mapped_physical) {
-            resident = page;
-            break;
-        }
-    }
     NevaStatus status = NEVA_STATUS_OK;
     if (!resident || object->generation == 0
         || page_index >= object->size_bytes / USER_PAGE_SIZE) {
@@ -238,16 +230,12 @@ static NevaStatus pager_mark_shared_dirty(
             &notification, NULL, pager_dirty_delivery_complete, delivery);
         delivery_queued = status == NEVA_STATUS_OK;
         object_irq_state = spinlock_acquire_irqsave(&object->lock);
-        resident = NULL;
-        for (VmObjectResidentPage* page = object->resident;
-             page; page = page->next) {
-            if (page->page_index == page_index
-                && page->physical_address == mapped_physical
-                && page->pending_dirty_generation
-                       == prepared_generation) {
-                resident = page;
-                break;
-            }
+        resident = vm_object_resident_find_locked(object, 0, page_index);
+        if (resident
+            && (resident->physical_address != mapped_physical
+                || resident->pending_dirty_generation
+                       != prepared_generation)) {
+            resident = NULL;
         }
         if (!resident) {
             status = NEVA_STATUS_STALE;
