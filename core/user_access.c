@@ -49,8 +49,15 @@ int user_range_accessible(AddressSpace* as, uintptr_t address, size_t size,
 int copy_from_user(AddressSpace* as, void* kernel_dst, uintptr_t user_src,
                    size_t size) {
     if (size == 0) return 0;
-    if (!kernel_dst || !as || !user_range_valid(user_src, size)
-        || vm_user_range_prepare(as, user_src, size, 0) != NEVA_STATUS_OK) {
+    if (!kernel_dst || !as || !user_range_valid(user_src, size)) return -1;
+    if (size <= page_chunk_size(user_src, size)) {
+        uintptr_t paddr;
+        if (mmu_translate_user(as, user_src, 0, &paddr) == 0) {
+            return fault_access_copy(
+                kernel_dst, physical_to_kernel(paddr), size) < 0 ? -1 : 0;
+        }
+    }
+    if (vm_user_range_prepare(as, user_src, size, 0) != NEVA_STATUS_OK) {
         return -1;
     }
 
@@ -72,8 +79,15 @@ int copy_from_user(AddressSpace* as, void* kernel_dst, uintptr_t user_src,
 int copy_to_user(AddressSpace* as, uintptr_t user_dst, const void* kernel_src,
                  size_t size) {
     if (size == 0) return 0;
-    if (!kernel_src || !as || !user_range_valid(user_dst, size)
-        || vm_user_range_prepare(as, user_dst, size, 1) != NEVA_STATUS_OK) {
+    if (!kernel_src || !as || !user_range_valid(user_dst, size)) return -1;
+    if (size <= page_chunk_size(user_dst, size)) {
+        uintptr_t paddr;
+        if (mmu_translate_user(as, user_dst, 1, &paddr) == 0) {
+            return fault_access_copy(
+                physical_to_kernel(paddr), kernel_src, size) < 0 ? -1 : 0;
+        }
+    }
+    if (vm_user_range_prepare(as, user_dst, size, 1) != NEVA_STATUS_OK) {
         return -1;
     }
 

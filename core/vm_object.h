@@ -21,6 +21,7 @@ typedef struct VmObjectResidentPage {
     uint64_t writeback_generation;
     NevaStatus dirty_error;
     uint32_t eviction_mappings;
+    uint8_t icache_synced;
     struct VmObjectResidentPage* prev;
     struct VmObjectResidentPage* next;
     struct VmObjectResidentPage* hash_next;

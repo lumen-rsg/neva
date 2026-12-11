@@ -317,7 +317,8 @@ NevaStatus vm_fault_admit_pager(NevaThread* thread, uintptr_t address,
             goto unlock;
         }
     }
-    if (vm_retained_find(&as->vm, virtual_page) != 0) {
+    if (as->vm.retained_count != 0U
+        && vm_retained_find(&as->vm, virtual_page) != 0) {
         status = NEVA_STATUS_BAD_STATE;
         goto unlock;
     }
@@ -356,51 +357,81 @@ unlock:
             && object->generation == cached_generation
             && page_index < object->size_bytes / USER_PAGE_SIZE
             && mmu_get_physical(as, virtual_page) == 0
-            && vm_retained_find(&as->vm, virtual_page) == 0;
+            && (as->vm.retained_count == 0U
+                || vm_retained_find(&as->vm, virtual_page) == 0);
         if (!still_valid) {
             if (pager_area_matches(area, virtual_page, backing, object,
                                    page_index, access)
-                && vm_retained_find(&as->vm, virtual_page) == 0) {
+                && (as->vm.retained_count == 0U
+                    || vm_retained_find(&as->vm, virtual_page) == 0)) {
                 status = page_already_satisfies_access(as, virtual_page, access)
                     ? NEVA_STATUS_OK : NEVA_STATUS_WOULD_BLOCK;
             } else {
                 status = NEVA_STATUS_STALE;
             }
-        } else if (mmu_prepare_user_tables(
-                       as, virtual_page,
-                       virtual_page + USER_PAGE_SIZE) < 0
-                   || mmu_map_page(
-                          as, virtual_page, cached_physical,
-                          pager_cached_pte_flags(area)) < 0) {
-            mmu_prune_empty_user_tables(
-                as, virtual_page, virtual_page + USER_PAGE_SIZE);
-            status = NEVA_STATUS_NO_MEMORY;
-        } else if ((area->prot & VM_PROT_WRITE) == 0) {
+        } else {
             uint64_t pte_flags = pager_cached_pte_flags(area);
-            uint64_t object_pages = object->size_bytes / USER_PAGE_SIZE;
-            for (uint64_t step = 1U; step < VM_FAULT_AROUND_PAGES; step++) {
-                uint64_t next_page = page_index + step;
-                uintptr_t next_va = virtual_page
-                    + (uintptr_t)(step * USER_PAGE_SIZE);
-                if (next_page >= object_pages || next_va >= area->end
-                    || next_va < virtual_page) {
-                    break;
+            if (pte_flags == PTE_USER_VM_OBJECT_RX) {
+                VmObjectResidentPage* primary = vm_object_resident_find_locked(
+                    object, cached_generation, page_index);
+                if (primary && !primary->icache_synced) {
+                    mmu_sync_instruction_page(cached_physical);
+                    primary->icache_synced = 1;
                 }
-                VmObjectResidentPage* neighbor = vm_object_resident_find_locked(
-                    object, cached_generation, next_page);
-                if (!neighbor) break;
-                if (mmu_get_physical(as, next_va) != 0
-                    || vm_retained_find(&as->vm, next_va) != 0) {
-                    continue;
-                }
-                if (mmu_prepare_user_tables(
-                        as, next_va, next_va + USER_PAGE_SIZE) < 0
-                    || mmu_map_page(
-                           as, next_va, neighbor->physical_address,
-                           pte_flags) < 0) {
-                    mmu_prune_empty_user_tables(
-                        as, next_va, next_va + USER_PAGE_SIZE);
-                    break;
+            }
+            if (mmu_prepare_user_tables(
+                    as, virtual_page,
+                    virtual_page + USER_PAGE_SIZE) < 0
+                || mmu_map_page(
+                       as, virtual_page, cached_physical, pte_flags) < 0) {
+                mmu_prune_empty_user_tables(
+                    as, virtual_page, virtual_page + USER_PAGE_SIZE);
+                status = NEVA_STATUS_NO_MEMORY;
+            } else if ((area->prot & VM_PROT_WRITE) == 0) {
+                uint64_t object_pages = object->size_bytes / USER_PAGE_SIZE;
+                uintptr_t pmd_end =
+                    ((virtual_page >> MMU_PMD_SHIFT) + 1ULL) << MMU_PMD_SHIFT;
+                int has_retained = as->vm.retained_count != 0U;
+                int need_icache_sync = (pte_flags == PTE_USER_VM_OBJECT_RX);
+                for (uint64_t step = 1U; step < VM_FAULT_AROUND_PAGES; step++) {
+                    uint64_t next_page = page_index + step;
+                    uintptr_t next_va = virtual_page
+                        + (uintptr_t)(step * USER_PAGE_SIZE);
+                    if (next_page >= object_pages || next_va >= area->end
+                        || next_va < virtual_page) {
+                        break;
+                    }
+                    VmObjectResidentPage* neighbor =
+                        vm_object_resident_find_locked(
+                            object, cached_generation, next_page);
+                    if (!neighbor) break;
+                    if (mmu_get_physical(as, next_va) != 0
+                        || (has_retained
+                            && vm_retained_find(&as->vm, next_va) != 0)) {
+                        continue;
+                    }
+                    if (next_va >= pmd_end) {
+                        if (mmu_prepare_user_tables(
+                                as, next_va, next_va + USER_PAGE_SIZE) < 0) {
+                            mmu_prune_empty_user_tables(
+                                as, next_va, next_va + USER_PAGE_SIZE);
+                            break;
+                        }
+                        pmd_end =
+                            ((next_va >> MMU_PMD_SHIFT) + 1ULL)
+                            << MMU_PMD_SHIFT;
+                    }
+                    if (need_icache_sync && !neighbor->icache_synced) {
+                        mmu_sync_instruction_page(neighbor->physical_address);
+                        neighbor->icache_synced = 1;
+                    }
+                    if (mmu_map_page(
+                            as, next_va, neighbor->physical_address,
+                            pte_flags) < 0) {
+                        mmu_prune_empty_user_tables(
+                            as, next_va, next_va + USER_PAGE_SIZE);
+                        break;
+                    }
                 }
             }
         }

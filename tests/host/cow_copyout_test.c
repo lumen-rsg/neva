@@ -61,6 +61,7 @@ int mmu_map_page(AddressSpace* as, uintptr_t address, uintptr_t physical, uint64
 void mmu_prune_empty_user_tables(AddressSpace* as, uintptr_t start, uintptr_t end) {
     (void)as; (void)start; (void)end;
 }
+void mmu_sync_instruction_page(uintptr_t paddr) { (void)paddr; }
 
 static void setup(AddressSpace* as) {
     vm_area_pool_init();

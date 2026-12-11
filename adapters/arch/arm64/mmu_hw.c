@@ -61,19 +61,26 @@ void arch_mmu_publish_pte(void) {
 void arch_mmu_sync_instruction_page(uintptr_t kernel_page_va, size_t page_size) {
     uint64_t ctr = 0;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    uintptr_t data_line_bytes = 4ULL << ((ctr >> 16) & 0xFULL);
-    uintptr_t instruction_line_bytes = 4ULL << (ctr & 0xFULL);
+    int need_dcache = (ctr & (1ULL << 28)) == 0; // CTR_EL0.IDC
+    int need_icache = (ctr & (1ULL << 29)) == 0; // CTR_EL0.DIC
     uintptr_t end = kernel_page_va + page_size;
-    uintptr_t line = kernel_page_va & ~(data_line_bytes - 1U);
-    for (; line < end; line += data_line_bytes) {
-        __asm__ volatile("dc cvau, %0" : : "r"(line) : "memory");
+    if (need_dcache) {
+        uintptr_t data_line_bytes = 4ULL << ((ctr >> 16) & 0xFULL);
+        uintptr_t line = kernel_page_va & ~(data_line_bytes - 1U);
+        for (; line < end; line += data_line_bytes) {
+            __asm__ volatile("dc cvau, %0" : : "r"(line) : "memory");
+        }
+        __asm__ volatile("dsb ish" ::: "memory");
     }
-    __asm__ volatile("dsb ish" ::: "memory");
-    line = kernel_page_va & ~(instruction_line_bytes - 1U);
-    for (; line < end; line += instruction_line_bytes) {
-        __asm__ volatile("ic ivau, %0" : : "r"(line) : "memory");
+    if (need_icache) {
+        uintptr_t instruction_line_bytes = 4ULL << (ctr & 0xFULL);
+        uintptr_t line = kernel_page_va & ~(instruction_line_bytes - 1U);
+        for (; line < end; line += instruction_line_bytes) {
+            __asm__ volatile("ic ivau, %0" : : "r"(line) : "memory");
+        }
+        __asm__ volatile("dsb ish" ::: "memory");
     }
-    __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+    __asm__ volatile("isb" ::: "memory");
 }
 
 int arch_mmu_enable(uint16_t lower_asid, uintptr_t lower_root_physical,

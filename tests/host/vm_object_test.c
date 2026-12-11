@@ -124,7 +124,7 @@ static int test_prefill_validation(void) {
     valid_max.byte_length = (uint64_t)NEVA_VM_OBJECT_PREFILL_MAX_PAGES
         * USER_PAGE_SIZE;
     failed += expect(vm_object_validate_prefill(&valid_max) == NEVA_STATUS_OK,
-                     "prefill accepts 16 pages");
+                     "prefill accepts max pages");
 
     NevaVmObjectPrefillV1 bad_magic = valid_one;
     bad_magic.magic = 0U;
@@ -143,7 +143,7 @@ static int test_prefill_validation(void) {
         * USER_PAGE_SIZE;
     failed += expect(vm_object_validate_prefill(&too_long)
                          == NEVA_STATUS_INVALID_ARGUMENT,
-                     "prefill rejects >16 pages");
+                     "prefill rejects >max pages");
 
     NevaVmObjectPrefillV1 bad_handle = valid_one;
     bad_handle.pager_handle = NEVA_INVALID_HANDLE;

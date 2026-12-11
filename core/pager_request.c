@@ -657,6 +657,7 @@ NevaStatus pager_request_complete_supply(
     }
     if ((request->object->flags & VM_OBJECT_FLAG_EXECUTABLE) != 0) {
         mmu_sync_instruction_page(physical_address);
+        resident->icache_synced = 1;
     }
 
     uint32_t mapped_count = 0;
@@ -713,6 +714,11 @@ NevaStatus pager_request_complete_supply(
                 && (area->prot & VM_PROT_WRITE) == 0
                 && request->object->generation == request->object_generation) {
                 uint64_t pte_flags = supplied_pte_flags(area);
+                int need_icache_sync = (pte_flags == PTE_USER_VM_OBJECT_RX);
+                int has_retained = waiter->address_space->vm.retained_count != 0U;
+                uintptr_t pmd_end =
+                    ((waiter->virtual_page >> MMU_PMD_SHIFT) + 1ULL)
+                    << MMU_PMD_SHIFT;
                 uint64_t object_pages = request->object->size_bytes
                     / USER_PAGE_SIZE;
                 for (uint64_t step = 1U; step < PAGER_SUPPLY_FAULT_AROUND_PAGES;
@@ -730,16 +736,31 @@ NevaStatus pager_request_complete_supply(
                             next_page);
                     if (!neighbor) break;
                     if (mmu_get_physical(waiter->address_space, next_va) != 0
-                        || vm_retained_find(
-                               &waiter->address_space->vm, next_va) != 0) {
+                        || (has_retained
+                            && vm_retained_find(
+                                   &waiter->address_space->vm, next_va) != 0)) {
                         continue;
                     }
-                    if (mmu_prepare_user_tables(
+                    if (next_va >= pmd_end) {
+                        if (mmu_prepare_user_tables(
+                                waiter->address_space, next_va,
+                                next_va + USER_PAGE_SIZE) < 0) {
+                            mmu_prune_empty_user_tables(
+                                waiter->address_space, next_va,
+                                next_va + USER_PAGE_SIZE);
+                            break;
+                        }
+                        pmd_end =
+                            ((next_va >> MMU_PMD_SHIFT) + 1ULL)
+                            << MMU_PMD_SHIFT;
+                    }
+                    if (need_icache_sync && !neighbor->icache_synced) {
+                        mmu_sync_instruction_page(neighbor->physical_address);
+                        neighbor->icache_synced = 1;
+                    }
+                    if (mmu_map_page(
                             waiter->address_space, next_va,
-                            next_va + USER_PAGE_SIZE) < 0
-                        || mmu_map_page(
-                               waiter->address_space, next_va,
-                               neighbor->physical_address, pte_flags) < 0) {
+                            neighbor->physical_address, pte_flags) < 0) {
                         mmu_prune_empty_user_tables(
                             waiter->address_space, next_va,
                             next_va + USER_PAGE_SIZE);

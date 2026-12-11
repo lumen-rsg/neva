@@ -534,9 +534,6 @@ static uint64_t vm_object_rpc_prefill(VmObject* object,
         for (size_t b = chunk; b < USER_PAGE_SIZE; b++) {
             dst[b] = 0;
         }
-        if ((object->flags & VM_OBJECT_FLAG_EXECUTABLE) != 0) {
-            mmu_sync_instruction_page(phys);
-        }
         node->physical_address = phys;
         node->object_generation = req.expected_generation;
         node->page_index = page_index;
