@@ -12,14 +12,17 @@
 #define NEVA_FRAME_GRANT_MAGIC    0x314D5246U // "FRM1"
 #define NEVA_PAGER_FAULT_MAGIC    0x31544650U // "PFT1"
 #define NEVA_PAGER_VMO_CREATE_MAGIC 0x31434D56U // "VMC1"
+#define NEVA_VM_OBJECT_PREFILL_MAGIC 0x31504D56U // "VMP1"
 #define NEVA_PAGER_INTERFACE_ID 0x4E45564150414745ULL // "NEVAPAGE"
 
 #define NEVA_VMO_MAX_SIZE (1ULL << 34)
 #define NEVA_PAGER_MAX_CACHE_PAGES 16384ULL
+#define NEVA_VM_OBJECT_PREFILL_MAX_PAGES 16U
 
 typedef enum {
     VM_OBJECT_RPC_QUERY = 1,
     VM_OBJECT_RPC_RESIZE = 2,
+    VM_OBJECT_RPC_PREFILL = 3,
 } VmObjectRpc;
 
 typedef enum {
@@ -153,6 +156,18 @@ typedef struct {
     uint32_t magic;
     uint16_t version;
     uint16_t size;
+    uint32_t pager_handle;
+    uint32_t flags;
+    uint64_t expected_generation;
+    uint64_t start_page_index;
+    uint64_t user_buffer;
+    uint64_t byte_length;
+} NevaVmObjectPrefillV1;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
     uint32_t request;
     uint32_t access;
     uint64_t fault_cookie;
@@ -175,5 +190,7 @@ _Static_assert(sizeof(NevaFrameGrantInfoV1) == 56,
                "NevaFrameGrantInfoV1 layout changed");
 _Static_assert(sizeof(NevaPagerVmObjectCreateV1) == 80,
                "NevaPagerVmObjectCreateV1 layout changed");
+_Static_assert(sizeof(NevaVmObjectPrefillV1) == 48,
+               "NevaVmObjectPrefillV1 layout changed");
 _Static_assert(sizeof(NevaPagerFaultV1) == 80,
                "NevaPagerFaultV1 layout changed");

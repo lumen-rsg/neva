@@ -410,6 +410,35 @@ static uint64_t virtio_blk_now_ns(const VirtioBlkDevice* dev) {
     return sys_rpc(dev->system_handle, SYSTEM_RPC_UPTIME, 0, 0) * 1000000ULL;
 }
 
+static int complete_blk_irq(VirtioBlkDevice* dev, uint64_t sector) {
+    dev->irq_observed_count++;
+    uint32_t interrupt = reg_read(dev, VIRTIO_MMIO_INTERRUPT_STATUS);
+    if (interrupt) {
+        reg_write(dev, VIRTIO_MMIO_INTERRUPT_ACK, interrupt);
+    }
+    NevaIrqCompleteV1 complete = {
+        .magic = NEVA_IRQ_COMPLETE_MAGIC,
+        .version = NEVA_DEVICE_ABI_VERSION,
+        .size = sizeof(complete),
+        .expected_generation = dev->irq_generation,
+        .observed_count = dev->irq_observed_count,
+    };
+    NevaStatus complete_status = (NevaStatus)(int64_t)sys_rpc(
+        dev->irq_handle, IRQ_RPC_COMPLETE,
+        (uint64_t)(uintptr_t)&complete, sizeof(complete));
+    if (complete_status != NEVA_STATUS_OK) {
+        neva_print("DRV_VIRTIO_BLK: complete fail=");
+        neva_print_int((int64_t)complete_status);
+        neva_print(" obs=");
+        neva_print_int((int64_t)dev->irq_observed_count);
+        neva_print(" sector=");
+        neva_print_int((int64_t)sector);
+        neva_putc('\n');
+        return -1;
+    }
+    return 0;
+}
+
 static int submit_io(VirtioBlkDevice* dev, uint32_t type, uint64_t sector,
                      uint32_t sector_count, void* bytes) {
     if (type != VIRTIO_BLK_T_FLUSH
@@ -457,78 +486,87 @@ static int submit_io(VirtioBlkDevice* dev, uint32_t type, uint64_t sector,
     available->index = dev->available_index;
     neva_memory_barrier();
     reg_write(dev, VIRTIO_MMIO_QUEUE_NOTIFY, 0);
-    for (uint32_t spin = 0; spin < 10000000U; spin++) {
-        neva_memory_barrier();
-        if (used->index != dev->used_index) {
-            dev->used_index = used->index;
-            if (dev->irq_handle) {
-                NevaStatus wait = sys_event_wait(
-                    dev->irq_event, 0, EVENT_WAIT_NONBLOCK);
-                if (wait == NEVA_STATUS_WOULD_BLOCK) {
-                    uint64_t now_ns = virtio_blk_now_ns(dev);
-                    wait = sys_event_wait(
-                        dev->irq_event, now_ns + 5000000000ULL, 0);
-                }
-                if (wait != NEVA_STATUS_OK) {
-                    neva_print("DRV_VIRTIO_BLK: wait fail=");
-                    neva_print_int((int64_t)wait);
-                    neva_print(" sector=");
-                    neva_print_int((int64_t)sector);
-                    neva_putc('\n');
-                    return -1;
-                }
-                dev->irq_observed_count++;
-                uint32_t interrupt = reg_read(
-                    dev, VIRTIO_MMIO_INTERRUPT_STATUS);
-                if (interrupt) {
-                    reg_write(dev, VIRTIO_MMIO_INTERRUPT_ACK, interrupt);
-                }
-                NevaIrqCompleteV1 complete = {
-                    .magic = NEVA_IRQ_COMPLETE_MAGIC,
-                    .version = NEVA_DEVICE_ABI_VERSION,
-                    .size = sizeof(complete),
-                    .expected_generation = dev->irq_generation,
-                    .observed_count = dev->irq_observed_count,
-                };
-                NevaStatus complete_status = (NevaStatus)(int64_t)sys_rpc(
-                    dev->irq_handle, IRQ_RPC_COMPLETE,
-                    (uint64_t)(uintptr_t)&complete, sizeof(complete));
-                if (complete_status != NEVA_STATUS_OK) {
-                    neva_print("DRV_VIRTIO_BLK: complete fail=");
-                    neva_print_int((int64_t)complete_status);
-                    neva_print(" obs=");
-                    neva_print_int((int64_t)dev->irq_observed_count);
-                    neva_print(" sector=");
-                    neva_print_int((int64_t)sector);
-                    neva_putc('\n');
-                    return -1;
-                }
-            } else {
-                uint32_t interrupt = reg_read(
-                    dev, VIRTIO_MMIO_INTERRUPT_STATUS);
-                if (interrupt) {
-                    reg_write(dev, VIRTIO_MMIO_INTERRUPT_ACK, interrupt);
-                }
+    int irq_consumed = 0;
+    uint32_t wait_rounds = 0;
+    for (;;) {
+        for (uint32_t spin = 0; spin < 256U; spin++) {
+            neva_memory_barrier();
+            if (used->index != dev->used_index) {
+                goto completed;
             }
-            if (*completion != VIRTIO_BLK_S_OK) {
-                neva_print("DRV_VIRTIO_BLK: status fail=");
-                neva_print_int((int64_t)*completion);
+        }
+        if (dev->irq_handle) {
+            if (wait_rounds >= 64U) break;
+            wait_rounds++;
+            uint64_t now_ns = virtio_blk_now_ns(dev);
+            NevaStatus wait = sys_event_wait(
+                dev->irq_event, now_ns + 5000000000ULL, 0);
+            if (wait != NEVA_STATUS_OK) {
+                neva_print("DRV_VIRTIO_BLK: wait fail=");
+                neva_print_int((int64_t)wait);
                 neva_print(" sector=");
                 neva_print_int((int64_t)sector);
                 neva_putc('\n');
                 return -1;
             }
-            if (type == VIRTIO_BLK_T_IN) {
-                memcpy(bytes, data, byte_len);
+            neva_memory_barrier();
+            if (used->index != dev->used_index) {
+                irq_consumed = 1;
+                goto completed;
             }
-            return 0;
+            // Acknowledge any stale interrupt before waiting again.
+            if (complete_blk_irq(dev, sector) < 0) return -1;
+        } else {
+            if (wait_rounds >= 40000U) break;
+            wait_rounds++;
+            sys_yield();
         }
-        if (spin != 0 && (spin & 0xFFFFU) == 0) sys_yield();
     }
     neva_print("DRV_VIRTIO_BLK: timeout sector=");
     neva_print_int((int64_t)sector);
     neva_putc('\n');
     return -1;
+
+completed:
+    dev->used_index = used->index;
+    if (dev->irq_handle) {
+        if (!irq_consumed) {
+            NevaStatus wait = sys_event_wait(
+                dev->irq_event, 0, EVENT_WAIT_NONBLOCK);
+            if (wait == NEVA_STATUS_WOULD_BLOCK) {
+                uint64_t now_ns = virtio_blk_now_ns(dev);
+                wait = sys_event_wait(
+                    dev->irq_event, now_ns + 5000000000ULL, 0);
+            }
+            if (wait != NEVA_STATUS_OK) {
+                neva_print("DRV_VIRTIO_BLK: wait fail=");
+                neva_print_int((int64_t)wait);
+                neva_print(" sector=");
+                neva_print_int((int64_t)sector);
+                neva_putc('\n');
+                return -1;
+            }
+        }
+        if (complete_blk_irq(dev, sector) < 0) return -1;
+    } else {
+        uint32_t interrupt = reg_read(
+            dev, VIRTIO_MMIO_INTERRUPT_STATUS);
+        if (interrupt) {
+            reg_write(dev, VIRTIO_MMIO_INTERRUPT_ACK, interrupt);
+        }
+    }
+    if (*completion != VIRTIO_BLK_S_OK) {
+        neva_print("DRV_VIRTIO_BLK: status fail=");
+        neva_print_int((int64_t)*completion);
+        neva_print(" sector=");
+        neva_print_int((int64_t)sector);
+        neva_putc('\n');
+        return -1;
+    }
+    if (type == VIRTIO_BLK_T_IN) {
+        memcpy(bytes, data, byte_len);
+    }
+    return 0;
 }
 
 static int virtio_blk_query_info(void* ctx, NevaBlockHwInfo* out) {

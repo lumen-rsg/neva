@@ -692,11 +692,65 @@ NevaStatus pager_request_complete_supply(
         if (status != NEVA_STATUS_OK) break;
     }
 
+#define PAGER_SUPPLY_FAULT_AROUND_PAGES 16U
+
     if (status == NEVA_STATUS_OK) {
         resident->physical_address = physical_address;
         resident->object_generation = request->object_generation;
         resident->page_index = request->page_index;
         status = vm_object_resident_commit_owned(request->object, resident);
+    }
+    if (status == NEVA_STATUS_OK) {
+        for (uint32_t index = 0; index < mapped_count; index++) {
+            PagerRequestWaiter* waiter = mapped[index];
+            uint64_t object_irq_state = spinlock_acquire_irqsave(
+                &request->object->lock);
+            uint64_t vm_irq_state = vm_address_lock(
+                &waiter->address_space->vm);
+            const VmArea* area = vm_area_find(
+                &waiter->address_space->vm.areas, waiter->virtual_page);
+            if (supply_waiter_matches(waiter, request, area)
+                && (area->prot & VM_PROT_WRITE) == 0
+                && request->object->generation == request->object_generation) {
+                uint64_t pte_flags = supplied_pte_flags(area);
+                uint64_t object_pages = request->object->size_bytes
+                    / USER_PAGE_SIZE;
+                for (uint64_t step = 1U; step < PAGER_SUPPLY_FAULT_AROUND_PAGES;
+                     step++) {
+                    uint64_t next_page = request->page_index + step;
+                    uintptr_t next_va = waiter->virtual_page
+                        + (uintptr_t)(step * USER_PAGE_SIZE);
+                    if (next_page >= object_pages || next_va >= area->end
+                        || next_va < waiter->virtual_page) {
+                        break;
+                    }
+                    VmObjectResidentPage* neighbor =
+                        vm_object_resident_find_locked(
+                            request->object, request->object_generation,
+                            next_page);
+                    if (!neighbor) break;
+                    if (mmu_get_physical(waiter->address_space, next_va) != 0
+                        || vm_retained_find(
+                               &waiter->address_space->vm, next_va) != 0) {
+                        continue;
+                    }
+                    if (mmu_prepare_user_tables(
+                            waiter->address_space, next_va,
+                            next_va + USER_PAGE_SIZE) < 0
+                        || mmu_map_page(
+                               waiter->address_space, next_va,
+                               neighbor->physical_address, pte_flags) < 0) {
+                        mmu_prune_empty_user_tables(
+                            waiter->address_space, next_va,
+                            next_va + USER_PAGE_SIZE);
+                        break;
+                    }
+                }
+            }
+            vm_address_unlock(&waiter->address_space->vm, vm_irq_state);
+            spinlock_release(&request->object->lock);
+            spinlock_irq_restore(object_irq_state);
+        }
     }
     if (status != NEVA_STATUS_OK) {
         supply_mappings_rollback(mapped, mapped_count);

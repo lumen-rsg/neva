@@ -104,6 +104,62 @@ static int test_resident_scaling(void) {
     return failed;
 }
 
+static int test_prefill_validation(void) {
+    int failed = 0;
+    NevaVmObjectPrefillV1 valid_one = {
+        .magic = NEVA_VM_OBJECT_PREFILL_MAGIC,
+        .version = NEVA_PAGER_ABI_VERSION,
+        .size = sizeof(valid_one),
+        .pager_handle = 3U,
+        .flags = 0U,
+        .expected_generation = 1ULL,
+        .start_page_index = 0ULL,
+        .user_buffer = 0x100000ULL,
+        .byte_length = USER_PAGE_SIZE,
+    };
+    failed += expect(vm_object_validate_prefill(&valid_one) == NEVA_STATUS_OK,
+                     "prefill accepts 1 page");
+
+    NevaVmObjectPrefillV1 valid_max = valid_one;
+    valid_max.byte_length = (uint64_t)NEVA_VM_OBJECT_PREFILL_MAX_PAGES
+        * USER_PAGE_SIZE;
+    failed += expect(vm_object_validate_prefill(&valid_max) == NEVA_STATUS_OK,
+                     "prefill accepts 16 pages");
+
+    NevaVmObjectPrefillV1 bad_magic = valid_one;
+    bad_magic.magic = 0U;
+    failed += expect(vm_object_validate_prefill(&bad_magic)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "prefill rejects invalid magic");
+
+    NevaVmObjectPrefillV1 zero_len = valid_one;
+    zero_len.byte_length = 0U;
+    failed += expect(vm_object_validate_prefill(&zero_len)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "prefill rejects zero length");
+
+    NevaVmObjectPrefillV1 too_long = valid_one;
+    too_long.byte_length = ((uint64_t)NEVA_VM_OBJECT_PREFILL_MAX_PAGES + 1ULL)
+        * USER_PAGE_SIZE;
+    failed += expect(vm_object_validate_prefill(&too_long)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "prefill rejects >16 pages");
+
+    NevaVmObjectPrefillV1 bad_handle = valid_one;
+    bad_handle.pager_handle = NEVA_INVALID_HANDLE;
+    failed += expect(vm_object_validate_prefill(&bad_handle)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "prefill rejects invalid pager handle");
+
+    NevaVmObjectPrefillV1 overflow_buf = valid_one;
+    overflow_buf.user_buffer = UINT64_MAX - 1024ULL;
+    overflow_buf.byte_length = USER_PAGE_SIZE;
+    failed += expect(vm_object_validate_prefill(&overflow_buf)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "prefill rejects overflowing user buffer");
+    return failed;
+}
+
 int main(void) {
     int failed = 0;
     failed += expect(vm_object_validate_anonymous(
@@ -158,6 +214,7 @@ int main(void) {
     if (first) first->base.vtable->destroy(&first->base);
     if (second) second->base.vtable->destroy(&second->base);
     failed += test_resident_scaling();
+    failed += test_prefill_validation();
 
     if (failed != 0) return 1;
     puts("vm_object_test: PASS");

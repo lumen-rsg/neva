@@ -56,6 +56,8 @@ VmObject* vm_object_create_anonymous(uint64_t size_bytes,
                                      VmProt max_prot, uint32_t flags);
 NevaStatus vm_object_validate_pager_create(
     const NevaPagerVmObjectCreateV1* request);
+NevaStatus vm_object_validate_prefill(
+    const NevaVmObjectPrefillV1* request);
 VmObject* vm_object_create_pager(
     struct PagerObject* pager,
     const NevaPagerVmObjectCreateV1* request,
