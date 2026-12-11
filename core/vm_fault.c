@@ -12,6 +12,8 @@
 #include "vm_object.h"
 #include "audit_metrics.h"
 
+#define VM_FAULT_AROUND_PAGES 16U
+
 extern void* kmalloc(size_t size);
 extern void kfree(void* pointer);
 
@@ -373,6 +375,34 @@ unlock:
             mmu_prune_empty_user_tables(
                 as, virtual_page, virtual_page + USER_PAGE_SIZE);
             status = NEVA_STATUS_NO_MEMORY;
+        } else if ((area->prot & VM_PROT_WRITE) == 0) {
+            uint64_t pte_flags = pager_cached_pte_flags(area);
+            uint64_t object_pages = object->size_bytes / USER_PAGE_SIZE;
+            for (uint64_t step = 1U; step < VM_FAULT_AROUND_PAGES; step++) {
+                uint64_t next_page = page_index + step;
+                uintptr_t next_va = virtual_page
+                    + (uintptr_t)(step * USER_PAGE_SIZE);
+                if (next_page >= object_pages || next_va >= area->end
+                    || next_va < virtual_page) {
+                    break;
+                }
+                VmObjectResidentPage* neighbor = vm_object_resident_find_locked(
+                    object, cached_generation, next_page);
+                if (!neighbor) break;
+                if (mmu_get_physical(as, next_va) != 0
+                    || vm_retained_find(&as->vm, next_va) != 0) {
+                    continue;
+                }
+                if (mmu_prepare_user_tables(
+                        as, next_va, next_va + USER_PAGE_SIZE) < 0
+                    || mmu_map_page(
+                           as, next_va, neighbor->physical_address,
+                           pte_flags) < 0) {
+                    mmu_prune_empty_user_tables(
+                        as, next_va, next_va + USER_PAGE_SIZE);
+                    break;
+                }
+            }
         }
         vm_address_unlock(&as->vm, irq_state);
         spinlock_release(&object->lock);
