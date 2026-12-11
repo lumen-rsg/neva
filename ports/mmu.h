@@ -82,6 +82,9 @@ int mmu_resolve_cow_page(AddressSpace* as, uintptr_t vaddr,
 // physical address that was mapped, or 0 when no mapping existed.
 uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr);
 
+// Unmap all present user mappings in [start, end) with batched TLB invalidation.
+void mmu_unmap_range(AddressSpace* as, uintptr_t start, uintptr_t end);
+
 // Preallocates every page-table level needed by a user range without
 // publishing leaf descriptors. Rollback callers prune empty levels.
 int mmu_prepare_user_tables(AddressSpace* as, uintptr_t start, uintptr_t end);

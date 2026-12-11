@@ -375,6 +375,96 @@ uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr) {
     return paddr;
 }
 
+#define MMU_UNMAP_BATCH_MAX 32U
+
+typedef struct {
+    uintptr_t paddr;
+    uint64_t flags;
+    uintptr_t vaddr;
+} MmuUnmapBatchEntry;
+
+static void flush_unmap_batch(AddressSpace* as, MmuUnmapBatchEntry* batch,
+                              uint32_t* count) {
+    uint32_t n = *count;
+    if (n == 0U) return;
+    if (n > 4U) {
+        mmu_tlb_invalidate_address_space(as);
+    } else {
+        for (uint32_t i = 0; i < n; i++) {
+            mmu_tlb_invalidate_page(as, batch[i].vaddr);
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        mapping_frame_release(batch[i].paddr, batch[i].flags);
+        if ((batch[i].flags & PTE_USER) != 0 && as != &kernel_as) {
+            vm_quota_resident_release(&as->vm);
+        }
+    }
+    *count = 0U;
+}
+
+void mmu_unmap_range(AddressSpace* as, uintptr_t start, uintptr_t end) {
+    if (!as || !as->pgd || start >= end) return;
+    start &= ~((uintptr_t)MMU_PAGE_SIZE - 1);
+    MmuUnmapBatchEntry batch[MMU_UNMAP_BATCH_MAX];
+    uint32_t batch_count = 0U;
+    uintptr_t va = start;
+    while (va < end) {
+        uint64_t pte0 = as->pgd[pgd_index(va)];
+        if (!is_table(pte0)) {
+            uintptr_t next = ((va >> MMU_PGD_SHIFT) + 1ULL) << MMU_PGD_SHIFT;
+            if (next <= va || next >= end) break;
+            va = next;
+            continue;
+        }
+        uint64_t* pud = physical_to_kernel(pte_to_paddr(pte0));
+        uint64_t pte1 = pud[pud_index(va)];
+        if (!is_table(pte1)) {
+            uintptr_t next = ((va >> MMU_PUD_SHIFT) + 1ULL) << MMU_PUD_SHIFT;
+            if (next <= va || next >= end) break;
+            va = next;
+            continue;
+        }
+        uint64_t* pmd = physical_to_kernel(pte_to_paddr(pte1));
+        uint64_t pte2 = pmd[pmd_index(va)];
+        if (!is_table(pte2)) {
+            uintptr_t next = ((va >> MMU_PMD_SHIFT) + 1ULL) << MMU_PMD_SHIFT;
+            if (next <= va || next >= end) break;
+            va = next;
+            continue;
+        }
+        uint64_t* pte_table = physical_to_kernel(pte_to_paddr(pte2));
+        uintptr_t pmd_end = ((va >> MMU_PMD_SHIFT) + 1ULL) << MMU_PMD_SHIFT;
+        uintptr_t slice_end = (pmd_end > va && pmd_end < end) ? pmd_end : end;
+        while (va < slice_end) {
+            uint64_t* pte = &pte_table[pte_index(va)];
+            if (*pte & PTE_VALID) {
+                uintptr_t paddr = pte_to_paddr(*pte);
+                uint64_t flags = *pte & ~0x0000FFFFFFFFF000ULL;
+                if ((flags & PTE_USER) != 0 && as != &kernel_as) {
+                    vm_quota_dematerialize(&as->vm, va);
+                }
+                *pte = 0;
+                batch[batch_count++] = (MmuUnmapBatchEntry){
+                    .paddr = paddr,
+                    .flags = flags,
+                    .vaddr = va,
+                };
+                if (batch_count == MMU_UNMAP_BATCH_MAX) {
+                    flush_unmap_batch(as, batch, &batch_count);
+                }
+            }
+            uintptr_t next = va + MMU_PAGE_SIZE;
+            if (next <= va) {
+                flush_unmap_batch(as, batch, &batch_count);
+                return;
+            }
+            va = next;
+        }
+    }
+    flush_unmap_batch(as, batch, &batch_count);
+}
+
 int mmu_prepare_user_tables(AddressSpace* as, uintptr_t start, uintptr_t end) {
     if (!as || !as->pgd || start >= end || end > USER_STACK_TOP) return -1;
     uintptr_t va = start;
@@ -719,6 +809,7 @@ int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent) {
 
     // Every child PTE and retained frame is now prepared. Downgrading parent
     // writable leaves is allocation-free and cannot fail under the held lock.
+    int downgraded = 0;
     for (int pgd_i = 0; pgd_i < MMU_PTE_PER_TABLE; pgd_i++) {
         uint64_t pgd_entry = parent->pgd[pgd_i];
         if (!is_table(pgd_entry)) continue;
@@ -748,11 +839,12 @@ int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent) {
                         continue;
                     }
                     pte_table[pte_i] = pte | PTE_RO | PTE_SW_COW;
-                    mmu_tlb_invalidate_page(parent, vaddr);
+                    downgraded = 1;
                 }
             }
         }
     }
+    if (downgraded) mmu_tlb_invalidate_address_space(parent);
     result = 0;
 
 out:

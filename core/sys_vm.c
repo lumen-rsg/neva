@@ -151,15 +151,19 @@ NevaStatus sys_vm_munmap(NevaThread* current, uintptr_t address, size_t length) 
         if (area->end <= address) continue;
         uintptr_t unmap_start = area->start > address ? area->start : address;
         uintptr_t unmap_end = area->end < end ? area->end : end;
-        for (uintptr_t va = unmap_start; va < unmap_end;
-             va += USER_PAGE_SIZE) {
-            uintptr_t physical = vm_retained_take(&as->vm, va);
-            if (physical != 0) {
-                vm_quota_dematerialize(&as->vm, va);
-                vm_quota_resident_release(&as->vm);
-                (void)pmm_frame_mapping_release(physical);
-            } else {
-                (void)mmu_unmap_page(as, va);
+        if (as->vm.retained_count == 0U) {
+            mmu_unmap_range(as, unmap_start, unmap_end);
+        } else {
+            for (uintptr_t va = unmap_start; va < unmap_end;
+                 va += USER_PAGE_SIZE) {
+                uintptr_t physical = vm_retained_take(&as->vm, va);
+                if (physical != 0) {
+                    vm_quota_dematerialize(&as->vm, va);
+                    vm_quota_resident_release(&as->vm);
+                    (void)pmm_frame_mapping_release(physical);
+                } else {
+                    (void)mmu_unmap_page(as, va);
+                }
             }
         }
     }
@@ -286,15 +290,19 @@ uint64_t sys_vm_sbrk(NevaThread* current, int64_t increment) {
         }
         (void)vm_fault_page_cancel_range(&as->vm, new_page_end,
                                          old_page_end);
-        for (uintptr_t va = new_page_end; va < old_page_end;
-             va += USER_PAGE_SIZE) {
-            uintptr_t physical = vm_retained_take(&as->vm, va);
-            if (physical != 0) {
-                vm_quota_dematerialize(&as->vm, va);
-                vm_quota_resident_release(&as->vm);
-                (void)pmm_frame_mapping_release(physical);
-            } else {
-                (void)mmu_unmap_page(as, va);
+        if (as->vm.retained_count == 0U) {
+            mmu_unmap_range(as, new_page_end, old_page_end);
+        } else {
+            for (uintptr_t va = new_page_end; va < old_page_end;
+                 va += USER_PAGE_SIZE) {
+                uintptr_t physical = vm_retained_take(&as->vm, va);
+                if (physical != 0) {
+                    vm_quota_dematerialize(&as->vm, va);
+                    vm_quota_resident_release(&as->vm);
+                    (void)pmm_frame_mapping_release(physical);
+                } else {
+                    (void)mmu_unmap_page(as, va);
+                }
             }
         }
         mmu_prune_empty_user_tables(as, new_page_end, old_page_end);
