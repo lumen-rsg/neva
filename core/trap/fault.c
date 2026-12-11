@@ -16,7 +16,7 @@ TrapSyscallResult trap_handle_user_fault(TrapFrame* frame, uint64_t syndrome) {
 
     if (current && current->address_space && fault_info.is_memory_fault) {
         uintptr_t fault_addr = arch_trap_read_fault_address();
-        if (fault_info.is_data_abort
+        if (fault_info.is_data_abort && current->device_mapping_count != 0U
             && device_resource_handle_mmio_fault(current, frame, fault_addr, syndrome)) {
             return trap_syscall_switch((uint64_t)frame);
         }
@@ -24,8 +24,10 @@ TrapSyscallResult trap_handle_user_fault(TrapFrame* frame, uint64_t syndrome) {
             ? VM_ACCESS_EXECUTE
             : (fault_info.is_write ? VM_ACCESS_WRITE : VM_ACCESS_READ);
         int pager_blocked = 0;
-        NevaStatus pager_status = vm_fault_admit_pager(
-            current, fault_addr, access, &pager_blocked);
+        NevaStatus pager_status = NEVA_STATUS_NOT_FOUND;
+        VmFaultResult fault_result = VM_FAULT_INVALID;
+        vm_fault_handle_user(current, fault_addr, access, &pager_blocked,
+                             &pager_status, &fault_result);
         if (pager_status == NEVA_STATUS_OK) {
             return trap_syscall_switch(pager_blocked
                 ? scheduler_switch((uint64_t)frame)
@@ -38,8 +40,6 @@ TrapSyscallResult trap_handle_user_fault(TrapFrame* frame, uint64_t syndrome) {
             && pager_status != NEVA_STATUS_ACCESS_DENIED) {
             fault_signal = SIGBUS;
         }
-        VmFaultResult fault_result = vm_fault_resolve(
-            current->address_space, fault_addr, access);
         if (fault_result == VM_FAULT_RESOLVED) {
             return trap_syscall_switch((uint64_t)frame);
         }

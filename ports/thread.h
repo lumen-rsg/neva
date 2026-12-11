@@ -192,10 +192,12 @@ typedef struct NevaThread {
         uint32_t page_count;
         uint64_t owner_id;
     } device_mappings[8];
+    uint8_t device_mapping_count;
 
     // Scheduler-owned lifecycle metadata. Access only through scheduler APIs
     // or while holding the scheduler lock.
     uint32_t running_cpu;
+    int32_t  sched_index;
     uint16_t lifecycle_refs;
     uint8_t  resources_released;
     uint8_t  reap_requested;

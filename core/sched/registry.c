@@ -114,6 +114,7 @@ static int scheduler_add_thread_locked(NevaThread* thread,
         thread->tg_leader_exited_early = 0;
     }
     sched_wait_reset_locked(thread);
+    thread->sched_index = slot;
     g_sched_threads[slot] = thread;
     return 0;
 }

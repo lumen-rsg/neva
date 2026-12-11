@@ -277,25 +277,18 @@ static NevaStatus pager_mark_shared_dirty(
     return status;
 }
 
-NevaStatus vm_fault_admit_pager(NevaThread* thread, uintptr_t address,
-                                VmAccessType access, int* blocked_out) {
-    if (!thread || !thread->address_space || !blocked_out || *blocked_out
-        || (access != VM_ACCESS_READ && access != VM_ACCESS_WRITE
-            && access != VM_ACCESS_EXECUTE)) {
-        return NEVA_STATUS_INVALID_ARGUMENT;
-    }
-
-    AddressSpace* as = thread->address_space;
-    NevaStatus status = vm_address_pin(&as->vm);
-    if (status != NEVA_STATUS_OK) return status;
-
+static NevaStatus vm_fault_admit_pager_pinned_locked(
+        NevaThread* thread, AddressSpace* as, uintptr_t address,
+        VmAccessType access, const VmArea* area, uint64_t irq_state,
+        int* blocked_out) {
+    NevaStatus status = NEVA_STATUS_OK;
     uintptr_t virtual_page = page_floor(address);
     VmAreaBacking* backing = NULL;
     VmObject* object = NULL;
     uint64_t page_index = 0;
     int dependency_admitted = 0;
-    uint64_t irq_state = vm_address_lock(&as->vm);
-    const VmArea* area = vm_area_find(&as->vm.areas, address);
+    uintptr_t mapped_physical = 0;
+
     if (!area || area->kind != VM_AREA_VM_OBJECT) {
         status = NEVA_STATUS_NOT_FOUND;
         goto unlock;
@@ -304,7 +297,7 @@ NevaStatus vm_fault_admit_pager(NevaThread* thread, uintptr_t address,
         status = NEVA_STATUS_ACCESS_DENIED;
         goto unlock;
     }
-    uintptr_t mapped_physical = mmu_get_physical(as, virtual_page);
+    mapped_physical = mmu_get_physical(as, virtual_page);
     if (mapped_physical != 0) {
         if (page_already_satisfies_access(as, virtual_page, access)) {
             // A peer thread already mapped this page with sufficient rights.
@@ -574,20 +567,29 @@ out:
     return status;
 }
 
-VmFaultResult vm_fault_resolve(AddressSpace* as, uintptr_t address,
-                               VmAccessType access) {
-    if (!as || address >= USER_STACK_TOP
+NevaStatus vm_fault_admit_pager(NevaThread* thread, uintptr_t address,
+                                VmAccessType access, int* blocked_out) {
+    if (!thread || !thread->address_space || !blocked_out || *blocked_out
         || (access != VM_ACCESS_READ && access != VM_ACCESS_WRITE
             && access != VM_ACCESS_EXECUTE)) {
-        return VM_FAULT_INVALID;
+        return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    NevaStatus pin_status = vm_address_pin(&as->vm);
-    if (pin_status != NEVA_STATUS_OK) return VM_FAULT_INVALID;
 
-    uintptr_t virtual_page = page_floor(address);
-    uint64_t claim_id = 0;
+    AddressSpace* as = thread->address_space;
+    NevaStatus status = vm_address_pin(&as->vm);
+    if (status != NEVA_STATUS_OK) return status;
+
     uint64_t irq_state = vm_address_lock(&as->vm);
     const VmArea* area = vm_area_find(&as->vm.areas, address);
+    return vm_fault_admit_pager_pinned_locked(
+        thread, as, address, access, area, irq_state, blocked_out);
+}
+
+static VmFaultResult vm_fault_resolve_pinned_locked(
+        AddressSpace* as, uintptr_t address, VmAccessType access,
+        const VmArea* area, uint64_t irq_state) {
+    uintptr_t virtual_page = page_floor(address);
+    uint64_t claim_id = 0;
     if (!area_allows(area, access)) {
         vm_address_unlock(&as->vm, irq_state);
         vm_address_unpin(&as->vm);
@@ -670,7 +672,8 @@ VmFaultResult vm_fault_resolve(AddressSpace* as, uintptr_t address,
     }
 
     if (mmu_get_physical(as, virtual_page) != 0
-        && vm_retained_find(&as->vm, virtual_page) == 0
+        && (as->vm.retained_count == 0U
+            || vm_retained_find(&as->vm, virtual_page) == 0)
         && page_already_satisfies_access(as, virtual_page, access)) {
         vm_address_unlock(&as->vm, irq_state);
         vm_address_unpin(&as->vm);
@@ -679,7 +682,8 @@ VmFaultResult vm_fault_resolve(AddressSpace* as, uintptr_t address,
 
     if (!area_is_lazy_private(area)
         || mmu_get_physical(as, virtual_page) != 0
-        || vm_retained_find(&as->vm, virtual_page) != 0) {
+        || (as->vm.retained_count != 0U
+            && vm_retained_find(&as->vm, virtual_page) != 0)) {
         vm_address_unlock(&as->vm, irq_state);
         vm_address_unpin(&as->vm);
         return VM_FAULT_INVALID;
@@ -705,7 +709,8 @@ VmFaultResult vm_fault_resolve(AddressSpace* as, uintptr_t address,
     int still_valid = claim_owned && area_allows(area, access)
         && area_is_lazy_private(area)
         && mmu_get_physical(as, virtual_page) == 0
-        && vm_retained_find(&as->vm, virtual_page) == 0;
+        && (as->vm.retained_count == 0U
+            || vm_retained_find(&as->vm, virtual_page) == 0);
     VmFaultResult result = VM_FAULT_INVALID;
     if (still_valid && physical == 0) {
         result = VM_FAULT_NO_MEMORY;
@@ -728,6 +733,64 @@ VmFaultResult vm_fault_resolve(AddressSpace* as, uintptr_t address,
         audit_metric_add(AUDIT_METRIC_MINOR_FAULT, 1);
     }
     return result;
+}
+
+VmFaultResult vm_fault_resolve(AddressSpace* as, uintptr_t address,
+                               VmAccessType access) {
+    if (!as || address >= USER_STACK_TOP
+        || (access != VM_ACCESS_READ && access != VM_ACCESS_WRITE
+            && access != VM_ACCESS_EXECUTE)) {
+        return VM_FAULT_INVALID;
+    }
+    NevaStatus pin_status = vm_address_pin(&as->vm);
+    if (pin_status != NEVA_STATUS_OK) return VM_FAULT_INVALID;
+
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    const VmArea* area = vm_area_find(&as->vm.areas, address);
+    return vm_fault_resolve_pinned_locked(
+        as, address, access, area, irq_state);
+}
+
+void vm_fault_handle_user(NevaThread* thread, uintptr_t address,
+                          VmAccessType access, int* blocked_out,
+                          NevaStatus* pager_status_out,
+                          VmFaultResult* fault_result_out) {
+    *pager_status_out = NEVA_STATUS_NOT_FOUND;
+    *fault_result_out = VM_FAULT_INVALID;
+    if (!thread || !thread->address_space || !blocked_out || *blocked_out
+        || address >= USER_STACK_TOP
+        || (access != VM_ACCESS_READ && access != VM_ACCESS_WRITE
+            && access != VM_ACCESS_EXECUTE)) {
+        return;
+    }
+
+    AddressSpace* as = thread->address_space;
+    NevaStatus pin_status = vm_address_pin(&as->vm);
+    if (pin_status != NEVA_STATUS_OK) {
+        *pager_status_out = pin_status;
+        return;
+    }
+
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    const VmArea* area = vm_area_find(&as->vm.areas, address);
+    if (!area) {
+        vm_address_unlock(&as->vm, irq_state);
+        vm_address_unpin(&as->vm);
+        return;
+    }
+    if (area->kind == VM_AREA_VM_OBJECT) {
+        NevaStatus pager_status = vm_fault_admit_pager_pinned_locked(
+            thread, as, address, access, area, irq_state, blocked_out);
+        *pager_status_out = pager_status;
+        if (pager_status != NEVA_STATUS_OK
+            && pager_status != NEVA_STATUS_WOULD_BLOCK) {
+            *fault_result_out = vm_fault_resolve(as, address, access);
+        }
+        return;
+    }
+
+    *fault_result_out = vm_fault_resolve_pinned_locked(
+        as, address, access, area, irq_state);
 }
 
 static NevaStatus validate_vma_range_locked(AddressSpace* as,

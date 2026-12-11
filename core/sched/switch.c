@@ -58,11 +58,16 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     // Start from after current thread if possible, otherwise from 0
     int start = 0;
     if (previous) {
-        // Find current thread's index for round-robin
-        for (int i = 0; i < g_sched_thread_count; i++) {
-            if (g_sched_threads[i] == previous) {
-                start = (i + 1) % g_sched_thread_count;
-                break;
+        int32_t idx = previous->sched_index;
+        if (idx >= 0 && idx < g_sched_thread_count
+            && g_sched_threads[idx] == previous) {
+            start = (idx + 1) % g_sched_thread_count;
+        } else {
+            for (int i = 0; i < g_sched_thread_count; i++) {
+                if (g_sched_threads[i] == previous) {
+                    start = (i + 1) % g_sched_thread_count;
+                    break;
+                }
             }
         }
     }
@@ -111,10 +116,16 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     int start = 0;
     if (dead) {
         dead->exit_code = exit_code;
-        for (int i = 0; i < g_sched_thread_count; i++) {
-            if (g_sched_threads[i] == dead) {
-                start = (i + 1) % g_sched_thread_count;
-                break;
+        int32_t idx = dead->sched_index;
+        if (idx >= 0 && idx < g_sched_thread_count
+            && g_sched_threads[idx] == dead) {
+            start = (idx + 1) % g_sched_thread_count;
+        } else {
+            for (int i = 0; i < g_sched_thread_count; i++) {
+                if (g_sched_threads[i] == dead) {
+                    start = (i + 1) % g_sched_thread_count;
+                    break;
+                }
             }
         }
         if (whole_group) {

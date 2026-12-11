@@ -129,6 +129,7 @@ uintptr_t device_map_resource(NevaThread* thread, NevaObject* object,
     thread->device_mappings[slot].vaddr = virtual_address;
     thread->device_mappings[slot].page_count = page_count;
     thread->device_mappings[slot].owner_id = owner_id;
+    thread->device_mapping_count++;
     return virtual_address;
 }
 
@@ -172,6 +173,7 @@ NevaStatus device_unmap_resource(NevaThread* thread, NevaObject* object) {
     thread->device_mappings[slot].vaddr = 0;
     thread->device_mappings[slot].page_count = 0;
     thread->device_mappings[slot].owner_id = 0;
+    if (thread->device_mapping_count > 0U) thread->device_mapping_count--;
     object_release(retained);
     return NEVA_STATUS_OK;
 }

@@ -25,6 +25,8 @@ extern void* kmalloc(size_t size);
 extern void kfree(void* ptr);
 extern void kmalloc_track(void* ptr, NevaThread* owner);
 extern void kfree_thread_owned(NevaThread* owner);
+extern void* memcpy(void* dest, const void* src, size_t n);
+extern void* memset(void* s, int c, size_t n);
 
 #ifndef NEVA_B2_RECOVERY_TEST
 static NevaObject* g_boot_bundle;
@@ -37,7 +39,7 @@ static int process_map_recovery_startup_info(NevaThread* thread,
     uintptr_t physical = pmm_alloc_committed_page();
     if (physical == 0) return -1;
     uint8_t* page = physical_to_kernel(physical);
-    for (size_t i = 0; i < MMU_PAGE_SIZE; i++) page[i] = 0;
+    memset(page, 0, MMU_PAGE_SIZE);
 
     const uint16_t handles_offset = sizeof(NevaStartupInfoV1);
     const uint16_t strings_offset = handles_offset
@@ -261,9 +263,7 @@ static uint64_t task_spawn_boot_artifact(const char* artifact_name,
     }
     void* copy = kmalloc(image_size);
     if (!copy) return (uint64_t)-1;
-    for (size_t index = 0; index < image_size; index++) {
-        ((uint8_t*)copy)[index] = image[index];
-    }
+    memcpy(copy, image, image_size);
     return task_spawn_boot_image(NULL, 0, copy, (uint32_t)image_size,
                                  role, devmgr_obj);
 }

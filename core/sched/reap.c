@@ -203,16 +203,27 @@ void sched_reap_deferred(void) {
         if (reaped->state == THREAD_REAPABLE
             && reaped->lifecycle_refs == 0
             && !sched_thread_handed_off_locked(reaped)) {
-            for (int i = 0; i < g_sched_thread_count; i++) {
-                if (g_sched_threads[i] == reaped) {
-                    if (reaped->thread_group_leader
-                        && reaped->thread_group_leader->tg_unreaped_siblings > 0) {
-                        reaped->thread_group_leader->tg_unreaped_siblings--;
+            int slot = -1;
+            int32_t hint = reaped->sched_index;
+            if (hint >= 0 && hint < g_sched_thread_count
+                && g_sched_threads[hint] == reaped) {
+                slot = hint;
+            } else {
+                for (int i = 0; i < g_sched_thread_count; i++) {
+                    if (g_sched_threads[i] == reaped) {
+                        slot = i;
+                        break;
                     }
-                    g_sched_threads[i] = NULL;
-                    free_thread = 1;
-                    break;
                 }
+            }
+            if (slot >= 0) {
+                if (reaped->thread_group_leader
+                    && reaped->thread_group_leader->tg_unreaped_siblings > 0) {
+                    reaped->thread_group_leader->tg_unreaped_siblings--;
+                }
+                g_sched_threads[slot] = NULL;
+                reaped->sched_index = -1;
+                free_thread = 1;
             }
         }
         spinlock_release(&g_sched_lock);

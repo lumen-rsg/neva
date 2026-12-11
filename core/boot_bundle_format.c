@@ -43,6 +43,22 @@ static uint32_t rotate_right(uint32_t value, uint32_t amount) {
     return (value >> amount) | (value << (32U - amount));
 }
 
+#define SHA256_ROUND(r_a, r_b, r_c, r_d, r_e, r_f, r_g, r_h, idx)          \
+    do {                                                                   \
+        uint32_t sum1 = rotate_right((r_e), 6) ^ rotate_right((r_e), 11)   \
+            ^ rotate_right((r_e), 25);                                     \
+        uint32_t choice = ((r_e) & (r_f)) ^ ((~(r_e)) & (r_g));            \
+        uint32_t first = (r_h) + sum1 + choice + g_sha256_constants[(idx)] \
+            + words[(idx)];                                                \
+        uint32_t sum0 = rotate_right((r_a), 2) ^ rotate_right((r_a), 13)   \
+            ^ rotate_right((r_a), 22);                                     \
+        uint32_t majority = ((r_a) & (r_b)) ^ ((r_a) & (r_c))              \
+            ^ ((r_b) & (r_c));                                             \
+        uint32_t second = sum0 + majority;                                 \
+        (r_d) += first;                                                    \
+        (r_h) = first + second;                                            \
+    } while (0)
+
 static void sha256_transform(BootSha256* context, const uint8_t block[64]) {
     uint32_t words[64];
     for (uint32_t index = 0; index < 16; index++) {
@@ -70,24 +86,15 @@ static void sha256_transform(BootSha256* context, const uint8_t block[64]) {
     uint32_t f = context->state[5];
     uint32_t g = context->state[6];
     uint32_t h = context->state[7];
-    for (uint32_t index = 0; index < 64; index++) {
-        uint32_t sum1 = rotate_right(e, 6) ^ rotate_right(e, 11)
-            ^ rotate_right(e, 25);
-        uint32_t choice = (e & f) ^ ((~e) & g);
-        uint32_t first = h + sum1 + choice + g_sha256_constants[index]
-            + words[index];
-        uint32_t sum0 = rotate_right(a, 2) ^ rotate_right(a, 13)
-            ^ rotate_right(a, 22);
-        uint32_t majority = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t second = sum0 + majority;
-        h = g;
-        g = f;
-        f = e;
-        e = d + first;
-        d = c;
-        c = b;
-        b = a;
-        a = first + second;
+    for (uint32_t index = 0; index < 64; index += 8U) {
+        SHA256_ROUND(a, b, c, d, e, f, g, h, index);
+        SHA256_ROUND(h, a, b, c, d, e, f, g, index + 1U);
+        SHA256_ROUND(g, h, a, b, c, d, e, f, index + 2U);
+        SHA256_ROUND(f, g, h, a, b, c, d, e, index + 3U);
+        SHA256_ROUND(e, f, g, h, a, b, c, d, index + 4U);
+        SHA256_ROUND(d, e, f, g, h, a, b, c, index + 5U);
+        SHA256_ROUND(c, d, e, f, g, h, a, b, index + 6U);
+        SHA256_ROUND(b, c, d, e, f, g, h, a, index + 7U);
     }
 
     context->state[0] += a;
@@ -99,6 +106,8 @@ static void sha256_transform(BootSha256* context, const uint8_t block[64]) {
     context->state[6] += g;
     context->state[7] += h;
 }
+
+#undef SHA256_ROUND
 
 static void sha256_init(BootSha256* context) {
     context->state[0] = 0x6a09e667U;
@@ -116,12 +125,26 @@ static void sha256_update(BootSha256* context, const uint8_t* bytes,
                           size_t size) {
     size_t block_offset = (size_t)(context->byte_count % 64U);
     context->byte_count += size;
-    for (size_t index = 0; index < size; index++) {
-        context->block[block_offset++] = bytes[index];
-        if (block_offset == 64U) {
-            sha256_transform(context, context->block);
-            block_offset = 0;
+    size_t remaining = size;
+    if (block_offset != 0U) {
+        size_t take = 64U - block_offset;
+        if (take > remaining) take = remaining;
+        for (size_t i = 0; i < take; i++) {
+            context->block[block_offset + i] = bytes[i];
         }
+        bytes += take;
+        remaining -= take;
+        if (block_offset + take == 64U) {
+            sha256_transform(context, context->block);
+        }
+    }
+    while (remaining >= 64U) {
+        sha256_transform(context, bytes);
+        bytes += 64U;
+        remaining -= 64U;
+    }
+    for (size_t i = 0; i < remaining; i++) {
+        context->block[i] = bytes[i];
     }
 }
 

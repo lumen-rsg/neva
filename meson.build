@@ -30,6 +30,7 @@ kernel_base_c_args = [
     '-ffreestanding',
     '-nostdlib',
     '-mgeneral-regs-only',
+    '-O2',
     '-Wall',
     '-Wextra',
     '-Wpedantic',
