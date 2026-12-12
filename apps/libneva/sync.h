@@ -38,6 +38,24 @@ static inline NevaStatus sys_event_wait_epoch(uint32_t handle,
         SYS_EVENT_WAIT, handle, deadline_ns, EVENT_WAIT_SIGNAL_EPOCH, epoch);
 }
 
+static inline NevaStatus sys_event_wait_any(const uint32_t* handles,
+                                            uint32_t count,
+                                            uint64_t deadline_ns,
+                                            uint32_t flags) {
+    return (NevaStatus)(int64_t)neva_arch_syscall4(
+        SYS_EVENT_WAIT_ANY, (uint64_t)(uintptr_t)handles,
+        (uint64_t)count, deadline_ns, (uint64_t)flags);
+}
+
+static inline NevaStatus sys_event_wait_any_epoch(const uint32_t* handles,
+                                                  uint32_t count,
+                                                  uint64_t deadline_ns,
+                                                  uint64_t epoch) {
+    return (NevaStatus)(int64_t)neva_arch_syscall5(
+        SYS_EVENT_WAIT_ANY, (uint64_t)(uintptr_t)handles, (uint64_t)count,
+        deadline_ns, EVENT_WAIT_SIGNAL_EPOCH, epoch);
+}
+
 static inline int64_t sys_futex(uintptr_t uaddr, uint32_t op, uint32_t val,
                                 uint64_t arg3, uintptr_t uaddr2,
                                 uint32_t val3) {

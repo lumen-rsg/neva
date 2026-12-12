@@ -100,6 +100,24 @@ typedef struct {
     uint64_t object_id;
 } NevaServiceInvocation;
 
+static inline NevaServiceInvocation sys_service_decode_invocation(
+    const NevaArchSyscallRet12* ret) {
+    return (NevaServiceInvocation){
+        .status = (NevaStatus)(int64_t)ret->r[0],
+        .invocation = ret->r[1],
+        .method = (uint32_t)ret->r[2],
+        .arg0 = ret->r[3],
+        .arg1 = ret->r[4],
+        .payload_length = (uint32_t)ret->r[5],
+        .handle = (uint32_t)ret->r[6],
+        .second_handle = (uint32_t)ret->r[8],
+        .caller_pid = (uint32_t)ret->r[7],
+        .object_type = (uint32_t)ret->r[11],
+        .interface_id = ret->r[9],
+        .object_id = ret->r[10],
+    };
+}
+
 static inline NevaServiceInvocation sys_service_recv(uint32_t binding,
                                                        uint64_t deadline) {
     for (;;) {
@@ -108,21 +126,18 @@ static inline NevaServiceInvocation sys_service_recv(uint32_t binding,
         if ((NevaStatus)(int64_t)ret.r[0] == NEVA_STATUS_OK && ret.r[1] == 0) {
             continue;
         }
-        return (NevaServiceInvocation){
-            .status = (NevaStatus)(int64_t)ret.r[0],
-            .invocation = ret.r[1],
-            .method = (uint32_t)ret.r[2],
-            .arg0 = ret.r[3],
-            .arg1 = ret.r[4],
-            .payload_length = (uint32_t)ret.r[5],
-            .handle = (uint32_t)ret.r[6],
-            .second_handle = (uint32_t)ret.r[8],
-            .caller_pid = (uint32_t)ret.r[7],
-            .object_type = (uint32_t)ret.r[11],
-            .interface_id = ret.r[9],
-            .object_id = ret.r[10],
-        };
+        return sys_service_decode_invocation(&ret);
     }
+}
+
+static inline NevaServiceInvocation sys_service_recv_or_wake(
+    uint32_t binding, uint64_t deadline) {
+    NevaArchSyscallRet12 ret;
+    neva_arch_syscall_ret12(SYS_SERVICE_RECV, binding, deadline, &ret);
+    if ((NevaStatus)(int64_t)ret.r[0] == NEVA_STATUS_OK && ret.r[1] == 0) {
+        return (NevaServiceInvocation){ .status = NEVA_STATUS_WOULD_BLOCK };
+    }
+    return sys_service_decode_invocation(&ret);
 }
 
 static inline NevaStatus sys_service_reply(uint32_t binding,

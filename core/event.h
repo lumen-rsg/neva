@@ -11,6 +11,8 @@ typedef struct NevaEvent {
     uint64_t maximum;
     NevaThread* wait_head;
     NevaThread* wait_tail;
+    EventAnyWaiter* any_head;
+    EventAnyWaiter* any_tail;
     NevaStatus completion_status;
     uint8_t destroyed;
     uint8_t completed;
@@ -22,6 +24,9 @@ NevaStatus event_complete(NevaEvent* event, NevaStatus status);
 NevaStatus event_wait(NevaEvent* event, NevaThread* thread,
                       uint64_t deadline_ns, uint32_t flags,
                       TrapFrame* frame, int* blocked_out);
+NevaStatus event_wait_any(NevaEvent* const* events, uint32_t count,
+                          NevaThread* thread, uint64_t deadline_ns,
+                          uint32_t flags, TrapFrame* frame, int* blocked_out);
 
 // Capability removal is distinct from object death: revoking one process's
 // handle must terminate only that process's pending wait.
@@ -45,6 +50,11 @@ NevaStatus scheduler_event_complete(NevaEvent* event, NevaStatus status);
 NevaStatus scheduler_event_wait(NevaEvent* event, NevaThread* thread,
                                 uint64_t deadline_ns, uint32_t flags,
                                 TrapFrame* frame, int* blocked_out);
+NevaStatus scheduler_event_wait_any(NevaEvent* const* events, uint32_t count,
+                                    NevaThread* thread, uint64_t deadline_ns,
+                                    uint32_t flags, TrapFrame* frame,
+                                    int* blocked_out);
+void sched_event_any_unlink_locked(NevaThread* thread);
 void scheduler_event_destroy(NevaEvent* event);
 void scheduler_event_capability_removed(NevaEvent* event,
                                         uint32_t holder_pid);

@@ -46,6 +46,7 @@ typedef struct {
     void (*service_irq)(void* ctx);
     void (*rx_notify)(void* ctx);
     void (*set_client_event)(void* ctx, uint32_t event_handle);
+    void (*set_wake_event)(void* ctx, uint32_t event_handle);
 } NevaNetHwOps;
 
 typedef struct {

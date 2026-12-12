@@ -385,35 +385,82 @@ static int net_notify_ready(void) {
     return result.status == NEVA_STATUS_OK;
 }
 
+static uint32_t net_bind_port_with_event(uint32_t receive_event) {
+    uint32_t port = net_startup_handle(
+        "activation", NEVA_OBJECT_TYPE_SERVICE_PORT);
+    uint32_t domain = net_startup_handle(
+        "domain", NEVA_OBJECT_TYPE_SERVICE_DOMAIN);
+    NevaServicePortInfoV1 info;
+    if (!port || !domain
+        || (NevaStatus)(int64_t)sys_rpc(
+               port, SERVICE_PORT_RPC_QUERY,
+               (uint64_t)(uintptr_t)&info, sizeof(info)) != NEVA_STATUS_OK) {
+        return NEVA_INVALID_HANDLE;
+    }
+    NevaServicePortBindV1 bind = {
+        .magic = NEVA_SERVICE_BIND_MAGIC,
+        .version = NEVA_SERVICE_ABI_VERSION,
+        .size = sizeof(bind),
+        .expected_generation = info.generation,
+        .domain_handle = domain,
+        .receive_event_handle = receive_event,
+    };
+    int64_t binding = (int64_t)sys_rpc(
+        port, SERVICE_PORT_RPC_BIND, (uint64_t)(uintptr_t)&bind, sizeof(bind));
+    return (binding > 0 && binding <= UINT32_MAX) ? (uint32_t)binding
+                                                  : NEVA_INVALID_HANDLE;
+}
+
 int neva_net_port_run_service(const NevaNetHwOps* hw_ops, void* hw_ctx,
                               const char* logical_name) {
-    uint32_t binding = neva_activation_bind();
+    uint32_t wake_event = NEVA_INVALID_HANDLE;
+    uint32_t binding = NEVA_INVALID_HANDLE;
+    if (hw_ops && hw_ops->set_wake_event) {
+        int64_t ev = sys_event_create(0, 1);
+        if (ev > 0 && ev <= UINT32_MAX) {
+            wake_event = (uint32_t)ev;
+            binding = net_bind_port_with_event(wake_event);
+            if (!binding) {
+                (void)sys_handle_close(wake_event);
+                wake_event = NEVA_INVALID_HANDLE;
+            }
+        }
+    }
+    if (!binding) binding = neva_activation_bind();
     if (!binding || !net_notify_ready()) return -1;
+    if (wake_event && hw_ops && hw_ops->set_wake_event) {
+        hw_ops->set_wake_event(hw_ctx, wake_event);
+    }
     NevaNetPort port;
     neva_net_port_init(&port, hw_ops, hw_ctx, 1ULL, logical_name, NULL);
-    uint32_t system_handle = net_startup_handle("system", 0);
+    uint32_t system_handle = wake_event ? NEVA_INVALID_HANDLE
+                                        : net_startup_handle("system", 0);
     uint64_t counter_freq = system_handle
         ? sys_rpc(system_handle, SYSTEM_RPC_COUNTER_FREQUENCY, 0, 0) : 0;
     while (1) {
         if (hw_ops->service_irq) hw_ops->service_irq(hw_ctx);
         neva_net_port_process_rx(&port);
-        uint64_t now_ns = 0;
-        if (system_handle) {
-            if (counter_freq != 0) {
-                uint64_t ticks = sys_rpc(
-                    system_handle, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
-                now_ns = (ticks / counter_freq) * 1000000000ULL
-                    + ((ticks % counter_freq) * 1000000000ULL)
-                          / counter_freq;
-            } else {
-                now_ns = sys_rpc(system_handle, SYSTEM_RPC_UPTIME, 0, 0)
-                    * 1000000ULL;
+        uint64_t deadline = NEVA_DEADLINE_INFINITE;
+        if (!wake_event) {
+            uint64_t now_ns = 0;
+            if (system_handle) {
+                if (counter_freq != 0) {
+                    uint64_t ticks = sys_rpc(
+                        system_handle, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+                    now_ns = (ticks / counter_freq) * 1000000000ULL
+                        + ((ticks % counter_freq) * 1000000000ULL)
+                              / counter_freq;
+                } else {
+                    now_ns = sys_rpc(system_handle, SYSTEM_RPC_UPTIME, 0, 0)
+                        * 1000000ULL;
+                }
             }
+            deadline = now_ns + 10000000ULL;
         }
-        NevaServiceInvocation call = sys_service_recv(
-            binding, now_ns + 10000000ULL);
+        NevaServiceInvocation call = sys_service_recv_or_wake(binding, deadline);
         if (call.status == NEVA_STATUS_WOULD_BLOCK
-            || call.status == NEVA_STATUS_TIMED_OUT) {
+            || call.status == NEVA_STATUS_TIMED_OUT
+            || call.status == NEVA_STATUS_CANCELLED) {
             continue;
         }
         if (call.status != NEVA_STATUS_OK) return -1;

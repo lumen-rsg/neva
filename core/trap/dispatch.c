@@ -273,6 +273,9 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame) {
     case SYS_EVENT_WAIT:
         return trap_sys_event_wait(frame);
 
+    case SYS_EVENT_WAIT_ANY:
+        return trap_sys_event_wait_any(frame);
+
     case SYS_VMO_CREATE_ANONYMOUS:
         trap_sys_vmo_create_anonymous(frame);
         break;

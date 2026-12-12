@@ -28,6 +28,8 @@ NevaEvent* event_create(uint64_t initial_count, uint64_t maximum_count) {
     event->maximum = maximum_count;
     event->wait_head = NULL;
     event->wait_tail = NULL;
+    event->any_head = NULL;
+    event->any_tail = NULL;
     event->completion_status = NEVA_STATUS_OK;
     event->destroyed = 0;
     event->completed = 0;
@@ -60,6 +62,22 @@ NevaStatus event_wait(NevaEvent* event, NevaThread* thread,
     }
     return scheduler_event_wait(event, thread, deadline_ns, flags, frame,
                                 blocked_out);
+}
+
+NevaStatus event_wait_any(NevaEvent* const* events, uint32_t count,
+                          NevaThread* thread, uint64_t deadline_ns,
+                          uint32_t flags, TrapFrame* frame, int* blocked_out) {
+    if (!events || count == 0 || count > NEVA_EVENT_WAIT_ANY_MAX
+        || !thread || !frame || !blocked_out
+        || (flags & ~EVENT_WAIT_FLAGS_MASK) != 0
+        || ((flags & EVENT_WAIT_PEEK) && !(flags & EVENT_WAIT_NONBLOCK))) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (!events[i]) return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    return scheduler_event_wait_any(
+        events, count, thread, deadline_ns, flags, frame, blocked_out);
 }
 
 void event_capability_removed(NevaEvent* event, uint32_t holder_pid) {

@@ -95,6 +95,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
 
     fp_context_restore(&cl->current_thread->fp_state);
     tls_context_restore(cl->current_thread->tls_base);
+    sched_arm_running_timer_locked(cl->cpu_id);
 
     spinlock_release(&g_sched_lock);
     ipc_rendezvous_release();
@@ -193,6 +194,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         switch_ttbr0(cl->current_thread->address_space);
         fp_context_restore(&cl->current_thread->fp_state);
         tls_context_restore(cl->current_thread->tls_base);
+        sched_arm_running_timer_locked(cl->cpu_id);
         target_sp = cl->current_thread->kernel_sp;
     } else {
         cl->current_thread = NULL;
@@ -254,6 +256,7 @@ void scheduler_start(void) {
         switch_ttbr0(cl->current_thread->address_space);
         fp_context_restore(&cl->current_thread->fp_state);
     tls_context_restore(cl->current_thread->tls_base);
+        sched_arm_running_timer_locked(cl->cpu_id);
 
         spinlock_release(&g_sched_lock);
         // NOTE: do NOT restore IRQs here. Keep DAIF.I set so the timer
@@ -302,6 +305,7 @@ void scheduler_idle(void) {
                 switch_ttbr0(cl->current_thread->address_space);
                 fp_context_restore(&cl->current_thread->fp_state);
     tls_context_restore(cl->current_thread->tls_base);
+                sched_arm_running_timer_locked(cl->cpu_id);
                 uint64_t target_sp = cl->current_thread->kernel_sp;
                 spinlock_release(&g_sched_lock);
 
@@ -314,12 +318,12 @@ void scheduler_idle(void) {
         if (cl->cpu_id < 32U) {
             g_sched_idle_cpu_mask |= (1U << cl->cpu_id);
         }
+        sched_arm_idle_timer_locked(cl->cpu_id);
         spinlock_release(&g_sched_lock);
-        spinlock_irq_restore(flags);
-
-        // Lock release sends SEV, including to this CPU. WFE here therefore
-        // consumes our own event and turns idle CPUs into scheduler-lock
-        // spinners. Wakeups send a targeted reschedule SGI when idle CPUs are parked.
+        // Execute WFI with IRQs masked so any interrupt arriving after
+        // releasing g_sched_lock still wakes WFI instead of causing a lost
+        // wakeup when the timer is disarmed.
         arch_cpu_wait_interrupt();
+        spinlock_irq_restore(flags);
     }
 }

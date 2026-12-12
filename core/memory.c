@@ -42,7 +42,7 @@ typedef struct BlockHeader {
 _Static_assert(sizeof(BlockHeader) == 32, "BlockHeader must remain 32 bytes");
 
 // --- Multi-region heap ---
-#define MAX_HEAP_REGIONS  8
+#define MAX_HEAP_REGIONS  32
 #define HEAP_GROW_ORDER   7   // 2^7 = 128 pages = 512 KB default growth step
 #define HEAP_INIT_ORDER   8   // 2^8 = 256 pages = 1 MB initial dynamic heap
 

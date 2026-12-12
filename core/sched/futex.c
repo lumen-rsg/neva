@@ -45,6 +45,7 @@ NevaStatus scheduler_futex_wait(NevaThread* thread, uintptr_t uaddr, uint32_t op
         as, uaddr, op, NULL, &key_space, &key_addr);
     if (status != NEVA_STATUS_OK) return status;
 
+    int wake_cpu = -1;
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     uintptr_t paddr = 0;
     uint32_t current_val = 0;
@@ -71,6 +72,9 @@ NevaStatus scheduler_futex_wait(NevaThread* thread, uintptr_t uaddr, uint32_t op
             thread->wait.futex_key_addr = key_addr;
             thread->wait.deadline_ns = deadline_ns;
             sched_deadline_enqueue_locked(thread);
+            if (thread == g_sched_deadline_head) {
+                wake_cpu = sched_timer_wake_target_locked(deadline_ns);
+            }
             sched_mark_blocked_locked(thread);
             *blocked_out = 1;
             status = NEVA_STATUS_OK;
@@ -78,6 +82,7 @@ NevaStatus scheduler_futex_wait(NevaThread* thread, uintptr_t uaddr, uint32_t op
     }
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
+    sched_wake_idle_cpu_if_needed(wake_cpu);
     return status;
 }
 

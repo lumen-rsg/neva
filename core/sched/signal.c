@@ -16,7 +16,8 @@ void sched_notify_sigchld_locked(NevaThread* child) {
             && !parent->signals.in_signal
             && parent->signals.handlers[SIGCHLD] != SIG_DFL
             && (parent->wait.reason == BLOCK_REASON_SIGNAL
-                || parent->wait.reason == BLOCK_REASON_EVENT)) {
+                || parent->wait.reason == BLOCK_REASON_EVENT
+                || parent->wait.reason == BLOCK_REASON_EVENT_ANY)) {
             (void)sched_wait_cancel_locked(parent, NEVA_STATUS_INTERRUPTED, 1);
         }
         return;
@@ -196,6 +197,7 @@ static int scheduler_signal_thread_mode(NevaThread* thread, int signal_number, i
     NevaStatus status = sched_apply_job_signal_locked(
         thread, signal_number, mandatory, &changed);
     PagerRequestWaiter* pager_waiter = NULL;
+    int woke_idle = -1;
     int ordinary = !signal_stops_by_default(thread, signal_number);
     int deliverable = sched_deliverable_signal_locked(thread);
     if (status == NEVA_STATUS_OK && ordinary && deliverable
@@ -203,14 +205,17 @@ static int scheduler_signal_thread_mode(NevaThread* thread, int signal_number, i
             || (thread->state == THREAD_STOPPED
                 && thread->wait.reason != BLOCK_REASON_NONE))) {
         if (thread->wait.reason == BLOCK_REASON_EVENT
+            || thread->wait.reason == BLOCK_REASON_EVENT_ANY
             || thread->wait.reason == BLOCK_REASON_FUTEX
             || thread->wait.reason == BLOCK_REASON_SIGNAL
             || thread->wait.reason == BLOCK_REASON_CHILD) {
-            if (thread->wait.reason == BLOCK_REASON_EVENT) {
+            if (thread->wait.reason == BLOCK_REASON_EVENT
+                || thread->wait.reason == BLOCK_REASON_EVENT_ANY) {
                 audit_metric_add(AUDIT_METRIC_EVENT_WAKE_INTERRUPTED, 1);
             }
             pager_waiter = sched_wait_cancel_locked(
                 thread, NEVA_STATUS_INTERRUPTED, 1);
+            woke_idle = sched_pick_idle_cpu_locked();
         } else if (thread_process_leader(thread)->signals.handlers[deliverable] == SIG_DFL
                    || (thread->wait.reason != BLOCK_REASON_IPC_CALL
                    && thread->wait.reason != BLOCK_REASON_IPC_RECEIVE
@@ -222,6 +227,7 @@ static int scheduler_signal_thread_mode(NevaThread* thread, int signal_number, i
             // Default-fatal delivery cannot return to EL0 and retains its
             // existing wake/termination path, including IPC resource teardown.
             pager_waiter = sched_wait_cancel_locked(thread, NEVA_STATUS_OK, 1);
+            woke_idle = sched_pick_idle_cpu_locked();
         }
     }
     spinlock_release(&g_sched_lock);
@@ -231,6 +237,7 @@ static int scheduler_signal_thread_mode(NevaThread* thread, int signal_number, i
     if (status == NEVA_STATUS_OK) {
         if (changed) irq_controller_send_reschedule();
         arch_cpu_send_event();
+        sched_wake_idle_cpu_if_needed(woke_idle);
         return 0;
     }
     return (int)status;

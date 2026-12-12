@@ -233,16 +233,19 @@ void sched_reap_deferred(void) {
             kfree_thread_owned(reaped);
         }
         if (completion.parent) {
+            int wake_cpu = -1;
             flags = spinlock_acquire_irqsave(&g_sched_lock);
             if ((completion.parent->state == THREAD_BLOCKED
                  || completion.parent->state == THREAD_STOPPED)
                 && completion.parent->wait.reason == BLOCK_REASON_NONE) {
                 sched_make_runnable_locked(completion.parent);
+                wake_cpu = sched_pick_idle_cpu_locked();
             }
             completion.parent->lifecycle_refs--;
             spinlock_release(&g_sched_lock);
             spinlock_irq_restore(flags);
             arch_cpu_send_event();
+            sched_wake_idle_cpu_if_needed(wake_cpu);
         }
     }
 }
@@ -311,6 +314,7 @@ int scheduler_request_signal_kill(uint32_t pid, int signal_number) {
 int scheduler_resume_thread(uint32_t pid) {
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     int result = -1;
+    int wake_cpu = -1;
     for (int i = 0; i < g_sched_thread_count; i++) {
         NevaThread* target = g_sched_threads[i];
         if (!target || target->id != pid || target->state != THREAD_BLOCKED
@@ -318,11 +322,15 @@ int scheduler_resume_thread(uint32_t pid) {
             continue;
         }
         target->state = THREAD_READY;
+        wake_cpu = sched_pick_idle_cpu_locked();
         result = 0;
         break;
     }
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
-    if (result == 0) arch_cpu_send_event();
+    if (result == 0) {
+        arch_cpu_send_event();
+        sched_wake_idle_cpu_if_needed(wake_cpu);
+    }
     return result;
 }

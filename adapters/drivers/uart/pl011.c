@@ -11,6 +11,7 @@
 #define UART0_FBRD  ((volatile uint32_t *)(UART0_BASE + 0x28))
 #define UART0_LCR_H ((volatile uint32_t *)(UART0_BASE + 0x2C))
 #define UART0_CR    ((volatile uint32_t *)(UART0_BASE + 0x30))
+#define UART0_IFLS  ((volatile uint32_t *)(UART0_BASE + 0x34))
 #define UART0_IMSC  ((volatile uint32_t *)(UART0_BASE + 0x38))
 #define UART0_MIS   ((volatile uint32_t *)(UART0_BASE + 0x40))
 #define UART0_ICR   ((volatile uint32_t *)(UART0_BASE + 0x44))
@@ -45,8 +46,9 @@ IConsole* pl011_uart_init(void) {
     *UART0_IBRD = 13;
     *UART0_FBRD = 1;
 
-    // 3. Enable FIFOs (bit 4), 8-bit word length (bits 5, 6)
+    // 3. Enable FIFOs (bit 4), 8-bit word length (bits 5, 6), lowest RX trigger
     *UART0_LCR_H = (1U << 4) | (1U << 5) | (1U << 6);
+    *UART0_IFLS = 0;
 
     // 4. Enable UART (bit 0), Transmit (bit 8), Receive (bit 9)
     *UART0_CR = (1U << 0) | (1U << 8) | (1U << 9);

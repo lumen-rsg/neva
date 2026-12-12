@@ -74,16 +74,25 @@ typedef enum {
     BLOCK_REASON_IPC_RECEIVE,
     BLOCK_REASON_IPC_ASYNC,
     BLOCK_REASON_EVENT,
+    BLOCK_REASON_EVENT_ANY,
     BLOCK_REASON_CHILD,
     BLOCK_REASON_PAGER,
     BLOCK_REASON_SIGNAL,
     BLOCK_REASON_FUTEX,
 } BlockReason;
 
+struct NevaEvent;
 struct NevaThread;
 struct NevaProcessObject;
 struct NevaServiceDomain;
 struct PagerRequestWaiter;
+
+typedef struct EventAnyWaiter {
+    struct NevaEvent* event;
+    struct NevaThread* thread;
+    struct EventAnyWaiter* prev;
+    struct EventAnyWaiter* next;
+} EventAnyWaiter;
 
 typedef struct {
     BlockReason reason;
@@ -149,6 +158,8 @@ typedef struct NevaThread {
 
     // Exactly one scheduler-owned blocking source may be active at a time.
     SchedulerWaitRecord wait;
+    EventAnyWaiter event_any_waiters[NEVA_EVENT_WAIT_ANY_MAX];
+    uint32_t event_any_count;
 
     // Per-thread memory ownership tracking
     void* owned_allocs;          // Validated intrusive list head (BlockHeader*, opaque here)
@@ -320,6 +331,7 @@ void scheduler_futex_clear_and_wake(NevaThread* thread, uintptr_t uaddr);
 
 // Per-CPU timer tick — check system-wide monotonic sleep deadlines.
 void scheduler_tick(void);
+void scheduler_rearm_local_timer(void);
 uint64_t scheduler_uptime_ms(void);
 uint64_t scheduler_uptime_ticks_get(void);
 

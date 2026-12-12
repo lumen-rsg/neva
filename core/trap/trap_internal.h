@@ -76,6 +76,7 @@ void trap_sys_byte_stream_create(TrapFrame* frame);
 void trap_sys_event_create(TrapFrame* frame);
 void trap_sys_event_signal(TrapFrame* frame);
 TrapSyscallResult trap_sys_event_wait(TrapFrame* frame);
+TrapSyscallResult trap_sys_event_wait_any(TrapFrame* frame);
 
 // VM / SHM / Pager
 void trap_sys_sbrk(TrapFrame* frame);

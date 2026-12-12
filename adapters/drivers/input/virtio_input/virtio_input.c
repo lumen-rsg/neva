@@ -107,6 +107,9 @@ typedef struct {
     uint32_t irq_event;
     uint32_t irq_generation;
     uint64_t irq_count;
+    uint32_t wake_event;
+    uint32_t irq_pending;
+    int irq_thread_started;
     uint32_t reset_generation;
     uint32_t version;
     uint16_t used_idx;
@@ -122,6 +125,7 @@ typedef struct {
 } VirtioInputDevice;
 
 static VirtioInputDevice g_input;
+static uint8_t g_irq_stack[8192] __attribute__((aligned(16)));
 
 static uint32_t startup_handle(const char* name, uint32_t type) {
     NevaStartupHandleV1 record;
@@ -285,6 +289,9 @@ static int open_device_resources(VirtioInputDevice* dev) {
     int64_t ready_ev = sys_event_create(0, 1);
     if (ready_ev <= 0 || ready_ev > UINT32_MAX) return fail_stage("ready-ev");
     dev->ready_event = (uint32_t)ready_ev;
+    int64_t wake_ev = sys_event_create(0, 1);
+    if (wake_ev <= 0 || wake_ev > UINT32_MAX) return fail_stage("wake-ev");
+    dev->wake_event = (uint32_t)wake_ev;
     return 0;
 }
 
@@ -382,9 +389,52 @@ static int setup_device(VirtioInputDevice* dev) {
     return 0;
 }
 
+static void virtio_input_irq_thread(uint64_t arg) {
+    VirtioInputDevice* dev = (VirtioInputDevice*)(uintptr_t)arg;
+    while (1) {
+        if (sys_event_wait(dev->irq_event, NEVA_DEADLINE_INFINITE, 0)
+            == NEVA_STATUS_OK) {
+            __atomic_store_n(&dev->irq_pending, 1U, __ATOMIC_RELEASE);
+            if (dev->wake_event) (void)sys_event_signal(dev->wake_event, 1);
+        }
+    }
+}
+
+static uint32_t bind_port_with_event(uint32_t receive_event) {
+    uint32_t port = startup_handle("activation", NEVA_OBJECT_TYPE_SERVICE_PORT);
+    uint32_t domain = startup_handle("domain", NEVA_OBJECT_TYPE_SERVICE_DOMAIN);
+    NevaServicePortInfoV1 info;
+    if (!port || !domain
+        || (NevaStatus)(int64_t)sys_rpc(
+               port, SERVICE_PORT_RPC_QUERY,
+               (uint64_t)(uintptr_t)&info, sizeof(info)) != NEVA_STATUS_OK) {
+        return NEVA_INVALID_HANDLE;
+    }
+    NevaServicePortBindV1 bind = {
+        .magic = NEVA_SERVICE_BIND_MAGIC,
+        .version = NEVA_SERVICE_ABI_VERSION,
+        .size = sizeof(bind),
+        .expected_generation = info.generation,
+        .domain_handle = domain,
+        .receive_event_handle = receive_event,
+    };
+    int64_t binding = (int64_t)sys_rpc(
+        port, SERVICE_PORT_RPC_BIND, (uint64_t)(uintptr_t)&bind, sizeof(bind));
+    return (binding > 0 && binding <= UINT32_MAX) ? (uint32_t)binding
+                                                  : NEVA_INVALID_HANDLE;
+}
+
 static void drain_input_events(VirtioInputDevice* dev) {
-    if (dev->irq_handle
-        && sys_event_wait(dev->irq_event, 0, EVENT_WAIT_NONBLOCK) == NEVA_STATUS_OK) {
+    int ack_irq = 0;
+    if (dev->irq_thread_started) {
+        ack_irq = __atomic_load_n(&dev->irq_pending, __ATOMIC_ACQUIRE) != 0U;
+        if (ack_irq) __atomic_store_n(&dev->irq_pending, 0U, __ATOMIC_RELEASE);
+    } else if (dev->irq_handle
+               && sys_event_wait(dev->irq_event, 0, EVENT_WAIT_NONBLOCK)
+                      == NEVA_STATUS_OK) {
+        ack_irq = 1;
+    }
+    if (dev->irq_handle && ack_irq) {
         uint32_t status = reg_read(dev, VIRTIO_MMIO_INTERRUPT_STATUS);
         if (status) reg_write(dev, VIRTIO_MMIO_INTERRUPT_ACK, status);
         dev->irq_count++;
@@ -533,18 +583,34 @@ void main(void) {
     if (open_device_resources(&g_input) < 0 || setup_device(&g_input) < 0) {
         sys_exit(1);
     }
-    uint32_t binding = neva_activation_bind();
+    NevaThreadCreateV1 irq_req = {
+        .magic = NEVA_THREAD_CREATE_MAGIC,
+        .version = NEVA_THREAD_CREATE_VERSION,
+        .size = sizeof(irq_req),
+        .entry = (uint64_t)(uintptr_t)virtio_input_irq_thread,
+        .stack = (uint64_t)(uintptr_t)(g_irq_stack + sizeof(g_irq_stack)),
+        .arg = (uint64_t)(uintptr_t)&g_input,
+    };
+    if (sys_thread_create(&irq_req) > 0) {
+        g_input.irq_thread_started = 1;
+    }
+    uint32_t binding = bind_port_with_event(g_input.wake_event);
+    if (!binding) binding = neva_activation_bind();
     if (!binding || !notify_ready()) sys_exit(1);
     neva_println("DRV_VIRTIO_INPUT: ready");
 
     while (1) {
         drain_input_events(&g_input);
-        uint64_t now = g_input.system_handle
-            ? sys_rpc(g_input.system_handle, SYSTEM_RPC_UPTIME, 0, 0) : 0;
-        NevaServiceInvocation call = sys_service_recv(
-            binding, (now + 5U) * 1000000ULL);
+        uint64_t deadline = NEVA_DEADLINE_INFINITE;
+        if (!g_input.irq_thread_started) {
+            uint64_t now = g_input.system_handle
+                ? sys_rpc(g_input.system_handle, SYSTEM_RPC_UPTIME, 0, 0) : 0;
+            deadline = (now + 16U) * 1000000ULL;
+        }
+        NevaServiceInvocation call = sys_service_recv_or_wake(binding, deadline);
         if (call.status == NEVA_STATUS_WOULD_BLOCK
-            || call.status == NEVA_STATUS_TIMED_OUT) {
+            || call.status == NEVA_STATUS_TIMED_OUT
+            || call.status == NEVA_STATUS_CANCELLED) {
             continue;
         }
         if (call.status != NEVA_STATUS_OK) sys_exit(1);

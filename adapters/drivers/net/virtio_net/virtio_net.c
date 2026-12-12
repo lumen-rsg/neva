@@ -97,6 +97,7 @@ typedef struct {
     uint16_t tx_used;
     uint64_t irq_count;
     uint32_t client_event;
+    uint32_t wake_event;
     uint32_t irq_pending;
     int irq_thread_started;
     uint8_t mac[6];
@@ -526,6 +527,11 @@ static void virtio_net_set_client_event(void* ctx, uint32_t event_handle) {
     if (dev) __atomic_store_n(&dev->client_event, event_handle, __ATOMIC_RELEASE);
 }
 
+static void virtio_net_set_wake_event(void* ctx, uint32_t event_handle) {
+    VirtioNetDevice* dev = (VirtioNetDevice*)ctx;
+    if (dev) __atomic_store_n(&dev->wake_event, event_handle, __ATOMIC_RELEASE);
+}
+
 static void virtio_net_irq_thread(uint64_t arg) {
     VirtioNetDevice* dev = (VirtioNetDevice*)(uintptr_t)arg;
     while (1) {
@@ -534,6 +540,8 @@ static void virtio_net_irq_thread(uint64_t arg) {
             __atomic_store_n(&dev->irq_pending, 1U, __ATOMIC_RELEASE);
             uint32_t ev = __atomic_load_n(&dev->client_event, __ATOMIC_ACQUIRE);
             if (ev != 0) (void)sys_event_signal(ev, 1);
+            uint32_t wake = __atomic_load_n(&dev->wake_event, __ATOMIC_ACQUIRE);
+            if (wake != 0) (void)sys_event_signal(wake, 1);
         }
     }
 }
@@ -571,6 +579,7 @@ static const NevaNetHwOps g_virtio_net_ops = {
     .service_irq = virtio_net_service_irq,
     .rx_notify = virtio_net_rx_notify,
     .set_client_event = virtio_net_set_client_event,
+    .set_wake_event = virtio_net_set_wake_event,
 };
 
 void main(void) {

@@ -9,6 +9,8 @@ int g_sched_thread_count = 0;
 SpinLock g_sched_lock;
 volatile int g_scheduler_active = 0;
 uint32_t g_sched_idle_cpu_mask = 0;
+int g_sched_timer_cpu = -1;
+uint64_t g_sched_timer_deadline_ns = NEVA_DEADLINE_INFINITE;
 uint64_t g_sched_next_wait_sequence = 1;
 
 int sched_pick_idle_cpu_locked(void) {

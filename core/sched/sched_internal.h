@@ -18,6 +18,8 @@ extern int g_sched_thread_count;
 extern SpinLock g_sched_lock;
 extern volatile int g_scheduler_active;
 extern uint32_t g_sched_idle_cpu_mask;
+extern int g_sched_timer_cpu;
+extern uint64_t g_sched_timer_deadline_ns;
 extern uint64_t g_sched_next_wait_sequence;
 extern NevaThread* g_sched_deadline_head;
 extern NevaThread* g_sched_deadline_tail;
@@ -40,6 +42,9 @@ int sched_parent_alive_locked(const NevaThread* thread);
 void sched_wait_reset_locked(NevaThread* thread);
 void sched_deadline_enqueue_locked(NevaThread* thread);
 void sched_deadline_unlink_locked(NevaThread* thread);
+void sched_arm_running_timer_locked(uint32_t cpu_id);
+void sched_arm_idle_timer_locked(uint32_t cpu_id);
+int sched_timer_wake_target_locked(uint64_t new_deadline_ns);
 PagerRequestWaiter* sched_wait_cancel_locked(NevaThread* thread,
                                              NevaStatus status,
                                              int make_runnable);

@@ -46,7 +46,6 @@ static void timer_arm(uint64_t ticks) {
 static void timer_irq_handler_cb(uint32_t intid, void* ctx) {
     (void)intid;
     (void)ctx;
-    timer_arm(timer_drv.quantum_ticks);
 
     CpuLocal* cpu = cpulocal_get();
     if (cpu) {
@@ -60,6 +59,7 @@ static void timer_irq_handler_cb(uint32_t intid, void* ctx) {
     // from the one system-wide architectural counter, so SMP cannot speed them up.
     scheduler_tick();
     if (cpu) cpu->preempt_requested = 1;
+    scheduler_rearm_local_timer();
 }
 
 static int timer_probe(IDriver* self) {
@@ -77,7 +77,7 @@ static int timer_start(IDriver* self) {
         LOG_ERROR_U("timer: invalid CNTFRQ ", td->frequency);
         return -1;
     }
-    td->quantum_ticks = timekeeping_ticks_from_ms(1);
+    td->quantum_ticks = timekeeping_ticks_from_ms(4);
     if (td->quantum_ticks == 0 || td->quantum_ticks > INT32_MAX) {
         LOG_ERROR_U("timer: invalid quantum ", td->quantum_ticks);
         return -1;
@@ -153,6 +153,32 @@ int timer_init_cpu(void) {
 
 void timer_rearm(void) {
     timer_arm(timer_drv.quantum_ticks);
+    __asm__ volatile("msr CNTP_CTL_EL0, %0" : : "r"((uint64_t)TIMER_CTRL_ENABLE));
+    __asm__ volatile("isb" ::: "memory");
+}
+
+void timer_disarm(void) {
+    __asm__ volatile("msr CNTP_CTL_EL0, %0" : : "r"((uint64_t)0));
+    __asm__ volatile("isb" ::: "memory");
+}
+
+void timer_arm_after_ns(uint64_t delta_ns) {
+    uint64_t freq = timer_drv.frequency;
+    if (freq == 0) {
+        timer_rearm();
+        return;
+    }
+    if (delta_ns == 0) delta_ns = 1ULL;
+    uint64_t secs = delta_ns / 1000000000ULL;
+    uint64_t rem = delta_ns % 1000000000ULL;
+    uint64_t ticks = (secs > (uint64_t)INT32_MAX / freq)
+        ? (uint64_t)INT32_MAX
+        : secs * freq + (rem * freq + 999999999ULL) / 1000000000ULL;
+    if (ticks == 0) ticks = 1ULL;
+    if (ticks > (uint64_t)INT32_MAX) ticks = (uint64_t)INT32_MAX;
+    timer_arm(ticks);
+    __asm__ volatile("msr CNTP_CTL_EL0, %0" : : "r"((uint64_t)TIMER_CTRL_ENABLE));
+    __asm__ volatile("isb" ::: "memory");
 }
 
 uint64_t timer_get_frequency(void) {

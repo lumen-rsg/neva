@@ -4,6 +4,7 @@
 #include "vm_failure.h"
 
 #define VM_RETAINED_TABLE_POOL_COUNT 16U
+#define VM_RETAINED_POOL_NODES 65536U
 
 typedef struct VmRetainedTableSlot {
     union {
@@ -16,7 +17,7 @@ static VmArea g_vm_area_nodes[VM_GLOBAL_AREA_NODES];
 static VmArea* g_vm_area_free;
 static size_t g_vm_area_free_count;
 static SpinLock g_vm_area_pool_lock;
-static VmRetainedPage g_vm_retained_nodes[VM_LIMIT_RESIDENT_PAGES * 2U];
+static VmRetainedPage g_vm_retained_nodes[VM_RETAINED_POOL_NODES];
 static VmRetainedPage* g_vm_retained_free;
 static size_t g_vm_retained_free_count;
 static SpinLock g_vm_retained_pool_lock;
@@ -115,7 +116,7 @@ void vm_area_pool_init(void) {
     vm_backing_pool_init();
     g_vm_retained_free = NULL;
     g_vm_retained_free_count = 0;
-    for (size_t i = 0; i < VM_LIMIT_RESIDENT_PAGES * 2U; i++) {
+    for (size_t i = 0; i < VM_RETAINED_POOL_NODES; i++) {
         g_vm_retained_nodes[i].next = g_vm_retained_free;
         g_vm_retained_free = &g_vm_retained_nodes[i];
         g_vm_retained_free_count++;

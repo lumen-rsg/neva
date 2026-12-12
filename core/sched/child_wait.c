@@ -234,6 +234,7 @@ static NevaStatus scheduler_wait_child_selected(
     (void)find_child_report_locked(parent, query, &selected, &matching_children);
     NevaThread* free_thread = NULL;
     NevaStatus status = NEVA_STATUS_OK;
+    int wake_cpu = -1;
 
     switch (classify_child_wait_locked(parent, query, &selected,
                                        matching_children, deadline_ns)) {
@@ -283,6 +284,9 @@ static NevaStatus scheduler_wait_child_selected(
         parent->wait.child_selector_id = query->selector_id;
         parent->wait.child_selector_generation = query->selector_generation;
         sched_deadline_enqueue_locked(parent);
+        if (parent == g_sched_deadline_head) {
+            wake_cpu = sched_timer_wake_target_locked(deadline_ns);
+        }
         sched_mark_blocked_locked(parent);
         *blocked_out = 1;
         break;
@@ -290,6 +294,7 @@ static NevaStatus scheduler_wait_child_selected(
 
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
+    sched_wake_idle_cpu_if_needed(wake_cpu);
     if (free_thread) kfree_thread_owned(free_thread);
     return status;
 }
