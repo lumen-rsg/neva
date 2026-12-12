@@ -44,6 +44,7 @@ load_vectors:
 .extern handle_sync_trap
 .extern handle_unhandled_trap
 .extern signal_prepare_user_return
+.extern scheduler_complete_handoff
 
 .macro save_context
     sub sp, sp, #272
@@ -102,6 +103,7 @@ load_vectors:
     mov x0, sp
     bl signal_prepare_user_return
     mov sp, x0
+    bl scheduler_complete_handoff
 .endm
 
 unhandled_trap:

@@ -83,6 +83,34 @@ void arch_mmu_sync_instruction_page(uintptr_t kernel_page_va, size_t page_size) 
     __asm__ volatile("isb" ::: "memory");
 }
 
+static uintptr_t dma_dcache_line_bytes(void) {
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    return 4ULL << ((ctr >> 16) & 0xFULL);
+}
+
+void arch_dma_clean_range(uintptr_t kernel_va, size_t byte_length) {
+    if (byte_length == 0) return;
+    uintptr_t line_bytes = dma_dcache_line_bytes();
+    uintptr_t line = kernel_va & ~(line_bytes - 1U);
+    uintptr_t end = kernel_va + byte_length;
+    for (; line < end; line += line_bytes) {
+        __asm__ volatile("dc cvac, %0" : : "r"(line) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void arch_dma_invalidate_range(uintptr_t kernel_va, size_t byte_length) {
+    if (byte_length == 0) return;
+    uintptr_t line_bytes = dma_dcache_line_bytes();
+    uintptr_t line = kernel_va & ~(line_bytes - 1U);
+    uintptr_t end = kernel_va + byte_length;
+    for (; line < end; line += line_bytes) {
+        __asm__ volatile("dc civac, %0" : : "r"(line) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
 int arch_mmu_enable(uint16_t lower_asid, uintptr_t lower_root_physical,
                     uintptr_t upper_root_physical) {
     uint64_t mair = MAIR_EL1_VALUE;

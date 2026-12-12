@@ -180,6 +180,8 @@ typedef struct {
 typedef struct {
     volatile uint32_t* registers;
     uint32_t device_handle;
+    uint32_t system_handle;
+    uint64_t counter_freq;
     uint32_t dma_domain;
     uint32_t irq_handle;
     uint32_t irq_event;
@@ -283,11 +285,19 @@ static void sync_dma_chunk(GpuDmaChunk* chunk, uint32_t offset, uint32_t len) {
     }
 }
 
-static void ack_irq_if_pending(VirtioGpuDevice* dev) {
-    if (!dev->irq_handle
-        || sys_event_wait(dev->irq_event, 0, EVENT_WAIT_NONBLOCK) != NEVA_STATUS_OK) {
-        return;
+static uint64_t virtio_gpu_now_ns(const VirtioGpuDevice* dev) {
+    if (!dev || !dev->system_handle) return 0;
+    if (dev->counter_freq != 0) {
+        uint64_t ticks = sys_rpc(
+            dev->system_handle, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+        return (ticks / dev->counter_freq) * 1000000000ULL
+            + ((ticks % dev->counter_freq) * 1000000000ULL)
+                  / dev->counter_freq;
     }
+    return sys_rpc(dev->system_handle, SYSTEM_RPC_UPTIME, 0, 0) * 1000000ULL;
+}
+
+static void complete_gpu_irq(VirtioGpuDevice* dev) {
     uint32_t status = reg_read(dev, VIRTIO_MMIO_INTERRUPT_STATUS);
     if (status) reg_write(dev, VIRTIO_MMIO_INTERRUPT_ACK, status);
     dev->irq_count++;
@@ -300,6 +310,56 @@ static void ack_irq_if_pending(VirtioGpuDevice* dev) {
     };
     (void)sys_rpc(dev->irq_handle, IRQ_RPC_COMPLETE,
                   (uint64_t)(uintptr_t)&complete, sizeof(complete));
+}
+
+static void ack_irq_if_pending(VirtioGpuDevice* dev) {
+    if (!dev->irq_handle
+        || sys_event_wait(dev->irq_event, 0, EVENT_WAIT_NONBLOCK) != NEVA_STATUS_OK) {
+        return;
+    }
+    complete_gpu_irq(dev);
+}
+
+static int wait_for_ctrl_used(VirtioGpuDevice* dev, uint16_t min_delta) {
+    VringUsed* used = (VringUsed*)(dev->ctrl_dma.cpu + VGPU_CTRL_USED_OFFSET);
+    for (uint32_t spin = 0; spin < 256U; spin++) {
+        neva_memory_barrier();
+        if ((uint16_t)(used->index - dev->ctrl_used) >= min_delta) {
+            if (dev->irq_handle
+                && reg_read(dev, VIRTIO_MMIO_INTERRUPT_STATUS) != 0) {
+                ack_irq_if_pending(dev);
+            }
+            return 0;
+        }
+    }
+    if (dev->irq_handle) {
+        for (uint32_t rounds = 0; rounds < 64U; rounds++) {
+            uint64_t deadline = dev->system_handle
+                ? (virtio_gpu_now_ns(dev) + 5000000000ULL)
+                : NEVA_DEADLINE_INFINITE;
+            NevaStatus st = sys_event_wait(dev->irq_event, deadline, 0);
+            if (st != NEVA_STATUS_OK && st != NEVA_STATUS_TIMED_OUT) {
+                return -1;
+            }
+            if (st == NEVA_STATUS_OK) {
+                complete_gpu_irq(dev);
+            }
+            neva_memory_barrier();
+            if ((uint16_t)(used->index - dev->ctrl_used) >= min_delta) {
+                return 0;
+            }
+            if (st == NEVA_STATUS_TIMED_OUT) break;
+        }
+        return -1;
+    }
+    for (uint32_t spin = 0; spin < 2000000U; spin++) {
+        neva_memory_barrier();
+        if ((uint16_t)(used->index - dev->ctrl_used) >= min_delta) {
+            return 0;
+        }
+        if ((spin & 0xFFU) == 0) sys_yield();
+    }
+    return -1;
 }
 
 static int send_ctrl_cmd(VirtioGpuDevice* dev, const void* cmd,
@@ -340,20 +400,10 @@ static int send_ctrl_cmd(VirtioGpuDevice* dev, const void* cmd,
     neva_memory_barrier();
     reg_write(dev, VIRTIO_MMIO_QUEUE_NOTIFY, 0);
 
-    for (uint32_t spin = 0; spin < 2000000U; spin++) {
-        neva_memory_barrier();
-        if (used->index != dev->ctrl_used) {
-            dev->ctrl_used = used->index;
-            memcpy(resp, dma_resp, resp_len);
-            ack_irq_if_pending(dev);
-            return 0;
-        }
-        if (spin != 0 && (spin & 0xFFU) == 0) {
-            ack_irq_if_pending(dev);
-            sys_yield();
-        }
-    }
-    return -1;
+    if (wait_for_ctrl_used(dev, 1U) < 0) return -1;
+    dev->ctrl_used = used->index;
+    memcpy(resp, dma_resp, resp_len);
+    return 0;
 }
 
 static int send_ctrl_cmd_pair(VirtioGpuDevice* dev,
@@ -417,26 +467,21 @@ static int send_ctrl_cmd_pair(VirtioGpuDevice* dev,
     neva_memory_barrier();
     reg_write(dev, VIRTIO_MMIO_QUEUE_NOTIFY, 0);
 
-    for (uint32_t spin = 0; spin < 2000000U; spin++) {
-        neva_memory_barrier();
-        if ((uint16_t)(used->index - dev->ctrl_used) >= 2U) {
-            dev->ctrl_used = used->index;
-            memcpy(resp0, dma_resp0, resp0_len);
-            memcpy(resp1, dma_resp1, resp1_len);
-            ack_irq_if_pending(dev);
-            return 0;
-        }
-        if (spin != 0 && (spin & 0xFFU) == 0) {
-            ack_irq_if_pending(dev);
-            sys_yield();
-        }
-    }
-    return -1;
+    if (wait_for_ctrl_used(dev, 2U) < 0) return -1;
+    dev->ctrl_used = used->index;
+    memcpy(resp0, dma_resp0, resp0_len);
+    memcpy(resp1, dma_resp1, resp1_len);
+    return 0;
 }
 
 static int open_device_resources(VirtioGpuDevice* dev) {
     dev->device_handle = startup_handle("device", NEVA_OBJECT_TYPE_DEVICE);
     if (!dev->device_handle) return fail_stage("device-handle");
+    dev->system_handle = startup_handle("system", NEVA_OBJECT_SYSTEM);
+    if (dev->system_handle) {
+        dev->counter_freq = sys_rpc(
+            dev->system_handle, SYSTEM_RPC_COUNTER_FREQUENCY, 0, 0);
+    }
 
     NevaDeviceInfoV1 device_info;
     if ((NevaStatus)(int64_t)sys_rpc(

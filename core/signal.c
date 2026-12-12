@@ -140,6 +140,9 @@ int signal_prepare_user_frame(TrapFrame* frame, NevaThread* thread) {
 }
 
 uint64_t signal_prepare_user_return(TrapFrame* frame) {
+    if (!frame || !arch_trap_frame_is_user(frame)) {
+        return (uint64_t)frame;
+    }
     service_process_refresh_job_control(scheduler_current_thread());
     uint64_t flags = scheduler_signal_state_lock();
     NevaThread* current = scheduler_current_thread();

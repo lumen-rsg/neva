@@ -1,6 +1,8 @@
 #include "device_internal.h"
 #include "arch_cpu.h"
+#include "arch_mmu.h"
 #include "handle.h"
+#include "kernel_platform.h"
 #include "mmu.h"
 #include "physical_access.h"
 #include "pmm.h"
@@ -49,8 +51,10 @@ static uint64_t dma_buffer_rpc_map_cpu(NevaObject* object,
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     uint32_t page_count = (uint32_t)(buffer->allocated_bytes / PAGE_SIZE);
+    // Keep CPU mappings Normal Write-Back Inner-Shareable to match TTBR1's
+    // direct map and avoid Normal-NC performance penalties and attribute aliases.
     uint64_t flags = PTE_VALID | PTE_AF | PTE_NG | PTE_USER
-        | PTE_INNER_SH | PTE_ATTR_NORMAL_NC | PTE_PXN | PTE_UXN
+        | PTE_INNER_SH | PTE_ATTR_NORMAL | PTE_PXN | PTE_UXN
         | PTE_BACKING_DEVICE;
     if ((buffer->flags & NEVA_DMA_FLAG_CPU_WRITE) == 0) flags |= PTE_RO;
     uintptr_t mapped = device_map_resource(
@@ -93,7 +97,17 @@ static uint64_t dma_buffer_rpc_sync(NevaDmaBufferObject* buffer,
         return request.expected_generation != buffer->sync_generation
             ? NEVA_STATUS_STALE : NEVA_STATUS_INVALID_ARGUMENT;
     }
-    arch_memory_barrier_system();
+    if (kernel_platform()->dma_noncoherent && request.length > 0U) {
+        uintptr_t va = (uintptr_t)physical_to_kernel(buffer->physical_base)
+            + (uintptr_t)request.offset;
+        if (message->method == DMA_BUFFER_RPC_SYNC_FOR_DEVICE) {
+            arch_dma_clean_range(va, (size_t)request.length);
+        } else {
+            arch_dma_invalidate_range(va, (size_t)request.length);
+        }
+    } else {
+        arch_memory_barrier_system();
+    }
     buffer->sync_generation++;
     return NEVA_STATUS_OK;
 }
@@ -181,8 +195,12 @@ static NevaDmaBufferObject* dma_buffer_create(NevaDmaDomainObject* domain,
         if (physical) pmm_free_pages(physical, order);
         return NULL;
     }
-    for (uint64_t i = 0; i < allocated_bytes; i++) {
-        ((uint8_t*)physical_to_kernel(physical))[i] = 0;
+    uint64_t* words = (uint64_t*)physical_to_kernel(physical);
+    for (uint64_t i = 0; i < allocated_bytes / sizeof(uint64_t); i++) {
+        words[i] = 0;
+    }
+    if (kernel_platform()->dma_noncoherent) {
+        arch_dma_clean_range((uintptr_t)words, (size_t)allocated_bytes);
     }
     object_init_typed(&buffer->base, &dma_buffer_vtable,
                       NEVA_OBJECT_DMA_BUFFER);

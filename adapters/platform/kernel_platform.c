@@ -24,13 +24,13 @@ static const KernelPlatform g_platform = {
     .gicd_size = 0x10000, .gicr_size = 0x100000,
     .fallback_ram_base = 0, .fallback_ram_size = 0,
     .extra_mmio_base = 0, .extra_mmio_size = 0,
-    .require_boot_memory_map = 1, .rk3588 = 1,
+    .require_boot_memory_map = 1, .rk3588 = 1, .dma_noncoherent = 1,
 #else
     .uart = 0x09000000, .rtc = 0x09010000, .gicd = 0x08000000, .gicr = 0x080a0000,
     .gicd_size = 0x10000, .gicr_size = 0x100000,
     .fallback_ram_base = 0x40000000UL, .fallback_ram_size = 128U * 1024 * 1024,
     .extra_mmio_base = 0x0a000000UL, .extra_mmio_size = 0x4000,
-    .require_boot_memory_map = 0, .rk3588 = 0,
+    .require_boot_memory_map = 0, .rk3588 = 0, .dma_noncoherent = 0,
 #endif
 };
 const KernelPlatform* kernel_platform(void) { return &g_platform; }

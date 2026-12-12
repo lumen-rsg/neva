@@ -24,7 +24,7 @@
 #define ALIGNMENT       16
 #define BLOCK_STATE_ALLOCATED 0xA110CA7EU
 #define BLOCK_STATE_FREE      0xF4EEB10CU
-#define BLOCK_GUARD           0x4E45564148454150ULL
+#define BLOCK_GUARD           0x4E455641U
 
 // Block header: sits immediately before user data.
 // Total block = header + user area, size is always aligned to 16 bytes.
@@ -33,13 +33,21 @@ typedef struct BlockHeader {
     uint32_t state;             // BLOCK_STATE_ALLOCATED or BLOCK_STATE_FREE
     struct BlockHeader* owner_next; // Next block in owner thread's allocation list
     NevaThread* owner;          // Owning thread, or NULL for untracked allocations
-    uint64_t guard;             // Detects malformed or partial headers
+    uint32_t prev_size;         // Size of physically preceding block (0 at offset 0)
+    uint32_t guard;             // Detects malformed or partial headers
 } BlockHeader;
+
+typedef struct FreeLinks {
+    BlockHeader* prev;
+    BlockHeader* next;
+} FreeLinks;
 
 #define HEADER_SIZE     sizeof(BlockHeader)
 #define MIN_BLOCK       (HEADER_SIZE + ALIGNMENT)
 
 _Static_assert(sizeof(BlockHeader) == 32, "BlockHeader must remain 32 bytes");
+_Static_assert(sizeof(FreeLinks) <= ALIGNMENT,
+               "FreeLinks must fit inside minimum free block payload");
 
 // --- Multi-region heap ---
 #define MAX_HEAP_REGIONS  32
@@ -47,10 +55,12 @@ _Static_assert(sizeof(BlockHeader) == 32, "BlockHeader must remain 32 bytes");
 #define HEAP_INIT_ORDER   8   // 2^8 = 256 pages = 1 MB initial dynamic heap
 
 typedef struct {
-    uint8_t* base;
-    size_t   size;       // Total bytes in this region
-    size_t   used;       // High-water mark (bytes consumed from start)
-    int      pmm_order;  // PMM buddy order used for this region (-1 = BSS)
+    uint8_t*     base;
+    size_t       size;            // Total bytes in this region
+    size_t       used;            // High-water mark (bytes consumed from start)
+    int          pmm_order;       // PMM buddy order used for this region (-1 = BSS)
+    uint32_t     last_block_size; // Size of tail block ending at used
+    BlockHeader* free_head;       // Doubly-linked free list within this region
 } HeapRegion;
 
 static _Alignas(ALIGNMENT) uint8_t bootstrap_heap[BOOTSTRAP_HEAP_SIZE];
@@ -99,20 +109,89 @@ static int block_valid(const HeapRegion* reg, size_t offset,
     return hdr->owner != NULL || hdr->owner_next == NULL;
 }
 
+static inline FreeLinks* free_links(BlockHeader* hdr) {
+    return (FreeLinks*)((uint8_t*)hdr + HEADER_SIZE);
+}
+
+static void free_list_insert_locked(HeapRegion* reg, BlockHeader* hdr) {
+    FreeLinks* links = free_links(hdr);
+    links->prev = NULL;
+    links->next = reg->free_head;
+    if (reg->free_head) {
+        free_links(reg->free_head)->prev = hdr;
+    }
+    reg->free_head = hdr;
+}
+
+static void free_list_remove_locked(HeapRegion* reg, BlockHeader* hdr) {
+    FreeLinks* links = free_links(hdr);
+    if (links->prev) {
+        free_links(links->prev)->next = links->next;
+    } else {
+        reg->free_head = links->next;
+    }
+    if (links->next) {
+        free_links(links->next)->prev = links->prev;
+    }
+    links->prev = NULL;
+    links->next = NULL;
+}
+
+static void zero_payload_words(void* ptr, size_t payload_bytes) {
+    uint64_t* words = (uint64_t*)ptr;
+    size_t word_count = payload_bytes / sizeof(uint64_t);
+    for (size_t i = 0; i < word_count; i++) {
+        words[i] = 0;
+    }
+}
+
 static int region_layout_valid(const HeapRegion* reg) {
     if (!region_descriptor_valid(reg)) return 0;
 
     size_t offset = 0;
+    uint32_t expected_prev_size = 0;
     int previous_free = 0;
+    size_t free_count = 0;
     while (offset < reg->used) {
         BlockHeader* hdr = (BlockHeader*)(reg->base + offset);
-        if (!block_valid(reg, offset, hdr)) return 0;
+        if (!block_valid(reg, offset, hdr)
+            || hdr->prev_size != expected_prev_size) {
+            return 0;
+        }
         int current_free = hdr->state == BLOCK_STATE_FREE;
         if (previous_free && current_free) return 0;
+        if (current_free) free_count++;
         previous_free = current_free;
+        expected_prev_size = hdr->size;
         offset += hdr->size;
     }
-    return offset == reg->used;
+    if (offset != reg->used || expected_prev_size != reg->last_block_size) {
+        return 0;
+    }
+
+    size_t listed_free = 0;
+    BlockHeader* node = reg->free_head;
+    BlockHeader* prev_node = NULL;
+    size_t max_nodes = reg->used / MIN_BLOCK + 1U;
+    while (node && listed_free < max_nodes) {
+        uintptr_t addr = (uintptr_t)node;
+        uintptr_t base = (uintptr_t)reg->base;
+        if (addr < base || addr >= base + reg->used
+            || ((addr - base) & (ALIGNMENT - 1)) != 0) {
+            return 0;
+        }
+        size_t node_offset = (size_t)(addr - base);
+        if (!block_valid(reg, node_offset, node)
+            || node->state != BLOCK_STATE_FREE) {
+            return 0;
+        }
+        const FreeLinks* links = (const FreeLinks*)((const uint8_t*)node + HEADER_SIZE);
+        if (links->prev != prev_node) return 0;
+        listed_free++;
+        prev_node = node;
+        node = links->next;
+    }
+    return node == NULL && listed_free == free_count;
 }
 
 // ============================================================================
@@ -125,6 +204,8 @@ void kmalloc_early_init(void) {
     heap_regions[0].size = BOOTSTRAP_HEAP_SIZE;
     heap_regions[0].used = 0;
     heap_regions[0].pmm_order = -1;  // BSS, not from PMM
+    heap_regions[0].last_block_size = 0;
+    heap_regions[0].free_head = NULL;
     heap_region_count = 1;
     rejected_frees = 0;
 }
@@ -158,6 +239,8 @@ void kmalloc_init_dynamic(void) {
     heap_regions[slot].size = (size_t)(1 << order) * PAGE_SIZE;
     heap_regions[slot].used = 0;
     heap_regions[slot].pmm_order = order;
+    heap_regions[slot].last_block_size = 0;
+    heap_regions[slot].free_head = NULL;
     heap_region_count++;
 
     LOG_INFO_U("kmalloc: dynamic heap bytes=", heap_regions[slot].size);
@@ -204,6 +287,8 @@ static int heap_grow(size_t min_size) {
     heap_regions[slot].size = (size_t)(1 << order) * PAGE_SIZE;
     heap_regions[slot].used = 0;
     heap_regions[slot].pmm_order = order;
+    heap_regions[slot].last_block_size = 0;
+    heap_regions[slot].free_head = NULL;
     heap_region_count++;
 
     return 1;
@@ -224,24 +309,47 @@ void* kmalloc(size_t size) {
 
     uint64_t flags = spinlock_acquire_irqsave(&g_heap_lock);
 
-    // Pass 1: First-fit search across all regions
+    // Pass 1: First-fit search across each region's explicit free list
     for (int r = 0; r < heap_region_count; r++) {
         HeapRegion* reg = &heap_regions[r];
-        if (!region_layout_valid(reg)) goto corrupt;
+        if (!region_descriptor_valid(reg)) goto corrupt;
 
-        size_t offset = 0;
-        while (offset < reg->used) {
-            BlockHeader* hdr = (BlockHeader*)(reg->base + offset);
-            if (hdr->state == BLOCK_STATE_FREE && hdr->size >= total) {
+        uintptr_t base = (uintptr_t)reg->base;
+        BlockHeader* hdr = reg->free_head;
+        while (hdr) {
+            uintptr_t addr = (uintptr_t)hdr;
+            if (addr < base || addr >= base + reg->used
+                || ((addr - base) & (ALIGNMENT - 1)) != 0) {
+                goto corrupt;
+            }
+            size_t offset = (size_t)(addr - base);
+            if (!block_valid(reg, offset, hdr)
+                || hdr->state != BLOCK_STATE_FREE) {
+                goto corrupt;
+            }
+            BlockHeader* next_free = free_links(hdr)->next;
+            if (hdr->size >= total) {
+                free_list_remove_locked(reg, hdr);
                 // Split if remainder is large enough
                 if (hdr->size - total >= MIN_BLOCK) {
                     BlockHeader* rem = (BlockHeader*)(reg->base + offset + total);
-                    rem->size = hdr->size - total;
+                    rem->size = (uint32_t)(hdr->size - total);
                     rem->state = BLOCK_STATE_FREE;
                     rem->owner_next = NULL;
                     rem->owner = NULL;
+                    rem->prev_size = (uint32_t)total;
                     rem->guard = BLOCK_GUARD;
-                    hdr->size = total;
+                    hdr->size = (uint32_t)total;
+
+                    size_t rem_end = offset + total + rem->size;
+                    if (rem_end < reg->used) {
+                        BlockHeader* after = (BlockHeader*)(reg->base + rem_end);
+                        if (!block_valid(reg, rem_end, after)) goto corrupt;
+                        after->prev_size = rem->size;
+                    } else {
+                        reg->last_block_size = rem->size;
+                    }
+                    free_list_insert_locked(reg, rem);
                 }
                 hdr->state = BLOCK_STATE_ALLOCATED;
                 hdr->owner_next = NULL;
@@ -249,12 +357,12 @@ void* kmalloc(size_t size) {
                 hdr->guard = BLOCK_GUARD;
 
                 void* ptr = (uint8_t*)hdr + HEADER_SIZE;
-                for (size_t i = 0; i < size; i++) ((uint8_t*)ptr)[i] = 0;
+                zero_payload_words(ptr, hdr->size - HEADER_SIZE);
                 spinlock_release(&g_heap_lock);
                 spinlock_irq_restore(flags);
                 return ptr;
             }
-            offset += hdr->size;
+            hdr = next_free;
         }
     }
 
@@ -267,11 +375,13 @@ void* kmalloc(size_t size) {
             hdr->state = BLOCK_STATE_ALLOCATED;
             hdr->owner_next = NULL;
             hdr->owner = NULL;
+            hdr->prev_size = reg->last_block_size;
             hdr->guard = BLOCK_GUARD;
             reg->used += total;
+            reg->last_block_size = (uint32_t)total;
 
             void* ptr = (uint8_t*)hdr + HEADER_SIZE;
-            for (size_t i = 0; i < size; i++) ((uint8_t*)ptr)[i] = 0;
+            zero_payload_words(ptr, total - HEADER_SIZE);
             spinlock_release(&g_heap_lock);
             spinlock_irq_restore(flags);
             return ptr;
@@ -286,11 +396,13 @@ void* kmalloc(size_t size) {
         hdr->state = BLOCK_STATE_ALLOCATED;
         hdr->owner_next = NULL;
         hdr->owner = NULL;
+        hdr->prev_size = reg->last_block_size;
         hdr->guard = BLOCK_GUARD;
         reg->used += total;
+        reg->last_block_size = (uint32_t)total;
 
         void* ptr = (uint8_t*)hdr + HEADER_SIZE;
-        for (size_t i = 0; i < size; i++) ((uint8_t*)ptr)[i] = 0;
+        zero_payload_words(ptr, total - HEADER_SIZE);
         spinlock_release(&g_heap_lock);
         spinlock_irq_restore(flags);
         return ptr;
@@ -312,6 +424,43 @@ corrupt:
 // kfree — free a previously allocated block and coalesce neighbors
 // ============================================================================
 
+static int validate_block_neighbors_locked(const HeapRegion* reg, size_t offset,
+                                           const BlockHeader* hdr,
+                                           BlockHeader** previous_out) {
+    if (!block_valid(reg, offset, hdr)) return 0;
+
+    BlockHeader* previous = NULL;
+    if (offset == 0) {
+        if (hdr->prev_size != 0) return 0;
+    } else {
+        if (hdr->prev_size < MIN_BLOCK
+            || (hdr->prev_size & (ALIGNMENT - 1)) != 0
+            || hdr->prev_size > offset) {
+            return 0;
+        }
+        size_t prev_off = offset - hdr->prev_size;
+        previous = (BlockHeader*)(reg->base + prev_off);
+        if (!block_valid(reg, prev_off, previous)
+            || previous->size != hdr->prev_size) {
+            return 0;
+        }
+    }
+
+    size_t next_off = offset + hdr->size;
+    if (next_off == reg->used) {
+        if (reg->last_block_size != hdr->size) return 0;
+    } else {
+        const BlockHeader* next = (const BlockHeader*)(reg->base + next_off);
+        if (!block_valid(reg, next_off, next)
+            || next->prev_size != hdr->size) {
+            return 0;
+        }
+    }
+
+    *previous_out = previous;
+    return 1;
+}
+
 static BlockHeader* find_block_locked(void* ptr, HeapRegion** region_out,
                                       BlockHeader** previous_out) {
     uintptr_t address = (uintptr_t)ptr;
@@ -323,22 +472,17 @@ static BlockHeader* find_block_locked(void* ptr, HeapRegion** region_out,
 
         uintptr_t base = (uintptr_t)reg->base;
         if (address < base + HEADER_SIZE || address >= base + reg->used) continue;
-        if (!region_layout_valid(reg)) return NULL;
 
-        size_t offset = 0;
+        size_t offset = (size_t)(address - HEADER_SIZE - base);
+        if ((offset & (ALIGNMENT - 1)) != 0 || offset >= reg->used) return NULL;
+        BlockHeader* hdr = (BlockHeader*)(reg->base + offset);
         BlockHeader* previous = NULL;
-        while (offset < reg->used) {
-            BlockHeader* hdr = (BlockHeader*)(reg->base + offset);
-            if (!block_valid(reg, offset, hdr)) return NULL;
-            if ((uint8_t*)hdr + HEADER_SIZE == (uint8_t*)ptr) {
-                *region_out = reg;
-                *previous_out = previous;
-                return hdr;
-            }
-            previous = hdr;
-            offset += hdr->size;
+        if (!validate_block_neighbors_locked(reg, offset, hdr, &previous)) {
+            return NULL;
         }
-        return NULL;
+        *region_out = reg;
+        *previous_out = previous;
+        return hdr;
     }
     return NULL;
 }
@@ -355,21 +499,16 @@ static BlockHeader* find_header_locked(BlockHeader* candidate,
 
         uintptr_t base = (uintptr_t)reg->base;
         if (address < base || address >= base + reg->used) continue;
-        if (!region_layout_valid(reg)) return NULL;
 
-        size_t offset = 0;
+        size_t offset = (size_t)(address - base);
+        if ((offset & (ALIGNMENT - 1)) != 0) return NULL;
         BlockHeader* previous = NULL;
-        while (offset < reg->used) {
-            BlockHeader* hdr = (BlockHeader*)(reg->base + offset);
-            if ((uintptr_t)hdr == address) {
-                *region_out = reg;
-                *previous_out = previous;
-                return hdr;
-            }
-            previous = hdr;
-            offset += hdr->size;
+        if (!validate_block_neighbors_locked(reg, offset, candidate, &previous)) {
+            return NULL;
         }
-        return NULL;
+        *region_out = reg;
+        *previous_out = previous;
+        return candidate;
     }
     return NULL;
 }
@@ -471,12 +610,28 @@ static void free_block_locked(HeapRegion* reg, BlockHeader* hdr,
     size_t next_offset = offset + hdr->size;
     if (next_offset < reg->used) {
         BlockHeader* next = (BlockHeader*)(reg->base + next_offset);
-        if (next->state == BLOCK_STATE_FREE) hdr->size += next->size;
+        if (next->state == BLOCK_STATE_FREE) {
+            free_list_remove_locked(reg, next);
+            hdr->size += next->size;
+        }
     }
 
+    BlockHeader* coalesced = hdr;
     if (previous && previous->state == BLOCK_STATE_FREE) {
+        free_list_remove_locked(reg, previous);
         previous->size += hdr->size;
+        coalesced = previous;
     }
+
+    size_t coalesced_end = (size_t)((uint8_t*)coalesced - reg->base)
+        + coalesced->size;
+    if (coalesced_end < reg->used) {
+        BlockHeader* after = (BlockHeader*)(reg->base + coalesced_end);
+        after->prev_size = coalesced->size;
+    } else {
+        reg->last_block_size = coalesced->size;
+    }
+    free_list_insert_locked(reg, coalesced);
 }
 
 void kfree(void* ptr) {
@@ -509,6 +664,8 @@ void kfree_all(void) {
     uint64_t flags = spinlock_acquire_irqsave(&g_heap_lock);
     for (int r = 0; r < heap_region_count; r++) {
         heap_regions[r].used = 0;
+        heap_regions[r].last_block_size = 0;
+        heap_regions[r].free_head = NULL;
     }
     spinlock_release(&g_heap_lock);
     spinlock_irq_restore(flags);

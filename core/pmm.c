@@ -25,9 +25,13 @@ typedef enum {
     PAGE_STATE_ALLOCATED_TAIL,
 } PageState;
 
+#define BUDDY_FREE_MAGIC 0x4E45564146524545ULL
+
 // Embedded free list node — stored at offset 0 of a free page
 typedef struct BuddyNode {
+    struct BuddyNode* prev;
     struct BuddyNode* next;
+    uint64_t magic;
 } BuddyNode;
 
 // Per-order free list heads
@@ -232,40 +236,57 @@ static int block_metadata_matches(size_t idx, int order,
 
 static inline void free_list_push(int order, size_t idx) {
     BuddyNode* node = physical_to_kernel(idx_to_paddr(idx));
-    node->next = free_lists[order];
+    BuddyNode* head = free_lists[order];
+    node->prev = NULL;
+    node->next = head;
+    node->magic = BUDDY_FREE_MAGIC;
+    if (head) head->prev = node;
     free_lists[order] = node;
 }
 
 static inline size_t free_list_pop(int order) {
     BuddyNode* node = free_lists[order];
     if (!node) return (size_t)-1;
-    free_lists[order] = node->next;
+    BuddyNode* next = node->next;
+    if (next) next->prev = NULL;
+    free_lists[order] = next;
+    node->prev = NULL;
+    node->next = NULL;
+    node->magic = 0;
     return paddr_to_idx(kernel_to_physical(node));
 }
 
 // Remove a specific node from a free list (needed for buddy merge)
 static int free_list_remove(int order, size_t target_idx) {
     BuddyNode* target = physical_to_kernel(idx_to_paddr(target_idx));
-    BuddyNode** pp = &free_lists[order];
-    while (*pp) {
-        if (*pp == target) {
-            *pp = target->next;
-            return 0;
-        }
-        pp = &(*pp)->next;
+    if (target->magic != BUDDY_FREE_MAGIC) return -1;
+    if (target->prev) {
+        if (target->prev->next != target) return -1;
+        target->prev->next = target->next;
+    } else {
+        if (free_lists[order] != target) return -1;
+        free_lists[order] = target->next;
     }
-    return -1;
+    if (target->next) {
+        if (target->next->prev != target) return -1;
+        target->next->prev = target->prev;
+    }
+    target->prev = NULL;
+    target->next = NULL;
+    target->magic = 0;
+    return 0;
 }
 
 static int free_list_contains(int order, size_t target_idx) {
     BuddyNode* target = physical_to_kernel(idx_to_paddr(target_idx));
-    BuddyNode* node = free_lists[order];
-    size_t visited = 0;
-    while (node && visited++ < total_pages) {
-        if (node == target) return 1;
-        node = node->next;
+    if (target->magic != BUDDY_FREE_MAGIC) return 0;
+    if (target->prev == NULL) {
+        if (free_lists[order] != target) return 0;
+    } else if (target->prev->next != target) {
+        return 0;
     }
-    return 0;
+    if (target->next != NULL && target->next->prev != target) return 0;
+    return 1;
 }
 
 // ============================================================================
@@ -419,12 +440,13 @@ static int buddy_free_internal(uintptr_t paddr, int order) {
     }
 
     mark_block(merged_idx, merged_order, PAGE_STATE_FREE_HEAD, PAGE_STATE_FREE_TAIL);
-    for (size_t i = 0; i < block_size(merged_order); i++) {
-        page_ref_map[merged_idx + i] = 0;
-        page_pin_map[merged_idx + i] = 0;
-        page_cow_credit_map[merged_idx + i] = 0;
-        page_cow_claim_map[merged_idx + i] = 0;
-        page_kind_map[merged_idx + i] = PMM_FRAME_FREE;
+    // Merged buddies already carry cleared ref/pin/cow/free-kind metadata.
+    for (size_t i = 0; i < block_size(order); i++) {
+        page_ref_map[idx + i] = 0;
+        page_pin_map[idx + i] = 0;
+        page_cow_credit_map[idx + i] = 0;
+        page_cow_claim_map[idx + i] = 0;
+        page_kind_map[idx + i] = PMM_FRAME_FREE;
     }
     free_list_push(merged_order, merged_idx);
     free_pages += block_size(order);
@@ -987,9 +1009,11 @@ static int pmm_check_invariants_locked(void) {
     size_t listed_free_pages = 0;
     for (int order = 0; order < BUDDY_NR_ORDERS; order++) {
         BuddyNode* node = free_lists[order];
+        BuddyNode* prev = NULL;
         size_t visited = 0;
         while (node) {
             if (visited++ >= total_pages) return -1;
+            if (node->magic != BUDDY_FREE_MAGIC || node->prev != prev) return -1;
             uintptr_t paddr = kernel_to_physical(node);
             if (paddr_to_idx(paddr) == SIZE_MAX
                 || (paddr & (PAGE_SIZE - 1)) != 0) {
@@ -1005,6 +1029,7 @@ static int pmm_check_invariants_locked(void) {
                 return -1;
             }
             listed_free_pages += block_size(order);
+            prev = node;
             node = node->next;
         }
     }

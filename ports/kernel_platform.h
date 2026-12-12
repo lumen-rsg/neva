@@ -12,6 +12,7 @@ typedef struct {
     size_t extra_mmio_size;
     int require_boot_memory_map;
     int rk3588;
+    int dma_noncoherent;
 } KernelPlatform;
 
 const KernelPlatform* kernel_platform(void);

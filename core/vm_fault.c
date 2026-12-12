@@ -380,7 +380,10 @@ unlock:
                 mmu_prune_empty_user_tables(
                     as, virtual_page, virtual_page + USER_PAGE_SIZE);
                 status = NEVA_STATUS_NO_MEMORY;
-            } else if ((area->prot & VM_PROT_WRITE) == 0) {
+            } else if ((area->prot & VM_PROT_WRITE) == 0
+                       || ((area->map_flags & VM_MAP_SHARED) != 0
+                           && (object->flags & VM_OBJECT_FLAG_ANONYMOUS) != 0
+                           && object->pager == NULL)) {
                 uint64_t object_pages = object->size_bytes / USER_PAGE_SIZE;
                 uintptr_t pmd_end =
                     ((virtual_page >> MMU_PMD_SHIFT) + 1ULL) << MMU_PMD_SHIFT;

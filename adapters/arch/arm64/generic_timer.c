@@ -37,6 +37,13 @@ static uint64_t timer_counter_read(void) {
     return counter;
 }
 
+static void timer_enable_el0_counter_access(void) {
+    uint64_t cntkctl = 0;
+    __asm__ volatile("mrs %0, cntkctl_el1" : "=r"(cntkctl));
+    cntkctl |= (1ULL << 0) | (1ULL << 1); // EL0PCTEN | EL0VCTEN
+    __asm__ volatile("msr cntkctl_el1, %0\nisb" : : "r"(cntkctl) : "memory");
+}
+
 static void timer_arm(uint64_t ticks) {
     __asm__ volatile("msr CNTP_TVAL_EL0, %0" : : "r"(ticks));
     __asm__ volatile("isb" ::: "memory");
@@ -93,6 +100,7 @@ static int timer_start(IDriver* self) {
     uint64_t ctrl = TIMER_CTRL_ENABLE;
     __asm__ volatile("msr CNTP_CTL_EL0, %0" : : "r"(ctrl));
     __asm__ volatile("isb" ::: "memory");
+    timer_enable_el0_counter_access();
 
     // Register IRQ handler
     self->intid = TIMER_PPI_ID;
@@ -143,6 +151,7 @@ int timer_init_cpu(void) {
     // Enable timer with interrupt unmasked
     __asm__ volatile("msr CNTP_CTL_EL0, %0" : : "r"((uint64_t)TIMER_CTRL_ENABLE));
     __asm__ volatile("isb" ::: "memory");
+    timer_enable_el0_counter_access();
 
     // The IRQ dispatch table is system-wide; the GIC enables this PPI separately
     // on each CPU and dispatches through the primary registration.

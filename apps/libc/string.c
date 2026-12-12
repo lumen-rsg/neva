@@ -31,21 +31,25 @@ typedef uint64_t __attribute__((__may_alias__)) U64Alias;
 void* memcpy(void* dest, const void* src, size_t n) {
     unsigned char* d = (unsigned char*)dest;
     const unsigned char* s = (const unsigned char*)src;
-    if (n >= 16U && ((((uintptr_t)d ^ (uintptr_t)s) & 7U) == 0U)) {
+    if (n >= 16U) {
         while (((uintptr_t)d & 7U) != 0U) {
             *d++ = *s++;
             n--;
         }
         U64Alias* dw = (U64Alias*)(uintptr_t)d;
         const U64Alias* sw = (const U64Alias*)(uintptr_t)s;
-        while (n >= 32U) {
+        while (n >= 64U) {
             dw[0] = sw[0];
             dw[1] = sw[1];
             dw[2] = sw[2];
             dw[3] = sw[3];
-            dw += 4;
-            sw += 4;
-            n -= 32U;
+            dw[4] = sw[4];
+            dw[5] = sw[5];
+            dw[6] = sw[6];
+            dw[7] = sw[7];
+            dw += 8;
+            sw += 8;
+            n -= 64U;
         }
         while (n >= 8U) {
             *dw++ = *sw++;

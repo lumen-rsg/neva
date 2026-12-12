@@ -150,6 +150,29 @@ static int release_thread_resources(NevaThread* thread) {
     return 0;
 }
 
+void scheduler_complete_handoff(void) {
+    if (!g_scheduler_active) return;
+    CpuLocal* cpu = cpulocal_get();
+    if (!cpu || cpu->retired_thread == NULL) return;
+
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    NevaThread* retired = cpu->retired_thread;
+    cpu->retired_thread = NULL;
+    int need_reap = (retired && retired->state >= THREAD_ZOMBIE);
+    int wake_cpu = -1;
+    if (retired && retired->state == THREAD_READY
+        && !sched_thread_handed_off_locked(retired)) {
+        wake_cpu = sched_pick_idle_cpu_locked();
+    }
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+
+    sched_wake_idle_cpu_if_needed(wake_cpu);
+    if (need_reap) {
+        sched_reap_deferred();
+    }
+}
+
 void sched_reap_deferred(void) {
     CpuLocal* cpu = cpulocal_get();
 
@@ -158,7 +181,15 @@ void sched_reap_deferred(void) {
         // Crossing into the reaper on this CPU proves its prior exception
         // stack has been abandoned. Synchronize the handoff with other CPUs'
         // sched_thread_handed_off_locked() scans under the same lock.
-        if (cpu) cpu->retired_thread = NULL;
+        int wake_cpu = -1;
+        if (cpu && cpu->retired_thread) {
+            NevaThread* retired = cpu->retired_thread;
+            cpu->retired_thread = NULL;
+            if (retired->state == THREAD_READY
+                && !sched_thread_handed_off_locked(retired)) {
+                wake_cpu = sched_pick_idle_cpu_locked();
+            }
+        }
         NevaThread* candidate = NULL;
         int needs_resource_release = 0;
         for (int i = 0; i < g_sched_thread_count; i++) {
@@ -180,6 +211,7 @@ void sched_reap_deferred(void) {
         }
         spinlock_release(&g_sched_lock);
         spinlock_irq_restore(flags);
+        sched_wake_idle_cpu_if_needed(wake_cpu);
         if (!candidate) return;
 
         if (needs_resource_release && release_thread_resources(candidate) < 0) {

@@ -43,5 +43,5 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
         if (res.switched) return res.next_sp;
     }
 
-    return signal_prepare_user_return(frame);
+    return (uint64_t)frame;
 }

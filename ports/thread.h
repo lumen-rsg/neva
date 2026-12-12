@@ -278,6 +278,7 @@ void scheduler_thread_release(NevaThread* thread);
 // The selected thread is now running on its own kernel stack, so the prior
 // exception-stack handoff can be retired before a fatal return signal switches.
 void scheduler_return_safe_point(void);
+void scheduler_complete_handoff(void);
 NevaStatus scheduler_pager_wait_begin(struct PagerRequestWaiter* waiter);
 NevaStatus scheduler_pager_wait_complete(struct PagerRequestWaiter* waiter,
                                          NevaStatus terminal_status);
