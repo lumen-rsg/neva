@@ -33,7 +33,8 @@ int sched_deliverable_signal_locked(const NevaThread* thread) {
         if ((pending & (1U << signal_number)) != 0
             && leader->signals.handlers[signal_number] != SIG_IGN) {
             if (leader->signals.handlers[signal_number] == SIG_DFL
-                && (signal_number == SIGCHLD || signal_number == SIGCONT)) continue;
+                && (signal_number == SIGCHLD || signal_number == SIGCONT
+                    || signal_number == SIGWINCH)) continue;
             return signal_number;
         }
     }
@@ -48,8 +49,7 @@ void scheduler_signal_action(NevaThread* thread, int sig, sighandler_t handler,
     frame->x[1] = leader->signals.handler_masks[sig];
     if (update) {
         leader->signals.handlers[sig] = handler;
-        leader->signals.handler_masks[sig] = mask
-            & (((1U << NSIG) - 2U) & ~((1U << SIGKILL) | (1U << SIGSTOP)));
+        leader->signals.handler_masks[sig] = mask & NEVA_SIGNAL_MASK_ALL;
         if (handler == SIG_IGN) {
             for (int i = 0; i < g_sched_thread_count; i++) {
                 NevaThread* member = g_sched_threads[i];
@@ -66,7 +66,7 @@ void scheduler_signal_action(NevaThread* thread, int sig, sighandler_t handler,
 uint32_t scheduler_signal_mask(NevaThread* thread, int operation, uint32_t mask) {
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     uint32_t old = thread->signals.blocked;
-    mask &= ((1U << NSIG) - 2U) & ~((1U << SIGKILL) | (1U << SIGSTOP));
+    mask &= NEVA_SIGNAL_MASK_ALL;
     if (operation == 0) thread->signals.blocked |= mask;
     if (operation == 1) thread->signals.blocked &= ~mask;
     if (operation == 2) thread->signals.blocked = mask;
@@ -99,8 +99,7 @@ int scheduler_signal_suspend(NevaThread* thread, uint32_t mask, TrapFrame* frame
     }
     if (!thread->signals.suspended_mask) thread->signals.suspend_mask = thread->signals.blocked;
     thread->signals.suspended_mask = 1;
-    thread->signals.blocked = mask & (((1U << NSIG) - 2U)
-        & ~((1U << SIGKILL) | (1U << SIGSTOP)));
+    thread->signals.blocked = mask & NEVA_SIGNAL_MASK_ALL;
     int blocked = !sched_deliverable_signal_locked(thread);
     if (blocked) {
         thread->wait.reason = BLOCK_REASON_SIGNAL;

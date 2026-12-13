@@ -122,7 +122,7 @@ int signal_prepare_user_frame(TrapFrame* frame, NevaThread* thread) {
                 && __atomic_load_n(&leader->service_group_orphaned, __ATOMIC_ACQUIRE))
             || leader->signals.handlers[sig] == SIG_IGN
             || (leader->signals.handlers[sig] == SIG_DFL
-                && (sig == SIGCHLD || sig == SIGCONT))) {
+                && (sig == SIGCHLD || sig == SIGCONT || sig == SIGWINCH))) {
             thread->signals.pending &= ~(1U << sig);
             continue;
         }

@@ -24,7 +24,17 @@
 #define SIGTSTP   21
 #define SIGTTIN   22
 #define SIGTTOU   23
-#define NSIG      24
+#define SIGXCPU   24
+#define SIGXFSZ   25
+#define SIGVTALRM 26
+#define SIGPROF   27
+#define SIGWINCH  28
+#define SIGIO     29
+#define SIGPWR    30
+#define SIGSYS    31
+#define NSIG      32
+#define NEVA_SIGNAL_MASK_ALL ((uint32_t)(((1ULL << NSIG) - 2ULL) \
+    & ~((1ULL << SIGKILL) | (1ULL << SIGSTOP))))
 
 // Signal handler type
 typedef void (*sighandler_t)(int sig);
