@@ -3,6 +3,8 @@
 #include "vm.h"
 
 int vm_prot_valid(VmProt prot);
+int vm_max_prot_valid(VmProt max_prot, VmAreaKind kind, uint32_t map_flags,
+                      uint32_t attributes);
 int vm_map_flags_valid(uint32_t flags);
 int vm_kind_valid(VmAreaKind kind);
 int vm_area_spec_valid(const VmAreaSpec* spec);

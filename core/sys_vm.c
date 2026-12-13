@@ -19,7 +19,9 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
     VmObject* object = NULL;
     VmAreaBacking* backing = NULL;
     uint64_t object_generation = 0;
-    VmProt maximum_protection = VM_PROT_READ | VM_PROT_WRITE;
+    VmProt maximum_protection = (map_flags & VM_MAP_PRIVATE) != 0
+        ? (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC)
+        : (VM_PROT_READ | VM_PROT_WRITE);
     if ((map_flags & VM_MAP_ANONYMOUS) == 0) {
         uint32_t rights = 0;
         NevaObject* base = process_handle_acquire_typed(
@@ -239,11 +241,13 @@ NevaStatus sys_vm_mprotect(NevaThread* current, uintptr_t address,
             uintptr_t physical = mmu_hide_private_page(as, va);
             (void)vm_retained_publish(&as->vm, &retained, va, physical);
         } else if (hidden != 0) {
+            if ((prot & VM_PROT_EXEC) != 0) mmu_sync_instruction_page(hidden);
             (void)mmu_restore_private_page(as, va, hidden,
                                            mmu_private_page_flags(hidden,
                                                                   prot));
             (void)vm_retained_take(&as->vm, va);
         } else if (visible != 0) {
+            if ((prot & VM_PROT_EXEC) != 0) mmu_sync_instruction_page(visible);
             (void)mmu_remap_page(as, va,
                                  mmu_private_page_flags(visible, prot));
         }

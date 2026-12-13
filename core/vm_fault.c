@@ -70,6 +70,7 @@ static int area_is_lazy_private(const VmArea* area) {
 }
 
 static uint64_t pte_flags_for_area(const VmArea* area) {
+    if ((area->prot & VM_PROT_EXEC) != 0) return PTE_USER_PRIVATE_RX;
     return (area->prot & VM_PROT_WRITE) != 0
         ? PTE_USER_PRIVATE_RW : PTE_USER_PRIVATE_RO;
 }
@@ -718,6 +719,9 @@ static VmFaultResult vm_fault_resolve_pinned_locked(
     if (still_valid && physical == 0) {
         result = VM_FAULT_NO_MEMORY;
     } else if (still_valid) {
+        if ((area->prot & VM_PROT_EXEC) != 0) {
+            mmu_sync_instruction_page(physical);
+        }
         int map_status = mmu_map_page(as, virtual_page, physical,
                                       pte_flags_for_area(area));
         if (map_status == 0) {

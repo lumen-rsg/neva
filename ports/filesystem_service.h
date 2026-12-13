@@ -168,6 +168,9 @@ typedef enum {
 #define NEVA_METADATA_FIELD_MTIME (1U << 1)
 #define NEVA_METADATA_FIELDS_MASK (NEVA_METADATA_FIELD_MODE | NEVA_METADATA_FIELD_MTIME)
 #define NEVA_DIRECTORY_INFO_FLAG_HAS_MODE (1U << 0)
+#define NEVA_DIRECTORY_INFO_FLAG_HAS_OWNER (1U << 1)
+#define NEVA_MUTATION_FLAG_SET_OWNER (1U << 0)
+#define NEVA_MUTATION_FLAGS_MASK NEVA_MUTATION_FLAG_SET_OWNER
 
 typedef struct {
     uint32_t magic;
@@ -216,6 +219,8 @@ typedef struct {
     uint32_t requested_rights;
     uint32_t mode;
     uint32_t expected_directory_generation;
+    uint16_t owner_uid;
+    uint16_t owner_gid;
     uint64_t reserved[2];
 } NevaFsMutationV1;
 
@@ -249,7 +254,8 @@ typedef struct {
     uint32_t rights;
     uint32_t flags;
     uint32_t mode;
-    uint32_t reserved0;
+    uint16_t uid;
+    uint16_t gid;
     uint64_t mtime_sec;
     uint64_t ctime_sec;
 } NevaDirectoryInfoV1;

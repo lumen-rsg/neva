@@ -80,7 +80,7 @@ static void run_mmap_checks(void) {
         || sys_mmap_raw(NULL, USER_PAGE_SIZE, VM_PROT_WRITE, flags, 0, 0)
             != NEVA_STATUS_INVALID_ARGUMENT
         || sys_mmap_raw(NULL, USER_PAGE_SIZE,
-                        VM_PROT_READ | VM_PROT_EXEC, flags, 0, 0)
+                        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC, flags, 0, 0)
             != NEVA_STATUS_ACCESS_DENIED
         || sys_mmap_raw(NULL, USER_PAGE_SIZE, VM_PROT_READ,
                         VM_MAP_SHARED | VM_MAP_ANONYMOUS | VM_MAP_INHERIT,

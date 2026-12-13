@@ -200,8 +200,9 @@ static int test_mmap_validation_and_selection(void) {
     failed += expect(vm_mmap_validate(USER_PAGE_SIZE,
                                       VM_PROT_READ | VM_PROT_EXEC,
                                       private_flags, NEVA_INVALID_HANDLE, 0,
-                                      &rounded) == NEVA_STATUS_ACCESS_DENIED,
-                     "mmap rejects executable anonymous memory");
+                                      &rounded) == NEVA_STATUS_OK
+                     && rounded == USER_PAGE_SIZE,
+                     "mmap allows W^X executable private anonymous memory");
     failed += expect(vm_mmap_validate(USER_PAGE_SIZE, VM_PROT_READ,
                                       VM_MAP_ANONYMOUS | VM_MAP_INHERIT,
                                       NEVA_INVALID_HANDLE, 0, &rounded)
@@ -425,10 +426,19 @@ static int test_insert_merge_and_overlap(void) {
 
     VmAreaSpec executable_anonymous = anonymous_area(TEST_PAGE(10), TEST_PAGE(11), 7);
     executable_anonymous.prot = VM_PROT_READ | VM_PROT_EXEC;
-    executable_anonymous.max_prot = VM_PROT_READ | VM_PROT_EXEC;
+    executable_anonymous.max_prot = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC;
     failed += expect(vm_area_insert(&map, &executable_anonymous)
+                         == NEVA_STATUS_OK,
+                     "executable private anonymous area accepted");
+    failed += expect(vm_area_remove(&map, TEST_PAGE(10), TEST_PAGE(11))
+                         == NEVA_STATUS_OK,
+                     "remove executable private anonymous area");
+    VmAreaSpec rwx_anonymous = anonymous_area(TEST_PAGE(12), TEST_PAGE(13), 7);
+    rwx_anonymous.prot = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC;
+    rwx_anonymous.max_prot = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC;
+    failed += expect(vm_area_insert(&map, &rwx_anonymous)
                          == NEVA_STATUS_INVALID_ARGUMENT,
-                     "executable anonymous area rejected");
+                     "RWX anonymous area rejected");
 
     VmAreaSpec misplaced_stack = anonymous_area(TEST_PAGE(10), TEST_PAGE(11), 7);
     misplaced_stack.kind = VM_AREA_STACK;

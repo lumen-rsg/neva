@@ -170,10 +170,11 @@ static int map_trampoline_page(AddressSpace* as, uintptr_t base,
     return 0;
 }
 
-static int parse_argv_tokens(const uint8_t* buf, size_t len,
-                             uint16_t expected_argc, int nul_separated,
-                             size_t starts[16], size_t lens[16],
-                             size_t* out_string_bytes, int* out_argc) {
+#define USER_ARGV_MAX_TOKENS 128
+
+static int scan_argv_tokens(const uint8_t* buf, size_t len,
+                            uint16_t expected_argc, int nul_separated,
+                            size_t* out_string_bytes, int* out_argc) {
     size_t offset = 0;
     size_t string_bytes = 0;
     int argc = 0;
@@ -183,17 +184,17 @@ static int parse_argv_tokens(const uint8_t* buf, size_t len,
             while (offset < len && buf[offset] == ' ') offset++;
             if (offset == len) break;
         }
-        if (argc == 16) return -1;
+        if (argc == USER_ARGV_MAX_TOKENS) return -1;
 
-        starts[argc] = offset;
+        size_t start = offset;
         if (nul_separated) {
             while (offset < len && buf[offset] != 0) offset++;
             if (offset == len) return -1;
         } else {
             while (offset < len && buf[offset] != ' ') offset++;
         }
-        lens[argc] = offset - starts[argc];
-        string_bytes += lens[argc] + 1;
+        size_t tok_len = offset - start;
+        string_bytes += tok_len + 1;
         argc++;
         if (nul_separated) offset++;
     }
@@ -204,9 +205,8 @@ static int parse_argv_tokens(const uint8_t* buf, size_t len,
     return 0;
 }
 
-static int map_argv_page(AddressSpace* as, const uint8_t* buf,
-                         const size_t starts[16], const size_t lens[16],
-                         int argc, size_t ptr_area) {
+static int map_argv_page(AddressSpace* as, const uint8_t* buf, size_t len,
+                         int nul_separated, int argc, size_t ptr_area) {
     VmAreaSpec argv = {
         .start = USER_ARGV_BASE,
         .end = USER_ARGV_BASE + USER_PAGE_SIZE,
@@ -227,12 +227,26 @@ static int map_argv_page(AddressSpace* as, const uint8_t* buf,
 
     size_t str_offset = ptr_area;
     uint64_t* ptrs = (uint64_t*)page;
-    for (int i = 0; i < argc; i++) {
-        ptrs[i] = USER_ARGV_BASE + str_offset;
-        for (size_t j = 0; j < lens[i]; j++) {
-            page[str_offset++] = buf[starts[i] + j];
+    size_t offset = 0;
+    int idx = 0;
+    while (offset < len && idx < argc) {
+        if (!nul_separated) {
+            while (offset < len && buf[offset] == ' ') offset++;
+            if (offset == len) break;
+        }
+        ptrs[idx] = USER_ARGV_BASE + str_offset;
+        size_t start = offset;
+        if (nul_separated) {
+            while (offset < len && buf[offset] != 0) offset++;
+        } else {
+            while (offset < len && buf[offset] != ' ') offset++;
+        }
+        for (size_t j = start; j < offset; j++) {
+            page[str_offset++] = buf[j];
         }
         page[str_offset++] = '\0';
+        idx++;
+        if (nul_separated) offset++;
     }
     ptrs[argc] = 0;
 
@@ -268,18 +282,17 @@ static int setup_user_address_space_common(AddressSpace* as,
 
     int actual_argc = 0;
     if (argv_buf && argv_len > 0) {
-        size_t starts[16];
-        size_t lens[16];
         size_t string_bytes = 0;
-        if (parse_argv_tokens(argv_buf, argv_len, expected_argc, nul_separated,
-                              starts, lens, &string_bytes, &actual_argc) < 0) {
+        if (scan_argv_tokens(argv_buf, argv_len, expected_argc, nul_separated,
+                             &string_bytes, &actual_argc) < 0) {
             return -1;
         }
         size_t ptr_area = (size_t)(actual_argc + 1) * sizeof(uint64_t);
         if (ptr_area > MMU_PAGE_SIZE || string_bytes > MMU_PAGE_SIZE - ptr_area) {
             return -1;
         }
-        if (map_argv_page(as, argv_buf, starts, lens, actual_argc, ptr_area) < 0) {
+        if (map_argv_page(as, argv_buf, argv_len, nul_separated,
+                          actual_argc, ptr_area) < 0) {
             return -1;
         }
     }

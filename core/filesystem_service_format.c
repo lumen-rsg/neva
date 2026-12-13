@@ -106,13 +106,18 @@ NevaStatus filesystem_service_decode_mutation(
     uint32_t name_offset = read_le32(bytes + 12);
     uint16_t name_length = read_le16(bytes + 16);
     uint16_t kind = read_le16(bytes + 18);
+    uint32_t flags = read_le32(bytes + 20);
+    uint16_t owner_uid = read_le16(bytes + 36);
+    uint16_t owner_gid = read_le16(bytes + 38);
     if (read_le32(bytes) != NEVA_MUTATION_MAGIC
         || read_le16(bytes + 4) != NEVA_FILESYSTEM_ABI_VERSION
         || read_le16(bytes + 6) != sizeof(*output)
         || !range_exact(size, name_offset, name_length, sizeof(*output))
         || kind < NEVA_FS_KIND_FILE || kind > NEVA_FS_KIND_DEVICE
-        || read_le32(bytes + 20) != 0
+        || (flags & ~NEVA_MUTATION_FLAGS_MASK) != 0
         || (read_le32(bytes + 24) & ~HANDLE_RIGHT_KNOWN_MASK) != 0
+        || ((flags & NEVA_MUTATION_FLAG_SET_OWNER) == 0
+            && (owner_uid != 0 || owner_gid != 0))
         || !reserved_zero(bytes, 40, 16)
         || !path_valid(bytes + name_offset, name_length, true)) {
         return NEVA_STATUS_INVALID_ARGUMENT;
@@ -125,9 +130,12 @@ NevaStatus filesystem_service_decode_mutation(
         .name_offset = name_offset,
         .name_length = name_length,
         .kind = kind,
+        .flags = flags,
         .requested_rights = read_le32(bytes + 24),
         .mode = read_le32(bytes + 28),
         .expected_directory_generation = read_le32(bytes + 32),
+        .owner_uid = owner_uid,
+        .owner_gid = owner_gid,
     };
     return NEVA_STATUS_OK;
 }

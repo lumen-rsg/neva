@@ -349,6 +349,9 @@ void mmu_remap_private_range(AddressSpace* as, uintptr_t start,
                 uint64_t new_flags = mmu_private_page_flags(paddr, prot);
                 if ((old_flags & PTE_BACKING_MASK) == (new_flags & PTE_BACKING_MASK)
                     && user_mapping_matches_area(as, va, new_flags)) {
+                    if ((prot & VM_PROT_EXEC) != 0) {
+                        mmu_sync_instruction_page(paddr);
+                    }
                     uint64_t new_pte = make_page_entry(paddr, new_flags);
                     if ((*pte & memory_type_mask) != (new_pte & memory_type_mask)) {
                         // Break-before-make when memory type attributes differ.

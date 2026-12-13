@@ -31,7 +31,8 @@ NevaStatus vm_area_protect_prepare(VmAreaMap* map, uintptr_t start,
         if (area->kind == VM_AREA_ANONYMOUS
             && (area->attributes & VM_AREA_RESERVED) == 0) {
             if (((uint32_t)prot & ~(uint32_t)area->max_prot) != 0
-                || (prot & VM_PROT_EXEC) != 0) {
+                || ((prot & VM_PROT_EXEC) != 0
+                    && (area->map_flags & VM_MAP_PRIVATE) == 0)) {
                 return NEVA_STATUS_ACCESS_DENIED;
             }
         } else if (area->kind == VM_AREA_IMAGE

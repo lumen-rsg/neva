@@ -204,30 +204,28 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
     }
     uint32_t size = (uint32_t)msg->arg1;
     if (!size) return 0;
-    uint8_t input[NEVA_BYTE_STREAM_IO_MAX];
-    uintptr_t destinations[2] = { 0 };
+    uintptr_t io_pages[2] = { 0 };
     size_t first = MMU_PAGE_SIZE - (msg->arg0 & (MMU_PAGE_SIZE - 1));
     if (first > size) first = size;
-    if (reader) {
-        // Resolve demand paging and COW BEFORE the stream lock. The current
-        // process owns its address space throughout this synchronous RPC.
-        if (!rpc_range_accessible(msg, msg->arg0, size, 1)) {
+    // Resolve demand paging and COW BEFORE the stream lock. The current
+    // process owns its address space throughout this synchronous RPC.
+    if (!rpc_range_accessible(msg, msg->arg0, size, reader ? 1 : 0)) {
+        return (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+    }
+    if (msg->caller) {
+        int write_access = reader ? 1 : 0;
+        if (mmu_translate_user(msg->caller->address_space, msg->arg0,
+                               write_access, &io_pages[0]) < 0
+            || (first < size && mmu_translate_user(
+                    msg->caller->address_space, msg->arg0 + first,
+                    write_access, &io_pages[1]) < 0)) {
             return (uint64_t)(int64_t)NEVA_STATUS_FAULT;
         }
-        if (msg->caller) {
-            if (mmu_translate_user(msg->caller->address_space, msg->arg0, 1, &destinations[0]) < 0
-                || (first < size && mmu_translate_user(msg->caller->address_space,
-                        msg->arg0 + first, 1, &destinations[1]) < 0)) {
-                return (uint64_t)(int64_t)NEVA_STATUS_FAULT;
-            }
-            destinations[0] = (uintptr_t)physical_to_kernel(destinations[0]);
-            if (first < size) destinations[1] = (uintptr_t)physical_to_kernel(destinations[1]);
-        } else {
-            destinations[0] = msg->arg0;
-            destinations[1] = msg->arg0 + first;
-        }
-    } else if (copy_from_rpc(msg, input, msg->arg0, size) < 0) {
-        return (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+        io_pages[0] = (uintptr_t)physical_to_kernel(io_pages[0]);
+        if (first < size) io_pages[1] = (uintptr_t)physical_to_kernel(io_pages[1]);
+    } else {
+        io_pages[0] = msg->arg0;
+        io_pages[1] = msg->arg0 + first;
     }
 
     uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
@@ -250,8 +248,8 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
                 if (contig < chunk) chunk = contig;
                 if (page_rem < chunk) chunk = page_rem;
                 uintptr_t destination = done < first
-                    ? destinations[0] + done
-                    : destinations[1] + (done - first);
+                    ? io_pages[0] + done
+                    : io_pages[1] + (done - first);
                 if (fault_access_copy((void*)destination,
                                       &stream->bytes[ring_pos], chunk) < 0) {
                     result = NEVA_STATUS_FAULT;
@@ -273,15 +271,31 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
     } else {
         uint32_t tail = (stream->head + stream->count)
             % NEVA_BYTE_STREAM_CAPACITY;
-        size_t first_part = NEVA_BYTE_STREAM_CAPACITY - tail;
-        if (first_part > size) first_part = size;
-        memcpy(&stream->bytes[tail], input, first_part);
-        if (first_part < size) {
-            memcpy(&stream->bytes[0], input + first_part, size - first_part);
-        }
-        stream->count += size;
         result = size;
-        event = stream_changed_locked(stream);
+        size_t done = 0;
+        while (done < size) {
+            uint32_t ring_pos = (tail + (uint32_t)done)
+                % NEVA_BYTE_STREAM_CAPACITY;
+            size_t contig = NEVA_BYTE_STREAM_CAPACITY - ring_pos;
+            size_t page_rem = done < first
+                ? (first - done) : (size - done);
+            size_t chunk = size - done;
+            if (contig < chunk) chunk = contig;
+            if (page_rem < chunk) chunk = page_rem;
+            uintptr_t source = done < first
+                ? io_pages[0] + done
+                : io_pages[1] + (done - first);
+            if (fault_access_copy(&stream->bytes[ring_pos],
+                                  (const void*)source, chunk) < 0) {
+                result = NEVA_STATUS_FAULT;
+                break;
+            }
+            done += chunk;
+        }
+        if (result > 0) {
+            stream->count += size;
+            event = stream_changed_locked(stream);
+        }
     }
     stream_unlock(stream, flags);
     stream_notify(event);

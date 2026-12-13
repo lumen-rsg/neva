@@ -4,8 +4,8 @@
 
 // Anonymous bounded transport, not a pathname or a POSIX descriptor. Endpoint
 // lifetime follows capabilities; readiness Events never own an endpoint.
-#define NEVA_BYTE_STREAM_CAPACITY 4096U
-#define NEVA_BYTE_STREAM_IO_MAX 512U
+#define NEVA_BYTE_STREAM_CAPACITY 32768U
+#define NEVA_BYTE_STREAM_IO_MAX 4096U
 #define NEVA_BYTE_STREAM_HANDLE_CAP 16U
 
 #define NEVA_BYTE_STREAM_READABLE     (1U << 0)

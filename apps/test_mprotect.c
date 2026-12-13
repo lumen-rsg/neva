@@ -101,8 +101,11 @@ static void run_mprotect_checks(void) {
     if ((uintptr_t)mapping != base) fail("map");
     if (sys_mprotect(mapping, USER_PAGE_SIZE,
                      VM_PROT_READ | VM_PROT_EXEC)
-        != NEVA_STATUS_ACCESS_DENIED) {
-        fail("anonymous execute");
+        != NEVA_STATUS_OK
+        || sys_mprotect(mapping, USER_PAGE_SIZE,
+                        VM_PROT_READ | VM_PROT_WRITE)
+            != NEVA_STATUS_OK) {
+        fail("anonymous W^X execute toggle");
     }
     mapping[0] = 0x11;
     mapping[USER_PAGE_SIZE] = 0x22;

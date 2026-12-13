@@ -124,7 +124,8 @@ int high_boot_enable(void) {
         "tlbi vmalle1\ndsb sy\nisb\n"
         : : "r"(0xffUL), "r"(tcr), "r"((uintptr_t)g_tables[0]),
             "r"((uintptr_t)g_tables[1]) : "memory");
-    sctlr |= 1U | (1U << 2) | (1U << 12) | (1U << 19);
+    sctlr |= 1ULL | (1ULL << 2) | (1ULL << 12) | (1ULL << 14) | (1ULL << 15)
+        | (1ULL << 19) | (1ULL << 26);
     __asm__ volatile("ic iallu\ndsb sy\nisb\nmsr sctlr_el1, %0\nisb"
                      : : "r"(sctlr) : "memory");
     return 0;

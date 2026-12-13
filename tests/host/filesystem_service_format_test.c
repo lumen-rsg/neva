@@ -59,6 +59,20 @@ int main(void) {
     NevaFsMutationV1 decoded_mutation;
     CHECK(filesystem_service_decode_mutation(mutation, sizeof(mutation),
                                               &decoded_mutation) == NEVA_STATUS_OK);
+    put_le32(mutation + 20, NEVA_MUTATION_FLAG_SET_OWNER);
+    put_le16(mutation + 36, 1000U);
+    put_le16(mutation + 38, 1001U);
+    CHECK(filesystem_service_decode_mutation(mutation, sizeof(mutation),
+                                             &decoded_mutation) == NEVA_STATUS_OK);
+    CHECK(decoded_mutation.flags == NEVA_MUTATION_FLAG_SET_OWNER);
+    CHECK(decoded_mutation.owner_uid == 1000U && decoded_mutation.owner_gid == 1001U);
+    put_le32(mutation + 20, NEVA_MUTATION_FLAGS_MASK << 1U);
+    CHECK(filesystem_service_decode_mutation(mutation, sizeof(mutation),
+                                             &decoded_mutation)
+          == NEVA_STATUS_INVALID_ARGUMENT);
+    put_le32(mutation + 20, 0);
+    put_le16(mutation + 36, 0);
+    put_le16(mutation + 38, 0);
     mutation[sizeof(NevaFsMutationV1) + 2] = '/';
     CHECK(filesystem_service_decode_mutation(mutation, sizeof(mutation),
                                               &decoded_mutation)

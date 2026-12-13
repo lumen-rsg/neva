@@ -16,15 +16,17 @@
 #include "user_access.h"
 #include "vm_object.h"
 
-#define SYSCALL_ARGV_MAX 128
+#define SYSCALL_ARGV_MAX 3072
+#define SYSCALL_ARGC_MAX 128U
 
+extern void* kmalloc(size_t size);
 extern void kfree(void* ptr);
 
 typedef struct ExecRequest {
     NevaObject* executable;
     int file_executable;
     int vmo_executable;
-    char argv_buf[SYSCALL_ARGV_MAX];
+    char argv_buf[SYSCALL_ARGV_MAX + 1];
     size_t argv_len;
     uint16_t argument_count;
     uintptr_t exec_info;
@@ -74,7 +76,7 @@ static int exec_parse_request(NevaThread* current, const TrapFrame* frame,
 
     size_t argv_len = (size_t)frame->x[2];
     uint64_t argument_count_raw = frame->x[3];
-    if (argument_count_raw > 16U
+    if (argument_count_raw > SYSCALL_ARGC_MAX
         || (argument_count_raw != 0 && argv_len == 0)) {
         object_release(executable);
         return -1;
@@ -223,8 +225,13 @@ void trap_sys_exec(TrapFrame* frame, uint64_t syscall_nr) {
         return;
     }
 
-    ExecRequest req = { 0 };
-    if (exec_parse_request(current, frame, syscall_nr, &req) < 0) {
+    ExecRequest* req = kmalloc(sizeof(*req));
+    if (!req) {
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
+    if (exec_parse_request(current, frame, syscall_nr, req) < 0) {
+        kfree(req);
         frame->x[0] = (uint64_t)-1;
         return;
     }
@@ -232,8 +239,10 @@ void trap_sys_exec(TrapFrame* frame, uint64_t syscall_nr) {
     ElfLoadResult elf_result = { 0 };
     int actual_argc = 0;
     AddressSpace* new_as = exec_build_address_space(
-        current, &req, &elf_result, &actual_argc);
-    object_release(req.executable);
+        current, req, &elf_result, &actual_argc);
+    size_t exec_info_length = req->exec_info_length;
+    object_release(req->executable);
+    kfree(req);
     if (!new_as) {
         frame->x[0] = (uint64_t)-1;
         return;
@@ -261,5 +270,5 @@ void trap_sys_exec(TrapFrame* frame, uint64_t syscall_nr) {
     arch_trap_frame_init_user(
         frame, elf_result.entry_point, USER_STACK_TOP, USER_TRAMPOLINE_BASE,
         (uint64_t)actual_argc, (actual_argc > 0) ? USER_ARGV_BASE : 0,
-        req.exec_info_length ? USER_EXEC_INFO_BASE : 0);
+        exec_info_length ? USER_EXEC_INFO_BASE : 0);
 }

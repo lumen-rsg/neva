@@ -9,6 +9,19 @@ int vm_prot_valid(VmProt prot) {
         != (VM_PROT_WRITE | VM_PROT_EXEC);
 }
 
+int vm_max_prot_valid(VmProt max_prot, VmAreaKind kind, uint32_t map_flags,
+                      uint32_t attributes) {
+    if (kind == VM_AREA_ANONYMOUS && (map_flags & VM_MAP_PRIVATE) != 0
+        && (attributes & VM_AREA_RESERVED) == 0) {
+        uint32_t value = (uint32_t)max_prot;
+        if ((value & ~VM_PROT_MASK) != 0) return 0;
+        if ((value & VM_PROT_WRITE) != 0 && (value & VM_PROT_READ) == 0) return 0;
+        if ((value & VM_PROT_EXEC) != 0 && (value & VM_PROT_READ) == 0) return 0;
+        return 1;
+    }
+    return vm_prot_valid(max_prot);
+}
+
 int vm_map_flags_valid(uint32_t flags) {
     if ((flags & ~VM_MAP_FLAGS_MASK) != 0) return 0;
     uint32_t sharing = flags & (VM_MAP_PRIVATE | VM_MAP_SHARED);
@@ -115,9 +128,6 @@ NevaStatus vm_mmap_validate(size_t length, VmProt prot, uint32_t map_flags,
     if ((map_flags & VM_MAP_ANONYMOUS) != 0) {
         if (object_handle != NEVA_INVALID_HANDLE || offset != 0) {
             return NEVA_STATUS_INVALID_ARGUMENT;
-        }
-        if ((prot_value & VM_PROT_EXEC) != 0) {
-            return NEVA_STATUS_ACCESS_DENIED;
         }
         if (sharing == VM_MAP_SHARED) return NEVA_STATUS_NOT_SUPPORTED;
     } else {
@@ -271,20 +281,27 @@ int vm_area_spec_valid(const VmAreaSpec* spec) {
         return 0;
     }
     if (spec->end > USER_STACK_TOP) return 0;
-    if (!vm_prot_valid(spec->prot) || !vm_prot_valid(spec->max_prot)) return 0;
-    if (((uint32_t)spec->prot & ~(uint32_t)spec->max_prot) != 0) return 0;
     if (!vm_map_flags_valid(spec->map_flags) || !vm_kind_valid(spec->kind)) {
         return 0;
     }
+    if (!vm_prot_valid(spec->prot)
+        || !vm_max_prot_valid(spec->max_prot, spec->kind, spec->map_flags,
+                              spec->attributes)) {
+        return 0;
+    }
+    if (((uint32_t)spec->prot & ~(uint32_t)spec->max_prot) != 0) return 0;
     if (spec->object
         && (((spec->backing_offset & (USER_PAGE_SIZE - 1)) != 0)
             || spec->end - spec->start > UINT64_MAX - spec->backing_offset)) {
         return 0;
     }
     if ((spec->prot & VM_PROT_EXEC) != 0
-        && (spec->kind == VM_AREA_ANONYMOUS || spec->kind == VM_AREA_SHM
+        && (spec->kind == VM_AREA_SHM
             || spec->kind == VM_AREA_IPC_WINDOW
-            || spec->kind == VM_AREA_DEVICE)) {
+            || spec->kind == VM_AREA_DEVICE
+            || (spec->kind == VM_AREA_ANONYMOUS
+                && ((spec->map_flags & VM_MAP_PRIVATE) == 0
+                    || (spec->attributes & VM_AREA_RESERVED) != 0)))) {
         return 0;
     }
     if ((spec->attributes & ~(VM_AREA_GROW_DOWN | VM_AREA_LOCKED
