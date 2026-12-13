@@ -10,6 +10,7 @@
 #include "thread.h"
 #include "vm.h"
 
+extern void* kmalloc(size_t size);
 extern void kfree(void* pointer);
 
 typedef struct {
@@ -143,10 +144,15 @@ NevaStatus vm_object_truncate(VmObject* object, uint64_t offset,
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
 
-    VmObjectTruncateSpace spaces[NEVA_MAX_THREADS] = { 0 };
+    VmObjectTruncateSpace* spaces = (VmObjectTruncateSpace*)kmalloc(
+        sizeof(VmObjectTruncateSpace) * NEVA_MAX_THREADS);
+    if (!spaces) return NEVA_STATUS_NO_MEMORY;
     uint32_t space_count = 0;
     NevaStatus status = truncate_spaces_collect(spaces, &space_count);
-    if (status != NEVA_STATUS_OK) return status;
+    if (status != NEVA_STATUS_OK) {
+        kfree(spaces);
+        return status;
+    }
 
     PagerRequestRecord* cancelled[PAGER_REQUEST_MAX_IN_FLIGHT] = { 0 };
     uint32_t cancelled_count = 0;
@@ -307,5 +313,6 @@ NevaStatus vm_object_truncate(VmObject* object, uint64_t offset,
         *evicted_pages_out = evicted_pages;
     }
     truncate_spaces_release(spaces, space_count);
+    kfree(spaces);
     return status;
 }

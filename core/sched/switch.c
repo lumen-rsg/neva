@@ -112,7 +112,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     (void)spinlock_acquire_irqsave(&g_sched_lock);
     CpuLocal* cl = cpulocal_get();
     NevaThread* dead = cl->current_thread;
-    PagerRequestWaiter* pager_waiters[SCHED_MAX_THREADS] = { 0 };
+    PagerRequestWaiter* pager_waiters[SCHED_PAGER_WAITERS_MAX] = { 0 };
     uint32_t waiter_count = 0;
     int start = 0;
     if (dead) {
@@ -145,7 +145,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
                     member->running_cpu = owner_cpu;
                 } else {
                     PagerRequestWaiter* pw = sched_stop_thread_locked(member, exit_code);
-                    if (pw && waiter_count < SCHED_MAX_THREADS) {
+                    if (pw && waiter_count < SCHED_PAGER_WAITERS_MAX) {
                         pager_waiters[waiter_count++] = pw;
                     }
                 }
@@ -158,13 +158,13 @@ uint64_t scheduler_switch(uint64_t current_sp) {
                     leader->running_cpu = owner_cpu;
                 } else if (leader->state < THREAD_ZOMBIE) {
                     PagerRequestWaiter* pw = sched_stop_thread_locked(leader, exit_code);
-                    if (pw && waiter_count < SCHED_MAX_THREADS) {
+                    if (pw && waiter_count < SCHED_PAGER_WAITERS_MAX) {
                         pager_waiters[waiter_count++] = pw;
                     }
                 }
             }
             PagerRequestWaiter* self_pw = sched_stop_thread_locked(dead, exit_code);
-            if (self_pw && waiter_count < SCHED_MAX_THREADS) {
+            if (self_pw && waiter_count < SCHED_PAGER_WAITERS_MAX) {
                 pager_waiters[waiter_count++] = self_pw;
             }
         } else if (dead->thread_group_leader == NULL && dead->tg_live_threads > 1U) {
@@ -175,7 +175,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
             dead->running_cpu = THREAD_CPU_NONE;
         } else {
             PagerRequestWaiter* self_pw = sched_stop_thread_locked(dead, exit_code);
-            if (self_pw && waiter_count < SCHED_MAX_THREADS) {
+            if (self_pw && waiter_count < SCHED_PAGER_WAITERS_MAX) {
                 pager_waiters[waiter_count++] = self_pw;
             }
         }

@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #define SCHED_MAX_THREADS NEVA_MAX_THREADS
+#define SCHED_PAGER_WAITERS_MAX 64U
 
 typedef struct {
     NevaThread* parent;

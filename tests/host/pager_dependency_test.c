@@ -1,8 +1,17 @@
 #include "pager_dependency.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "thread.h"
+
+void* kmalloc(size_t size) {
+    return calloc(1, size);
+}
+
+void kfree(void* ptr) {
+    free(ptr);
+}
 
 static int expect(int condition, const char* name) {
     if (condition) return 0;

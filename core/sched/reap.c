@@ -289,7 +289,7 @@ static int scheduler_request_kill_cause(uint32_t pid, int exit_code, uint32_t si
     uint64_t ipc_flags = ipc_rendezvous_lock();
     (void)spinlock_acquire_irqsave(&g_sched_lock);
     int result = -1;
-    PagerRequestWaiter* pager_waiters[SCHED_MAX_THREADS] = { 0 };
+    PagerRequestWaiter* pager_waiters[SCHED_PAGER_WAITERS_MAX] = { 0 };
     uint32_t waiter_count = 0;
     NevaThread* target = NULL;
     for (int i = 0; i < g_sched_thread_count; i++) {
@@ -315,7 +315,7 @@ static int scheduler_request_kill_cause(uint32_t pid, int exit_code, uint32_t si
                 member->running_cpu = owner_cpu;
             } else {
                 PagerRequestWaiter* pw = sched_stop_thread_locked(member, exit_code);
-                if (pw && waiter_count < SCHED_MAX_THREADS) {
+                if (pw && waiter_count < SCHED_PAGER_WAITERS_MAX) {
                     pager_waiters[waiter_count++] = pw;
                 }
             }

@@ -275,9 +275,11 @@ void scheduler_unblock(NevaThread* t) {
 // Timer Tick & Sleep Wakeup
 // ============================================================================
 
+#define SERVICE_TIMEOUT_BATCH_MAX 64U
+
 typedef struct ServiceTimeoutBatch {
-    NevaThread* threads[SCHED_MAX_THREADS];
-    BlockReason reasons[SCHED_MAX_THREADS];
+    NevaThread* threads[SERVICE_TIMEOUT_BATCH_MAX];
+    BlockReason reasons[SERVICE_TIMEOUT_BATCH_MAX];
     uint32_t count;
 } ServiceTimeoutBatch;
 
@@ -302,11 +304,9 @@ static int tick_expire_one_locked(NevaThread* thread,
     case BLOCK_REASON_IPC_ASYNC:
         sched_deadline_unlink_locked(thread);
         thread->wait.deadline_ns = NEVA_DEADLINE_INFINITE;
-        if (batch->count < SCHED_MAX_THREADS) {
-            batch->threads[batch->count] = thread;
-            batch->reasons[batch->count] = thread->wait.reason;
-            batch->count++;
-        }
+        batch->threads[batch->count] = thread;
+        batch->reasons[batch->count] = thread->wait.reason;
+        batch->count++;
         return 0;
     default:
         sched_deadline_unlink_locked(thread);
@@ -337,30 +337,38 @@ static void tick_process_service_timeouts(const ServiceTimeoutBatch* batch) {
 
 void scheduler_tick(void) {
     uint64_t now = timekeeping_monotonic_ns();
-    ServiceTimeoutBatch batch = { 0 };
-    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
-    CpuLocal* cl = cpulocal_get();
-    if (cl && g_sched_timer_cpu == (int)cl->cpu_id) {
-        g_sched_timer_cpu = -1;
-        g_sched_timer_deadline_ns = NEVA_DEADLINE_INFINITE;
-    }
-
-    int woke = 0;
-    // Deadlines are sorted and use the system-wide architectural counter, so
-    // every local timer can service the head without scanning the thread table.
-    while (g_sched_deadline_head && now >= g_sched_deadline_head->wait.deadline_ns) {
-        if (tick_expire_one_locked(g_sched_deadline_head, &batch)) {
-            woke = 1;
+    while (1) {
+        ServiceTimeoutBatch batch = { 0 };
+        uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+        CpuLocal* cl = cpulocal_get();
+        if (cl && g_sched_timer_cpu == (int)cl->cpu_id) {
+            g_sched_timer_cpu = -1;
+            g_sched_timer_deadline_ns = NEVA_DEADLINE_INFINITE;
         }
+
+        int woke = 0;
+        int more = 0;
+        // Deadlines are sorted and use the system-wide architectural counter, so
+        // every local timer can service the head without scanning the thread table.
+        while (g_sched_deadline_head && now >= g_sched_deadline_head->wait.deadline_ns) {
+            if (batch.count >= SERVICE_TIMEOUT_BATCH_MAX) {
+                more = 1;
+                break;
+            }
+            if (tick_expire_one_locked(g_sched_deadline_head, &batch)) {
+                woke = 1;
+            }
+        }
+        int wake_cpu = woke ? sched_pick_idle_cpu_locked() : -1;
+        spinlock_release(&g_sched_lock);
+        spinlock_irq_restore(flags);
+        if (woke) {
+            arch_cpu_send_event();
+            sched_wake_idle_cpu_if_needed(wake_cpu);
+        }
+        tick_process_service_timeouts(&batch);
+        if (!more) break;
     }
-    int wake_cpu = woke ? sched_pick_idle_cpu_locked() : -1;
-    spinlock_release(&g_sched_lock);
-    spinlock_irq_restore(flags);
-    if (woke) {
-        arch_cpu_send_event();
-        sched_wake_idle_cpu_if_needed(wake_cpu);
-    }
-    tick_process_service_timeouts(&batch);
 }
 
 void scheduler_sleep_current(NevaThread* thread, uint64_t milliseconds) {

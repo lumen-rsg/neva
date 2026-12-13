@@ -50,7 +50,7 @@ _Static_assert(sizeof(FreeLinks) <= ALIGNMENT,
                "FreeLinks must fit inside minimum free block payload");
 
 // --- Multi-region heap ---
-#define MAX_HEAP_REGIONS  32
+#define MAX_HEAP_REGIONS  64
 #define HEAP_GROW_ORDER   7   // 2^7 = 128 pages = 512 KB default growth step
 #define HEAP_INIT_ORDER   8   // 2^8 = 256 pages = 1 MB initial dynamic heap
 

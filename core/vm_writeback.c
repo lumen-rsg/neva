@@ -311,10 +311,15 @@ static NevaStatus writeback_invalidate_clean_range(
         return NEVA_STATUS_BUSY;
     }
 
-    WritebackSpace spaces[NEVA_MAX_THREADS] = { 0 };
+    WritebackSpace* spaces = (WritebackSpace*)kmalloc(
+        sizeof(WritebackSpace) * NEVA_MAX_THREADS);
+    if (!spaces) return NEVA_STATUS_BUSY;
     uint32_t space_count = 0;
     NevaStatus status = writeback_spaces_collect(spaces, &space_count);
-    if (status != NEVA_STATUS_OK) return NEVA_STATUS_BUSY;
+    if (status != NEVA_STATUS_OK) {
+        kfree(spaces);
+        return NEVA_STATUS_BUSY;
+    }
 
     uint64_t end_page = first_page + page_count;
     VmObjectResidentPage* evicted = NULL;
@@ -426,6 +431,7 @@ static NevaStatus writeback_invalidate_clean_range(
         evicted = next;
     }
     writeback_spaces_release(spaces, space_count);
+    kfree(spaces);
     return status;
 }
 
@@ -743,10 +749,18 @@ retry_snapshot:
     spinlock_irq_restore(object_irq_state);
     if (status != NEVA_STATUS_OK || dirty_generation == 0) goto out;
 
-    WritebackSpace spaces[NEVA_MAX_THREADS] = { 0 };
+    WritebackSpace* spaces = (WritebackSpace*)kmalloc(
+        sizeof(WritebackSpace) * NEVA_MAX_THREADS);
+    if (!spaces) {
+        status = NEVA_STATUS_NO_MEMORY;
+        goto out;
+    }
     uint32_t space_count = 0;
     status = writeback_spaces_collect(spaces, &space_count);
-    if (status != NEVA_STATUS_OK) goto out;
+    if (status != NEVA_STATUS_OK) {
+        kfree(spaces);
+        goto out;
+    }
 
     PagerWritebackRecord* record = (PagerWritebackRecord*)kmalloc(
         sizeof(*record));
@@ -822,6 +836,7 @@ retry_snapshot:
         kfree(delivery);
         if (join_existing && status == NEVA_STATUS_STALE) {
             writeback_spaces_release(spaces, space_count);
+            kfree(spaces);
             goto retry_snapshot;
         }
         goto release_spaces;
@@ -866,6 +881,7 @@ retry_snapshot:
 
 release_spaces:
     writeback_spaces_release(spaces, space_count);
+    kfree(spaces);
 out:
     vm_area_backing_release(backing);
     vm_area_backing_reap_deferred();
@@ -1029,10 +1045,18 @@ static NevaStatus vm_writeback_start_batch(
         page->record->state = PAGER_WRITEBACK_ACTIVE;
     }
 
-    WritebackSpace spaces[NEVA_MAX_THREADS] = { 0 };
+    WritebackSpace* spaces = (WritebackSpace*)kmalloc(
+        sizeof(WritebackSpace) * NEVA_MAX_THREADS);
+    if (!spaces) {
+        status = NEVA_STATUS_NO_MEMORY;
+        goto release_batch;
+    }
     uint32_t space_count = 0;
     status = writeback_spaces_collect(spaces, &space_count);
-    if (status != NEVA_STATUS_OK) goto release_batch;
+    if (status != NEVA_STATUS_OK) {
+        kfree(spaces);
+        goto release_batch;
+    }
 
     object_irq_state = spinlock_acquire_irqsave(&object->lock);
     pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
@@ -1128,6 +1152,7 @@ static NevaStatus vm_writeback_start_batch(
     spinlock_irq_restore(object_irq_state);
     if (status != NEVA_STATUS_OK) {
         writeback_spaces_release(spaces, space_count);
+        kfree(spaces);
         goto release_batch;
     }
 
@@ -1172,6 +1197,7 @@ static NevaStatus vm_writeback_start_batch(
         page->delivery = NULL;
     }
     writeback_spaces_release(spaces, space_count);
+    kfree(spaces);
     *completion_out = writeback_batch_seal(batch);
     status = NEVA_STATUS_OK;
     goto out;

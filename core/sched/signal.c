@@ -307,7 +307,7 @@ NevaStatus scheduler_signal_process_group(NevaThread* const* members,
             break;
         }
     }
-    uint8_t changed[SCHED_MAX_THREADS] = { 0 };
+    uint64_t changed_bits[(SCHED_MAX_THREADS + 63U) / 64U] = { 0 };
     if (status == NEVA_STATUS_OK) {
         for (uint32_t i = 0; i < member_count; i++) {
             int member_changed = 0;
@@ -319,7 +319,7 @@ NevaStatus scheduler_signal_process_group(NevaThread* const* members,
                     || members[i]->wait.reason == BLOCK_REASON_SIGNAL)) {
                 (void)sched_wait_cancel_locked(members[i], NEVA_STATUS_INTERRUPTED, 1);
             }
-            changed[i] = (uint8_t)member_changed;
+            if (member_changed) changed_bits[i >> 6] |= (1ULL << (i & 63U));
             if (status != NEVA_STATUS_OK) break;
         }
     }
@@ -328,7 +328,7 @@ NevaStatus scheduler_signal_process_group(NevaThread* const* members,
     if (status != NEVA_STATUS_OK) return status;
     int reschedule = 0;
     for (uint32_t i = 0; i < member_count; i++) {
-        if (!changed[i]) continue;
+        if ((changed_bits[i >> 6] & (1ULL << (i & 63U))) == 0) continue;
         service_process_signal_state(members[i]);
         reschedule = 1;
     }

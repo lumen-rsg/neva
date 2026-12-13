@@ -69,11 +69,11 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
 
         ProcInfoEntry entries[32];
         size_t max_entries = buf_size / sizeof(ProcInfoEntry);
-        if (max_entries > 32) max_entries = 32;
-        int count = 0;
+        size_t total_count = 0;
+        size_t batch_count = 0;
         extern NevaThread* scheduler_get_thread(int idx);
         for (uint32_t i = 0;
-             i < NEVA_MAX_THREADS && (size_t)count < max_entries; i++) {
+             i < NEVA_MAX_THREADS && total_count < max_entries; i++) {
             NevaThread* t = scheduler_get_thread(i);
             if (!t) continue;
             if (!process_may_inspect(caller, t)) {
@@ -81,21 +81,33 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
                 continue;
             }
 
-            ProcInfoEntry* entry = &entries[count];
+            ProcInfoEntry* entry = &entries[batch_count];
             entry->pid = t->id;
             entry->state = (uint32_t)t->state;
             entry->parent_pid = t->parent_pid;
             entry->uid = (uint32_t)t->euid;
             entry->gid = (uint32_t)t->egid;
             entry->_pad = 0;
-            count++;
+            batch_count++;
+            total_count++;
             scheduler_thread_release(t);
+            if (batch_count == 32) {
+                uintptr_t dst = user_buf + (total_count - batch_count) * sizeof(ProcInfoEntry);
+                if (system_copy_to_caller(msg, dst, entries,
+                                          batch_count * sizeof(ProcInfoEntry)) < 0) {
+                    return (uint64_t)-1;
+                }
+                batch_count = 0;
+            }
         }
-        if (count > 0 && system_copy_to_caller(msg, user_buf, entries,
-                                               (size_t)count * sizeof(ProcInfoEntry)) < 0) {
-            return (uint64_t)-1;
+        if (batch_count > 0) {
+            uintptr_t dst = user_buf + (total_count - batch_count) * sizeof(ProcInfoEntry);
+            if (system_copy_to_caller(msg, dst, entries,
+                                      batch_count * sizeof(ProcInfoEntry)) < 0) {
+                return (uint64_t)-1;
+            }
         }
-        return (uint64_t)count;
+        return (uint64_t)total_count;
     }
     if (msg->method == SYSTEM_RPC_MEM_INFO) {
         extern size_t kmalloc_get_used(void);
