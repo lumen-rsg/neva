@@ -531,16 +531,17 @@ static int test_remove_splits_and_reservations(void) {
 
 static int test_pool_exhaustion_rollback(void) {
     vm_area_pool_init();
-    VmAreaMap maps[17];
-    for (size_t i = 0; i < 17; i++) vm_area_map_init(&maps[i]);
+    enum { FULL_MAPS = VM_GLOBAL_AREA_NODES / VM_MAX_AREAS_PER_PROCESS };
+    VmAreaMap maps[FULL_MAPS + 1U];
+    for (size_t i = 0; i < FULL_MAPS + 1U; i++) vm_area_map_init(&maps[i]);
     int failed = 0;
 
     VmAreaSpec target = anonymous_area(TEST_PAGE(0), TEST_PAGE(4), 1);
     failed += expect(vm_area_insert(&maps[0], &target) == NEVA_STATUS_OK,
                      "insert pool rollback target");
-    for (size_t map_index = 1; map_index < 17; map_index++) {
-        size_t count = map_index == 16 ? (VM_MAX_AREAS_PER_PROCESS - 1U)
-                                       : VM_MAX_AREAS_PER_PROCESS;
+    for (size_t map_index = 1; map_index < FULL_MAPS + 1U; map_index++) {
+        size_t count = map_index == FULL_MAPS ? (VM_MAX_AREAS_PER_PROCESS - 1U)
+                                              : VM_MAX_AREAS_PER_PROCESS;
         for (size_t area_index = 0; area_index < count; area_index++) {
             VmAreaSpec spec = anonymous_area(TEST_PAGE(area_index * 2),
                                              TEST_PAGE(area_index * 2 + 1),
@@ -569,7 +570,7 @@ static int test_pool_exhaustion_rollback(void) {
                          == (VM_PROT_READ | VM_PROT_WRITE),
                      "failed protection split leaves map unchanged");
 
-    for (size_t i = 0; i < 17; i++) vm_area_map_destroy(&maps[i]);
+    for (size_t i = 0; i < FULL_MAPS + 1U; i++) vm_area_map_destroy(&maps[i]);
     failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
                      "pool exhaustion test returns every node");
     return failed;
@@ -881,12 +882,13 @@ static int test_protect_and_retained_transactions(void) {
 
 static int test_fork_clone_pool_rollback(void) {
     vm_area_pool_init();
+    enum { FILLER_MAPS = (VM_GLOBAL_AREA_NODES / VM_MAX_AREAS_PER_PROCESS) - 1U };
     VmAreaMap source;
     VmAreaMap destination;
-    VmAreaMap fillers[15];
+    VmAreaMap fillers[FILLER_MAPS];
     vm_area_map_init(&source);
     vm_area_map_init(&destination);
-    for (size_t i = 0; i < 15; i++) vm_area_map_init(&fillers[i]);
+    for (size_t i = 0; i < FILLER_MAPS; i++) vm_area_map_init(&fillers[i]);
     int object_marker = 0;
     VmAreaBacking object_backing;
     vm_area_backing_init(&object_backing, &object_marker,
@@ -907,9 +909,9 @@ static int test_fork_clone_pool_rollback(void) {
         failed += expect(vm_area_insert(&source, &spec) == NEVA_STATUS_OK,
                          "fill fork source map");
     }
-    for (size_t map = 0; map < 15; map++) {
-        size_t count = map == 14 ? (VM_MAX_AREAS_PER_PROCESS - 10U)
-                                 : VM_MAX_AREAS_PER_PROCESS;
+    for (size_t map = 0; map < FILLER_MAPS; map++) {
+        size_t count = map == FILLER_MAPS - 1U ? (VM_MAX_AREAS_PER_PROCESS - 10U)
+                                               : VM_MAX_AREAS_PER_PROCESS;
         for (size_t area = 0; area < count; area++) {
             VmAreaSpec spec = anonymous_area(TEST_PAGE(area * 2),
                                              TEST_PAGE(area * 2 + 1),
@@ -934,7 +936,7 @@ static int test_fork_clone_pool_rollback(void) {
 
     vm_area_map_destroy(&destination);
     vm_area_map_destroy(&source);
-    for (size_t i = 0; i < 15; i++) vm_area_map_destroy(&fillers[i]);
+    for (size_t i = 0; i < FILLER_MAPS; i++) vm_area_map_destroy(&fillers[i]);
     vm_area_backing_reap_deferred();
     failed += expect(g_backing_destroy_count == 1
                      && g_backing_destroyed_object == &object_marker,

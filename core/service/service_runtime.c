@@ -30,11 +30,11 @@ void service_runtime_init(void) {
         .flags = NEVA_DOMAIN_FLAGS_MASK,
         .max_processes = NEVA_DOMAIN_MAX_PROCESSES,
         .max_handles = NEVA_DOMAIN_MAX_HANDLES,
-        .max_reserved_pages = VM_LIMIT_RESERVED_PAGES,
-        .max_committed_private_pages = VM_LIMIT_COMMITTED_PRIVATE_PAGES,
-        .max_resident_pages = VM_LIMIT_RESIDENT_PAGES,
-        .max_shared_mapped_pages = VM_LIMIT_SHARED_MAPPED_PAGES,
-        .max_pinned_pages = VM_LIMIT_PINNED_PAGES,
+        .max_reserved_pages = VM_DOMAIN_LIMIT_RESERVED_PAGES,
+        .max_committed_private_pages = VM_DOMAIN_LIMIT_COMMITTED_PRIVATE_PAGES,
+        .max_resident_pages = VM_DOMAIN_LIMIT_RESIDENT_PAGES,
+        .max_shared_mapped_pages = VM_DOMAIN_LIMIT_SHARED_MAPPED_PAGES,
+        .max_pinned_pages = VM_DOMAIN_LIMIT_PINNED_PAGES,
     };
     g_root_factory.factory_id = service_next_nonzero(&g_next_factory_id);
     g_root_factory.max_domains = NEVA_DOMAIN_MAX_PROCESSES;
