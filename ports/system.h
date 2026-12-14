@@ -23,7 +23,49 @@ typedef enum {
     SYSTEM_RPC_ENTROPY_STATUS = 11, // returns NEVA_ENTROPY_STATUS_* bitmask
     SYSTEM_RPC_REALTIME_NS = 12, // returns Unix epoch nanoseconds or 0 if unset
     SYSTEM_RPC_RTC_STATUS = 13, // returns NEVA_RTC_STATUS_* bitmask
+    SYSTEM_RPC_CPU_STATS = 14,  // arg0=NevaCpuStatsV1*, arg1=size -> 0 on success
+    SYSTEM_RPC_PROC_LIST_EX = 15, // arg0=NevaProcInfoExV1*, arg1=size -> count
+    SYSTEM_RPC_SET_COMM = 16,   // arg0=const char*, arg1=len (1..15) -> 0 on success
 } SystemRpc;
+
+#define NEVA_CPU_STATS_MAGIC 0x3153434EU // "NCS1"
+#define NEVA_CPU_STATS_VERSION 1U
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t cpu_count;
+    uint32_t procs_running;
+    uint32_t procs_blocked;
+    uint32_t procs_total;
+    uint64_t total_busy_ns;
+    uint64_t total_idle_ns;
+    uint64_t context_switches;
+    uint64_t total_forks;
+    uint64_t per_cpu_busy_ns[8];
+    uint64_t per_cpu_idle_ns[8];
+} NevaCpuStatsV1;
+
+_Static_assert(sizeof(NevaCpuStatsV1) == 184, "NevaCpuStatsV1 layout changed");
+
+typedef struct {
+    uint32_t pid;
+    uint32_t tgid;
+    uint32_t parent_pid;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t state;
+    uint64_t rss_pages;
+    uint64_t vsize_pages;
+    uint64_t cpu_time_ns;
+    uint64_t start_time_ns;
+    char comm[16];
+} NevaProcInfoExV1;
+
+_Static_assert(sizeof(NevaProcInfoExV1) == 72, "NevaProcInfoExV1 layout changed");
+
+void scheduler_get_cpu_stats(NevaCpuStatsV1* out);
 
 #define NEVA_SYSTEM_ENTROPY_MAX 256U
 #ifndef NEVA_ENTROPY_STATUS_READY

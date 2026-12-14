@@ -316,3 +316,48 @@ int process_setup_user_address_space_vector(AddressSpace* as,
     return setup_user_address_space_common(
         as, argument_bytes, argument_length, argument_count, 1, out_argc);
 }
+
+void thread_format_comm_from_argv(char out[16], const char* argv_buf,
+                                  size_t argv_len, const char* fallback) {
+    if (!out) return;
+    for (size_t i = 0; i < 16U; i++) out[i] = '\0';
+
+    const char* token_start = NULL;
+    size_t token_len = 0;
+    if (argv_buf && argv_len > 0) {
+        size_t start = 0;
+        while (start < argv_len && (argv_buf[start] == ' ' || argv_buf[start] == '\t')) {
+            start++;
+        }
+        size_t end = start;
+        while (end < argv_len && argv_buf[end] != '\0' && argv_buf[end] != ' '
+               && argv_buf[end] != '\t') {
+            end++;
+        }
+        if (end > start) {
+            size_t base = start;
+            for (size_t pos = start; pos < end; pos++) {
+                if (argv_buf[pos] == '/' && pos + 1U < end) base = pos + 1U;
+            }
+            token_start = argv_buf + base;
+            token_len = end - base;
+        }
+    }
+    if (!token_start || token_len == 0) {
+        if (!fallback) fallback = "neva";
+        token_start = fallback;
+        while (token_start[token_len] && token_len < 15U) token_len++;
+    }
+    if (token_len > 15U) token_len = 15U;
+    for (size_t i = 0; i < token_len; i++) {
+        char ch = token_start[i];
+        out[i] = (ch >= 0x20 && ch <= 0x7E) ? ch : '?';
+    }
+    out[token_len] = '\0';
+}
+
+void thread_set_comm_from_argv(NevaThread* thread, const char* argv_buf,
+                               size_t argv_len, const char* fallback) {
+    if (!thread) return;
+    thread_format_comm_from_argv(thread->comm, argv_buf, argv_len, fallback);
+}

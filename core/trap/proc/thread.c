@@ -4,6 +4,7 @@
 #include "neva_abi.h"
 #include "signal_runtime.h"
 #include "sys_vm.h"
+#include "timekeeping.h"
 #include "user_access.h"
 
 extern void* kmalloc(size_t size);
@@ -57,6 +58,10 @@ void trap_sys_thread_create(TrapFrame* frame) {
     sibling->tls_base = req.tls_base;
     sibling->clear_tid_va = (uintptr_t)req.clear_tid_va;
     sibling->ipc_wait_slot = 0xFF;
+    sibling->start_time_ns = timekeeping_monotonic_ns();
+    for (size_t i = 0; i < sizeof(sibling->comm); i++) {
+        sibling->comm[i] = leader->comm[i];
+    }
 
     sibling->uid = leader->uid;
     sibling->gid = leader->gid;

@@ -12,6 +12,7 @@
 #include "shm.h"
 #include "signal.h"
 #include "signal_runtime.h"
+#include "timekeeping.h"
 #include "tls_context.h"
 #include "user_access.h"
 #include "vm_object.h"
@@ -236,6 +237,9 @@ void trap_sys_exec(TrapFrame* frame, uint64_t syscall_nr) {
         return;
     }
 
+    char next_comm[16];
+    thread_format_comm_from_argv(next_comm, req->argv_buf, req->argv_len, "process");
+
     ElfLoadResult elf_result = { 0 };
     int actual_argc = 0;
     AddressSpace* new_as = exec_build_address_space(
@@ -249,6 +253,9 @@ void trap_sys_exec(TrapFrame* frame, uint64_t syscall_nr) {
     }
 
     service_process_exec_committed(current);
+    for (size_t i = 0; i < sizeof(current->comm); i++) {
+        current->comm[i] = next_comm[i];
+    }
 
     // Point of no return. Release external mappings while the old address space
     // is still active, then switch active space before reclaiming tables.

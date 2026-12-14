@@ -10,6 +10,15 @@
 #define SCHED_PAGER_WAITERS_MAX 64U
 
 typedef struct {
+    uint64_t busy_ns;
+    uint64_t idle_ns;
+    uint64_t last_state_ns;
+    uint64_t context_switches;
+} CpuSchedStats;
+
+extern CpuSchedStats g_cpu_sched_stats[];
+
+typedef struct {
     NevaThread* parent;
     NevaThread* child;
 } DeferredWaitCompletion;

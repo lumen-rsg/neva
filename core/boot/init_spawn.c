@@ -13,6 +13,7 @@
 #include "process_image.h"
 #include "service.h"
 #include "service_runtime.h"
+#include "timekeeping.h"
 #include "thread.h"
 #if NEVA_USB_SERVICE
 #include "device_resource.h"
@@ -191,7 +192,8 @@ static int bind_boot_process_handles(NevaThread* t, BootProcessRole role,
 static uint64_t task_spawn_boot_image(const char* argv_buf, size_t argv_len,
                                       void* code_mem, uint32_t file_size,
                                       BootProcessRole role,
-                                      NevaObject* devmgr_obj) {
+                                      NevaObject* devmgr_obj,
+                                      const char* artifact_name) {
     if (!code_mem || file_size == 0) {
         kfree(code_mem);
         return (uint64_t)-1;
@@ -225,6 +227,8 @@ static uint64_t task_spawn_boot_image(const char* argv_buf, size_t argv_len,
     reset_boot_thread_runtime_state(t, pid);
     t->address_space = as;
     t->k_stack = k_stack;
+    t->start_time_ns = timekeeping_monotonic_ns();
+    thread_set_comm_from_argv(t, argv_buf, argv_len, artifact_name);
 
     if (setup_user_thread(t, elf_result.entry_point, as, k_stack, pid,
                           elf_result.brk_base, argv_buf, argv_len) < 0
@@ -265,7 +269,7 @@ static uint64_t task_spawn_boot_artifact(const char* artifact_name,
     if (!copy) return (uint64_t)-1;
     memcpy(copy, image, image_size);
     return task_spawn_boot_image(NULL, 0, copy, (uint32_t)image_size,
-                                 role, devmgr_obj);
+                                 role, devmgr_obj, artifact_name);
 }
 
 static void task_spawn_boot_rescue(void) {

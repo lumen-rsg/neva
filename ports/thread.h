@@ -245,7 +245,17 @@ typedef struct NevaThread {
     uint8_t  tg_exiting;
     uint8_t  tg_leader_exited_early;
     uintptr_t clear_tid_va;
+
+    // Lightweight per-thread telemetry for /proc and system monitors.
+    char     comm[16];
+    uint64_t cpu_time_ns;
+    uint64_t start_time_ns;
 } NevaThread;
+
+void thread_format_comm_from_argv(char out[16], const char* argv_buf,
+                                 size_t argv_len, const char* fallback);
+void thread_set_comm_from_argv(NevaThread* thread, const char* argv_buf,
+                               size_t argv_len, const char* fallback);
 
 static inline NevaThread* thread_process_leader(NevaThread* thread) {
     return (thread && thread->thread_group_leader)

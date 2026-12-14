@@ -1,4 +1,5 @@
 #include "../trap_internal.h"
+#include "timekeeping.h"
 #include "handle.h"
 #include "neva_abi.h"
 #include "process_image.h"
@@ -81,6 +82,10 @@ void trap_sys_fork(TrapFrame* frame) {
     child->kernel_sp = (uint64_t)child_frame;
     child->priority = owner->priority;
     child->state = THREAD_READY;
+    child->start_time_ns = timekeeping_monotonic_ns();
+    for (size_t i = 0; i < sizeof(child->comm); i++) {
+        child->comm[i] = owner->comm[i];
+    }
 
     if (process_copy_startup_info(
             child_as, owner->address_space, child->id,

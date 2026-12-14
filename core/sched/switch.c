@@ -5,11 +5,31 @@
 #include "ipc_buffer.h"
 #include "irq_controller.h"
 #include "mmu.h"
+#include "timekeeping.h"
 #include "tls_context.h"
 
 extern void scheduler_idle(void);
 [[noreturn]] extern void scheduler_enter_idle_stack(uint64_t sp);
 [[noreturn]] extern void restore_context_and_eret(uint64_t sp);
+
+static void sched_account_cpu_locked(uint32_t cpu_id, NevaThread* prev,
+                                     int was_busy) {
+    if (cpu_id >= MAX_CPUS) return;
+    uint64_t now = timekeeping_monotonic_ns();
+    CpuSchedStats* st = &g_cpu_sched_stats[cpu_id];
+    if (st->last_state_ns != 0 && now >= st->last_state_ns) {
+        uint64_t delta = now - st->last_state_ns;
+        if (prev) {
+            st->busy_ns += delta;
+            prev->cpu_time_ns += delta;
+        } else if (was_busy) {
+            st->busy_ns += delta;
+        } else {
+            st->idle_ns += delta;
+        }
+    }
+    st->last_state_ns = now;
+}
 
 static void switch_ttbr0(AddressSpace* as) {
     mmu_activate_address_space(as);
@@ -30,6 +50,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     CpuLocal* cl = cpulocal_get();
 
     NevaThread* previous = cl->current_thread;
+    sched_account_cpu_locked(cl->cpu_id, previous, previous != NULL);
     PagerRequestWaiter* pager_waiter = NULL;
     // Save the current stack pointer into the suspended thread.
     if (previous) {
@@ -89,6 +110,9 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     cl->current_thread = g_sched_threads[next];
     cl->current_thread->state = THREAD_RUNNING;
     cl->current_thread->running_cpu = cl->cpu_id;
+    if (cl->cpu_id < MAX_CPUS && cl->current_thread != previous) {
+        g_cpu_sched_stats[cl->cpu_id].context_switches++;
+    }
 
     // Switch TTBR0 if the new thread has its own address space
     switch_ttbr0(cl->current_thread->address_space);
@@ -112,6 +136,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     (void)spinlock_acquire_irqsave(&g_sched_lock);
     CpuLocal* cl = cpulocal_get();
     NevaThread* dead = cl->current_thread;
+    sched_account_cpu_locked(cl->cpu_id, dead, dead != NULL);
     PagerRequestWaiter* pager_waiters[SCHED_PAGER_WAITERS_MAX] = { 0 };
     uint32_t waiter_count = 0;
     int start = 0;
@@ -191,6 +216,9 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         cl->current_thread = g_sched_threads[next];
         cl->current_thread->state = THREAD_RUNNING;
         cl->current_thread->running_cpu = cl->cpu_id;
+        if (cl->cpu_id < MAX_CPUS) {
+            g_cpu_sched_stats[cl->cpu_id].context_switches++;
+        }
         switch_ttbr0(cl->current_thread->address_space);
         fp_context_restore(&cl->current_thread->fp_state);
         tls_context_restore(cl->current_thread->tls_base);
@@ -251,6 +279,9 @@ void scheduler_start(void) {
         cl->current_thread = g_sched_threads[idx];
         cl->current_thread->state = THREAD_RUNNING;
         cl->current_thread->running_cpu = cl->cpu_id;
+        if (cl->cpu_id < MAX_CPUS) {
+            g_cpu_sched_stats[cl->cpu_id].last_state_ns = timekeeping_monotonic_ns();
+        }
 
         // Switch TTBR0 if the first thread has its own address space
         switch_ttbr0(cl->current_thread->address_space);
@@ -295,9 +326,16 @@ void scheduler_idle(void) {
         if (cl->cpu_id < 32U) {
             g_sched_idle_cpu_mask &= ~(1U << cl->cpu_id);
         }
+        if (cl->cpu_id < MAX_CPUS && g_cpu_sched_stats[cl->cpu_id].last_state_ns == 0) {
+            g_cpu_sched_stats[cl->cpu_id].last_state_ns = timekeeping_monotonic_ns();
+        }
         if (g_sched_thread_count > 0) {
             int next = sched_find_next_alive_locked(0);
             if (next != -1) {
+                sched_account_cpu_locked(cl->cpu_id, NULL, 0);
+                if (cl->cpu_id < MAX_CPUS) {
+                    g_cpu_sched_stats[cl->cpu_id].context_switches++;
+                }
                 cl->current_thread = g_sched_threads[next];
                 cl->current_thread->state = THREAD_RUNNING;
                 cl->current_thread->running_cpu = cl->cpu_id;

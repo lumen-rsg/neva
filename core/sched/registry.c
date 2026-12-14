@@ -3,8 +3,11 @@
 #include "cpulocal.h"
 #include "debug.h"
 #include "irq_controller.h"
+#include "system.h"
+#include "timekeeping.h"
 
 NevaThread* g_sched_threads[SCHED_MAX_THREADS];
+CpuSchedStats g_cpu_sched_stats[MAX_CPUS];
 int g_sched_thread_count = 0;
 SpinLock g_sched_lock;
 volatile int g_scheduler_active = 0;
@@ -32,6 +35,7 @@ void sched_wake_idle_cpu_if_needed(int target_cpu) {
 
 static uint32_t reserved_thread_slots = 0;
 static uint32_t next_pid = 10;
+static uint64_t g_total_forks = 0;
 
 uint64_t scheduler_signal_state_lock(void) {
     return spinlock_acquire_irqsave(&g_sched_lock);
@@ -64,6 +68,7 @@ uint32_t scheduler_alloc_pid(void) {
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     uint32_t pid = next_pid++;
     if (next_pid < 10) next_pid = 10;
+    g_total_forks++;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
     return pid;
@@ -349,4 +354,51 @@ uint32_t sched_thread_owner_cpu_locked(const NevaThread* thread) {
         if (g_cpu_locals[cpu].current_thread == thread) return cpu;
     }
     return THREAD_CPU_NONE;
+}
+
+void scheduler_get_cpu_stats(NevaCpuStatsV1* out) {
+    if (!out) return;
+    uint8_t* raw = (uint8_t*)out;
+    for (size_t i = 0; i < sizeof(*out); i++) raw[i] = 0;
+
+    out->magic = NEVA_CPU_STATS_MAGIC;
+    out->version = NEVA_CPU_STATS_VERSION;
+    out->size = (uint16_t)sizeof(*out);
+
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    uint32_t cpus = g_cpu_count;
+    if (cpus > MAX_CPUS) cpus = MAX_CPUS;
+    if (cpus > 8U) cpus = 8U;
+    out->cpu_count = cpus;
+
+    uint64_t now = timekeeping_monotonic_ns();
+    for (uint32_t c = 0; c < cpus; c++) {
+        const CpuSchedStats* st = &g_cpu_sched_stats[c];
+        uint64_t busy = st->busy_ns;
+        uint64_t idle = st->idle_ns;
+        if (st->last_state_ns != 0 && now >= st->last_state_ns) {
+            uint64_t delta = now - st->last_state_ns;
+            if (g_cpu_locals[c].current_thread != NULL) busy += delta;
+            else idle += delta;
+        }
+        out->per_cpu_busy_ns[c] = busy;
+        out->per_cpu_idle_ns[c] = idle;
+        out->total_busy_ns += busy;
+        out->total_idle_ns += idle;
+        out->context_switches += st->context_switches;
+    }
+
+    for (int i = 0; i < g_sched_thread_count; i++) {
+        const NevaThread* t = g_sched_threads[i];
+        if (!t || t->state >= THREAD_ZOMBIE) continue;
+        out->procs_total++;
+        if (t->state == THREAD_RUNNING || t->state == THREAD_READY) {
+            out->procs_running++;
+        } else if (t->state == THREAD_BLOCKED || t->state == THREAD_STOPPED) {
+            out->procs_blocked++;
+        }
+    }
+    out->total_forks = g_total_forks;
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
 }

@@ -199,6 +199,96 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
         }
         return flags;
     }
+
+    if (msg->method == SYSTEM_RPC_CPU_STATS) {
+        if (msg->arg1 != sizeof(NevaCpuStatsV1) || msg->arg2 != 0) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        NevaCpuStatsV1 stats;
+        scheduler_get_cpu_stats(&stats);
+        return system_copy_to_caller(msg, (uintptr_t)msg->arg0, &stats, sizeof(stats)) == 0
+            ? NEVA_STATUS_OK : (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+    }
+
+    if (msg->method == SYSTEM_RPC_PROC_LIST_EX) {
+        NevaThread* caller = msg->caller;
+        if (!caller) return (uint64_t)-1;
+        uintptr_t user_buf = (uintptr_t)msg->arg0;
+        size_t buf_size = (size_t)msg->arg1;
+        if (buf_size < sizeof(NevaProcInfoExV1)) return 0;
+
+        NevaProcInfoExV1 entries[32];
+        size_t max_entries = buf_size / sizeof(NevaProcInfoExV1);
+        size_t total_count = 0;
+        size_t batch_count = 0;
+        extern NevaThread* scheduler_get_thread(int idx);
+        for (uint32_t i = 0;
+             i < NEVA_MAX_THREADS && total_count < max_entries; i++) {
+            NevaThread* t = scheduler_get_thread(i);
+            if (!t) continue;
+            NevaProcInfoExV1* e = &entries[batch_count];
+            e->pid = t->id;
+            e->tgid = t->tgid;
+            e->parent_pid = t->parent_pid;
+            e->uid = (uint32_t)t->euid;
+            e->gid = (uint32_t)t->egid;
+            e->state = (uint32_t)t->state;
+            if (t->address_space) {
+                uint64_t res = __atomic_load_n(
+                    &t->address_space->vm.quota.resident_pages, __ATOMIC_RELAXED);
+                uint64_t comm_priv = __atomic_load_n(
+                    &t->address_space->vm.quota.committed_private_pages, __ATOMIC_RELAXED);
+                e->rss_pages = res;
+                e->vsize_pages = res + comm_priv;
+            } else {
+                e->rss_pages = 0;
+                e->vsize_pages = 0;
+            }
+            e->cpu_time_ns = __atomic_load_n(&t->cpu_time_ns, __ATOMIC_RELAXED);
+            e->start_time_ns = t->start_time_ns;
+            for (size_t c = 0; c < sizeof(e->comm); c++) {
+                e->comm[c] = t->comm[c];
+            }
+            batch_count++;
+            total_count++;
+            scheduler_thread_release(t);
+            if (batch_count == 32) {
+                uintptr_t dst = user_buf + (total_count - batch_count) * sizeof(NevaProcInfoExV1);
+                if (system_copy_to_caller(msg, dst, entries,
+                                          batch_count * sizeof(NevaProcInfoExV1)) < 0) {
+                    return (uint64_t)-1;
+                }
+                batch_count = 0;
+            }
+        }
+        if (batch_count > 0) {
+            uintptr_t dst = user_buf + (total_count - batch_count) * sizeof(NevaProcInfoExV1);
+            if (system_copy_to_caller(msg, dst, entries,
+                                      batch_count * sizeof(NevaProcInfoExV1)) < 0) {
+                return (uint64_t)-1;
+            }
+        }
+        return (uint64_t)total_count;
+    }
+
+    if (msg->method == SYSTEM_RPC_SET_COMM) {
+        NevaThread* caller = msg->caller;
+        if (!caller || msg->arg1 == 0 || msg->arg1 > 15U || msg->arg2 != 0) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        char buf[16] = { 0 };
+        size_t len = (size_t)msg->arg1;
+        if (copy_from_rpc(msg, buf, (uintptr_t)msg->arg0, len) < 0) {
+            return (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+        }
+        for (size_t i = 0; i < len; i++) {
+            caller->comm[i] = (buf[i] >= 0x20 && buf[i] <= 0x7E) ? buf[i] : '?';
+        }
+        for (size_t i = len; i < sizeof(caller->comm); i++) {
+            caller->comm[i] = '\0';
+        }
+        return NEVA_STATUS_OK;
+    }
     return (uint64_t)-1;
 }
 

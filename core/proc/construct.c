@@ -5,6 +5,7 @@
 #include "handle.h"
 #include "kernel_address.h"
 #include "thread.h"
+#include "timekeeping.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -115,6 +116,9 @@ NevaStatus process_construct_capability(
 
     init_capability_thread_state(thread, pid, as, kernel_stack, &elf_result,
                                  actual_argc, creator);
+    thread->start_time_ns = timekeeping_monotonic_ns();
+    thread_set_comm_from_argv(thread, (const char*)argument_bytes,
+                              argument_length, "process");
 
     if (handle_table_init(thread) < 0) {
         destroy_unpublished_resources(thread, kernel_stack, as);
