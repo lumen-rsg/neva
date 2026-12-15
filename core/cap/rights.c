@@ -18,8 +18,11 @@ static uint32_t console_method_rights(uint32_t method) {
     case CONSOLE_RPC_GET_CURSOR:
     case CONSOLE_RPC_GET_SIZE:
     case CONSOLE_RPC_DUP_READ_EVENT:
+    case CONSOLE_RPC_READ_OUTPUT:
+    case CONSOLE_RPC_DUP_OUTPUT_EVENT:
         return HANDLE_RIGHT_READ;
     case CONSOLE_RPC_REGISTER_READ_EVENT:
+    case CONSOLE_RPC_SET_UART_MUTE:
         return HANDLE_RIGHT_ADMIN;
     case CONSOLE_RPC_PUTC:
     case CONSOLE_RPC_PRINT:

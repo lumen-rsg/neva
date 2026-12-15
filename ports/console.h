@@ -25,6 +25,7 @@ typedef struct {
     void (*clear_line)(IConsole* self, int mode); // 0=cursor-to-EOL, 1=whole-line
     void (*put_at)(IConsole* self, char c, uint32_t row, uint32_t col);
     void (*show_cursor)(IConsole* self, int visible); // 1=show, 0=hide
+    void (*set_uart_mute)(IConsole* self, int muted);
 } IConsoleVTable;
 
 // Console RPC method numbers
@@ -41,6 +42,9 @@ typedef enum {
     CONSOLE_RPC_SHOW_CURSOR = 10, // arg0: 1=show, 0=hide
     CONSOLE_RPC_DUP_READ_EVENT = 11, // returns a read Event capability
     CONSOLE_RPC_REGISTER_READ_EVENT = 12, // admin: arg0 = writable Event
+    CONSOLE_RPC_READ_OUTPUT = 13, // arg0=user buf (or 0 to query total), arg1=len, arg2=offset
+    CONSOLE_RPC_DUP_OUTPUT_EVENT = 14, // returns a read Event capability for console output
+    CONSOLE_RPC_SET_UART_MUTE = 15, // admin: arg0=1 mute UART TX, arg0=0 unmute
 } ConsoleRpc;
 
 // The Console Object
@@ -52,4 +56,10 @@ struct IConsole {
 static inline void console_print(IConsole* console, const char* str) {
     const IConsoleVTable* vtable = (const IConsoleVTable*)console->base.vtable;
     vtable->print(console, str);
+}
+
+static inline void console_set_uart_mute(IConsole* console, int muted) {
+    if (!console || !console->base.vtable) return;
+    const IConsoleVTable* vtable = (const IConsoleVTable*)console->base.vtable;
+    if (vtable->set_uart_mute) vtable->set_uart_mute(console, muted);
 }

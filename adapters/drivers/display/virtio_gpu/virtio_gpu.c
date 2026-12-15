@@ -2,6 +2,7 @@
 
 #include "device_abi.h"
 #include "display_service.h"
+#include "fbcon.h"
 #include "logical_device.h"
 #include "service.h"
 
@@ -205,9 +206,19 @@ typedef struct {
     uint8_t* fb_cpu;
     uint32_t generation;
     uint64_t flush_count;
+
+    uint32_t console_handle;
+    uint32_t log_event;
+    uint32_t wake_event;
+    uint32_t stop_event;
+    uint64_t log_offset;
+    uint32_t fbcon_active;
+    int watch_thread_started;
+    Fbcon fbcon;
 } VirtioGpuDevice;
 
 static VirtioGpuDevice g_gpu;
+static uint8_t g_fbcon_stack[8192] __attribute__((aligned(16)));
 
 static uint32_t startup_handle(const char* name, uint32_t type) {
     NevaStartupHandleV1 record;
@@ -769,7 +780,7 @@ static int setup_device(VirtioGpuDevice* dev) {
     uint32_t* pixels = (uint32_t*)dev->fb_cpu;
     uint64_t px_count = (uint64_t)dev->width * dev->height;
     for (uint64_t i = 0; i < px_count; i++) {
-        pixels[i] = 0xFF182028U;
+        pixels[i] = 0xFF10141AU;
     }
 
     VirtioGpuResourceCreate2D create2d = {
@@ -918,6 +929,10 @@ static NevaStatus serve_call(VirtioGpuDevice* dev,
             || req->generation != dev->generation) {
             return NEVA_STATUS_INVALID_ARGUMENT;
         }
+        if (__atomic_load_n(&dev->fbcon_active, __ATOMIC_ACQUIRE) != 0U) {
+            __atomic_store_n(&dev->fbcon_active, 0U, __ATOMIC_RELEASE);
+            if (dev->stop_event) (void)sys_event_signal(dev->stop_event, 1);
+        }
         if (copy_dirty_to_dma_and_flush(dev, req->x, req->y,
                                         req->width, req->height) < 0) {
             return NEVA_STATUS_IO;
@@ -927,18 +942,131 @@ static NevaStatus serve_call(VirtioGpuDevice* dev,
     return NEVA_STATUS_NOT_SUPPORTED;
 }
 
+static void fbcon_watch_thread(uint64_t arg) {
+    VirtioGpuDevice* dev = (VirtioGpuDevice*)(uintptr_t)arg;
+    uint32_t handles[2] = { dev->stop_event, dev->log_event };
+    while (__atomic_load_n(&dev->fbcon_active, __ATOMIC_ACQUIRE) != 0U) {
+        NevaStatus st = sys_event_wait_any(
+            handles, 2U, NEVA_DEADLINE_INFINITE, 0);
+        if (__atomic_load_n(&dev->fbcon_active, __ATOMIC_ACQUIRE) == 0U) break;
+        if (st == NEVA_STATUS_OK) {
+            if (dev->wake_event) (void)sys_event_signal(dev->wake_event, 1);
+        } else if (st != NEVA_STATUS_INTERRUPTED
+                   && st != NEVA_STATUS_WOULD_BLOCK) {
+            break;
+        }
+    }
+    sys_thread_exit(0, 0, 0);
+}
+
+static uint32_t bind_port_with_event(uint32_t receive_event) {
+    uint32_t port = startup_handle("activation", NEVA_OBJECT_TYPE_SERVICE_PORT);
+    uint32_t domain = startup_handle("domain", NEVA_OBJECT_TYPE_SERVICE_DOMAIN);
+    NevaServicePortInfoV1 info;
+    if (!port || !domain
+        || (NevaStatus)(int64_t)sys_rpc(
+               port, SERVICE_PORT_RPC_QUERY,
+               (uint64_t)(uintptr_t)&info, sizeof(info)) != NEVA_STATUS_OK) {
+        return NEVA_INVALID_HANDLE;
+    }
+    NevaServicePortBindV1 bind = {
+        .magic = NEVA_SERVICE_BIND_MAGIC,
+        .version = NEVA_SERVICE_ABI_VERSION,
+        .size = sizeof(bind),
+        .expected_generation = info.generation,
+        .domain_handle = domain,
+        .receive_event_handle = receive_event,
+    };
+    int64_t binding = (int64_t)sys_rpc(
+        port, SERVICE_PORT_RPC_BIND, (uint64_t)(uintptr_t)&bind, sizeof(bind));
+    return (binding > 0 && binding <= UINT32_MAX) ? (uint32_t)binding
+                                                  : NEVA_INVALID_HANDLE;
+}
+
+static void drain_console_and_flush(VirtioGpuDevice* dev) {
+    if (__atomic_load_n(&dev->fbcon_active, __ATOMIC_ACQUIRE) == 0U
+        || !dev->console_handle) {
+        return;
+    }
+    char buf[512];
+    for (uint32_t pass = 0; pass < 128U; pass++) {
+        int64_t n = (int64_t)sys_rpc5(
+            dev->console_handle, CONSOLE_RPC_READ_OUTPUT,
+            (uint64_t)(uintptr_t)buf, sizeof(buf), dev->log_offset);
+        if (n <= 0) break;
+        dev->log_offset += (uint64_t)n;
+        fbcon_write(&dev->fbcon, buf, (size_t)n);
+        if ((size_t)n < sizeof(buf)) break;
+    }
+    uint32_t dirty_y = 0;
+    uint32_t dirty_h = 0;
+    fbcon_render_dirty(&dev->fbcon, &dirty_y, &dirty_h);
+    if (dirty_h > 0
+        && __atomic_load_n(&dev->fbcon_active, __ATOMIC_ACQUIRE) != 0U) {
+        (void)copy_dirty_to_dma_and_flush(
+            dev, 0, dirty_y, dev->width, dirty_h);
+    }
+}
+
+static void fbcon_start(VirtioGpuDevice* dev) {
+    dev->console_handle = startup_handle("console", 0);
+    if (!dev->console_handle) return;
+    fbcon_init(&dev->fbcon, (uint32_t*)dev->fb_cpu,
+               dev->width, dev->height, dev->stride);
+
+    int64_t log_ev = (int64_t)sys_rpc(
+        dev->console_handle, CONSOLE_RPC_DUP_OUTPUT_EVENT, 0, 0);
+    int64_t wake_ev = sys_event_create(0, 1);
+    int64_t stop_ev = sys_event_create(0, 1);
+    if (log_ev <= 0 || log_ev > UINT32_MAX
+        || wake_ev <= 0 || wake_ev > UINT32_MAX
+        || stop_ev <= 0 || stop_ev > UINT32_MAX) {
+        if (log_ev > 0 && log_ev <= UINT32_MAX) (void)sys_handle_close((uint32_t)log_ev);
+        if (wake_ev > 0 && wake_ev <= UINT32_MAX) (void)sys_handle_close((uint32_t)wake_ev);
+        if (stop_ev > 0 && stop_ev <= UINT32_MAX) (void)sys_handle_close((uint32_t)stop_ev);
+        return;
+    }
+    dev->log_event = (uint32_t)log_ev;
+    dev->wake_event = (uint32_t)wake_ev;
+    dev->stop_event = (uint32_t)stop_ev;
+    __atomic_store_n(&dev->fbcon_active, 1U, __ATOMIC_RELEASE);
+
+    drain_console_and_flush(dev);
+
+    NevaThreadCreateV1 watch_req = {
+        .magic = NEVA_THREAD_CREATE_MAGIC,
+        .version = NEVA_THREAD_CREATE_VERSION,
+        .size = sizeof(watch_req),
+        .entry = (uint64_t)(uintptr_t)fbcon_watch_thread,
+        .stack = (uint64_t)(uintptr_t)(g_fbcon_stack + sizeof(g_fbcon_stack)),
+        .arg = (uint64_t)(uintptr_t)dev,
+    };
+    if (sys_thread_create(&watch_req) > 0) {
+        dev->watch_thread_started = 1;
+    }
+}
+
 void main(void) {
     if (open_device_resources(&g_gpu) < 0 || setup_device(&g_gpu) < 0) {
         sys_exit(1);
     }
-    uint32_t binding = neva_activation_bind();
+    fbcon_start(&g_gpu);
+    uint32_t binding = g_gpu.wake_event
+        ? bind_port_with_event(g_gpu.wake_event) : NEVA_INVALID_HANDLE;
+    if (!binding) binding = neva_activation_bind();
     if (!binding || !notify_ready()) sys_exit(1);
     neva_log_ok("DRV_VIRTIO_GPU: ready");
+    drain_console_and_flush(&g_gpu);
 
     while (1) {
-        NevaServiceInvocation call = sys_service_recv(
+        drain_console_and_flush(&g_gpu);
+        NevaServiceInvocation call = sys_service_recv_or_wake(
             binding, NEVA_DEADLINE_INFINITE);
-        if (call.status == NEVA_STATUS_WOULD_BLOCK) continue;
+        if (call.status == NEVA_STATUS_WOULD_BLOCK
+            || call.status == NEVA_STATUS_TIMED_OUT
+            || call.status == NEVA_STATUS_CANCELLED) {
+            continue;
+        }
         if (call.status != NEVA_STATUS_OK) sys_exit(1);
         uint32_t reply_handle = NEVA_INVALID_HANDLE;
         NevaStatus status = serve_call(&g_gpu, &call, &reply_handle);

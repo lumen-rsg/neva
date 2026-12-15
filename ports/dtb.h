@@ -15,6 +15,7 @@ typedef struct {
     char model[96];
     char primary_compatible[128];
     char stdout_path[128];
+    char bootargs[256];
     uintptr_t uart_base;
     uintptr_t rtc_base;
     uintptr_t gicd_base;

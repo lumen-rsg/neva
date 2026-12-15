@@ -417,6 +417,10 @@ static int parse(uintptr_t dtb_base, size_t available, DtbInfo* info, BootMemory
                        && string_equals(property_name, property_name_length, "stdout-path")) {
                 label = info->stdout_path;
                 label_capacity = sizeof(info->stdout_path);
+            } else if (depth == 2 && node_name_matches(node, "chosen")
+                       && string_equals(property_name, property_name_length, "bootargs")) {
+                label = info->bootargs;
+                label_capacity = sizeof(info->bootargs);
             }
             if (label && copy_property_string(label, label_capacity, data, property_length) < 0) {
                 return -1;
@@ -530,10 +534,6 @@ static int parse(uintptr_t dtb_base, size_t available, DtbInfo* info, BootMemory
         }
     }
 
-    LOG_INFO_U("DTB: RAM size=", info->ram_size);
-    LOG_INFO_U("DTB: virtio count=", info->virtio_mmio_count);
-    LOG_INFO_U("DTB: cpu_count=", info->cpu_count);
-    LOG_INFO_U("DTB: psci_conduit=", info->psci_conduit);
     return 0;
 }
 

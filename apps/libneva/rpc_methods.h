@@ -22,6 +22,9 @@
 #define CONSOLE_RPC_SHOW_CURSOR          10 // arg0: 1=show, 0=hide
 #define CONSOLE_RPC_DUP_READ_EVENT       11 // returns a read Event capability
 #define CONSOLE_RPC_REGISTER_READ_EVENT  12 // admin: arg0 = writable Event
+#define CONSOLE_RPC_READ_OUTPUT          13 // arg0=buf or 0 for total, arg1=len, arg2=offset
+#define CONSOLE_RPC_DUP_OUTPUT_EVENT     14 // returns a read Event capability for console output
+#define CONSOLE_RPC_SET_UART_MUTE        15 // admin: arg0=1 mute UART TX, arg0=0 unmute
 
 // Navigation key codes (produced by kernel input driver)
 #define NEVA_KEY_UP    0x80

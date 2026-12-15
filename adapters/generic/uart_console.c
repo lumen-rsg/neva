@@ -4,20 +4,40 @@
 #include <stddef.h>
 #include <stdint.h>
 
+static void uart_console_ring_push(UartConsole* uc, char c) {
+    uc->log_ring[uc->log_total_written % UART_CONSOLE_LOG_RING_SIZE] = c;
+    uc->log_total_written++;
+}
+
 static void uart_console_putc(IConsole* self, char c) {
     UartConsole* uc = (UartConsole*)self;
     uint64_t flags = spinlock_acquire_irqsave(&uc->tx_lock);
-    uc->ops->putc_raw(uc->hw, c);
+    uart_console_ring_push(uc, c);
+    if (!__atomic_load_n(&uc->uart_muted, __ATOMIC_RELAXED)) {
+        uc->ops->putc_raw(uc->hw, c);
+    }
     spinlock_release(&uc->tx_lock);
     spinlock_irq_restore(flags);
+    if (uc->log_event) (void)event_signal(uc->log_event, 1);
 }
 
 static void uart_console_print(IConsole* self, const char* str) {
     UartConsole* uc = (UartConsole*)self;
     uint64_t flags = spinlock_acquire_irqsave(&uc->tx_lock);
-    while (*str) uc->ops->putc_raw(uc->hw, *str++);
+    int muted = __atomic_load_n(&uc->uart_muted, __ATOMIC_RELAXED) != 0U;
+    while (*str) {
+        char c = *str++;
+        uart_console_ring_push(uc, c);
+        if (!muted) uc->ops->putc_raw(uc->hw, c);
+    }
     spinlock_release(&uc->tx_lock);
     spinlock_irq_restore(flags);
+    if (uc->log_event) (void)event_signal(uc->log_event, 1);
+}
+
+static void uart_console_set_uart_mute(IConsole* self, int muted) {
+    UartConsole* uc = (UartConsole*)self;
+    __atomic_store_n(&uc->uart_muted, muted ? 1U : 0U, __ATOMIC_RELEASE);
 }
 
 static char uart_console_getc(IConsole* self) {
@@ -77,6 +97,52 @@ static uint64_t uart_console_rpc(NevaObject* self, const NevaMessage* msg) {
         if (previous) object_release(&previous->base);
         return 0;
     }
+    case CONSOLE_RPC_READ_OUTPUT: {
+        if (!msg->caller) return (uint64_t)-1;
+        if (msg->arg0 == 0) {
+            uint64_t flags = spinlock_acquire_irqsave(&uc->tx_lock);
+            uint64_t total = uc->log_total_written;
+            spinlock_release(&uc->tx_lock);
+            spinlock_irq_restore(flags);
+            return total;
+        }
+        uint64_t max_len = msg->arg1;
+        if (max_len == 0) return 0;
+        if (max_len > 512U) max_len = 512U;
+        char chunk[512];
+        uint64_t flags = spinlock_acquire_irqsave(&uc->tx_lock);
+        uint64_t total = uc->log_total_written;
+        uint64_t oldest = total > UART_CONSOLE_LOG_RING_SIZE
+            ? total - UART_CONSOLE_LOG_RING_SIZE : 0;
+        uint64_t offset = msg->arg2;
+        if (offset < oldest) offset = oldest;
+        uint64_t to_copy = 0;
+        if (offset < total) {
+            uint64_t available = total - offset;
+            to_copy = available < max_len ? available : max_len;
+            for (uint64_t i = 0; i < to_copy; i++) {
+                chunk[i] = uc->log_ring[(offset + i) % UART_CONSOLE_LOG_RING_SIZE];
+            }
+        }
+        spinlock_release(&uc->tx_lock);
+        spinlock_irq_restore(flags);
+        if (to_copy > 0
+            && copy_to_rpc(msg, (uintptr_t)msg->arg0, chunk, (size_t)to_copy) < 0) {
+            return (uint64_t)-1;
+        }
+        return to_copy;
+    }
+    case CONSOLE_RPC_DUP_OUTPUT_EVENT:
+        if (!msg->caller || !uc->log_event) return (uint64_t)-1;
+        return process_handle_register(
+            msg->caller, &uc->log_event->base,
+            HANDLE_RIGHT_READ | HANDLE_RIGHT_TRANSFER);
+    case CONSOLE_RPC_SET_UART_MUTE:
+        if (!msg->caller || msg->arg1 != 0 || msg->arg2 != 0) {
+            return (uint64_t)-1;
+        }
+        uart_console_set_uart_mute(console, msg->arg0 != 0);
+        return 0;
     default:
         return (uint64_t)-1;
     }
@@ -91,6 +157,7 @@ static const IConsoleVTable g_uart_console_vtable = {
     .putc = uart_console_putc,
     .print = uart_console_print,
     .getc = uart_console_getc,
+    .set_uart_mute = uart_console_set_uart_mute,
 };
 
 IConsole* uart_console_init(UartConsole* uc, const UartConsoleOps* ops, void* hw) {
@@ -104,6 +171,10 @@ IConsole* uart_console_init(UartConsole* uc, const UartConsoleOps* ops, void* hw
     uc->read_event = event_create(0, 1);
     if (uc->read_event) object_acquire(&uc->read_event->base);
     uc->registered_read_event = NULL;
+    uc->log_event = event_create(0, 1);
+    if (uc->log_event) object_acquire(&uc->log_event->base);
+    uc->log_total_written = 0;
+    uc->uart_muted = 0;
     return &uc->console;
 }
 

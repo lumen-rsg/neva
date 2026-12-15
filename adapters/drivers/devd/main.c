@@ -177,8 +177,12 @@ static int spawn_driver(DevdContext* ctx, NevaDevMgr* mgr,
     };
     uint32_t name_cursor = spec->names_offset;
     uint16_t binding_count = 0;
+    uint32_t console_rights = HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC;
+    if (rule->device_class == NEVA_DEVICE_DISPLAY) {
+        console_rights |= HANDLE_RIGHT_READ;
+    }
     if (append_binding(blob, &binding_count, &name_cursor, ctx->console,
-                       HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC, "console") < 0
+                       console_rights, "console") < 0
         || append_binding(blob, &binding_count, &name_cursor, ctx->system,
                           HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC, "system") < 0
         || append_binding(blob, &binding_count, &name_cursor, port,

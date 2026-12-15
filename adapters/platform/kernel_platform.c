@@ -1,4 +1,5 @@
 #include "kernel_platform.h"
+#include "debug.h"
 #include "device_info.h"
 #include "dtb.h"
 #include "kernel_address.h"
@@ -77,6 +78,31 @@ static uintptr_t scan_fdt_fallback(uintptr_t boot_arg) {
     return 0;
 }
 
+static int bootargs_has_token(const char* bootargs, const char* token) {
+    if (!bootargs || !token || !token[0]) return 0;
+    size_t tok_len = 0;
+    while (token[tok_len]) tok_len++;
+    const char* p = bootargs;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (!*p) break;
+        const char* start = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+        size_t len = (size_t)(p - start);
+        if (len == tok_len) {
+            int match = 1;
+            for (size_t i = 0; i < len; i++) {
+                if (start[i] != token[i]) {
+                    match = 0;
+                    break;
+                }
+            }
+            if (match) return 1;
+        }
+    }
+    return 0;
+}
+
 int platform_boot_discover(uintptr_t boot_arg, DeviceInfo* out_info) {
     if (!out_info) return -1;
     *out_info = (DeviceInfo){ 0 };
@@ -98,8 +124,17 @@ int platform_boot_discover(uintptr_t boot_arg, DeviceInfo* out_info) {
             (g_boot_dtb.cpu_enable_method[i] == DTB_CPU_ENABLE_PSCI) ? 1U : 0U;
     }
     out_info->reset_method = g_boot_dtb.psci_conduit;
+    out_info->console_uart_quiet = bootargs_has_token(g_boot_dtb.bootargs, "console=screen");
     out_info->platform_handle = &g_boot_dtb;
     return 0;
+}
+
+void platform_log_boot_info(const DeviceInfo* info) {
+    (void)info;
+    LOG_INFO_U("DTB: RAM size=", g_boot_dtb.ram_size);
+    LOG_INFO_U("DTB: virtio count=", g_boot_dtb.virtio_mmio_count);
+    LOG_INFO_U("DTB: cpu_count=", g_boot_dtb.cpu_count);
+    LOG_INFO_U("DTB: psci_conduit=", g_boot_dtb.psci_conduit);
 }
 
 int platform_cpu_start(const DeviceInfo* info, uint64_t hw_cpu_id,
