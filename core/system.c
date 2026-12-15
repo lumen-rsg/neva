@@ -8,6 +8,7 @@
 #include "thread.h"
 #include "cpulocal.h"
 #include "debug.h"
+#include "device_info.h"
 #include "system.h"
 #include "user_access.h"
 #include "process_authority.h"
@@ -28,6 +29,8 @@ typedef struct {
     uint32_t gid;
     uint32_t _pad;
 } ProcInfoEntry;
+
+static uint32_t g_system_reset_method;
 
 static int system_copy_to_caller(const NevaMessage* msg, uintptr_t destination,
                                  const void* source, size_t size) {
@@ -292,6 +295,20 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
         }
         return NEVA_STATUS_OK;
     }
+    if (msg->method == SYSTEM_RPC_POWEROFF || msg->method == SYSTEM_RPC_REBOOT) {
+        if (msg->arg0 != 0 || msg->arg1 != 0 || msg->arg2 != 0) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        uint32_t reset_method = __atomic_load_n(&g_system_reset_method, __ATOMIC_ACQUIRE);
+        if (msg->method == SYSTEM_RPC_REBOOT) {
+            LOG_NOTICE0("system: reboot\n");
+            (void)platform_system_reset(reset_method);
+        } else {
+            LOG_NOTICE0("system: poweroff\n");
+            (void)platform_system_off(reset_method);
+        }
+        return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+    }
     return (uint64_t)-1;
 }
 
@@ -301,6 +318,10 @@ static const INevaObjectVTable system_vtable = {
 };
 
 static NevaObject global_system_obj;
+
+void system_set_reset_method(uint32_t reset_method) {
+    __atomic_store_n(&g_system_reset_method, reset_method, __ATOMIC_RELEASE);
+}
 
 NevaObject* system_init(void) {
     object_init_typed(&global_system_obj, &system_vtable,

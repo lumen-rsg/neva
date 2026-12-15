@@ -145,8 +145,10 @@ uint32_t cap_rpc_method_rights(NevaObjectType type, uint32_t method) {
     case NEVA_OBJECT_NET:
         return method == NET_RPC_SEND ? HANDLE_RIGHT_WRITE : HANDLE_RIGHT_READ;
     case NEVA_OBJECT_INPUT:
-    case NEVA_OBJECT_SYSTEM:
         return HANDLE_RIGHT_READ;
+    case NEVA_OBJECT_SYSTEM:
+        return (method == SYSTEM_RPC_POWEROFF || method == SYSTEM_RPC_REBOOT)
+            ? HANDLE_RIGHT_ADMIN : HANDLE_RIGHT_READ;
     case NEVA_OBJECT_FRAMEBUFFER:
         return method == FB_RPC_FLUSH ? HANDLE_RIGHT_WRITE : HANDLE_RIGHT_READ;
     case NEVA_OBJECT_PROCESS_FACTORY:

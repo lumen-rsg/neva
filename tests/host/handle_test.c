@@ -3,7 +3,9 @@
 #include "vfs.h"
 #include "event.h"
 #include "service.h"
+#include "system.h"
 #include "vm_object.h"
+#include "cap/cap_internal.h"
 
 int pmm_frame_acquire(uintptr_t physical_address) {
     return physical_address != 0 ? 0 : -1;
@@ -617,6 +619,15 @@ int main(void) {
         if (recycled == NEVA_INVALID_HANDLE) break;
         handle_release(recycled);
     }
+
+    failed += expect(
+        cap_rpc_method_rights(NEVA_OBJECT_SYSTEM, SYSTEM_RPC_UPTIME)
+            == HANDLE_RIGHT_READ
+        && cap_rpc_method_rights(NEVA_OBJECT_SYSTEM, SYSTEM_RPC_POWEROFF)
+            == HANDLE_RIGHT_ADMIN
+        && cap_rpc_method_rights(NEVA_OBJECT_SYSTEM, SYSTEM_RPC_REBOOT)
+            == HANDLE_RIGHT_ADMIN,
+        "system poweroff/reboot RPCs require ADMIN while queries require READ");
 
     if (failed != 0) return 1;
     printf("handle_test: PASS\n");

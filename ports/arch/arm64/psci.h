@@ -17,3 +17,6 @@ int64_t psci_cpu_on(PsciConduit conduit, uint64_t target_mpidr,
 
 // Successful SYSTEM_RESET does not return. No implicit filesystem/device flush.
 int64_t psci_system_reset(PsciConduit conduit);
+
+// Successful SYSTEM_OFF does not return. No implicit filesystem/device flush.
+int64_t psci_system_off(PsciConduit conduit);

@@ -27,6 +27,8 @@ typedef enum {
     SYSTEM_RPC_PROC_LIST_EX = 15, // arg0=NevaProcInfoExV1*, arg1=size -> count
     SYSTEM_RPC_SET_COMM = 16,   // arg0=const char*, arg1=len (1..15) -> 0 on success
     SYSTEM_RPC_COUNTER_EPOCH = 17, // returns architectural counter boot epoch ticks
+    SYSTEM_RPC_POWEROFF = 18,   // arg0=0 -> PSCI SYSTEM_OFF (requires HANDLE_RIGHT_ADMIN)
+    SYSTEM_RPC_REBOOT = 19,     // arg0=0 -> PSCI SYSTEM_RESET (requires HANDLE_RIGHT_ADMIN)
 } SystemRpc;
 
 #define NEVA_CPU_STATS_MAGIC 0x3153434EU // "NCS1"
@@ -111,6 +113,9 @@ typedef struct {
 
 _Static_assert(sizeof(NevaItemCDiagnosticsV1) == 152,
                "NevaItemCDiagnosticsV1 layout changed");
+
+// Configure the platform poweroff/reset conduit discovered during boot
+void system_set_reset_method(uint32_t reset_method);
 
 // Initialize the global system object
 NevaObject* system_init(void);

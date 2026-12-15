@@ -162,6 +162,7 @@ void kmain(uintptr_t boot_arg) {
 
     static DeviceInfo info;
     boot_discover_hardware(boot_arg, &info);
+    system_set_reset_method(info.reset_method);
 
     boot_init_memory(&info);
     boot_init_platform_services(&info);

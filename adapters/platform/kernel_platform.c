@@ -152,6 +152,10 @@ int64_t platform_system_reset(uint32_t reset_method) {
     return psci_system_reset((PsciConduit)reset_method);
 }
 
+int64_t platform_system_off(uint32_t reset_method) {
+    return psci_system_off((PsciConduit)reset_method);
+}
+
 int kernel_boot_memory(const DeviceInfo* info, BootMemoryMap* map) {
     if (!info || !info->valid || g_boot_dtb_va == 0 || !map) return -1;
     if (g_boot_dtb.gicd_base != g_platform.gicd
