@@ -239,3 +239,40 @@ void neva_arch_syscall_ret12(uint64_t nr, uint64_t a0, uint64_t a1,
         out->r[11] = x11;
     }
 }
+
+void neva_arch_syscall_ret13(uint64_t nr, uint64_t a0, uint64_t a1,
+                             NevaArchSyscallRet13* out) {
+    register uint64_t x0 __asm__("x0") = a0;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = 0;
+    register uint64_t x3 __asm__("x3") = 0;
+    register uint64_t x4 __asm__("x4") = 0;
+    register uint64_t x5 __asm__("x5") = 0;
+    register uint64_t x6 __asm__("x6") = 0;
+    register uint64_t x7 __asm__("x7") = 0;
+    register uint64_t x8 __asm__("x8") = nr;
+    register uint64_t x9 __asm__("x9") = 0;
+    register uint64_t x10 __asm__("x10") = 0;
+    register uint64_t x11 __asm__("x11") = 0;
+    register uint64_t x12 __asm__("x12") = 0;
+    __asm__ volatile("svc #0"
+        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4),
+          "+r"(x5), "+r"(x6), "+r"(x7), "+r"(x8), "+r"(x9),
+          "+r"(x10), "+r"(x11), "+r"(x12)
+        : : "memory");
+    if (out) {
+        out->r[0] = x0;
+        out->r[1] = x1;
+        out->r[2] = x2;
+        out->r[3] = x3;
+        out->r[4] = x4;
+        out->r[5] = x5;
+        out->r[6] = x6;
+        out->r[7] = x7;
+        out->r[8] = x8;
+        out->r[9] = x9;
+        out->r[10] = x10;
+        out->r[11] = x11;
+        out->r[12] = x12;
+    }
+}

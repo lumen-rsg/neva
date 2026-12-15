@@ -117,8 +117,7 @@ static uint32_t startup_handle(const char* name, uint32_t type) {
 }
 
 static int fail_stage(const char* stage) {
-    neva_print("DRV_VIRTIO_NET: stage=");
-    neva_println(stage);
+    neva_log_kv(NEVA_LOG_ERR, "DRV_VIRTIO_NET: stage=", stage);
     return -1;
 }
 
@@ -597,7 +596,7 @@ void main(void) {
     if (sys_thread_create(&irq_req) > 0) {
         g_dev.irq_thread_started = 1;
     }
-    neva_println("DRV_VIRTIO_NET: ready");
+    neva_log_ok("DRV_VIRTIO_NET: ready");
     if (neva_net_port_run_service(&g_virtio_net_ops, &g_dev, "net0") < 0) {
         sys_exit(1);
     }

@@ -22,7 +22,7 @@ def wait_qualification(session, marker, timeout=120):
     end = time.monotonic() + timeout
     current = bytearray()
     failures = (b'PANIC_RECORD', b'Synchronous Abort', b'USB_EL0_FAILED',
-                b'B2_RECOVERY:', b'BootBundle object verification failed', b'Thread fault',
+                b'BOOT_RECOVERY:', b'BootBundle object verification failed', b'Thread fault',
                 b'initd: default transaction failed')
     while time.monotonic() < end:
         chunk = session.read()

@@ -3,6 +3,7 @@
 //
 
 #include "libc_internal.h"
+#include "console_limits.h"
 
 static uint32_t g_neva_console_event;
 
@@ -43,9 +44,101 @@ void neva_print(const char* s) {
     sys_rpc(neva_console_handle(), CONSOLE_RPC_PRINT, (uint64_t)s, 0);
 }
 
+static const char* neva_log_tag(int level) {
+    if (level == NEVA_LOG_ERR) return "[\033[1;31m ERR! \033[0m]  ::  ";
+    if (level == NEVA_LOG_WARN) return "[\033[1;33m WARN \033[0m]  ::  ";
+    if (level == NEVA_LOG_INFO) return "[\033[1;36m INFO \033[0m]  ::  ";
+    return "[\033[1;32m  OK  \033[0m]  ::  ";
+}
+
+static size_t neva_log_append_str(char* buf, size_t cap, size_t pos,
+                                  const char* s) {
+    if (!s) return pos;
+    for (size_t i = 0; s[i] && pos + 2U < cap; i++) {
+        buf[pos++] = s[i];
+    }
+    return pos;
+}
+
+static size_t neva_log_append_u64(char* buf, size_t cap, size_t pos,
+                                  uint64_t val) {
+    char tmp[24];
+    size_t tpos = 0;
+    if (val == 0) {
+        tmp[tpos++] = '0';
+    } else {
+        while (val > 0 && tpos < sizeof(tmp)) {
+            tmp[tpos++] = (char)('0' + (val % 10U));
+            val /= 10U;
+        }
+    }
+    while (tpos > 0 && pos + 2U < cap) {
+        buf[pos++] = tmp[--tpos];
+    }
+    return pos;
+}
+
 void neva_println(const char* s) {
+    if (!s) s = "";
+    size_t len = strlen(s);
+    char buf[CONSOLE_RPC_TEXT_MAX];
+    if (len < sizeof(buf) - 1U) {
+        memcpy(buf, s, len);
+        buf[len] = '\n';
+        buf[len + 1U] = '\0';
+        neva_print(buf);
+        return;
+    }
     neva_print(s);
     neva_putc('\n');
+}
+
+void neva_log_emit(int level, const char* msg) {
+    char buf[384];
+    size_t pos = 0;
+    pos = neva_log_append_str(buf, sizeof(buf), pos, neva_log_tag(level));
+    pos = neva_log_append_str(buf, sizeof(buf), pos, msg);
+    buf[pos++] = '\n';
+    buf[pos] = '\0';
+    neva_print(buf);
+}
+
+void neva_log_kv(int level, const char* key, const char* val) {
+    char buf[384];
+    size_t pos = 0;
+    pos = neva_log_append_str(buf, sizeof(buf), pos, neva_log_tag(level));
+    pos = neva_log_append_str(buf, sizeof(buf), pos, key);
+    pos = neva_log_append_str(buf, sizeof(buf), pos, val);
+    buf[pos++] = '\n';
+    buf[pos] = '\0';
+    neva_print(buf);
+}
+
+void neva_log_u64(int level, const char* prefix, uint64_t val) {
+    char buf[384];
+    size_t pos = 0;
+    pos = neva_log_append_str(buf, sizeof(buf), pos, neva_log_tag(level));
+    pos = neva_log_append_str(buf, sizeof(buf), pos, prefix);
+    pos = neva_log_append_u64(buf, sizeof(buf), pos, val);
+    buf[pos++] = '\n';
+    buf[pos] = '\0';
+    neva_print(buf);
+}
+
+void neva_log_ok(const char* msg) {
+    neva_log_emit(NEVA_LOG_OK, msg);
+}
+
+void neva_log_warn(const char* msg) {
+    neva_log_emit(NEVA_LOG_WARN, msg);
+}
+
+void neva_log_err(const char* msg) {
+    neva_log_emit(NEVA_LOG_ERR, msg);
+}
+
+void neva_log_info(const char* msg) {
+    neva_log_emit(NEVA_LOG_INFO, msg);
 }
 
 void neva_putc(char c) {

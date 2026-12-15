@@ -68,10 +68,10 @@ def main() -> int:
             injected_input = False
             deadline = time.monotonic() + 90
             required = [
-                b"B7_KERNEL_DEVICE_CUTOVER: delegated resources PASS",
+                b"KERNEL_DEVICE_CUTOVER: delegated resources PASS",
                 b"B7_EL0_NET_DRIVER: ready PASS",
-                b"B7_NET_RING_CORRUPTION: fail-closed PASS",
-                b"B7_NET_PACKET_RING: bounded shared transport PASS",
+                b"NET_RING_CORRUPTION: fail-closed PASS",
+                b"NET_PACKET_RING: bounded shared transport PASS",
                 b"B7_EL0_GPU_INPUT: delegated resources PASS",
                 b"B7_DRIVER_RESTART: reset/ring/consumer PASS",
                 b"B7_NETWORK_WORKLOAD_TICKS:",

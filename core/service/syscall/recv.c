@@ -198,6 +198,8 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
     frame->x[9] = delivered.interface_id;
     frame->x[10] = delivered.object_id;
     frame->x[11] = delivered.remote_object_type;
+    frame->x[12] = ((uint64_t)delivered.caller_euid << 16)
+        | (uint64_t)delivered.caller_egid;
     object_release(object);
     return 0;
 }

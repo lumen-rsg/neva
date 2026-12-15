@@ -38,6 +38,10 @@ typedef struct {
     uint64_t r[12];
 } NevaArchSyscallRet12;
 
+typedef struct {
+    uint64_t r[13];
+} NevaArchSyscallRet13;
+
 uint64_t neva_arch_syscall0(uint64_t nr);
 uint64_t neva_arch_syscall1(uint64_t nr, uint64_t a0);
 uint64_t neva_arch_syscall2(uint64_t nr, uint64_t a0, uint64_t a1);
@@ -74,3 +78,5 @@ void neva_arch_syscall_ret5(uint64_t nr, uint64_t a0, uint64_t a1,
 void neva_arch_syscall_ret6(uint64_t nr, NevaArchSyscallRet6* out);
 void neva_arch_syscall_ret12(uint64_t nr, uint64_t a0, uint64_t a1,
                              NevaArchSyscallRet12* out);
+void neva_arch_syscall_ret13(uint64_t nr, uint64_t a0, uint64_t a1,
+                             NevaArchSyscallRet13* out);

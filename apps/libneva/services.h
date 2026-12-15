@@ -95,13 +95,15 @@ typedef struct {
     uint32_t handle;
     uint32_t second_handle;
     uint32_t caller_pid;
+    uint16_t caller_euid;
+    uint16_t caller_egid;
     uint32_t object_type;
     uint64_t interface_id;
     uint64_t object_id;
 } NevaServiceInvocation;
 
 static inline NevaServiceInvocation sys_service_decode_invocation(
-    const NevaArchSyscallRet12* ret) {
+    const NevaArchSyscallRet13* ret) {
     return (NevaServiceInvocation){
         .status = (NevaStatus)(int64_t)ret->r[0],
         .invocation = ret->r[1],
@@ -112,6 +114,8 @@ static inline NevaServiceInvocation sys_service_decode_invocation(
         .handle = (uint32_t)ret->r[6],
         .second_handle = (uint32_t)ret->r[8],
         .caller_pid = (uint32_t)ret->r[7],
+        .caller_euid = (uint16_t)(ret->r[12] >> 16),
+        .caller_egid = (uint16_t)(ret->r[12] & 0xFFFFU),
         .object_type = (uint32_t)ret->r[11],
         .interface_id = ret->r[9],
         .object_id = ret->r[10],
@@ -121,8 +125,8 @@ static inline NevaServiceInvocation sys_service_decode_invocation(
 static inline NevaServiceInvocation sys_service_recv(uint32_t binding,
                                                        uint64_t deadline) {
     for (;;) {
-        NevaArchSyscallRet12 ret;
-        neva_arch_syscall_ret12(SYS_SERVICE_RECV, binding, deadline, &ret);
+        NevaArchSyscallRet13 ret;
+        neva_arch_syscall_ret13(SYS_SERVICE_RECV, binding, deadline, &ret);
         if ((NevaStatus)(int64_t)ret.r[0] == NEVA_STATUS_OK && ret.r[1] == 0) {
             continue;
         }
@@ -132,8 +136,8 @@ static inline NevaServiceInvocation sys_service_recv(uint32_t binding,
 
 static inline NevaServiceInvocation sys_service_recv_or_wake(
     uint32_t binding, uint64_t deadline) {
-    NevaArchSyscallRet12 ret;
-    neva_arch_syscall_ret12(SYS_SERVICE_RECV, binding, deadline, &ret);
+    NevaArchSyscallRet13 ret;
+    neva_arch_syscall_ret13(SYS_SERVICE_RECV, binding, deadline, &ret);
     if ((NevaStatus)(int64_t)ret.r[0] == NEVA_STATUS_OK && ret.r[1] == 0) {
         return (NevaServiceInvocation){ .status = NEVA_STATUS_WOULD_BLOCK };
     }

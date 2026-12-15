@@ -284,39 +284,39 @@ typedef enum {
 } WaitKind;
 
 _Static_assert(SYS_MMAP == 42 && SYS_HANDLE_SET_FLAGS == 49,
-               "Item C syscall allocation changed");
+               "memory mapping syscall allocation changed");
 _Static_assert(SYS_SERVICE_CALL == 50 && SYS_SERVICE_WAIT == 54,
-               "Item B syscall allocation changed");
-_Static_assert(SYS_HANDLE_DUP == 55, "Item B3 syscall allocation changed");
+               "service IPC syscall allocation changed");
+_Static_assert(SYS_HANDLE_DUP == 55, "handle duplication syscall allocation changed");
 _Static_assert(SYS_SERVICE_CALL_PAIR == 56 && SYS_SERVICE_ASYNC_PAIR == 57,
-               "Item B4 paired-transfer syscall allocation changed");
+               "paired-transfer syscall allocation changed");
 _Static_assert(SYS_VMO_CREATE_ANONYMOUS == 58
                && SYS_PAGER_MARK_CLEAN == 65,
-               "Item C6 syscall allocation changed");
+               "VMO and pager syscall allocation changed");
 _Static_assert(NEVA_STATUS_FAULT == -18 && NEVA_STATUS_LIMIT_REACHED == -22,
                "NevaStatus allocation changed");
 _Static_assert(HANDLE_FLAGS_MASK == 1U, "handle flags allocation changed");
 _Static_assert(HANDLE_RIGHT_ALL == 15U,
                "legacy basic-rights inheritance changed");
 _Static_assert(HANDLE_RIGHT_KNOWN_MASK == 0x7FFFFU,
-               "Item B rights allocation changed");
+               "capability rights allocation changed");
 _Static_assert(NEVA_OBJECT_TYPE_EVENT == 15U, "event object type changed");
 _Static_assert(NEVA_OBJECT_TYPE_PROCESS == 16U
                && NEVA_OBJECT_TYPE_BOOT_BUNDLE == 22U,
-               "Item B object type allocation changed");
+               "process and boot bundle object type allocation changed");
 _Static_assert(NEVA_OBJECT_TYPE_DEVICE_CATALOG == 23U
                && NEVA_OBJECT_TYPE_DMA_BUFFER == 28U,
-               "Item B device object type allocation changed");
+               "device object type allocation changed");
 _Static_assert(NEVA_OBJECT_TYPE_NAMESPACE_VIEW == 29U
                && NEVA_OBJECT_TYPE_PAGER_FILE == 34U,
-               "Item B filesystem object type allocation changed");
+               "filesystem object type allocation changed");
 _Static_assert(NEVA_OBJECT_TYPE_VM_OBJECT == 35U
                && NEVA_OBJECT_TYPE_FRAME_GRANT == 37U,
-               "Item C6 object type allocation changed");
+               "VM object type allocation changed");
 _Static_assert(NEVA_OBJECT_TYPE_JOB_CONTROL == 38U
                && NEVA_OBJECT_TYPE_PROCESS_GROUP == 39U,
-               "Item C7 object type allocation changed");
+               "job-control object type allocation changed");
 _Static_assert(NEVA_OBJECT_TYPE_TTY_CONTROLLER == 40U
                && NEVA_OBJECT_TYPE_PTY_MASTER == 41U
                && NEVA_OBJECT_TYPE_PTY_SLAVE == 42U,
-               "Item C8 object type allocation changed");
+               "terminal object type allocation changed");

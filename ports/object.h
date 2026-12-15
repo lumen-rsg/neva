@@ -59,23 +59,23 @@ _Static_assert(NEVA_OBJECT_CREDENTIAL_AUTHORITY == 14,
                "existing object type allocation changed");
 _Static_assert(NEVA_OBJECT_EVENT == 15, "event object type allocation changed");
 _Static_assert(NEVA_OBJECT_PROCESS == 16 && NEVA_OBJECT_BOOT_BUNDLE == 22,
-               "Item B object type allocation changed");
+               "process and boot bundle object type allocation changed");
 _Static_assert(NEVA_OBJECT_DEVICE_CATALOG == 23
                && NEVA_OBJECT_DMA_BUFFER == 28,
-               "Item B device object type allocation changed");
+               "device object type allocation changed");
 _Static_assert(NEVA_OBJECT_NAMESPACE_VIEW == 29
                && NEVA_OBJECT_PAGER_FILE == 34,
-               "Item B filesystem object type allocation changed");
+               "filesystem object type allocation changed");
 _Static_assert(NEVA_OBJECT_VM_OBJECT == 35
                && NEVA_OBJECT_FRAME_GRANT == 37,
-               "Item C6 object type allocation changed");
+               "VM object type allocation changed");
 _Static_assert(NEVA_OBJECT_JOB_CONTROL == 38
                && NEVA_OBJECT_PROCESS_GROUP == 39,
-               "Item C7 object type allocation changed");
+               "job-control object type allocation changed");
 _Static_assert(NEVA_OBJECT_TTY_CONTROLLER == 40
                && NEVA_OBJECT_PTY_MASTER == 41
                && NEVA_OBJECT_PTY_SLAVE == 42,
-               "Item C8 object type allocation changed");
+               "terminal object type allocation changed");
 
 // 1. The universal Neva RPC Message
 typedef struct {

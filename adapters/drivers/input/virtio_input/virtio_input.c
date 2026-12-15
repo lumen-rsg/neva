@@ -137,8 +137,7 @@ static uint32_t startup_handle(const char* name, uint32_t type) {
 }
 
 static int fail_stage(const char* stage) {
-    neva_print("DRV_VIRTIO_INPUT: stage=");
-    neva_println(stage);
+    neva_log_kv(NEVA_LOG_ERR, "DRV_VIRTIO_INPUT: stage=", stage);
     return -1;
 }
 
@@ -597,7 +596,7 @@ void main(void) {
     uint32_t binding = bind_port_with_event(g_input.wake_event);
     if (!binding) binding = neva_activation_bind();
     if (!binding || !notify_ready()) sys_exit(1);
-    neva_println("DRV_VIRTIO_INPUT: ready");
+    neva_log_ok("DRV_VIRTIO_INPUT: ready");
 
     while (1) {
         drain_input_events(&g_input);

@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Item C7 process and job-control ABI. Published values are append-only within
+// Process and job-control ABI. Published values are append-only within
 // version 1.
 
 #define NEVA_JOB_CONTROL_ABI_VERSION 1U
@@ -22,7 +22,7 @@
 #define NEVA_PROCESS_GROUP_MAX_MEMBERS 40U
 #define NEVA_PROCESS_REPORT_MAX 8U
 
-// Appended job-control signal values implemented by C7.
+// Appended job-control signal values.
 #define NEVA_SIGNAL_CHLD 18U
 #define NEVA_SIGNAL_CONT 19U
 #define NEVA_SIGNAL_STOP 20U
@@ -187,20 +187,20 @@ typedef struct {
 } NevaJobControlEnumerateV1;
 
 _Static_assert(sizeof(NevaProcessJobInfoV1) == 64U,
-               "C7 Process job-info ABI changed");
+               "Process job-info ABI changed");
 _Static_assert(offsetof(NevaProcessJobInfoV1, state_sequence) == 24U,
-               "C7 Process sequence offset changed");
+               "Process sequence offset changed");
 _Static_assert(sizeof(NevaJobControlInfoV1) == 64U,
-               "C7 JobControl info ABI changed");
+               "JobControl info ABI changed");
 _Static_assert(sizeof(NevaProcessGroupInfoV1) == 64U,
-               "C7 ProcessGroup info ABI changed");
+               "ProcessGroup info ABI changed");
 _Static_assert(sizeof(NevaProcessGroupCreateV1) == 40U,
-               "C7 group-create ABI changed");
+               "group-create ABI changed");
 _Static_assert(sizeof(NevaProcessGroupMemberV1) == 48U,
-               "C7 group-member ABI changed");
+               "group-member ABI changed");
 _Static_assert(sizeof(NevaJobControlCreateV1) == 32U,
-               "C7 JobControl create ABI changed");
+               "JobControl create ABI changed");
 _Static_assert(sizeof(NevaJobControlEnumerateEntryV1) == 32U,
-               "C7 enumeration-entry ABI changed");
+               "enumeration-entry ABI changed");
 _Static_assert(sizeof(NevaJobControlEnumerateV1) == 48U,
-               "C7 enumeration ABI changed");
+               "enumeration ABI changed");

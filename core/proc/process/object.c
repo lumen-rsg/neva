@@ -223,7 +223,7 @@ void service_process_resources_released(NevaThread* thread) {
     object_release(&process->base);
     if (bootstrap_init_died) {
         g_bootstrap_init_process = NULL;
-        LOG_ERROR0("B2_INIT_DEATH_RECOVERY: ENTER\n");
+        LOG_ERROR0("INIT_DEATH_RECOVERY: ENTER\n");
         if (g_init_recovery_handler) g_init_recovery_handler();
     }
 }

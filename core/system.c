@@ -128,7 +128,7 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
         return 4;
     }
     if (msg->method == SYSTEM_RPC_INPUT_STATS) {
-        // B7 moved normal-runtime input accounting into the EL0 compositor
+        // Normal-runtime input accounting lives in the EL0 compositor
         // driver. Retain the legacy pointer-free shape without reaching into a
         // kernel input implementation that is no longer in the boot image.
         InputDiagnostics diagnostics = { 0 };

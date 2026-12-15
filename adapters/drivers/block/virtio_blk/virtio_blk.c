@@ -117,9 +117,43 @@ static uint32_t startup_handle(const char* name, uint32_t type) {
 }
 
 static int fail_stage(const char* stage) {
-    neva_print("DRV_VIRTIO_BLK: stage=");
-    neva_println(stage);
+    neva_log_kv(NEVA_LOG_ERR, "DRV_VIRTIO_BLK: stage=", stage);
     return -1;
+}
+
+static size_t blk_append_str(char* buf, size_t cap, size_t pos, const char* s) {
+    for (size_t i = 0; s[i] && pos + 1U < cap; i++) buf[pos++] = s[i];
+    return pos;
+}
+
+static size_t blk_append_i64(char* buf, size_t cap, size_t pos, int64_t val) {
+    if (val < 0 && pos + 1U < cap) {
+        buf[pos++] = '-';
+        uint64_t mag = (uint64_t)(-(val + 1)) + 1U;
+        char num[24];
+        int_to_str_buf(mag, num, (int)sizeof(num));
+        return blk_append_str(buf, cap, pos, num);
+    }
+    char num[24];
+    int_to_str_buf((uint64_t)val, num, (int)sizeof(num));
+    return blk_append_str(buf, cap, pos, num);
+}
+
+static void log_blk_err_sector(const char* label, int64_t code,
+                               const char* obs_key, int64_t obs_val,
+                               uint64_t sector) {
+    char msg[128];
+    size_t pos = 0;
+    pos = blk_append_str(msg, sizeof(msg), pos, label);
+    pos = blk_append_i64(msg, sizeof(msg), pos, code);
+    if (obs_key) {
+        pos = blk_append_str(msg, sizeof(msg), pos, obs_key);
+        pos = blk_append_i64(msg, sizeof(msg), pos, obs_val);
+    }
+    pos = blk_append_str(msg, sizeof(msg), pos, " sector=");
+    pos = blk_append_i64(msg, sizeof(msg), pos, (int64_t)sector);
+    msg[pos] = '\0';
+    neva_log_err(msg);
 }
 
 static uint32_t reg_read(const VirtioBlkDevice* dev, uint32_t offset) {
@@ -427,13 +461,9 @@ static int complete_blk_irq(VirtioBlkDevice* dev, uint64_t sector) {
         dev->irq_handle, IRQ_RPC_COMPLETE,
         (uint64_t)(uintptr_t)&complete, sizeof(complete));
     if (complete_status != NEVA_STATUS_OK) {
-        neva_print("DRV_VIRTIO_BLK: complete fail=");
-        neva_print_int((int64_t)complete_status);
-        neva_print(" obs=");
-        neva_print_int((int64_t)dev->irq_observed_count);
-        neva_print(" sector=");
-        neva_print_int((int64_t)sector);
-        neva_putc('\n');
+        log_blk_err_sector("DRV_VIRTIO_BLK: complete fail=",
+                           (int64_t)complete_status, " obs=",
+                           (int64_t)dev->irq_observed_count, sector);
         return -1;
     }
     return 0;
@@ -502,11 +532,8 @@ static int submit_io(VirtioBlkDevice* dev, uint32_t type, uint64_t sector,
             NevaStatus wait = sys_event_wait(
                 dev->irq_event, now_ns + 5000000000ULL, 0);
             if (wait != NEVA_STATUS_OK) {
-                neva_print("DRV_VIRTIO_BLK: wait fail=");
-                neva_print_int((int64_t)wait);
-                neva_print(" sector=");
-                neva_print_int((int64_t)sector);
-                neva_putc('\n');
+                log_blk_err_sector("DRV_VIRTIO_BLK: wait fail=",
+                                   (int64_t)wait, NULL, 0, sector);
                 return -1;
             }
             neva_memory_barrier();
@@ -522,9 +549,7 @@ static int submit_io(VirtioBlkDevice* dev, uint32_t type, uint64_t sector,
             sys_yield();
         }
     }
-    neva_print("DRV_VIRTIO_BLK: timeout sector=");
-    neva_print_int((int64_t)sector);
-    neva_putc('\n');
+    neva_log_u64(NEVA_LOG_ERR, "DRV_VIRTIO_BLK: timeout sector=", sector);
     return -1;
 
 completed:
@@ -539,11 +564,8 @@ completed:
                     dev->irq_event, now_ns + 5000000000ULL, 0);
             }
             if (wait != NEVA_STATUS_OK) {
-                neva_print("DRV_VIRTIO_BLK: wait fail=");
-                neva_print_int((int64_t)wait);
-                neva_print(" sector=");
-                neva_print_int((int64_t)sector);
-                neva_putc('\n');
+                log_blk_err_sector("DRV_VIRTIO_BLK: wait fail=",
+                                   (int64_t)wait, NULL, 0, sector);
                 return -1;
             }
         }
@@ -556,11 +578,8 @@ completed:
         }
     }
     if (*completion != VIRTIO_BLK_S_OK) {
-        neva_print("DRV_VIRTIO_BLK: status fail=");
-        neva_print_int((int64_t)*completion);
-        neva_print(" sector=");
-        neva_print_int((int64_t)sector);
-        neva_putc('\n');
+        log_blk_err_sector("DRV_VIRTIO_BLK: status fail=",
+                           (int64_t)*completion, NULL, 0, sector);
         return -1;
     }
     if (type == VIRTIO_BLK_T_IN) {
@@ -643,7 +662,7 @@ void main(void) {
     if (open_device_resources(&g_dev) < 0) {
         sys_exit(1);
     }
-    neva_println("DRV_VIRTIO_BLK: ready");
+    neva_log_ok("DRV_VIRTIO_BLK: ready");
     if (neva_block_port_run_service(&g_virtio_blk_ops, &g_dev, "blk0") < 0) {
         sys_exit(1);
     }

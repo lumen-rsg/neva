@@ -22,7 +22,7 @@ def main() -> int:
     parser.add_argument("--disk", required=True, type=Path)
     parser.add_argument("--ext4", required=True, type=Path)
     parser.add_argument("--nevfs", required=True, type=Path)
-    parser.add_argument("--marker", default="B2_CORRUPTION_RECOVERY: PASS")
+    parser.add_argument("--marker", default="CORRUPTION_RECOVERY: PASS")
     parser.add_argument("--interactive", action="store_true")
     parser.add_argument("--smp", type=int, choices=(1, 4, 8), default=1)
     args = parser.parse_args()

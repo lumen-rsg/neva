@@ -1,4 +1,5 @@
 #include "kmsg.h"
+#include "debug.h"
 #include "arch_cpu.h"
 #include "spinlock.h"
 #include "console.h"
@@ -155,10 +156,21 @@ void kmsg_init(void) {
 }
 
 void kmsg_write(int level, const char* msg) {
-    (void)level;  // Level tag is already embedded in the message by LOG macros
     if (!g_kmsg.initialized) {
-        // Before init — output to console only if available
-        if (g_console) console_print(g_console, msg);
+        // Before init — output to console only if available.
+        if (g_console) {
+            char early[KMSG_RECORD_MAX];
+            size_t len = 0;
+            const char* tag = kmsg_level_tag(level);
+            for (size_t i = 0; tag[i] && len + 1 < sizeof(early); i++) {
+                early[len++] = tag[i];
+            }
+            for (size_t i = 0; msg[i] && len + 1 < sizeof(early); i++) {
+                early[len++] = msg[i];
+            }
+            early[len] = '\0';
+            console_print(g_console, early);
+        }
         return;
     }
 
@@ -194,8 +206,20 @@ void kmsg_write(int level, const char* msg) {
     // stored in both rings identical to the single sequence sent to a console.
     char record[KMSG_RECORD_MAX];
     size_t record_len = 0;
+    const char* tag = kmsg_level_tag(level);
+    for (size_t i = 0; tag[i] && record_len + 1 < sizeof(record); i++) {
+        record[record_len++] = tag[i];
+    }
+    static const char dim_on[] = "\033[2m";
+    for (size_t i = 0; dim_on[i] && record_len + 1 < sizeof(record); i++) {
+        record[record_len++] = dim_on[i];
+    }
     for (int i = 0; i < ppos && record_len + 1 < sizeof(record); i++) {
         record[record_len++] = prefix[i];
+    }
+    static const char dim_off[] = "\033[0m";
+    for (size_t i = 0; dim_off[i] && record_len + 1 < sizeof(record); i++) {
+        record[record_len++] = dim_off[i];
     }
     size_t msg_len = 0;
     while (msg[msg_len] && record_len + msg_len + 1 < sizeof(record)) msg_len++;

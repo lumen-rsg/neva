@@ -24,6 +24,19 @@ void* memmove(void* dest, const void* src, size_t n);
 void neva_print(const char* s);
 void neva_println(const char* s);
 void neva_putc(char c);
+
+#define NEVA_LOG_OK   0
+#define NEVA_LOG_WARN 1
+#define NEVA_LOG_ERR  2
+#define NEVA_LOG_INFO 3
+
+void neva_log_emit(int level, const char* msg);
+void neva_log_kv(int level, const char* key, const char* val);
+void neva_log_u64(int level, const char* prefix, uint64_t val);
+void neva_log_ok(const char* msg);
+void neva_log_warn(const char* msg);
+void neva_log_err(const char* msg);
+void neva_log_info(const char* msg);
 char neva_getc(void);
 int neva_readline(char* buf, int max);
 uint32_t neva_tty_handle(void);

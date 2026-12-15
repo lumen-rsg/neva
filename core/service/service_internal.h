@@ -59,6 +59,8 @@ typedef struct {
     uint8_t pager_delivery;
     uint8_t durable_transfer_mask;
     uint32_t caller_pid;
+    uint16_t caller_euid;
+    uint16_t caller_egid;
     uint32_t binding_generation;
     uint32_t method;
     uint32_t remote_object_type;

@@ -165,6 +165,8 @@ int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
             .asynchronous = (uint8_t)asynchronous,
             .async_slot = async_slot,
             .caller_pid = caller->id,
+            .caller_euid = caller->euid,
+            .caller_egid = caller->egid,
             .method = (uint32_t)frame->x[1],
             .remote_object_type = remote->base.type,
             .invocation_id = ((uint64_t)port->generation << 32)

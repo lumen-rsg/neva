@@ -70,14 +70,14 @@ static void boot_init_early_core(void) {
     handle_register(&g_console->base); // Handle 1
     handle_register(system_init());    // Handle 2
 
-    LOG_INFO0("booting neva microkernel...\n");
+    LOG_NOTICE0("booting neva microkernel...\n");
     LOG_INFO0("free-list allocator ready..\n");
 }
 
 static void boot_discover_hardware(uintptr_t boot_arg, DeviceInfo* info) {
     (void)platform_boot_discover(boot_arg, info);
     boot_configure_cpu_topology(info);
-    LOG_INFO_U("smp: cpu count=", g_cpu_count);
+    LOG_NOTICE_U("smp: cpu count=", g_cpu_count);
 }
 
 static void boot_init_memory(const DeviceInfo* info) {

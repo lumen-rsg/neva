@@ -1,5 +1,6 @@
 #include "dtb.h"
 #include "early_console.h"
+#include "debug.h"
 #include "boot_mmu.h"
 #include "boot_irq.h"
 #include "thread.h"
@@ -60,7 +61,7 @@ static void print_hex(const char* label, uint64_t value) {
 }
 
 void kmsg_write(int level, const char* message) {
-    (void)level;
+    print(kmsg_level_tag(level));
     print(message);
 }
 

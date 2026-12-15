@@ -250,7 +250,7 @@ NevaStatus vm_brk_adjust(uintptr_t current, uintptr_t floor, uintptr_t limit,
                          int64_t increment, uintptr_t* adjusted);
 VmLayoutClass vm_layout_classify(uintptr_t start, uintptr_t end);
 
-// Validates the frozen mmap ABI and returns its page-rounded length. C1
+// Validates the frozen mmap ABI and returns its page-rounded length. It
 // currently accepts anonymous private mappings; syntactically valid shared or
 // object-backed mappings remain explicitly unsupported.
 NevaStatus vm_mmap_validate(size_t length, VmProt prot, uint32_t map_flags,

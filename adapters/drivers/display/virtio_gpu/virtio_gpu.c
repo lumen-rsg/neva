@@ -219,8 +219,7 @@ static uint32_t startup_handle(const char* name, uint32_t type) {
 }
 
 static int fail_stage(const char* stage) {
-    neva_print("DRV_VIRTIO_GPU: stage=");
-    neva_println(stage);
+    neva_log_kv(NEVA_LOG_ERR, "DRV_VIRTIO_GPU: stage=", stage);
     return -1;
 }
 
@@ -934,7 +933,7 @@ void main(void) {
     }
     uint32_t binding = neva_activation_bind();
     if (!binding || !notify_ready()) sys_exit(1);
-    neva_println("DRV_VIRTIO_GPU: ready");
+    neva_log_ok("DRV_VIRTIO_GPU: ready");
 
     while (1) {
         NevaServiceInvocation call = sys_service_recv(

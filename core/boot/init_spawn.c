@@ -275,16 +275,16 @@ static uint64_t task_spawn_boot_artifact(const char* artifact_name,
 static void task_spawn_boot_rescue(void) {
     if (task_spawn_boot_artifact("rescue", BOOT_ROLE_RECOVERY, NULL)
         == (uint64_t)-1) {
-        LOG_ERROR0("B2_RESCUE_MODE: launch failed\n");
+        LOG_ERROR0("RESCUE_MODE: launch failed\n");
     }
 }
 #endif
 
 void boot_launch_initial_service(const DeviceInfo* info) {
     (void)info;
-    LOG_INFO0("B5_KERNEL_STORAGE_CUTOVER: userspace providers own disks PASS\n");
-    LOG_INFO0("B7_KERNEL_DEVICE_CUTOVER: delegated resources PASS\n");
-    LOG_INFO0("B9_KERNEL_BOUNDARY: retired kernel services absent PASS\n");
+    LOG_INFO0("KERNEL_STORAGE_CUTOVER: userspace providers own disks PASS\n");
+    LOG_INFO0("KERNEL_DEVICE_CUTOVER: delegated resources PASS\n");
+    LOG_INFO0("KERNEL_BOUNDARY: retired kernel services absent PASS\n");
 
     service_runtime_init();
 #if NEVA_USB_SERVICE
@@ -294,14 +294,14 @@ void boot_launch_initial_service(const DeviceInfo* info) {
 #endif
 #ifdef NEVA_B2_RECOVERY_TEST
     if (boot_bundle_corruption_self_test() == 0) {
-        LOG_INFO0("B2_CORRUPTION_RECOVERY: PASS\n");
+        LOG_INFO0("CORRUPTION_RECOVERY: PASS\n");
     } else {
-        LOG_ERROR0("B2_CORRUPTION_RECOVERY: FAIL\n");
+        LOG_ERROR0("CORRUPTION_RECOVERY: FAIL\n");
     }
 #else
     g_boot_bundle = boot_bundle_init_embedded();
     if (!g_boot_bundle) {
-        LOG_ERROR0("B2_RECOVERY: bundle validation failed; bootstrap denied\n");
+        LOG_ERROR0("BOOT_RECOVERY: bundle validation failed; bootstrap denied\n");
     } else {
         const uint8_t* devd_img = NULL;
         size_t devd_size = 0;
@@ -328,15 +328,15 @@ void boot_launch_initial_service(const DeviceInfo* info) {
             init_ok = 1;
         }
         if (!init_ok) {
-            LOG_ERROR0("B2_RECOVERY: fixed init launch failed; bootstrap denied\n");
+            LOG_ERROR0("BOOT_RECOVERY: fixed init launch failed; bootstrap denied\n");
         } else {
             // The USB qualification monitor is the sole UART reader in its
             // storage-free profile, including after initd failure.
             if (!NEVA_USB_SERVICE) {
                 service_runtime_set_init_recovery(task_spawn_boot_rescue);
             }
-            LOG_INFO0("B2_BOOT_BUNDLE: VERIFIED\n");
-            LOG_INFO0("B2_KERNEL_CUTOVER: initd-only PASS\n");
+            LOG_INFO0("BOOT_BUNDLE: VERIFIED\n");
+            LOG_INFO0("KERNEL_CUTOVER: initd-only PASS\n");
         }
     }
 #endif

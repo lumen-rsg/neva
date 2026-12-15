@@ -4,7 +4,7 @@
 
 #include <stdint.h>
 
-// B7 bulk device-service ABI. Control messages stay register-sized while
+// Bulk device-service ABI. Control messages stay register-sized while
 // packet data lives in a persistent shared region with bounded producer and
 // consumer counters. The driver validates every counter and descriptor before
 // touching device-owned DMA memory.

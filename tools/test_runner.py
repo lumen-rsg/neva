@@ -183,14 +183,14 @@ TESTS = [
 
     # C6a: typed anonymous VmObject creation/query, fail-closed object mmap,
     # validation, and last-handle destruction from the production EL0 shell.
-    ('vmo-test', [b'C6_VMO_TEST: PASS'], 'pager_vmo_object'),
+    ('vmo-test', [b'VMO_TEST: PASS'], 'pager_vmo_object'),
 
-    ('c7-manager-test', [b'C7_MANAGER_SURFACE: restart-stable calls PASS'],
+    ('c7-manager-test', [b'MANAGER_SURFACE: restart-stable calls PASS'],
      'c7_manager_surface'),
 
     ('c9bench', [
-        b'C9_DIAGNOSTICS: versioned pointer-free counters PASS',
-        b'C9_BASELINE: QEMU-relative VM/event/TTY baseline PASS',
+        b'VM_DIAGNOSTICS: versioned pointer-free counters PASS',
+        b'BENCH_BASELINE: QEMU-relative VM/event/TTY baseline PASS',
     ], 'item_c_observability'),
 
     # C1: transactional split/remap, holes, exact frame release, and
@@ -283,25 +283,25 @@ BOOT_CHECKS = [
     (b'MMU: Enabled', 'Phase 2: MMU enabled'),
     (b'GICv3 initialized', 'Phase 6: GICv3'),
     (b'generic timer initialized', 'Phase 1: timer'),
-    (b'B5_KERNEL_STORAGE_CUTOVER: userspace providers own disks PASS',
-     'B4/B5: kernel storage cutover'),
-    (b'B7_KERNEL_DEVICE_CUTOVER: delegated resources PASS',
-     'B7: normal-runtime devices delegated out of EL1'),
-    (b'B9_KERNEL_BOUNDARY: retired kernel services absent PASS',
-     'B9: production kernel excludes retired service implementations'),
-    (b'B9_COMPATIBILITY_REMOVAL: fixed catalog/no path spawn PASS',
-     'B9: fixed catalog bootstrap and no pathname-spawn boundary'),
-    (b'authd: ready', 'P1.6: authentication service ready'),
-    (b'B2_BOOT_BUNDLE: VERIFIED', 'B2: embedded bundle provenance'),
-    (b'B2_KERNEL_CUTOVER: initd-only PASS', 'B2: initd-only kernel cutover'),
+    (b'KERNEL_STORAGE_CUTOVER: userspace providers own disks PASS',
+     'kernel storage cutover'),
+    (b'KERNEL_DEVICE_CUTOVER: delegated resources PASS',
+     'normal-runtime devices delegated out of EL1'),
+    (b'KERNEL_BOUNDARY: retired kernel services absent PASS',
+     'production kernel excludes retired service implementations'),
+    (b'COMPATIBILITY_REMOVAL: fixed catalog/no path spawn PASS',
+     'fixed catalog bootstrap and no pathname-spawn boundary'),
+    (b'authd: ready', 'authentication service ready'),
+    (b'BOOT_BUNDLE: VERIFIED', 'embedded bundle provenance'),
+    (b'KERNEL_CUTOVER: initd-only PASS', 'initd-only kernel cutover'),
     (b'initd: capability-native service manager starting',
-     'B2: real initd spawn'),
-    (b'B2_BOOT_BUNDLE_OBJECT: PASS', 'B2: BootBundle object methods'),
-    (b'B2_INITD_READY: PASS', 'B2: explicit readiness transaction'),
-    (b'B3_NAMED_READY: PASS', 'B3: supervised EL0 named ready'),
-    (b'B3_ACTIVATION_RESTART: PASS',
-     'B3: queued caller survived service restart'),
-    (b'B3_INITD_READY: PASS', 'B3: named cutover complete'),
+     'real initd spawn'),
+    (b'BOOT_BUNDLE_OBJECT: PASS', 'BootBundle object methods'),
+    (b'INITD_READY: PASS', 'explicit readiness transaction'),
+    (b'NAMED_READY: PASS', 'supervised EL0 named ready'),
+    (b'ACTIVATION_RESTART: PASS',
+     'queued caller survived service restart'),
+    (b'INITD_SERVICES_READY: PASS', 'named cutover complete'),
     (b'B4_EL0_BLOCKD: read/write/flush PASS',
      'B4: EL0 typed-resource block I/O'),
     (b'B4_EL0_IRQ: delivered PASS',
@@ -322,8 +322,8 @@ BOOT_CHECKS = [
      'B4: reset staleness and driver restart'),
     (b'B4_DEVICE_REMOVAL: catalog/resources stale PASS',
      'B4: device removal withdrew catalog and resources'),
-    (b'B5_EL0_PROVIDERS: fat32/ext4/nevfs PASS',
-     'B5: EL0 filesystem providers'),
+    (b'EL0_PROVIDERS: fat32/ext4/nevfs PASS',
+     'EL0 filesystem providers'),
     (b'B5_VFSD: namespace/data PASS',
      'B5: vfsd namespace and direct data path'),
     (b'B5_TRAVERSAL: normalized nested/enumerate PASS',
@@ -334,54 +334,54 @@ BOOT_CHECKS = [
      'B5: synthetic device and process providers'),
     (b'B5_PAGER: executable capability/PagerFile PASS',
      'B5: executable capability and PagerFile entry'),
-    (b'C6_PAGER_TEST: PASS',
-     'C6b: service-bound nontransferable Pager administration'),
+    (b'PAGER_TEST: PASS',
+     'service-bound nontransferable Pager administration'),
     (b'C6_PAGER_VMO: supply/cache/invalidate/truncate/refill/lifecycle PASS',
-     'C6o: truncate invalidation and refill lifecycle'),
-    (b'C6_DIRTY_NOTIFY: generation-qualified PASS',
-     'C6p: EL0 received one generation-qualified dirty notification'),
+     'truncate invalidation and refill lifecycle'),
+    (b'DIRTY_NOTIFY: generation-qualified PASS',
+     'EL0 received one generation-qualified dirty notification'),
     (b'C6_SHARED_DIRTY: first-write generation/dedup PASS',
-     'C6p: shared first-write transition and dirty accounting'),
-    (b'C6_WRITEBACK: durable exact-generation PASS',
-     'C6q: provider durably completed the exact writeback generation'),
+     'shared first-write transition and dirty accounting'),
+    (b'WRITEBACK: durable exact-generation PASS',
+     'provider durably completed the exact writeback generation'),
     (b'C6_ASYNC_WRITEBACK: durable refill/clean PASS',
-     'C6q: async writeback cleaned and refilled persisted bytes'),
-    (b'C6_WRITEBACK_ERROR: exact generation retained PASS',
-     'C6r: failed writeback remained dirty and observable'),
+     'async writeback cleaned and refilled persisted bytes'),
+    (b'WRITEBACK_ERROR: exact generation retained PASS',
+     'failed writeback remained dirty and observable'),
     (b'C6_SYNC_WRITEBACK: deadline/error/durable refill PASS',
-     'C6r: synchronous writeback honored deadline and terminal result'),
+     'synchronous writeback honored deadline and terminal result'),
     (b'C6_BATCH_WRITEBACK: two-page atomic admission/refill PASS',
-     'C6s: multi-page sync admitted and durably refilled the full range'),
+     'multi-page sync admitted and durably refilled the full range'),
     (b'C6_SYNC_INVALIDATE: clean eviction/refault PASS',
-     'C6t: synchronous writeback evicted and refaulted clean ranges'),
+     'synchronous writeback evicted and refaulted clean ranges'),
     (b'C6_ASYNC_BATCH: nonblocking two-page admission/join PASS',
-     'C6u: asynchronous batch returned before durable completion'),
+     'asynchronous batch returned before durable completion'),
     (b'C6_EXEC_FAULT: instruction fetch/resume PASS',
-     'C6w: executed instruction demand fault resumed in EL0'),
-    (b'C6_EL0_CACHE: stable-key quota/FIFO/counters PASS',
-     'C6x: bounded EL0 cache selected and evicted deterministic victims'),
+     'executed instruction demand fault resumed in EL0'),
+    (b'EL0_CACHE: stable-key quota/FIFO/counters PASS',
+     'bounded EL0 cache selected and evicted deterministic victims'),
     (b'B5_MUTATION: create/write/rename/link/unlink PASS',
-     'B5: writable provider mutation transaction'),
+     'writable provider mutation transaction'),
     (b'B5_MUTATION_FAILURE: conflict rollback PASS',
-     'B5: failed mutation preserved the prior namespace'),
-    (b'B5_JOURNAL_RECOVERY: committed replay PASS',
-     'B5: committed journal replay after provider death'),
+     'failed mutation preserved the prior namespace'),
+    (b'JOURNAL_RECOVERY: committed replay PASS',
+     'committed journal replay after provider death'),
     (b'B5_BLOCK_RESTART_RECOVERY: namespace/data PASS',
-     'B5: provider queue recovered after blockd restart'),
-    (b'B5_PROVIDER_RESTART: provider/vfsd/data PASS',
-     'B5: provider and namespace restart recovery'),
+     'provider queue recovered after blockd restart'),
+    (b'PROVIDER_RESTART: provider/vfsd/data PASS',
+     'provider and namespace restart recovery'),
     (b'B6_SYSTEM_RO_NAMESPACE: sealed read/exec PASS',
-     'B6: Root=system-ro limits resolution to its sealed provider view'),
-    (b'B6_AUTH_ACCOUNT_VIEW: read-only isolation PASS',
-     'B6: authd uses only the manifest-derived account filesystem view'),
-    (b'B6_EMPTY_NAMESPACE_RESTART: stable deny PASS',
-     'B6: empty view identity and denial survive vfsd restart'),
-    (b'B6_SYSTEM_RO_NAMESPACE_RESTART: stable read-only PASS',
-     'B6: system read-only identity and ceiling survive vfsd restart'),
-    (b'B6_AUTH_ACCOUNT_VIEW_RESTART: stable isolation PASS',
-     'B6: auth account view survives vfsd restart without widening'),
-    (b'B6_AUTH_ACCOUNT_CONSUMER: remote login path PASS',
-     'B6: auth login consumer reads through the account view after restart'),
+     'Root=system-ro limits resolution to its sealed provider view'),
+    (b'AUTH_ACCOUNT_VIEW: read-only isolation PASS',
+     'authd uses only the manifest-derived account filesystem view'),
+    (b'EMPTY_NAMESPACE_RESTART: stable deny PASS',
+     'empty view identity and denial survive vfsd restart'),
+    (b'SYSTEM_RO_NAMESPACE_RESTART: stable read-only PASS',
+     'system read-only identity and ceiling survive vfsd restart'),
+    (b'AUTH_ACCOUNT_VIEW_RESTART: stable isolation PASS',
+     'auth account view survives vfsd restart without widening'),
+    (b'AUTH_ACCOUNT_CONSUMER: remote login path PASS',
+     'auth login consumer reads through the account view after restart'),
     (b'B6_UNIT_BOUNDARIES: manifest grants/private tmp/ambient deny PASS',
      'B6: manifest grants, private tmp, and ambient lookup denial'),
     (b'C9_PAGER_EXEC: PagerFile VMO to SYS_EXEC PASS',
@@ -390,42 +390,42 @@ BOOT_CHECKS = [
      'FP: arithmetic, signal, fork, and scheduler context'),
     (b'FP_EXEC_TEST: clean replacement state PASS',
      'FP: exec clears the architectural state'),
-    (b'B6_PROVISION_VIEW: remote account grant/no bootstrap VFS PASS',
-     'B6: provisioning uses only its manifest-derived account grant'),
+    (b'PROVISION_VIEW: remote account grant/no bootstrap VFS PASS',
+     'provisioning uses only its manifest-derived account grant'),
     (b'B7_DRIVER_RESTART: reset/ring/consumer PASS',
-     'B7: driver and consumer restart reconstruction'),
-    (b'B8_AUTH_CAPABILITY: autologin proof confined PASS',
-     'B8: authd accepted only the explicit session proof'),
-    (b'B8_FACTORY_SCOPE: non-root/owned-domain limits PASS',
-     'B8: user factory is non-root and domain-owned'),
-    (b'B8_SESSION_READY: uid-scoped manager/catalog PASS',
-     'B8: supervised user manager created the session'),
-    (b'B8_USER_CATALOG: own-only lookup/no manager authority PASS',
-     'B8: child sees only its UID catalog and no manager authority'),
-    (b'B8_SESSION_FILESYSTEM: passwd visible/shadow denied PASS',
-     'B8: user session cannot resolve authentication secrets'),
-    (b'C7_PROCESS_CAPABILITY: generation/sequence query PASS',
-     'C7a: typed Process query exposes stable identity and state sequence'),
-    (b'C7_JOB_CONTROL: group/FIFO/rights/recovery PASS',
-     'C7: capability-backed groups, transitions, wait, and recovery'),
-    (b'C7_LIBSILT_MANAGER: scoped POSIX subset PASS',
-     'C7: libsilt uses the scoped EL0 session manager'),
-    (b'C7_FORK_EXEC: inherited/preserved membership PASS',
-     'C7: fork and exec preserve process-group membership'),
-    (b'C7_MANAGER_RESTART: retained generation/query-only recovery PASS',
-     'C7: replacement manager recovers the retained JobControl generation'),
-    (b'C8_TTYD: EL0 line discipline ready',
-     'C8: supervised EL0 terminal service'),
+     'driver and consumer restart reconstruction'),
+    (b'AUTH_CAPABILITY: autologin proof confined PASS',
+     'authd accepted only the explicit session proof'),
+    (b'FACTORY_SCOPE: non-root/owned-domain limits PASS',
+     'user factory is non-root and domain-owned'),
+    (b'SESSION_READY: uid-scoped manager/catalog PASS',
+     'supervised user manager created the session'),
+    (b'USER_CATALOG: own-only lookup/no manager authority PASS',
+     'child sees only its UID catalog and no manager authority'),
+    (b'SESSION_FILESYSTEM: passwd visible/shadow denied PASS',
+     'user session cannot resolve authentication secrets'),
+    (b'PROCESS_CAPABILITY: generation/sequence query PASS',
+     'typed Process query exposes stable identity and state sequence'),
+    (b'JOB_CONTROL: group/FIFO/rights/recovery PASS',
+     'capability-backed groups, transitions, wait, and recovery'),
+    (b'LIBSILT_MANAGER: scoped POSIX subset PASS',
+     'libsilt uses the scoped EL0 session manager'),
+    (b'FORK_EXEC: inherited/preserved membership PASS',
+     'fork and exec preserve process-group membership'),
+    (b'MANAGER_RESTART: retained generation/query-only recovery PASS',
+     'replacement manager recovers the retained JobControl generation'),
+    (b'TTYD: EL0 line discipline ready',
+     'supervised EL0 terminal service'),
     (b'C8_TTY_CONTRACT: canonical/raw/EOF/window/backpressure/lease/hangup PASS',
-     'C8: PTY line discipline and lifecycle contract'),
+     'PTY line discipline and lifecycle contract'),
     (b'C8_GUI_TERMINAL: headless PTY PASS',
-     'C8: compositor terminal exercised the PTY data path'),
-    (b'C8_SHELL_JOBS: foreground/background terminal control PASS',
-     'C8: shell owns and restores its foreground process group'),
-    (b'C8_TTY_RESTART: foreground authority restored PASS',
-     'C8: ttyd restart woke the session and restored foreground authority'),
-    (b'C8_TTY_AUTHORITY: rights/type/generation rejection PASS',
-     'C8: terminal foreground authority rejects attenuation and staleness'),
+     'compositor terminal exercised the PTY data path'),
+    (b'SHELL_JOBS: foreground/background terminal control PASS',
+     'shell owns and restores its foreground process group'),
+    (b'TTY_RESTART: foreground authority restored PASS',
+     'ttyd restart woke the session and restored foreground authority'),
+    (b'TTY_AUTHORITY: rights/type/generation rejection PASS',
+     'terminal foreground authority rejects attenuation and staleness'),
 ]
 
 if VM_FAILURE_TEST:
@@ -596,13 +596,13 @@ def run_tests():
     # The shell may publish its prompt while initd is still completing the
     # explicit-readiness boot transaction. Classify boot only after the root
     # target reaches its terminal marker.
-    if not session.read_until(b'B2_INITD_READY: PASS', timeout=BOOT_TIMEOUT):
-        print("BOOT FAILED: B2 initd transaction did not complete")
+    if not session.read_until(b'INITD_READY: PASS', timeout=BOOT_TIMEOUT):
+        print("BOOT FAILED: initd transaction did not complete")
         print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-10000:]}")
         session.kill()
         return 1
-    if not session.read_until(b'B3_INITD_READY: PASS', timeout=BOOT_TIMEOUT):
-        print("BOOT FAILED: B3 named cutover did not complete")
+    if not session.read_until(b'INITD_SERVICES_READY: PASS', timeout=BOOT_TIMEOUT):
+        print("BOOT FAILED: service bootstrap did not complete")
         print(f"Output so far:\n{session.output.decode('utf-8', errors='replace')[-10000:]}")
         session.kill()
         return 1
@@ -680,7 +680,7 @@ def run_tests():
                 decoded = cmd_output.decode('utf-8', errors='replace')
                 for line in decoded.splitlines():
                     if ((line.startswith('ITEM_B_BASELINE:')
-                         or line.startswith('C9_BASELINE:'))
+                         or line.startswith('BENCH_BASELINE:'))
                             and 'PASS' not in line):
                         print(f"         {line}")
             passed += 1
@@ -757,12 +757,12 @@ def run_tests():
     # Clean exit
     print("\n--- Cleanup ---")
     session.send('exit')
-    if not session.read_until(b'B8_SESSION_TEARDOWN: capability/event cleanup PASS',
+    if not session.read_until(b'SESSION_TEARDOWN: capability/event cleanup PASS',
                               timeout=30):
-        print("  [FAIL] B8 session teardown marker missing")
+        print("  [FAIL] session teardown marker missing")
         failed += 1
     else:
-        print("  [PASS] B8 session teardown")
+        print("  [PASS] session teardown")
         passed += 1
     session.kill()
 

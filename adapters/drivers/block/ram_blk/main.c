@@ -30,14 +30,14 @@ static uint32_t open_image_handle(void) {
 void main(void) {
     uint32_t image = open_image_handle();
     if (!image) {
-        neva_println("DRV_RAM_BLK: missing image");
+        neva_log_err("DRV_RAM_BLK: missing image");
         sys_exit(1);
     }
     uint64_t image_size = sys_rpc(image, FILE_RPC_SIZE, 0, 0);
     if (image_size == (uint64_t)-1 || image_size < 512U
         || (image_size % 512U) != 0
         || image_size > NEVA_BOOT_ARTIFACT_MAX_BYTES) {
-        neva_println("DRV_RAM_BLK: invalid image size");
+        neva_log_err("DRV_RAM_BLK: invalid image size");
         sys_exit(1);
     }
     size_t map_bytes = (size_t)((image_size + 4095U) & ~4095ULL);
@@ -46,7 +46,7 @@ void main(void) {
         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_DONTFORK,
         NEVA_INVALID_HANDLE, 0);
     if (!backing || backing == NEVA_MAP_FAILED) {
-        neva_println("DRV_RAM_BLK: mmap failed");
+        neva_log_err("DRV_RAM_BLK: mmap failed");
         sys_exit(1);
     }
 
@@ -59,7 +59,7 @@ void main(void) {
             image, FILE_RPC_READ,
             (uint64_t)(uintptr_t)chunk_buf, chunk);
         if (got == (uint64_t)-1 || got == 0 || got > chunk) {
-            neva_println("DRV_RAM_BLK: image read failed");
+            neva_log_err("DRV_RAM_BLK: image read failed");
             sys_exit(1);
         }
         memcpy(backing + offset, chunk_buf, (size_t)got);
@@ -71,7 +71,7 @@ void main(void) {
     if (neva_ram_blk_init(&ram, backing, (size_t)image_size, 1ULL) < 0) {
         sys_exit(1);
     }
-    neva_println("DRV_RAM_BLK: ready");
+    neva_log_ok("DRV_RAM_BLK: ready");
     if (neva_block_port_run_service(&g_neva_ram_blk_ops, &ram, "blk0") < 0) {
         sys_exit(1);
     }

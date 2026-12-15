@@ -5,9 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Item B block-service protocol carried through RemoteObject capabilities and
-// bounded shared-memory queues. This does not replace the transitional EL1
-// IBlockDevice interface until B4.
+// Capability-based block-service protocol carried through RemoteObject
+// capabilities and bounded shared-memory queues.
 
 #define NEVA_BLOCK_ABI_VERSION 1U
 #define NEVA_BLOCK_VOLUME_INTERFACE_ID 0x4E455641424C4B31ULL // "NEVABLK1"

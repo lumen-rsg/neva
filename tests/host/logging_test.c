@@ -76,8 +76,11 @@ static size_t count_records(const char* data, size_t length, uint32_t expected_c
         char cpu_marker[16];
         int marker_length = snprintf(cpu_marker, sizeof(cpu_marker), " cpu=%u]", expected_cpu);
         if (line_length == 0 || marker_length <= 0
-            || !contains(&data[start], line_length, cpu_marker, (size_t)marker_length)
-            || !contains(&data[start], line_length, "[ INF ] record=", 15)) {
+            || !contains(&data[start], line_length, LOG_TAG_OK,
+                         sizeof(LOG_TAG_OK) - 1U)
+            || !contains(&data[start], line_length, cpu_marker,
+                         (size_t)marker_length)
+            || !contains(&data[start], line_length, "record=", 7)) {
             fail("record was torn, malformed, or attributed to the wrong CPU");
             return count;
         }
@@ -131,6 +134,20 @@ int main(void) {
     if (kmsg_read_cpu(MAX_CPUS, global, sizeof(global), 0) != 0
         || kmsg_total_written_cpu(MAX_CPUS) != 0) {
         fail("invalid per-CPU log selector was accepted");
+    }
+
+    LOG_WARN0("warn-tag-check\n");
+    LOG_ERROR0("err-tag-check\n");
+    LOG_NOTICE0("info-tag-check\n");
+    char tail[CAPTURE_SIZE];
+    size_t tail_length = kmsg_read(tail, sizeof(tail), global_length);
+    if (!contains(tail, tail_length, LOG_TAG_WARN, sizeof(LOG_TAG_WARN) - 1U)
+        || !contains(tail, tail_length, LOG_TAG_ERR, sizeof(LOG_TAG_ERR) - 1U)
+        || !contains(tail, tail_length, LOG_TAG_INFO, sizeof(LOG_TAG_INFO) - 1U)
+        || !contains(tail, tail_length, "warn-tag-check", 14)
+        || !contains(tail, tail_length, "err-tag-check", 13)
+        || !contains(tail, tail_length, "info-tag-check", 14)) {
+        fail("unified level tags missing from kmsg output");
     }
 
     if (g_failed) return 1;

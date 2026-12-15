@@ -164,7 +164,7 @@ int neva_item_c_benchmark(uint32_t root) {
     (void)sys_munmap(source, pages * USER_PAGE_SIZE);
     (void)sys_munmap(destination, pages * USER_PAGE_SIZE);
 
-    neva_print("C9_BASELINE: qemu_relative=1 pages=8 first_touch_ticks=");
+    neva_print("BENCH_BASELINE: qemu_relative=1 pages=8 first_touch_ticks=");
     neva_print_int(first_touch);
     neva_print(" eager_copy_ticks=");
     neva_print_int(eager_copy);
@@ -179,7 +179,7 @@ int neva_item_c_benchmark(uint32_t root) {
     neva_print(" tty_32b_ticks=");
     neva_print_int(tty_ticks);
     neva_println("");
-    neva_print("C9_DIAGNOSTICS: minor/cow/pager/cache-hit/miss/evict/quota=");
+    neva_print("VM_DIAGNOSTICS: minor/cow/pager/cache-hit/miss/evict/quota=");
     neva_print_int(after.minor_faults);
     neva_print("/"); neva_print_int(after.cow_faults);
     neva_print("/"); neva_print_int(after.pager_faults);
@@ -189,7 +189,7 @@ int neva_item_c_benchmark(uint32_t root) {
     neva_print("/"); neva_print_int(after.quota_rejects);
     neva_println("");
     if (!pager_ok || !diagnostics_ok) {
-        neva_print("C9_PAGER_DETAIL: root/vmo/query/size/maps=");
+        neva_print("PAGER_DETAIL: root/vmo/query/size/maps=");
         neva_print_int(root);
         neva_print("/"); neva_print_int(pager_vmo);
         neva_print("/"); neva_print_int((uint64_t)(int64_t)pager_query);
@@ -203,7 +203,7 @@ int neva_item_c_benchmark(uint32_t root) {
         neva_println("");
     }
     if (child_status != 0 || !event_ok || !pager_ok || !diagnostics_ok) return -1;
-    neva_println("C9_DIAGNOSTICS: versioned pointer-free counters PASS");
-    neva_println("C9_BASELINE: QEMU-relative VM/event/TTY baseline PASS");
+    neva_println("VM_DIAGNOSTICS: versioned pointer-free counters PASS");
+    neva_println("BENCH_BASELINE: QEMU-relative VM/event/TTY baseline PASS");
     return 0;
 }

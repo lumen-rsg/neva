@@ -166,7 +166,11 @@ typedef enum {
 
 #define NEVA_METADATA_FIELD_MODE (1U << 0)
 #define NEVA_METADATA_FIELD_MTIME (1U << 1)
-#define NEVA_METADATA_FIELDS_MASK (NEVA_METADATA_FIELD_MODE | NEVA_METADATA_FIELD_MTIME)
+#define NEVA_METADATA_FIELD_UID (1U << 2)
+#define NEVA_METADATA_FIELD_GID (1U << 3)
+#define NEVA_METADATA_FIELDS_MASK \
+    (NEVA_METADATA_FIELD_MODE | NEVA_METADATA_FIELD_MTIME \
+     | NEVA_METADATA_FIELD_UID | NEVA_METADATA_FIELD_GID)
 #define NEVA_DIRECTORY_INFO_FLAG_HAS_MODE (1U << 0)
 #define NEVA_DIRECTORY_INFO_FLAG_HAS_OWNER (1U << 1)
 #define NEVA_MUTATION_FLAG_SET_OWNER (1U << 0)
@@ -301,7 +305,8 @@ typedef struct {
     uint32_t mode;
     uint16_t uid;
     uint16_t gid;
-    uint32_t flags;
+    uint16_t link_count;
+    uint16_t flags;
     uint32_t mtime_sec;
 } NevaRemoteFileInfoV1;
 
@@ -337,6 +342,8 @@ typedef struct {
     uint32_t mode;
     uint64_t expected_change_generation;
     uint64_t mtime_sec;
+    uint32_t owner_uid;
+    uint32_t owner_gid;
 } NevaFileMetadataV1;
 
 typedef struct {
@@ -420,7 +427,7 @@ _Static_assert(sizeof(NevaFileIoV1) == 56,
                "NevaFileIoV1 layout changed");
 _Static_assert(sizeof(NevaFileResizeV1) == 32,
                "NevaFileResizeV1 layout changed");
-_Static_assert(sizeof(NevaFileMetadataV1) == 32,
+_Static_assert(sizeof(NevaFileMetadataV1) == 40,
                "NevaFileMetadataV1 layout changed");
 _Static_assert(sizeof(NevaMountProviderInfoV1) == 64,
                "NevaMountProviderInfoV1 layout changed");

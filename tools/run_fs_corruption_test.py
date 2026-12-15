@@ -49,7 +49,7 @@ def boot_until(args, scratch, disk, ext4, nevfs, marker):
                     break
                 output.extend(chunk)
                 boot_settled = (
-                    b'B2_RESCUE_TARGET: ENTERED' in output
+                    b'RESCUE_TARGET: ENTERED' in output
                     or b'1000$ ' in output
                     or b'# ' in output
                 )
@@ -80,13 +80,13 @@ def main():
     cases = [
         ('fat32-oversized-geometry', 'disk', 32,
          lambda value: value + 0x100000,
-         b'B5_FSD: FAIL parse kind=1'),
+         b'FSD: FAIL parse kind=1'),
         ('ext4-unsupported-incompat', 'ext4', 1024 + 96,
          lambda value: value | 0x80,
-         b'B5_FSD: FAIL parse kind=2'),
+         b'FSD: FAIL parse kind=2'),
         ('nevfs-free-count-mismatch', 'nevfs', 4096 + 20,
          lambda value: value + 1,
-         b'B5_FSD: FAIL parse kind=3'),
+         b'FSD: FAIL parse kind=3'),
     ]
 
     with tempfile.TemporaryDirectory(prefix='neva-fs-corrupt-') as temp_name:

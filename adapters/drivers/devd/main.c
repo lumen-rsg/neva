@@ -202,8 +202,8 @@ static int spawn_driver(DevdContext* ctx, NevaDevMgr* mgr,
     (void)sys_handle_close(port);
     (void)sys_handle_close((uint32_t)drv_domain);
     if (proc <= 0 || proc > UINT32_MAX) {
-        neva_print("DEVD: spawn failed for ");
-        neva_println(rule->driver_artifact);
+        neva_log_kv(NEVA_LOG_ERR, "DEVD: spawn failed for ",
+                    rule->driver_artifact);
         (void)sys_handle_close(remote);
         return -1;
     }
@@ -347,7 +347,7 @@ void main(void) {
 
     uint32_t binding = neva_activation_bind();
     if (!binding) sys_exit(1);
-    neva_println("DEVD: logical device manager ready");
+    neva_log_ok("DEVD: logical device manager ready");
 
     while (1) {
         NevaServiceInvocation call = sys_service_recv(

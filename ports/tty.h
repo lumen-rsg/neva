@@ -4,7 +4,7 @@
 
 #include <stdint.h>
 
-// Frozen C8 terminal service ABI. The kernel transports these typed remotes;
+// Frozen terminal service ABI. The kernel transports these typed remotes;
 // line discipline and terminal policy remain in supervised EL0 ttyd.
 #define NEVA_TTY_ABI_VERSION 1U
 
