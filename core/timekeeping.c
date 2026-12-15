@@ -42,6 +42,10 @@ uint64_t timekeeping_frequency(void) {
     return g_frequency_hz;
 }
 
+uint64_t timekeeping_epoch_ticks(void) {
+    return g_epoch;
+}
+
 uint64_t timekeeping_monotonic_ticks(void) {
     if (!g_counter_reader) return 0;
     return g_counter_reader();

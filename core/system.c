@@ -148,6 +148,9 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
     if (msg->method == SYSTEM_RPC_COUNTER_TICKS) {
         return timekeeping_monotonic_ticks();
     }
+    if (msg->method == SYSTEM_RPC_COUNTER_EPOCH) {
+        return timekeeping_epoch_ticks();
+    }
     if (msg->method == SYSTEM_RPC_ITEM_C_DIAGNOSTICS) {
         if (msg->arg1 != sizeof(NevaItemCDiagnosticsV1) || msg->arg2 != 0) {
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;

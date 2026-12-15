@@ -1,3 +1,4 @@
+#include "arch_trap.h"
 #include "signal_runtime.h"
 #include "../../adapters/arch/arm64/fault.h"
 
@@ -223,6 +224,26 @@ int main(void) {
                          && thread.signals.synchronous == 0,
                          "fatal return retires the prior stack before exit");
     }
+
+    ArchUserFaultInfo fault_info;
+    arch_trap_classify_user_fault(0x92000147ULL, &fault_info);
+    failed += expect(fault_info.is_memory_fault == 1
+                     && fault_info.is_data_abort == 1
+                     && fault_info.is_write == 0
+                     && fault_info.is_execute == 0,
+                     "cache-maintenance data abort (CM=1) classifies as read fault");
+    arch_trap_classify_user_fault(0x92000047ULL, &fault_info);
+    failed += expect(fault_info.is_memory_fault == 1
+                     && fault_info.is_data_abort == 1
+                     && fault_info.is_write == 1
+                     && fault_info.is_execute == 0,
+                     "normal write data abort (CM=0, WnR=1) classifies as write fault");
+    arch_trap_classify_user_fault(0x82000007ULL, &fault_info);
+    failed += expect(fault_info.is_memory_fault == 1
+                     && fault_info.is_data_abort == 0
+                     && fault_info.is_write == 0
+                     && fault_info.is_execute == 1,
+                     "instruction abort classifies as execute fault");
 
     if (failed) return 1;
     puts("signal_return_test: PASS");

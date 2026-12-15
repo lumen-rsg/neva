@@ -26,6 +26,7 @@ typedef enum {
     SYSTEM_RPC_CPU_STATS = 14,  // arg0=NevaCpuStatsV1*, arg1=size -> 0 on success
     SYSTEM_RPC_PROC_LIST_EX = 15, // arg0=NevaProcInfoExV1*, arg1=size -> count
     SYSTEM_RPC_SET_COMM = 16,   // arg0=const char*, arg1=len (1..15) -> 0 on success
+    SYSTEM_RPC_COUNTER_EPOCH = 17, // returns architectural counter boot epoch ticks
 } SystemRpc;
 
 #define NEVA_CPU_STATS_MAGIC 0x3153434EU // "NCS1"

@@ -10,6 +10,7 @@ int timekeeping_init(uint64_t frequency_hz, uint64_t epoch,
                      TimeCounterReader reader);
 
 uint64_t timekeeping_frequency(void);
+uint64_t timekeeping_epoch_ticks(void);
 uint64_t timekeeping_monotonic_ticks(void);
 uint64_t timekeeping_uptime_ticks(void);
 uint64_t timekeeping_uptime_ms(void);

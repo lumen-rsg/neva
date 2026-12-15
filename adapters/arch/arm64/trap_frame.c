@@ -16,6 +16,7 @@
 #define ARM64_SPSR_EL1H_IRQ_UNMASKED 0x345ULL
 #define ARM64_ESR_DFSC_MASK 0x3FU
 #define ARM64_ESR_WNR_BIT (1ULL << 6)
+#define ARM64_ESR_CM_BIT (1ULL << 8)
 #define ARM64_INSN_SIZE_BYTES 4U
 #define ARM64_USER_VA_LIMIT 0x08000000ULL
 #define ARM64_LOW_DEVICE_LIMIT 0x40000000ULL
@@ -80,8 +81,12 @@ void arch_trap_classify_user_fault(uint64_t syndrome, ArchUserFaultInfo* out) {
     *out = (ArchUserFaultInfo){
         .is_memory_fault = 1,
         .is_data_abort = (ec == ARM64_EC_DABT_EL0),
+        // ARMv8 sets WnR=1 alongside CM=1 for cache maintenance instructions
+        // (e.g. DC CVAU / IC IVAU). Treat CM=1 aborts as read faults so
+        // demand-paging read/exec JIT slabs succeeds without write permission.
         .is_write = (ec == ARM64_EC_DABT_EL0)
-            && ((syndrome & ARM64_ESR_WNR_BIT) != 0),
+            && ((syndrome & ARM64_ESR_WNR_BIT) != 0)
+            && ((syndrome & ARM64_ESR_CM_BIT) == 0),
         .is_execute = (ec == ARM64_EC_IABT_EL0),
     };
 }

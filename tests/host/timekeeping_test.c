@@ -29,6 +29,8 @@ int main(void) {
     counter = 100;
     failures += expect(timekeeping_init(62500000, counter, read_counter) == 0,
                        "rejected a valid architectural counter");
+    failures += expect(timekeeping_epoch_ticks() == counter,
+                       "did not preserve boot epoch ticks");
     failures += expect(timekeeping_ticks_from_ms(1) == 62500,
                        "did not derive the 1 ms quantum from frequency");
     failures += expect(timekeeping_ticks_from_ms(1501) == 93812500,
