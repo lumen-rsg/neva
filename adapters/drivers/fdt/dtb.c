@@ -494,6 +494,39 @@ static int parse(uintptr_t dtb_base, size_t available, DtbInfo* info, BootMemory
                         info->virtio_spi_base = be32(data + 4) + 32;
                     }
                 }
+            } else if (node_name_matches(node, "pcie")) {
+                if (string_equals(property_name, property_name_length, "reg")) {
+                    if (property_length >= 16) {
+                        info->pcie_ecam_base = be64(data);
+                        info->pcie_ecam_size = (size_t)be64(data + 8);
+                    }
+                } else if (string_equals(property_name, property_name_length, "ranges")) {
+                    for (uint32_t off = 0; off + 28U <= property_length; off += 28U) {
+                        const uint8_t* p = data + off;
+                        uint32_t space = (be32(p) >> 24) & 3U;
+                        uint64_t parent = be64(p + 12);
+                        uint64_t sz = be64(p + 20);
+                        if (space == 2U && info->pcie_mmio32_size == 0) {
+                            info->pcie_mmio32_base = parent;
+                            info->pcie_mmio32_size = sz;
+                        } else if (space == 3U && info->pcie_mmio64_size == 0) {
+                            info->pcie_mmio64_base = parent;
+                            info->pcie_mmio64_size = sz;
+                        }
+                    }
+                } else if (string_equals(property_name, property_name_length,
+                                         "interrupt-map")) {
+                    for (uint32_t off = 0; off + 40U <= property_length; off += 40U) {
+                        const uint8_t* p = data + off;
+                        uint32_t child_hi = be32(p);
+                        uint32_t pin = be32(p + 12);
+                        uint32_t irq_type = be32(p + 28);
+                        uint32_t irq_num = be32(p + 32);
+                        if (child_hi == 0U && pin >= 1U && pin <= 4U && irq_type == 0U) {
+                            info->pcie_intx_spi[pin - 1U] = irq_num + 32U;
+                        }
+                    }
+                }
             } else if (node_name_matches(node, "memory")
                        && string_equals(property_name, property_name_length, "reg")) {
                 if (property_length >= 16) {
@@ -531,6 +564,14 @@ static int parse(uintptr_t dtb_base, size_t available, DtbInfo* info, BootMemory
         if (info->cpu_enable_method[i] == DTB_CPU_ENABLE_PSCI
             && info->psci_conduit == PSCI_CONDUIT_NONE) {
             return -1;
+        }
+    }
+    if (info->pcie_ecam_base != 0 && info->pcie_ecam_size >= 0x100000U) {
+        info->has_pcie = 1U;
+        for (uint32_t i = 0; i < 4U; i++) {
+            if (info->pcie_intx_spi[i] == 0U) {
+                info->pcie_intx_spi[i] = 35U + i;
+            }
         }
     }
 

@@ -26,6 +26,103 @@ static void reg_write(VirtioGpuDevice* dev, uint32_t offset, uint32_t value) {
     dev->registers[offset / sizeof(uint32_t)] = value;
 }
 
+static uint32_t transport_gpu_cfg_read32(const VirtioGpuDevice* dev,
+                                         uint32_t cfg_offset) {
+    if (dev->is_pci) {
+        return *(const volatile uint32_t*)(dev->pci_device_cfg + cfg_offset);
+    }
+    return reg_read(dev, 0x100U + cfg_offset);
+}
+
+static void transport_gpu_cfg_write32(VirtioGpuDevice* dev,
+                                      uint32_t cfg_offset, uint32_t value) {
+    if (dev->is_pci) {
+        *(volatile uint32_t*)(dev->pci_device_cfg + cfg_offset) = value;
+        neva_memory_barrier();
+    } else {
+        reg_write(dev, 0x100U + cfg_offset, value);
+    }
+}
+
+static void transport_notify_queue(VirtioGpuDevice* dev, uint32_t queue_index) {
+    if (dev->is_pci) {
+        if (queue_index >= 2U) return;
+        uint32_t off = (uint32_t)dev->pci_queue_notify_off[queue_index]
+            * dev->pci_notify_off_mult;
+        if (off + sizeof(uint16_t) <= dev->pci_notify_bytes) {
+            *(volatile uint16_t*)(dev->pci_notify_base + off) =
+                (uint16_t)queue_index;
+            neva_memory_barrier();
+        }
+    } else {
+        reg_write(dev, VIRTIO_MMIO_QUEUE_NOTIFY, queue_index);
+    }
+}
+
+static uint32_t transport_read_ack_isr(VirtioGpuDevice* dev) {
+    if (dev->is_pci) {
+        return (uint32_t)(*dev->pci_isr);
+    }
+    uint32_t status = reg_read(dev, VIRTIO_MMIO_INTERRUPT_STATUS);
+    if (status) reg_write(dev, VIRTIO_MMIO_INTERRUPT_ACK, status);
+    return status;
+}
+
+static uint8_t transport_get_status(const VirtioGpuDevice* dev) {
+    if (dev->is_pci) {
+        return dev->pci_common->device_status;
+    }
+    return (uint8_t)reg_read(dev, VIRTIO_MMIO_STATUS);
+}
+
+static void transport_set_status(VirtioGpuDevice* dev, uint8_t status) {
+    if (dev->is_pci) {
+        dev->pci_common->device_status = status;
+        neva_memory_barrier();
+        (void)dev->pci_common->device_status;
+    } else {
+        reg_write(dev, VIRTIO_MMIO_STATUS, status);
+    }
+}
+
+static void transport_read_features(VirtioGpuDevice* dev,
+                                    uint32_t* out_low, uint32_t* out_high) {
+    if (dev->is_pci) {
+        dev->pci_common->device_feature_select = 0U;
+        neva_memory_barrier();
+        *out_low = dev->pci_common->device_feature;
+        dev->pci_common->device_feature_select = 1U;
+        neva_memory_barrier();
+        *out_high = dev->pci_common->device_feature;
+    } else {
+        reg_write(dev, VIRTIO_MMIO_DEVICE_FEATURES_SEL, 0U);
+        *out_low = reg_read(dev, VIRTIO_MMIO_DEVICE_FEATURES);
+        *out_high = 0U;
+        if (dev->version == 2U) {
+            reg_write(dev, VIRTIO_MMIO_DEVICE_FEATURES_SEL, 1U);
+            *out_high = reg_read(dev, VIRTIO_MMIO_DEVICE_FEATURES);
+        }
+    }
+}
+
+static void transport_write_features(VirtioGpuDevice* dev, uint64_t accepted) {
+    if (dev->is_pci) {
+        dev->pci_common->driver_feature_select = 0U;
+        dev->pci_common->driver_feature = (uint32_t)accepted;
+        dev->pci_common->driver_feature_select = 1U;
+        dev->pci_common->driver_feature = (uint32_t)(accepted >> 32);
+        neva_memory_barrier();
+    } else {
+        reg_write(dev, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 0U);
+        reg_write(dev, VIRTIO_MMIO_DRIVER_FEATURES, (uint32_t)accepted);
+        if (dev->version == 2U) {
+            reg_write(dev, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 1U);
+            reg_write(dev, VIRTIO_MMIO_DRIVER_FEATURES,
+                      (uint32_t)(accepted >> 32));
+        }
+    }
+}
+
 int vgpu_alloc_dma_chunk(VirtioGpuDevice* dev, uint32_t byte_length,
                          GpuDmaChunk* out) {
     NevaDmaAllocateV1 allocate = {
@@ -117,8 +214,7 @@ static uint64_t virtio_gpu_now_ns(const VirtioGpuDevice* dev) {
 }
 
 static void complete_gpu_irq(VirtioGpuDevice* dev) {
-    uint32_t status = reg_read(dev, VIRTIO_MMIO_INTERRUPT_STATUS);
-    if (status) reg_write(dev, VIRTIO_MMIO_INTERRUPT_ACK, status);
+    uint32_t status = transport_read_ack_isr(dev);
     dev->irq_count++;
     NevaIrqCompleteV1 complete = {
         .magic = NEVA_IRQ_COMPLETE_MAGIC,
@@ -131,10 +227,11 @@ static void complete_gpu_irq(VirtioGpuDevice* dev) {
                   (uint64_t)(uintptr_t)&complete, sizeof(complete));
 
     if ((status & VIRTIO_MMIO_INT_CONFIG) != 0U) {
-        uint32_t events = reg_read(dev, VIRTIO_GPU_CFG_EVENTS_READ);
+        uint32_t events = transport_gpu_cfg_read32(
+            dev, VIRTIO_GPU_DEV_CFG_EVENTS_READ);
         if ((events & VIRTIO_GPU_EVENT_DISPLAY) != 0U) {
-            reg_write(dev, VIRTIO_GPU_CFG_EVENTS_CLEAR,
-                      events & VIRTIO_GPU_EVENT_DISPLAY);
+            transport_gpu_cfg_write32(dev, VIRTIO_GPU_DEV_CFG_EVENTS_CLEAR,
+                                      events & VIRTIO_GPU_EVENT_DISPLAY);
             __atomic_store_n(&dev->config_changed, 1U, __ATOMIC_RELEASE);
             if (dev->display_event) (void)sys_event_signal(dev->display_event, 1);
             if (dev->wake_event) (void)sys_event_signal(dev->wake_event, 1);
@@ -182,7 +279,7 @@ static int wait_for_queue_used(VirtioGpuDevice* dev,
         if ((uint16_t)(used->index - *used_seen) >= min_delta) {
             if (__atomic_load_n(&dev->irq_thread_started, __ATOMIC_ACQUIRE) == 0U
                 && dev->irq_handle
-                && reg_read(dev, VIRTIO_MMIO_INTERRUPT_STATUS) != 0) {
+                && (dev->is_pci || reg_read(dev, VIRTIO_MMIO_INTERRUPT_STATUS) != 0)) {
                 ack_irq_if_pending(dev);
             }
             return 0;
@@ -299,7 +396,7 @@ int vgpu_send_ctrl_cmd_ext(VirtioGpuDevice* dev, const void* cmd,
     dev->ctrl_available++;
     avail->index = dev->ctrl_available;
     neva_memory_barrier();
-    reg_write(dev, VIRTIO_MMIO_QUEUE_NOTIFY, 0);
+    transport_notify_queue(dev, 0U);
 
     if (wait_for_queue_used(dev, &dev->ctrl_dma, VGPU_CTRL_USED_OFFSET,
                             &dev->ctrl_used, 1U) < 0) {
@@ -377,7 +474,7 @@ static int send_ctrl_cmd_pair(VirtioGpuDevice* dev,
     dev->ctrl_available += 2U;
     avail->index = dev->ctrl_available;
     neva_memory_barrier();
-    reg_write(dev, VIRTIO_MMIO_QUEUE_NOTIFY, 0);
+    transport_notify_queue(dev, 0U);
 
     if (wait_for_queue_used(dev, &dev->ctrl_dma, VGPU_CTRL_USED_OFFSET,
                             &dev->ctrl_used, 2U) < 0) {
@@ -421,13 +518,175 @@ static int send_cursor_cmd(VirtioGpuDevice* dev, const VirtioGpuUpdateCursor* cm
     dev->cursor_available++;
     avail->index = dev->cursor_available;
     neva_memory_barrier();
-    reg_write(dev, VIRTIO_MMIO_QUEUE_NOTIFY, 1);
+    transport_notify_queue(dev, 1U);
 
     if (wait_for_queue_used(dev, &dev->cursor_dma, VGPU_CURSOR_USED_OFFSET,
                             &dev->cursor_used, 1U) < 0) {
         return -1;
     }
     dev->cursor_used = used->index;
+    return 0;
+}
+
+static uint32_t pci_cfg_read32(const volatile uint8_t* cfg, uint32_t off) {
+    return *(const volatile uint32_t*)(cfg + off);
+}
+
+static int open_and_map_mmio(VirtioGpuDevice* dev, uint32_t index,
+                             uint32_t open_rights, uint32_t map_flags,
+                             size_t map_bytes, uint32_t* out_handle,
+                             NevaMmioInfoV1* out_info, int64_t* out_mapped) {
+    NevaDeviceResourceOpenV1 res_open = {
+        .magic = NEVA_DEVICE_RESOURCE_OPEN_MAGIC,
+        .version = NEVA_DEVICE_ABI_VERSION,
+        .size = sizeof(res_open),
+        .resource_index = index,
+        .expected_reset_generation = dev->reset_generation,
+        .requested_rights = open_rights,
+    };
+    int64_t h = (int64_t)sys_rpc(
+        dev->device_handle, DEVICE_RPC_OPEN_MMIO,
+        (uint64_t)(uintptr_t)&res_open, sizeof(res_open));
+    if (h <= 0 || h > UINT32_MAX) return -1;
+
+    NevaMmioInfoV1 info = {0};
+    if ((NevaStatus)(int64_t)sys_rpc(
+            (uint32_t)h, MMIO_RPC_QUERY,
+            (uint64_t)(uintptr_t)&info, sizeof(info)) != NEVA_STATUS_OK
+        || info.magic != NEVA_MMIO_INFO_MAGIC || info.byte_length == 0U) {
+        (void)sys_handle_close((uint32_t)h);
+        return -1;
+    }
+
+    size_t req_len = map_bytes ? map_bytes : (size_t)info.byte_length;
+    if (req_len > info.byte_length) req_len = (size_t)info.byte_length;
+    NevaMmioMapV1 map = {
+        .magic = NEVA_MMIO_MAP_MAGIC,
+        .version = NEVA_DEVICE_ABI_VERSION,
+        .size = sizeof(map),
+        .length = req_len,
+        .flags = map_flags,
+    };
+    int64_t mapped = (int64_t)sys_rpc(
+        (uint32_t)h, MMIO_RPC_MAP, (uint64_t)(uintptr_t)&map, sizeof(map));
+    if (mapped <= 0) {
+        (void)sys_handle_close((uint32_t)h);
+        return -1;
+    }
+    if (out_handle) *out_handle = (uint32_t)h;
+    if (out_info) *out_info = info;
+    if (out_mapped) *out_mapped = mapped;
+    return 0;
+}
+
+static int setup_pci_mmio_views(VirtioGpuDevice* dev, uint32_t mmio_count) {
+    NevaMmioInfoV1 bar0_info = {0};
+    int64_t bar0_mapped = 0;
+    uint32_t bar0_h = NEVA_INVALID_HANDLE;
+    uint32_t rw_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
+        | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT;
+    if (open_and_map_mmio(dev, 0U, rw_rights, NEVA_MMIO_FLAGS_MASK, 0U,
+                          &bar0_h, &bar0_info, &bar0_mapped) < 0) {
+        return fail_stage("pci-bar0-map");
+    }
+    dev->pci_bar0 = (volatile uint8_t*)(uintptr_t)bar0_mapped;
+    dev->pci_bar0_bytes = (size_t)bar0_info.byte_length;
+
+    if (mmio_count < 2U) return fail_stage("pci-cfg-missing");
+    NevaMmioInfoV1 cfg_info = {0};
+    int64_t cfg_mapped = 0;
+    uint32_t ro_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT;
+    if (open_and_map_mmio(dev, 1U, ro_rights, NEVA_MMIO_FLAG_READ, 4096U,
+                          &dev->pci_cfg_handle, &cfg_info, &cfg_mapped) < 0) {
+        return fail_stage("pci-cfg-map");
+    }
+    dev->pci_cfg = (const volatile uint8_t*)(uintptr_t)cfg_mapped;
+
+    uint16_t pci_status = *(const volatile uint16_t*)(dev->pci_cfg + 0x06U);
+    if ((pci_status & 0x0010U) == 0U) return fail_stage("pci-no-caps");
+
+    uint8_t common_bar = 0xFFU;
+    uint8_t ptr = (uint8_t)(*(dev->pci_cfg + 0x34U) & 0xFCU);
+    for (uint32_t step = 0; step < 48U && ptr >= 0x40U && ptr <= 0xECU; step++) {
+        uint8_t cap_id = *(dev->pci_cfg + ptr);
+        uint8_t next = (uint8_t)(*(dev->pci_cfg + ptr + 1U) & 0xFCU);
+        uint8_t cap_len = *(dev->pci_cfg + ptr + 2U);
+        if (cap_id == 0x09U && cap_len >= 16U) {
+            uint8_t cfg_type = *(dev->pci_cfg + ptr + 3U);
+            uint8_t cap_bar = *(dev->pci_cfg + ptr + 4U);
+            uint32_t cap_off = pci_cfg_read32(dev->pci_cfg, ptr + 8U);
+            if (cfg_type == VIRTIO_PCI_CAP_COMMON_CFG
+                && common_bar == 0xFFU
+                && cap_off <= dev->pci_bar0_bytes
+                && sizeof(VirtioPciCommonCfg) <= dev->pci_bar0_bytes - cap_off) {
+                common_bar = cap_bar;
+                dev->pci_common =
+                    (volatile VirtioPciCommonCfg*)(dev->pci_bar0 + cap_off);
+            }
+        }
+        if (next == ptr) break;
+        ptr = next;
+    }
+    if (common_bar == 0xFFU || !dev->pci_common) return fail_stage("pci-common");
+
+    ptr = (uint8_t)(*(dev->pci_cfg + 0x34U) & 0xFCU);
+    for (uint32_t step = 0; step < 48U && ptr >= 0x40U && ptr <= 0xECU; step++) {
+        uint8_t cap_id = *(dev->pci_cfg + ptr);
+        uint8_t next = (uint8_t)(*(dev->pci_cfg + ptr + 1U) & 0xFCU);
+        uint8_t cap_len = *(dev->pci_cfg + ptr + 2U);
+        if (cap_id == 0x09U && cap_len >= 16U) {
+            uint8_t cfg_type = *(dev->pci_cfg + ptr + 3U);
+            uint8_t cap_bar = *(dev->pci_cfg + ptr + 4U);
+            uint32_t cap_off = pci_cfg_read32(dev->pci_cfg, ptr + 8U);
+            if (cap_bar == common_bar && cap_off < dev->pci_bar0_bytes) {
+                if (cfg_type == VIRTIO_PCI_CAP_NOTIFY_CFG && cap_len >= 20U) {
+                    dev->pci_notify_base = dev->pci_bar0 + cap_off;
+                    dev->pci_notify_bytes =
+                        (uint32_t)(dev->pci_bar0_bytes - cap_off);
+                    dev->pci_notify_off_mult =
+                        pci_cfg_read32(dev->pci_cfg, ptr + 16U);
+                } else if (cfg_type == VIRTIO_PCI_CAP_ISR_CFG
+                           && cap_off + 1U <= dev->pci_bar0_bytes) {
+                    dev->pci_isr = (const volatile uint8_t*)(dev->pci_bar0 + cap_off);
+                } else if (cfg_type == VIRTIO_PCI_CAP_DEVICE_CFG
+                           && cap_off + 16U <= dev->pci_bar0_bytes) {
+                    dev->pci_device_cfg = dev->pci_bar0 + cap_off;
+                }
+            }
+        }
+        if (next == ptr) break;
+        ptr = next;
+    }
+    if (!dev->pci_notify_base || !dev->pci_isr || !dev->pci_device_cfg) {
+        return fail_stage("pci-caps");
+    }
+
+    if (mmio_count >= 3U) {
+        NevaMmioInfoV1 hm_info = {0};
+        int64_t hm_mapped = 0;
+        size_t probe_len = 65536U;
+        if (open_and_map_mmio(dev, 2U, rw_rights, NEVA_MMIO_FLAGS_MASK,
+                              probe_len, &dev->hostmem_handle, &hm_info,
+                              &hm_mapped) < 0) {
+            return fail_stage("pci-hostmem-map");
+        }
+        const volatile uint32_t* probe =
+            (const volatile uint32_t*)(uintptr_t)hm_mapped;
+        (void)*probe;
+        NevaResourceGenerationV1 unmap = {
+            .magic = NEVA_RESOURCE_GENERATION_MAGIC,
+            .version = NEVA_DEVICE_ABI_VERSION,
+            .size = sizeof(unmap),
+            .expected_generation = hm_info.mapping_generation,
+        };
+        if ((NevaStatus)(int64_t)sys_rpc(
+                dev->hostmem_handle, MMIO_RPC_UNMAP,
+                (uint64_t)(uintptr_t)&unmap, sizeof(unmap)) != NEVA_STATUS_OK) {
+            return fail_stage("pci-hostmem-unmap");
+        }
+        dev->hostmem_bytes = hm_info.byte_length;
+        dev->hostmem_ready = 1U;
+    }
     return 0;
 }
 
@@ -446,10 +705,11 @@ static int open_device_resources(VirtioGpuDevice* dev) {
             (uint64_t)(uintptr_t)&device_info, sizeof(device_info))
             != NEVA_STATUS_OK
         || device_info.device_class != NEVA_DEVICE_DISPLAY
-        || device_info.irq_count != 1 || device_info.mmio_count != 1) {
+        || device_info.irq_count != 1 || device_info.mmio_count == 0U) {
         return fail_stage("device-query");
     }
     dev->reset_generation = device_info.reset_generation;
+    dev->is_pci = (device_info.hardware_id == NEVA_HW_ID_VIRTIO_GPU_PCI) ? 1U : 0U;
 
     NevaDeviceResourceOpenV1 resource = {
         .magic = NEVA_DEVICE_RESOURCE_OPEN_MAGIC,
@@ -501,23 +761,29 @@ static int open_device_resources(VirtioGpuDevice* dev) {
     }
     dev->irq_generation = (uint32_t)generation;
 
-    resource.requested_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
-        | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT;
-    int64_t mmio = (int64_t)sys_rpc(
-        dev->device_handle, DEVICE_RPC_OPEN_MMIO,
-        (uint64_t)(uintptr_t)&resource, sizeof(resource));
-    NevaMmioMapV1 map = {
-        .magic = NEVA_MMIO_MAP_MAGIC,
-        .version = NEVA_DEVICE_ABI_VERSION,
-        .size = sizeof(map),
-        .length = 0x200,
-        .flags = NEVA_MMIO_FLAGS_MASK,
-    };
-    int64_t mapped = mmio > 0 ? (int64_t)sys_rpc(
-        (uint32_t)mmio, MMIO_RPC_MAP,
-        (uint64_t)(uintptr_t)&map, sizeof(map)) : -1;
-    if (mapped <= 0) return fail_stage("mmio-map");
-    dev->registers = (volatile uint32_t*)(uintptr_t)mapped;
+    if (dev->is_pci) {
+        if (setup_pci_mmio_views(dev, device_info.mmio_count) < 0) {
+            return -1;
+        }
+    } else {
+        resource.requested_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
+            | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT;
+        int64_t mmio = (int64_t)sys_rpc(
+            dev->device_handle, DEVICE_RPC_OPEN_MMIO,
+            (uint64_t)(uintptr_t)&resource, sizeof(resource));
+        NevaMmioMapV1 map = {
+            .magic = NEVA_MMIO_MAP_MAGIC,
+            .version = NEVA_DEVICE_ABI_VERSION,
+            .size = sizeof(map),
+            .length = 0x200,
+            .flags = NEVA_MMIO_FLAGS_MASK,
+        };
+        int64_t mapped = mmio > 0 ? (int64_t)sys_rpc(
+            (uint32_t)mmio, MMIO_RPC_MAP,
+            (uint64_t)(uintptr_t)&map, sizeof(map)) : -1;
+        if (mapped <= 0) return fail_stage("mmio-map");
+        dev->registers = (volatile uint32_t*)(uintptr_t)mapped;
+    }
 
     NevaDmaDomainCreateV1 create = {
         .magic = NEVA_DMA_DOMAIN_CREATE_MAGIC,
@@ -545,12 +811,37 @@ static int open_device_resources(VirtioGpuDevice* dev) {
 static int setup_queue(VirtioGpuDevice* dev, uint32_t queue_index,
                        const GpuDmaChunk* dma, uint32_t desc_offset,
                        uint32_t avail_offset, uint32_t used_offset) {
-    reg_write(dev, VIRTIO_MMIO_QUEUE_SEL, queue_index);
-    if (reg_read(dev, VIRTIO_MMIO_QUEUE_NUM_MAX) < VGPU_QUEUE_SIZE) return -1;
-    reg_write(dev, VIRTIO_MMIO_QUEUE_NUM, VGPU_QUEUE_SIZE);
     uint64_t desc = dma->device_address + desc_offset;
     uint64_t avail = dma->device_address + avail_offset;
     uint64_t used = dma->device_address + used_offset;
+    if (dev->is_pci) {
+        dev->pci_common->queue_select = (uint16_t)queue_index;
+        neva_memory_barrier();
+        if (dev->pci_common->queue_size < VGPU_QUEUE_SIZE) return -1;
+        dev->pci_common->queue_size = VGPU_QUEUE_SIZE;
+        dev->pci_common->queue_msix_vector = 0xFFFFU;
+        dev->pci_common->queue_desc_lo = (uint32_t)desc;
+        dev->pci_common->queue_desc_hi = (uint32_t)(desc >> 32);
+        dev->pci_common->queue_avail_lo = (uint32_t)avail;
+        dev->pci_common->queue_avail_hi = (uint32_t)(avail >> 32);
+        dev->pci_common->queue_used_lo = (uint32_t)used;
+        dev->pci_common->queue_used_hi = (uint32_t)(used >> 32);
+        uint16_t noff = dev->pci_common->queue_notify_off;
+        if (queue_index >= 2U
+            || (uint32_t)noff * dev->pci_notify_off_mult + sizeof(uint16_t)
+                > dev->pci_notify_bytes) {
+            return -1;
+        }
+        dev->pci_queue_notify_off[queue_index] = noff;
+        neva_memory_barrier();
+        dev->pci_common->queue_enable = 1U;
+        neva_memory_barrier();
+        return 0;
+    }
+
+    reg_write(dev, VIRTIO_MMIO_QUEUE_SEL, queue_index);
+    if (reg_read(dev, VIRTIO_MMIO_QUEUE_NUM_MAX) < VGPU_QUEUE_SIZE) return -1;
+    reg_write(dev, VIRTIO_MMIO_QUEUE_NUM, VGPU_QUEUE_SIZE);
     if (dev->version == 1U) {
         reg_write(dev, VIRTIO_MMIO_GUEST_PAGE_SIZE, 4096U);
         reg_write(dev, VIRTIO_MMIO_QUEUE_ALIGN, 4096U);
@@ -970,24 +1261,27 @@ static void setup_cursor_resource(VirtioGpuDevice* dev) {
 }
 
 static int setup_device(VirtioGpuDevice* dev) {
-    if (reg_read(dev, VIRTIO_MMIO_MAGIC_VALUE) != VIRTIO_MAGIC
-        || reg_read(dev, VIRTIO_MMIO_DEVICE_ID) != VIRTIO_DEVICE_GPU) {
-        return fail_stage("magic");
+    if (dev->is_pci) {
+        dev->version = 2U;
+    } else {
+        if (reg_read(dev, VIRTIO_MMIO_MAGIC_VALUE) != VIRTIO_MAGIC
+            || reg_read(dev, VIRTIO_MMIO_DEVICE_ID) != VIRTIO_DEVICE_GPU) {
+            return fail_stage("magic");
+        }
+        dev->version = reg_read(dev, VIRTIO_MMIO_VERSION);
+        if (dev->version != 1U && dev->version != 2U) {
+            return fail_stage("version");
+        }
     }
-    dev->version = reg_read(dev, VIRTIO_MMIO_VERSION);
-    if (dev->version != 1U && dev->version != 2U) return fail_stage("version");
 
-    reg_write(dev, VIRTIO_MMIO_STATUS, 0U);
-    reg_write(dev, VIRTIO_MMIO_STATUS,
-              VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
+    transport_set_status(dev, 0U);
+    transport_set_status(dev, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
 
-    reg_write(dev, VIRTIO_MMIO_DEVICE_FEATURES_SEL, 0U);
-    uint64_t low = reg_read(dev, VIRTIO_MMIO_DEVICE_FEATURES);
-    uint64_t high = 0ULL;
-    if (dev->version == 2U) {
-        reg_write(dev, VIRTIO_MMIO_DEVICE_FEATURES_SEL, 1U);
-        high = reg_read(dev, VIRTIO_MMIO_DEVICE_FEATURES);
-    }
+    uint32_t low32 = 0U;
+    uint32_t high32 = 0U;
+    transport_read_features(dev, &low32, &high32);
+    uint64_t low = low32;
+    uint64_t high = high32;
     dev->host_features = low | (high << 32);
 
     uint64_t accepted = 0ULL;
@@ -999,21 +1293,26 @@ static int setup_device(VirtioGpuDevice* dev) {
         accepted |= VIRTIO_GPU_F_EDID;
         dev->edid_supported = 1U;
     }
+    if (dev->is_pci) {
+        if ((low & VIRTIO_GPU_F_RESOURCE_BLOB) != 0ULL) {
+            accepted |= VIRTIO_GPU_F_RESOURCE_BLOB;
+            dev->blob_supported = 1U;
+        }
+        if ((low & VIRTIO_GPU_F_CONTEXT_INIT) != 0ULL) {
+            accepted |= VIRTIO_GPU_F_CONTEXT_INIT;
+            dev->context_init_supported = 1U;
+        }
+    }
     if ((high & 1ULL) != 0ULL) {
         accepted |= VIRTIO_F_VERSION_1;
     }
 
-    reg_write(dev, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 0U);
-    reg_write(dev, VIRTIO_MMIO_DRIVER_FEATURES, (uint32_t)accepted);
+    transport_write_features(dev, accepted);
     if (dev->version == 2U) {
-        reg_write(dev, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 1U);
-        reg_write(dev, VIRTIO_MMIO_DRIVER_FEATURES, (uint32_t)(accepted >> 32));
-        reg_write(dev, VIRTIO_MMIO_STATUS,
-                  VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER
-                      | VIRTIO_STATUS_FEATURES_OK);
-        if ((reg_read(dev, VIRTIO_MMIO_STATUS) & VIRTIO_STATUS_FEATURES_OK)
-            == 0) {
-            reg_write(dev, VIRTIO_MMIO_STATUS, VIRTIO_STATUS_FAILED);
+        transport_set_status(dev, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER
+                                  | VIRTIO_STATUS_FEATURES_OK);
+        if ((transport_get_status(dev) & VIRTIO_STATUS_FEATURES_OK) == 0U) {
+            transport_set_status(dev, VIRTIO_STATUS_FAILED);
             return fail_stage("features");
         }
     }
@@ -1024,9 +1323,9 @@ static int setup_device(VirtioGpuDevice* dev) {
                     VGPU_CTRL_USED_OFFSET) < 0) {
         return fail_stage("queue0");
     }
-    reg_write(dev, VIRTIO_MMIO_STATUS,
-              VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER
-                  | VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK);
+    transport_set_status(dev, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER
+                              | VIRTIO_STATUS_FEATURES_OK
+                              | VIRTIO_STATUS_DRIVER_OK);
 
     if (dev->edid_supported) {
         VirtioGpuGetEdid edid_cmd = {
@@ -1047,8 +1346,9 @@ static int setup_device(VirtioGpuDevice* dev) {
     }
 
     setup_cursor_resource(dev);
-    if (dev->virgl_3d) {
-        dev->num_capsets = reg_read(dev, VIRTIO_GPU_CFG_NUM_CAPSETS);
+    if (dev->virgl_3d || dev->context_init_supported) {
+        dev->num_capsets = transport_gpu_cfg_read32(
+            dev, VIRTIO_GPU_DEV_CFG_NUM_CAPSETS);
         vgpu_3d_probe_capsets(dev);
     }
     return 0;
@@ -1455,6 +1755,16 @@ static void start_irq_thread(VirtioGpuDevice* dev) {
     }
 }
 
+static void format_hex_u64(char out[19], uint64_t val) {
+    static const char hex[] = "0123456789abcdef";
+    out[0] = '0';
+    out[1] = 'x';
+    for (int i = 0; i < 16; i++) {
+        out[2 + i] = hex[(val >> ((15 - i) * 4)) & 0xFULL];
+    }
+    out[18] = '\0';
+}
+
 void main(void) {
     if (open_device_resources(&g_gpu) < 0 || setup_device(&g_gpu) < 0) {
         sys_exit(1);
@@ -1466,6 +1776,16 @@ void main(void) {
     if (!binding) binding = neva_activation_bind();
     if (!binding || !notify_ready()) sys_exit(1);
     neva_log_ok("DRV_VIRTIO_GPU: ready");
+    if (g_gpu.is_pci) {
+        neva_log_info("DRV_VIRTIO_GPU: pci transport ready");
+        if (g_gpu.hostmem_ready) {
+            neva_log_u64(NEVA_LOG_INFO, "DRV_VIRTIO_GPU: hostmem_mb=",
+                         g_gpu.hostmem_bytes >> 20U);
+        }
+        char mask_buf[19];
+        format_hex_u64(mask_buf, g_gpu.supported_capset_mask);
+        neva_log_kv(NEVA_LOG_INFO, "DRV_VIRTIO_GPU: capset_mask=", mask_buf);
+    }
     if (g_gpu.virgl_3d) {
         neva_log_info("DRV_VIRTIO_GPU: virgl 3d enabled");
     }

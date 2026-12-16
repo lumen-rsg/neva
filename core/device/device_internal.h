@@ -12,7 +12,7 @@
 #include <stdint.h>
 
 #define DEVICE_MAPPING_MAX NEVA_THREAD_DEVICE_MAPPING_MAX
-#define DEVICE_CATALOG_LIMIT 8U
+#define DEVICE_CATALOG_LIMIT 16U
 #define DEVICE_DMA_BUFFER_LIMIT 64U
 #define DEVICE_NAME_MAX 32U
 
@@ -36,6 +36,8 @@ struct NevaDeviceObject {
     char name[DEVICE_NAME_MAX];
     uintptr_t mmio_base;
     size_t mmio_bytes;
+    uint32_t mmio_count;
+    DeviceMmioRegion mmio_regions[NEVA_DEVICE_MMIO_MAX];
     uint64_t device_id;
     uint32_t vendor_id;
     uint32_t hardware_id;

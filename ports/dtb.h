@@ -36,6 +36,15 @@ typedef struct {
     uint64_t  cpu_mpidr[DTB_MAX_CPUS];    // Complete MPIDR affinity values
     uint32_t  cpu_enable_method[DTB_MAX_CPUS];
     uint32_t  psci_conduit;               // PsciConduit value
+    // PCIe ECAM host bridge (QEMU virt)
+    uint64_t  pcie_ecam_base;
+    size_t    pcie_ecam_size;
+    uint64_t  pcie_mmio32_base;
+    uint64_t  pcie_mmio32_size;
+    uint64_t  pcie_mmio64_base;
+    uint64_t  pcie_mmio64_size;
+    uint32_t  pcie_intx_spi[4];
+    uint8_t   has_pcie;
 } DtbInfo;
 
 // Parse the Flattened Device Tree at dtb_base.

@@ -27,6 +27,46 @@
 #define VIRTIO_GPU_F_RESOURCE_BLOB (1ULL << 3)
 #define VIRTIO_GPU_F_CONTEXT_INIT  (1ULL << 4)
 
+#define VIRTIO_PCI_CAP_COMMON_CFG        1U
+#define VIRTIO_PCI_CAP_NOTIFY_CFG        2U
+#define VIRTIO_PCI_CAP_ISR_CFG           3U
+#define VIRTIO_PCI_CAP_DEVICE_CFG        4U
+#define VIRTIO_PCI_CAP_SHARED_MEMORY_CFG 8U
+#define VIRTIO_GPU_SHM_ID_HOST_VISIBLE   1U
+
+typedef struct {
+    uint32_t device_feature_select;
+    uint32_t device_feature;
+    uint32_t driver_feature_select;
+    uint32_t driver_feature;
+    uint16_t msix_config;
+    uint16_t num_queues;
+    uint8_t device_status;
+    uint8_t config_generation;
+    uint16_t queue_select;
+    uint16_t queue_size;
+    uint16_t queue_msix_vector;
+    uint16_t queue_enable;
+    uint16_t queue_notify_off;
+    uint32_t queue_desc_lo;
+    uint32_t queue_desc_hi;
+    uint32_t queue_avail_lo;
+    uint32_t queue_avail_hi;
+    uint32_t queue_used_lo;
+    uint32_t queue_used_hi;
+} VirtioPciCommonCfg;
+
+_Static_assert(sizeof(VirtioPciCommonCfg) == 56U,
+               "VirtioPciCommonCfg layout mismatch");
+_Static_assert(offsetof(VirtioPciCommonCfg, device_status) == 20U,
+               "VirtioPciCommonCfg device_status offset mismatch");
+_Static_assert(offsetof(VirtioPciCommonCfg, queue_select) == 22U,
+               "VirtioPciCommonCfg queue_select offset mismatch");
+_Static_assert(offsetof(VirtioPciCommonCfg, queue_enable) == 28U,
+               "VirtioPciCommonCfg queue_enable offset mismatch");
+_Static_assert(offsetof(VirtioPciCommonCfg, queue_desc_lo) == 32U,
+               "VirtioPciCommonCfg queue_desc_lo offset mismatch");
+
 #define VIRTIO_MMIO_MAGIC_VALUE         0x000U
 #define VIRTIO_MMIO_VERSION             0x004U
 #define VIRTIO_MMIO_DEVICE_ID           0x008U
@@ -56,11 +96,11 @@
 #define VIRTIO_MMIO_INT_VRING  (1U << 0)
 #define VIRTIO_MMIO_INT_CONFIG (1U << 1)
 
-#define VIRTIO_GPU_CFG_EVENTS_READ  0x100U
-#define VIRTIO_GPU_CFG_EVENTS_CLEAR 0x104U
-#define VIRTIO_GPU_CFG_NUM_SCANOUTS 0x108U
-#define VIRTIO_GPU_CFG_NUM_CAPSETS  0x10CU
-#define VIRTIO_GPU_EVENT_DISPLAY    (1U << 0)
+#define VIRTIO_GPU_DEV_CFG_EVENTS_READ  0x00U
+#define VIRTIO_GPU_DEV_CFG_EVENTS_CLEAR 0x04U
+#define VIRTIO_GPU_DEV_CFG_NUM_SCANOUTS 0x08U
+#define VIRTIO_GPU_DEV_CFG_NUM_CAPSETS  0x0CU
+#define VIRTIO_GPU_EVENT_DISPLAY        (1U << 0)
 
 #define VRING_DESC_F_NEXT  1U
 #define VRING_DESC_F_WRITE 2U
@@ -436,6 +476,23 @@ typedef struct {
 
 typedef struct {
     volatile uint32_t* registers;
+    uint8_t is_pci;
+    uint32_t pci_cfg_handle;
+    const volatile uint8_t* pci_cfg;
+    volatile uint8_t* pci_bar0;
+    size_t pci_bar0_bytes;
+    volatile VirtioPciCommonCfg* pci_common;
+    volatile uint8_t* pci_notify_base;
+    uint32_t pci_notify_bytes;
+    uint32_t pci_notify_off_mult;
+    const volatile uint8_t* pci_isr;
+    volatile uint8_t* pci_device_cfg;
+    uint16_t pci_queue_notify_off[2];
+    uint32_t hostmem_handle;
+    uint64_t hostmem_bytes;
+    uint8_t hostmem_ready;
+    uint8_t blob_supported;
+    uint8_t context_init_supported;
     uint32_t device_handle;
     uint32_t system_handle;
     uint64_t counter_freq;

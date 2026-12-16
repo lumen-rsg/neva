@@ -341,8 +341,13 @@ int vm_area_spec_valid(const VmAreaSpec* spec) {
                 && (spec->attributes & (VM_AREA_LOCKED | VM_AREA_RESERVED))
                     == (VM_AREA_LOCKED | VM_AREA_RESERVED);
         case VM_AREA_SHM:
-        case VM_AREA_DEVICE:
             return layout == VM_LAYOUT_SHM_ARENA && spec->object
+                && (spec->map_flags & VM_MAP_DONTFORK) != 0
+                && (spec->attributes & VM_AREA_RESERVED) != 0;
+        case VM_AREA_DEVICE:
+            return (layout == VM_LAYOUT_SHM_ARENA
+                    || layout == VM_LAYOUT_MMAP_ARENA)
+                && spec->object
                 && (spec->map_flags & VM_MAP_DONTFORK) != 0
                 && (spec->attributes & VM_AREA_RESERVED) != 0;
         case VM_AREA_ANONYMOUS:

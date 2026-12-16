@@ -59,7 +59,7 @@ static uint64_t device_rpc_query(const NevaDeviceObject* device,
         .device_class = device->device_class,
         .flags = device->flags,
         .irq_count = device->has_irq ? 1 : 0,
-        .mmio_count = device->has_mmio ? 1 : 0,
+        .mmio_count = device->mmio_count,
         .dma_mode = device->dma_mode,
         .reset_generation = device->reset_generation,
         .hardware_id = device->hardware_id,
@@ -69,13 +69,16 @@ static uint64_t device_rpc_query(const NevaDeviceObject* device,
 
 static uint64_t device_rpc_open_mmio(NevaDeviceObject* device,
                                      const NevaMessage* message) {
-    if (!device->has_mmio) return NEVA_STATUS_NOT_SUPPORTED;
+    if (!device->has_mmio || device->mmio_count == 0U) {
+        return NEVA_STATUS_NOT_SUPPORTED;
+    }
     NevaDeviceResourceOpenV1 request;
     NevaStatus status = device_copy_request(message, &request, sizeof(request));
     if (status != NEVA_STATUS_OK) return status;
     if (request.magic != NEVA_DEVICE_RESOURCE_OPEN_MAGIC
         || request.version != NEVA_DEVICE_ABI_VERSION
-        || request.size != sizeof(request) || request.resource_index != 0
+        || request.size != sizeof(request)
+        || request.resource_index >= device->mmio_count
         || request.expected_reset_generation != device->reset_generation
         || request.flags != 0 || request.reserved != 0
         || (request.requested_rights
@@ -85,17 +88,19 @@ static uint64_t device_rpc_open_mmio(NevaDeviceObject* device,
         return request.expected_reset_generation != device->reset_generation
             ? NEVA_STATUS_STALE : NEVA_STATUS_INVALID_ARGUMENT;
     }
+    const DeviceMmioRegion* reg = &device->mmio_regions[request.resource_index];
     NevaMmioObject* region = vm_failure_test_should_fail(VM_FAILURE_RESOURCE)
         ? NULL : (NevaMmioObject*)kmalloc(sizeof(*region));
     if (!region) return NEVA_STATUS_NO_MEMORY;
     object_init_typed(&region->base, &g_device_mmio_vtable,
                       NEVA_OBJECT_MMIO_REGION);
     region->device = (NevaDeviceObject*)object_acquire(&device->base);
-    region->physical_base = device->mmio_base;
-    region->resource_id = (device->device_id << 8) | 1U;
-    region->byte_length = device->mmio_bytes;
-    region->page_offset = (uint32_t)(device->mmio_base & (PAGE_SIZE - 1));
-    region->flags = NEVA_MMIO_FLAGS_MASK;
+    region->physical_base = reg->physical_base;
+    region->resource_id = (device->device_id << 8)
+        | (uint64_t)(request.resource_index + 1U);
+    region->byte_length = reg->byte_length;
+    region->page_offset = (uint32_t)(reg->physical_base & (PAGE_SIZE - 1));
+    region->flags = reg->flags ? reg->flags : NEVA_MMIO_FLAGS_MASK;
     region->mapping_generation = 1;
     region->reset_generation = device->reset_generation;
     uint32_t rights = request.requested_rights;

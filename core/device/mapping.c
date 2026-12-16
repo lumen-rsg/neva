@@ -62,6 +62,10 @@ uintptr_t device_map_resource(NevaThread* thread, NevaObject* object,
     if (vm_area_select_free_range(&address_space->vm.areas,
                                   USER_SHM_BASE, USER_SHM_TOP, length,
                                   VM_SEARCH_BOTTOM_UP, &virtual_address)
+            != NEVA_STATUS_OK
+        && vm_area_select_free_range(&address_space->vm.areas,
+                                     USER_MMAP_BASE, USER_MMAP_TOP, length,
+                                     VM_SEARCH_BOTTOM_UP, &virtual_address)
             != NEVA_STATUS_OK) {
         vm_address_unlock(&address_space->vm, irq_state);
         vm_address_unpin(&address_space->vm);

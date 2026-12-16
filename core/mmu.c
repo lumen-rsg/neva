@@ -207,7 +207,9 @@ static int map_page_internal(AddressSpace* as, uintptr_t vaddr,
     if ((paddr & (MMU_PAGE_SIZE - 1)) != 0) return -1;
     if (!user_mapping_matches_area(as, vaddr, flags)) return -1;
 
-    int account_resident = (flags & PTE_USER) != 0 && as != &kernel_as;
+    int account_resident = (flags & PTE_USER) != 0
+        && (flags & PTE_BACKING_MASK) != PTE_BACKING_DEVICE
+        && as != &kernel_as;
     if (account_resident) {
         NevaStatus quota_status = vm_quota_resident_acquire(&as->vm);
         if (quota_status != NEVA_STATUS_OK) return quota_status;
@@ -443,7 +445,9 @@ uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr) {
 
     uintptr_t paddr = pte_to_paddr(*pte);
     uint64_t flags = *pte & ~0x0000FFFFFFFFF000ULL;
-    int account_resident = (flags & PTE_USER) != 0 && as != &kernel_as;
+    int account_resident = (flags & PTE_USER) != 0
+        && (flags & PTE_BACKING_MASK) != PTE_BACKING_DEVICE
+        && as != &kernel_as;
     if (account_resident) vm_quota_dematerialize(&as->vm, vaddr);
     *pte = 0;
     // A frame may become reusable only after every participating CPU has
@@ -475,7 +479,9 @@ static void flush_unmap_batch(AddressSpace* as, MmuUnmapBatchEntry* batch,
     }
     for (uint32_t i = 0; i < n; i++) {
         mapping_frame_release(batch[i].paddr, batch[i].flags);
-        if ((batch[i].flags & PTE_USER) != 0 && as != &kernel_as) {
+        if ((batch[i].flags & PTE_USER) != 0
+            && (batch[i].flags & PTE_BACKING_MASK) != PTE_BACKING_DEVICE
+            && as != &kernel_as) {
             vm_quota_resident_release(&as->vm);
         }
     }
@@ -520,7 +526,9 @@ void mmu_unmap_range(AddressSpace* as, uintptr_t start, uintptr_t end) {
             if (*pte & PTE_VALID) {
                 uintptr_t paddr = pte_to_paddr(*pte);
                 uint64_t flags = *pte & ~0x0000FFFFFFFFF000ULL;
-                if ((flags & PTE_USER) != 0 && as != &kernel_as) {
+                if ((flags & PTE_USER) != 0
+                    && (flags & PTE_BACKING_MASK) != PTE_BACKING_DEVICE
+                    && as != &kernel_as) {
                     vm_quota_dematerialize(&as->vm, va);
                 }
                 *pte = 0;
@@ -673,6 +681,24 @@ uint64_t mmu_user_page_state(AddressSpace* as, uintptr_t vaddr) {
     vm_address_unlock(&as->vm, irq_state);
     vm_address_unpin(&as->vm);
     return state;
+}
+
+int mmu_map_kernel_mmio(uintptr_t physical_base, size_t byte_length) {
+    if (!kernel_mappings.pgd || byte_length == 0) return -1;
+    uintptr_t start = physical_base & ~((uintptr_t)MMU_PAGE_SIZE - 1);
+    if (physical_base - start > SIZE_MAX - byte_length) return -1;
+    size_t aligned = ((physical_base - start + byte_length + MMU_PAGE_SIZE - 1)
+                      & ~(size_t)(MMU_PAGE_SIZE - 1));
+    for (size_t off = 0; off < aligned; off += MMU_PAGE_SIZE) {
+        uintptr_t pa = start + off;
+        uintptr_t va = KERNEL_MMIO_BASE + pa;
+        if (mmu_get_physical(&kernel_mappings, va) != 0) continue;
+        if (mmu_map_page(&kernel_mappings, va, pa, PTE_DEVICE) < 0) {
+            return -1;
+        }
+    }
+    arch_mmu_publish_pte();
+    return 0;
 }
 
 int mmu_map_range(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr,
@@ -969,14 +995,15 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
                     if (pte_table[pte_i] & PTE_USER) {
                         uintptr_t paddr = pte_to_paddr(pte_table[pte_i]);
                         uint64_t pte = pte_table[pte_i];
+                        int account = (pte & PTE_BACKING_MASK) != PTE_BACKING_DEVICE;
                         uintptr_t vaddr = ((uintptr_t)pgd_i << MMU_PGD_SHIFT)
                             | ((uintptr_t)pud_i << MMU_PUD_SHIFT)
                             | ((uintptr_t)pmd_i << MMU_PMD_SHIFT)
                             | ((uintptr_t)pte_i << MMU_PTE_SHIFT);
-                        vm_quota_dematerialize(&as->vm, vaddr);
+                        if (account) vm_quota_dematerialize(&as->vm, vaddr);
                         pte_table[pte_i] = 0; // Clear the entry
                         mapping_frame_release(paddr, pte);
-                        vm_quota_resident_release(&as->vm);
+                        if (account) vm_quota_resident_release(&as->vm);
                     }
                 }
 

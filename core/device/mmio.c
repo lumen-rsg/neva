@@ -33,9 +33,40 @@ static uint64_t mmio_rpc_map(NevaObject* object, const NevaMmioObject* region,
     if (request.magic != NEVA_MMIO_MAP_MAGIC
         || request.version != NEVA_DEVICE_ABI_VERSION
         || request.size != sizeof(request) || request.reserved != 0
-        || request.offset != 0 || request.length != region->byte_length
         || request.flags == 0
+        || (request.flags & ~NEVA_MMIO_FLAGS_MASK) != 0
         || (request.flags & ~region->flags) != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if ((region->flags & NEVA_MMIO_FLAG_DIRECT) != 0) {
+        if ((region->physical_base & (PAGE_SIZE - 1)) != 0
+            || (request.offset & (PAGE_SIZE - 1)) != 0
+            || (request.length & (PAGE_SIZE - 1)) != 0
+            || request.length == 0
+            || request.offset > region->byte_length
+            || request.length > region->byte_length - request.offset
+            || (request.length / PAGE_SIZE) > UINT32_MAX) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        if (device_reserve_mapping_slot(message->caller) < 0) {
+            return NEVA_STATUS_LIMIT_REACHED;
+        }
+        uint64_t attr = (region->flags & NEVA_MMIO_FLAG_PREFETCHABLE) != 0
+            ? PTE_ATTR_NORMAL_NC : PTE_ATTR_DEVICE;
+        uint64_t pte_flags = PTE_VALID | PTE_AF | PTE_NG | PTE_USER
+            | PTE_INNER_SH | attr | PTE_PXN | PTE_UXN | PTE_BACKING_DEVICE;
+        if ((request.flags & NEVA_MMIO_FLAG_WRITE) == 0) {
+            pte_flags |= PTE_RO;
+        }
+        uintptr_t mapped = device_map_resource(
+            message->caller, object, region->resource_id,
+            region->physical_base + (uintptr_t)request.offset,
+            (uint32_t)(request.length / PAGE_SIZE), pte_flags,
+            (request.flags & NEVA_MMIO_FLAG_WRITE)
+                ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ);
+        return mapped ? mapped : (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+    }
+    if (request.offset != 0 || request.length != region->byte_length) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     if (device_reserve_mapping_slot(message->caller) < 0) {

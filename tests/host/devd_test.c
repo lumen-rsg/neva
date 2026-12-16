@@ -62,6 +62,12 @@ static void test_hardware_matching(void) {
     assert(strcmp(gpu->driver_artifact, "drv-virtio-gpu") == 0);
     assert(strcmp(gpu->name_prefix, "disp") == 0);
 
+    const NevaDriverMatchRule* gpu_pci = neva_devd_match_hardware(
+        0x1AF4U, NEVA_HW_ID_VIRTIO_GPU_PCI, NEVA_DEVICE_DISPLAY);
+    assert(gpu_pci != NULL);
+    assert(strcmp(gpu_pci->driver_artifact, "drv-virtio-gpu") == 0);
+    assert(strcmp(gpu_pci->name_prefix, "disp") == 0);
+
     const NevaDriverMatchRule* inp = neva_devd_match_hardware(
         0x554D4551U, NEVA_HW_ID_VIRTIO_INPUT, NEVA_DEVICE_INPUT);
     assert(inp != NULL);

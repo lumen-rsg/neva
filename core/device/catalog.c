@@ -93,7 +93,7 @@ static uint64_t catalog_rpc_list(NevaDeviceCatalogObject* catalog,
         entries[i].device_class = device->device_class;
         entries[i].flags = device->flags;
         entries[i].irq_count = device->has_irq ? 1 : 0;
-        entries[i].mmio_count = device->has_mmio ? 1 : 0;
+        entries[i].mmio_count = (uint16_t)device->mmio_count;
         entries[i].dma_mode = device->dma_mode;
         entries[i].vendor_id = device->vendor_id;
         entries[i].hardware_id = device->hardware_id;
@@ -219,6 +219,28 @@ static void device_object_init(NevaDeviceObject* device,
     format_device_name(device->name, desc->name, desc->instance_index);
     device->mmio_base = desc->mmio_base;
     device->mmio_bytes = desc->mmio_bytes;
+    device->mmio_count = 0;
+    if (desc->mmio_count > 0U) {
+        uint32_t n = desc->mmio_count < NEVA_DEVICE_MMIO_MAX
+            ? desc->mmio_count : NEVA_DEVICE_MMIO_MAX;
+        for (uint32_t i = 0; i < n; i++) {
+            device->mmio_regions[i] = desc->mmio_regions[i];
+        }
+        device->mmio_count = n;
+        device->mmio_base = desc->mmio_regions[0].physical_base;
+        device->mmio_bytes = desc->mmio_regions[0].byte_length;
+        device->has_mmio = 1;
+    } else if (desc->has_mmio) {
+        device->mmio_regions[0] = (DeviceMmioRegion){
+            .physical_base = desc->mmio_base,
+            .byte_length = desc->mmio_bytes,
+            .flags = NEVA_MMIO_FLAGS_MASK,
+        };
+        device->mmio_count = 1U;
+        device->has_mmio = 1;
+    } else {
+        device->has_mmio = 0;
+    }
     device->device_id = desc->device_id;
     device->vendor_id = desc->vendor_id;
     device->hardware_id = desc->hardware_id;
@@ -228,7 +250,6 @@ static void device_object_init(NevaDeviceObject* device,
     device->reset_generation = 1;
     device->present = 1;
     device->has_irq = desc->has_irq;
-    device->has_mmio = desc->has_mmio;
     device->level_irq = desc->level_irq;
     device->is_usb = desc->is_usb;
     device->transport_context = desc->transport_context;

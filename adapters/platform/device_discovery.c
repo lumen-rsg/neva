@@ -9,6 +9,8 @@
 #include "mmu.h"
 #include "physical_access.h"
 
+int platform_discover_pci_devices(const DtbInfo* hardware);
+
 #define VIRTIO_MMIO_FALLBACK_BASE 0x0A000000UL
 #define VIRTIO_MMIO_STRIDE 0x200UL
 #define VIRTIO_MMIO_RESOURCE_BYTES 0x200UL
@@ -164,7 +166,8 @@ int platform_devices_discover(const DeviceInfo* info) {
     }
     const DtbInfo* hardware =
         (info && info->valid) ? (const DtbInfo*)info->platform_handle : NULL;
-    return discover_virtio_devices(hardware);
+    if (discover_virtio_devices(hardware) < 0) return -1;
+    return platform_discover_pci_devices(hardware);
 }
 
 int platform_devices_register_usb(void) {

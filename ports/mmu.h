@@ -50,6 +50,9 @@ void mmu_destroy_user_mapping(AddressSpace* as);
 // descriptors unchanged and returns -1.
 int mmu_fork_user_mapping(AddressSpace* child, AddressSpace* parent);
 
+// Map a physical MMIO range into the shared kernel MMIO window (TTBR1).
+int mmu_map_kernel_mmio(uintptr_t physical_base, size_t byte_length);
+
 // Map a single page: virtual → physical with given flags. EL0 callers must
 // publish a covering typed VMA and hold either its VM lock or exclusive
 // ownership of an unpublished address space.

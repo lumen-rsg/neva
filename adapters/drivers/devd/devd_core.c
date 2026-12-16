@@ -60,6 +60,16 @@ static const NevaDriverMatchRule g_hw_rules[] = {
     },
     {
         .vendor_id = NEVA_MATCH_ANY_VENDOR,
+        .hardware_id = NEVA_HW_ID_VIRTIO_GPU_PCI,
+        .device_class = NEVA_DEVICE_DISPLAY,
+        .interface_id = NEVA_DISPLAY_DRIVER_INTERFACE_ID,
+        .capabilities = NEVA_DISPLAY_CAPS_MASK,
+        .method_rights = DISPLAY_METHODS_MASK,
+        .driver_artifact = "drv-virtio-gpu",
+        .name_prefix = "disp",
+    },
+    {
+        .vendor_id = NEVA_MATCH_ANY_VENDOR,
         .hardware_id = NEVA_HW_ID_VIRTIO_INPUT,
         .device_class = NEVA_DEVICE_INPUT,
         .interface_id = NEVA_INPUT_DRIVER_INTERFACE_ID,

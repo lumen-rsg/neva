@@ -127,7 +127,7 @@ static uint64_t irq_rpc_query(NevaIrqObject* irq, const NevaMessage* message) {
         .version = NEVA_DEVICE_ABI_VERSION,
         .size = sizeof(info),
         .intid = irq->intid,
-        .trigger = NEVA_IRQ_EDGE,
+        .trigger = irq->device->level_irq ? NEVA_IRQ_LEVEL : NEVA_IRQ_EDGE,
         .polarity = NEVA_IRQ_ACTIVE_HIGH,
         .generation = irq->generation,
         .flags = NEVA_IRQ_FLAG_MASK_ON_DELIVERY,

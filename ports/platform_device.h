@@ -1,7 +1,14 @@
 #pragma once
 #include "device_info.h"
+#include "device_abi.h"
 #include <stddef.h>
 #include <stdint.h>
+
+typedef struct {
+    uintptr_t physical_base;
+    size_t byte_length;
+    uint32_t flags;
+} DeviceMmioRegion;
 
 // Boot-owned hardware description. Callbacks fence a transport and mediate
 // register access; protocol and filesystem policy belong to its EL0 driver.
@@ -24,6 +31,8 @@ typedef struct DeviceDescriptor {
     uint32_t instance_index;
     uintptr_t mmio_base;
     size_t mmio_bytes;
+    uint32_t mmio_count;
+    DeviceMmioRegion mmio_regions[NEVA_DEVICE_MMIO_MAX];
     uint64_t device_id;
     uint32_t vendor_id;
     uint32_t hardware_id;

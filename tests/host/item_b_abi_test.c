@@ -329,6 +329,9 @@ ABI_ASSERT(sizeof(NevaPagerFileInfoV1) == 64U);
 ABI_ASSERT(sizeof(NevaPagerCacheInfoV1) == 88U);
 ABI_ASSERT(sizeof(NevaDeviceRemoveV1) == 32U);
 ABI_ASSERT(sizeof(NevaBlockQueueStatsV1) == 48U);
+ABI_ASSERT(NEVA_HW_ID_VIRTIO_GPU_PCI == NEVA_HARDWARE_ID(NEVA_BUS_PCI, 0x1050U));
+ABI_ASSERT(NEVA_MMIO_FLAG_DIRECT == (1U << 2));
+ABI_ASSERT(NEVA_MMIO_FLAG_PREFETCHABLE == (1U << 3));
 
 int main(void) {
     puts("item_b_abi_test: PASS");
