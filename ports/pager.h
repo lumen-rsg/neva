@@ -59,12 +59,14 @@ typedef enum {
     VM_OBJECT_FLAG_PAGER_BACKED = 1U << 1,
     VM_OBJECT_FLAG_RESIZABLE = 1U << 2,
     VM_OBJECT_FLAG_EXECUTABLE = 1U << 3,
+    VM_OBJECT_FLAG_DEVICE_APERTURE = 1U << 4,
 } VmObjectFlags;
 
 #define VM_OBJECT_FLAGS_MASK (VM_OBJECT_FLAG_ANONYMOUS \
                               | VM_OBJECT_FLAG_PAGER_BACKED \
                               | VM_OBJECT_FLAG_RESIZABLE \
-                              | VM_OBJECT_FLAG_EXECUTABLE)
+                              | VM_OBJECT_FLAG_EXECUTABLE \
+                              | VM_OBJECT_FLAG_DEVICE_APERTURE)
 
 typedef enum {
     PAGER_INVALIDATE_DISCARD_CLEAN = 1U << 0,

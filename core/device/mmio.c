@@ -1,8 +1,10 @@
 #include "device_internal.h"
 #include "arch_mmio.h"
 #include "arch_trap.h"
+#include "handle.h"
 #include "mmu.h"
 #include "user_access.h"
+#include "vm_object.h"
 
 void device_mmio_destroy(NevaObject* object) {
     NevaMmioObject* region = (NevaMmioObject*)object;
@@ -103,6 +105,51 @@ static uint64_t mmio_rpc_unmap(NevaObject* object, NevaMmioObject* region,
     return status;
 }
 
+static uint64_t mmio_rpc_create_vmo(NevaObject* object,
+                                    const NevaMmioObject* region,
+                                    const NevaMessage* message) {
+    if ((region->flags & NEVA_MMIO_FLAG_DIRECT) == 0) {
+        return NEVA_STATUS_NOT_SUPPORTED;
+    }
+    NevaMmioMapV1 request;
+    NevaStatus status = device_copy_request(message, &request, sizeof(request));
+    if (status != NEVA_STATUS_OK) return status;
+    if (request.magic != NEVA_MMIO_MAP_MAGIC
+        || request.version != NEVA_DEVICE_ABI_VERSION
+        || request.size != sizeof(request) || request.reserved != 0
+        || (region->physical_base & (PAGE_SIZE - 1)) != 0
+        || (request.offset & (PAGE_SIZE - 1)) != 0
+        || (request.length & (PAGE_SIZE - 1)) != 0
+        || request.length == 0
+        || request.offset > region->byte_length
+        || request.length > region->byte_length - request.offset
+        || request.flags == 0
+        || (request.flags & ~NEVA_MMIO_FLAGS_MASK) != 0
+        || (request.flags & ~region->flags) != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+
+    VmProt max_prot = (request.flags & NEVA_MMIO_FLAG_WRITE) != 0
+        ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ;
+    VmObject* vmo = vm_object_create_device_aperture(
+        object, region->physical_base + (uintptr_t)request.offset,
+        request.length, max_prot, region->flags);
+    if (!vmo) return NEVA_STATUS_NO_MEMORY;
+
+    uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_TRANSFER
+        | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_RPC;
+    if ((request.flags & NEVA_MMIO_FLAG_WRITE) != 0) {
+        rights |= HANDLE_RIGHT_WRITE;
+    }
+    neva_handle_t handle = process_handle_register(
+        message->caller, &vmo->base, rights);
+    if (handle == NEVA_INVALID_HANDLE) {
+        vmo->base.vtable->destroy(&vmo->base);
+        return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+    }
+    return handle;
+}
+
 static uint64_t mmio_rpc(NevaObject* object, const NevaMessage* message) {
     NevaMmioObject* region = (NevaMmioObject*)object;
     if (!message || !message->caller) return NEVA_STATUS_INVALID_ARGUMENT;
@@ -117,6 +164,8 @@ static uint64_t mmio_rpc(NevaObject* object, const NevaMessage* message) {
         return mmio_rpc_map(object, region, message);
     case MMIO_RPC_UNMAP:
         return mmio_rpc_unmap(object, region, message);
+    case MMIO_RPC_CREATE_VMO:
+        return mmio_rpc_create_vmo(object, region, message);
     default:
         return NEVA_STATUS_NOT_SUPPORTED;
     }

@@ -66,6 +66,7 @@ typedef enum {
     MMIO_RPC_QUERY = 1,
     MMIO_RPC_MAP = 2,
     MMIO_RPC_UNMAP = 3,
+    MMIO_RPC_CREATE_VMO = 4,
 } MmioRpc;
 
 typedef enum {

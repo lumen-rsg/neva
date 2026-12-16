@@ -209,6 +209,49 @@ static void destroy_resource_entry(VirtioGpuDevice* dev, Gpu3DResource* res) {
     if (!dev || !res || !res->active) return;
 
     VirtioGpuCtrlHeader resp = {0};
+    if (res->is_blob) {
+        if (res->blob_mapped) {
+            VirtioGpuResourceUnmapBlob unmap = {
+                .header = {
+                    .type = VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB,
+                    .ctx_id = res->ctx_id,
+                },
+                .resource_id = res->res_id,
+            };
+            (void)vgpu_send_ctrl_cmd_ext(
+                dev, &unmap, sizeof(unmap), 0ULL, 0U, &resp, sizeof(resp));
+            for (uint32_t i = 0U; i < res->hostmem_page_count; i++) {
+                uint32_t p = res->hostmem_start_page + i;
+                if (p < dev->hostmem_total_pages) {
+                    dev->hostmem_used_bits[p / 64U] &= ~(1ULL << (p % 64U));
+                }
+            }
+        }
+        VirtioGpuCtxResource detach_ctx = {
+            .header = {
+                .type = VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE,
+                .ctx_id = res->ctx_id,
+            },
+            .resource_id = res->res_id,
+        };
+        memset(&resp, 0, sizeof(resp));
+        (void)vgpu_send_ctrl_cmd_ext(
+            dev, &detach_ctx, sizeof(detach_ctx), 0ULL, 0U, &resp, sizeof(resp));
+
+        VirtioGpuResourceUnref unref = {
+            .header = {
+                .type = VIRTIO_GPU_CMD_RESOURCE_UNREF,
+                .ctx_id = res->ctx_id,
+            },
+            .resource_id = res->res_id,
+        };
+        memset(&resp, 0, sizeof(resp));
+        (void)vgpu_send_ctrl_cmd_ext(
+            dev, &unref, sizeof(unref), 0ULL, 0U, &resp, sizeof(resp));
+        memset(res, 0, sizeof(*res));
+        return;
+    }
+
     VirtioGpuCtxResource detach_ctx = {
         .header = {
             .type = VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE,
@@ -296,6 +339,10 @@ static NevaStatus handle_query(const VirtioGpuDevice* dev,
     if (call->payload_length != sizeof(NevaGpuInfoV1)) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
+    uint32_t flags = 0U;
+    if (dev->blob_supported) flags |= NEVA_GPU_INFO_FLAG_RESOURCE_BLOB;
+    if (dev->context_init_supported) flags |= NEVA_GPU_INFO_FLAG_CONTEXT_INIT;
+    if (dev->hostmem_ready) flags |= NEVA_GPU_INFO_FLAG_HOST_VISIBLE;
     NevaGpuInfoV1 info = {
         .magic = NEVA_GPU_INFO_MAGIC,
         .version = NEVA_DISPLAY_SERVICE_ABI_VERSION,
@@ -305,6 +352,7 @@ static NevaStatus handle_query(const VirtioGpuDevice* dev,
         .supported_capset_mask = dev->supported_capset_mask,
         .cmd_vmo_bytes = VGPU_3D_CMD_VMO_BYTES,
         .max_resource_bytes = VGPU_3D_MAX_RESOURCE_BYTES,
+        .flags = flags,
     };
     memcpy((void*)(uintptr_t)call->arg0, &info, sizeof(info));
     return NEVA_STATUS_OK;
@@ -653,6 +701,218 @@ static NevaStatus handle_resource_create_3d(VirtioGpuDevice* dev,
     return NEVA_STATUS_OK;
 }
 
+static int hostmem_alloc_pages(VirtioGpuDevice* dev, uint32_t npages,
+                               uint32_t* start_out) {
+    if (!dev->hostmem_ready || npages == 0U
+        || npages > dev->hostmem_total_pages) {
+        return -1;
+    }
+    uint32_t run_start = 0U;
+    uint32_t run_len = 0U;
+    for (uint32_t p = 0U; p < dev->hostmem_total_pages; p++) {
+        uint64_t word = dev->hostmem_used_bits[p / 64U];
+        if ((word & (1ULL << (p % 64U))) == 0ULL) {
+            if (run_len == 0U) run_start = p;
+            run_len++;
+            if (run_len == npages) {
+                for (uint32_t k = 0U; k < npages; k++) {
+                    uint32_t idx = run_start + k;
+                    dev->hostmem_used_bits[idx / 64U] |= (1ULL << (idx % 64U));
+                }
+                *start_out = run_start;
+                return 0;
+            }
+        } else {
+            run_len = 0U;
+        }
+    }
+    return -1;
+}
+
+static void hostmem_free_pages(VirtioGpuDevice* dev, uint32_t start,
+                               uint32_t npages) {
+    for (uint32_t k = 0U; k < npages; k++) {
+        uint32_t idx = start + k;
+        if (idx < dev->hostmem_total_pages) {
+            dev->hostmem_used_bits[idx / 64U] &= ~(1ULL << (idx % 64U));
+        }
+    }
+}
+
+static NevaStatus handle_resource_create_blob(VirtioGpuDevice* dev,
+                                              const NevaServiceInvocation* call,
+                                              uint32_t* out_handle) {
+    if (!dev->blob_supported) return NEVA_STATUS_NOT_SUPPORTED;
+    if (call->payload_length != sizeof(NevaGpuResourceCreateBlobV1)) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    NevaGpuResourceCreateBlobV1* req =
+        (NevaGpuResourceCreateBlobV1*)(uintptr_t)call->arg0;
+    if (req->magic != NEVA_GPU_BLOB_CREATE_MAGIC
+        || req->version != NEVA_DISPLAY_SERVICE_ABI_VERSION
+        || req->size != sizeof(*req)
+        || req->blob_mem != VIRTIO_GPU_BLOB_MEM_HOST3D
+        || req->byte_size == 0ULL
+        || req->byte_size > (64ULL * 1024ULL * 1024ULL)) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (!find_ctx(dev, req->ctx_id)) return NEVA_STATUS_NOT_FOUND;
+
+    int res_slot = -1;
+    for (uint32_t i = 0U; i < VGPU_3D_MAX_RESOURCES; i++) {
+        if (!dev->resources[i].active) {
+            res_slot = (int)i;
+            break;
+        }
+    }
+    if (res_slot < 0) return NEVA_STATUS_NO_MEMORY;
+
+    uint32_t alloc_bytes = align_page_u32((uint32_t)req->byte_size);
+    if (alloc_bytes < VGPU_3D_PAGE_BYTES) alloc_bytes = VGPU_3D_PAGE_BYTES;
+    uint32_t npages = alloc_bytes / VGPU_3D_PAGE_BYTES;
+
+    uint32_t res_id = alloc_next_res_id(dev);
+    if (res_id == 0U) return NEVA_STATUS_NO_MEMORY;
+
+    VirtioGpuResourceCreateBlob create_blob = {
+        .header = {
+            .type = VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB,
+            .ctx_id = req->ctx_id,
+        },
+        .resource_id = res_id,
+        .blob_mem = req->blob_mem,
+        .blob_flags = req->blob_flags,
+        .nr_entries = 0U,
+        .blob_id = req->blob_id,
+        .size = alloc_bytes,
+    };
+    VirtioGpuCtrlHeader resp = {0};
+    if (vgpu_send_ctrl_cmd_ext(dev, &create_blob, sizeof(create_blob),
+                               0ULL, 0U, &resp, sizeof(resp)) < 0
+        || resp.type != VIRTIO_GPU_RESP_OK_NODATA) {
+        return NEVA_STATUS_IO;
+    }
+
+    VirtioGpuCtxResource attach_ctx = {
+        .header = {
+            .type = VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
+            .ctx_id = req->ctx_id,
+        },
+        .resource_id = res_id,
+    };
+    memset(&resp, 0, sizeof(resp));
+    if (vgpu_send_ctrl_cmd_ext(dev, &attach_ctx, sizeof(attach_ctx), 0ULL, 0U,
+                               &resp, sizeof(resp)) < 0
+        || resp.type != VIRTIO_GPU_RESP_OK_NODATA) {
+        VirtioGpuResourceUnref unref = {
+            .header = { .type = VIRTIO_GPU_CMD_RESOURCE_UNREF, .ctx_id = req->ctx_id },
+            .resource_id = res_id,
+        };
+        memset(&resp, 0, sizeof(resp));
+        (void)vgpu_send_ctrl_cmd_ext(
+            dev, &unref, sizeof(unref), 0ULL, 0U, &resp, sizeof(resp));
+        return NEVA_STATUS_IO;
+    }
+
+    int mapped = 0;
+    uint32_t hm_start = 0U;
+    uint32_t map_info = 0U;
+    uint32_t vmo_handle = NEVA_INVALID_HANDLE;
+
+    if ((req->blob_flags & VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE) != 0U) {
+        if (hostmem_alloc_pages(dev, npages, &hm_start) < 0) {
+            VirtioGpuCtxResource detach_ctx = {
+                .header = { .type = VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, .ctx_id = req->ctx_id },
+                .resource_id = res_id,
+            };
+            VirtioGpuResourceUnref unref = {
+                .header = { .type = VIRTIO_GPU_CMD_RESOURCE_UNREF, .ctx_id = req->ctx_id },
+                .resource_id = res_id,
+            };
+            (void)vgpu_send_ctrl_cmd_ext(dev, &detach_ctx, sizeof(detach_ctx), 0ULL, 0U, &resp, sizeof(resp));
+            (void)vgpu_send_ctrl_cmd_ext(dev, &unref, sizeof(unref), 0ULL, 0U, &resp, sizeof(resp));
+            return NEVA_STATUS_NO_MEMORY;
+        }
+        uint64_t hm_off = (uint64_t)hm_start * VGPU_3D_PAGE_BYTES;
+        VirtioGpuResourceMapBlob map_blob = {
+            .header = {
+                .type = VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB,
+                .ctx_id = req->ctx_id,
+            },
+            .resource_id = res_id,
+            .offset = hm_off,
+        };
+        VirtioGpuRespMapInfo map_resp = {0};
+        if (vgpu_send_ctrl_cmd_ext(dev, &map_blob, sizeof(map_blob), 0ULL, 0U,
+                                   &map_resp, sizeof(map_resp)) < 0
+            || map_resp.header.type != VIRTIO_GPU_RESP_OK_MAP_INFO) {
+            hostmem_free_pages(dev, hm_start, npages);
+            VirtioGpuCtxResource detach_ctx = {
+                .header = { .type = VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, .ctx_id = req->ctx_id },
+                .resource_id = res_id,
+            };
+            VirtioGpuResourceUnref unref = {
+                .header = { .type = VIRTIO_GPU_CMD_RESOURCE_UNREF, .ctx_id = req->ctx_id },
+                .resource_id = res_id,
+            };
+            (void)vgpu_send_ctrl_cmd_ext(dev, &detach_ctx, sizeof(detach_ctx), 0ULL, 0U, &resp, sizeof(resp));
+            (void)vgpu_send_ctrl_cmd_ext(dev, &unref, sizeof(unref), 0ULL, 0U, &resp, sizeof(resp));
+            return NEVA_STATUS_IO;
+        }
+        map_info = map_resp.map_info;
+
+        NevaMmioMapV1 vmo_req = {
+            .magic = NEVA_MMIO_MAP_MAGIC,
+            .version = NEVA_DEVICE_ABI_VERSION,
+            .size = sizeof(vmo_req),
+            .offset = hm_off,
+            .length = alloc_bytes,
+            .flags = NEVA_MMIO_FLAGS_MASK,
+        };
+        int64_t created = (int64_t)sys_rpc(
+            dev->hostmem_handle, MMIO_RPC_CREATE_VMO,
+            (uint64_t)(uintptr_t)&vmo_req, sizeof(vmo_req));
+        if (created <= 0 || created > UINT32_MAX) {
+            VirtioGpuResourceUnmapBlob unmap = {
+                .header = { .type = VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, .ctx_id = req->ctx_id },
+                .resource_id = res_id,
+            };
+            (void)vgpu_send_ctrl_cmd_ext(dev, &unmap, sizeof(unmap), 0ULL, 0U, &resp, sizeof(resp));
+            hostmem_free_pages(dev, hm_start, npages);
+            VirtioGpuCtxResource detach_ctx = {
+                .header = { .type = VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, .ctx_id = req->ctx_id },
+                .resource_id = res_id,
+            };
+            VirtioGpuResourceUnref unref = {
+                .header = { .type = VIRTIO_GPU_CMD_RESOURCE_UNREF, .ctx_id = req->ctx_id },
+                .resource_id = res_id,
+            };
+            (void)vgpu_send_ctrl_cmd_ext(dev, &detach_ctx, sizeof(detach_ctx), 0ULL, 0U, &resp, sizeof(resp));
+            (void)vgpu_send_ctrl_cmd_ext(dev, &unref, sizeof(unref), 0ULL, 0U, &resp, sizeof(resp));
+            return NEVA_STATUS_NO_MEMORY;
+        }
+        vmo_handle = (uint32_t)created;
+        mapped = 1;
+    }
+
+    dev->resources[res_slot] = (Gpu3DResource){
+        .active = 1U,
+        .is_blob = 1U,
+        .blob_mapped = mapped ? 1U : 0U,
+        .res_id = res_id,
+        .ctx_id = req->ctx_id,
+        .byte_size = alloc_bytes,
+        .blob_mem = req->blob_mem,
+        .hostmem_start_page = hm_start,
+        .hostmem_page_count = mapped ? npages : 0U,
+    };
+    req->res_id = res_id;
+    req->allocated_bytes = alloc_bytes;
+    req->map_info = map_info;
+    *out_handle = vmo_handle;
+    return NEVA_STATUS_OK;
+}
+
 static NevaStatus handle_resource_op(VirtioGpuDevice* dev,
                                      const NevaServiceInvocation* call,
                                      int unref) {
@@ -667,6 +927,7 @@ static NevaStatus handle_resource_op(VirtioGpuDevice* dev,
     }
     Gpu3DResource* res = find_res(dev, req->ctx_id, req->res_id);
     if (!res) return NEVA_STATUS_NOT_FOUND;
+    if (res->is_blob) return NEVA_STATUS_INVALID_ARGUMENT;
 
     if (unref) {
         destroy_resource_entry(dev, res);
@@ -713,6 +974,7 @@ static NevaStatus handle_transfer_3d(VirtioGpuDevice* dev,
     if (!ctx) return NEVA_STATUS_NOT_FOUND;
     Gpu3DResource* res = find_res(dev, req->ctx_id, req->res_id);
     if (!res) return NEVA_STATUS_NOT_FOUND;
+    if (res->is_blob) return NEVA_STATUS_INVALID_ARGUMENT;
 
     if (req->data_length > res->byte_size
         || req->data_offset > res->byte_size - req->data_length) {
@@ -817,12 +1079,20 @@ static NevaStatus handle_submit_3d(VirtioGpuDevice* dev,
     vgpu_sync_dma_chunk(&dev->submit_dma, 0U, req->cmd_bytes, 0);
 
     uint64_t fence_id = ++dev->next_fence_id;
+    uint32_t wire_flags = VIRTIO_GPU_FLAG_FENCE;
+    uint8_t ring_idx = 0U;
+    if ((req->flags & NEVA_GPU_SUBMIT_FLAG_RING_IDX) != 0U) {
+        wire_flags |= VIRTIO_GPU_FLAG_INFO_RING_IDX;
+        ring_idx = (uint8_t)((req->flags >> NEVA_GPU_SUBMIT_RING_IDX_SHIFT)
+                             & NEVA_GPU_SUBMIT_RING_IDX_MASK);
+    }
     VirtioGpuCmdSubmit wire = {
         .header = {
             .type = VIRTIO_GPU_CMD_SUBMIT_3D,
-            .flags = VIRTIO_GPU_FLAG_FENCE,
+            .flags = wire_flags,
             .fence_id = fence_id,
             .ctx_id = req->ctx_id,
+            .ring_idx = ring_idx,
         },
         .size = req->cmd_bytes,
     };
@@ -887,6 +1157,8 @@ NevaStatus vgpu_3d_serve_call(VirtioGpuDevice* dev,
             return handle_submit_3d(dev, call);
         case GPU_DRIVER_RPC_WAIT:
             return handle_wait(dev, call);
+        case GPU_DRIVER_RPC_RESOURCE_CREATE_BLOB:
+            return handle_resource_create_blob(dev, call, out_handle);
         default:
             return NEVA_STATUS_NOT_SUPPORTED;
     }

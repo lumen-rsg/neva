@@ -39,9 +39,18 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
         spinlock_irq_restore(object_irq_state);
 
         if ((object_flags & (VM_OBJECT_FLAG_PAGER_BACKED
-                             | VM_OBJECT_FLAG_ANONYMOUS)) == 0) {
+                             | VM_OBJECT_FLAG_ANONYMOUS
+                             | VM_OBJECT_FLAG_DEVICE_APERTURE)) == 0) {
             object_release(base);
             return NEVA_STATUS_NOT_SUPPORTED;
+        }
+        if ((object_flags & VM_OBJECT_FLAG_DEVICE_APERTURE) != 0
+            && ((map_flags & VM_MAP_PRIVATE) != 0
+                || (map_flags & VM_MAP_DONTFORK) == 0
+                || (prot & VM_PROT_EXEC) != 0)) {
+            object_release(base);
+            return (prot & VM_PROT_EXEC) != 0
+                ? NEVA_STATUS_ACCESS_DENIED : NEVA_STATUS_NOT_SUPPORTED;
         }
         if ((object_flags & VM_OBJECT_FLAG_ANONYMOUS) != 0
             && (map_flags & VM_MAP_PRIVATE) != 0

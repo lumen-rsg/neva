@@ -172,6 +172,7 @@ static void vm_object_destroy(NevaObject* base) {
         spinlock_irq_restore(irq_state);
     }
     object_release(object->pager ? &object->pager->base : NULL);
+    object_release(object->device_owner);
     kfree(object);
 }
 
@@ -791,6 +792,47 @@ VmObject* vm_object_create_anonymous(uint64_t size_bytes,
     object->pager = NULL;
     object->max_prot = max_prot;
     object->flags = VM_OBJECT_FLAG_ANONYMOUS | flags;
+    object->resident_buckets = object->resident_inline_buckets;
+    object->resident_bucket_mask = VM_OBJECT_INLINE_BUCKETS - 1U;
+    return object;
+}
+
+VmObject* vm_object_create_device_aperture(NevaObject* owner,
+                                            uintptr_t physical_base,
+                                            uint64_t size_bytes,
+                                            VmProt max_prot,
+                                            uint32_t mmio_flags) {
+    if (!owner || size_bytes == 0 || size_bytes > NEVA_VMO_MAX_SIZE
+        || (physical_base & (USER_PAGE_SIZE - 1)) != 0
+        || (size_bytes & (USER_PAGE_SIZE - 1)) != 0
+        || (max_prot & VM_PROT_EXEC) != 0
+        || (max_prot & VM_PROT_READ) == 0) {
+        return NULL;
+    }
+    VmObject* object = (VmObject*)kmalloc(sizeof(VmObject));
+    if (!object) return NULL;
+
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_object_identity_lock);
+    uint64_t object_id = g_next_vm_object_id;
+    if (g_next_vm_object_id != 0) g_next_vm_object_id++;
+    spinlock_release(&g_vm_object_identity_lock);
+    spinlock_irq_restore(irq_state);
+    if (object_id == 0) {
+        kfree(object);
+        return NULL;
+    }
+
+    object_init_typed(&object->base, &vm_object_vtable,
+                      NEVA_OBJECT_VM_OBJECT);
+    object->object_id = object_id;
+    object->generation = 1;
+    object->size_bytes = size_bytes;
+    object->next_dirty_generation = 1;
+    object->max_prot = max_prot;
+    object->flags = VM_OBJECT_FLAG_DEVICE_APERTURE;
+    object->device_physical_base = physical_base;
+    object->device_owner = object_acquire(owner);
+    object->device_mmio_flags = mmio_flags;
     object->resident_buckets = object->resident_inline_buckets;
     object->resident_bucket_mask = VM_OBJECT_INLINE_BUCKETS - 1U;
     return object;

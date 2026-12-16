@@ -24,13 +24,22 @@
 #define NEVA_GPU_RES_CREATE_MAGIC 0x31525047U // "GPR1"
 #define NEVA_GPU_RES_OP_MAGIC     0x314F5047U // "GPO1"
 #define NEVA_GPU_TRANSFER_MAGIC   0x31545047U // "GPT1"
-#define NEVA_GPU_SUBMIT_MAGIC     0x31535047U // "GPS1"
-#define NEVA_GPU_WAIT_MAGIC       0x31575047U // "GPW1"
+#define NEVA_GPU_SUBMIT_MAGIC      0x31535047U // "GPS1"
+#define NEVA_GPU_WAIT_MAGIC        0x31575047U // "GPW1"
+#define NEVA_GPU_BLOB_CREATE_MAGIC 0x3142474EU // "NGB1"
 
-#define NEVA_GPU_CAPSET_DATA_MAX        2048U
-#define NEVA_GPU_CTX_NAME_MAX           64U
+#define NEVA_GPU_CAPSET_DATA_MAX          2048U
+#define NEVA_GPU_CTX_NAME_MAX             64U
 #define NEVA_GPU_XFER_FLAG_USE_VMO_HANDLE (1U << 0)
-#define NEVA_GPU_WAIT_FLAG_NONBLOCK     (1U << 0)
+#define NEVA_GPU_WAIT_FLAG_NONBLOCK       (1U << 0)
+
+#define NEVA_GPU_INFO_FLAG_RESOURCE_BLOB  (1U << 0)
+#define NEVA_GPU_INFO_FLAG_CONTEXT_INIT   (1U << 1)
+#define NEVA_GPU_INFO_FLAG_HOST_VISIBLE   (1U << 2)
+
+#define NEVA_GPU_SUBMIT_FLAG_RING_IDX     (1U << 0)
+#define NEVA_GPU_SUBMIT_RING_IDX_SHIFT    8U
+#define NEVA_GPU_SUBMIT_RING_IDX_MASK     0xFFU
 
 #define NEVA_DISPLAY_INFO_FLAG_MODESET        (1U << 0)
 #define NEVA_DISPLAY_INFO_FLAG_PAGE_FLIP      (1U << 1)
@@ -70,6 +79,7 @@ typedef enum {
     GPU_DRIVER_RPC_TRANSFER_FROM_HOST_3D = 17,
     GPU_DRIVER_RPC_SUBMIT_3D             = 18,
     GPU_DRIVER_RPC_WAIT                  = 19,
+    GPU_DRIVER_RPC_RESOURCE_CREATE_BLOB  = 20,
 } DisplayDriverRpc;
 
 typedef struct {
@@ -262,6 +272,20 @@ typedef struct {
     uint32_t reserved0;
 } NevaGpuWaitV1;
 
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t ctx_id;
+    uint32_t blob_mem;
+    uint32_t blob_flags;
+    uint32_t res_id;
+    uint64_t blob_id;
+    uint64_t byte_size;
+    uint32_t allocated_bytes;
+    uint32_t map_info;
+} NevaGpuResourceCreateBlobV1;
+
 _Static_assert(sizeof(NevaGpuInfoV1) == 40,
                "NevaGpuInfoV1 layout changed");
 _Static_assert(sizeof(NevaGpuCapsetV1) == 2072,
@@ -280,3 +304,5 @@ _Static_assert(sizeof(NevaGpuSubmit3DV1) == 32,
                "NevaGpuSubmit3DV1 layout changed");
 _Static_assert(sizeof(NevaGpuWaitV1) == 32,
                "NevaGpuWaitV1 layout changed");
+_Static_assert(sizeof(NevaGpuResourceCreateBlobV1) == 48,
+               "NevaGpuResourceCreateBlobV1 layout changed");

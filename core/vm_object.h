@@ -45,6 +45,9 @@ typedef struct VmObject {
     struct PagerObject* pager;
     VmProt max_prot;
     uint32_t flags;
+    uintptr_t device_physical_base;
+    NevaObject* device_owner;
+    uint32_t device_mmio_flags;
     VmObjectResidentPage* resident;
     VmObjectResidentPage* resident_inline_buckets[VM_OBJECT_INLINE_BUCKETS];
     VmObjectResidentPage** resident_buckets;
@@ -55,6 +58,11 @@ NevaStatus vm_object_validate_anonymous(uint64_t size_bytes,
                                         VmProt max_prot, uint32_t flags);
 VmObject* vm_object_create_anonymous(uint64_t size_bytes,
                                      VmProt max_prot, uint32_t flags);
+VmObject* vm_object_create_device_aperture(NevaObject* owner,
+                                            uintptr_t physical_base,
+                                            uint64_t size_bytes,
+                                            VmProt max_prot,
+                                            uint32_t mmio_flags);
 NevaStatus vm_object_validate_pager_create(
     const NevaPagerVmObjectCreateV1* request);
 NevaStatus vm_object_validate_prefill(

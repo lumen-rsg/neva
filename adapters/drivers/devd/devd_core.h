@@ -28,7 +28,8 @@
      | (1U << (GPU_DRIVER_RPC_TRANSFER_TO_HOST_3D - 1U)) \
      | (1U << (GPU_DRIVER_RPC_TRANSFER_FROM_HOST_3D - 1U)) \
      | (1U << (GPU_DRIVER_RPC_SUBMIT_3D - 1U)) \
-     | (1U << (GPU_DRIVER_RPC_WAIT - 1U)))
+     | (1U << (GPU_DRIVER_RPC_WAIT - 1U)) \
+     | (1U << (GPU_DRIVER_RPC_RESOURCE_CREATE_BLOB - 1U)))
 
 #include <stddef.h>
 #include <stdint.h>

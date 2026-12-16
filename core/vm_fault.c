@@ -1,6 +1,8 @@
 #include "physical_access.h"
+#include "arch_mmu.h"
 #include "vm_fault.h"
 
+#include "device_abi.h"
 #include "pager_object.h"
 #include "pager_dependency.h"
 #include "pager_request.h"
@@ -443,6 +445,58 @@ unlock:
         goto out;
     }
     if (status != NEVA_STATUS_NOT_FOUND) goto out;
+
+    if ((object->flags & VM_OBJECT_FLAG_DEVICE_APERTURE) != 0) {
+        uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
+        irq_state = vm_address_lock(&as->vm);
+        area = vm_area_find(&as->vm.areas, address);
+        if (!pager_area_matches(area, virtual_page, backing, object,
+                                page_index, access)
+            || page_index >= object->size_bytes / USER_PAGE_SIZE) {
+            status = NEVA_STATUS_STALE;
+        } else {
+            uint64_t attr = (object->device_mmio_flags
+                             & NEVA_MMIO_FLAG_PREFETCHABLE) != 0
+                ? PTE_ATTR_NORMAL_NC : PTE_ATTR_DEVICE;
+            uint64_t pte_flags = PTE_VALID | PTE_AF | PTE_NG | PTE_USER
+                | PTE_INNER_SH | attr | PTE_PXN | PTE_UXN | PTE_BACKING_DEVICE;
+            if ((area->prot & VM_PROT_WRITE) == 0) {
+                pte_flags |= PTE_RO;
+            }
+            uint64_t object_pages = object->size_bytes / USER_PAGE_SIZE;
+            int has_retained = as->vm.retained_count != 0U;
+            status = NEVA_STATUS_OK;
+            for (uint64_t step = 0U; step < VM_FAULT_AROUND_PAGES; step++) {
+                uint64_t cur_page = page_index + step;
+                uintptr_t cur_va = virtual_page
+                    + (uintptr_t)(step * USER_PAGE_SIZE);
+                if (cur_page >= object_pages || cur_va >= area->end
+                    || cur_va < virtual_page) {
+                    break;
+                }
+                if (mmu_get_physical(as, cur_va) != 0
+                    || (has_retained && vm_retained_find(&as->vm, cur_va) != 0)) {
+                    continue;
+                }
+                uintptr_t cur_pa = object->device_physical_base
+                    + (uintptr_t)(cur_page * USER_PAGE_SIZE);
+                if (mmu_prepare_user_tables(as, cur_va, cur_va + USER_PAGE_SIZE) < 0
+                    || mmu_map_page(as, cur_va, cur_pa, pte_flags) < 0) {
+                    mmu_prune_empty_user_tables(
+                        as, cur_va, cur_va + USER_PAGE_SIZE);
+                    if (step == 0U) status = NEVA_STATUS_NO_MEMORY;
+                    break;
+                }
+            }
+            if (status == NEVA_STATUS_OK) {
+                arch_mmu_publish_pte();
+            }
+        }
+        vm_address_unlock(&as->vm, irq_state);
+        spinlock_release(&object->lock);
+        spinlock_irq_restore(object_irq_state);
+        goto out;
+    }
 
     if ((object->flags & VM_OBJECT_FLAG_ANONYMOUS) != 0) {
         status = vm_object_anonymous_resident_get_or_alloc(

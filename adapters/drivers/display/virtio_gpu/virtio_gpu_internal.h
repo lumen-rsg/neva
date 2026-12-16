@@ -147,6 +147,8 @@ _Static_assert(offsetof(VirtioPciCommonCfg, queue_desc_lo) == 32U,
 #define VGPU_3D_MAX_RESOURCE_BYTES    (16U * 1024U * 1024U)
 #define VGPU_3D_MAX_CAPSETS           8U
 #define VGPU_3D_FIRST_RESOURCE_ID     16U
+#define VGPU_HOSTMEM_MAX_PAGES        65536U
+#define VGPU_HOSTMEM_WORDS            (VGPU_HOSTMEM_MAX_PAGES / 64U)
 
 #define VGPU_DMA_DOMAIN_MAX_BUFFERS \
     (2U + VGPU_SCANOUT_SLOTS * VGPU_MAX_FB_CHUNKS + 1U + VGPU_3D_MAX_SLABS)
@@ -172,6 +174,9 @@ _Static_assert(offsetof(VirtioPciCommonCfg, queue_desc_lo) == 32U,
 #define VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D     0x0205U
 #define VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D   0x0206U
 #define VIRTIO_GPU_CMD_SUBMIT_3D               0x0207U
+#define VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB    0x010CU
+#define VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB       0x0208U
+#define VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB     0x0209U
 
 #define VIRTIO_GPU_CMD_UPDATE_CURSOR           0x0300U
 #define VIRTIO_GPU_CMD_MOVE_CURSOR             0x0301U
@@ -181,8 +186,13 @@ _Static_assert(offsetof(VirtioPciCommonCfg, queue_desc_lo) == 32U,
 #define VIRTIO_GPU_RESP_OK_CAPSET_INFO  0x1102U
 #define VIRTIO_GPU_RESP_OK_CAPSET       0x1103U
 #define VIRTIO_GPU_RESP_OK_EDID         0x1104U
+#define VIRTIO_GPU_RESP_OK_MAP_INFO     0x1106U
 
-#define VIRTIO_GPU_FLAG_FENCE (1U << 0)
+#define VIRTIO_GPU_FLAG_FENCE         (1U << 0)
+#define VIRTIO_GPU_FLAG_INFO_RING_IDX (1U << 1)
+
+#define VIRTIO_GPU_BLOB_MEM_HOST3D        0x0002U
+#define VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE 0x0001U
 
 #define VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM 1U
 #define VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM 2U
@@ -221,7 +231,8 @@ typedef struct {
     uint32_t flags;
     uint64_t fence_id;
     uint32_t ctx_id;
-    uint32_t padding;
+    uint8_t ring_idx;
+    uint8_t padding[3];
 } VirtioGpuCtrlHeader;
 
 typedef struct {
@@ -406,8 +417,45 @@ typedef struct {
     uint32_t padding;
 } VirtioGpuCmdSubmit;
 
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    uint32_t resource_id;
+    uint32_t blob_mem;
+    uint32_t blob_flags;
+    uint32_t nr_entries;
+    uint64_t blob_id;
+    uint64_t size;
+} VirtioGpuResourceCreateBlob;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    uint32_t resource_id;
+    uint32_t padding;
+    uint64_t offset;
+} VirtioGpuResourceMapBlob;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    uint32_t map_info;
+    uint32_t padding;
+} VirtioGpuRespMapInfo;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    uint32_t resource_id;
+    uint32_t padding;
+} VirtioGpuResourceUnmapBlob;
+
 _Static_assert(sizeof(VirtioGpuCtrlHeader) == 24,
                "VirtioGpuCtrlHeader layout mismatch");
+_Static_assert(sizeof(VirtioGpuResourceCreateBlob) == 56,
+               "VirtioGpuResourceCreateBlob layout mismatch");
+_Static_assert(sizeof(VirtioGpuResourceMapBlob) == 40,
+               "VirtioGpuResourceMapBlob layout mismatch");
+_Static_assert(sizeof(VirtioGpuRespMapInfo) == 32,
+               "VirtioGpuRespMapInfo layout mismatch");
+_Static_assert(sizeof(VirtioGpuResourceUnmapBlob) == 32,
+               "VirtioGpuResourceUnmapBlob layout mismatch");
 _Static_assert(sizeof(VirtioGpuRespCapsetInfo) == 40,
                "VirtioGpuRespCapsetInfo layout mismatch");
 _Static_assert(sizeof(VirtioGpuCtxCreate) == 96,
@@ -466,10 +514,15 @@ typedef struct {
 
 typedef struct {
     uint8_t active;
+    uint8_t is_blob;
+    uint8_t blob_mapped;
     uint32_t res_id;
     uint32_t ctx_id;
     uint32_t byte_size;
     uint32_t stride;
+    uint32_t blob_mem;
+    uint32_t hostmem_start_page;
+    uint32_t hostmem_page_count;
     uint32_t extent_count;
     Gpu3DExtent extents[VGPU_3D_MAX_RESOURCE_EXTENTS];
 } Gpu3DResource;
@@ -542,6 +595,8 @@ typedef struct {
     Gpu3DSlab slabs[VGPU_3D_MAX_SLABS];
     Gpu3DContext contexts[VGPU_3D_MAX_CONTEXTS];
     Gpu3DResource resources[VGPU_3D_MAX_RESOURCES];
+    uint64_t hostmem_used_bits[VGPU_HOSTMEM_WORDS];
+    uint32_t hostmem_total_pages;
 
     uint32_t console_handle;
     uint32_t log_event;

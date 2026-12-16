@@ -243,7 +243,8 @@ static int spawn_driver(DevdContext* ctx, NevaDevMgr* mgr,
     if (gpu_remote
         && neva_devmgr_register(mgr, "gpu", NEVA_DEVICE_GPU,
                                 NEVA_DISPLAY_DRIVER_INTERFACE_ID,
-                                NEVA_GPU_CAP_VIRGL_3D, gpu_remote, NULL) < 0) {
+                                NEVA_GPU_CAP_VIRGL_3D | NEVA_GPU_CAP_VENUS,
+                                gpu_remote, NULL) < 0) {
         (void)sys_handle_close(gpu_remote);
         return -1;
     }

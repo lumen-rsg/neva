@@ -685,6 +685,9 @@ static int setup_pci_mmio_views(VirtioGpuDevice* dev, uint32_t mmio_count) {
             return fail_stage("pci-hostmem-unmap");
         }
         dev->hostmem_bytes = hm_info.byte_length;
+        uint64_t pages = hm_info.byte_length / VGPU_3D_PAGE_BYTES;
+        if (pages > VGPU_HOSTMEM_MAX_PAGES) pages = VGPU_HOSTMEM_MAX_PAGES;
+        dev->hostmem_total_pages = (uint32_t)pages;
         dev->hostmem_ready = 1U;
     }
     return 0;
@@ -1630,7 +1633,7 @@ static NevaStatus serve_call(VirtioGpuDevice* dev,
             ? NEVA_STATUS_OK : NEVA_STATUS_IO;
     }
     if (call->method >= GPU_DRIVER_RPC_QUERY
-        && call->method <= GPU_DRIVER_RPC_WAIT) {
+        && call->method <= GPU_DRIVER_RPC_RESOURCE_CREATE_BLOB) {
         return vgpu_3d_serve_call(dev, call, out_handle);
     }
     return NEVA_STATUS_NOT_SUPPORTED;
