@@ -38,6 +38,7 @@ typedef enum {
     VM_AREA_GROW_DOWN = 1U << 0,
     VM_AREA_LOCKED = 1U << 1,
     VM_AREA_RESERVED = 1U << 2,
+    VM_AREA_UNCOMMITTED = 1U << 3,
 } VmAreaAttributes;
 
 typedef struct VmArea VmArea;
@@ -145,6 +146,7 @@ typedef struct {
     uintptr_t end;
     VmProt prot;
     VmArea* split_nodes;
+    uint64_t commit_pages;
 } VmAreaProtection;
 
 typedef struct {
@@ -212,6 +214,8 @@ NevaStatus vm_quota_system_init(uint64_t managed_pages,
 NevaStatus vm_quota_area_charge(VmQuota* quota, const VmAreaSpec* spec);
 void vm_quota_area_release(VmQuota* quota, const VmArea* area,
                            uintptr_t start, uintptr_t end);
+NevaStatus vm_quota_commit_acquire(VmQuota* quota, uint64_t pages);
+void vm_quota_commit_release(VmQuota* quota, uint64_t pages);
 void vm_quota_snapshot(const VmAddressState* state, VmQuota* snapshot);
 void vm_quota_set_parent(VmAddressState* state, void* context,
                          VmQuotaParentCharge charge,

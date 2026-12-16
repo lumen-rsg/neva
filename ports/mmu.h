@@ -196,8 +196,8 @@ _Static_assert(USER_STACK_BASE - USER_STACK_GUARD_BASE == USER_PAGE_SIZE,
                "stack guard must be one page");
 _Static_assert(USER_STACK_TOP - USER_STACK_BASE == 16 * USER_PAGE_SIZE,
                "user stack must be 64 KiB");
-_Static_assert(USER_STACK_TOP == 0x40000000ULL,
-               "user stack must end below the QEMU RAM aperture");
+_Static_assert(USER_STACK_TOP == 0x0000000400000000ULL,
+               "user stack must end at the 16 GiB user VA boundary");
 _Static_assert(USER_STARTUP_INFO_BASE
                    == USER_TRAMPOLINE_BASE + USER_PAGE_SIZE,
                "startup page must follow the exit trampoline");

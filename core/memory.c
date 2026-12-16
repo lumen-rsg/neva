@@ -52,7 +52,7 @@ _Static_assert(sizeof(FreeLinks) <= ALIGNMENT,
 // --- Multi-region heap ---
 #define MAX_HEAP_REGIONS  64
 #define HEAP_GROW_ORDER   7   // 2^7 = 128 pages = 512 KB default growth step
-#define HEAP_INIT_ORDER   8   // 2^8 = 256 pages = 1 MB initial dynamic heap
+#define HEAP_INIT_ORDER   10  // 2^10 = 1024 pages = 4 MB initial dynamic heap
 
 typedef struct {
     uint8_t*     base;

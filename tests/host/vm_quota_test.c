@@ -235,6 +235,51 @@ int main(void) {
                      && parent.used.pinned_pages == 0,
                      "parent domain charges release exactly");
 
+    VmAddressState uncommitted_state;
+    vm_address_state_init(&uncommitted_state);
+    VmAreaSpec uncommitted = {
+        .start = USER_MMAP_BASE,
+        .end = USER_MMAP_BASE + VM_LIMIT_RESERVED_PAGES * USER_PAGE_SIZE,
+        .prot = VM_PROT_NONE,
+        .max_prot = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT,
+        .attributes = VM_AREA_UNCOMMITTED,
+        .kind = VM_AREA_ANONYMOUS,
+        .owner_id = 13,
+    };
+    failed += expect(vm_area_insert(&uncommitted_state.areas, &uncommitted)
+                         == NEVA_STATUS_OK
+                     && uncommitted_state.quota.reserved_pages
+                         == VM_LIMIT_RESERVED_PAGES
+                     && uncommitted_state.quota.committed_private_pages == 0,
+                     "PROT_NONE reservation defers commit charge");
+    uintptr_t slice_start = USER_MMAP_BASE + 32ULL * USER_PAGE_SIZE;
+    uintptr_t slice_end = slice_start + 16ULL * USER_PAGE_SIZE;
+    VmAreaProtection slice_prot = { 0 };
+    failed += expect(vm_area_protect_prepare(
+                         &uncommitted_state.areas, slice_start, slice_end,
+                         VM_PROT_READ | VM_PROT_WRITE, &slice_prot)
+                         == NEVA_STATUS_OK,
+                     "prepare commit promotion on PROT_NONE slice");
+    vm_area_protect_commit(&slice_prot);
+    failed += expect(uncommitted_state.quota.committed_private_pages == 16ULL
+                     && uncommitted_state.quota.lazy_committed_pages == 16ULL
+                     && uncommitted_state.areas.area_count == 3,
+                     "mprotect RW commits only the promoted slice");
+    failed += expect(vm_area_protect_prepare(
+                         &uncommitted_state.areas, slice_start, slice_end,
+                         VM_PROT_NONE, &slice_prot)
+                         == NEVA_STATUS_OK,
+                     "prepare downgrade back to PROT_NONE");
+    vm_area_protect_commit(&slice_prot);
+    failed += expect(uncommitted_state.quota.committed_private_pages == 16ULL
+                     && uncommitted_state.areas.area_count == 3,
+                     "downgrade preserves commit charge without coalescing");
+    vm_area_map_destroy(&uncommitted_state.areas);
+    failed += expect(uncommitted_state.quota.reserved_pages == 0
+                     && uncommitted_state.quota.committed_private_pages == 0,
+                     "uncommitted reservation cleanup restores zero quota");
+
     failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
                      "quota test VMA cleanup");
     if (failed == 0) puts("vm_quota_test: PASS");

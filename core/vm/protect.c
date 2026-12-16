@@ -24,6 +24,7 @@ NevaStatus vm_area_protect_prepare(VmAreaMap* map, uintptr_t start,
 
     uintptr_t covered_end = start;
     size_t splits = 0;
+    uint64_t commit_pages = 0;
     for (const VmArea* area = map->head; area && covered_end < end;
          area = area->next) {
         if (area->end <= covered_end) continue;
@@ -34,6 +35,13 @@ NevaStatus vm_area_protect_prepare(VmAreaMap* map, uintptr_t start,
                 || ((prot & VM_PROT_EXEC) != 0
                     && (area->map_flags & VM_MAP_PRIVATE) == 0)) {
                 return NEVA_STATUS_ACCESS_DENIED;
+            }
+            if (prot != VM_PROT_NONE
+                && (area->attributes & VM_AREA_UNCOMMITTED) != 0) {
+                uintptr_t slice_start = area->start > start ? area->start : start;
+                uintptr_t slice_end = area->end < end ? area->end : end;
+                commit_pages += (uint64_t)((slice_end - slice_start)
+                                           / USER_PAGE_SIZE);
             }
         } else if (area->kind == VM_AREA_IMAGE
                    && (area->attributes & VM_AREA_RESERVED) != 0) {
@@ -69,11 +77,25 @@ NevaStatus vm_area_protect_prepare(VmAreaMap* map, uintptr_t start,
         nodes = node;
     }
 
+    if (commit_pages > 0 && map->quota != NULL) {
+        NevaStatus commit_status = vm_quota_commit_acquire(
+            map->quota, commit_pages);
+        if (commit_status != NEVA_STATUS_OK) {
+            while (nodes) {
+                VmArea* next = nodes->next;
+                vm_area_node_release(nodes);
+                nodes = next;
+            }
+            return commit_status;
+        }
+    }
+
     protection->map = map;
     protection->start = start;
     protection->end = end;
     protection->prot = prot;
     protection->split_nodes = nodes;
+    protection->commit_pages = (map->quota != NULL) ? commit_pages : 0;
     return NEVA_STATUS_OK;
 }
 
@@ -95,6 +117,9 @@ void vm_area_protect_commit(VmAreaProtection* protection) {
             (void)vm_area_split_at(map, area, protection->end, node);
         }
         area->prot = protection->prot;
+        if (protection->prot != VM_PROT_NONE) {
+            area->attributes &= ~VM_AREA_UNCOMMITTED;
+        }
         area = area->next;
     }
 
@@ -122,15 +147,21 @@ void vm_area_protect_commit(VmAreaProtection* protection) {
     }
 
     vm_area_map_rebuild_index(map);
+    protection->commit_pages = 0;
     protection->map = NULL;
 }
 
 void vm_area_protect_cancel(VmAreaProtection* protection) {
     if (!protection || !protection->map) return;
+    if (protection->commit_pages > 0 && protection->map->quota != NULL) {
+        vm_quota_commit_release(protection->map->quota,
+                                protection->commit_pages);
+    }
     while (protection->split_nodes) {
         VmArea* next = protection->split_nodes->next;
         vm_area_node_release(protection->split_nodes);
         protection->split_nodes = next;
     }
+    protection->commit_pages = 0;
     protection->map = NULL;
 }

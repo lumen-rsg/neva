@@ -305,7 +305,14 @@ int vm_area_spec_valid(const VmAreaSpec* spec) {
         return 0;
     }
     if ((spec->attributes & ~(VM_AREA_GROW_DOWN | VM_AREA_LOCKED
-                              | VM_AREA_RESERVED)) != 0) {
+                              | VM_AREA_RESERVED | VM_AREA_UNCOMMITTED)) != 0) {
+        return 0;
+    }
+    if ((spec->attributes & VM_AREA_UNCOMMITTED) != 0
+        && (spec->kind != VM_AREA_ANONYMOUS
+            || (spec->map_flags & VM_MAP_PRIVATE) == 0
+            || spec->prot != VM_PROT_NONE
+            || (spec->attributes & VM_AREA_RESERVED) != 0)) {
         return 0;
     }
 

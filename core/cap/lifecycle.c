@@ -2,9 +2,11 @@
 #include "event.h"
 #include "mmu.h"
 
+#define HANDLE_CLOSE_BATCH_CAP 64U
+
 typedef struct {
-    NevaObject* destroy[PROCESS_MAX_HANDLES - 1];
-    NevaEvent* notify[PROCESS_MAX_HANDLES - 1];
+    NevaObject* destroy[HANDLE_CLOSE_BATCH_CAP];
+    NevaEvent* notify[HANDLE_CLOSE_BATCH_CAP];
     uint32_t destroy_count;
     uint32_t notify_count;
     uint32_t domain_accounted_count;
@@ -18,10 +20,16 @@ static void record_revoked_event_pid(uint32_t pids[32], uint32_t* count,
     if (*count < 32) pids[(*count)++] = pid;
 }
 
-static void detach_cloexec_locked(NevaThread* t, HandleCloseBatch* batch) {
-    if (!t || !t->handles || !batch) return;
+static int detach_cloexec_locked(NevaThread* t, HandleCloseBatch* batch,
+                                 uint32_t* next_slot) {
+    if (!t || !t->handles || !batch || !next_slot) return 0;
 
-    for (uint32_t slot = 1; slot < t->handle_count; slot++) {
+    uint32_t slot = *next_slot;
+    for (; slot < t->handle_count; slot++) {
+        if (batch->destroy_count + batch->notify_count >= HANDLE_CLOSE_BATCH_CAP) {
+            *next_slot = slot;
+            return 1;
+        }
         HandleEntry* entry = &t->handles[slot];
         if (!entry->obj || (entry->flags & HANDLE_FLAG_CLOEXEC) == 0) continue;
 
@@ -41,6 +49,8 @@ static void detach_cloexec_locked(NevaThread* t, HandleCloseBatch* batch) {
             if (dead) batch->destroy[batch->destroy_count++] = dead;
         }
     }
+    *next_slot = slot;
+    return 0;
 }
 
 static void finish_close_batch(NevaThread* t, HandleCloseBatch* batch) {
@@ -134,11 +144,15 @@ void process_handle_close_on_exec(NevaThread* t) {
     t = cap_owner(t);
     if (!t) return;
 
-    HandleCloseBatch batch = { 0 };
-    uint64_t irq_state = cap_lock();
-    detach_cloexec_locked(t, &batch);
-    cap_unlock(irq_state);
-    finish_close_batch(t, &batch);
+    uint32_t next_slot = 1;
+    for (;;) {
+        HandleCloseBatch batch = { 0 };
+        uint64_t irq_state = cap_lock();
+        int more = detach_cloexec_locked(t, &batch, &next_slot);
+        cap_unlock(irq_state);
+        finish_close_batch(t, &batch);
+        if (!more) break;
+    }
 }
 
 #ifndef NEVA_HOST_TEST
@@ -146,9 +160,10 @@ AddressSpace* process_handle_exec_commit(NevaThread* t, AddressSpace* new_as) {
     t = cap_owner(t);
     if (!t || !new_as) return NULL;
 
+    uint32_t next_slot = 1;
     HandleCloseBatch batch = { 0 };
     uint64_t irq_state = cap_lock();
-    detach_cloexec_locked(t, &batch);
+    int more = detach_cloexec_locked(t, &batch, &next_slot);
     AddressSpace* old_as = t->address_space;
     t->address_space = new_as;
     cap_lock_release_only();
@@ -159,43 +174,62 @@ AddressSpace* process_handle_exec_commit(NevaThread* t, AddressSpace* new_as) {
     mmu_activate_address_space(new_as);
     spinlock_irq_restore(irq_state);
     finish_close_batch(t, &batch);
+    while (more) {
+        HandleCloseBatch extra = { 0 };
+        irq_state = cap_lock();
+        more = detach_cloexec_locked(t, &extra, &next_slot);
+        cap_unlock(irq_state);
+        finish_close_batch(t, &extra);
+    }
     return old_as;
 }
 #endif
 
 void process_handle_release_all(NevaThread* t) {
     if (!t || t->thread_group_leader != NULL) return;
-    NevaObject* destroy[PROCESS_MAX_HANDLES - 1] = { 0 };
-    uint32_t destroy_count = 0;
-    uint32_t domain_accounted_count = 0;
-    uint64_t irq_state = cap_lock();
-    if (!t->handles) {
-        cap_unlock(irq_state);
-        return;
-    }
-    HandleEntry* handles = t->handles;
+    uint32_t next_slot = 1;
+    HandleEntry* final_handles = NULL;
 
-    for (uint32_t i = 1; i < t->handle_count; i++) {
-        NevaObject* obj = handles[i].obj;
-        domain_accounted_count += handles[i].domain_accounted;
-        if (obj) {
-            capref_remove_locked(obj, t, i);
-            NevaObject* dead = cap_object_drop_locked(obj);
-            if (dead) destroy[destroy_count++] = dead;
+    for (;;) {
+        NevaObject* destroy[HANDLE_CLOSE_BATCH_CAP] = { 0 };
+        uint32_t destroy_count = 0;
+        uint32_t domain_accounted_count = 0;
+        int done = 0;
+        uint64_t irq_state = cap_lock();
+        if (!t->handles) {
+            cap_unlock(irq_state);
+            return;
         }
-        handles[i].obj = NULL;
-        handles[i].rights = 0;
-        handles[i].flags = 0;
-        handles[i].domain_accounted = 0;
+        HandleEntry* handles = t->handles;
+        uint32_t count = t->handle_count;
+        while (next_slot < count && destroy_count < HANDLE_CLOSE_BATCH_CAP) {
+            NevaObject* obj = handles[next_slot].obj;
+            domain_accounted_count += handles[next_slot].domain_accounted;
+            if (obj) {
+                capref_remove_locked(obj, t, next_slot);
+                NevaObject* dead = cap_object_drop_locked(obj);
+                if (dead) destroy[destroy_count++] = dead;
+            }
+            handles[next_slot].obj = NULL;
+            handles[next_slot].rights = 0;
+            handles[next_slot].flags = 0;
+            handles[next_slot].domain_accounted = 0;
+            next_slot++;
+        }
+        if (next_slot >= count) {
+            t->handles = NULL;
+            t->handle_count = 0;
+            final_handles = handles;
+            done = 1;
+        }
+        cap_unlock(irq_state);
+        for (uint32_t i = 0; i < destroy_count; i++) cap_object_destroy(destroy[i]);
+        if (domain_accounted_count) {
+            cap_release_domain_handles(t, domain_accounted_count);
+        }
+        if (done) break;
     }
-    t->handles = NULL;
-    t->handle_count = 0;
-    cap_unlock(irq_state);
-    for (uint32_t i = 0; i < destroy_count; i++) cap_object_destroy(destroy[i]);
-    if (domain_accounted_count) {
-        cap_release_domain_handles(t, domain_accounted_count);
-    }
-    kfree(handles);
+    kfree(final_handles);
 }
 
 int process_handle_revoke(NevaThread* caller, neva_handle_t handle,

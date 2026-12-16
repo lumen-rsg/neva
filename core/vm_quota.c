@@ -37,6 +37,7 @@ static int area_counts_reserved(VmAreaKind kind) {
 }
 
 static int area_counts_commit(const VmAreaSpec* spec) {
+    if ((spec->attributes & VM_AREA_UNCOMMITTED) != 0) return 0;
     if ((spec->map_flags & VM_MAP_PRIVATE) == 0
         || (spec->max_prot & VM_PROT_WRITE) == 0) {
         return 0;
@@ -224,6 +225,45 @@ void vm_quota_area_release(VmQuota* quota, const VmArea* area,
     release_global_commit(committed);
 }
 
+NevaStatus vm_quota_commit_acquire(VmQuota* quota, uint64_t pages) {
+    if (!quota) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (pages == 0) return NEVA_STATUS_OK;
+    if (add_overflows(quota->committed_private_pages, pages,
+                      VM_LIMIT_COMMITTED_PRIVATE_PAGES)) {
+        RECORD_QUOTA_REJECT();
+        return NEVA_STATUS_QUOTA_EXCEEDED;
+    }
+    VmQuota delta = { .committed_private_pages = pages };
+    NevaStatus status = parent_charge(quota, &delta);
+    if (status != NEVA_STATUS_OK) {
+        if (status == NEVA_STATUS_QUOTA_EXCEEDED) RECORD_QUOTA_REJECT();
+        return status;
+    }
+    status = reserve_global_commit(pages);
+    if (status != NEVA_STATUS_OK) {
+        parent_release(quota, &delta);
+        return status;
+    }
+    quota->committed_private_pages += pages;
+    quota->lazy_committed_pages += pages;
+    RECORD_COMMIT_ADD(pages);
+    return NEVA_STATUS_OK;
+}
+
+void vm_quota_commit_release(VmQuota* quota, uint64_t pages) {
+    if (!quota || pages == 0
+        || pages > quota->committed_private_pages
+        || pages > quota->lazy_committed_pages) {
+        return;
+    }
+    quota->committed_private_pages -= pages;
+    quota->lazy_committed_pages -= pages;
+    RECORD_COMMIT_RELEASE(pages);
+    VmQuota delta = { .committed_private_pages = pages };
+    parent_release(quota, &delta);
+    release_global_commit(pages);
+}
+
 void vm_quota_snapshot(const VmAddressState* state, VmQuota* snapshot) {
     if (!snapshot) return;
     if (!state) {
@@ -309,6 +349,7 @@ void vm_quota_materialize(VmAddressState* state, uintptr_t virtual_address) {
         .end = area->end,
         .max_prot = area->max_prot,
         .map_flags = area->map_flags,
+        .attributes = area->attributes,
         .kind = area->kind,
     };
     if (area_counts_commit(&spec) && state->quota.lazy_committed_pages > 0) {
@@ -327,6 +368,7 @@ void vm_quota_dematerialize(VmAddressState* state,
         .end = area->end,
         .max_prot = area->max_prot,
         .map_flags = area->map_flags,
+        .attributes = area->attributes,
         .kind = area->kind,
     };
     if (area_counts_commit(&spec)
@@ -347,6 +389,7 @@ NevaStatus vm_quota_transfer_to_cow(VmAddressState* state,
         .end = area->end,
         .max_prot = area->max_prot,
         .map_flags = area->map_flags,
+        .attributes = area->attributes,
         .kind = area->kind,
     };
     if (!area_counts_commit(&spec)) return NEVA_STATUS_OK;
@@ -367,6 +410,7 @@ void vm_quota_restore_from_cow(VmAddressState* state,
         .end = area->end,
         .max_prot = area->max_prot,
         .map_flags = area->map_flags,
+        .attributes = area->attributes,
         .kind = area->kind,
     };
     if (area_counts_commit(&spec)

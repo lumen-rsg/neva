@@ -629,6 +629,55 @@ int main(void) {
             == HANDLE_RIGHT_ADMIN,
         "system poweroff/reboot RPCs require ADMIN while queries require READ");
 
+    {
+        NevaThread scaled = { .id = 30 };
+        NevaObject scaled_obj;
+        neva_handle_t registered[PROCESS_MAX_HANDLES - 1] = { 0 };
+        object_init(&scaled_obj, &test_vtable);
+        failed += expect(handle_table_init(&scaled) == 0,
+                         "scaled 512-slot handle table initializes");
+        int alloc_ok = 1;
+        for (uint32_t i = 0; i < PROCESS_MAX_HANDLES - 1U; i++) {
+            registered[i] = process_handle_register(
+                &scaled, &scaled_obj, HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC);
+            if (registered[i] == NEVA_INVALID_HANDLE) {
+                alloc_ok = 0;
+                break;
+            }
+            if (i < 150U
+                && process_handle_set_flags(&scaled, registered[i],
+                                            HANDLE_FLAG_CLOEXEC)
+                       != NEVA_STATUS_OK) {
+                alloc_ok = 0;
+                break;
+            }
+        }
+        failed += expect(alloc_ok
+                         && process_handle_register(
+                                &scaled, &scaled_obj, HANDLE_RIGHT_READ)
+                                == NEVA_INVALID_HANDLE,
+                         "511 process handle slots fill cleanly then reject overflow");
+        process_handle_close_on_exec(&scaled);
+        int cloexec_ok = 1;
+        for (uint32_t i = 0; i < PROCESS_MAX_HANDLES - 1U; i++) {
+            NevaObject* resolved = process_handle_acquire(
+                &scaled, registered[i], HANDLE_RIGHT_READ, NULL);
+            if (i < 150U) {
+                if (resolved != NULL) { cloexec_ok = 0; object_release(resolved); }
+            } else {
+                if (resolved != &scaled_obj) cloexec_ok = 0;
+                object_release(resolved);
+            }
+        }
+        failed += expect(cloexec_ok
+                         && scaled_obj.ref_count == (PROCESS_MAX_HANDLES - 1U - 150U),
+                         "batched close-on-exec closes >64 CLOEXEC handles and keeps non-CLOEXEC");
+        process_handle_release_all(&scaled);
+        failed += expect(scaled_obj.ref_count == 0
+                         && scaled_obj.cap_refs == NULL,
+                         "batched release-all frees remaining >64 handles cleanly");
+    }
+
     if (failed != 0) return 1;
     printf("handle_test: PASS\n");
     return 0;

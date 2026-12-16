@@ -109,6 +109,9 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
         .prot = prot,
         .max_prot = maximum_protection,
         .map_flags = map_flags,
+        .attributes = (!backing && (map_flags & VM_MAP_PRIVATE) != 0
+                       && prot == VM_PROT_NONE)
+            ? VM_AREA_UNCOMMITTED : 0,
         .kind = backing ? VM_AREA_VM_OBJECT : VM_AREA_ANONYMOUS,
         .object = object,
         .backing_offset = offset,

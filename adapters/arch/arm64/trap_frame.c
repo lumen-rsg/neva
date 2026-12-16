@@ -1,5 +1,6 @@
 #include "arch_trap.h"
 #include "kernel_address.h"
+#include "neva_abi.h"
 #include "signal.h"
 
 #define ARM64_EC_SHIFT 26U
@@ -18,8 +19,6 @@
 #define ARM64_ESR_WNR_BIT (1ULL << 6)
 #define ARM64_ESR_CM_BIT (1ULL << 8)
 #define ARM64_INSN_SIZE_BYTES 4U
-#define ARM64_USER_VA_LIMIT 0x08000000ULL
-#define ARM64_LOW_DEVICE_LIMIT 0x40000000ULL
 
 uint32_t arch_trap_syndrome_class(uint64_t syndrome) {
     return (uint32_t)((syndrome >> ARM64_EC_SHIFT) & ARM64_EC_MASK);
@@ -44,8 +43,7 @@ int arch_trap_frame_is_kernel(const TrapFrame* frame) {
 }
 
 const char* arch_fault_address_kind(uintptr_t fault_address) {
-    if (fault_address < ARM64_USER_VA_LIMIT) return "user";
-    if (fault_address < ARM64_LOW_DEVICE_LIMIT) return "device-or-unmapped";
+    if (fault_address < USER_STACK_TOP) return "user";
     if (fault_address >= KERNEL_MMIO_BASE) return "kernel-mmio";
     if (fault_address >= KERNEL_IMAGE_BASE) return "kernel-image";
     if (fault_address >= KERNEL_DIRECT_BASE) return "kernel-ram";
