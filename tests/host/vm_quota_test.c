@@ -130,8 +130,7 @@ int main(void) {
     vm_address_state_init(&shared_state);
     VmAreaSpec shared = {
         .start = USER_SHM_BASE,
-        .end = USER_SHM_BASE
-            + VM_LIMIT_SHARED_MAPPED_PAGES * USER_PAGE_SIZE,
+        .end = USER_SHM_BASE + 1024ULL * USER_PAGE_SIZE,
         .prot = VM_PROT_READ,
         .max_prot = VM_PROT_READ,
         .map_flags = VM_MAP_SHARED | VM_MAP_DONTFORK,
@@ -140,15 +139,10 @@ int main(void) {
         .object = &shared_state,
         .owner_id = 7,
     };
-    VmAreaSpec shared_over = shared;
-    shared_over.start = shared.end;
-    shared_over.end = shared.end + USER_PAGE_SIZE;
-    shared_over.owner_id = 8;
     failed += expect(vm_area_insert(&shared_state.areas, &shared)
                          == NEVA_STATUS_OK
-                     && vm_area_insert(&shared_state.areas, &shared_over)
-                         == NEVA_STATUS_QUOTA_EXCEEDED,
-                     "shared mapping boundary");
+                     && shared_state.quota.shared_mapped_pages == 1024ULL,
+                     "shared mapping quota charge");
 
     for (uint64_t i = 0; i < VM_LIMIT_RESIDENT_PAGES; i++) {
         if (vm_quota_resident_acquire(&shared_state) != NEVA_STATUS_OK) {

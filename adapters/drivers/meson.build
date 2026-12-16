@@ -122,6 +122,21 @@ virtio_gpu_object = custom_target(
     command: [
         cross_cc,
     ] + driver_c_args + [
+        '-I' + source_root / 'adapters/drivers/display/virtio_gpu',
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+        '-c', '@INPUT@', '-o', '@OUTPUT@',
+    ],
+)
+
+virtio_gpu_3d_object = custom_target(
+    'drv-virtio-gpu-3d-object',
+    input: 'display/virtio_gpu/virtio_gpu_3d.c',
+    output: 'drv_virtio_gpu_3d.o',
+    depfile: 'drv_virtio_gpu_3d.o.d',
+    command: [
+        cross_cc,
+    ] + driver_c_args + [
+        '-I' + source_root / 'adapters/drivers/display/virtio_gpu',
         '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
         '-c', '@INPUT@', '-o', '@OUTPUT@',
     ],
@@ -129,7 +144,7 @@ virtio_gpu_object = custom_target(
 
 virtio_gpu_elf = custom_target(
     'drv-virtio-gpu',
-    input: [crt0_object, virtio_gpu_object, libneva_runtime],
+    input: [crt0_object, virtio_gpu_object, virtio_gpu_3d_object, libneva_runtime],
     output: 'drv-virtio-gpu.elf',
     command: [cross_ld] + app_link_args + ['@INPUT@', '-o', '@OUTPUT@'],
     build_by_default: true,

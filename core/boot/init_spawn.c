@@ -146,7 +146,7 @@ static void reset_boot_thread_runtime_state(NevaThread* t, uint32_t pid) {
     for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
         t->shm_mappings[i].handle = 0;
     }
-    for (uint32_t i = 0; i < 8; i++) {
+    for (uint32_t i = 0; i < NEVA_THREAD_DEVICE_MAPPING_MAX; i++) {
         t->device_mappings[i].object = NULL;
     }
     t->parent_pid = 0;

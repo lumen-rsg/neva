@@ -16,7 +16,10 @@ TrapSyscallResult trap_handle_user_fault(TrapFrame* frame, uint64_t syndrome) {
 
     if (current && current->address_space && fault_info.is_memory_fault) {
         uintptr_t fault_addr = arch_trap_read_fault_address();
-        if (fault_info.is_data_abort && current->device_mapping_count != 0U
+        NevaThread* leader = thread_process_leader(current);
+        int has_device_mappings = current->device_mapping_count != 0U
+            || (leader && leader->device_mapping_count != 0U);
+        if (fault_info.is_data_abort && has_device_mappings
             && device_resource_handle_mmio_fault(current, frame, fault_addr, syndrome)) {
             return trap_syscall_switch((uint64_t)frame);
         }

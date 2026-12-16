@@ -93,6 +93,8 @@ static void test_devmgr_registry_and_rpc(void) {
     uint64_t net_id = 0;
     uint64_t blk0_id = 0;
     uint64_t blk1_id = 0;
+    uint64_t gpu0_id = 0;
+    assert((NEVA_DISPLAY_METHODS_MASK & NEVA_GPU_METHODS_MASK) == 0U);
     assert(neva_devmgr_register(&mgr, "net", NEVA_DEVICE_NETWORK,
                                 NEVA_NET_DRIVER_INTERFACE_ID,
                                 NEVA_NET_CAPS_MASK, 101U, &net_id) == 0);
@@ -104,7 +106,10 @@ static void test_devmgr_registry_and_rpc(void) {
     assert(neva_devmgr_register(&mgr, "blk", NEVA_DEVICE_BLOCK,
                                 NEVA_BLOCK_VOLUME_INTERFACE_ID,
                                 NEVA_BLOCK_CAPS_MASK, 103U, &blk1_id) == 0);
-    assert(net_id != blk0_id && blk0_id != blk1_id);
+    assert(neva_devmgr_register(&mgr, "gpu", NEVA_DEVICE_GPU,
+                                NEVA_DISPLAY_DRIVER_INTERFACE_ID,
+                                NEVA_GPU_CAP_VIRGL_3D, 104U, &gpu0_id) == 0);
+    assert(net_id != blk0_id && blk0_id != blk1_id && blk1_id != gpu0_id);
 
     uint32_t reply_handle = NEVA_INVALID_HANDLE;
 
@@ -115,8 +120,8 @@ static void test_devmgr_registry_and_rpc(void) {
     assert(neva_devmgr_serve_call(&mgr, &q_call, &reply_handle)
            == NEVA_STATUS_OK);
     assert(info.magic == NEVA_DEVMGR_INFO_MAGIC);
-    assert(info.device_count == 3U);
-    assert(info.generation == 4U);
+    assert(info.device_count == 4U);
+    assert(info.generation == 5U);
 
     // 2. List all devices.
     struct {
@@ -136,10 +141,11 @@ static void test_devmgr_registry_and_rpc(void) {
         DEVMGR_RPC_LIST, &list_all, sizeof(list_all));
     assert(neva_devmgr_serve_call(&mgr, &l_all, &reply_handle)
            == NEVA_STATUS_OK);
-    assert(list_all.header.entry_count == 3U);
+    assert(list_all.header.entry_count == 4U);
     assert(strcmp(list_all.entries[0].name, "net0") == 0);
     assert(strcmp(list_all.entries[1].name, "blk0") == 0);
     assert(strcmp(list_all.entries[2].name, "blk1") == 0);
+    assert(strcmp(list_all.entries[3].name, "gpu0") == 0);
 
     // 3. Filter by class & capability bitmask.
     list_all.header.filter_class = NEVA_DEVICE_BLOCK;
@@ -156,7 +162,7 @@ static void test_devmgr_registry_and_rpc(void) {
     list_all.header.entry_capacity = 1;
     assert(neva_devmgr_serve_call(&mgr, &l_all, &reply_handle)
            == NEVA_STATUS_LIMIT_REACHED);
-    assert(list_all.header.entry_count == 3U);
+    assert(list_all.header.entry_count == 4U);
 
     // 5. Stale generation rejected.
     list_all.header.entry_capacity = 4;

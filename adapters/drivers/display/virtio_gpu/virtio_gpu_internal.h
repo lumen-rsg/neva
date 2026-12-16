@@ -1,0 +1,510 @@
+#pragma once
+
+#include "libneva.h"
+
+#include "device_abi.h"
+#include "display_service.h"
+#include "fbcon.h"
+#include "logical_device.h"
+#include "service.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define INITD_CONTROL_READY 1U
+
+#define VIRTIO_MAGIC               0x74726976U
+#define VIRTIO_DEVICE_GPU          16U
+#define VIRTIO_STATUS_ACKNOWLEDGE  1U
+#define VIRTIO_STATUS_DRIVER       2U
+#define VIRTIO_STATUS_DRIVER_OK    4U
+#define VIRTIO_STATUS_FEATURES_OK  8U
+#define VIRTIO_STATUS_FAILED       128U
+#define VIRTIO_F_VERSION_1         (1ULL << 32)
+
+#define VIRTIO_GPU_F_VIRGL         (1ULL << 0)
+#define VIRTIO_GPU_F_EDID          (1ULL << 1)
+#define VIRTIO_GPU_F_RESOURCE_BLOB (1ULL << 3)
+#define VIRTIO_GPU_F_CONTEXT_INIT  (1ULL << 4)
+
+#define VIRTIO_MMIO_MAGIC_VALUE         0x000U
+#define VIRTIO_MMIO_VERSION             0x004U
+#define VIRTIO_MMIO_DEVICE_ID           0x008U
+#define VIRTIO_MMIO_DEVICE_FEATURES     0x010U
+#define VIRTIO_MMIO_DEVICE_FEATURES_SEL 0x014U
+#define VIRTIO_MMIO_DRIVER_FEATURES     0x020U
+#define VIRTIO_MMIO_DRIVER_FEATURES_SEL 0x024U
+#define VIRTIO_MMIO_GUEST_PAGE_SIZE     0x028U
+#define VIRTIO_MMIO_QUEUE_SEL           0x030U
+#define VIRTIO_MMIO_QUEUE_NUM_MAX       0x034U
+#define VIRTIO_MMIO_QUEUE_NUM           0x038U
+#define VIRTIO_MMIO_QUEUE_ALIGN         0x03CU
+#define VIRTIO_MMIO_QUEUE_PFN           0x040U
+#define VIRTIO_MMIO_QUEUE_READY         0x044U
+#define VIRTIO_MMIO_QUEUE_NOTIFY        0x050U
+#define VIRTIO_MMIO_INTERRUPT_STATUS    0x060U
+#define VIRTIO_MMIO_INTERRUPT_ACK       0x064U
+#define VIRTIO_MMIO_STATUS              0x070U
+
+#define VIRTIO_MMIO_QUEUE_DESC_LOW   0x080U
+#define VIRTIO_MMIO_QUEUE_DESC_HIGH  0x084U
+#define VIRTIO_MMIO_QUEUE_AVAIL_LOW  0x090U
+#define VIRTIO_MMIO_QUEUE_AVAIL_HIGH 0x094U
+#define VIRTIO_MMIO_QUEUE_USED_LOW   0x0A0U
+#define VIRTIO_MMIO_QUEUE_USED_HIGH  0x0A4U
+
+#define VIRTIO_MMIO_INT_VRING  (1U << 0)
+#define VIRTIO_MMIO_INT_CONFIG (1U << 1)
+
+#define VIRTIO_GPU_CFG_EVENTS_READ  0x100U
+#define VIRTIO_GPU_CFG_EVENTS_CLEAR 0x104U
+#define VIRTIO_GPU_CFG_NUM_SCANOUTS 0x108U
+#define VIRTIO_GPU_CFG_NUM_CAPSETS  0x10CU
+#define VIRTIO_GPU_EVENT_DISPLAY    (1U << 0)
+
+#define VRING_DESC_F_NEXT  1U
+#define VRING_DESC_F_WRITE 2U
+
+#define VGPU_QUEUE_SIZE          16U
+#define VGPU_CTRL_DMA_BYTES      65536U
+#define VGPU_CTRL_DESC_OFFSET    0U
+#define VGPU_CTRL_AVAIL_OFFSET   256U
+#define VGPU_CTRL_USED_OFFSET    4096U
+#define VGPU_CTRL_CMD_OFFSET     8192U
+#define VGPU_CTRL_CMD1_OFFSET    (VGPU_CTRL_CMD_OFFSET + 2048U)
+#define VGPU_CTRL_RESP_OFFSET    16384U
+#define VGPU_CTRL_RESP1_OFFSET   (VGPU_CTRL_RESP_OFFSET + 2048U)
+
+#define VGPU_CURSOR_DMA_BYTES     65536U
+#define VGPU_CURSOR_DESC_OFFSET   0U
+#define VGPU_CURSOR_AVAIL_OFFSET  256U
+#define VGPU_CURSOR_USED_OFFSET   4096U
+#define VGPU_CURSOR_CMD_OFFSET    8192U
+#define VGPU_CURSOR_RESP_OFFSET   16384U
+#define VGPU_CURSOR_PIXELS_OFFSET 32768U
+#define VGPU_CURSOR_BYTES \
+    (NEVA_DISPLAY_CURSOR_WIDTH * NEVA_DISPLAY_CURSOR_HEIGHT * 4U)
+
+#define VGPU_SCANOUT_SLOTS        2U
+#define VGPU_MAX_FB_CHUNKS        10U
+#define VGPU_MIN_WIDTH            64U
+#define VGPU_MIN_HEIGHT           64U
+#define VGPU_MAX_WIDTH            4096U
+#define VGPU_MAX_HEIGHT           2160U
+#define VGPU_DEFAULT_WIDTH        1024U
+#define VGPU_DEFAULT_HEIGHT       768U
+
+// 3D Virgl engine budgets (lazily allocated only when Virgl 3D is active).
+#define VGPU_3D_CMD_VMO_BYTES         (512U * 1024U)
+#define VGPU_3D_MAX_CONTEXTS          16U
+#define VGPU_3D_PAGE_BYTES            4096U
+#define VGPU_3D_SLAB_PAGES            1024U
+#define VGPU_3D_SLAB_BYTES            (VGPU_3D_SLAB_PAGES * VGPU_3D_PAGE_BYTES)
+#define VGPU_3D_SLAB_WORDS            (VGPU_3D_SLAB_PAGES / 64U)
+#define VGPU_3D_MAX_SLABS             10U
+#define VGPU_3D_MAX_RESOURCES         512U
+#define VGPU_3D_MAX_RESOURCE_EXTENTS  16U
+#define VGPU_3D_MAX_RESOURCE_BYTES    (16U * 1024U * 1024U)
+#define VGPU_3D_MAX_CAPSETS           8U
+#define VGPU_3D_FIRST_RESOURCE_ID     16U
+
+#define VGPU_DMA_DOMAIN_MAX_BUFFERS \
+    (2U + VGPU_SCANOUT_SLOTS * VGPU_MAX_FB_CHUNKS + 1U + VGPU_3D_MAX_SLABS)
+#define VGPU_DMA_DOMAIN_MAX_BYTES (128ULL * 1024ULL * 1024ULL)
+
+#define VIRTIO_GPU_CMD_GET_DISPLAY_INFO        0x0100U
+#define VIRTIO_GPU_CMD_RESOURCE_CREATE_2D      0x0101U
+#define VIRTIO_GPU_CMD_RESOURCE_UNREF          0x0102U
+#define VIRTIO_GPU_CMD_SET_SCANOUT             0x0103U
+#define VIRTIO_GPU_CMD_RESOURCE_FLUSH          0x0104U
+#define VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D     0x0105U
+#define VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING 0x0106U
+#define VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING 0x0107U
+#define VIRTIO_GPU_CMD_GET_CAPSET_INFO         0x0108U
+#define VIRTIO_GPU_CMD_GET_CAPSET              0x0109U
+#define VIRTIO_GPU_CMD_GET_EDID                0x010AU
+
+#define VIRTIO_GPU_CMD_CTX_CREATE              0x0200U
+#define VIRTIO_GPU_CMD_CTX_DESTROY             0x0201U
+#define VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE     0x0202U
+#define VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE     0x0203U
+#define VIRTIO_GPU_CMD_RESOURCE_CREATE_3D      0x0204U
+#define VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D     0x0205U
+#define VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D   0x0206U
+#define VIRTIO_GPU_CMD_SUBMIT_3D               0x0207U
+
+#define VIRTIO_GPU_CMD_UPDATE_CURSOR           0x0300U
+#define VIRTIO_GPU_CMD_MOVE_CURSOR             0x0301U
+
+#define VIRTIO_GPU_RESP_OK_NODATA       0x1100U
+#define VIRTIO_GPU_RESP_OK_DISPLAY_INFO 0x1101U
+#define VIRTIO_GPU_RESP_OK_CAPSET_INFO  0x1102U
+#define VIRTIO_GPU_RESP_OK_CAPSET       0x1103U
+#define VIRTIO_GPU_RESP_OK_EDID         0x1104U
+
+#define VIRTIO_GPU_FLAG_FENCE (1U << 0)
+
+#define VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM 1U
+#define VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM 2U
+#define VIRTIO_GPU_SCANOUT0_RESOURCE_ID  1U
+#define VIRTIO_GPU_SCANOUT1_RESOURCE_ID  2U
+#define VIRTIO_GPU_CURSOR_RESOURCE_ID    3U
+
+typedef struct {
+    uint64_t address;
+    uint32_t length;
+    uint16_t flags;
+    uint16_t next;
+} VringDescriptor;
+
+typedef struct {
+    uint16_t flags;
+    uint16_t index;
+    uint16_t ring[VGPU_QUEUE_SIZE];
+    uint16_t used_event;
+} VringAvailable;
+
+typedef struct {
+    uint32_t id;
+    uint32_t length;
+} VringUsedElement;
+
+typedef struct {
+    uint16_t flags;
+    uint16_t index;
+    VringUsedElement ring[VGPU_QUEUE_SIZE];
+    uint16_t available_event;
+} VringUsed;
+
+typedef struct {
+    uint32_t type;
+    uint32_t flags;
+    uint64_t fence_id;
+    uint32_t ctx_id;
+    uint32_t padding;
+} VirtioGpuCtrlHeader;
+
+typedef struct {
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+} VirtioGpuRect;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    struct {
+        VirtioGpuRect r;
+        uint32_t enabled;
+        uint32_t flags;
+    } pmodes[16];
+} VirtioGpuRespDisplayInfo;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    uint32_t resource_id;
+    uint32_t format;
+    uint32_t width;
+    uint32_t height;
+} VirtioGpuResourceCreate2D;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    uint32_t resource_id;
+    uint32_t padding;
+} VirtioGpuResourceUnref;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    uint32_t resource_id;
+    uint32_t nr_entries;
+} VirtioGpuResourceAttachBacking;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    uint32_t resource_id;
+    uint32_t padding;
+} VirtioGpuResourceDetachBacking;
+
+typedef struct {
+    uint64_t addr;
+    uint32_t length;
+    uint32_t padding;
+} VirtioGpuMemEntry;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    VirtioGpuRect rect;
+    uint32_t scanout_id;
+    uint32_t resource_id;
+} VirtioGpuSetScanout;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    VirtioGpuRect rect;
+    uint64_t offset;
+    uint32_t resource_id;
+    uint32_t padding;
+} VirtioGpuTransferToHost2D;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    VirtioGpuRect rect;
+    uint32_t resource_id;
+    uint32_t padding;
+} VirtioGpuResourceFlush;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    uint32_t scanout;
+    uint32_t padding;
+} VirtioGpuGetEdid;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    uint32_t size;
+    uint32_t padding;
+    uint8_t edid[1024];
+} VirtioGpuRespEdid;
+
+typedef struct {
+    uint32_t scanout_id;
+    uint32_t x;
+    uint32_t y;
+    uint32_t padding;
+} VirtioGpuCursorPos;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    VirtioGpuCursorPos pos;
+    uint32_t resource_id;
+    uint32_t hot_x;
+    uint32_t hot_y;
+    uint32_t padding;
+} VirtioGpuUpdateCursor;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    uint32_t capset_index;
+    uint32_t padding;
+} VirtioGpuGetCapsetInfo;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    uint32_t capset_id;
+    uint32_t capset_max_version;
+    uint32_t capset_max_size;
+    uint32_t padding;
+} VirtioGpuRespCapsetInfo;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    uint32_t capset_id;
+    uint32_t capset_version;
+} VirtioGpuGetCapset;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    uint8_t capset_data[NEVA_GPU_CAPSET_DATA_MAX];
+} VirtioGpuRespCapset;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    uint32_t nlen;
+    uint32_t context_init;
+    char debug_name[64];
+} VirtioGpuCtxCreate;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+} VirtioGpuCtxDestroy;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    uint32_t resource_id;
+    uint32_t padding;
+} VirtioGpuCtxResource;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    uint32_t resource_id;
+    uint32_t target;
+    uint32_t format;
+    uint32_t bind;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint32_t array_size;
+    uint32_t last_level;
+    uint32_t nr_samples;
+    uint32_t flags;
+    uint32_t padding;
+} VirtioGpuResourceCreate3D;
+
+typedef struct {
+    uint32_t x;
+    uint32_t y;
+    uint32_t z;
+    uint32_t w;
+    uint32_t h;
+    uint32_t d;
+} VirtioGpuBox;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    VirtioGpuBox box;
+    uint64_t offset;
+    uint32_t resource_id;
+    uint32_t level;
+    uint32_t stride;
+    uint32_t layer_stride;
+} VirtioGpuTransferHost3D;
+
+typedef struct {
+    VirtioGpuCtrlHeader header;
+    uint32_t size;
+    uint32_t padding;
+} VirtioGpuCmdSubmit;
+
+_Static_assert(sizeof(VirtioGpuCtrlHeader) == 24,
+               "VirtioGpuCtrlHeader layout mismatch");
+_Static_assert(sizeof(VirtioGpuRespCapsetInfo) == 40,
+               "VirtioGpuRespCapsetInfo layout mismatch");
+_Static_assert(sizeof(VirtioGpuCtxCreate) == 96,
+               "VirtioGpuCtxCreate layout mismatch");
+_Static_assert(sizeof(VirtioGpuCtxResource) == 32,
+               "VirtioGpuCtxResource layout mismatch");
+_Static_assert(sizeof(VirtioGpuResourceCreate3D) == 72,
+               "VirtioGpuResourceCreate3D layout mismatch");
+_Static_assert(sizeof(VirtioGpuTransferHost3D) == 72,
+               "VirtioGpuTransferHost3D layout mismatch");
+_Static_assert(sizeof(VirtioGpuCmdSubmit) == 32,
+               "VirtioGpuCmdSubmit layout mismatch");
+
+typedef struct {
+    uint32_t handle;
+    uint8_t* cpu;
+    uint64_t device_address;
+    uint32_t byte_length;
+    uint32_t sync_generation;
+} GpuDmaChunk;
+
+typedef struct {
+    GpuDmaChunk chunks[VGPU_MAX_FB_CHUNKS];
+    uint32_t chunk_count;
+    uint32_t vmo;
+    uint8_t* cpu;
+    uint32_t resource_id;
+    uint8_t allocated;
+} GpuScanoutBuffer;
+
+typedef struct {
+    uint32_t capset_id;
+    uint32_t max_version;
+    uint32_t max_size;
+    uint8_t valid;
+} GpuCapsetDesc;
+
+typedef struct {
+    GpuDmaChunk dma;
+    uint64_t used_bits[VGPU_3D_SLAB_WORDS];
+    uint8_t allocated;
+} Gpu3DSlab;
+
+typedef struct {
+    uint8_t active;
+    uint32_t ctx_id;
+    uint32_t cmd_vmo;
+    uint8_t* cmd_cpu;
+} Gpu3DContext;
+
+typedef struct {
+    uint8_t slab_idx;
+    uint16_t start_page;
+    uint16_t page_count;
+} Gpu3DExtent;
+
+typedef struct {
+    uint8_t active;
+    uint32_t res_id;
+    uint32_t ctx_id;
+    uint32_t byte_size;
+    uint32_t stride;
+    uint32_t extent_count;
+    Gpu3DExtent extents[VGPU_3D_MAX_RESOURCE_EXTENTS];
+} Gpu3DResource;
+
+typedef struct {
+    volatile uint32_t* registers;
+    uint32_t device_handle;
+    uint32_t system_handle;
+    uint64_t counter_freq;
+    uint32_t dma_domain;
+    uint32_t irq_handle;
+    uint32_t irq_event;
+    uint32_t irq_generation;
+    uint64_t irq_count;
+    uint32_t reset_generation;
+    uint32_t version;
+    uint64_t host_features;
+    uint8_t edid_supported;
+    uint8_t virgl_3d;
+
+    uint32_t vring_event;
+    uint32_t display_event;
+    uint32_t config_changed;
+    uint32_t irq_thread_started;
+
+    GpuDmaChunk ctrl_dma;
+    uint16_t ctrl_available;
+    uint16_t ctrl_used;
+
+    GpuDmaChunk cursor_dma;
+    uint16_t cursor_available;
+    uint16_t cursor_used;
+    uint32_t cursor_vmo;
+    uint8_t* cursor_cpu;
+    uint8_t cursor_ready;
+
+    GpuScanoutBuffer fb[VGPU_SCANOUT_SLOTS];
+    uint32_t active_scanout_slot;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint64_t fb_bytes;
+    uint32_t generation;
+    uint64_t flush_count;
+
+    uint32_t num_capsets;
+    uint64_t supported_capset_mask;
+    GpuCapsetDesc capsets[VGPU_3D_MAX_CAPSETS];
+    GpuDmaChunk submit_dma;
+    uint64_t next_fence_id;
+    uint64_t completed_fence_id;
+    uint32_t next_res_id;
+    Gpu3DSlab slabs[VGPU_3D_MAX_SLABS];
+    Gpu3DContext contexts[VGPU_3D_MAX_CONTEXTS];
+    Gpu3DResource resources[VGPU_3D_MAX_RESOURCES];
+
+    uint32_t console_handle;
+    uint32_t log_event;
+    uint32_t wake_event;
+    uint32_t stop_event;
+    uint64_t log_offset;
+    uint32_t fbcon_active;
+    int watch_thread_started;
+    Fbcon fbcon;
+} VirtioGpuDevice;
+
+int vgpu_alloc_dma_chunk(VirtioGpuDevice* dev, uint32_t byte_length,
+                         GpuDmaChunk* out);
+void vgpu_sync_dma_chunk(GpuDmaChunk* chunk, uint32_t offset, uint32_t len,
+                         int to_cpu);
+int vgpu_send_ctrl_cmd_ext(VirtioGpuDevice* dev, const void* cmd,
+                           uint32_t cmd_len, uint64_t extra_iova,
+                           uint32_t extra_len, void* resp, uint32_t resp_len);
+
+void vgpu_3d_probe_capsets(VirtioGpuDevice* dev);
+NevaStatus vgpu_3d_serve_call(VirtioGpuDevice* dev,
+                              const NevaServiceInvocation* call,
+                              uint32_t* out_handle);

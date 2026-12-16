@@ -195,6 +195,8 @@ typedef struct NevaThread {
         uint64_t owner_id;
     } pager_grant_mapping;
 
+#define NEVA_THREAD_DEVICE_MAPPING_MAX 32U
+
     // Typed MMIO/DMA views. The object reference in each live slot owns the
     // physical resource until explicit unmap, exec, or process teardown.
     struct {
@@ -202,7 +204,7 @@ typedef struct NevaThread {
         uintptr_t vaddr;
         uint32_t page_count;
         uint64_t owner_id;
-    } device_mappings[8];
+    } device_mappings[NEVA_THREAD_DEVICE_MAPPING_MAX];
     uint8_t device_mapping_count;
 
     // Scheduler-owned lifecycle metadata. Access only through scheduler APIs

@@ -100,52 +100,81 @@ const INevaObjectVTable g_device_mmio_vtable = {
 int device_resource_handle_mmio_fault(NevaThread* thread, TrapFrame* frame,
                                       uintptr_t fault_address, uint64_t esr) {
     if (!thread || !thread->address_space || !frame) return 0;
+    AddressSpace* address_space = thread->address_space;
+    uint64_t irq_state = vm_address_lock(&address_space->vm);
     const VmArea* area = vm_area_find(
-        &thread->address_space->vm.areas, fault_address);
-    if (!area || area->kind != VM_AREA_DEVICE || !area->object) return 0;
+        &address_space->vm.areas, fault_address);
+    if (!area || area->kind != VM_AREA_DEVICE || !area->object) {
+        vm_address_unlock(&address_space->vm, irq_state);
+        return 0;
+    }
     NevaObject* object = (NevaObject*)area->object;
-    if (object->type != NEVA_OBJECT_MMIO_REGION) return 0;
-    NevaMmioObject* region = (NevaMmioObject*)object;
-    if (!device_generation_current(region->device, region->reset_generation)
-        || !region->device->access) {
+    if (object->type != NEVA_OBJECT_MMIO_REGION) {
+        vm_address_unlock(&address_space->vm, irq_state);
+        return 0;
+    }
+    NevaMmioObject* region = (NevaMmioObject*)object_acquire(object);
+    if (!region) {
+        vm_address_unlock(&address_space->vm, irq_state);
         return 0;
     }
     uintptr_t resource_start = area->start + region->page_offset;
+    vm_address_unlock(&address_space->vm, irq_state);
+
+    if (!device_generation_current(region->device, region->reset_generation)
+        || !region->device->access) {
+        object_release(&region->base);
+        return 0;
+    }
     if (fault_address < resource_start
         || fault_address >= resource_start + region->byte_length) {
+        object_release(&region->base);
         return 0;
     }
     uint32_t instruction = 0;
-    if (copy_from_user(thread->address_space, &instruction,
+    if (copy_from_user(address_space, &instruction,
                        arch_trap_frame_pc(frame), sizeof(instruction)) < 0) {
+        object_release(&region->base);
         return 0;
     }
 
     ArchMmioFaultAccess access;
     if (arch_mmio_decode_access(frame, instruction, esr, &access) < 0) {
+        object_release(&region->base);
         return 0;
     }
     if (access.effective_address != fault_address
         || access.effective_address > resource_start + region->byte_length - 4U) {
+        object_release(&region->base);
         return 0;
     }
 
     uint32_t offset = (uint32_t)(access.effective_address - resource_start);
     if (access.is_write) {
-        if ((region->flags & NEVA_MMIO_FLAG_WRITE) == 0) return 0;
+        if ((region->flags & NEVA_MMIO_FLAG_WRITE) == 0) {
+            object_release(&region->base);
+            return 0;
+        }
         uint32_t value = arch_mmio_read_reg(frame, access.target_register);
         if (region->device->access(region->device->transport_context, offset, 1, &value) < 0) {
+            object_release(&region->base);
             return 0;
         }
         arch_mmio_complete_write(frame, access.instruction_size);
+        object_release(&region->base);
         return 1;
     }
 
-    if ((region->flags & NEVA_MMIO_FLAG_READ) == 0) return 0;
+    if ((region->flags & NEVA_MMIO_FLAG_READ) == 0) {
+        object_release(&region->base);
+        return 0;
+    }
     uint32_t value = 0;
     if (region->device->access(region->device->transport_context, offset, 0, &value) < 0) {
+        object_release(&region->base);
         return 0;
     }
     arch_mmio_complete_read(frame, access.target_register, value, access.instruction_size);
+    object_release(&region->base);
     return 1;
 }

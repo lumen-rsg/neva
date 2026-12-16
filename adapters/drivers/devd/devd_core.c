@@ -19,10 +19,7 @@
      | (1U << (BLOCK_VOLUME_RPC_DISCARD - 1U)) \
      | (1U << (BLOCK_VOLUME_RPC_QUEUE_STATS - 1U)))
 
-#define DISPLAY_METHODS_MASK \
-    ((1U << (DISPLAY_DRIVER_RPC_QUERY - 1U)) \
-     | (1U << (DISPLAY_DRIVER_RPC_OPEN_FB - 1U)) \
-     | (1U << (DISPLAY_DRIVER_RPC_FLUSH - 1U)))
+#define DISPLAY_METHODS_MASK NEVA_DISPLAY_METHODS_MASK
 
 #define INPUT_METHODS_MASK \
     ((1U << (INPUT_DRIVER_RPC_QUERY - 1U)) \
@@ -56,7 +53,7 @@ static const NevaDriverMatchRule g_hw_rules[] = {
         .hardware_id = NEVA_HW_ID_VIRTIO_GPU,
         .device_class = NEVA_DEVICE_DISPLAY,
         .interface_id = NEVA_DISPLAY_DRIVER_INTERFACE_ID,
-        .capabilities = NEVA_DISPLAY_CAP_FRAMEBUFFER,
+        .capabilities = NEVA_DISPLAY_CAPS_MASK,
         .method_rights = DISPLAY_METHODS_MASK,
         .driver_artifact = "drv-virtio-gpu",
         .name_prefix = "disp",
@@ -171,7 +168,7 @@ int neva_devmgr_register(NevaDevMgr* mgr, const char* name_prefix,
     }
     if (!free_slot) return -1;
 
-    uint32_t class_index = device_class & 7U;
+    uint32_t class_index = device_class & 15U;
     uint32_t unit_index = mgr->class_counters[class_index]++;
     uint64_t logical_id = mgr->next_logical_id++;
     if (mgr->next_logical_id == 0) mgr->next_logical_id = 1U;

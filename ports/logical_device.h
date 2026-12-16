@@ -30,6 +30,7 @@ typedef enum {
     NEVA_DEVICE_USB = 5,
     NEVA_DEVICE_AUDIO = 6,
     NEVA_DEVICE_SERIAL = 7,
+    NEVA_DEVICE_GPU = 8,
 } NevaDeviceClass;
 
 typedef enum {
@@ -74,6 +75,13 @@ typedef enum {
 #define NEVA_INPUT_CAPS_MASK \
     (NEVA_INPUT_CAP_KEY | NEVA_INPUT_CAP_POINTER_REL \
      | NEVA_INPUT_CAP_POINTER_ABS | NEVA_INPUT_CAP_WHEEL)
+
+// Render-only GPU capability bits (when device_class == NEVA_DEVICE_GPU).
+#define NEVA_GPU_CAP_VIRGL_3D (1ULL << 0)
+#define NEVA_GPU_CAP_VENUS    (1ULL << 1)
+#define NEVA_GPU_CAP_VIDEO    (1ULL << 2)
+#define NEVA_GPU_CAPS_MASK \
+    (NEVA_GPU_CAP_VIRGL_3D | NEVA_GPU_CAP_VENUS | NEVA_GPU_CAP_VIDEO)
 
 typedef enum {
     DEVMGR_RPC_QUERY = 1,

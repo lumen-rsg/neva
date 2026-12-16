@@ -3,8 +3,32 @@
 #include "block_service.h"
 #include "device_abi.h"
 #include "device_service.h"
+#include "display_service.h"
 #include "logical_device.h"
 #include "service.h"
+
+#define NEVA_DISPLAY_METHODS_MASK \
+    ((1U << (DISPLAY_DRIVER_RPC_QUERY - 1U)) \
+     | (1U << (DISPLAY_DRIVER_RPC_OPEN_FB - 1U)) \
+     | (1U << (DISPLAY_DRIVER_RPC_FLUSH - 1U)) \
+     | (1U << (DISPLAY_DRIVER_RPC_DUP_EVENT - 1U)) \
+     | (1U << (DISPLAY_DRIVER_RPC_MODESET - 1U)) \
+     | (1U << (DISPLAY_DRIVER_RPC_PAGE_FLIP - 1U)) \
+     | (1U << (DISPLAY_DRIVER_RPC_OPEN_CURSOR - 1U)) \
+     | (1U << (DISPLAY_DRIVER_RPC_CURSOR_UPDATE - 1U)))
+
+#define NEVA_GPU_METHODS_MASK \
+    ((1U << (GPU_DRIVER_RPC_QUERY - 1U)) \
+     | (1U << (GPU_DRIVER_RPC_GET_CAPSET - 1U)) \
+     | (1U << (GPU_DRIVER_RPC_CTX_CREATE - 1U)) \
+     | (1U << (GPU_DRIVER_RPC_CTX_DESTROY - 1U)) \
+     | (1U << (GPU_DRIVER_RPC_RESOURCE_CREATE_3D - 1U)) \
+     | (1U << (GPU_DRIVER_RPC_RESOURCE_UNREF - 1U)) \
+     | (1U << (GPU_DRIVER_RPC_RESOURCE_INFO - 1U)) \
+     | (1U << (GPU_DRIVER_RPC_TRANSFER_TO_HOST_3D - 1U)) \
+     | (1U << (GPU_DRIVER_RPC_TRANSFER_FROM_HOST_3D - 1U)) \
+     | (1U << (GPU_DRIVER_RPC_SUBMIT_3D - 1U)) \
+     | (1U << (GPU_DRIVER_RPC_WAIT - 1U)))
 
 #include <stddef.h>
 #include <stdint.h>
@@ -56,7 +80,7 @@ typedef struct {
     uint32_t generation;
     uint16_t device_count;
     uint64_t next_logical_id;
-    uint32_t class_counters[8];
+    uint32_t class_counters[16];
     NevaDevMgrSlot slots[NEVA_LOGICAL_DEVICE_MAX];
 } NevaDevMgr;
 

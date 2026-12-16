@@ -100,6 +100,11 @@ static void test_capability_bitmasks(void) {
         NEVA_INPUT_CAP_POINTER_ABS,
         NEVA_INPUT_CAP_WHEEL,
     };
+    const uint64_t gpu_bits[] = {
+        NEVA_GPU_CAP_VIRGL_3D,
+        NEVA_GPU_CAP_VENUS,
+        NEVA_GPU_CAP_VIDEO,
+    };
 
     assert_disjoint_mask(net_bits, sizeof(net_bits) / sizeof(net_bits[0]),
                          NEVA_NET_CAPS_MASK);
@@ -112,6 +117,9 @@ static void test_capability_bitmasks(void) {
     assert_disjoint_mask(input_bits,
                          sizeof(input_bits) / sizeof(input_bits[0]),
                          NEVA_INPUT_CAPS_MASK);
+    assert_disjoint_mask(gpu_bits,
+                         sizeof(gpu_bits) / sizeof(gpu_bits[0]),
+                         NEVA_GPU_CAPS_MASK);
 }
 
 static void test_logical_device_structs(void) {

@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define DEVICE_MAPPING_MAX 8U
+#define DEVICE_MAPPING_MAX NEVA_THREAD_DEVICE_MAPPING_MAX
 #define DEVICE_CATALOG_LIMIT 8U
 #define DEVICE_DMA_BUFFER_LIMIT 64U
 #define DEVICE_NAME_MAX 32U

@@ -137,7 +137,7 @@ static int spawn_driver(DevdContext* ctx, NevaDevMgr* mgr,
         .size = sizeof(limits),
         .flags = 0,
         .max_processes = 1,
-        .max_handles = 63,
+        .max_handles = (rule->device_class == NEVA_DEVICE_DISPLAY) ? 127 : 63,
         .max_reserved_pages = VM_LIMIT_RESERVED_PAGES,
         .max_committed_private_pages = VM_LIMIT_COMMITTED_PRIVATE_PAGES,
         .max_resident_pages = VM_LIMIT_RESIDENT_PAGES,
@@ -152,7 +152,20 @@ static int spawn_driver(DevdContext* ctx, NevaDevMgr* mgr,
     uint32_t remote = port ? mint_remote(
         port, rule->interface_id, 1ULL, rule->method_rights,
         NEVA_REMOTE_FLAG_ALLOW_ASYNC) : NEVA_INVALID_HANDLE;
+    uint32_t gpu_remote = NEVA_INVALID_HANDLE;
+    if (port && remote && rule->device_class == NEVA_DEVICE_DISPLAY) {
+        gpu_remote = mint_remote(
+            port, NEVA_DISPLAY_DRIVER_INTERFACE_ID, 2ULL,
+            NEVA_GPU_METHODS_MASK, NEVA_REMOTE_FLAG_ALLOW_ASYNC);
+        if (!gpu_remote) {
+            (void)sys_handle_close(remote);
+            (void)sys_handle_close(port);
+            (void)sys_handle_close((uint32_t)drv_domain);
+            return -1;
+        }
+    }
     if (!port || !remote) {
+        if (gpu_remote) (void)sys_handle_close(gpu_remote);
         if (remote) (void)sys_handle_close(remote);
         if (port) (void)sys_handle_close(port);
         (void)sys_handle_close((uint32_t)drv_domain);
@@ -194,6 +207,7 @@ static int spawn_driver(DevdContext* ctx, NevaDevMgr* mgr,
                           HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC, "control") < 0
         || append_binding(blob, &binding_count, &name_cursor,
                           resource_handle, resource_rights, resource_name) < 0) {
+        if (gpu_remote) (void)sys_handle_close(gpu_remote);
         (void)sys_handle_close(remote);
         (void)sys_handle_close(port);
         (void)sys_handle_close((uint32_t)drv_domain);
@@ -208,19 +222,29 @@ static int spawn_driver(DevdContext* ctx, NevaDevMgr* mgr,
     if (proc <= 0 || proc > UINT32_MAX) {
         neva_log_kv(NEVA_LOG_ERR, "DEVD: spawn failed for ",
                     rule->driver_artifact);
+        if (gpu_remote) (void)sys_handle_close(gpu_remote);
         (void)sys_handle_close(remote);
         return -1;
     }
     (void)sys_handle_close((uint32_t)proc);
 
     if (wait_driver_ready(ctx, unit_id) < 0) {
+        if (gpu_remote) (void)sys_handle_close(gpu_remote);
         (void)sys_handle_close(remote);
         return -1;
     }
     if (neva_devmgr_register(mgr, rule->name_prefix, rule->device_class,
                              rule->interface_id, rule->capabilities, remote,
                              NULL) < 0) {
+        if (gpu_remote) (void)sys_handle_close(gpu_remote);
         (void)sys_handle_close(remote);
+        return -1;
+    }
+    if (gpu_remote
+        && neva_devmgr_register(mgr, "gpu", NEVA_DEVICE_GPU,
+                                NEVA_DISPLAY_DRIVER_INTERFACE_ID,
+                                NEVA_GPU_CAP_VIRGL_3D, gpu_remote, NULL) < 0) {
+        (void)sys_handle_close(gpu_remote);
         return -1;
     }
     return 0;
