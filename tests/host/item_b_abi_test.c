@@ -1,3 +1,4 @@
+#include "audio_service.h"
 #include "block_service.h"
 #include "boot_bundle.h"
 #include "device_abi.h"
@@ -335,6 +336,14 @@ ABI_ASSERT(NEVA_MMIO_FLAG_PREFETCHABLE == (1U << 3));
 ABI_ASSERT(MMIO_RPC_CREATE_VMO == 4);
 ABI_ASSERT(GPU_DRIVER_RPC_RESOURCE_CREATE_BLOB == 20);
 ABI_ASSERT(sizeof(NevaGpuResourceCreateBlobV1) == 48U);
+ABI_ASSERT(NEVA_HW_ID_VIRTIO_SND == NEVA_HARDWARE_ID(NEVA_BUS_VIRTIO_MMIO, 25U));
+ABI_ASSERT(NEVA_HW_ID_VIRTIO_SND_PCI == NEVA_HARDWARE_ID(NEVA_BUS_PCI, 0x1059U));
+ABI_ASSERT(AUDIO_DRIVER_RPC_VOLUME == 7);
+ABI_ASSERT(sizeof(NevaAudioInfoV1) == 88U);
+ABI_ASSERT(sizeof(NevaAudioConfigureV1) == 40U);
+ABI_ASSERT(sizeof(NevaAudioControlV1) == 24U);
+ABI_ASSERT(sizeof(NevaAudioVolumeV1) == 24U);
+ABI_ASSERT(sizeof(NevaAudioRingHeaderV1) == 80U);
 
 int main(void) {
     puts("item_b_abi_test: PASS");

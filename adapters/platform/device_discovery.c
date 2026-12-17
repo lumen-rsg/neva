@@ -24,6 +24,7 @@ int platform_discover_pci_devices(const DtbInfo* hardware);
 #define VIRTIO_DEVICE_BLOCK 2U
 #define VIRTIO_DEVICE_GPU 16U
 #define VIRTIO_DEVICE_INPUT 18U
+#define VIRTIO_DEVICE_SOUND 25U
 
 typedef volatile uint32_t MmioReg32;
 
@@ -40,6 +41,7 @@ static uint32_t virtio_device_class(uint32_t device_id) {
     if (device_id == VIRTIO_DEVICE_NETWORK) return NEVA_DEVICE_NETWORK;
     if (device_id == VIRTIO_DEVICE_GPU) return NEVA_DEVICE_DISPLAY;
     if (device_id == VIRTIO_DEVICE_INPUT) return NEVA_DEVICE_INPUT;
+    if (device_id == VIRTIO_DEVICE_SOUND) return NEVA_DEVICE_AUDIO;
     return NEVA_DEVICE_OTHER;
 }
 
@@ -48,6 +50,7 @@ static const char* virtio_device_name(uint32_t device_id) {
     if (device_id == VIRTIO_DEVICE_NETWORK) return "virtio-net";
     if (device_id == VIRTIO_DEVICE_GPU) return "virtio-gpu";
     if (device_id == VIRTIO_DEVICE_INPUT) return "virtio-input";
+    if (device_id == VIRTIO_DEVICE_SOUND) return "virtio-snd";
     return "virtio-device";
 }
 

@@ -12,6 +12,7 @@
 
 #define PCI_VENDOR_VIRTIO        0x1AF4U
 #define PCI_DEVICE_VIRTIO_GPU    0x1050U
+#define PCI_DEVICE_VIRTIO_SND    0x1059U
 
 #define PCI_CFG_VENDOR_ID        0x00U
 #define PCI_CFG_DEVICE_ID        0x02U
@@ -39,7 +40,7 @@
 #define PCI_MAX_SLOTS            32U
 #define PCI_MAX_FUNCS            8U
 #define PCI_MAX_CAPS             48U
-#define PCI_MAX_DEVICES          4U
+#define PCI_MAX_DEVICES          8U
 
 static uint64_t g_pci_common_cfg_pa[PCI_MAX_DEVICES];
 static uint32_t g_pci_device_count;
@@ -144,9 +145,12 @@ int platform_discover_pci_devices(const DtbInfo* hardware) {
             uint16_t vendor = ecam_read16(fn_pa, PCI_CFG_VENDOR_ID);
             if (vendor == 0xFFFFU) continue;
             uint16_t device = ecam_read16(fn_pa, PCI_CFG_DEVICE_ID);
-            if (vendor != PCI_VENDOR_VIRTIO || device != PCI_DEVICE_VIRTIO_GPU) {
+            if (vendor != PCI_VENDOR_VIRTIO
+                || (device != PCI_DEVICE_VIRTIO_GPU
+                    && device != PCI_DEVICE_VIRTIO_SND)) {
                 continue;
             }
+            int is_snd = (device == PCI_DEVICE_VIRTIO_SND);
             if (g_pci_device_count >= PCI_MAX_DEVICES) break;
 
             uint16_t cmd = ecam_read16(fn_pa, PCI_CFG_COMMAND);
@@ -244,7 +248,8 @@ int platform_discover_pci_devices(const DtbInfo* hardware) {
                         if (cfg_type == VIRTIO_PCI_CAP_COMMON && modern_bar == 0xFFU) {
                             modern_bar = cap_bar;
                             common_off = cap_off;
-                        } else if (cfg_type == VIRTIO_PCI_CAP_SHM
+                        } else if (!is_snd
+                                   && cfg_type == VIRTIO_PCI_CAP_SHM
                                    && shm_id == VIRTIO_GPU_SHM_HOST_VIS
                                    && !has_shm) {
                             shm_bar = cap_bar;
@@ -275,15 +280,17 @@ int platform_discover_pci_devices(const DtbInfo* hardware) {
             uint32_t intid = hardware->pcie_intx_spi[swizzle];
 
             DeviceDescriptor desc = {
-                .name = "virtio-gpu-pci",
+                .name = is_snd ? "virtio-snd-pci" : "virtio-gpu-pci",
                 .instance_index = pci_slot_idx,
                 .mmio_base = (uintptr_t)bar_phys[modern_bar],
                 .mmio_bytes = (size_t)align_up_u64(bar_size[modern_bar], MMU_PAGE_SIZE),
                 .device_id = 0x5650434900000000ULL
                     | ((uint64_t)slot << 8) | (uint64_t)func,
                 .vendor_id = PCI_VENDOR_VIRTIO,
-                .hardware_id = NEVA_HW_ID_VIRTIO_GPU_PCI,
-                .device_class = NEVA_DEVICE_DISPLAY,
+                .hardware_id = is_snd ? NEVA_HW_ID_VIRTIO_SND_PCI
+                                      : NEVA_HW_ID_VIRTIO_GPU_PCI,
+                .device_class = is_snd ? NEVA_DEVICE_AUDIO
+                                       : NEVA_DEVICE_DISPLAY,
                 .intid = intid,
                 .dma_mode = NEVA_DMA_BOUNCE,
                 .flags = NEVA_DEVICE_FLAG_RESETTABLE | NEVA_DEVICE_FLAG_DMA_CAPABLE,
@@ -321,7 +328,8 @@ int platform_discover_pci_devices(const DtbInfo* hardware) {
                 desc.mmio_count = 3U;
             }
 
-            LOG_INFO_U("device catalog: virtio-pci id=", 16U);
+            LOG_INFO_U("device catalog: virtio-pci id=",
+                       is_snd ? 25U : 16U);
             LOG_INFO_U("device catalog: slot=", slot);
             if (desc.mmio_count >= 3U) {
                 LOG_INFO_U("device catalog: hostmem_mb=",

@@ -137,7 +137,8 @@ static int spawn_driver(DevdContext* ctx, NevaDevMgr* mgr,
         .size = sizeof(limits),
         .flags = 0,
         .max_processes = 1,
-        .max_handles = (rule->device_class == NEVA_DEVICE_DISPLAY) ? 511 : 63,
+        .max_handles = (rule->device_class == NEVA_DEVICE_DISPLAY) ? 511
+            : (rule->device_class == NEVA_DEVICE_AUDIO ? 127 : 63),
         .max_reserved_pages = VM_LIMIT_RESERVED_PAGES,
         .max_committed_private_pages = VM_LIMIT_COMMITTED_PRIVATE_PAGES,
         .max_resident_pages = VM_LIMIT_RESIDENT_PAGES,
@@ -261,14 +262,14 @@ static void probe_hardware_devices(DevdContext* ctx, NevaDevMgr* mgr) {
     }
     struct {
         NevaDeviceCatalogListV1 header;
-        NevaDeviceCatalogEntryV1 entries[8];
+        NevaDeviceCatalogEntryV1 entries[16];
     } listing = {
         .header = {
             .magic = NEVA_DEVICE_CATALOG_LIST_MAGIC,
             .version = NEVA_DEVICE_ABI_VERSION,
             .size = sizeof(NevaDeviceCatalogListV1),
             .expected_generation = cat_info.generation,
-            .entry_capacity = 8,
+            .entry_capacity = 16,
         },
     };
     if ((NevaStatus)(int64_t)sys_rpc(

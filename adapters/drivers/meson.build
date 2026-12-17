@@ -171,6 +171,27 @@ virtio_input_elf = custom_target(
     build_by_default: true,
 )
 
+virtio_snd_object = custom_target(
+    'drv-virtio-snd-object',
+    input: 'audio/virtio_snd/virtio_snd.c',
+    output: 'drv_virtio_snd.o',
+    depfile: 'drv_virtio_snd.o.d',
+    command: [
+        cross_cc,
+    ] + driver_c_args + [
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+        '-c', '@INPUT@', '-o', '@OUTPUT@',
+    ],
+)
+
+virtio_snd_elf = custom_target(
+    'drv-virtio-snd',
+    input: [crt0_object, virtio_snd_object, libneva_runtime],
+    output: 'drv-virtio-snd.elf',
+    command: [cross_ld] + app_link_args + ['@INPUT@', '-o', '@OUTPUT@'],
+    build_by_default: true,
+)
+
 neva_driver_targets = {
     'devd': custom_target(
         'devd',
@@ -213,4 +234,5 @@ neva_driver_targets = {
     'ram-blk': ram_blk_elf,
     'virtio-gpu': virtio_gpu_elf,
     'virtio-input': virtio_input_elf,
+    'virtio-snd': virtio_snd_elf,
 }

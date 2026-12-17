@@ -74,6 +74,20 @@ static void test_hardware_matching(void) {
     assert(strcmp(inp->driver_artifact, "drv-virtio-input") == 0);
     assert(strcmp(inp->name_prefix, "input") == 0);
 
+    const NevaDriverMatchRule* snd_mmio = neva_devd_match_hardware(
+        0x554D4551U, NEVA_HW_ID_VIRTIO_SND, NEVA_DEVICE_AUDIO);
+    assert(snd_mmio != NULL);
+    assert(strcmp(snd_mmio->driver_artifact, "drv-virtio-snd") == 0);
+    assert(strcmp(snd_mmio->name_prefix, "audio") == 0);
+    assert(snd_mmio->interface_id == NEVA_AUDIO_DRIVER_INTERFACE_ID);
+
+    const NevaDriverMatchRule* snd_pci = neva_devd_match_hardware(
+        0x1AF4U, NEVA_HW_ID_VIRTIO_SND_PCI, NEVA_DEVICE_AUDIO);
+    assert(snd_pci != NULL);
+    assert(strcmp(snd_pci->driver_artifact, "drv-virtio-snd") == 0);
+    assert(strcmp(snd_pci->name_prefix, "audio") == 0);
+    assert(snd_pci->interface_id == NEVA_AUDIO_DRIVER_INTERFACE_ID);
+
     assert(neva_devd_match_hardware(
                0x554D4551U, NEVA_HW_ID_VIRTIO_NET, NEVA_DEVICE_BLOCK) == NULL);
     assert(neva_devd_match_hardware(

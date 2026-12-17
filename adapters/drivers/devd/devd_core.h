@@ -1,11 +1,21 @@
 #pragma once
 
+#include "audio_service.h"
 #include "block_service.h"
 #include "device_abi.h"
 #include "device_service.h"
 #include "display_service.h"
 #include "logical_device.h"
 #include "service.h"
+
+#define NEVA_AUDIO_METHODS_MASK \
+    ((1U << (AUDIO_DRIVER_RPC_QUERY - 1U)) \
+     | (1U << (AUDIO_DRIVER_RPC_CONFIGURE - 1U)) \
+     | (1U << (AUDIO_DRIVER_RPC_OPEN_RING - 1U)) \
+     | (1U << (AUDIO_DRIVER_RPC_DUP_EVENT - 1U)) \
+     | (1U << (AUDIO_DRIVER_RPC_CONTROL - 1U)) \
+     | (1U << (AUDIO_DRIVER_RPC_KICK - 1U)) \
+     | (1U << (AUDIO_DRIVER_RPC_VOLUME - 1U)))
 
 #define NEVA_DISPLAY_METHODS_MASK \
     ((1U << (DISPLAY_DRIVER_RPC_QUERY - 1U)) \

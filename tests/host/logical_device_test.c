@@ -37,6 +37,9 @@ static void test_well_known_hardware_ids(void) {
         NEVA_HW_ID_VIRTIO_BLK,
         NEVA_HW_ID_VIRTIO_GPU,
         NEVA_HW_ID_VIRTIO_INPUT,
+        NEVA_HW_ID_VIRTIO_SND,
+        NEVA_HW_ID_VIRTIO_GPU_PCI,
+        NEVA_HW_ID_VIRTIO_SND_PCI,
         NEVA_HW_ID_RK3588_SDMMC,
         NEVA_HW_ID_RK3588_USB,
         NEVA_HW_ID_RAM_DISK,
@@ -56,6 +59,10 @@ static void test_well_known_hardware_ids(void) {
     assert(NEVA_HARDWARE_CODE(NEVA_HW_ID_VIRTIO_GPU) == 16U);
     assert(NEVA_HARDWARE_BUS(NEVA_HW_ID_VIRTIO_INPUT) == NEVA_BUS_VIRTIO_MMIO);
     assert(NEVA_HARDWARE_CODE(NEVA_HW_ID_VIRTIO_INPUT) == 18U);
+    assert(NEVA_HARDWARE_BUS(NEVA_HW_ID_VIRTIO_SND) == NEVA_BUS_VIRTIO_MMIO);
+    assert(NEVA_HARDWARE_CODE(NEVA_HW_ID_VIRTIO_SND) == 25U);
+    assert(NEVA_HARDWARE_BUS(NEVA_HW_ID_VIRTIO_SND_PCI) == NEVA_BUS_PCI);
+    assert(NEVA_HARDWARE_CODE(NEVA_HW_ID_VIRTIO_SND_PCI) == 0x1059U);
     assert(NEVA_HARDWARE_BUS(NEVA_HW_ID_RK3588_SDMMC) == NEVA_BUS_PLATFORM);
     assert(NEVA_HARDWARE_CODE(NEVA_HW_ID_RK3588_SDMMC) == 1U);
     assert(NEVA_HARDWARE_BUS(NEVA_HW_ID_RK3588_USB) == NEVA_BUS_PLATFORM);
@@ -105,6 +112,12 @@ static void test_capability_bitmasks(void) {
         NEVA_GPU_CAP_VENUS,
         NEVA_GPU_CAP_VIDEO,
     };
+    const uint64_t audio_bits[] = {
+        NEVA_AUDIO_CAP_PLAYBACK,
+        NEVA_AUDIO_CAP_CAPTURE,
+        NEVA_AUDIO_CAP_PCM_RING,
+        NEVA_AUDIO_CAP_VOLUME,
+    };
 
     assert_disjoint_mask(net_bits, sizeof(net_bits) / sizeof(net_bits[0]),
                          NEVA_NET_CAPS_MASK);
@@ -120,6 +133,9 @@ static void test_capability_bitmasks(void) {
     assert_disjoint_mask(gpu_bits,
                          sizeof(gpu_bits) / sizeof(gpu_bits[0]),
                          NEVA_GPU_CAPS_MASK);
+    assert_disjoint_mask(audio_bits,
+                         sizeof(audio_bits) / sizeof(audio_bits[0]),
+                         NEVA_AUDIO_CAPS_MASK);
 }
 
 static void test_logical_device_structs(void) {

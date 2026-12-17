@@ -83,6 +83,15 @@ typedef enum {
 #define NEVA_GPU_CAPS_MASK \
     (NEVA_GPU_CAP_VIRGL_3D | NEVA_GPU_CAP_VENUS | NEVA_GPU_CAP_VIDEO)
 
+// Audio device capability bits (when device_class == NEVA_DEVICE_AUDIO).
+#define NEVA_AUDIO_CAP_PLAYBACK (1ULL << 0)
+#define NEVA_AUDIO_CAP_CAPTURE  (1ULL << 1)
+#define NEVA_AUDIO_CAP_PCM_RING (1ULL << 2)
+#define NEVA_AUDIO_CAP_VOLUME   (1ULL << 3)
+#define NEVA_AUDIO_CAPS_MASK \
+    (NEVA_AUDIO_CAP_PLAYBACK | NEVA_AUDIO_CAP_CAPTURE \
+     | NEVA_AUDIO_CAP_PCM_RING | NEVA_AUDIO_CAP_VOLUME)
+
 typedef enum {
     DEVMGR_RPC_QUERY = 1,
     DEVMGR_RPC_LIST = 2,

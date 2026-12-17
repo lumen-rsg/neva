@@ -78,6 +78,26 @@ static const NevaDriverMatchRule g_hw_rules[] = {
         .driver_artifact = "drv-virtio-input",
         .name_prefix = "input",
     },
+    {
+        .vendor_id = NEVA_MATCH_ANY_VENDOR,
+        .hardware_id = NEVA_HW_ID_VIRTIO_SND,
+        .device_class = NEVA_DEVICE_AUDIO,
+        .interface_id = NEVA_AUDIO_DRIVER_INTERFACE_ID,
+        .capabilities = NEVA_AUDIO_CAPS_MASK,
+        .method_rights = NEVA_AUDIO_METHODS_MASK,
+        .driver_artifact = "drv-virtio-snd",
+        .name_prefix = "audio",
+    },
+    {
+        .vendor_id = NEVA_MATCH_ANY_VENDOR,
+        .hardware_id = NEVA_HW_ID_VIRTIO_SND_PCI,
+        .device_class = NEVA_DEVICE_AUDIO,
+        .interface_id = NEVA_AUDIO_DRIVER_INTERFACE_ID,
+        .capabilities = NEVA_AUDIO_CAPS_MASK,
+        .method_rights = NEVA_AUDIO_METHODS_MASK,
+        .driver_artifact = "drv-virtio-snd",
+        .name_prefix = "audio",
+    },
 };
 
 static const NevaDriverMatchRule g_ram_disk_rule = {
