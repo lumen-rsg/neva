@@ -141,21 +141,8 @@ out:
     return status;
 }
 
-NevaStatus sys_vm_munmap(NevaThread* current, uintptr_t address, size_t length) {
-    uintptr_t end = 0;
-    NevaStatus status = vm_mmap_arena_range(address, length, &end);
-    if (status != NEVA_STATUS_OK) return status;
-    if (!current || !current->address_space) return NEVA_STATUS_ACCESS_DENIED;
-
-    AddressSpace* as = current->address_space;
-    status = vm_address_pin(&as->vm);
-    if (status != NEVA_STATUS_OK) return status;
-
-    uint64_t irq_state = vm_address_lock(&as->vm);
-    VmAreaRemoval removal = { 0 };
-    status = vm_area_remove_prepare(&as->vm.areas, address, end, &removal);
-    if (status != NEVA_STATUS_OK) goto out;
-
+static void unmap_vm_range_locked(AddressSpace* as, uintptr_t address,
+                                  uintptr_t end) {
     (void)vm_fault_page_cancel_range(&as->vm, address, end);
 
     // Preparation makes both the following PTE release and metadata commit
@@ -181,6 +168,24 @@ NevaStatus sys_vm_munmap(NevaThread* current, uintptr_t address, size_t length) 
             }
         }
     }
+}
+
+NevaStatus sys_vm_munmap(NevaThread* current, uintptr_t address, size_t length) {
+    uintptr_t end = 0;
+    NevaStatus status = vm_mmap_arena_range(address, length, &end);
+    if (status != NEVA_STATUS_OK) return status;
+    if (!current || !current->address_space) return NEVA_STATUS_ACCESS_DENIED;
+
+    AddressSpace* as = current->address_space;
+    status = vm_address_pin(&as->vm);
+    if (status != NEVA_STATUS_OK) return status;
+
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    VmAreaRemoval removal = { 0 };
+    status = vm_area_remove_prepare(&as->vm.areas, address, end, &removal);
+    if (status != NEVA_STATUS_OK) goto out;
+
+    unmap_vm_range_locked(as, address, end);
     vm_area_remove_commit(&removal);
     mmu_prune_empty_user_tables(as, address, end);
 
@@ -222,46 +227,85 @@ NevaStatus sys_vm_mprotect(NevaThread* current, uintptr_t address,
                                      &protection);
     if (status != NEVA_STATUS_OK) goto out;
 
-    if (as->vm.retained_count == 0U && prot != VM_PROT_NONE) {
+    int has_vm_object = 0;
+    for (const VmArea* area = as->vm.areas.head; area && area->start < end;
+         area = area->next) {
+        if (area->end <= address) continue;
+        if (area->kind == VM_AREA_VM_OBJECT) {
+            has_vm_object = 1;
+            break;
+        }
+    }
+
+    if (as->vm.retained_count == 0U && prot != VM_PROT_NONE && !has_vm_object) {
         vm_area_protect_commit(&protection);
         mmu_remap_private_range(as, address, end, prot);
         goto out;
     }
 
     size_t retain_count = 0;
-    for (uintptr_t va = address; va < end; va += USER_PAGE_SIZE) {
-        uintptr_t hidden = vm_retained_find(&as->vm, va);
-        uintptr_t visible = mmu_get_physical(as, va);
-        if (hidden != 0 && visible != 0) {
-            status = NEVA_STATUS_FAULT;
-            goto cancel_protection;
-        }
-        if (prot == VM_PROT_NONE && hidden == 0 && visible != 0) {
-            retain_count++;
+    for (const VmArea* area = as->vm.areas.head; area && area->start < end;
+         area = area->next) {
+        if (area->end <= address || area->kind == VM_AREA_VM_OBJECT) continue;
+        uintptr_t slice_start = area->start > address ? area->start : address;
+        uintptr_t slice_end = area->end < end ? area->end : end;
+        for (uintptr_t va = slice_start; va < slice_end; va += USER_PAGE_SIZE) {
+            uintptr_t hidden = vm_retained_find(&as->vm, va);
+            uintptr_t visible = mmu_get_physical(as, va);
+            if (hidden != 0 && visible != 0) {
+                status = NEVA_STATUS_FAULT;
+                goto cancel_protection;
+            }
+            if (prot == VM_PROT_NONE && hidden == 0 && visible != 0) {
+                retain_count++;
+            }
         }
     }
     status = vm_retained_reserve(retain_count, &retained);
     if (status != NEVA_STATUS_OK) goto cancel_protection;
 
+    if (has_vm_object) {
+        (void)vm_fault_page_cancel_range(&as->vm, address, end);
+        for (const VmArea* area = as->vm.areas.head; area && area->start < end;
+             area = area->next) {
+            if (area->end <= address || area->kind != VM_AREA_VM_OBJECT) {
+                continue;
+            }
+            uintptr_t slice_start = area->start > address ? area->start : address;
+            uintptr_t slice_end = area->end < end ? area->end : end;
+            mmu_unmap_range(as, slice_start, slice_end);
+        }
+    }
+
     vm_area_protect_commit(&protection);
-    for (uintptr_t va = address; va < end; va += USER_PAGE_SIZE) {
-        uintptr_t hidden = vm_retained_find(&as->vm, va);
-        uintptr_t visible = mmu_get_physical(as, va);
-        if (prot == VM_PROT_NONE) {
-            if (hidden != 0) continue;
-            if (visible == 0) continue;
-            uintptr_t physical = mmu_hide_private_page(as, va);
-            (void)vm_retained_publish(&as->vm, &retained, va, physical);
-        } else if (hidden != 0) {
-            if ((prot & VM_PROT_EXEC) != 0) mmu_sync_instruction_page(hidden);
-            (void)mmu_restore_private_page(as, va, hidden,
-                                           mmu_private_page_flags(hidden,
-                                                                  prot));
-            (void)vm_retained_take(&as->vm, va);
-        } else if (visible != 0) {
-            if ((prot & VM_PROT_EXEC) != 0) mmu_sync_instruction_page(visible);
-            (void)mmu_remap_page(as, va,
-                                 mmu_private_page_flags(visible, prot));
+    for (const VmArea* area = as->vm.areas.head; area && area->start < end;
+         area = area->next) {
+        if (area->end <= address || area->kind == VM_AREA_VM_OBJECT) continue;
+        uintptr_t slice_start = area->start > address ? area->start : address;
+        uintptr_t slice_end = area->end < end ? area->end : end;
+        for (uintptr_t va = slice_start; va < slice_end; va += USER_PAGE_SIZE) {
+            uintptr_t hidden = vm_retained_find(&as->vm, va);
+            uintptr_t visible = mmu_get_physical(as, va);
+            if (prot == VM_PROT_NONE) {
+                if (hidden != 0) continue;
+                if (visible == 0) continue;
+                uintptr_t physical = mmu_hide_private_page(as, va);
+                (void)vm_retained_publish(&as->vm, &retained, va, physical);
+            } else if (hidden != 0) {
+                if ((prot & VM_PROT_EXEC) != 0) {
+                    mmu_sync_instruction_page(hidden);
+                }
+                (void)mmu_restore_private_page(as, va, hidden,
+                                               mmu_private_page_flags(hidden,
+                                                                      prot));
+                (void)vm_retained_take(&as->vm, va);
+            } else if (visible != 0) {
+                if ((prot & VM_PROT_EXEC) != 0) {
+                    mmu_sync_instruction_page(visible);
+                }
+                (void)mmu_remap_page(as, va,
+                                     mmu_private_page_flags(visible, prot));
+            }
         }
     }
     vm_retained_cancel(&retained);
@@ -274,6 +318,235 @@ cancel_protection:
 out:
     vm_address_unlock(&as->vm, irq_state);
     vm_address_unpin(&as->vm);
+    vm_area_backing_reap_deferred();
+    return status;
+}
+
+static NevaStatus mremap_try_grow_in_place_locked(
+        VmAreaMap* areas, const VmArea* area, uintptr_t old_address,
+        uintptr_t old_end, uintptr_t rounded_new_len,
+        uint64_t sub_offset) {
+    uintptr_t in_place_end = 0;
+    NevaStatus status = vm_mmap_arena_range(
+        old_address, rounded_new_len, &in_place_end);
+    if (status != NEVA_STATUS_OK) return NEVA_STATUS_ALREADY_EXISTS;
+
+    VmAreaSpec tail = {
+        .start = old_end,
+        .end = in_place_end,
+        .backing_offset = area->object
+            ? (sub_offset + (uint64_t)(old_end - old_address)) : 0,
+        .prot = area->prot,
+        .max_prot = area->max_prot,
+        .map_flags = area->map_flags & ~VM_MAP_FIXED_NOREPLACE,
+        .attributes = area->attributes,
+        .kind = area->kind,
+        .object = area->object,
+        .accounting = area->accounting,
+        .owner_id = area->owner_id,
+    };
+    return vm_area_insert(areas, &tail);
+}
+
+int64_t sys_vm_mremap(NevaThread* current, uintptr_t old_address,
+                      size_t old_length, size_t new_length, uint32_t flags,
+                      uintptr_t new_address) {
+    if ((flags & ~NEVA_MREMAP_FLAGS_MASK) != 0
+        || ((flags & NEVA_MREMAP_FIXED) != 0
+            && (flags & NEVA_MREMAP_MAYMOVE) == 0)
+        || old_length == 0 || new_length == 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+
+    uintptr_t old_end = 0;
+    NevaStatus status = vm_mmap_arena_range(old_address, old_length, &old_end);
+    if (status != NEVA_STATUS_OK) return status;
+    uintptr_t rounded_old_len = old_end - old_address;
+
+    uintptr_t rounded_new_len = 0;
+    status = vm_range_from_length(0, new_length, &rounded_new_len);
+    if (status != NEVA_STATUS_OK) return status;
+    if (rounded_new_len > USER_MMAP_TOP - USER_MMAP_BASE) {
+        return NEVA_STATUS_NO_MEMORY;
+    }
+
+    if ((flags & NEVA_MREMAP_FIXED) != 0) {
+        uintptr_t fixed_new_end = 0;
+        status = vm_mmap_arena_range(
+            new_address, rounded_new_len, &fixed_new_end);
+        if (status != NEVA_STATUS_OK) return status;
+        if (fixed_new_end > old_address && new_address < old_end) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+    }
+    if (!current || !current->address_space) return NEVA_STATUS_ACCESS_DENIED;
+
+    AddressSpace* as = current->address_space;
+    if ((flags & NEVA_MREMAP_FIXED) == 0 && rounded_new_len <= rounded_old_len) {
+        status = vm_address_pin(&as->vm);
+        if (status != NEVA_STATUS_OK) return status;
+        uint64_t irq_state = vm_address_lock(&as->vm);
+        const VmArea* area = vm_area_find(&as->vm.areas, old_address);
+        if (!area || (area->attributes & VM_AREA_RESERVED) != 0
+            || old_address < area->start || old_end > area->end) {
+            vm_address_unlock(&as->vm, irq_state);
+            vm_address_unpin(&as->vm);
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        vm_address_unlock(&as->vm, irq_state);
+        vm_address_unpin(&as->vm);
+        if (rounded_new_len == rounded_old_len) return (int64_t)old_address;
+        status = sys_vm_munmap(current, old_address + rounded_new_len,
+                               rounded_old_len - rounded_new_len);
+        return status == NEVA_STATUS_OK
+            ? (int64_t)old_address : (int64_t)status;
+    }
+
+    if ((flags & NEVA_MREMAP_FIXED) != 0) {
+        (void)sys_vm_munmap(current, new_address, rounded_new_len);
+    }
+
+    status = vm_address_pin(&as->vm);
+    if (status != NEVA_STATUS_OK) return status;
+
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    const VmArea* area = vm_area_find(&as->vm.areas, old_address);
+    if (!area || (area->attributes & VM_AREA_RESERVED) != 0
+        || old_address < area->start || old_end > area->end) {
+        vm_address_unlock(&as->vm, irq_state);
+        vm_address_unpin(&as->vm);
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+
+    if (area->kind == VM_AREA_ANONYMOUS
+        && (area->map_flags & VM_MAP_PRIVATE) != 0) {
+        if ((flags & NEVA_MREMAP_FIXED) == 0) {
+            NevaStatus grow_st = mremap_try_grow_in_place_locked(
+                &as->vm.areas, area, old_address, old_end, rounded_new_len, 0);
+            if (grow_st == NEVA_STATUS_OK) {
+                vm_address_unlock(&as->vm, irq_state);
+                vm_address_unpin(&as->vm);
+                return (int64_t)old_address;
+            }
+            if (grow_st != NEVA_STATUS_ALREADY_EXISTS) {
+                vm_address_unlock(&as->vm, irq_state);
+                vm_address_unpin(&as->vm);
+                return grow_st;
+            }
+        }
+        vm_address_unlock(&as->vm, irq_state);
+        vm_address_unpin(&as->vm);
+        return (flags & NEVA_MREMAP_MAYMOVE) != 0
+            ? NEVA_STATUS_NOT_SUPPORTED : NEVA_STATUS_NO_MEMORY;
+    }
+
+    if (area->kind != VM_AREA_VM_OBJECT
+        || (area->map_flags & VM_MAP_SHARED) == 0 || area->object == NULL) {
+        vm_address_unlock(&as->vm, irq_state);
+        vm_address_unpin(&as->vm);
+        return NEVA_STATUS_NOT_SUPPORTED;
+    }
+
+    VmObject* object = (VmObject*)object_acquire(
+        &((VmObject*)area->object)->base);
+    vm_address_unlock(&as->vm, irq_state);
+
+    uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
+    irq_state = vm_address_lock(&as->vm);
+    area = vm_area_find(&as->vm.areas, old_address);
+    if (!area || area->kind != VM_AREA_VM_OBJECT || area->object != object
+        || (area->map_flags & VM_MAP_SHARED) == 0
+        || (area->attributes & VM_AREA_RESERVED) != 0
+        || old_address < area->start || old_end > area->end) {
+        status = NEVA_STATUS_INVALID_ARGUMENT;
+        goto out_object;
+    }
+
+    uint64_t sub_offset = area->backing_offset
+        + (uint64_t)(old_address - area->start);
+    if (sub_offset > object->size_bytes
+        || rounded_new_len > object->size_bytes - sub_offset) {
+        status = NEVA_STATUS_INVALID_ARGUMENT;
+        goto out_object;
+    }
+
+    if ((flags & NEVA_MREMAP_FIXED) == 0 && rounded_new_len > rounded_old_len) {
+        NevaStatus grow_st = mremap_try_grow_in_place_locked(
+            &as->vm.areas, area, old_address, old_end, rounded_new_len,
+            sub_offset);
+        if (grow_st == NEVA_STATUS_OK) {
+            vm_address_unlock(&as->vm, irq_state);
+            spinlock_release(&object->lock);
+            spinlock_irq_restore(object_irq_state);
+            vm_address_unpin(&as->vm);
+            object_release(&object->base);
+            return (int64_t)old_address;
+        }
+        if (grow_st != NEVA_STATUS_ALREADY_EXISTS) {
+            status = grow_st;
+            goto out_object;
+        }
+        if ((flags & NEVA_MREMAP_MAYMOVE) == 0) {
+            status = NEVA_STATUS_NO_MEMORY;
+            goto out_object;
+        }
+    }
+
+    uintptr_t new_start = 0;
+    if ((flags & NEVA_MREMAP_FIXED) != 0) {
+        status = vm_mmap_select_range(
+            &as->vm.areas, new_address, rounded_new_len,
+            VM_MAP_FIXED_NOREPLACE, &new_start);
+    } else {
+        status = vm_mmap_select_range(
+            &as->vm.areas, 0, rounded_new_len, 0, &new_start);
+    }
+    if (status != NEVA_STATUS_OK) goto out_object;
+
+    VmAreaSpec moved = {
+        .start = new_start,
+        .end = new_start + rounded_new_len,
+        .backing_offset = sub_offset,
+        .prot = area->prot,
+        .max_prot = area->max_prot,
+        .map_flags = area->map_flags & ~VM_MAP_FIXED_NOREPLACE,
+        .attributes = area->attributes,
+        .kind = VM_AREA_VM_OBJECT,
+        .object = object,
+        .accounting = area->accounting,
+        .owner_id = new_start,
+    };
+    status = vm_area_insert(&as->vm.areas, &moved);
+    if (status != NEVA_STATUS_OK) goto out_object;
+
+    VmAreaRemoval removal = { 0 };
+    status = vm_area_remove_prepare(
+        &as->vm.areas, old_address, old_end, &removal);
+    if (status != NEVA_STATUS_OK) {
+        (void)vm_area_remove(
+            &as->vm.areas, new_start, new_start + rounded_new_len);
+        goto out_object;
+    }
+
+    unmap_vm_range_locked(as, old_address, old_end);
+    vm_area_remove_commit(&removal);
+    mmu_prune_empty_user_tables(as, old_address, old_end);
+
+    vm_address_unlock(&as->vm, irq_state);
+    spinlock_release(&object->lock);
+    spinlock_irq_restore(object_irq_state);
+    vm_address_unpin(&as->vm);
+    object_release(&object->base);
+    vm_area_backing_reap_deferred();
+    return (int64_t)new_start;
+
+out_object:
+    vm_address_unlock(&as->vm, irq_state);
+    spinlock_release(&object->lock);
+    spinlock_irq_restore(object_irq_state);
+    vm_address_unpin(&as->vm);
+    object_release(&object->base);
+    vm_area_backing_reap_deferred();
     return status;
 }
 

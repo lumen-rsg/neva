@@ -41,6 +41,14 @@ static inline NevaStatus sys_mprotect(void* address, size_t length,
         SYS_MPROTECT, (uint64_t)(uintptr_t)address, length, (uint32_t)prot);
 }
 
+static inline int64_t sys_mremap_raw(void* old_address, size_t old_length,
+                                     size_t new_length, uint32_t flags,
+                                     void* new_address) {
+    return (int64_t)neva_arch_syscall5(
+        SYS_MREMAP, (uint64_t)(uintptr_t)old_address, old_length,
+        new_length, flags, (uint64_t)(uintptr_t)new_address);
+}
+
 static inline int64_t sys_vmo_create_anonymous(uint64_t size_bytes,
                                                VmProt max_prot,
                                                uint32_t flags) {

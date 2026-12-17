@@ -615,24 +615,42 @@ void mmu_prune_empty_user_tables(AddressSpace* as, uintptr_t start,
     uintptr_t va = start & ~((uintptr_t)MMU_PAGE_SIZE - 1);
     while (va < end) {
         unsigned int pgd_i = pgd_index(va);
-        uint64_t* pud = is_table(as->pgd[pgd_i])
-            ? physical_to_kernel(pte_to_paddr(as->pgd[pgd_i])) : NULL;
+        if (!is_table(as->pgd[pgd_i])) {
+            uintptr_t next = ((va >> MMU_PGD_SHIFT) + 1ULL) << MMU_PGD_SHIFT;
+            if (next <= va) break;
+            va = next;
+            continue;
+        }
+        uint64_t* pud = physical_to_kernel(pte_to_paddr(as->pgd[pgd_i]));
         unsigned int pud_i = pud_index(va);
-        uint64_t* pmd = pud && is_table(pud[pud_i])
-            ? physical_to_kernel(pte_to_paddr(pud[pud_i])) : NULL;
+        if (!is_table(pud[pud_i])) {
+            if (table_is_empty(pud)) {
+                as->pgd[pgd_i] = 0;
+                pmm_free_page(kernel_to_physical(pud));
+                uintptr_t next = ((va >> MMU_PGD_SHIFT) + 1ULL) << MMU_PGD_SHIFT;
+                if (next <= va) break;
+                va = next;
+                continue;
+            }
+            uintptr_t next = ((va >> MMU_PUD_SHIFT) + 1ULL) << MMU_PUD_SHIFT;
+            if (next <= va) break;
+            va = next;
+            continue;
+        }
+        uint64_t* pmd = physical_to_kernel(pte_to_paddr(pud[pud_i]));
         unsigned int pmd_i = pmd_index(va);
-        uint64_t* pte_table = pmd && is_table(pmd[pmd_i])
+        uint64_t* pte_table = is_table(pmd[pmd_i])
             ? physical_to_kernel(pte_to_paddr(pmd[pmd_i])) : NULL;
 
         if (pte_table && table_is_empty(pte_table)) {
             pmd[pmd_i] = 0;
             pmm_free_page(kernel_to_physical(pte_table));
         }
-        if (pmd && table_is_empty(pmd)) {
+        if (table_is_empty(pmd)) {
             pud[pud_i] = 0;
             pmm_free_page(kernel_to_physical(pmd));
         }
-        if (pud && table_is_empty(pud)) {
+        if (table_is_empty(pud)) {
             as->pgd[pgd_i] = 0;
             pmm_free_page(kernel_to_physical(pud));
         }

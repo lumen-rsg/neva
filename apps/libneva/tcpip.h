@@ -41,6 +41,7 @@
 #define TCPIP_RENDEZVOUS_REGISTER   22
 #define TCPIP_RENDEZVOUS_LOOKUP     23
 #define TCPIP_RENDEZVOUS_UNREGISTER 24
+#define TCPIP_GETTYPE               25
 
 #define TCPIP_READY_READ  (1U << 0)
 #define TCPIP_READY_WRITE (1U << 1)
@@ -61,6 +62,18 @@
 #define TCPIP_TCP_TIME_WAIT    8
 #define TCPIP_TCP_CLOSE_WAIT   9
 #define TCPIP_TCP_LAST_ACK     10
+
+// TCPIP_GETSTATE packed reply layout:
+//   bits 31..0:  tcp_state (uint32_t)
+//   bits 63..32: last_error ((uint32_t)int32_t)
+//
+// All NevaStatus error codes fall in [-4095, -1], whereas valid packed
+// (ip, port) and TCPIP_GETSTATE values always have either >= 0 or bits 63..32
+// representing a negative uint32/int32 error or IP >= 128.0.0.0 (magnitude
+// >= 2^31), so no valid packed value can ever lie in [-4095, -1].
+static inline int tcpip_packed_is_error(int64_t val) {
+    return val < 0 && val >= -4095;
+}
 
 typedef struct {
     uint32_t src_ip;

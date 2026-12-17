@@ -20,14 +20,18 @@ typedef struct {
     NevaObject* object;
     uint32_t rights;
     uint64_t tag;
+    uint64_t attach_pos;
 } ByteStreamHandleItem;
 
 typedef struct {
     SpinLock lock;
     uint32_t head;
     uint32_t count;
+    uint64_t read_pos;
+    uint64_t write_pos;
     uint32_t handle_head;
     uint32_t handle_count;
+    uint32_t staged_count;
     uint8_t reader_alive;
     uint8_t writer_alive;
     NevaEvent* change;
@@ -59,28 +63,44 @@ static void stream_notify(NevaEvent* event) {
     object_release(&event->base);
 }
 
+static int stream_handle_ready_locked(const ByteStream* stream) {
+    if (stream->handle_count == 0) return 0;
+    uint64_t pos = stream->handles[stream->handle_head].attach_pos;
+    return pos < stream->read_pos
+        || (stream->count == 0 && pos == stream->read_pos);
+}
+
 static void stream_endpoint_destroy(NevaObject* object) {
     ByteStream* stream = ((ByteStreamEndpoint*)object)->stream;
-    ByteStreamHandleItem drained[NEVA_BYTE_STREAM_HANDLE_CAP];
+    NevaObject* drained[NEVA_BYTE_STREAM_HANDLE_CAP];
     uint32_t drained_count = 0;
     uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
     if (object->type == NEVA_OBJECT_BYTE_STREAM_READER) {
         stream->reader_alive = 0;
-        while (stream->handle_count > 0) {
-            drained[drained_count++] = stream->handles[stream->handle_head];
-            stream->handle_head =
-                (stream->handle_head + 1U) % NEVA_BYTE_STREAM_HANDLE_CAP;
-            stream->handle_count--;
+        uint32_t total = stream->handle_count + stream->staged_count;
+        for (uint32_t i = 0; i < total; i++) {
+            uint32_t idx = (stream->handle_head + i) % NEVA_BYTE_STREAM_HANDLE_CAP;
+            drained[drained_count++] = stream->handles[idx].object;
         }
+        stream->handle_head =
+            (stream->handle_head + total) % NEVA_BYTE_STREAM_HANDLE_CAP;
+        stream->handle_count = 0;
+        stream->staged_count = 0;
     } else {
         stream->writer_alive = 0;
+        while (stream->staged_count > 0) {
+            stream->staged_count--;
+            uint32_t idx = (stream->handle_head + stream->handle_count + stream->staged_count)
+                % NEVA_BYTE_STREAM_HANDLE_CAP;
+            drained[drained_count++] = stream->handles[idx].object;
+        }
     }
     int dead = !stream->reader_alive && !stream->writer_alive;
     NevaEvent* event = stream_changed_locked(stream);
     stream_unlock(stream, flags);
     stream_notify(event);
     for (uint32_t i = 0; i < drained_count; i++) {
-        object_release(drained[i].object);
+        object_release(drained[i]);
     }
     // No access to stream after unlocking unless both endpoint lifetimes ended.
     if (dead) kfree(stream);
@@ -115,22 +135,38 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
         uint32_t bits = 0;
         if (reader) {
             if (stream->count > 0) bits |= NEVA_BYTE_STREAM_READABLE;
-            if (stream->handle_count > 0) bits |= NEVA_BYTE_STREAM_HANDLE_READY;
+            if (stream_handle_ready_locked(stream)) bits |= NEVA_BYTE_STREAM_HANDLE_READY;
+            if (stream->count > 0 && stream->handle_count > 0
+                && stream->handles[stream->handle_head].attach_pos == stream->read_pos) {
+                bits |= NEVA_BYTE_STREAM_AT_HANDLE_BOUNDARY;
+            }
             if (!stream->writer_alive) bits |= NEVA_BYTE_STREAM_PEER_CLOSED;
         } else {
             if (!stream->reader_alive) bits |= NEVA_BYTE_STREAM_PEER_CLOSED;
-            else if (stream->count < NEVA_BYTE_STREAM_CAPACITY) {
+            else if (NEVA_BYTE_STREAM_CAPACITY - stream->count >= NEVA_BYTE_STREAM_IO_MAX) {
                 bits |= NEVA_BYTE_STREAM_WRITABLE;
             }
         }
         stream_unlock(stream, flags);
         return (uint64_t)bits;
     }
-    if (msg->method == BYTE_STREAM_RPC_SEND_HANDLE) {
+    if (msg->method == BYTE_STREAM_RPC_READABLE_BYTES) {
+        if (!reader) return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+        if (msg->arg0 || msg->arg1 || msg->arg2) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
+        uint32_t count = stream->count;
+        stream_unlock(stream, flags);
+        return (uint64_t)count;
+    }
+    if (msg->method == BYTE_STREAM_RPC_SEND_HANDLE
+        || msg->method == BYTE_STREAM_RPC_STAGE_HANDLE) {
         if (reader) return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
         if (!msg->caller || msg->arg0 == 0 || msg->arg0 > UINT32_MAX || msg->arg2) {
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
         }
+        int staged = msg->method == BYTE_STREAM_RPC_STAGE_HANDLE;
         uint32_t rights = 0;
         NevaObject* target = process_handle_acquire(
             msg->caller, (neva_handle_t)msg->arg0, HANDLE_RIGHT_TRANSFER,
@@ -142,8 +178,21 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
         NevaEvent* event = NULL;
         if (!stream->reader_alive) {
             status = NEVA_STATUS_PEER_CLOSED;
-        } else if (stream->handle_count >= NEVA_BYTE_STREAM_HANDLE_CAP) {
+        } else if (!staged && stream->staged_count != 0) {
+            status = NEVA_STATUS_BUSY;
+        } else if (stream->handle_count + stream->staged_count >= NEVA_BYTE_STREAM_HANDLE_CAP) {
             status = NEVA_STATUS_WOULD_BLOCK;
+        } else if (staged) {
+            uint32_t tail = (stream->handle_head + stream->handle_count + stream->staged_count)
+                % NEVA_BYTE_STREAM_HANDLE_CAP;
+            stream->handles[tail] = (ByteStreamHandleItem){
+                .object = target,
+                .rights = rights,
+                .tag = msg->arg1,
+                .attach_pos = 0,
+            };
+            stream->staged_count++;
+            status = NEVA_STATUS_OK;
         } else {
             uint32_t tail = (stream->handle_head + stream->handle_count)
                 % NEVA_BYTE_STREAM_HANDLE_CAP;
@@ -151,6 +200,7 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
                 .object = target,
                 .rights = rights,
                 .tag = msg->arg1,
+                .attach_pos = stream->write_pos,
             };
             stream->handle_count++;
             status = NEVA_STATUS_OK;
@@ -164,14 +214,34 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
         stream_notify(event);
         return (uint64_t)(int64_t)NEVA_STATUS_OK;
     }
+    if (msg->method == BYTE_STREAM_RPC_DISCARD_STAGED) {
+        if (reader) return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+        if (msg->arg0 || msg->arg1 || msg->arg2) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        NevaObject* discarded[NEVA_BYTE_STREAM_HANDLE_CAP];
+        uint32_t discarded_count = 0;
+        uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
+        while (stream->staged_count > 0) {
+            stream->staged_count--;
+            uint32_t idx = (stream->handle_head + stream->handle_count + stream->staged_count)
+                % NEVA_BYTE_STREAM_HANDLE_CAP;
+            discarded[discarded_count++] = stream->handles[idx].object;
+        }
+        stream_unlock(stream, flags);
+        for (uint32_t i = 0; i < discarded_count; i++) {
+            object_release(discarded[i]);
+        }
+        return (uint64_t)(int64_t)NEVA_STATUS_OK;
+    }
     if (msg->method == BYTE_STREAM_RPC_RECV_HANDLE) {
         if (!reader) return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
         if (!msg->caller || msg->arg1 || msg->arg2) {
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
         }
         uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
-        if (stream->handle_count == 0) {
-            int64_t empty_status = stream->writer_alive
+        if (!stream_handle_ready_locked(stream)) {
+            int64_t empty_status = (stream->writer_alive || stream->count > 0)
                 ? NEVA_STATUS_WOULD_BLOCK : 0;
             stream_unlock(stream, flags);
             return (uint64_t)empty_status;
@@ -236,6 +306,23 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
             result = stream->writer_alive ? NEVA_STATUS_WOULD_BLOCK : 0;
         } else {
             if (size > stream->count) size = stream->count;
+            if (stream->handle_count > 0) {
+                uint64_t front_pos = stream->handles[stream->handle_head].attach_pos;
+                if (front_pos > stream->read_pos) {
+                    uint64_t until_front = front_pos - stream->read_pos;
+                    if ((uint64_t)size > until_front) size = (uint32_t)until_front;
+                } else {
+                    for (uint32_t i = 1; i < stream->handle_count; i++) {
+                        uint32_t idx = (stream->handle_head + i) % NEVA_BYTE_STREAM_HANDLE_CAP;
+                        uint64_t next_pos = stream->handles[idx].attach_pos;
+                        if (next_pos > stream->read_pos) {
+                            uint64_t until_next = next_pos - stream->read_pos;
+                            if ((uint64_t)size > until_next) size = (uint32_t)until_next;
+                            break;
+                        }
+                    }
+                }
+            }
             result = size;
             size_t done = 0;
             while (done < size) {
@@ -260,6 +347,7 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
             if (result > 0) {
                 stream->head = (stream->head + size) % NEVA_BYTE_STREAM_CAPACITY;
                 stream->count -= size;
+                stream->read_pos += size;
                 event = stream_changed_locked(stream);
             }
         }
@@ -293,7 +381,17 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
             done += chunk;
         }
         if (result > 0) {
+            if (stream->staged_count > 0) {
+                for (uint32_t i = 0; i < stream->staged_count; i++) {
+                    uint32_t idx = (stream->handle_head + stream->handle_count + i)
+                        % NEVA_BYTE_STREAM_HANDLE_CAP;
+                    stream->handles[idx].attach_pos = stream->write_pos;
+                }
+                stream->handle_count += stream->staged_count;
+                stream->staged_count = 0;
+            }
             stream->count += size;
+            stream->write_pos += size;
             event = stream_changed_locked(stream);
         }
     }

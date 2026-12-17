@@ -6,12 +6,13 @@
 // lifetime follows capabilities; readiness Events never own an endpoint.
 #define NEVA_BYTE_STREAM_CAPACITY 32768U
 #define NEVA_BYTE_STREAM_IO_MAX 4096U
-#define NEVA_BYTE_STREAM_HANDLE_CAP 32U
+#define NEVA_BYTE_STREAM_HANDLE_CAP 64U
 
-#define NEVA_BYTE_STREAM_READABLE     (1U << 0)
-#define NEVA_BYTE_STREAM_WRITABLE     (1U << 1)
-#define NEVA_BYTE_STREAM_PEER_CLOSED  (1U << 2)
-#define NEVA_BYTE_STREAM_HANDLE_READY (1U << 3)
+#define NEVA_BYTE_STREAM_READABLE            (1U << 0)
+#define NEVA_BYTE_STREAM_WRITABLE            (1U << 1)
+#define NEVA_BYTE_STREAM_PEER_CLOSED         (1U << 2)
+#define NEVA_BYTE_STREAM_HANDLE_READY        (1U << 3)
+#define NEVA_BYTE_STREAM_AT_HANDLE_BOUNDARY  (1U << 4)
 
 typedef enum {
     BYTE_STREAM_RPC_READ = 1,
@@ -22,4 +23,7 @@ typedef enum {
     BYTE_STREAM_RPC_QUERY = 4,
     BYTE_STREAM_RPC_SEND_HANDLE = 5,
     BYTE_STREAM_RPC_RECV_HANDLE = 6,
+    BYTE_STREAM_RPC_READABLE_BYTES = 7,
+    BYTE_STREAM_RPC_STAGE_HANDLE = 8,
+    BYTE_STREAM_RPC_DISCARD_STAGED = 9,
 } ByteStreamRpc;

@@ -38,10 +38,20 @@ static ChildWaitQuery child_wait_query_from_thread(const NevaThread* parent) {
     };
 }
 
+static uint32_t thread_process_id_locked(const NevaThread* thread) {
+    if (!thread) return 0;
+    const NevaThread* leader = thread->thread_group_leader
+        ? thread->thread_group_leader : thread;
+    return leader->id;
+}
+
 static int child_selected_locked(const NevaThread* parent,
                                  const NevaThread* child,
                                  const ChildWaitQuery* query) {
-    if (!parent || !child || !query || child->parent_pid != parent->id) return 0;
+    if (!parent || !child || !query
+        || child->parent_pid != thread_process_id_locked(parent)) {
+        return 0;
+    }
     if (query->selector_type == 0) {
         return query->selector_id == 0 || query->selector_id == child->id;
     }
@@ -156,7 +166,7 @@ void sched_complete_parent_wait_locked(NevaThread* child,
     }
     for (int i = 0; i < g_sched_thread_count; i++) {
         NevaThread* parent = g_sched_threads[i];
-        if (!parent || parent->id != child->parent_pid
+        if (!parent || thread_process_id_locked(parent) != child->parent_pid
             || parent->state != THREAD_BLOCKED
             || parent->wait.reason != BLOCK_REASON_CHILD) {
             continue;
@@ -184,7 +194,7 @@ void sched_complete_parent_nonterminal_wait_locked(NevaThread* child) {
     if (!child || child->parent_pid == 0) return;
     for (int i = 0; i < g_sched_thread_count; i++) {
         NevaThread* parent = g_sched_threads[i];
-        if (!parent || parent->id != child->parent_pid
+        if (!parent || thread_process_id_locked(parent) != child->parent_pid
             || (parent->state != THREAD_BLOCKED
                 && parent->state != THREAD_STOPPED)
             || parent->wait.reason != BLOCK_REASON_CHILD) {

@@ -99,7 +99,7 @@ static void boot_init_memory(const DeviceInfo* info) {
         LOG_INFO_U("KERNEL_PROBE: free pages=", pmm_free_count());
         mmu_init_boot_map(&memory);
     } else {
-        if (ram_base != platform->fallback_ram_base || ram_size > (1UL << 30)) {
+        if (ram_base != platform->fallback_ram_base || ram_size > (8UL << 30)) {
             panic_now("bootstrap-ram-range");
         }
         pmm_init(ram_base, ram_size, kernel_image_to_physical(__end));

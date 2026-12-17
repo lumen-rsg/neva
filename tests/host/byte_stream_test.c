@@ -170,6 +170,8 @@ static void run_suite(void) {
     uint8_t bytes[NEVA_BYTE_STREAM_IO_MAX];
     memset(bytes, 0x5a, sizeof(bytes));
     assert(call(reader, BYTE_STREAM_RPC_WRITE, bytes, 1) == NEVA_STATUS_NOT_SUPPORTED);
+    assert(call(writer, BYTE_STREAM_RPC_READABLE_BYTES, NULL, 0) == NEVA_STATUS_NOT_SUPPORTED);
+    assert(call(reader, BYTE_STREAM_RPC_READABLE_BYTES, NULL, 0) == 0);
     assert(call(writer, BYTE_STREAM_RPC_WRITE, bytes, sizeof(bytes) + 1) == NEVA_STATUS_INVALID_ARGUMENT);
     assert(call(reader, BYTE_STREAM_RPC_READ, NULL, 1) == NEVA_STATUS_FAULT);
     assert(call(reader, BYTE_STREAM_RPC_READ, bytes, 1) == NEVA_STATUS_WOULD_BLOCK);
@@ -181,6 +183,7 @@ static void run_suite(void) {
     assert(event1 && event2 && g_handles[event1] == g_handles[event2]);
     assert(g_rights[event1] == HANDLE_RIGHT_READ);
     assert(call(writer, BYTE_STREAM_RPC_WRITE, bytes, sizeof(bytes)) == sizeof(bytes));
+    assert(call(reader, BYTE_STREAM_RPC_READABLE_BYTES, NULL, 0) == sizeof(bytes));
     assert(((NevaEvent*)g_handles[event1])->completed);
     process_handle_release(NULL, event1);
     process_handle_release(NULL, event2);
@@ -188,11 +191,14 @@ static void run_suite(void) {
     assert(call(reader, BYTE_STREAM_RPC_READ, bytes, sizeof(bytes)) == NEVA_STATUS_FAULT);
     g_copy_fault = 0;
     assert(call(reader, BYTE_STREAM_RPC_READ, bytes, sizeof(bytes)) == sizeof(bytes));
+    assert(call(reader, BYTE_STREAM_RPC_READABLE_BYTES, NULL, 0) == 0);
     for (int i = 0; i < 8; i++) {
         assert(call(writer, BYTE_STREAM_RPC_WRITE, bytes, sizeof(bytes)) == sizeof(bytes));
     }
     assert(call(writer, BYTE_STREAM_RPC_WRITE, bytes, 1) == NEVA_STATUS_WOULD_BLOCK);
     assert(call(reader, BYTE_STREAM_RPC_READ, bytes, 1) == 1);
+    assert(call(reader, BYTE_STREAM_RPC_READABLE_BYTES, NULL, 0)
+           == (int64_t)(8U * sizeof(bytes) - 1U));
     assert(call(writer, BYTE_STREAM_RPC_WRITE, bytes, 2) == NEVA_STATUS_WOULD_BLOCK);
     uint32_t duplicate = process_handle_register(NULL, g_handles[writer], g_rights[writer]);
     process_handle_release(NULL, writer);
@@ -204,6 +210,7 @@ static void run_suite(void) {
         assert(call(reader, BYTE_STREAM_RPC_READ, bytes, sizeof(bytes)) == sizeof(bytes));
     }
     assert(call(reader, BYTE_STREAM_RPC_READ, bytes, 1) == 0);
+    assert(call(reader, BYTE_STREAM_RPC_READABLE_BYTES, NULL, 0) == 0);
     process_handle_release(NULL, reader);
     assert(g_allocations == 1); // Event outlives both endpoints without retaining either.
     process_handle_release(NULL, event1);
@@ -269,6 +276,82 @@ int main(void) {
     process_handle_release(NULL, pass_r);
     process_handle_release(NULL, pass_w);
     process_handle_release(NULL, writer);
+    // Staged handle commits on write, discards on rollback, and preserves byte boundaries.
+    assert(byte_stream_create(NULL, &reader, &writer) == NEVA_STATUS_OK);
+    assert(byte_stream_create(NULL, &pass_r, &pass_w) == NEVA_STATUS_OK);
+    NevaMessage stage_h2 = {
+        .method = BYTE_STREAM_RPC_STAGE_HANDLE,
+        .arg0 = pass_r,
+        .arg1 = 0x2222ULL,
+        .caller = &caller,
+    };
+    NevaMessage stage_h3 = {
+        .method = BYTE_STREAM_RPC_STAGE_HANDLE,
+        .arg0 = pass_w,
+        .arg1 = 0x3333ULL,
+        .caller = &caller,
+    };
+    assert(stream_rpc(g_handles[writer], &stage_h2) == NEVA_STATUS_OK);
+    assert((call(reader, BYTE_STREAM_RPC_QUERY, NULL, 0)
+            & NEVA_BYTE_STREAM_HANDLE_READY) == 0);
+    assert((int64_t)stream_rpc(g_handles[reader], &recv_h)
+           == NEVA_STATUS_WOULD_BLOCK);
+    assert((int64_t)stream_rpc(g_handles[writer], &send_h) == NEVA_STATUS_BUSY);
+    assert(call(writer, BYTE_STREAM_RPC_DISCARD_STAGED, NULL, 0) == NEVA_STATUS_OK);
+    assert((call(reader, BYTE_STREAM_RPC_QUERY, NULL, 0)
+            & NEVA_BYTE_STREAM_HANDLE_READY) == 0);
+
+    uint8_t msg1[16], msg2[20], msg3[24], rbuf[NEVA_BYTE_STREAM_IO_MAX];
+    memset(msg1, 0x11, sizeof(msg1));
+    memset(msg2, 0x22, sizeof(msg2));
+    memset(msg3, 0x33, sizeof(msg3));
+    assert(call(writer, BYTE_STREAM_RPC_WRITE, msg1, sizeof(msg1))
+           == (int64_t)sizeof(msg1));
+    assert(stream_rpc(g_handles[writer], &stage_h2) == NEVA_STATUS_OK);
+    assert(call(writer, BYTE_STREAM_RPC_WRITE, msg2, sizeof(msg2))
+           == (int64_t)sizeof(msg2));
+    assert(stream_rpc(g_handles[writer], &stage_h3) == NEVA_STATUS_OK);
+    assert(call(writer, BYTE_STREAM_RPC_WRITE, msg3, sizeof(msg3))
+           == (int64_t)sizeof(msg3));
+
+    assert(call(reader, BYTE_STREAM_RPC_READ, rbuf, sizeof(rbuf))
+           == (int64_t)sizeof(msg1));
+    assert(memcmp(rbuf, msg1, sizeof(msg1)) == 0);
+    int64_t q1 = call(reader, BYTE_STREAM_RPC_QUERY, NULL, 0);
+    assert((q1 & NEVA_BYTE_STREAM_HANDLE_READY) == 0);
+    assert((q1 & NEVA_BYTE_STREAM_AT_HANDLE_BOUNDARY) != 0);
+    assert((int64_t)stream_rpc(g_handles[reader], &recv_h)
+           == NEVA_STATUS_WOULD_BLOCK);
+
+    assert(call(reader, BYTE_STREAM_RPC_READ, rbuf, sizeof(rbuf))
+           == (int64_t)sizeof(msg2));
+    assert(memcmp(rbuf, msg2, sizeof(msg2)) == 0);
+    int64_t q2 = call(reader, BYTE_STREAM_RPC_QUERY, NULL, 0);
+    assert((q2 & NEVA_BYTE_STREAM_HANDLE_READY) != 0);
+    assert((q2 & NEVA_BYTE_STREAM_AT_HANDLE_BOUNDARY) == 0);
+    recv_tag = 0;
+    uint32_t got_h2 = (uint32_t)stream_rpc(g_handles[reader], &recv_h);
+    assert(got_h2 > 0 && recv_tag == 0x2222ULL);
+    process_handle_release(NULL, got_h2);
+    assert((int64_t)stream_rpc(g_handles[reader], &recv_h)
+           == NEVA_STATUS_WOULD_BLOCK);
+
+    assert(call(reader, BYTE_STREAM_RPC_READ, rbuf, sizeof(rbuf))
+           == (int64_t)sizeof(msg3));
+    assert(memcmp(rbuf, msg3, sizeof(msg3)) == 0);
+    assert((call(reader, BYTE_STREAM_RPC_QUERY, NULL, 0)
+            & NEVA_BYTE_STREAM_HANDLE_READY) != 0);
+    recv_tag = 0;
+    uint32_t got_h3 = (uint32_t)stream_rpc(g_handles[reader], &recv_h);
+    assert(got_h3 > 0 && recv_tag == 0x3333ULL);
+    process_handle_release(NULL, got_h3);
+
+    // Writer death with uncommitted staged handles drains cleanly.
+    assert(stream_rpc(g_handles[writer], &stage_h2) == NEVA_STATUS_OK);
+    process_handle_release(NULL, pass_r);
+    process_handle_release(NULL, pass_w);
+    process_handle_release(NULL, writer);
+    process_handle_release(NULL, reader);
     assert(!g_allocations);
     puts("Byte stream lifetime, readiness, atomic I/O, handle transfer, non-identity/cross-page reads: PASS");
     return 0;

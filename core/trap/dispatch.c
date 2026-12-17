@@ -91,6 +91,10 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame) {
         trap_sys_mprotect(frame);
         break;
 
+    case SYS_MREMAP:
+        trap_sys_mremap(frame);
+        break;
+
     case SYS_IPC_CALL:
         return trap_sys_ipc_call(frame);
 

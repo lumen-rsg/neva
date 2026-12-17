@@ -83,6 +83,7 @@ void trap_sys_sbrk(TrapFrame* frame);
 void trap_sys_mmap(TrapFrame* frame);
 void trap_sys_munmap(TrapFrame* frame);
 void trap_sys_mprotect(TrapFrame* frame);
+void trap_sys_mremap(TrapFrame* frame);
 TrapSyscallResult trap_sys_msync(TrapFrame* frame);
 void trap_sys_shm_create(TrapFrame* frame);
 void trap_sys_shm_map(TrapFrame* frame);

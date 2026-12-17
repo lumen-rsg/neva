@@ -257,7 +257,9 @@ NevaStatus proc_factory_spawn(NevaProcessFactory* factory,
         goto release_pins;
     }
     child->capability_sandboxed = 1;
-    child->parent_pid = message->caller->id;
+    const NevaThread* caller_leader = message->caller->thread_group_leader
+        ? message->caller->thread_group_leader : message->caller;
+    child->parent_pid = caller_leader->id;
 
     uint32_t child_handle_count = (uint32_t)view.header.binding_count + 2U;
     neva_handle_t predicted[NEVA_STARTUP_MAX_HANDLES] = { 0 };
