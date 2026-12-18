@@ -157,3 +157,23 @@ IDriver* timer_get_driver(void) {
                       NEVA_OBJECT_DRIVER);
     return &timer_drv.driver;
 }
+
+void mips32_dump_diag(void) {
+    CpuLocal* cpu = cpulocal_get();
+    LOG_ERROR0("[MIPS32_DIAG]\n");
+    if (cpu) {
+        LOG_ERROR_U("  timer_irqs=", cpu->timer_irq_count);
+    }
+    LOG_ERROR_U("  uptime_ms=", timekeeping_uptime_ms());
+    LOG_ERROR_U("  threads=", (uint64_t)scheduler_thread_count());
+    NevaThread* t = cpu ? cpu->current_thread : NULL;
+    if (t) {
+        LOG_ERROR_U("  cur_pid=", t->id);
+        LOG_ERROR_U("  cur_state=", (uint64_t)t->state);
+        LOG_ERROR_U("  cur_wait=", (uint64_t)t->wait.reason);
+        uintptr_t epc = t->kernel_sp ? ((TrapFrame*)(uintptr_t)t->kernel_sp)->cp0_epc : 0U;
+        LOG_ERROR_X("  cur_epc=", epc);
+    } else {
+        LOG_ERROR0("  cur_pid=none(idle)\n");
+    }
+}

@@ -90,7 +90,9 @@ void arch_trap_classify_user_fault(uint64_t syndrome, ArchUserFaultInfo* out) {
     if (!out) return;
     uint32_t exc = arch_trap_syndrome_class(syndrome);
     if (exc == MIPS32_EXC_TLBL) {
-        int is_exec = (g_trap_badvaddr & ~3U) == (g_trap_epc & ~3U);
+        uintptr_t exec_pc = ((syndrome & 0x80000000ULL) != 0ULL)
+            ? (g_trap_epc + 4U) : g_trap_epc;
+        int is_exec = (g_trap_badvaddr & ~3U) == (exec_pc & ~3U);
         *out = (ArchUserFaultInfo){
             .is_memory_fault = 1,
             .is_data_abort = !is_exec,
@@ -250,12 +252,17 @@ uint32_t mips32_handle_exception(TrapFrame* frame) {
         goto out;
     }
 
-    if ((exc == MIPS32_EXC_TLBL || exc == MIPS32_EXC_TLBS)
+    if ((exc == MIPS32_EXC_TLBL || exc == MIPS32_EXC_TLBS
+         || exc == MIPS32_EXC_TLBM)
         && frame->cp0_badvaddr < MMU_KERNEL_VA_BASE) {
+        uintptr_t exec_pc = ((frame->cp0_cause & 0x80000000U) != 0U)
+            ? ((uintptr_t)frame->cp0_epc + 4U)
+            : (uintptr_t)frame->cp0_epc;
         int is_exec = (exc == MIPS32_EXC_TLBL)
-            && ((frame->cp0_badvaddr & ~3U) == (frame->cp0_epc & ~3U));
+            && ((frame->cp0_badvaddr & ~3U) == (exec_pc & ~3U));
+        int is_write = (exc == MIPS32_EXC_TLBS || exc == MIPS32_EXC_TLBM);
         if (mips32_try_fast_tlb_refill((uintptr_t)frame->cp0_badvaddr,
-                                       exc == MIPS32_EXC_TLBS, is_exec)) {
+                                       is_write, is_exec)) {
             goto out;
         }
     }
@@ -295,6 +302,7 @@ out:
 void mips32_complete_trap_return(TrapFrame* frame) {
     if (!frame || !arch_trap_frame_is_user(frame)) return;
     g_mips32_kernel_sp_top = (uint32_t)((uintptr_t)frame + sizeof(TrapFrame));
+    int flush_dcache = (frame->syscall_ret_cnt != 0U);
     if (frame->syscall_ret_cnt != 0U) {
         uint32_t cnt = frame->syscall_ret_cnt;
         frame->syscall_ret_cnt = 0U;
@@ -313,5 +321,7 @@ void mips32_complete_trap_return(TrapFrame* frame) {
             }
         }
     }
-    mips32_dcache_wbinv_all();
+    if (flush_dcache) {
+        mips32_dcache_wbinv_all();
+    }
 }

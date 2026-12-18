@@ -4,6 +4,8 @@
 #include "kernel_address.h"
 #include "kernel_platform.h"
 
+extern void mips32_dump_diag(void);
+
 #define RX_CAPACITY 1024U
 
 typedef struct {
@@ -64,10 +66,15 @@ IConsole* brcm_16550_uart_init(void) {
 
 void brcm_16550_poll_rx(void) {
     if (!g_uart.poll_active) return;
+    int diag = 0;
     uint64_t flags = spinlock_acquire_irqsave(&g_uart.rx_lock);
     for (unsigned i = 0; i < 64U; i++) {
         int value = early_console_getc();
         if (value < 0) break;
+        if (value == 0x14) {
+            diag = 1;
+            continue;
+        }
         if (g_uart.head - g_uart.tail < RX_CAPACITY) {
             g_uart.rx[g_uart.head++ % RX_CAPACITY] = (uint8_t)value;
         }
@@ -75,6 +82,7 @@ void brcm_16550_poll_rx(void) {
     int has_data = (g_uart.head != g_uart.tail);
     spinlock_release(&g_uart.rx_lock);
     spinlock_irq_restore(flags);
+    if (diag) mips32_dump_diag();
     if (has_data) uart_console_signal_rx(&g_uart.uc);
 }
 
