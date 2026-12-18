@@ -34,6 +34,7 @@ extern int mips32_try_fast_tlb_refill(uintptr_t badvaddr, int is_write,
                                        int is_exec);
 extern void mips32_set_saved_trap(int active, uint32_t cause,
                                   uintptr_t badvaddr);
+extern void mips32_dcache_wbinv_all(void);
 
 uint32_t g_mips32_kernel_sp_top = 0;
 
@@ -265,6 +266,9 @@ uint32_t mips32_handle_exception(TrapFrame* frame) {
         frame->x[8] = frame->regs[2];
         frame->syscall_ret_buf = frame->regs[4];
         frame->syscall_ret_cnt = (frame->regs[5] <= 13U) ? frame->regs[5] : 13U;
+        if (arch_trap_frame_is_user(frame)) {
+            mips32_dcache_wbinv_all();
+        }
         if (frame->syscall_ret_buf != 0 && arch_trap_frame_is_user(frame)) {
             NevaThread* current = scheduler_current_thread();
             if (!current || !current->address_space
@@ -309,4 +313,5 @@ void mips32_complete_trap_return(TrapFrame* frame) {
             }
         }
     }
+    mips32_dcache_wbinv_all();
 }

@@ -149,6 +149,8 @@ mips32_exception_entry:
     sw $t1, 140($sp)
     sw $t2, 144($sp)
     sw $t3, 148($sp)
+    sw $zero, 152($sp)
+    sw $zero, 156($sp)
 
     /* Clear EXL, ERL, KSU, IE so kernel mode is active with IRQs masked. */
     li $t1, ~0x1f

@@ -32,7 +32,7 @@ static AddressSpace* g_active_space = NULL;
 // VIPT Cache & JTLB Hardware Helpers (BMIPS4380 MIPS32r1)
 // ============================================================================
 
-static void mips32_dcache_wbinv_all(void) {
+void mips32_dcache_wbinv_all(void) {
     for (uint32_t off = 0; off < 0x10000U; off += MIPS32_CACHE_LINE) {
         uintptr_t addr = 0x80000000UL + off;
         __asm__ volatile("cache 0x01, 0(%0)" :: "r"(addr) : "memory");

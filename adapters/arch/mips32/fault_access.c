@@ -3,14 +3,25 @@
 #include <stddef.h>
 #include <stdint.h>
 
-static void kseg0_dcache_wbinv_range(uintptr_t start, size_t size) {
+extern void mips32_dcache_wbinv_all(void);
+
+static void vipt_dcache_wbinv_all_colors(uintptr_t start, size_t size) {
     if (size == 0) return;
-    if (start < 0x80000000UL || start >= 0x90000000UL) return;
-    uintptr_t p = start & ~63UL;
-    uintptr_t end = start + size;
-    while (p < end) {
-        __asm__ volatile("cache 0x15, 0(%0)" :: "r"(p) : "memory");
-        p += 64UL;
+    if (size >= 4096U) {
+        mips32_dcache_wbinv_all();
+        return;
+    }
+    uintptr_t first = start & ~63UL;
+    uintptr_t last = (start + size - 1U) & ~63UL;
+    for (uintptr_t line = first; line <= last; line += 64UL) {
+        uint32_t page_off = (uint32_t)(line & 0xFFFUL);
+        for (uint32_t color = 0; color < 4U; color++) {
+            uint32_t c_off = (color << 12) | page_off;
+            for (uint32_t way = 0; way < 4U; way++) {
+                uintptr_t addr = 0x80000000UL + (way << 14) + c_off;
+                __asm__ volatile("cache 0x01, 0(%0)" :: "r"(addr) : "memory");
+            }
+        }
     }
     __asm__ volatile("sync" ::: "memory");
 }
@@ -45,6 +56,7 @@ int fault_access_load_u8(const uint8_t* source, uint8_t* value) {
 
     volatile uintptr_t* slot = &cpu->user_access_fixup;
     uint32_t saved_status = irq_save_disable();
+    vipt_dcache_wbinv_all_colors((uintptr_t)source, 1U);
     uintptr_t fixup;
     uint32_t loaded = 0;
     int result;
@@ -104,7 +116,7 @@ int fault_access_store_u8(uint8_t* destination, uint8_t value) {
         : [slot] "r"(slot), [destination] "r"(destination), [stored] "r"(stored)
         : "memory");
 
-    if (result == 0) kseg0_dcache_wbinv_range((uintptr_t)destination, 1U);
+    if (result == 0) vipt_dcache_wbinv_all_colors((uintptr_t)destination, 1U);
     irq_restore(saved_status);
     return result;
 }
@@ -116,6 +128,7 @@ int fault_access_copy(void* destination, const void* source, size_t size) {
 
     volatile uintptr_t* slot = &cpu->user_access_fixup;
     uint32_t saved_status = irq_save_disable();
+    vipt_dcache_wbinv_all_colors((uintptr_t)source, size);
     uintptr_t d = (uintptr_t)destination;
     uintptr_t s = (uintptr_t)source;
     size_t rem = size;
@@ -178,7 +191,7 @@ int fault_access_copy(void* destination, const void* source, size_t size) {
         : [slot] "r"(slot)
         : "memory");
 
-    if (result == 0) kseg0_dcache_wbinv_range((uintptr_t)destination, size);
+    if (result == 0) vipt_dcache_wbinv_all_colors((uintptr_t)destination, size);
     irq_restore(saved_status);
     return result;
 }
