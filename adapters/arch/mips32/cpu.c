@@ -54,12 +54,19 @@ void arch_cpu_wait_event(void) {
 
 void arch_cpu_wait_interrupt(void) {
     if ((read_cp0_status() & 1U) == 0U) {
-        __asm__ volatile(
-            "sll $zero, $zero, 1\n"
-            "sll $zero, $zero, 1\n"
-            "sll $zero, $zero, 1\n"
-            "sll $zero, $zero, 1\n"
-            ::: "memory");
+        for (int i = 0; i < 32; i++) {
+            uint32_t cause;
+            __asm__ volatile("mfc0 %0, $13" : "=r"(cause));
+            if ((cause & (1U << 15)) != 0U) {
+                break;
+            }
+            __asm__ volatile(
+                "sll $zero, $zero, 1\n"
+                "sll $zero, $zero, 1\n"
+                "sll $zero, $zero, 1\n"
+                "sll $zero, $zero, 1\n"
+                ::: "memory");
+        }
         return;
     }
     __asm__ volatile("wait" ::: "memory");

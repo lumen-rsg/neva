@@ -21,6 +21,8 @@ typedef struct {
 } TimerDriver;
 
 static TimerDriver timer_drv;
+static int g_timer_armed;
+static uint32_t g_armed_compare;
 
 static inline uint32_t read_cp0_count(void) {
     uint32_t v;
@@ -41,12 +43,24 @@ static inline void write_cp0_compare(uint32_t v) {
 static void timer_arm(uint64_t ticks) {
     uint32_t delta = (ticks == 0) ? 1U :
         (ticks > 0x7FFFFFFFULL ? 0x7FFFFFFFU : (uint32_t)ticks);
-    write_cp0_compare(read_cp0_count() + delta);
+    uint32_t now = read_cp0_count();
+    if (g_timer_armed) {
+        int32_t remaining = (int32_t)(g_armed_compare - now);
+        // Never push back an already-expired or earlier pending timer IRQ.
+        if (remaining <= (int32_t)delta) {
+            return;
+        }
+    }
+    uint32_t target = now + delta;
+    g_armed_compare = target;
+    g_timer_armed = 1;
+    write_cp0_compare(target);
 }
 
 static void timer_irq_handler_cb(uint32_t intid, void* ctx) {
     (void)intid;
     (void)ctx;
+    g_timer_armed = 0;
 
     CpuLocal* cpu = cpulocal_get();
     if (cpu) {
@@ -84,6 +98,7 @@ static int timer_start(IDriver* self) {
     self->intid = TIMER_PPI_ID;
     if (irq_register(TIMER_PPI_ID, timer_irq_handler_cb, self) < 0) return -1;
 
+    g_timer_armed = 0;
     timer_arm(td->quantum_ticks);
 
     CpuLocal* cpu = cpulocal_get();
@@ -112,6 +127,7 @@ void timer_init(void) {
 
 int timer_init_cpu(void) {
     if (timer_drv.quantum_ticks == 0) return -1;
+    g_timer_armed = 0;
     timer_arm(timer_drv.quantum_ticks);
     CpuLocal* cpu = cpulocal_get();
     if (cpu) cpu->timer_initialized = 1;
@@ -123,7 +139,7 @@ void timer_rearm(void) {
 }
 
 void timer_disarm(void) {
-    write_cp0_compare(read_cp0_count() - 1U);
+    timer_arm(timer_drv.quantum_ticks ? timer_drv.quantum_ticks : 3710000ULL);
 }
 
 void timer_arm_after_ns(uint64_t delta_ns) {
