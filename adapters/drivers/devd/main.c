@@ -89,15 +89,16 @@ static int append_binding(uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES],
         return -1;
     }
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
-    NevaSpawnHandleV1* entries =
-        (NevaSpawnHandleV1*)(blob + spec->bindings_offset);
-    entries[*binding_count] = (NevaSpawnHandleV1){
+    NevaSpawnHandleV1 entry = {
         .source_handle = handle,
         .requested_rights = rights,
         .transfer = NEVA_SPAWN_TRANSFER_COPY,
         .name_offset = *name_cursor,
         .name_length = (uint16_t)len,
     };
+    memcpy(blob + spec->bindings_offset
+               + (size_t)(*binding_count) * sizeof(entry),
+           &entry, sizeof(entry));
     memcpy(blob + *name_cursor, name, len);
     *name_cursor += (uint32_t)len;
     (*binding_count)++;
@@ -174,7 +175,7 @@ static int spawn_driver(DevdContext* ctx, NevaDevMgr* mgr,
     }
 
     uint32_t unit_id = ctx->next_unit_id++;
-    uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES];
+    _Alignas(8) uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES];
     memset(blob, 0, sizeof(blob));
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
     *spec = (NevaSpawnSpecV1){

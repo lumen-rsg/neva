@@ -31,7 +31,7 @@ typedef uint64_t __attribute__((__may_alias__)) U64Alias;
 void* memcpy(void* dest, const void* src, size_t n) {
     unsigned char* d = (unsigned char*)dest;
     const unsigned char* s = (const unsigned char*)src;
-    if (n >= 16U) {
+    if (n >= 16U && ((((uintptr_t)d ^ (uintptr_t)s) & 7U) == 0U)) {
         while (((uintptr_t)d & 7U) != 0U) {
             *d++ = *s++;
             n--;

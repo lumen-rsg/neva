@@ -7,7 +7,7 @@
 
 static uint32_t c9_open_exec_vmo(uint32_t root) {
     static const char path[] = "/bin/true";
-    uint8_t payload[sizeof(NevaFsResolveV1) + sizeof(path) - 1U] = { 0 };
+    _Alignas(8) uint8_t payload[sizeof(NevaFsResolveV1) + sizeof(path) - 1U] = { 0 };
     NevaFsResolveV1* request = (NevaFsResolveV1*)payload;
     *request = (NevaFsResolveV1){
         .magic = NEVA_RESOLVE_MAGIC,
