@@ -1,78 +1,128 @@
-app_c_args = [
-    '-march=armv8-a',
-    '-ffreestanding',
-    '-nostdlib',
-    '-O2',
-    '-Wall',
-    '-std=c2x',
-    '-fstack-protector-strong',
-    '-ffile-prefix-map=' + source_root + '=.',
-    '-fdebug-prefix-map=' + source_root + '=.',
-    '-fdebug-prefix-map=' + build_root + '=build',
-    '-I' + source_root / 'apps',
-    '-I' + source_root / 'ports',
-]
+if host_machine.cpu_family() == 'mips'
+    app_c_args = [
+        '--target=mipsel-none-elf',
+        '-march=mips32',
+        '-mabi=32',
+        '-msoft-float',
+        '-mno-abicalls',
+        '-G', '0',
+        '-ffreestanding',
+        '-nostdlib',
+        '-fno-builtin',
+        '-fno-pic',
+        '-fno-pie',
+        '-fno-stack-protector',
+        '-O2',
+        '-Wall',
+        '-std=c2x',
+        '-ffile-prefix-map=' + source_root + '=.',
+        '-fdebug-prefix-map=' + source_root + '=.',
+        '-fdebug-prefix-map=' + build_root + '=build',
+        '-I' + source_root / 'apps',
+        '-I' + source_root / 'ports',
+    ]
+    app_asm_args = [
+        '--target=mipsel-none-elf',
+        '-march=mips32',
+        '-mabi=32',
+        '-msoft-float',
+        '-mno-abicalls',
+        '-G', '0',
+        '-ffreestanding',
+    ]
+    app_link_args = [
+        '-m', 'elf32ltsmip',
+        '--hash-style=sysv',
+        '-z', 'max-page-size=4096',
+        '-T', source_root / 'apps/user_mips32.ld',
+        '-nostdlib',
+        '-static',
+    ]
+    app_crt0_src = 'crt0_mips32.S'
+else
+    app_c_args = [
+        '-march=armv8-a',
+        '-ffreestanding',
+        '-nostdlib',
+        '-O2',
+        '-Wall',
+        '-std=c2x',
+        '-fstack-protector-strong',
+        '-ffile-prefix-map=' + source_root + '=.',
+        '-fdebug-prefix-map=' + source_root + '=.',
+        '-fdebug-prefix-map=' + build_root + '=build',
+        '-I' + source_root / 'apps',
+        '-I' + source_root / 'ports',
+    ]
+    app_asm_args = ['-march=armv8-a', '-ffreestanding']
+    app_link_args = [
+        '-z', 'max-page-size=4096',
+        '-T', source_root / 'apps/user.ld',
+        '-nostdlib',
+        '-static',
+    ]
+    app_crt0_src = 'crt0.S'
+endif
 app_c_args += ['-DNEVA_SILT_RAM=' + (silt_ram ? '1' : '0'),
                '-DNEVA_USB_SERVICE=' + (usb_service ? '1' : '0')]
 app_c_args += ['-DNEVA_SILT_SD=' + (silt_sd ? '1' : '0'),
                '-DNEVA_SILT_MINIMAL=' + (silt_minimal ? '1' : '0')]
-app_asm_args = ['-march=armv8-a', '-ffreestanding']
-app_link_args = [
-    '-z', 'max-page-size=4096',
-    '-T', source_root / 'apps/user.ld',
-    '-nostdlib',
-    '-static',
-]
 
-app_names = [
-    'neva_init_stub',
-    'test',
-    'test_fault',
-    'test_vm_faults',
-    'test_vm_failures',
-    'test_signal',
-    'test_sigsegv',
-    'test_sigkill',
-    'test_sleep',
-    'test_user_access',
-    'test_console_rights',
-    'test_handle_close',
-    'test_page_ownership',
-    'test_shm_allocator',
-    'test_spawn_rollback',
-    'test_lifecycle_stress',
-    'test_authority',
-    'authority_peer',
-    'ipc_parent',
-    'ipc_child',
-    'test_isolation',
-    'test_asid_isolation',
-    'test_mmap',
-    'test_munmap',
-    'test_mprotect',
-    'test_sbrk',
-    'test_demand_paging',
-    'test_cow_fork',
-    'test_events_wait',
-    'test_service_abi',
-    'test_b1_server',
-    'test_b3_catalog',
-    'test_item_b_baseline',
-    'item_b_baseline_peer',
-    'test_fork',
-    'test_exec',
-    'test_cloexec_helper',
-    'ipc_buf_parent',
-    'ipc_buf_child',
-    'async_server',
-    'async_client',
-    'revoke_test',
-    'nettest',
-    'nettest2',
-    'test_block_service',
-    'test_vfs_service',
-    'usbcheck',
-]
+if host_machine.cpu_family() == 'mips'
+    app_names = [
+        'neva_init_stub',
+    ]
+else
+    app_names = [
+        'neva_init_stub',
+        'test',
+        'test_fault',
+        'test_vm_faults',
+        'test_vm_failures',
+        'test_signal',
+        'test_sigsegv',
+        'test_sigkill',
+        'test_sleep',
+        'test_user_access',
+        'test_console_rights',
+        'test_handle_close',
+        'test_page_ownership',
+        'test_shm_allocator',
+        'test_spawn_rollback',
+        'test_lifecycle_stress',
+        'test_authority',
+        'authority_peer',
+        'ipc_parent',
+        'ipc_child',
+        'test_isolation',
+        'test_asid_isolation',
+        'test_mmap',
+        'test_munmap',
+        'test_mprotect',
+        'test_sbrk',
+        'test_demand_paging',
+        'test_cow_fork',
+        'test_events_wait',
+        'test_service_abi',
+        'test_b1_server',
+        'test_b3_catalog',
+        'test_item_b_baseline',
+        'item_b_baseline_peer',
+        'test_fork',
+        'test_exec',
+        'test_cloexec_helper',
+        'ipc_buf_parent',
+        'ipc_buf_child',
+        'async_server',
+        'async_client',
+        'revoke_test',
+        'nettest',
+        'nettest2',
+        'test_block_service',
+        'test_vfs_service',
+        'usbcheck',
+    ]
+endif
 
 # Custom compile/link targets keep the freestanding ELF layout identical to the
 # former direct-ld build. Meson's normal executable rule deliberately places a
@@ -80,7 +130,7 @@ app_names = [
 # addresses and exposed an address-sensitive fork regression.
 crt0_object = custom_target(
     'user-crt0',
-    input: 'crt0.S',
+    input: app_crt0_src,
     output: 'crt0.o',
     command: [cross_cc] + app_asm_args + ['-c', '@INPUT@', '-o', '@OUTPUT@'],
     build_by_default: true,
@@ -99,6 +149,7 @@ libneva_shards = [
 
 libneva_arch_map = {
     'aarch64': 'arm64',
+    'mips': 'mips32',
 }
 if not libneva_arch_map.has_key(host_machine.cpu_family())
     error('Unsupported userspace architecture: ' + host_machine.cpu_family())
@@ -109,6 +160,11 @@ libneva_arch_units = [
     'user_syscall',
     'user_primitives',
 ]
+if host_machine.cpu_family() == 'mips'
+    libneva_arch_units += ['rt_div64']
+endif
+
+libneva_pic_flag = host_machine.cpu_family() == 'mips' ? [] : ['-fPIC']
 
 libneva_objects = []
 libneva_pic_objects = []
@@ -139,7 +195,8 @@ foreach unit : libneva_arch_units
         ] + app_c_args + [
             '-fno-stack-protector',
             '-Wextra', '-Wpedantic', '-Werror',
-            '-fPIC', '-ffunction-sections', '-fdata-sections',
+        ] + libneva_pic_flag + [
+            '-ffunction-sections', '-fdata-sections',
             '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
             '-c', '@INPUT@', '-o', '@OUTPUT@',
         ],
@@ -171,7 +228,8 @@ foreach shard : libneva_shards
             cross_cc,
         ] + app_c_args + [
             '-Wextra', '-Wpedantic', '-Werror',
-            '-fPIC', '-ffunction-sections', '-fdata-sections',
+        ] + libneva_pic_flag + [
+            '-ffunction-sections', '-fdata-sections',
             '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
             '-c', '@INPUT@', '-o', '@OUTPUT@',
         ],

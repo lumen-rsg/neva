@@ -1,0 +1,312 @@
+#include "arch_trap.h"
+#include "kernel_address.h"
+#include "mmu.h"
+#include "neva_abi.h"
+#include "signal.h"
+#include "thread.h"
+#include "user_access.h"
+
+#define MIPS32_EXC_INT   0U
+#define MIPS32_EXC_TLBM  1U
+#define MIPS32_EXC_TLBL  2U
+#define MIPS32_EXC_TLBS  3U
+#define MIPS32_EXC_ADEL  4U
+#define MIPS32_EXC_ADES  5U
+#define MIPS32_EXC_IBE   6U
+#define MIPS32_EXC_DBE   7U
+#define MIPS32_EXC_SYS   8U
+#define MIPS32_EXC_RI    10U
+#define MIPS32_EXC_CPU   11U
+#define MIPS32_EXC_OV    12U
+#define MIPS32_EXC_TR    13U
+
+#define MIPS32_CAUSE_EXC_SHIFT 2U
+#define MIPS32_CAUSE_EXC_MASK  0x1FU
+#define MIPS32_STATUS_KSU_MASK 0x18U
+#define MIPS32_STATUS_KSU_USER 0x10U
+#define MIPS32_STATUS_EL0_IRQ  0x00008411U // IM7 | IM2 | KSU=2 | IE=1
+#define MIPS32_STATUS_EL1_IRQ  0x00008401U // IM7 | IM2 | KSU=0 | IE=1
+#define MIPS32_INSN_SIZE_BYTES 4U
+
+extern uint64_t handle_sync_trap(TrapFrame* frame);
+extern uint64_t handle_irq(TrapFrame* frame);
+extern int mips32_try_fast_tlb_refill(uintptr_t badvaddr, int is_write,
+                                       int is_exec);
+extern void mips32_set_saved_trap(int active, uint32_t cause,
+                                  uintptr_t badvaddr);
+
+uint32_t g_mips32_kernel_sp_top = 0;
+
+static int g_in_trap = 0;
+static uint32_t g_trap_cause = 0;
+static uintptr_t g_trap_badvaddr = 0;
+static uintptr_t g_trap_epc = 0;
+
+uint32_t arch_trap_syndrome_class(uint64_t syndrome) {
+    return (uint32_t)((syndrome >> MIPS32_CAUSE_EXC_SHIFT)
+                      & MIPS32_CAUSE_EXC_MASK);
+}
+
+int arch_trap_is_syscall(uint64_t syndrome) {
+    return arch_trap_syndrome_class(syndrome) == MIPS32_EXC_SYS;
+}
+
+int arch_trap_is_kernel_data_abort(uint64_t syndrome) {
+    uint32_t exc = arch_trap_syndrome_class(syndrome);
+    return exc == MIPS32_EXC_TLBM || exc == MIPS32_EXC_TLBL
+        || exc == MIPS32_EXC_TLBS || exc == MIPS32_EXC_ADEL
+        || exc == MIPS32_EXC_ADES || exc == MIPS32_EXC_DBE;
+}
+
+int arch_trap_frame_is_user(const TrapFrame* frame) {
+    return frame && (frame->cp0_status & MIPS32_STATUS_KSU_MASK)
+        == MIPS32_STATUS_KSU_USER;
+}
+
+int arch_trap_frame_is_kernel(const TrapFrame* frame) {
+    return frame && (frame->cp0_status & MIPS32_STATUS_KSU_MASK) == 0U;
+}
+
+const char* arch_fault_address_kind(uintptr_t fault_address) {
+    if (fault_address < USER_STACK_TOP) return "user";
+    if (fault_address >= KERNEL_MMIO_BASE) return "kernel-mmio";
+    if (fault_address >= KERNEL_IMAGE_BASE) return "kernel-ram";
+    return "unmapped";
+}
+
+int arch_trap_fault_signal(uint64_t syndrome) {
+    uint32_t exc = arch_trap_syndrome_class(syndrome);
+    if (exc == MIPS32_EXC_RI || exc == MIPS32_EXC_CPU) return SIGILL;
+    if (exc == MIPS32_EXC_ADEL || exc == MIPS32_EXC_ADES
+        || exc == MIPS32_EXC_IBE || exc == MIPS32_EXC_DBE) {
+        return SIGBUS;
+    }
+    if (exc == MIPS32_EXC_OV || exc == MIPS32_EXC_TR) return SIGILL;
+    return SIGSEGV;
+}
+
+void arch_trap_classify_user_fault(uint64_t syndrome, ArchUserFaultInfo* out) {
+    if (!out) return;
+    uint32_t exc = arch_trap_syndrome_class(syndrome);
+    if (exc == MIPS32_EXC_TLBL) {
+        int is_exec = (g_trap_badvaddr & ~3U) == (g_trap_epc & ~3U);
+        *out = (ArchUserFaultInfo){
+            .is_memory_fault = 1,
+            .is_data_abort = !is_exec,
+            .is_write = 0,
+            .is_execute = is_exec,
+        };
+        return;
+    }
+    if (exc == MIPS32_EXC_TLBS || exc == MIPS32_EXC_TLBM) {
+        *out = (ArchUserFaultInfo){
+            .is_memory_fault = 1,
+            .is_data_abort = 1,
+            .is_write = 1,
+            .is_execute = 0,
+        };
+        return;
+    }
+    *out = (ArchUserFaultInfo){ 0 };
+}
+
+uintptr_t arch_trap_frame_pc(const TrapFrame* frame) {
+    return frame ? (uintptr_t)frame->cp0_epc : 0;
+}
+
+void arch_trap_frame_set_pc(TrapFrame* frame, uintptr_t pc) {
+    if (frame) frame->cp0_epc = (uint32_t)pc;
+}
+
+void arch_trap_frame_advance_pc(TrapFrame* frame) {
+    if (frame) frame->cp0_epc += MIPS32_INSN_SIZE_BYTES;
+}
+
+uintptr_t arch_trap_frame_user_sp(const TrapFrame* frame) {
+    return frame ? (uintptr_t)frame->regs[29] : 0;
+}
+
+void arch_trap_frame_unwind_info(const TrapFrame* frame, uintptr_t* pc,
+                                 uintptr_t* lr, uintptr_t* fp) {
+    if (!frame) return;
+    if (pc) *pc = (uintptr_t)frame->cp0_epc;
+    if (lr) *lr = (uintptr_t)frame->regs[31];
+    if (fp) *fp = (uintptr_t)frame->regs[30];
+}
+
+static void zero_trap_frame(TrapFrame* frame) {
+    uint8_t* fp = (uint8_t*)frame;
+    for (size_t i = 0; i < sizeof(TrapFrame); i++) fp[i] = 0;
+}
+
+void arch_trap_frame_init_user(TrapFrame* frame, uintptr_t entry,
+                               uintptr_t user_sp, uintptr_t lr,
+                               uint64_t arg0, uint64_t arg1, uint64_t arg2) {
+    if (!frame) return;
+    zero_trap_frame(frame);
+    frame->cp0_epc = (uint32_t)entry;
+    frame->regs[29] = (uint32_t)user_sp;
+    frame->regs[31] = (uint32_t)lr;
+    frame->cp0_status = MIPS32_STATUS_EL0_IRQ;
+    frame->regs[4] = (uint32_t)arg0;
+    frame->regs[5] = (uint32_t)arg1;
+    frame->regs[6] = (uint32_t)arg2;
+    frame->x[0] = arg0;
+    frame->x[1] = arg1;
+    frame->x[2] = arg2;
+}
+
+void arch_trap_frame_init_signal(TrapFrame* frame, uintptr_t handler,
+                                 int sig, uintptr_t trampoline,
+                                 uintptr_t user_sp) {
+    if (!frame) return;
+    zero_trap_frame(frame);
+    frame->cp0_epc = (uint32_t)handler;
+    frame->regs[4] = (uint32_t)sig;
+    frame->x[0] = (uint64_t)sig;
+    frame->regs[31] = (uint32_t)trampoline;
+    frame->regs[29] = (uint32_t)user_sp;
+    frame->cp0_status = MIPS32_STATUS_EL0_IRQ;
+}
+
+void arch_trap_frame_init_kernel(TrapFrame* frame, uintptr_t entry,
+                                 uint64_t arg0) {
+    if (!frame) return;
+    zero_trap_frame(frame);
+    frame->cp0_epc = (uint32_t)entry;
+    frame->cp0_status = MIPS32_STATUS_EL1_IRQ;
+    frame->regs[4] = (uint32_t)arg0;
+    frame->x[0] = arg0;
+    frame->regs[29] = (uint32_t)((uintptr_t)frame + sizeof(TrapFrame));
+}
+
+const uint8_t* arch_user_exit_trampoline(size_t* out_size) {
+    // addiu $v0,$zero,4; move $a0,$zero; move $a1,$zero; syscall; b .; nop
+    static const uint8_t trampoline[] = {
+        0x04, 0x00, 0x02, 0x24,
+        0x21, 0x20, 0x00, 0x00,
+        0x21, 0x28, 0x00, 0x00,
+        0x0c, 0x00, 0x00, 0x00,
+        0xff, 0xff, 0x00, 0x10,
+        0x00, 0x00, 0x00, 0x00,
+    };
+    if (out_size) *out_size = sizeof(trampoline);
+    return trampoline;
+}
+
+const uint8_t* arch_user_signal_trampoline(size_t* out_size) {
+    // addiu $v0,$zero,15; move $a0,$zero; move $a1,$zero; syscall; b .; nop
+    static const uint8_t trampoline[] = {
+        0x0f, 0x00, 0x02, 0x24,
+        0x21, 0x20, 0x00, 0x00,
+        0x21, 0x28, 0x00, 0x00,
+        0x0c, 0x00, 0x00, 0x00,
+        0xff, 0xff, 0x00, 0x10,
+        0x00, 0x00, 0x00, 0x00,
+    };
+    if (out_size) *out_size = sizeof(trampoline);
+    return trampoline;
+}
+
+void arch_panic_capture_trap(PanicRecord* record, const TrapFrame* frame) {
+    if (!record || !frame) return;
+    record->kernel_sp = (uintptr_t)frame + sizeof(*frame);
+    for (size_t i = 0; i < 30; i++) record->regs[i] = frame->regs[i];
+    record->return_address = frame->regs[31];
+    record->user_sp = frame->regs[29];
+    record->fault_pc = frame->cp0_epc;
+    record->cpu_status = frame->cp0_status;
+    record->register_count = 31;
+}
+
+void arch_panic_capture_current(PanicRecord* record, uintptr_t sp,
+                                uintptr_t fp, uintptr_t lr) {
+    if (!record) return;
+    record->kernel_sp = sp;
+    record->regs[29] = fp;
+    record->return_address = lr;
+    record->fault_pc = lr;
+    record->register_count = 3;
+}
+
+uint32_t mips32_handle_exception(TrapFrame* frame) {
+    int prev_in_trap = g_in_trap;
+    uint32_t prev_cause = g_trap_cause;
+    uintptr_t prev_badvaddr = g_trap_badvaddr;
+    uintptr_t prev_epc = g_trap_epc;
+
+    g_in_trap = 1;
+    g_trap_cause = frame->cp0_cause;
+    g_trap_badvaddr = (uintptr_t)frame->cp0_badvaddr;
+    g_trap_epc = (uintptr_t)frame->cp0_epc;
+    mips32_set_saved_trap(1, g_trap_cause, g_trap_badvaddr);
+
+    uint32_t exc = arch_trap_syndrome_class(frame->cp0_cause);
+    uint64_t next_sp = (uint64_t)(uintptr_t)frame;
+
+    if (exc == MIPS32_EXC_INT) {
+        next_sp = handle_irq(frame);
+        goto out;
+    }
+
+    if ((exc == MIPS32_EXC_TLBL || exc == MIPS32_EXC_TLBS)
+        && frame->cp0_badvaddr < MMU_KERNEL_VA_BASE) {
+        int is_exec = (exc == MIPS32_EXC_TLBL)
+            && ((frame->cp0_badvaddr & ~3U) == (frame->cp0_epc & ~3U));
+        if (mips32_try_fast_tlb_refill((uintptr_t)frame->cp0_badvaddr,
+                                       exc == MIPS32_EXC_TLBS, is_exec)) {
+            goto out;
+        }
+    }
+
+    if (exc == MIPS32_EXC_SYS) {
+        frame->cp0_epc += MIPS32_INSN_SIZE_BYTES;
+        for (size_t i = 0; i < 13; i++) frame->x[i] = 0;
+        frame->x[8] = frame->regs[2];
+        frame->syscall_ret_buf = frame->regs[4];
+        frame->syscall_ret_cnt = (frame->regs[5] <= 13U) ? frame->regs[5] : 13U;
+        if (frame->syscall_ret_buf != 0 && arch_trap_frame_is_user(frame)) {
+            NevaThread* current = scheduler_current_thread();
+            if (!current || !current->address_space
+                || copy_from_user(current->address_space, frame->x,
+                                  (uintptr_t)frame->syscall_ret_buf,
+                                  8U * sizeof(uint64_t)) < 0) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+                goto out;
+            }
+        }
+    }
+
+    next_sp = handle_sync_trap(frame);
+
+out:
+    g_in_trap = prev_in_trap;
+    g_trap_cause = prev_cause;
+    g_trap_badvaddr = prev_badvaddr;
+    g_trap_epc = prev_epc;
+    mips32_set_saved_trap(prev_in_trap, prev_cause, prev_badvaddr);
+    return (uint32_t)next_sp;
+}
+
+void mips32_complete_trap_return(TrapFrame* frame) {
+    if (!frame || !arch_trap_frame_is_user(frame)) return;
+    g_mips32_kernel_sp_top = (uint32_t)((uintptr_t)frame + sizeof(TrapFrame));
+    if (frame->syscall_ret_cnt != 0U) {
+        uint32_t cnt = frame->syscall_ret_cnt;
+        frame->syscall_ret_cnt = 0U;
+        frame->regs[2] = (uint32_t)(frame->x[0] & 0xFFFFFFFFU);
+        frame->regs[3] = (uint32_t)(frame->x[0] >> 32);
+        if (cnt >= 2U) {
+            frame->regs[6] = (uint32_t)(frame->x[1] & 0xFFFFFFFFU);
+            frame->regs[7] = (uint32_t)(frame->x[1] >> 32);
+        }
+        if (cnt >= 3U && frame->syscall_ret_buf != 0U) {
+            NevaThread* current = scheduler_current_thread();
+            if (current && current->address_space) {
+                (void)copy_to_user(current->address_space,
+                                   (uintptr_t)frame->syscall_ret_buf,
+                                   frame->x, cnt * sizeof(uint64_t));
+            }
+        }
+    }
+}

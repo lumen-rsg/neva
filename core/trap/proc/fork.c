@@ -61,6 +61,7 @@ void trap_sys_fork(TrapFrame* frame) {
     const uint8_t* src = (const uint8_t*)frame;
     for (size_t i = 0; i < sizeof(TrapFrame); i++) dst[i] = src[i];
     child_frame->x[0] = 0;  // Child returns 0 from fork()
+    child_frame->x[1] = 0;
 
     // The live register bank is newer than the parent's saved
     // scheduler image while the parent is executing this syscall.

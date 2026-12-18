@@ -4,7 +4,7 @@
 
 #include "libneva.h"
 
-const uintptr_t __stack_chk_guard = 0xDEADBEEFCAFEBABEULL;
+const uintptr_t __stack_chk_guard = (uintptr_t)0xDEADBEEFCAFEBABEULL;
 
 [[noreturn]] void __stack_chk_fail(void) {
     neva_print("STACK SMASHING DETECTED!\n");

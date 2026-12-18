@@ -226,7 +226,7 @@ static int map_argv_page(AddressSpace* as, const uint8_t* buf, size_t len,
     for (size_t i = 0; i < MMU_PAGE_SIZE; i++) page[i] = 0;
 
     size_t str_offset = ptr_area;
-    uint64_t* ptrs = (uint64_t*)page;
+    uintptr_t* ptrs = (uintptr_t*)page;
     size_t offset = 0;
     int idx = 0;
     while (offset < len && idx < argc) {
@@ -287,7 +287,7 @@ static int setup_user_address_space_common(AddressSpace* as,
                              &string_bytes, &actual_argc) < 0) {
             return -1;
         }
-        size_t ptr_area = (size_t)(actual_argc + 1) * sizeof(uint64_t);
+        size_t ptr_area = (size_t)(actual_argc + 1) * sizeof(uintptr_t);
         if (ptr_area > MMU_PAGE_SIZE || string_bytes > MMU_PAGE_SIZE - ptr_area) {
             return -1;
         }

@@ -1,0 +1,30 @@
+
+cassiopeia> 0008721c; CRC32: 0xec4f8b05
+[1;32m[  OK  ][0m  ::  ELF payload loaded; bytes: 0x004c7000; address: 0x0000000080100000
+cassiopeia> go
+[1;32m[  OK  ][0m  ::  CASSIOPEIA_HANDOFF
+[1;36m[ MISC ][0m  ::  mode: elf
+[1;36m[ MISC ][0m  ::  entry: 0x0000000080100000
+[[1;36m INFO [0m]  ::  [2m[9.406 cpu=0] [0mbooting neva microkernel...
+[[1;32m  OK  [0m]  ::  [2m[9.413 cpu=0] [0mfree-list allocator ready..
+[[1;32m  OK  [0m]  ::  [2m[9.419 cpu=0] [0mBCM7231B2: Bank 0 RAM size=268435456
+[[1;36m INFO [0m]  ::  [2m[9.427 cpu=0] [0msmp: cpu count=1
+[[1;32m  OK  [0m]  ::  [2m[9.438 cpu=0] [0mPMM: Buddy allocator online.
+[[1;32m  OK  [0m]  ::  [2m[9.445 cpu=0] [0m  Total pages: 65536
+[[1;32m  OK  [0m]  ::  [2m[9.451 cpu=0] [0m  Free pages:  63881
+[[1;32m  OK  [0m]  ::  [2m[9.457 cpu=0] [0mKERNEL_PROBE: RAM banks=1
+[[1;32m  OK  [0m]  ::  [2m[9.463 cpu=0] [0mKERNEL_PROBE: free pages=63881
+[[1;32m  OK  [0m]  ::  [2m[9.477 cpu=0] [0mMMU: MIPS32 JTLB + 2-level KUSEG initialized.
+[[1;32m  OK  [0m]  ::  [2m[9.485 cpu=0] [0mMMU_HIGH_LAYOUT: cpu verified 0
+[[1;32m  OK  [0m]  ::  [2m[9.492 cpu=0] [0mkmalloc: dynamic heap bytes=4194304
+[[1;32m  OK  [0m]  ::  [2m[9.499 cpu=0] [0mBCM7231 CP0/HIF_INTR1 initialized.
+[[1;32m  OK  [0m]  ::  [2m[9.506 cpu=0] [0mgeneric timer initialized.
+[[1;32m  OK  [0m]  ::  [2m[9.513 cpu=0] [0mKERNEL_STORAGE_CUTOVER: userspace providers own disks PASS
+[[1;32m  OK  [0m]  ::  [2m[9.522 cpu=0] [0mKERNEL_DEVICE_CUTOVER: delegated resources PASS
+[[1;32m  OK  [0m]  ::  [2m[9.531 cpu=0] [0mKERNEL_BOUNDARY: retired kernel services absent PASS
+[[1;32m  OK  [0m]  ::  [2m[9.551 cpu=0] [0mBOOT_BUNDLE: VERIFIED
+[[1;32m  OK  [0m]  ::  [2m[9.557 cpu=0] [0mKERNEL_CUTOVER: initd-only PASS
+[[1;32m  OK  [0m]  ::  [2m[9.564 cpu=0] [0mtimer: cpu verified 0
+[[1;32m  OK  [0m]  ::  [2m[9.570 cpu=0] [0msmp: single cpu.
+[[1;32m  OK  [0m]  ::  [2m[9.575 cpu=0] [0msmp: online cpus=1
+[[1;31m ERR! [0m]  ::  [2m[9.582 cpu=0] [0mINIT_DEATH_RECOVERY: ENTER

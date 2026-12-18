@@ -5,6 +5,7 @@ driver_c_args = app_c_args + [
     '-I' + source_root / 'adapters/drivers/common',
 ]
 
+if host_machine.cpu_family() != 'mips'
 net_port_object = custom_target(
     'drv-common-net-port-object',
     input: 'common/net_port/net_port.c',
@@ -17,6 +18,7 @@ net_port_object = custom_target(
         '-c', '@INPUT@', '-o', '@OUTPUT@',
     ],
 )
+endif
 
 block_port_object = custom_target(
     'drv-common-block-port-object',
@@ -31,6 +33,7 @@ block_port_object = custom_target(
     ],
 )
 
+if host_machine.cpu_family() != 'mips'
 virtio_net_object = custom_target(
     'drv-virtio-net-object',
     input: 'net/virtio_net/virtio_net.c',
@@ -51,7 +54,9 @@ virtio_net_elf = custom_target(
     command: [cross_ld] + app_link_args + ['@INPUT@', '-o', '@OUTPUT@'],
     build_by_default: true,
 )
+endif
 
+if host_machine.cpu_family() != 'mips'
 virtio_blk_object = custom_target(
     'drv-virtio-blk-object',
     input: 'block/virtio_blk/virtio_blk.c',
@@ -72,6 +77,7 @@ virtio_blk_elf = custom_target(
     command: [cross_ld] + app_link_args + ['@INPUT@', '-o', '@OUTPUT@'],
     build_by_default: true,
 )
+endif
 
 ram_blk_core_object = custom_target(
     'drv-ram-blk-core-object',
@@ -114,6 +120,7 @@ ram_blk_elf = custom_target(
     build_by_default: true,
 )
 
+if host_machine.cpu_family() != 'mips'
 virtio_gpu_object = custom_target(
     'drv-virtio-gpu-object',
     input: 'display/virtio_gpu/virtio_gpu.c',
@@ -191,6 +198,7 @@ virtio_snd_elf = custom_target(
     command: [cross_ld] + app_link_args + ['@INPUT@', '-o', '@OUTPUT@'],
     build_by_default: true,
 )
+endif
 
 neva_driver_targets = {
     'devd': custom_target(
@@ -229,10 +237,14 @@ neva_driver_targets = {
         command: [cross_ld] + app_link_args + ['@INPUT@', '-o', '@OUTPUT@'],
         build_by_default: true,
     ),
-    'virtio-net': virtio_net_elf,
-    'virtio-blk': virtio_blk_elf,
     'ram-blk': ram_blk_elf,
-    'virtio-gpu': virtio_gpu_elf,
-    'virtio-input': virtio_input_elf,
-    'virtio-snd': virtio_snd_elf,
 }
+if host_machine.cpu_family() != 'mips'
+    neva_driver_targets += {
+        'virtio-net': virtio_net_elf,
+        'virtio-blk': virtio_blk_elf,
+        'virtio-gpu': virtio_gpu_elf,
+        'virtio-input': virtio_input_elf,
+        'virtio-snd': virtio_snd_elf,
+    }
+endif

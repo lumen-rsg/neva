@@ -35,6 +35,9 @@ typedef struct BlockHeader {
     NevaThread* owner;          // Owning thread, or NULL for untracked allocations
     uint32_t prev_size;         // Size of physically preceding block (0 at offset 0)
     uint32_t guard;             // Detects malformed or partial headers
+#if defined(UINTPTR_MAX) && UINTPTR_MAX == 0xFFFFFFFFUL
+    uint32_t _pad32[2];
+#endif
 } BlockHeader;
 
 typedef struct FreeLinks {

@@ -6,7 +6,7 @@
 
 #include "panic.h"
 
-const uintptr_t __stack_chk_guard = 0xDEADBEEFCAFEBABEULL;
+const uintptr_t __stack_chk_guard = (uintptr_t)0xDEADBEEFCAFEBABEULL;
 
 [[noreturn]] __attribute__((no_stack_protector)) void __stack_chk_fail(void) {
     panic_now("stack-smashing");

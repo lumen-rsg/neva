@@ -5,11 +5,11 @@
 #include "pmm.h"
 
 static void elf_unpublish_areas_locked(AddressSpace* as, const uint8_t* image,
-                                       size_t image_size, const Elf64_Ehdr* hdr,
+                                       size_t image_size, const ElfNative_Ehdr* hdr,
                                        uintptr_t load_bias,
                                        uintptr_t brk_base) {
     for (uint16_t i = 0; i < hdr->e_phnum; i++) {
-        Elf64_Phdr ph;
+        ElfNative_Phdr ph;
         if (elf_read_program_header(image, image_size, hdr, i, &ph) < 0) {
             continue;
         }
@@ -29,11 +29,11 @@ static void elf_unpublish_areas_locked(AddressSpace* as, const uint8_t* image,
 }
 
 static int elf_publish_areas(AddressSpace* as, const uint8_t* image,
-                             size_t image_size, const Elf64_Ehdr* hdr,
+                             size_t image_size, const ElfNative_Ehdr* hdr,
                              uintptr_t load_bias, uintptr_t brk_base) {
     uint64_t irq_state = vm_address_lock(&as->vm);
     for (uint16_t i = 0; i < hdr->e_phnum; i++) {
-        Elf64_Phdr ph;
+        ElfNative_Phdr ph;
         if (elf_read_program_header(image, image_size, hdr, i, &ph) < 0) {
             goto fail;
         }
@@ -76,11 +76,11 @@ fail:
 }
 
 static void elf_rollback(AddressSpace* as, const uint8_t* image,
-                         size_t image_size, const Elf64_Ehdr* hdr,
+                         size_t image_size, const ElfNative_Ehdr* hdr,
                          uintptr_t load_bias, uint16_t current_segment,
                          uintptr_t current_end, uintptr_t brk_base) {
     for (uint16_t i = 0; i <= current_segment; i++) {
-        Elf64_Phdr ph;
+        ElfNative_Phdr ph;
         if (elf_read_program_header(image, image_size, hdr, i, &ph) < 0) break;
         if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
         ElfSegmentRange range;
@@ -98,7 +98,7 @@ static void elf_rollback(AddressSpace* as, const uint8_t* image,
 int elf_load(AddressSpace* as, const void* image, size_t image_size,
              uintptr_t load_bias, ElfLoadResult* result) {
     if (!as || !result) return -1;
-    Elf64_Ehdr hdr;
+    ElfNative_Ehdr hdr;
     ElfLoadResult validated_result;
     if (elf_validate_image(image, image_size, image_size, load_bias, &hdr,
                            &validated_result) < 0) {
@@ -113,7 +113,7 @@ int elf_load(AddressSpace* as, const void* image, size_t image_size,
     }
 
     for (uint16_t i = 0; i < hdr.e_phnum; i++) {
-        Elf64_Phdr ph;
+        ElfNative_Phdr ph;
         if (elf_read_program_header(img, image_size, &hdr, i, &ph) < 0) {
             return -1;
         }

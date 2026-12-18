@@ -6,11 +6,11 @@
 #include "vm_object.h"
 
 #ifndef NEVA_HOST_TEST
-static int elf_vmo_segment_is_direct(const Elf64_Phdr* ph) {
+static int elf_vmo_segment_is_direct(const ElfNative_Phdr* ph) {
     return (ph->p_flags & PF_W) == 0;
 }
 
-static int elf_vmo_segment_congruent(const Elf64_Phdr* ph) {
+static int elf_vmo_segment_congruent(const ElfNative_Phdr* ph) {
     return ph->p_memsz == 0
         || (((ph->p_offset ^ ph->p_vaddr) & (MMU_PAGE_SIZE - 1U)) == 0
             && ((ph->p_flags & PF_W) != 0 || ph->p_filesz == ph->p_memsz));
@@ -18,10 +18,10 @@ static int elf_vmo_segment_congruent(const Elf64_Phdr* ph) {
 
 static void elf_vmo_unpublish_locked(AddressSpace* as, const uint8_t* metadata,
                                      size_t metadata_size, size_t image_size,
-                                     const Elf64_Ehdr* hdr, uintptr_t load_bias,
+                                     const ElfNative_Ehdr* hdr, uintptr_t load_bias,
                                      uintptr_t brk_base) {
     for (uint16_t i = 0; i < hdr->e_phnum; i++) {
-        Elf64_Phdr ph;
+        ElfNative_Phdr ph;
         if (elf_read_program_header(metadata, metadata_size, hdr, i, &ph) < 0) {
             continue;
         }
@@ -44,11 +44,11 @@ static void elf_vmo_unpublish_locked(AddressSpace* as, const uint8_t* metadata,
 
 static int elf_vmo_publish(AddressSpace* as, VmObject* object,
                            const uint8_t* metadata, size_t metadata_size,
-                           size_t image_size, const Elf64_Ehdr* hdr,
+                           size_t image_size, const ElfNative_Ehdr* hdr,
                            uintptr_t load_bias, uintptr_t brk_base) {
     uint64_t irq_state = vm_address_lock(&as->vm);
     for (uint16_t i = 0; i < hdr->e_phnum; i++) {
-        Elf64_Phdr ph;
+        ElfNative_Phdr ph;
         if (elf_read_program_header(metadata, metadata_size, hdr, i, &ph) < 0) {
             goto fail;
         }
@@ -116,11 +116,11 @@ fail:
 static int elf_vmo_copy_writable(AddressSpace* as, VmObject* object,
                                  const uint8_t* metadata,
                                  size_t metadata_size, size_t image_size,
-                                 const Elf64_Ehdr* hdr, uintptr_t load_bias,
+                                 const ElfNative_Ehdr* hdr, uintptr_t load_bias,
                                  uintptr_t brk_base,
                                  uint64_t expected_generation) {
     for (uint16_t i = 0; i < hdr->e_phnum; i++) {
-        Elf64_Phdr ph;
+        ElfNative_Phdr ph;
         if (elf_read_program_header(metadata, metadata_size, hdr, i, &ph) < 0) {
             return -1;
         }
@@ -186,10 +186,10 @@ fail:
 
 static void elf_vmo_rollback(AddressSpace* as, const uint8_t* metadata,
                              size_t metadata_size, size_t image_size,
-                             const Elf64_Ehdr* hdr, uintptr_t load_bias,
+                             const ElfNative_Ehdr* hdr, uintptr_t load_bias,
                              uintptr_t brk_base) {
     for (uint16_t i = 0; i < hdr->e_phnum; i++) {
-        Elf64_Phdr ph;
+        ElfNative_Phdr ph;
         if (elf_read_program_header(metadata, metadata_size, hdr, i, &ph) < 0) {
             break;
         }
@@ -232,14 +232,14 @@ int elf_load_vmo(AddressSpace* as, VmObject* object,
         return -1;
     }
     const uint8_t* metadata = physical_to_kernel(metadata_physical);
-    Elf64_Ehdr hdr;
+    ElfNative_Ehdr hdr;
     ElfLoadResult validated_result;
     int status = elf_validate_image(metadata, MMU_PAGE_SIZE, image_size,
                                     load_bias, &hdr, &validated_result);
     uintptr_t effective_bias = validated_result.load_bias;
     if (status == 0) {
         for (uint16_t i = 0; i < hdr.e_phnum; i++) {
-            Elf64_Phdr ph;
+            ElfNative_Phdr ph;
             ElfSegmentRange range;
             if (elf_read_program_header(metadata, MMU_PAGE_SIZE,
                                         &hdr, i, &ph) < 0

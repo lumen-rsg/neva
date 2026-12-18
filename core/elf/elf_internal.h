@@ -15,13 +15,13 @@ typedef struct {
 
 void elf_copy_bytes(void* destination, const void* source, size_t size);
 int elf_read_program_header(const uint8_t* image, size_t image_size,
-                            const Elf64_Ehdr* hdr, uint16_t index,
-                            Elf64_Phdr* ph);
-int elf_segment_range(const Elf64_Phdr* ph, size_t image_size,
+                            const ElfNative_Ehdr* hdr, uint16_t index,
+                            ElfNative_Phdr* ph);
+int elf_segment_range(const ElfNative_Phdr* ph, size_t image_size,
                       uintptr_t load_bias, ElfSegmentRange* range);
 int elf_validate_image(const void* image, size_t accessible_size,
                        size_t image_size, uintptr_t load_bias,
-                       Elf64_Ehdr* hdr, ElfLoadResult* result);
+                       ElfNative_Ehdr* hdr, ElfLoadResult* result);
 uint64_t elf_flags_to_pte(uint32_t p_flags);
 VmProt elf_flags_to_vm_prot(uint32_t p_flags);
 uint64_t elf_segment_owner(uint16_t segment_index);

@@ -134,11 +134,11 @@ mips32_install_vectors:
     beqz $k1, 10f
     nop
     la $k0, __diagnostic_exception_stack_top
-    addiu $k0, $k0, -160
+    addiu $k0, $k0, -272
     b 11f
     nop
 10:
-    addiu $k0, $sp, -160
+    addiu $k0, $sp, -272
 11:
     sw $zero, 0($k0)
     sw $1, 4($k0)

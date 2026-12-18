@@ -9,21 +9,21 @@ void elf_copy_bytes(void* destination, const void* source, size_t size) {
 }
 
 int elf_read_program_header(const uint8_t* image, size_t image_size,
-                            const Elf64_Ehdr* hdr, uint16_t index,
-                            Elf64_Phdr* ph) {
+                            const ElfNative_Ehdr* hdr, uint16_t index,
+                            ElfNative_Phdr* ph) {
     if (index >= hdr->e_phnum) return -1;
     size_t phoff = (size_t)hdr->e_phoff
-        + (size_t)index * sizeof(Elf64_Phdr);
-    if (phoff > image_size || sizeof(Elf64_Phdr) > image_size - phoff) {
+        + (size_t)index * sizeof(ElfNative_Phdr);
+    if (phoff > image_size || sizeof(ElfNative_Phdr) > image_size - phoff) {
         return -1;
     }
     elf_copy_bytes(ph, image + phoff, sizeof(*ph));
     return 0;
 }
 
-// Validate the ELF header — Neva supports AArch64 ET_EXEC and ET_DYN.
+// Validate the ELF header — Neva supports native ET_EXEC and ET_DYN.
 static int elf_validate_header(const void* image, size_t accessible_size,
-                               uintptr_t load_bias, Elf64_Ehdr* hdr) {
+                               uintptr_t load_bias, ElfNative_Ehdr* hdr) {
     if (!image || accessible_size < sizeof(*hdr)) {
         LOG_ERROR0("ELF: image too small\n");
         return -1;
@@ -34,8 +34,8 @@ static int elf_validate_header(const void* image, size_t accessible_size,
         LOG_ERROR0("ELF: bad magic\n");
         return -1;
     }
-    if (hdr->e_ident[4] != ELFCLASS64) {
-        LOG_ERROR0("ELF: not 64-bit\n");
+    if (hdr->e_ident[4] != ELF_NATIVE_CLASS) {
+        LOG_ERROR0("ELF: unsupported class\n");
         return -1;
     }
     if (hdr->e_ident[5] != ELFDATA2LSB) {
@@ -61,12 +61,12 @@ static int elf_validate_header(const void* image, size_t accessible_size,
         LOG_ERROR0("ELF: unsupported file type\n");
         return -1;
     }
-    if (hdr->e_machine != EM_AARCH64) {
-        LOG_ERROR0("ELF: not AArch64\n");
+    if (hdr->e_machine != ELF_NATIVE_MACHINE) {
+        LOG_ERROR0("ELF: unsupported machine\n");
         return -1;
     }
     if (hdr->e_ehsize != sizeof(*hdr)
-        || hdr->e_phentsize != sizeof(Elf64_Phdr)) {
+        || hdr->e_phentsize != sizeof(ElfNative_Phdr)) {
         LOG_ERROR0("ELF: invalid header sizes\n");
         return -1;
     }
@@ -74,14 +74,14 @@ static int elf_validate_header(const void* image, size_t accessible_size,
         || hdr->e_phnum > ELF_MAX_PROGRAM_HEADERS
         || hdr->e_phoff > accessible_size
         || hdr->e_phnum > (accessible_size - (size_t)hdr->e_phoff)
-                          / sizeof(Elf64_Phdr)) {
+                          / sizeof(ElfNative_Phdr)) {
         LOG_ERROR0("ELF: no program headers\n");
         return -1;
     }
     return 0;
 }
 
-int elf_segment_range(const Elf64_Phdr* ph, size_t image_size,
+int elf_segment_range(const ElfNative_Phdr* ph, size_t image_size,
                       uintptr_t load_bias, ElfSegmentRange* range) {
     if (ph->p_filesz > ph->p_memsz) {
         LOG_ERROR0("ELF: segment filesz exceeds memsz\n");
@@ -141,7 +141,7 @@ int elf_segment_range(const Elf64_Phdr* ph, size_t image_size,
 
 int elf_validate_image(const void* image, size_t accessible_size,
                        size_t image_size, uintptr_t load_bias,
-                       Elf64_Ehdr* hdr, ElfLoadResult* result) {
+                       ElfNative_Ehdr* hdr, ElfLoadResult* result) {
     if (elf_validate_header(image, accessible_size,
                             load_bias, hdr) < 0) {
         return -1;
@@ -160,7 +160,7 @@ int elf_validate_image(const void* image, size_t accessible_size,
     int executable_entry = 0;
 
     for (uint16_t i = 0; i < hdr->e_phnum; i++) {
-        Elf64_Phdr ph;
+        ElfNative_Phdr ph;
         if (elf_read_program_header(bytes, accessible_size, hdr, i, &ph) < 0) {
             LOG_ERROR0("ELF: program header out of bounds\n");
             return -1;
@@ -175,7 +175,7 @@ int elf_validate_image(const void* image, size_t accessible_size,
         load_segments++;
 
         for (uint16_t j = 0; j < i; j++) {
-            Elf64_Phdr prior;
+            ElfNative_Phdr prior;
             if (elf_read_program_header(bytes, accessible_size,
                                         hdr, j, &prior) < 0) {
                 return -1;

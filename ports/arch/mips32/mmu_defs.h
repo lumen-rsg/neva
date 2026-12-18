@@ -14,6 +14,7 @@
 // Virtual address split (31-bit KUSEG VA: 10-bit PGD + 9-bit PT + 12-bit offset)
 #define MMU_VA_BITS         31
 #define MMU_PGD_SHIFT       21
+#define MMU_PMD_SHIFT       MMU_PGD_SHIFT
 #define MMU_PTE_SHIFT       12
 
 #define MMU_USER_VA_TOP     0x7FFFFFFFUL
@@ -42,6 +43,9 @@
 #define PTE_UXN             (1ULL << 5)
 #define PTE_ATTR_NORMAL     (0ULL << 6)
 #define PTE_ATTR_DEVICE     (1ULL << 6)
+#define PTE_ATTR_NORMAL_NC  PTE_ATTR_DEVICE
+#define PTE_AF              0ULL
+#define PTE_INNER_SH        0ULL
 #define PTE_COW             (1ULL << 55)
 
 #define PTE_BACKING_SHIFT     56
@@ -55,6 +59,7 @@
 #define PTE_USER_RW (PTE_VALID | PTE_NG | PTE_USER | PTE_ATTR_NORMAL | PTE_PXN | PTE_UXN)
 #define PTE_USER_RO (PTE_VALID | PTE_NG | PTE_USER | PTE_RO | PTE_ATTR_NORMAL | PTE_PXN | PTE_UXN)
 #define PTE_USER_RX (PTE_VALID | PTE_NG | PTE_USER | PTE_RO | PTE_ATTR_NORMAL | PTE_PXN)
+#define PTE_DEVICE  (PTE_VALID | PTE_ATTR_DEVICE | PTE_PXN | PTE_UXN)
 
 #define PTE_USER_PRIVATE_RW   (PTE_USER_RW | PTE_BACKING_PRIVATE)
 #define PTE_USER_PRIVATE_RO   (PTE_USER_RO | PTE_BACKING_PRIVATE)

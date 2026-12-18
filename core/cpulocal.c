@@ -5,7 +5,11 @@ CpuLocal g_cpu_locals[MAX_CPUS];
 uint32_t g_cpu_count = 1;  // Default to 1 CPU until DTB is parsed
 
 // boot.S uses this stride before C initialization is available.
+#if defined(UINTPTR_MAX) && UINTPTR_MAX == 0xFFFFFFFFUL
+static_assert(sizeof(CpuLocal) == 64, "MIPS32 CpuLocal size");
+#else
 static_assert(sizeof(CpuLocal) == 72, "update boot.S CpuLocal stride");
+#endif
 
 void cpulocal_init(uint32_t cpu_id) {
     CpuLocal* cl = &g_cpu_locals[cpu_id];

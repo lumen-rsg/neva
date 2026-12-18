@@ -27,8 +27,8 @@ if target_arch == 'mips'
     endif
     if boot_profile == 'auto'
         boot_profile = 'diagnostic'
-    elif boot_profile != 'diagnostic'
-        error('MIPS32 Milestone 1 supports boot_profile=diagnostic only')
+    elif boot_profile not in ['diagnostic', 'silt-ram', 'kernel-probe']
+        error('MIPS32 supports boot_profile=diagnostic, silt-ram, or kernel-probe')
     endif
     kernel_base_c_args = [
         '-march=mips32',
@@ -47,52 +47,72 @@ if target_arch == 'mips'
         '-Wextra',
         '-Wpedantic',
         '-Werror',
+        '-Wno-atomic-alignment',
         '-g',
         '-DNEVA_ARCH_MIPS32',
         '-ffile-prefix-map=' + source_root + '=.',
         '-fdebug-prefix-map=' + source_root + '=.',
         '-fdebug-prefix-map=' + build_root + '=build',
     ]
-    subdir('platforms/diagnostic')
-    subdir_done()
+    if boot_profile == 'diagnostic'
+        subdir('platforms/diagnostic')
+        subdir_done()
+    endif
+    cross_cc = find_program('clang')
+    cross_ld = find_program('ld.lld')
+    cross_ar = find_program('llvm-ar')
+    cross_nm = find_program('llvm-nm')
+    qemu = find_program('qemu-system-mipsel', required: false)
+    kernel_linker_script = 'linker-mips32.ld'
+    kernel_link_args = [
+        '-fuse-ld=lld',
+        '-Wl,-m,elf32ltsmip',
+        '-Wl,--hash-style=sysv',
+        '-nostdlib',
+        '-static',
+        '-T' + source_root / kernel_linker_script,
+    ]
+else
+    cross_cc = find_program('aarch64-none-elf-gcc')
+    cross_ld = find_program('aarch64-none-elf-ld')
+    cross_ar = find_program('aarch64-none-elf-ar')
+    cross_nm = find_program('aarch64-none-elf-nm')
+    qemu = find_program('qemu-system-aarch64', required: false)
+
+    kernel_base_c_args = [
+        '-march=armv8-a',
+        '-ffreestanding',
+        '-nostdlib',
+        '-mgeneral-regs-only',
+        '-O2',
+        '-Wall',
+        '-Wextra',
+        '-Wpedantic',
+        '-Werror',
+        '-Wno-atomic-alignment',
+        '-g',
+        '-fstack-protector-strong',
+        '-fno-omit-frame-pointer',
+        '-ffile-prefix-map=' + source_root + '=.',
+        '-fdebug-prefix-map=' + source_root + '=.',
+        '-fdebug-prefix-map=' + build_root + '=build',
+    ]
+    kernel_linker_script = 'linker.ld'
+    kernel_link_args = [
+        '-nostdlib',
+        '-static',
+        '-T' + source_root / kernel_linker_script,
+    ]
 endif
 
-cross_cc = find_program('aarch64-none-elf-gcc')
-cross_ld = find_program('aarch64-none-elf-ld')
-cross_ar = find_program('aarch64-none-elf-ar')
-cross_nm = find_program('aarch64-none-elf-nm')
-qemu = find_program('qemu-system-aarch64', required: false)
-
-kernel_base_c_args = [
-    '-march=armv8-a',
-    '-ffreestanding',
-    '-nostdlib',
-    '-mgeneral-regs-only',
-    '-O2',
-    '-Wall',
-    '-Wextra',
-    '-Wpedantic',
-    '-Werror',
-    '-g',
-    '-fstack-protector-strong',
-    '-fno-omit-frame-pointer',
-    '-ffile-prefix-map=' + source_root + '=.',
-    '-fdebug-prefix-map=' + source_root + '=.',
-    '-fdebug-prefix-map=' + build_root + '=build',
-]
 kernel_c_args = kernel_base_c_args + [
     '-DLOG_LEVEL=' + get_option('kernel_log_level').to_string(),
-]
-kernel_link_args = [
-    '-nostdlib',
-    '-static',
-    '-T' + source_root / 'linker.ld',
 ]
 
 if boot_profile == 'auto'
     boot_profile = get_option('platform') == 'qemu-virt' ? 'kernel' : 'diagnostic'
 endif
-if get_option('platform') != 'qemu-virt' and boot_profile == 'kernel'
+if target_arch != 'mips' and get_option('platform') != 'qemu-virt' and boot_profile == 'kernel'
     error('RK3588 supports boot_profile=diagnostic, high, kernel-probe or silt-ram; see docs/boards/orangepi-5-ultra.md')
 endif
 usb_service = boot_profile == 'usb-service'
@@ -102,7 +122,7 @@ silt_minimal = silt_ram or silt_sd
 if silt_sd and get_option('platform') != 'orangepi-5-ultra'
     error('silt-sd requires platform=orangepi-5-ultra')
 endif
-if silt_ram and get_option('silt_rootfs') == '' and get_option('boot_bundle') == ''
+if target_arch != 'mips' and silt_ram and get_option('silt_rootfs') == '' and get_option('boot_bundle') == ''
     error('silt-ram requires -Dsilt_rootfs=/absolute/path/to/silt-rootfs.img or -Dboot_bundle=/absolute/path/to/boot-bundle.bin')
 endif
 kernel_platform_c_args = ['-DNEVA_KERNEL_PROBE=' + (boot_profile == 'kernel-probe' ? '1' : '0')]
@@ -139,8 +159,6 @@ kernel_include_dirs = [
 ]
 
 kernel_sources = files(
-    'boot/boot.S',
-    'boot/vectors.S',
     'core/boot/kmain.c',
     'core/boot/smp.c',
     'core/boot/init_spawn.c',
@@ -149,7 +167,6 @@ kernel_sources = files(
     'core/proc/construct.c',
     'core/kernel_probe.c',
     'core/boot_pmm.c',
-    'adapters/platform/kernel_platform.c',
     'core/boot_bundle_format.c',
     'core/boot_bundle.c',
     'core/init_manifest_format.c',
@@ -216,20 +233,6 @@ kernel_sources = files(
     'core/ipc_buffer.c',
     'core/ipc_endpoint.c',
     'adapters/generic/uart_console.c',
-    'adapters/drivers/uart/pl011.c',
-    'adapters/arch/arm64/fault_access.c',
-    'adapters/arch/arm64/fp_context.c',
-    'adapters/arch/arm64/tls_context.c',
-    'adapters/arch/arm64/cpu.c',
-    'adapters/arch/arm64/irq_controller.c',
-    'adapters/arch/arm64/mmio_decode.c',
-    'adapters/arch/arm64/mmu_hw.c',
-    'adapters/arch/arm64/spinlock.c',
-    'adapters/arch/arm64/trap_frame.c',
-    'adapters/platform/device_discovery.c',
-    'adapters/platform/pci_ecam.c',
-    'adapters/drivers/rtc/pl031.c',
-    'adapters/drivers/virtio/virtio_rng.c',
     'core/sched/registry.c',
     'core/sched/wait.c',
     'core/sched/event.c',
@@ -243,15 +246,9 @@ kernel_sources = files(
     'core/memory.c',
     'core/system.c',
     'core/audit_metrics.c',
-    'adapters/arch/arm64/gicv3.c',
-    'adapters/arch/arm64/generic_timer.c',
-    'adapters/arch/arm64/psci.c',
     'core/pmm.c',
     'adapters/generic/linear_physical_access.c',
-    'adapters/arch/arm64/kernel_address.c',
-    'core/mmu.c',
     'core/asid.c',
-    'adapters/arch/arm64/address_space.c',
     'core/vm/pool.c',
     'core/vm/backing.c',
     'core/vm/lifetime.c',
@@ -275,9 +272,7 @@ kernel_sources = files(
     'core/elf/validate.c',
     'core/elf/load_buffer.c',
     'core/elf/load_vmo.c',
-    'adapters/drivers/virtio/virtio_mmio.c',
     'core/irq.c',
-    'adapters/drivers/fdt/dtb.c',
     'core/stack_protector.c',
     'core/signal.c',
     'core/cpulocal.c',
@@ -288,6 +283,56 @@ kernel_sources = files(
     'core/panic.c',
     'core/shm.c',
 )
+
+if target_arch == 'mips'
+    kernel_sources += files(
+        'boot/mips32/boot.S',
+        'boot/mips32/vectors.S',
+        'adapters/platform/bcm7231/kernel_platform.c',
+        'adapters/drivers/uart/early_brcm_16550.c',
+        'adapters/drivers/uart/brcm_16550.c',
+        'adapters/arch/mips32/cpu.c',
+        'adapters/arch/mips32/fault_access.c',
+        'adapters/arch/mips32/fp_context.c',
+        'adapters/arch/mips32/generic_timer.c',
+        'adapters/arch/mips32/irq_controller.c',
+        'adapters/arch/mips32/kernel_address.c',
+        'adapters/arch/mips32/mmio_decode.c',
+        'adapters/arch/mips32/mmu.c',
+        'adapters/arch/mips32/rt_div64.c',
+        'adapters/arch/mips32/spinlock.c',
+        'adapters/arch/mips32/tls_context.c',
+        'adapters/arch/mips32/trap_frame.c',
+    )
+else
+    kernel_sources += files(
+        'boot/boot.S',
+        'boot/vectors.S',
+        'adapters/platform/kernel_platform.c',
+        'adapters/drivers/uart/pl011.c',
+        'adapters/arch/arm64/fault_access.c',
+        'adapters/arch/arm64/fp_context.c',
+        'adapters/arch/arm64/tls_context.c',
+        'adapters/arch/arm64/cpu.c',
+        'adapters/arch/arm64/irq_controller.c',
+        'adapters/arch/arm64/mmio_decode.c',
+        'adapters/arch/arm64/mmu_hw.c',
+        'adapters/arch/arm64/spinlock.c',
+        'adapters/arch/arm64/trap_frame.c',
+        'adapters/platform/device_discovery.c',
+        'adapters/platform/pci_ecam.c',
+        'adapters/drivers/rtc/pl031.c',
+        'adapters/drivers/virtio/virtio_rng.c',
+        'adapters/arch/arm64/gicv3.c',
+        'adapters/arch/arm64/generic_timer.c',
+        'adapters/arch/arm64/psci.c',
+        'adapters/arch/arm64/kernel_address.c',
+        'core/mmu.c',
+        'adapters/arch/arm64/address_space.c',
+        'adapters/drivers/virtio/virtio_mmio.c',
+        'adapters/drivers/fdt/dtb.c',
+    )
+endif
 
 if get_option('platform') == 'orangepi-5-ultra'
     kernel_sources += files('adapters/drivers/uart/early_dw_apb.c', 'adapters/drivers/uart/dw_apb.c')
@@ -412,7 +457,6 @@ core_platformless_sources = files(
     'core/panic.c',
     'core/kernel_probe.c',
     'core/prng.c',
-    'core/mmu.c',
     'core/boot/kmain.c',
     'core/boot/smp.c',
     'core/boot/init_spawn.c',
@@ -425,6 +469,9 @@ core_platformless_sources = files(
     'core/cap/transfer.c',
     'core/cap/lifecycle.c',
 )
+if target_arch != 'mips'
+    core_platformless_sources += files('core/mmu.c')
+endif
 
 neva_core_platformless_check = static_library(
     'neva_core_platformless_check',
@@ -445,16 +492,17 @@ kernel = executable(
     include_directories: kernel_include_dirs,
     c_args: kernel_c_args,
     link_args: kernel_link_args,
-    link_depends: files('linker.ld'),
+    link_depends: files(kernel_linker_script),
     install: false,
 )
 
-if boot_profile == 'kernel-probe' or silt_minimal or usb_service
+if target_arch != 'mips' and (boot_profile == 'kernel-probe' or silt_minimal or usb_service)
     kernel_objcopy = find_program('aarch64-none-elf-objcopy')
     kernel_image = custom_target('kernel-probe-image', input: kernel, output: 'neva-Image',
         command: [kernel_objcopy, '-O', 'binary', '@INPUT@', '@OUTPUT@'], build_by_default: true)
 endif
 
+if target_arch != 'mips'
 debug_kernel = executable(
     'neva-debug',
     kernel_sources,
@@ -562,6 +610,7 @@ nevfs_image = custom_target(
     build_by_default: not silt_minimal,
 )
 
+if target_arch != 'mips'
 subdir('tests/host')
 
 test(
@@ -598,6 +647,8 @@ run_target(
     'host-fuzz-test',
     command: [python, files('tools/run_host_fuzz.py')],
 )
+endif
+endif
 
 if qemu.found()
     qemu_runner = files('tools/run_qemu.py')
