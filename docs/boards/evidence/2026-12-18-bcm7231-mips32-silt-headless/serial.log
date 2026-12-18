@@ -1,0 +1,103 @@
+go
+[1;32m[  OK  ][0m  ::  CASSIOPEIA_HANDOFF
+[1;36m[ MISC ][0m  ::  mode: elf
+[1;36m[ MISC ][0m  ::  entry: 0x0000000080100000
+[[1;36m INFO [0m]  ::  [2m[7.861 cpu=0] [0mbooting neva microkernel...
+[[1;32m  OK  [0m]  ::  [2m[7.867 cpu=0] [0mfree-list allocator ready..
+[[1;32m  OK  [0m]  ::  [2m[7.874 cpu=0] [0mBCM7231B2: Bank 0 RAM size=268435456
+[[1;36m INFO [0m]  ::  [2m[7.881 cpu=0] [0msmp: cpu count=1
+[[1;32m  OK  [0m]  ::  [2m[7.893 cpu=0] [0mPMM: Buddy allocator online.
+[[1;32m  OK  [0m]  ::  [2m[7.900 cpu=0] [0m  Total pages: 65536
+[[1;32m  OK  [0m]  ::  [2m[7.906 cpu=0] [0m  Free pages:  62579
+[[1;32m  OK  [0m]  ::  [2m[7.912 cpu=0] [0mKERNEL_PROBE: RAM banks=1
+[[1;32m  OK  [0m]  ::  [2m[7.918 cpu=0] [0mKERNEL_PROBE: free pages=62579
+[[1;32m  OK  [0m]  ::  [2m[7.932 cpu=0] [0mMMU: MIPS32 JTLB + 2-level KUSEG initialized.
+[[1;32m  OK  [0m]  ::  [2m[7.940 cpu=0] [0mMMU_HIGH_LAYOUT: cpu verified 0
+[[1;32m  OK  [0m]  ::  [2m[7.947 cpu=0] [0mkmalloc: dynamic heap bytes=4194304
+[[1;32m  OK  [0m]  ::  [2m[7.954 cpu=0] [0mBCM7231 CP0/HIF_INTR1 initialized.
+[[1;32m  OK  [0m]  ::  [2m[7.961 cpu=0] [0mgeneric timer initialized.
+[[1;32m  OK  [0m]  ::  [2m[7.968 cpu=0] [0mKERNEL_STORAGE_CUTOVER: userspace providers own disks PASS
+[[1;32m  OK  [0m]  ::  [2m[7.977 cpu=0] [0mKERNEL_DEVICE_CUTOVER: delegated resources PASS
+[[1;32m  OK  [0m]  ::  [2m[7.985 cpu=0] [0mKERNEL_BOUNDARY: retired kernel services absent PASS
+[[1;32m  OK  [0m]  ::  [2m[8.576 cpu=0] [0mDEVD_BOOTSTRAP: logical devmgr channel attached PASS
+[[1;32m  OK  [0m]  ::  [2m[8.584 cpu=0] [0mBOOT_BUNDLE: VERIFIED
+[[1;32m  OK  [0m]  ::  [2m[8.590 cpu=0] [0mKERNEL_CUTOVER: initd-only PASS
+[[1;32m  OK  [0m]  ::  [2m[8.597 cpu=0] [0mtimer: cpu verified 0
+[[1;32m  OK  [0m]  ::  [2m[8.604 cpu=0] [0msmp: single cpu.
+[[1;32m  OK  [0m]  ::  [2m[8.609 cpu=0] [0msmp: online cpus=1
+[[1;36m INFO [0m]  ::  initd: capability-native service manager starting
+[[1;32m  OK  [0m]  ::  BOOT_BUNDLE_OBJECT: PASS
+[[1;32m  OK  [0m]  ::  DRV_RAM_BLK: ready
+[[1;32m  OK  [0m]  ::  DEVD: logical device manager ready
+[[1;32m  OK  [0m]  ::  COMPATIBILITY_REMOVAL: fixed catalog/no path spawn PASS
+[[1;36m INFO [0m]  ::  initd: start unit=nevfsfs.service
+[[1;36m INFO [0m]  ::  initd: start unit=named.service
+[[1;32m  OK  [0m]  ::  NAMED_READY: PASS
+[[1;32m  OK  [0m]  ::  SILT_WRITABLE_TREE: ready (nevfs native rw)
+[[1;36m INFO [0m]  ::  initd: start unit=ttyd.service
+[[1;36m INFO [0m]  ::  initd: start unit=tcpip.service
+[[1;36m INFO [0m]  ::  tcpipd: started, pid=18
+[[1;32m  OK  [0m]  ::  initd: ready unit=named.service
+[[1;32m  OK  [0m]  ::  tcpipd: headless ready
+[[1;32m  OK  [0m]  ::  initd: ready unit=ttyd.service
+[[1;32m  OK  [0m]  ::  TTYD: EL0 line discipline ready
+[[1;36m INFO [0m]  ::  initd: start unit=vfsd.service
+[[1;32m  OK  [0m]  ::  initd: ready unit=nevfsfs.service
+[[1;32m  OK  [0m]  ::  initd: ready unit=tcpip.service
+[[1;32m  OK  [0m]  ::  PAGER_TEST: PASS
+[[1;32m  OK  [0m]  ::  SILT_VFS: NevFS provider ready
+[[1;36m INFO [0m]  ::  initd: start unit=provision.service
+[[1;32m  OK  [0m]  ::  initd: ready unit=vfsd.service
+[[1;32m  OK  [0m]  ::  PROVISION_VIEW: remote account grant/no bootstrap VFS PASS
+[[1;32m  OK  [0m]  ::  provisiond: complete
+[[1;36m INFO [0m]  ::  initd: start unit=auth.service
+[[1;32m  OK  [0m]  ::  initd: ready unit=provision.service
+[[1;36m INFO [0m]  ::  initd: exit unit=provision.service
+[[1;32m  OK  [0m]  ::  AUTH_ACCOUNT_VIEW: read-only isolation PASS
+[[1;32m  OK  [0m]  ::  authd: ready
+[[1;32m  OK  [0m]  ::  initd: ready unit=auth.service
+[[1;32m  OK  [0m]  ::  initd: reached target sysinit.target
+[[1;36m INFO [0m]  ::  initd: boot target=default.target
+[[1;36m INFO [0m]  ::  initd: start unit=shell.service
+[[1;32m  OK  [0m]  ::  initd: reached target default.target
+[[1;32m  OK  [0m]  ::  INITD_READY: PASS
+[[1;32m  OK  [0m]  ::  SILT_RAM_SERVICES_READY: volatile NevFS and UART session
+[[1;32m  OK  [0m]  ::  AUTH_CAPABILITY: autologin proof confined PASS
+[[1;32m  OK  [0m]  ::  FACTORY_SCOPE: non-root/owned-domain limits PASS
+[[1;32m  OK  [0m]  ::  SESSION_READY: uid-scoped manager/catalog PASS
+[[1;32m  OK  [0m]  ::  PROCESS_CAPABILITY: generation/sequence query PASS
+[[1;32m  OK  [0m]  ::  JOB_CONTROL: group/FIFO/rights/recovery PASS
+[[1;32m  OK  [0m]  ::  UART_SESSION: foreground terminal capability PASS
+[[1;32m  OK  [0m]  ::  LIBSILT_MANAGER: scoped POSIX subset PASS
+[[1;32m  OK  [0m]  ::  FORK_EXEC: inherited/preserved membership PASS
+[[1;32m  OK  [0m]  ::  USER_CATALOG: own-only lookup/no manager authority PASS
+[[1;36m INFO [0m]  ::  initd: exit unit=shell.service
+[[1;36m INFO [0m]  ::  initd: start unit=shell.service
+[[1;32m  OK  [0m]  ::  AUTH_CAPABILITY: autologin proof confined PASS
+[[1;32m  OK  [0m]  ::  MANAGER_RESTART: retained generation/query-only recovery PASS
+[[1;32m  OK  [0m]  ::  TTY_AUTHORITY: rights/type/generation rejection PASS
+[[1;32m  OK  [0m]  ::  SHELL_JOBS: foreground/background terminal control PASS
+[[1;32m  OK  [0m]  ::  SESSION_FILESYSTEM: passwd visible/shadow denied PASS
+nsh: session startup failed; recovery console available
+
+======================
+d8b   db .d8888. db   db
+888o  88 88'  YP 88   88
+88V8o 88 `8bo.   88ooo88
+88 V8o88   `Y8b. 88~~~88
+88  V888 db   8D 88   88
+VP   V8P `8888Y' YP   YP
+
+neva shell (nsh) version 1.0
+
+======================
+1000$ uname -a
+1000$ id
+1000$ whoami
+1000$ ls /bin
+ls: remote enumeration is not available yet
+1000$ meminfo
+1000$ ps
+1000$ echo hello-bcm7231
+Unknown: echo
+1000$ 
