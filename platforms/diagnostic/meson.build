@@ -1,3 +1,52 @@
+if host_machine.cpu_family() == 'mips'
+    diagnostic_ld = meson.current_source_dir() / 'bcm7231-sml482.ld'
+    diagnostic = executable(
+        'neva-diagnostic',
+        files(
+            '../../boot/mips32/diagnostic.S',
+            '../../adapters/arch/mips32/bringup.c',
+            '../../adapters/arch/mips32/cpu.c',
+            '../../adapters/arch/mips32/jtlb.c',
+            '../../adapters/arch/mips32/spinlock.c',
+            '../../adapters/drivers/uart/early_brcm_16550.c',
+            '../../adapters/generic/linear_physical_access.c',
+            '../../core/asid.c',
+            '../../core/boot_pmm.c',
+            '../../core/lib.c',
+            '../../core/pmm.c',
+        ),
+        name_suffix: 'elf',
+        pie: false,
+        include_directories: include_directories('../../ports', '../../core'),
+        c_args: kernel_base_c_args + ['-DNEVA_PLATFORM="' + get_option('platform') + '"'],
+        link_args: ['-nostdlib', '-fuse-ld=lld', '-static', '-Wl,-m,elf32ltsmip',
+                    '-Wl,--hash-style=sysv', '-T' + diagnostic_ld],
+        link_depends: files('bcm7231-sml482.ld'),
+        install: false,
+    )
+    objcopy = find_program('llvm-objcopy')
+    diagnostic_image = custom_target(
+        'neva-image',
+        input: diagnostic,
+        output: 'neva-Image',
+        command: [objcopy, '-O', 'binary', '@INPUT@', '@OUTPUT@'],
+        build_by_default: true,
+    )
+    boot_pmm_test = executable(
+        'boot_pmm_test',
+        files('../../core/boot_pmm.c', '../../tests/host/boot_pmm_test.c'),
+        native: true,
+        c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Werror', '-UNDEBUG'],
+        include_directories: include_directories('../../ports'),
+        install: false,
+    )
+    test('boot-pmm', boot_pmm_test)
+    summary({'Platform': get_option('platform'), 'Arch': 'mips32 (mipsel)',
+             'Boot profile': 'BCM7231 diagnostic', 'Image': meson.current_build_dir() / 'neva-Image'},
+            section: 'Neva target')
+    subdir_done()
+endif
+
 diagnostic_uart = '../../adapters/drivers/uart/early_pl011.c'
 diagnostic_platform_args = ['-DNEVA_DIAG_UART_BASE=0x09000000UL', '-DNEVA_DIAG_GICD_BASE=0x08000000UL',
                            '-DNEVA_DIAG_GICR_BASE=0x080A0000UL']

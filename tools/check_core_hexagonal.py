@@ -34,18 +34,20 @@ ARCH_PATTERNS = [
         re.compile(
             r"\b(?:esr_el1|far_el1|elr_el1|sp_el0|spsr_el1|ttbr0_el1|ttbr1_el1|"
             r"mpidr_el1|tpidr_el1|cntpct_el0|cntfrq_el0|cntvct_el0|"
-            r"sctlr_el1|vbar_el1|daifset|daifclr|id_aa64\w*|aarch64)\b"
+            r"sctlr_el1|vbar_el1|daifset|daifclr|id_aa64\w*|aarch64|"
+            r"mfc0|mtc0|tlbwi|tlbwr|tlbp|eret|kseg0|kseg1)\b"
         ),
         "arch-specific register/symbol",
     ),
     (re.compile(r'#\s*include\s*"(?:.*/)?(?:arm64_fault|fault)\.h"'), "arch-specific header"),
-    (re.compile(r'#\s*include\s*"arch/arm64/.*\.h"'), "arch-specific header"),
+    (re.compile(r'#\s*include\s*"arch/(?:arm64|mips32)/.*\.h"'), "arch-specific header"),
 ]
 
 PLATFORM_PATTERNS = [
     (
         re.compile(
             r"\b(?:virtio\w*|rk3588\w*|pl011\w*|dw_apb\w*|qemu\w*|"
+            r"bcm7231\w*|brcm\w*|"
             r"DtbInfo|dtb_parse\w*|gic_init\w*|gic_acknowledge|"
             r"gic_end_of_interrupt|gic_enable_spi\w*|gic_disable_spi|"
             r"gic_unmask_spi|gic_send_reschedule|GICv3|"

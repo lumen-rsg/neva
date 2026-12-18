@@ -115,7 +115,7 @@ struct NevaObject {
     CapRef*  cap_refs;     // Linked list of capability holders (NULL = none)
 };
 
-_Static_assert(sizeof(NevaObject) == 24,
+_Static_assert(sizeof(NevaObject) == (sizeof(void*) == 8 ? 24 : 16),
                "NevaObject type tag must remain inside existing alignment");
 
 static inline void object_init_typed(NevaObject* obj,

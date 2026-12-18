@@ -1,9 +1,9 @@
 option(
     'platform',
     type: 'combo',
-    choices: ['qemu-virt', 'orangepi-5-ultra'],
+    choices: ['qemu-virt', 'orangepi-5-ultra', 'bcm7231-sml482'],
     value: 'qemu-virt',
-    description: 'Board target (Orange Pi 5 Ultra: RK3588 bring-up)',
+    description: 'Board target (Orange Pi 5 Ultra: RK3588; bcm7231-sml482: MIPS32r1 STB)',
 )
 option(
     'boot_profile',

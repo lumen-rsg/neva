@@ -16,14 +16,52 @@ if not meson.is_cross_build()
 endif
 
 python = find_program('python3')
+source_root = meson.project_source_root()
+build_root = meson.project_build_root()
+target_arch = host_machine.cpu_family()
+boot_profile = get_option('boot_profile')
+
+if target_arch == 'mips'
+    if get_option('platform') != 'bcm7231-sml482'
+        error('MIPS32 target currently requires -Dplatform=bcm7231-sml482')
+    endif
+    if boot_profile == 'auto'
+        boot_profile = 'diagnostic'
+    elif boot_profile != 'diagnostic'
+        error('MIPS32 Milestone 1 supports boot_profile=diagnostic only')
+    endif
+    kernel_base_c_args = [
+        '-march=mips32',
+        '-mabi=32',
+        '-msoft-float',
+        '-mno-abicalls',
+        '-G', '0',
+        '-ffreestanding',
+        '-nostdlib',
+        '-fno-builtin',
+        '-fno-pic',
+        '-fno-pie',
+        '-fno-stack-protector',
+        '-O2',
+        '-Wall',
+        '-Wextra',
+        '-Wpedantic',
+        '-Werror',
+        '-g',
+        '-DNEVA_ARCH_MIPS32',
+        '-ffile-prefix-map=' + source_root + '=.',
+        '-fdebug-prefix-map=' + source_root + '=.',
+        '-fdebug-prefix-map=' + build_root + '=build',
+    ]
+    subdir('platforms/diagnostic')
+    subdir_done()
+endif
+
 cross_cc = find_program('aarch64-none-elf-gcc')
 cross_ld = find_program('aarch64-none-elf-ld')
 cross_ar = find_program('aarch64-none-elf-ar')
 cross_nm = find_program('aarch64-none-elf-nm')
 qemu = find_program('qemu-system-aarch64', required: false)
-
-source_root = meson.project_source_root()
-build_root = meson.project_build_root()
 
 kernel_base_c_args = [
     '-march=armv8-a',
@@ -51,7 +89,6 @@ kernel_link_args = [
     '-T' + source_root / 'linker.ld',
 ]
 
-boot_profile = get_option('boot_profile')
 if boot_profile == 'auto'
     boot_profile = get_option('platform') == 'qemu-virt' ? 'kernel' : 'diagnostic'
 endif

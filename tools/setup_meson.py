@@ -106,14 +106,82 @@ def write_cross_file(build_dir: Path, compiler: Path) -> Path:
     return cross_file
 
 
+def find_mips32_tools() -> dict[str, Path | list[str]]:
+    clang = shutil.which("clang")
+    ld = shutil.which("ld.lld")
+    ar = shutil.which("llvm-ar")
+    strip = shutil.which("llvm-strip")
+    objcopy = shutil.which("llvm-objcopy")
+    if not all([clang, ld, ar, strip, objcopy]):
+        raise FileNotFoundError(
+            "MIPS32 build requires clang, ld.lld, llvm-ar, llvm-strip, and llvm-objcopy."
+        )
+    return {
+        "c": [clang, "--target=mipsel-none-elf"],
+        "asm": [clang, "--target=mipsel-none-elf"],
+        "ar": Path(ar).resolve(),
+        "strip": Path(strip).resolve(),
+        "objcopy": Path(objcopy).resolve(),
+        "ld": Path(ld).resolve(),
+    }
+
+
+def write_mips32_cross_file(build_dir: Path) -> Path:
+    tools = find_mips32_tools()
+    build_dir.mkdir(parents=True, exist_ok=True)
+    cross_file = build_dir / "neva-cross.ini"
+    lines = ["[binaries]"]
+    for name, value in tools.items():
+        if isinstance(value, list):
+            quoted = ", ".join(meson_quote(item) for item in value)
+            lines.append(f"{name} = [{quoted}]")
+        else:
+            lines.append(f"{name} = {meson_quote(value)}")
+    lines.extend([
+        "",
+        "[properties]",
+        "needs_exe_wrapper = true",
+        "",
+        "[host_machine]",
+        "system = 'none'",
+        "cpu_family = 'mips'",
+        "cpu = 'mips32'",
+        "endian = 'little'",
+        "",
+        "[built-in options]",
+        "c_std = 'c2x'",
+        "b_pie = false",
+        "b_staticpic = false",
+        "",
+    ])
+    cross_file.write_text("\n".join(lines), encoding="utf-8")
+    return cross_file
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--arch", choices=["arm64", "mips32"], default="arm64")
     parser.add_argument("build_dir", nargs="?", default="build-meson")
     parser.add_argument("meson_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
 
     source_dir = Path(__file__).resolve().parent.parent
     build_dir = Path(args.build_dir).expanduser().resolve()
+    if args.arch == "mips32":
+        cross_file = write_mips32_cross_file(build_dir)
+        command = [
+            "meson",
+            "setup",
+            str(build_dir),
+            str(source_dir),
+            "--cross-file",
+            str(cross_file),
+        ]
+        if (build_dir / "meson-private" / "coredata.dat").exists():
+            command.append("--reconfigure")
+        command.extend(args.meson_args)
+        return subprocess.call(command, cwd=source_dir)
+
     compiler = find_compiler()
 
     meson_state = build_dir / "meson-private" / "coredata.dat"
