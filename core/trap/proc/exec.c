@@ -150,6 +150,8 @@ static AddressSpace* exec_build_address_space(NevaThread* current,
     if (!setup_ok) {
         if (load_status < 0) {
             LOG_ERROR_U("EXEC: image load failed type=", req->executable->type);
+        } else {
+            LOG_ERROR_U("EXEC: setup failed argc=", (uint64_t)req->argument_count);
         }
         trap_destroy_address_space(new_as);
         return NULL;

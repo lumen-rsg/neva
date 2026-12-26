@@ -45,6 +45,10 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame) {
         trap_sys_thread_exit(frame);
         break;
 
+    case SYS_SET_TLS_BASE:
+        trap_sys_set_tls_base(frame);
+        break;
+
     case SYS_FUTEX: {
         NevaThread* current = scheduler_current_thread();
         uintptr_t uaddr = (uintptr_t)frame->x[0];

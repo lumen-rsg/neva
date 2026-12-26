@@ -55,11 +55,17 @@ TrapSyscallResult trap_handle_user_fault(TrapFrame* frame, uint64_t syndrome) {
     }
 
     uintptr_t fault_address = arch_trap_read_fault_address();
+    uintptr_t fault_pc = 0;
+    uintptr_t fault_fp = 0;
+    uintptr_t fault_lr = 0;
+    arch_trap_frame_unwind_info(frame, &fault_pc, &fault_lr, &fault_fp);
     LOG_ERROR0("Thread fault\n");
     LOG_ERROR_X("  syndrome=", syndrome);
     LOG_ERROR_X("  class=", arch_trap_syndrome_class(syndrome));
     LOG_ERROR_X("  addr=", fault_address);
-    LOG_ERROR_X("  pc=", arch_trap_frame_pc(frame));
+    LOG_ERROR_X("  pc=", fault_pc);
+    LOG_ERROR_X("  lr=", fault_lr);
+    LOG_ERROR_X("  sp=", arch_trap_frame_user_sp(frame));
 
     if (!current || !current->address_space) {
         panic_from_trap("missing-user-fault-owner", frame, syndrome, fault_address);

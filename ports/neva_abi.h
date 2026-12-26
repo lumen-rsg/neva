@@ -110,6 +110,7 @@ typedef enum {
 #define SYS_FUTEX                 77
 #define SYS_EVENT_WAIT_ANY        78
 #define SYS_MREMAP                79
+#define SYS_SET_TLS_BASE          80
 
 #define NEVA_MREMAP_MAYMOVE       (1U << 0)
 #define NEVA_MREMAP_FIXED         (1U << 1)

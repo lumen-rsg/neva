@@ -70,6 +70,11 @@ static inline uint32_t sys_set_tid_address(uintptr_t clear_tid_va) {
         SYS_SET_TID_ADDRESS, (uint64_t)clear_tid_va);
 }
 
+static inline int64_t sys_set_tls_base(uintptr_t tls_base) {
+    return (int64_t)neva_arch_syscall1(
+        SYS_SET_TLS_BASE, (uint64_t)tls_base);
+}
+
 // Sleep for the specified duration in milliseconds.
 static inline void sys_sleep(uint64_t ms) {
     (void)neva_arch_syscall1(SYS_SLEEP, ms);

@@ -1,5 +1,8 @@
 #include "pager_wait.h"
 
+#ifndef NEVA_HOST_TEST
+#include "debug.h"
+#endif
 #include "pager_request.h"
 #include "thread.h"
 
@@ -71,6 +74,9 @@ NevaStatus pager_wait_state_complete(PagerRequestWaiter* waiter,
         thread->stop_resume_state = THREAD_READY;
     }
     if (terminal_status != NEVA_STATUS_OK) {
+#ifndef NEVA_HOST_TEST
+        LOG_ERROR_U("PAGER_WAIT: SIGBUS status=", (uint64_t)(int64_t)terminal_status);
+#endif
         thread->signals.pending |= (1U << SIGBUS);
         thread->signals.synchronous |= (1U << SIGBUS);
     }

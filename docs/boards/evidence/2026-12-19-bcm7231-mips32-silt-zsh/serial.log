@@ -1,0 +1,132 @@
+go
+[1;32m[  OK  ][0m  ::  CASSIOPEIA_HANDOFF
+[1;36m[ MISC ][0m  ::  mode: elf
+[1;36m[ MISC ][0m  ::  entry: 0x0000000080100000
+[[1;36m INFO [0m]  ::  [2m[6.388 cpu=0] [0mbooting neva microkernel...
+[[1;32m  OK  [0m]  ::  [2m[6.395 cpu=0] [0mfree-list allocator ready..
+[[1;32m  OK  [0m]  ::  [2m[6.402 cpu=0] [0mBCM7231B2: Bank 0 RAM size=268435456
+[[1;36m INFO [0m]  ::  [2m[6.409 cpu=0] [0msmp: cpu count=1
+[[1;32m  OK  [0m]  ::  [2m[6.421 cpu=0] [0mPMM: Buddy allocator online.
+[[1;32m  OK  [0m]  ::  [2m[6.427 cpu=0] [0m  Total pages: 65536
+[[1;32m  OK  [0m]  ::  [2m[6.433 cpu=0] [0m  Free pages:  62067
+[[1;32m  OK  [0m]  ::  [2m[6.439 cpu=0] [0mKERNEL_PROBE: RAM banks=1
+[[1;32m  OK  [0m]  ::  [2m[6.446 cpu=0] [0mKERNEL_PROBE: free pages=62067
+[[1;32m  OK  [0m]  ::  [2m[6.459 cpu=0] [0mMMU: MIPS32 JTLB + 2-level KUSEG initialized.
+[[1;32m  OK  [0m]  ::  [2m[6.467 cpu=0] [0mMMU_HIGH_LAYOUT: cpu verified 0
+[[1;32m  OK  [0m]  ::  [2m[6.474 cpu=0] [0mkmalloc: dynamic heap bytes=4194304
+[[1;32m  OK  [0m]  ::  [2m[6.481 cpu=0] [0mBCM7231 CP0/HIF_INTR1 initialized.
+[[1;32m  OK  [0m]  ::  [2m[6.489 cpu=0] [0mgeneric timer initialized.
+[[1;32m  OK  [0m]  ::  [2m[6.495 cpu=0] [0mKERNEL_STORAGE_CUTOVER: userspace providers own disks PASS
+[[1;32m  OK  [0m]  ::  [2m[6.504 cpu=0] [0mKERNEL_DEVICE_CUTOVER: delegated resources PASS
+[[1;32m  OK  [0m]  ::  [2m[6.513 cpu=0] [0mKERNEL_BOUNDARY: retired kernel services absent PASS
+[[1;32m  OK  [0m]  ::  [2m[7.325 cpu=0] [0mDEVD_BOOTSTRAP: logical devmgr channel attached PASS
+[[1;32m  OK  [0m]  ::  [2m[7.334 cpu=0] [0mBOOT_BUNDLE: VERIFIED
+[[1;32m  OK  [0m]  ::  [2m[7.340 cpu=0] [0mKERNEL_CUTOVER: initd-only PASS
+[[1;32m  OK  [0m]  ::  [2m[7.347 cpu=0] [0mtimer: cpu verified 0
+[[1;32m  OK  [0m]  ::  [2m[7.353 cpu=0] [0msmp: single cpu.
+[[1;32m  OK  [0m]  ::  [2m[7.359 cpu=0] [0msmp: online cpus=1
+[[1;36m INFO [0m]  ::  initd: capability-native service manager starting
+[[1;32m  OK  [0m]  ::  BOOT_BUNDLE_OBJECT: PASS
+[[1;32m  OK  [0m]  ::  DRV_RAM_BLK: ready
+[[1;32m  OK  [0m]  ::  DEVD: logical device manager ready
+[[1;32m  OK  [0m]  ::  COMPATIBILITY_REMOVAL: fixed catalog/no path spawn PASS
+[[1;36m INFO [0m]  ::  initd: start unit=nevfsfs.service
+[[1;36m INFO [0m]  ::  initd: start unit=named.service
+[[1;32m  OK  [0m]  ::  NAMED_READY: PASS
+[[1;32m  OK  [0m]  ::  SILT_WRITABLE_TREE: ready (nevfs native rw)
+[[1;36m INFO [0m]  ::  initd: start unit=ttyd.service
+[[1;36m INFO [0m]  ::  initd: start unit=tcpip.service
+[[1;36m INFO [0m]  ::  tcpipd: started, pid=18
+[[1;32m  OK  [0m]  ::  initd: ready unit=named.service
+[[1;32m  OK  [0m]  ::  tcpipd: headless ready
+[[1;32m  OK  [0m]  ::  initd: ready unit=ttyd.service
+[[1;32m  OK  [0m]  ::  TTYD: EL0 line discipline ready
+[[1;36m INFO [0m]  ::  initd: start unit=vfsd.service
+[[1;32m  OK  [0m]  ::  initd: ready unit=nevfsfs.service
+[[1;32m  OK  [0m]  ::  PAGER_TEST: PASS
+[[1;32m  OK  [0m]  ::  initd: ready unit=tcpip.service
+[[1;32m  OK  [0m]  ::  SILT_VFS: NevFS provider ready
+[[1;36m INFO [0m]  ::  initd: start unit=provision.service
+[[1;32m  OK  [0m]  ::  initd: ready unit=vfsd.service
+[[1;32m  OK  [0m]  ::  PROVISION_VIEW: remote account grant/no bootstrap VFS PASS
+[[1;32m  OK  [0m]  ::  provisiond: complete
+[[1;36m INFO [0m]  ::  initd: start unit=auth.service
+[[1;32m  OK  [0m]  ::  initd: ready unit=provision.service
+[[1;36m INFO [0m]  ::  initd: exit unit=provision.service
+[[1;32m  OK  [0m]  ::  AUTH_ACCOUNT_VIEW: read-only isolation PASS
+[[1;32m  OK  [0m]  ::  authd: ready
+[[1;32m  OK  [0m]  ::  initd: ready unit=auth.service
+[[1;32m  OK  [0m]  ::  initd: reached target sysinit.target
+[[1;36m INFO [0m]  ::  initd: boot target=default.target
+[[1;36m INFO [0m]  ::  initd: start unit=shell.service
+[[1;32m  OK  [0m]  ::  initd: reached target default.target
+[[1;32m  OK  [0m]  ::  INITD_READY: PASS
+[[1;32m  OK  [0m]  ::  SILT_RAM_SERVICES_READY: volatile NevFS and UART session
+[[1;32m  OK  [0m]  ::  AUTH_CAPABILITY: autologin proof confined PASS
+[[1;32m  OK  [0m]  ::  FACTORY_SCOPE: non-root/owned-domain limits PASS
+[[1;32m  OK  [0m]  ::  SESSION_READY: uid-scoped manager/catalog PASS
+[[1;32m  OK  [0m]  ::  PROCESS_CAPABILITY: generation/sequence query PASS
+[[1;32m  OK  [0m]  ::  JOB_CONTROL: group/FIFO/rights/recovery PASS
+[[1;32m  OK  [0m]  ::  UART_SESSION: foreground terminal capability PASS
+[[1;32m  OK  [0m]  ::  LIBSILT_MANAGER: scoped POSIX subset PASS
+[[1;32m  OK  [0m]  ::  FORK_EXEC: inherited/preserved membership PASS
+[[1;32m  OK  [0m]  ::  USER_CATALOG: own-only lookup/no manager authority PASS
+[[1;36m INFO [0m]  ::  initd: exit unit=shell.service
+[[1;36m INFO [0m]  ::  initd: start unit=shell.service
+[[1;32m  OK  [0m]  ::  AUTH_CAPABILITY: autologin proof confined PASS
+[[1;32m  OK  [0m]  ::  MANAGER_RESTART: retained generation/query-only recovery PASS
+[[1;32m  OK  [0m]  ::  TTY_AUTHORITY: rights/type/generation rejection PASS
+[[1;32m  OK  [0m]  ::  SHELL_JOBS: foreground/background terminal control PASS
+[[1;32m  OK  [0m]  ::  SESSION_FILESYSTEM: passwd visible/shadow denied PASS
+[[1;32m  OK  [0m]  ::  SILT_SESSION_READY: sh startup complete
+[1m[7m%[27m[1m[0m                                                                                [0m[27m[24m[J[32msession@silt[39m [34m~[39m [36m%[39m [K[?2004heecho "ZSH=$ZSH_VERSION"[?2004l
+ZSH=5.9.2
+[1m[7m%[27m[1m[0m                                                                                [0m[27m[24m[J[32msession@silt[39m [34m~[39m [36m%[39m [K[?2004haa=(one two three); echo "LEN=${#a} SECOND=${a[2]}"[?2004l
+LEN=3 SECOND=two
+[1m[7m%[27m[1m[0m                                                                                [0m[27m[24m[J[32msession@silt[39m [34m~[39m [36m%[39m [K[?2004huuname -a[?2004l
+Silt neva 0.1.0 mips32
+[1m[7m%[27m[1m[0m                                                                                [0m[27m[24m[J[32msession@silt[39m [34m~[39m [36m%[39m [K[?2004hiid[?2004l
+uid=1000(session) gid=1000 euid=1000
+[1m[7m%[27m[1m[0m                                                                                [0m[27m[24m[J[32msession@silt[39m [34m~[39m [36m%[39m [K[?2004hwwhoami[?2004l
+session
+[1m[7m%[27m[1m[0m                                                                                [0m[27m[24m[J[32msession@silt[39m [34m~[39m [36m%[39m [K[?2004hlls /bin[?2004l
+invalid-elf
+dash
+false
+fileutils
+id
+meminfo
+nsh
+ps
+shutdown
+sysinfo
+true
+uname
+vi
+whoami
+zsh
+siltctl
+cp
+halt
+ls
+mkdir
+poweroff
+reboot
+rm
+rmdir
+sh
+sync
+touch
+[1m[7m%[27m[1m[0m                                                                                [0m[27m[24m[J[32msession@silt[39m [34m~[39m [36m%[39m [K[?2004hmmeminfo[?2004l
+Kernel heap: 671744 / 4325376 bytes
+Physical pages: 49689 free / 65536 total
+[1m[7m%[27m[1m[0m                                                                                [0m[27m[24m[J[32msession@silt[39m [34m~[39m [36m%[39m [K[?2004hpps[?2004l
+PID  PPID UID  STATE
+29    11    1000    blocked
+26    0    1000    blocked
+30    0    1000    blocked
+31    26    1000    blocked
+39    31    1000    running
+[1m[7m%[27m[1m[0m                                                                                [0m[27m[24m[J[32msession@silt[39m [34m~[39m [36m%[39m [K[?2004heecho hello-bcm7231-zsh[?2004l
+hello-bcm7231-zsh
+[1m[7m%[27m[1m[0m                                                                                [0m[27m[24m[J[32msession@silt[39m [34m~[39m [36m%[39m [K[?2004h

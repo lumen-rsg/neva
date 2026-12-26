@@ -5,6 +5,7 @@
 #include "signal_runtime.h"
 #include "sys_vm.h"
 #include "timekeeping.h"
+#include "tls_context.h"
 #include "user_access.h"
 
 extern void* kmalloc(size_t size);
@@ -134,4 +135,15 @@ void trap_sys_thread_exit(TrapFrame* frame) {
         scheduler_futex_clear_and_wake(current, current->clear_tid_va);
     }
     scheduler_exit_current_thread(exit_code);
+}
+
+void trap_sys_set_tls_base(TrapFrame* frame) {
+    NevaThread* current = scheduler_current_thread();
+    if (!current) {
+        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_STATE;
+        return;
+    }
+    current->tls_base = frame->x[0];
+    tls_context_restore(current->tls_base);
+    frame->x[0] = (uint64_t)NEVA_STATUS_OK;
 }

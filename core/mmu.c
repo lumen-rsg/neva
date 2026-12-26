@@ -194,7 +194,8 @@ static int user_mapping_matches_area(const AddressSpace* as, uintptr_t vaddr,
     if (area->kind == VM_AREA_SHM) return backing == PTE_BACKING_SHM;
     if (area->kind == VM_AREA_IPC_WINDOW) return backing == PTE_BACKING_IPC;
     if (area->kind == VM_AREA_DEVICE) return backing == PTE_BACKING_DEVICE;
-    if (area->kind == VM_AREA_PAGER || area->kind == VM_AREA_VM_OBJECT) {
+    if (area->kind == VM_AREA_PAGER) return backing == PTE_BACKING_VM_OBJECT;
+    if (area->kind == VM_AREA_VM_OBJECT) {
         if (area->object
             && (((const VmObject*)area->object)->flags
                 & VM_OBJECT_FLAG_DEVICE_APERTURE) != 0) {

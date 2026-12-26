@@ -19,7 +19,7 @@ typedef struct {
     uint16_t shentsize;
     uint16_t shnum;
     uint16_t shstrndx;
-} NevaExecElfHeader;
+} NevaExecElf64Header;
 
 typedef struct {
     uint32_t type;
@@ -30,8 +30,38 @@ typedef struct {
     uint64_t filesz;
     uint64_t memsz;
     uint64_t align;
-} NevaExecProgramHeader;
+} NevaExecProgram64Header;
 
+typedef struct {
+    uint8_t ident[16];
+    uint16_t type;
+    uint16_t machine;
+    uint32_t version;
+    uint32_t entry;
+    uint32_t phoff;
+    uint32_t shoff;
+    uint32_t flags;
+    uint16_t ehsize;
+    uint16_t phentsize;
+    uint16_t phnum;
+    uint16_t shentsize;
+    uint16_t shnum;
+    uint16_t shstrndx;
+} NevaExecElf32Header;
+
+typedef struct {
+    uint32_t type;
+    uint32_t offset;
+    uint32_t vaddr;
+    uint32_t paddr;
+    uint32_t filesz;
+    uint32_t memsz;
+    uint32_t flags;
+    uint32_t align;
+} NevaExecProgram32Header;
+
+#define NEVA_EXEC_ELF_CLASS32 1U
+#define NEVA_EXEC_ELF_CLASS64 2U
 #define NEVA_EXEC_PT_LOAD 1U
 #define NEVA_EXEC_PF_WRITE 2U
 #define NEVA_EXEC_MAX_PROGRAM_HEADERS 64U
@@ -66,26 +96,60 @@ int neva_prepare_exec_vmo(uint32_t executable) {
         VM_MAP_PRIVATE | VM_MAP_DONTFORK, executable, 0);
     if (mapping < (int64_t)USER_MMAP_BASE) return -1;
     const uint8_t* metadata = (const uint8_t*)(uintptr_t)mapping;
-    NevaExecElfHeader header;
-    memcpy(&header, metadata, sizeof(header));
-    NevaExecProgramHeader segments[NEVA_EXEC_MAX_PROGRAM_HEADERS];
-    int valid = header.ident[0] == 0x7FU && header.ident[1] == 'E'
-        && header.ident[2] == 'L' && header.ident[3] == 'F'
-        && header.phentsize == sizeof(NevaExecProgramHeader)
-        && header.phnum > 0 && header.phnum <= NEVA_EXEC_MAX_PROGRAM_HEADERS
-        && header.phoff <= USER_PAGE_SIZE
-        && (uint64_t)header.phnum * sizeof(NevaExecProgramHeader)
-            <= USER_PAGE_SIZE - header.phoff;
-    if (valid) {
-        memcpy(segments, metadata + header.phoff,
-               (size_t)header.phnum * sizeof(NevaExecProgramHeader));
+    NevaExecProgram64Header segments[NEVA_EXEC_MAX_PROGRAM_HEADERS];
+    uint16_t phnum = 0;
+    int valid = metadata[0] == 0x7FU && metadata[1] == 'E'
+        && metadata[2] == 'L' && metadata[3] == 'F';
+    if (valid && metadata[4] == NEVA_EXEC_ELF_CLASS64) {
+        NevaExecElf64Header header;
+        memcpy(&header, metadata, sizeof(header));
+        valid = header.phentsize == sizeof(NevaExecProgram64Header)
+            && header.phnum > 0 && header.phnum <= NEVA_EXEC_MAX_PROGRAM_HEADERS
+            && header.phoff <= USER_PAGE_SIZE
+            && (uint64_t)header.phnum * sizeof(NevaExecProgram64Header)
+                <= USER_PAGE_SIZE - header.phoff;
+        if (valid) {
+            phnum = header.phnum;
+            memcpy(segments, metadata + header.phoff,
+                   (size_t)phnum * sizeof(NevaExecProgram64Header));
+        }
+    } else if (valid && metadata[4] == NEVA_EXEC_ELF_CLASS32) {
+        NevaExecElf32Header header32;
+        memcpy(&header32, metadata, sizeof(header32));
+        valid = header32.phentsize == sizeof(NevaExecProgram32Header)
+            && header32.phnum > 0 && header32.phnum <= NEVA_EXEC_MAX_PROGRAM_HEADERS
+            && header32.phoff <= USER_PAGE_SIZE
+            && (uint64_t)header32.phnum * sizeof(NevaExecProgram32Header)
+                <= USER_PAGE_SIZE - header32.phoff;
+        if (valid) {
+            phnum = header32.phnum;
+            for (uint16_t index = 0; index < phnum; index++) {
+                NevaExecProgram32Header ph32;
+                memcpy(&ph32,
+                       metadata + header32.phoff
+                           + (size_t)index * sizeof(ph32),
+                       sizeof(ph32));
+                segments[index] = (NevaExecProgram64Header){
+                    .type = ph32.type,
+                    .flags = ph32.flags,
+                    .offset = ph32.offset,
+                    .vaddr = ph32.vaddr,
+                    .paddr = ph32.paddr,
+                    .filesz = ph32.filesz,
+                    .memsz = ph32.memsz,
+                    .align = ph32.align,
+                };
+            }
+        }
+    } else {
+        valid = 0;
     }
     NevaStatus unmapped = sys_munmap(
         (void*)(uintptr_t)mapping, USER_PAGE_SIZE);
     if (!valid || unmapped != NEVA_STATUS_OK) return -1;
 
-    for (uint16_t index = 0; index < header.phnum; index++) {
-        const NevaExecProgramHeader* segment = &segments[index];
+    for (uint16_t index = 0; index < phnum; index++) {
+        const NevaExecProgram64Header* segment = &segments[index];
         if (segment->type != NEVA_EXEC_PT_LOAD
             || (segment->flags & NEVA_EXEC_PF_WRITE) == 0
             || segment->filesz == 0) {

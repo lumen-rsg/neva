@@ -35,6 +35,7 @@ void trap_sys_exec(TrapFrame* frame, uint64_t syscall_nr);
 void trap_sys_thread_create(TrapFrame* frame);
 void trap_sys_set_tid_address(TrapFrame* frame);
 void trap_sys_thread_exit(TrapFrame* frame);
+void trap_sys_set_tls_base(TrapFrame* frame);
 
 // IPC
 TrapSyscallResult trap_sys_ipc_call(TrapFrame* frame);
