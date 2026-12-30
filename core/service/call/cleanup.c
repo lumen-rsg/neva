@@ -81,7 +81,7 @@ int service_wake_sync_caller_thread(NevaThread* caller, uint64_t result,
     if (!caller) return 0;
     int woke = 0;
     uint64_t ipc_flags = ipc_rendezvous_lock();
-    if (caller->state == THREAD_BLOCKED
+    if ((caller->state == THREAD_BLOCKED || caller->state == THREAD_STOPPED)
         && caller->wait.reason == BLOCK_REASON_IPC_CALL
         && caller->ipc_state == IPC_CALLING
         && caller->kernel_sp != 0) {
@@ -113,7 +113,7 @@ void service_try_wake_async_waiter(NevaServicePort* port, NevaThread* caller,
     if (!port || !caller) return;
     ServiceCall ready = { 0 };
     uint64_t ipc_flags = ipc_rendezvous_lock();
-    if (caller->state == THREAD_BLOCKED
+    if ((caller->state == THREAD_BLOCKED || caller->state == THREAD_STOPPED)
         && caller->wait.reason == BLOCK_REASON_IPC_ASYNC
         && caller->ipc_state == IPC_ASYNC_WAITING
         && caller->kernel_sp != 0

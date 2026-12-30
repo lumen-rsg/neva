@@ -8,7 +8,9 @@ static NevaThread* ipc_find_sync_sender(uint32_t receiver_id) {
     for (uint32_t i = 0; i < NEVA_MAX_THREADS; i++) {
         NevaThread* t = scheduler_get_thread(i);
         if (!t) continue;
-        if (t->state == THREAD_BLOCKED && t->ipc_state == IPC_CALLING
+        if ((t->state == THREAD_BLOCKED || t->state == THREAD_STOPPED)
+            && t->wait.reason == BLOCK_REASON_IPC_CALL
+            && t->ipc_state == IPC_CALLING
             && t->ipc_peer == receiver_id && t->ipc_msg.caller == NULL) {
             return t;
         }

@@ -86,7 +86,7 @@ TrapSyscallResult trap_sys_ipc_call(TrapFrame* frame) {
     caller->kernel_sp = (uint64_t)frame;
     scheduler_block_thread(caller, BLOCK_REASON_IPC_CALL);
 
-    if (target->state == THREAD_BLOCKED
+    if ((target->state == THREAD_BLOCKED || target->state == THREAD_STOPPED)
         && target->wait.reason == BLOCK_REASON_IPC_RECEIVE
         && target->ipc_state == IPC_RECEIVING
         && target->kernel_sp != 0) {
@@ -235,7 +235,7 @@ void trap_sys_ipc_async_call(TrapFrame* frame) {
     caller->async_count++;
 
     // If target is already RECEIVING, deliver immediately
-    if (target->state == THREAD_BLOCKED
+    if ((target->state == THREAD_BLOCKED || target->state == THREAD_STOPPED)
         && target->wait.reason == BLOCK_REASON_IPC_RECEIVE
         && target->ipc_state == IPC_RECEIVING
         && target->kernel_sp != 0) {

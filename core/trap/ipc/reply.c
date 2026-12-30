@@ -36,7 +36,7 @@ void trap_sys_ipc_reply(TrapFrame* frame) {
     int was_sync = !replier->ipc_recv_async;
 
     if (was_sync) {
-        if (caller->state != THREAD_BLOCKED
+        if ((caller->state != THREAD_BLOCKED && caller->state != THREAD_STOPPED)
             || caller->wait.reason != BLOCK_REASON_IPC_CALL
             || caller->ipc_state != IPC_CALLING
             || caller->ipc_peer != replier->id
@@ -102,7 +102,8 @@ void trap_sys_ipc_reply(TrapFrame* frame) {
 
                 // If caller is blocked in IPC_WAIT for this slot, deliver and
                 // free the async slot immediately so it cannot leak.
-                if (caller->state == THREAD_BLOCKED
+                if ((caller->state == THREAD_BLOCKED
+                     || caller->state == THREAD_STOPPED)
                     && caller->wait.reason == BLOCK_REASON_IPC_ASYNC
                     && caller->ipc_state == IPC_ASYNC_WAITING
                     && caller->kernel_sp != 0) {

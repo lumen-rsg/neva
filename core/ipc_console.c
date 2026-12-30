@@ -153,7 +153,7 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
     scheduler_block_thread(caller, BLOCK_REASON_IPC_CALL);
 
     // 5. Try to deliver immediately if server is waiting for IPC
-    if (server->state == THREAD_BLOCKED
+    if ((server->state == THREAD_BLOCKED || server->state == THREAD_STOPPED)
         && server->wait.reason == BLOCK_REASON_IPC_RECEIVE
         && server->ipc_state == IPC_RECEIVING
         && server->kernel_sp != 0) {
@@ -166,9 +166,9 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
                 caller->ipc_peer = 0;
                 scheduler_cancel_current_block(caller);
                 ipc_buffer_cleanup_thread(caller);
+                ipc_rendezvous_unlock(ipc_irq_state);
                 scheduler_thread_release(server);
                 frame->x[0] = (uint64_t)-1;
-                ipc_rendezvous_unlock(ipc_irq_state);
                 return (uint64_t)frame;
             }
             if (caller->ipc_msg.method == CONSOLE_RPC_PRINT) {

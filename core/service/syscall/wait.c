@@ -63,7 +63,7 @@ int service_syscall_wait(TrapFrame* frame, NevaThread* caller) {
             for (uint32_t j = p; j < port_count; j++) {
                 object_release(&ports[j]->base);
             }
-            return 0;
+            return scheduler_commit_current_block(caller);
         }
         if (found) {
             service_release_call_resources(port, &completed);
