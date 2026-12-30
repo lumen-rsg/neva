@@ -31,6 +31,20 @@ static void sched_account_cpu_locked(uint32_t cpu_id, NevaThread* prev,
     st->last_state_ns = now;
 }
 
+static int sched_drain_stale_retired_locked(CpuLocal* cl,
+                                            const NevaThread* active) {
+    if (!cl || !cl->retired_thread) return -1;
+    NevaThread* old = cl->retired_thread;
+    cl->retired_thread = NULL;
+    if (old == active) return -1;
+    __atomic_store_n(&old->on_cpu, 0U, __ATOMIC_RELEASE);
+    if (old->state == THREAD_READY) {
+        sched_runq_enqueue_locked(old);
+        return sched_pick_idle_cpu_for_thread_locked(old);
+    }
+    return -1;
+}
+
 static void switch_ttbr0(AddressSpace* as) {
     mmu_activate_address_space(as);
 }
@@ -61,6 +75,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     }
 
     NevaThread* previous = cl->current_thread;
+    int stale_wake_cpu = sched_drain_stale_retired_locked(cl, previous);
     sched_account_cpu_locked(cl->cpu_id, previous, previous != NULL);
     PagerRequestWaiter* pager_waiter = NULL;
     int previous_still_runnable = 0;
@@ -100,6 +115,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         switch_ttbr0(NULL);
         spinlock_release(&g_sched_lock);
         ipc_rendezvous_release();
+        sched_wake_idle_cpu_if_needed(stale_wake_cpu);
         tls_context_restore(0);
         sched_finish_pager_wait_cancel(pager_waiter);
         // Keep IRQs masked until scheduler_enter_idle_stack installs the
@@ -132,6 +148,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
 
     spinlock_release(&g_sched_lock);
     ipc_rendezvous_release();
+    sched_wake_idle_cpu_if_needed(stale_wake_cpu);
 
     // Restore incoming FP/SIMD and TLS outside global locks while IRQs stay masked.
     if (incoming != previous) {
@@ -155,6 +172,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         cl->preempt_requested = 0;
     }
     NevaThread* dead = cl->current_thread;
+    int stale_wake_cpu = sched_drain_stale_retired_locked(cl, dead);
     sched_account_cpu_locked(cl->cpu_id, dead, dead != NULL);
     PagerRequestWaiter* pager_waiters[SCHED_PAGER_WAITERS_MAX] = { 0 };
     uint32_t waiter_count = 0;
@@ -237,6 +255,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     }
     spinlock_release(&g_sched_lock);
     ipc_rendezvous_release();
+    sched_wake_idle_cpu_if_needed(stale_wake_cpu);
     if (incoming) {
         fp_context_restore(&incoming->fp_state);
         tls_context_restore(incoming->tls_base);

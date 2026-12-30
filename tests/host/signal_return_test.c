@@ -52,6 +52,10 @@ void scheduler_return_safe_point(void) {
     g_safe_points++;
 }
 
+void scheduler_complete_handoff(void) {
+    g_safe_points++;
+}
+
 [[noreturn]] void scheduler_kill_current(int exit_code) {
     g_fatal_exit_code = exit_code;
     longjmp(g_fatal_return, 1);

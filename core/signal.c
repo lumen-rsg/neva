@@ -158,6 +158,7 @@ uint64_t signal_prepare_user_return(TrapFrame* frame) {
     current = scheduler_current_thread();
     if (current && arch_trap_frame_is_user(frame) && current->state == THREAD_STOPPED) {
         scheduler_signal_state_unlock(flags);
+        scheduler_complete_handoff();
         return scheduler_switch((uint64_t)frame);
     }
     int fatal_signal = signal_prepare_user_frame(
@@ -170,6 +171,7 @@ uint64_t signal_prepare_user_return(TrapFrame* frame) {
         if (current->signals.suspended_mask) {
             (void)scheduler_signal_suspend(current, current->signals.blocked, frame);
         }
+        scheduler_complete_handoff();
         return scheduler_switch((uint64_t)frame);
     }
     if (fatal_signal > 0) {

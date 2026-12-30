@@ -587,8 +587,8 @@ int platform_iommu_init(const DeviceInfo* info) {
         return 0;
     }
     uintptr_t mmio_va = (uintptr_t)mmio_to_kernel(dtb->smmu_base);
-    // 256 linear STEs x 64B = 16 KiB = 4 contiguous pages.
-    uintptr_t strtab_phys = pmm_alloc_pages(4);
+    // 256 linear STEs x 64B = 16 KiB = 4 contiguous pages (buddy order 2).
+    uintptr_t strtab_phys = pmm_alloc_pages(2);
     uint64_t* strtab = strtab_phys ? (uint64_t*)physical_to_kernel(strtab_phys) : NULL;
     Smmuv3BusOps ops = {
         .read32 = smmu_mmio_read32,
@@ -598,7 +598,7 @@ int platform_iommu_init(const DeviceInfo* info) {
     };
     if (smmu_probe_with_ops(&g_smmuv3, dtb->smmu_base, dtb->smmu_size,
                             ops, strtab, strtab_phys) < 0) {
-        if (strtab_phys) pmm_free_pages(strtab_phys, 4);
+        if (strtab_phys) pmm_free_pages(strtab_phys, 2);
         smmu_reset_struct(&g_smmuv3);
         LOG_WARN0("SMMUv3: hardware probe failed; falling back to absent mode\n");
         return 0;

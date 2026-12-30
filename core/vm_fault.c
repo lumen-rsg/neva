@@ -1038,9 +1038,10 @@ static const VmArea* vm_fault_try_grow_stack_locked(
     }
     if (!stack || address >= stack->start) return NULL;
     // Allow stack growth only when SP is already at or below the current
-    // stack floor (within one page) and the faulting address is near/above SP.
+    // stack floor (within one page) and the faulting address is near/above SP
+    // (512B covers AArch64 stp [sp, #-512]! max pre-indexed offset).
     if (user_sp > stack->start + USER_PAGE_SIZE) return NULL;
-    if (address + 256ULL < user_sp) return NULL;
+    if (address + 512ULL < user_sp) return NULL;
 
     uintptr_t min_stack_base = USER_STACK_TOP - USER_STACK_MAX_BYTES;
     if (min_stack_base < USER_MMAP_TOP + USER_PAGE_SIZE) {
