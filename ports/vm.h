@@ -290,7 +290,12 @@ NevaStatus vm_mmap_arena_range(uintptr_t address, size_t length,
 NevaStatus vm_mprotect_range(uintptr_t address, size_t length,
                              uintptr_t* rounded_end);
 
+#define USER_STACK_MAX_BYTES (8U * 1024U * 1024U)
+
 NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec);
+NevaStatus vm_area_grow_stack_down(VmAreaMap* map, uintptr_t target_page,
+                                   uintptr_t min_stack_base,
+                                   const VmArea** grown_area_out);
 NevaStatus vm_area_remove_prepare(VmAreaMap* map, uintptr_t start,
                                   uintptr_t end, VmAreaRemoval* removal);
 NevaStatus vm_area_remove_owned_prepare(VmAreaMap* map, uintptr_t start,

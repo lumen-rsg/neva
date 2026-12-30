@@ -21,7 +21,6 @@
 typedef struct {
     volatile uint32_t lock;
 } PrngLock;
-static inline void prng_lock_init(PrngLock* l) { l->lock = 0; }
 static inline uint64_t prng_lock_acquire(PrngLock* l) {
     (void)l;
     return 0;
@@ -32,7 +31,6 @@ static inline void prng_lock_release(PrngLock* l, uint64_t flags) {
 }
 #else
 typedef SpinLock PrngLock;
-static inline void prng_lock_init(PrngLock* l) { spinlock_init(l); }
 static inline uint64_t prng_lock_acquire(PrngLock* l) {
     return spinlock_acquire_irqsave(l);
 }

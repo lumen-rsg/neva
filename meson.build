@@ -324,6 +324,7 @@ else
         'adapters/drivers/rtc/pl031.c',
         'adapters/drivers/virtio/virtio_rng.c',
         'adapters/arch/arm64/gicv3.c',
+        'adapters/arch/arm64/smmuv3.c',
         'adapters/arch/arm64/generic_timer.c',
         'adapters/arch/arm64/psci.c',
         'adapters/arch/arm64/kernel_address.c',

@@ -4,6 +4,7 @@
 #include "early_console.h"
 #include "hw_rng.h"
 #include "hw_rtc.h"
+#include "iommu.h"
 #include "kernel_address.h"
 #include "kernel_platform.h"
 #include "physical_access.h"
@@ -176,4 +177,13 @@ size_t platform_hw_rng_read(uint8_t* dst, size_t len) {
     (void)dst;
     (void)len;
     return 0;
+}
+
+int platform_iommu_init(const DeviceInfo* info) {
+    (void)info;
+    return 0;
+}
+
+IIommu* iommu_default(void) {
+    return NULL;
 }

@@ -157,6 +157,9 @@ NevaStatus sched_apply_job_signal_locked(NevaThread* thread,
                 restored = THREAD_READY;
             }
             thread->state = restored;
+            if (restored == THREAD_READY) {
+                sched_runq_enqueue_locked(thread);
+            }
             uint64_t sequence = service_process_record_transition(
                 thread, NEVA_PROCESS_RUNNING,
                 NEVA_PROCESS_TRANSITION_CONTINUED);
@@ -184,6 +187,7 @@ NevaStatus sched_apply_job_signal_locked(NevaThread* thread,
         thread->signals.pending &= ~(1U << signal_number);
         thread->stop_resume_state = thread->state == THREAD_RUNNING
             ? THREAD_READY : thread->state;
+        sched_runq_remove_locked(thread);
         thread->state = THREAD_STOPPED;
         uint64_t sequence = service_process_record_transition(
             thread, NEVA_PROCESS_STOPPED,

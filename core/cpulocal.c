@@ -23,6 +23,7 @@ void cpulocal_init(uint32_t cpu_id) {
     cl->timer_initialized = 0;
     cl->timer_verified = 0;
     cl->retired_thread = NULL;
+    cl->syscall_depth = 0U;
 
     cl->mpidr = arch_cpu_read_id();
     arch_cpu_set_local(cl);

@@ -102,6 +102,7 @@ NevaStatus scheduler_futex_wait(NevaThread* thread, uintptr_t uaddr, uint32_t op
     if (!thread || !thread->address_space || !frame || !blocked_out) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
+    if ((op & ~NEVA_FUTEX_FLAGS_MASK) != 0U) return NEVA_STATUS_NOT_SUPPORTED;
 
     AddressSpace* as = thread->address_space;
     uintptr_t paddr = 0;
@@ -168,6 +169,7 @@ static uint32_t futex_wake_key_locked(void* key_space, uintptr_t key_addr,
 int64_t scheduler_futex_wake(NevaThread* thread, uintptr_t uaddr, uint32_t op,
                              uint32_t max_wake) {
     if (!thread || !thread->address_space) return NEVA_STATUS_INVALID_ARGUMENT;
+    if ((op & ~NEVA_FUTEX_FLAGS_MASK) != 0U) return NEVA_STATUS_NOT_SUPPORTED;
     void* key_space = NULL;
     uintptr_t key_addr = 0;
     NevaStatus status = futex_resolve_key(
@@ -186,10 +188,36 @@ int64_t scheduler_futex_wake(NevaThread* thread, uintptr_t uaddr, uint32_t op,
     return (int64_t)woken;
 }
 
+static uint32_t futex_requeue_key_locked(void* key_space, uintptr_t key_addr,
+                                         void* key_space2, uintptr_t key_addr2,
+                                         uint32_t max_requeue) {
+    if (max_requeue == 0
+        || (key_space == key_space2 && key_addr == key_addr2)) {
+        return 0;
+    }
+    FutexBucket* src_bucket = futex_bucket_for(key_space, key_addr);
+    uint32_t requeued = 0;
+    NevaThread* t = src_bucket->head;
+    while (t && requeued < max_requeue) {
+        NevaThread* next = t->wait.queue_next;
+        if (t->state == THREAD_BLOCKED
+            && t->wait.reason == BLOCK_REASON_FUTEX
+            && t->wait.futex_key_space == key_space
+            && t->wait.futex_key_addr == key_addr) {
+            sched_futex_unlink_locked(t);
+            futex_enqueue_locked(t, key_space2, key_addr2);
+            requeued++;
+        }
+        t = next;
+    }
+    return requeued;
+}
+
 int64_t scheduler_futex_requeue(NevaThread* thread, uintptr_t uaddr,
                                 uint32_t op, uint32_t max_wake,
                                 uint32_t max_requeue, uintptr_t uaddr2) {
     if (!thread || !thread->address_space) return NEVA_STATUS_INVALID_ARGUMENT;
+    if ((op & ~NEVA_FUTEX_FLAGS_MASK) != 0U) return NEVA_STATUS_NOT_SUPPORTED;
     void* key_space = NULL;
     uintptr_t key_addr = 0;
     NevaStatus status = futex_resolve_key(
@@ -204,27 +232,57 @@ int64_t scheduler_futex_requeue(NevaThread* thread, uintptr_t uaddr,
 
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     uint32_t woken = futex_wake_key_locked(key_space, key_addr, max_wake);
-    uint32_t requeued = 0;
-    if (max_requeue > 0
-        && (key_space != key_space2 || key_addr != key_addr2)) {
-        FutexBucket* src_bucket = futex_bucket_for(key_space, key_addr);
-        NevaThread* t = src_bucket->head;
-        while (t && requeued < max_requeue) {
-            NevaThread* next = t->wait.queue_next;
-            if (t->state == THREAD_BLOCKED
-                && t->wait.reason == BLOCK_REASON_FUTEX
-                && t->wait.futex_key_space == key_space
-                && t->wait.futex_key_addr == key_addr) {
-                sched_futex_unlink_locked(t);
-                futex_enqueue_locked(t, key_space2, key_addr2);
-                requeued++;
-            }
-            t = next;
-        }
-    }
+    uint32_t requeued = futex_requeue_key_locked(
+        key_space, key_addr, key_space2, key_addr2, max_requeue);
     uint32_t wake_mask = (woken > 0) ? sched_pick_idle_cpus_locked(woken) : 0U;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
+    if (woken > 0) {
+        arch_cpu_send_event();
+        sched_wake_idle_cpus_if_needed(wake_mask);
+    }
+    return (int64_t)(woken + requeued);
+}
+
+int64_t scheduler_futex_cmp_requeue(NevaThread* thread, uintptr_t uaddr,
+                                    uint32_t op, uint32_t max_wake,
+                                    uint32_t max_requeue, uintptr_t uaddr2,
+                                    uint32_t expected) {
+    if (!thread || !thread->address_space) return NEVA_STATUS_INVALID_ARGUMENT;
+    if ((op & ~NEVA_FUTEX_FLAGS_MASK) != 0U) return NEVA_STATUS_NOT_SUPPORTED;
+
+    AddressSpace* as = thread->address_space;
+    uintptr_t paddr1 = 0;
+    NevaStatus status = futex_pin_user_word(as, uaddr, 0, &paddr1);
+    if (status != NEVA_STATUS_OK) return status;
+
+    void* key_space2 = NULL;
+    uintptr_t key_addr2 = 0;
+    status = futex_resolve_key(as, uaddr2, op, &key_space2, &key_addr2);
+    if (status != NEVA_STATUS_OK) {
+        futex_unpin_word(paddr1);
+        return status;
+    }
+
+    void* key_space = ((op & NEVA_FUTEX_PRIVATE) != 0U) ? (void*)as : NULL;
+    uintptr_t key_addr = ((op & NEVA_FUTEX_PRIVATE) != 0U) ? uaddr : paddr1;
+
+    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
+    const uint32_t* kptr = (const uint32_t*)physical_to_kernel(paddr1);
+    uint32_t current_val = __atomic_load_n(kptr, __ATOMIC_ACQUIRE);
+    if (current_val != expected) {
+        spinlock_release(&g_sched_lock);
+        spinlock_irq_restore(flags);
+        futex_unpin_word(paddr1);
+        return NEVA_STATUS_WOULD_BLOCK;
+    }
+    uint32_t woken = futex_wake_key_locked(key_space, key_addr, max_wake);
+    uint32_t requeued = futex_requeue_key_locked(
+        key_space, key_addr, key_space2, key_addr2, max_requeue);
+    uint32_t wake_mask = (woken > 0) ? sched_pick_idle_cpus_locked(woken) : 0U;
+    spinlock_release(&g_sched_lock);
+    spinlock_irq_restore(flags);
+    futex_unpin_word(paddr1);
     if (woken > 0) {
         arch_cpu_send_event();
         sched_wake_idle_cpus_if_needed(wake_mask);

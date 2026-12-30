@@ -76,6 +76,7 @@ static void ipc_notify_peer_death_locked(uint32_t dead_pid) {
 PagerRequestWaiter* sched_stop_thread_locked(NevaThread* thread,
                                              int exit_code) {
     if (!thread || thread->state >= THREAD_ZOMBIE) return NULL;
+    sched_runq_remove_locked(thread);
     ipc_notify_peer_death_locked(thread->id);
     PagerRequestWaiter* pager_waiter = sched_wait_cancel_locked(
         thread, NEVA_STATUS_CANCELLED, 0);
@@ -160,9 +161,12 @@ void scheduler_complete_handoff(void) {
     cpu->retired_thread = NULL;
     int need_reap = (retired && retired->state >= THREAD_ZOMBIE);
     int wake_cpu = -1;
-    if (retired && retired->state == THREAD_READY
-        && !sched_thread_handed_off_locked(retired)) {
-        wake_cpu = sched_pick_idle_cpu_locked();
+    if (retired && retired != cpu->current_thread) {
+        __atomic_store_n(&retired->on_cpu, 0U, __ATOMIC_RELEASE);
+        if (retired->state == THREAD_READY) {
+            sched_runq_enqueue_locked(retired);
+            wake_cpu = sched_pick_idle_cpu_for_thread_locked(retired);
+        }
     }
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
@@ -185,9 +189,12 @@ void sched_reap_deferred(void) {
         if (cpu && cpu->retired_thread) {
             NevaThread* retired = cpu->retired_thread;
             cpu->retired_thread = NULL;
-            if (retired->state == THREAD_READY
-                && !sched_thread_handed_off_locked(retired)) {
-                wake_cpu = sched_pick_idle_cpu_locked();
+            if (retired != cpu->current_thread) {
+                __atomic_store_n(&retired->on_cpu, 0U, __ATOMIC_RELEASE);
+                if (retired->state == THREAD_READY) {
+                    sched_runq_enqueue_locked(retired);
+                    wake_cpu = sched_pick_idle_cpu_for_thread_locked(retired);
+                }
             }
         }
         NevaThread* candidate = NULL;
@@ -357,7 +364,8 @@ int scheduler_resume_thread(uint32_t pid) {
             continue;
         }
         target->state = THREAD_READY;
-        wake_cpu = sched_pick_idle_cpu_locked();
+        sched_runq_enqueue_locked(target);
+        wake_cpu = sched_pick_idle_cpu_for_thread_locked(target);
         result = 0;
         break;
     }

@@ -36,8 +36,29 @@ uint64_t handle_sync_trap(TrapFrame* frame) {
     }
 
     if (arch_trap_is_syscall(syndrome)) {
+        extern volatile int g_scheduler_active;
+        CpuLocal* cpu = cpulocal_get();
+        int unmask_irqs = arch_trap_supports_irq_unmasked_syscall()
+            && arch_trap_frame_is_user(frame)
+            && g_scheduler_active && cpu != NULL;
+        if (unmask_irqs) {
+            cpu->syscall_depth++;
+            arch_irq_enable();
+        }
         TrapSyscallResult res = trap_dispatch_syscall(frame);
+        if (unmask_irqs) {
+            arch_irq_disable();
+            cpu = cpulocal_get();
+            if (cpu && cpu->syscall_depth > 0U) {
+                cpu->syscall_depth--;
+            }
+        }
         if (res.switched) return res.next_sp;
+        if (unmask_irqs && cpu && cpu->preempt_requested
+            && g_scheduler_active && cpu->current_thread) {
+            cpu->preempt_requested = 0;
+            return scheduler_switch((uint64_t)frame);
+        }
     } else {
         TrapSyscallResult res = trap_handle_user_fault(frame, syndrome);
         if (res.switched) return res.next_sp;

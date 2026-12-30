@@ -19,13 +19,13 @@ uint64_t handle_irq(TrapFrame* frame) {
     }
 
     CpuLocal* cl = cpulocal_get();
-    cl->preempt_requested = 0;
 
     if (irq_controller_is_reschedule(intid)) {
         cl->preempt_requested = 1;
         irq_controller_eoi(intid);
         extern volatile int g_scheduler_active;
-        if (g_scheduler_active && cl->current_thread) {
+        if (g_scheduler_active && cl->current_thread && cl->syscall_depth == 0U) {
+            cl->preempt_requested = 0;
             return scheduler_switch((uint64_t)frame);
         }
         return (uint64_t)frame;
@@ -41,7 +41,7 @@ uint64_t handle_irq(TrapFrame* frame) {
     irq_dispatch(intid);
     irq_controller_eoi(intid);
 
-    if (cl->preempt_requested) {
+    if (cl->preempt_requested && cl->syscall_depth == 0U) {
         cl->preempt_requested = 0;
         // Don't switch threads before the scheduler is formally started.
         // During kernel init, virtio-blk enables IRQs, so the timer can

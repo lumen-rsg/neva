@@ -29,8 +29,9 @@ TrapSyscallResult trap_handle_user_fault(TrapFrame* frame, uint64_t syndrome) {
         int pager_blocked = 0;
         NevaStatus pager_status = NEVA_STATUS_NOT_FOUND;
         VmFaultResult fault_result = VM_FAULT_INVALID;
-        vm_fault_handle_user(current, fault_addr, access, &pager_blocked,
-                             &pager_status, &fault_result);
+        vm_fault_handle_user(current, fault_addr,
+                             arch_trap_frame_user_sp(frame), access,
+                             &pager_blocked, &pager_status, &fault_result);
         if (pager_status == NEVA_STATUS_OK) {
             return trap_syscall_switch(pager_blocked
                 ? scheduler_switch((uint64_t)frame)

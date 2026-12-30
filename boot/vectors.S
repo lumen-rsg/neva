@@ -120,6 +120,10 @@ sync_trap_handler:
     mov x0, sp
     bl handle_sync_trap
 
+    // Ensure IRQs are masked before switching kernel stacks, preparing
+    // user return/handoff, restoring EL0 registers, and executing eret.
+    msr daifset, #2
+
     // The C function returns the new Stack Pointer! Context Switch!
     mov sp, x0
 

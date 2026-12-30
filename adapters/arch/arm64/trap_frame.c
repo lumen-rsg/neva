@@ -194,3 +194,7 @@ void arch_panic_capture_current(PanicRecord* record, uintptr_t sp,
     record->fault_pc = lr;
     record->register_count = 3;
 }
+
+int arch_trap_supports_irq_unmasked_syscall(void) {
+    return 1;
+}

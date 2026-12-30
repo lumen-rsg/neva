@@ -47,22 +47,49 @@ load_vectors:
     jal install_vector_stub
     nop
 
-    /* Sync D-cache and I-cache over 0x80000000..0x80000400. */
+    /* Probe L1 D-cache and I-cache line sizes from CP0 Config1 ($16, sel 1)
+     * and sync 0x80000000..0x80000400 using the actual hardware line sizes. */
+    mfc0 $t2, $16, 1                /* Config1 */
+
+    srl $t3, $t2, 10                /* DL = Config1[12:10] */
+    andi $t3, $t3, 7
+    beqz $t3, 2f                    /* DL == 0 -> no D-cache */
+    nop
+    li $t4, 2
+    sllv $t4, $t4, $t3              /* dline = 2 << DL */
     li $t0, 0x80000000
     li $t1, 0x80000400
 1:
     cache 0x15, 0($t0)              /* Hit_Writeback_Inv_D */
-    cache 0x10, 0($t0)              /* Hit_Invalidate_I */
-    addiu $t0, $t0, 64
-    bne $t0, $t1, 1b
+    addu $t0, $t0, $t4
+    sltu $t5, $t0, $t1
+    bnez $t5, 1b
     nop
+2:
+    sync
+
+    srl $t3, $t2, 19                /* IL = Config1[21:19] */
+    andi $t3, $t3, 7
+    beqz $t3, 4f                    /* IL == 0 -> no I-cache */
+    nop
+    li $t4, 2
+    sllv $t4, $t4, $t3              /* iline = 2 << IL */
+    li $t0, 0x80000000
+    li $t1, 0x80000400
+3:
+    cache 0x10, 0($t0)              /* Hit_Invalidate_I */
+    addu $t0, $t0, $t4
+    sltu $t5, $t0, $t1
+    bnez $t5, 3b
+    nop
+4:
     sync
     sll $zero, $zero, 1
     sll $zero, $zero, 1
     sll $zero, $zero, 1
     sll $zero, $zero, 1
 
-    /* Clear Cause.IV (bit 23) and Status.BEV (bit 22). */
+    /* Clear Cause.IV (bit 23), Status.BEV (bit 22), and Status.CU1 (bit 29). */
     mfc0 $t0, $13
     li $t1, ~(1 << 23)
     and $t0, $t0, $t1
@@ -71,7 +98,7 @@ load_vectors:
     sll $zero, $zero, 1
 
     mfc0 $t0, $12
-    li $t1, ~(1 << 22)
+    li $t1, ~((1 << 22) | (1 << 29))
     and $t0, $t0, $t1
     mtc0 $t0, $12
 
@@ -198,6 +225,8 @@ restore_context_and_eret:
 
     lw $t0, 136($k0)
     lw $t1, 140($k0)
+    li $t2, ~(1 << 29)              /* Keep Status.CU1 = 0 (no FPU save yet) */
+    and $t0, $t0, $t2
     ori $t0, $t0, 0x2               /* Keep EXL=1 until eret clears it */
     mtc0 $t0, $12
     mtc0 $t1, $14

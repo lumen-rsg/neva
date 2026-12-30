@@ -210,8 +210,17 @@ typedef struct NevaThread {
     // Scheduler-owned lifecycle metadata. Access only through scheduler APIs
     // or while holding the scheduler lock.
     uint32_t running_cpu;
+    uint32_t last_cpu;
+    uint32_t rq_cpu;
+    uint32_t cpu_affinity_mask;
+    struct NevaThread* rq_prev;
+    struct NevaThread* rq_next;
+    uint64_t rq_enqueued_ns;
     int32_t  sched_index;
     uint16_t lifecycle_refs;
+    uint8_t  on_cpu;
+    uint8_t  rq_queued;
+    uint8_t  rq_prio;
     uint8_t  resources_released;
     uint8_t  reap_requested;
     uint64_t wait_sequence;
@@ -342,6 +351,10 @@ int64_t scheduler_futex_wake(NevaThread* thread, uintptr_t uaddr, uint32_t op,
 int64_t scheduler_futex_requeue(NevaThread* thread, uintptr_t uaddr,
                                 uint32_t op, uint32_t max_wake,
                                 uint32_t max_requeue, uintptr_t uaddr2);
+int64_t scheduler_futex_cmp_requeue(NevaThread* thread, uintptr_t uaddr,
+                                    uint32_t op, uint32_t max_wake,
+                                    uint32_t max_requeue, uintptr_t uaddr2,
+                                    uint32_t expected);
 void scheduler_futex_wake_private(AddressSpace* as, uintptr_t uaddr,
                                   uint32_t max_wake);
 void scheduler_futex_clear_and_wake(NevaThread* thread, uintptr_t uaddr);

@@ -21,6 +21,7 @@ typedef struct CpuLocal {
     volatile uint32_t timer_verified; // At least one local timer IRQ was handled
     uint64_t    mpidr;             // Architectural affinity of this CPU
     NevaThread* retired_thread;    // Stack handoff pending after stop/switch
+    uint32_t    syscall_depth;     // Nonzero while executing an IRQ-unmasked EL0 syscall
 } CpuLocal;
 
 _Static_assert((sizeof(CpuLocal) % 64U) == 0U, "CpuLocal must be cache-line sized");

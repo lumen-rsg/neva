@@ -45,6 +45,10 @@ typedef struct {
     uint64_t  pcie_mmio64_size;
     uint32_t  pcie_intx_spi[4];
     uint8_t   has_pcie;
+    // Optional ARM SMMUv3 IOMMU (arm,smmu-v3)
+    uintptr_t smmu_base;
+    size_t    smmu_size;
+    uint8_t   has_smmu;
 } DtbInfo;
 
 // Parse the Flattened Device Tree at dtb_base.

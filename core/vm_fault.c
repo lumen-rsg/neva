@@ -1019,9 +1019,53 @@ VmFaultResult vm_fault_resolve(AddressSpace* as, uintptr_t address,
         as, address, access, area, irq_state);
 }
 
+static const VmArea* vm_fault_try_grow_stack_locked(
+        AddressSpace* as, uintptr_t address, uintptr_t user_sp,
+        VmAccessType access, VmFaultResult* fail_result_out) {
+    if (!as || access == VM_ACCESS_EXECUTE || user_sp == 0
+        || user_sp > USER_STACK_TOP) {
+        return NULL;
+    }
+    // Locate the grow-down stack VMA and verify this fault is a genuine
+    // stack-pointer extension rather than a wild pointer probe of the guard.
+    const VmArea* stack = NULL;
+    for (const VmArea* a = as->vm.areas.head; a; a = a->next) {
+        if (a->kind == VM_AREA_STACK
+            && (a->attributes & VM_AREA_GROW_DOWN) != 0) {
+            stack = a;
+            break;
+        }
+    }
+    if (!stack || address >= stack->start) return NULL;
+    // Allow stack growth only when SP is already at or below the current
+    // stack floor (within one page) and the faulting address is near/above SP.
+    if (user_sp > stack->start + USER_PAGE_SIZE) return NULL;
+    if (address + 256ULL < user_sp) return NULL;
+
+    uintptr_t min_stack_base = USER_STACK_TOP - USER_STACK_MAX_BYTES;
+    if (min_stack_base < USER_MMAP_TOP + USER_PAGE_SIZE) {
+        min_stack_base = USER_MMAP_TOP + USER_PAGE_SIZE;
+    }
+    uintptr_t target_page = page_floor(address);
+    if (target_page < min_stack_base) {
+        return NULL;
+    }
+
+    const VmArea* grown = NULL;
+    NevaStatus st = vm_area_grow_stack_down(
+        &as->vm.areas, target_page, min_stack_base, &grown);
+    if (st == NEVA_STATUS_OK) {
+        return grown;
+    }
+    if (st == NEVA_STATUS_QUOTA_EXCEEDED || st == NEVA_STATUS_NO_MEMORY) {
+        if (fail_result_out) *fail_result_out = VM_FAULT_NO_MEMORY;
+    }
+    return NULL;
+}
+
 void vm_fault_handle_user(NevaThread* thread, uintptr_t address,
-                          VmAccessType access, int* blocked_out,
-                          NevaStatus* pager_status_out,
+                          uintptr_t user_sp, VmAccessType access,
+                          int* blocked_out, NevaStatus* pager_status_out,
                           VmFaultResult* fault_result_out) {
     *pager_status_out = NEVA_STATUS_NOT_FOUND;
     *fault_result_out = VM_FAULT_INVALID;
@@ -1041,10 +1085,17 @@ void vm_fault_handle_user(NevaThread* thread, uintptr_t address,
 
     uint64_t irq_state = vm_address_lock(&as->vm);
     const VmArea* area = vm_area_find(&as->vm.areas, address);
-    if (!area) {
-        vm_address_unlock(&as->vm, irq_state);
-        vm_address_unpin(&as->vm);
-        return;
+    if (!area || (area->kind == VM_AREA_GUARD
+                  && area->owner_id == VM_OWNER_STACK_GUARD)) {
+        const VmArea* grown = vm_fault_try_grow_stack_locked(
+            as, address, user_sp, access, fault_result_out);
+        if (grown) {
+            area = grown;
+        } else if (!area || area->kind == VM_AREA_GUARD) {
+            vm_address_unlock(&as->vm, irq_state);
+            vm_address_unpin(&as->vm);
+            return;
+        }
     }
     if (area->kind == VM_AREA_VM_OBJECT) {
         NevaStatus pager_status = vm_fault_admit_pager_pinned_locked(

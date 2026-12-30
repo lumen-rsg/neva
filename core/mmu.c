@@ -57,12 +57,21 @@ static inline int is_table(uint64_t pte) {
     return (pte & PTE_VALID) && (pte & PTE_TABLE);
 }
 
+static inline int is_block(uint64_t pte) {
+    return (pte & PTE_VALID) && !(pte & PTE_TABLE);
+}
+
 static inline uintptr_t pte_to_paddr(uint64_t pte) {
     return pte & ((1ULL << 48) - 1) & ~((1ULL << 12) - 1);
 }
 
 static inline uint64_t make_table_entry(uintptr_t paddr) {
     return PTE_VALID | PTE_TABLE | paddr;
+}
+
+static inline uint64_t make_block_entry(uintptr_t paddr, uint64_t flags) {
+    // ARMv8-A spec: L1 (1 GiB) and L2 (2 MiB) block descriptors have bit[1]=0.
+    return (flags & ~PTE_TABLE) | paddr;
 }
 
 static inline uint64_t make_page_entry(uintptr_t paddr, uint64_t flags) {
@@ -707,10 +716,32 @@ void mmu_prune_empty_user_tables(AddressSpace* as, uintptr_t start,
 uintptr_t mmu_get_physical(AddressSpace* as, uintptr_t vaddr) {
     if (!as || !as->pgd) return 0;
 
-    uint64_t* pte = walk_table(as->pgd, vaddr, 0);
-    if (!pte || !(*pte & PTE_VALID)) return 0;
+    uint64_t pte0 = as->pgd[pgd_index(vaddr)];
+    if (!is_table(pte0)) return 0;
 
-    return pte_to_paddr(*pte);
+    uint64_t* pud = physical_to_kernel(pte_to_paddr(pte0));
+    uint64_t pte1 = pud[pud_index(vaddr)];
+    if (is_block(pte1)) {
+        uintptr_t mask = (1ULL << MMU_PUD_SHIFT) - 1ULL;
+        return (pte_to_paddr(pte1) & ~mask)
+            | (vaddr & mask & ~((uintptr_t)MMU_PAGE_SIZE - 1));
+    }
+    if (!is_table(pte1)) return 0;
+
+    uint64_t* pmd = physical_to_kernel(pte_to_paddr(pte1));
+    uint64_t pte2 = pmd[pmd_index(vaddr)];
+    if (is_block(pte2)) {
+        uintptr_t mask = (1ULL << MMU_PMD_SHIFT) - 1ULL;
+        return (pte_to_paddr(pte2) & ~mask)
+            | (vaddr & mask & ~((uintptr_t)MMU_PAGE_SIZE - 1));
+    }
+    if (!is_table(pte2)) return 0;
+
+    uint64_t* pte_table = physical_to_kernel(pte_to_paddr(pte2));
+    uint64_t pte3 = pte_table[pte_index(vaddr)];
+    if (!(pte3 & PTE_VALID)) return 0;
+
+    return pte_to_paddr(pte3);
 }
 
 int mmu_translate_user(AddressSpace* as, uintptr_t vaddr, int write_access,
@@ -1221,6 +1252,81 @@ void mmu_activate_address_space(AddressSpace* as) {
 // Initialization
 // ============================================================================
 
+#define MMU_PUD_SIZE (1ULL << MMU_PUD_SHIFT) // 1 GiB block
+#define MMU_PMD_SIZE (1ULL << MMU_PMD_SHIFT) // 2 MiB block
+
+static int map_kernel_block_1g(AddressSpace* as, uintptr_t vaddr,
+                               uintptr_t paddr, uint64_t flags) {
+    if (!as || !as->pgd || (vaddr & (MMU_PUD_SIZE - 1ULL)) != 0
+        || (paddr & (MMU_PUD_SIZE - 1ULL)) != 0) {
+        return -1;
+    }
+    uint64_t pte0 = as->pgd[pgd_index(vaddr)];
+    uint64_t* pud;
+    if (is_table(pte0)) {
+        pud = physical_to_kernel(pte_to_paddr(pte0));
+    } else if (pte0 == 0) {
+        pud = alloc_table();
+        if (!pud) return -1;
+        as->pgd[pgd_index(vaddr)] = make_table_entry(kernel_to_physical(pud));
+    } else {
+        return -1;
+    }
+    uint64_t* entry = &pud[pud_index(vaddr)];
+    if (*entry & PTE_VALID) return -1;
+    *entry = make_block_entry(paddr, flags);
+    return 0;
+}
+
+static int map_kernel_block_2m(AddressSpace* as, uintptr_t vaddr,
+                               uintptr_t paddr, uint64_t flags) {
+    if (!as || !as->pgd || (vaddr & (MMU_PMD_SIZE - 1ULL)) != 0
+        || (paddr & (MMU_PMD_SIZE - 1ULL)) != 0) {
+        return -1;
+    }
+    uint64_t pte0 = as->pgd[pgd_index(vaddr)];
+    uint64_t* pud;
+    if (is_table(pte0)) {
+        pud = physical_to_kernel(pte_to_paddr(pte0));
+    } else if (pte0 == 0) {
+        pud = alloc_table();
+        if (!pud) return -1;
+        as->pgd[pgd_index(vaddr)] = make_table_entry(kernel_to_physical(pud));
+    } else {
+        return -1;
+    }
+    uint64_t pte1 = pud[pud_index(vaddr)];
+    uint64_t* pmd;
+    if (is_table(pte1)) {
+        pmd = physical_to_kernel(pte_to_paddr(pte1));
+    } else if (pte1 == 0) {
+        pmd = alloc_table();
+        if (!pmd) return -1;
+        pud[pud_index(vaddr)] = make_table_entry(kernel_to_physical(pmd));
+    } else {
+        return -1;
+    }
+    uint64_t* entry = &pmd[pmd_index(vaddr)];
+    if (*entry & PTE_VALID) return -1;
+    *entry = make_block_entry(paddr, flags);
+    return 0;
+}
+
+static int direct_block_is_plain_rw(uintptr_t pa, size_t block_bytes,
+                                    uintptr_t image, uintptr_t physical_end,
+                                    const BootMemoryMap* memory) {
+    if (block_bytes == 0 || pa > UINTPTR_MAX - block_bytes) return 0;
+    uintptr_t block_end = pa + block_bytes;
+    // Keep the kernel image (W^X .text/.rodata + per-CPU boot stack guard
+    // pages) mapped at 4 KiB granularity.
+    if (pa < physical_end && block_end > image) return 0;
+    for (size_t i = 0; i < memory->reserved_count; i++) {
+        BootRamRange r = memory->reserved[i];
+        if (pa < r.base + r.size && block_end > r.base) return 0;
+    }
+    return 1;
+}
+
 static void map_kernel_range(uintptr_t va, uintptr_t pa, size_t bytes, uint64_t flags) {
     extern char __cpu_stack_slots_start[], __end[];
     uintptr_t stack_slots = kernel_image_to_physical(__cpu_stack_slots_start);
@@ -1257,23 +1363,61 @@ void mmu_init_boot_map(const BootMemoryMap* memory) {
     uintptr_t physical_ro_end = kernel_image_to_physical(__rodata_end);
     uintptr_t image = kernel_image_to_physical((void*)KERNEL_IMAGE_BASE);
     int contained = 0;
+    uint64_t direct_1g_blocks = 0;
+    uint64_t direct_2m_blocks = 0;
     for (size_t bank = 0; bank < memory->bank_count; bank++) {
         uintptr_t begin = memory->banks[bank].base;
         uintptr_t limit = begin + memory->banks[bank].size;
         if (image >= begin && physical_end <= limit) contained = 1;
-        for (uintptr_t pa = (begin + 4095) & ~4095UL; pa <= limit && limit - pa >= 4096; pa += 4096) {
+        uintptr_t pa = (begin + 4095) & ~4095UL;
+        while (pa <= limit && limit - pa >= MMU_PAGE_SIZE) {
+            uintptr_t va = KERNEL_DIRECT_BASE + pa;
+            if ((pa & (MMU_PUD_SIZE - 1ULL)) == 0
+                && (va & (MMU_PUD_SIZE - 1ULL)) == 0
+                && limit - pa >= MMU_PUD_SIZE
+                && direct_block_is_plain_rw(pa, MMU_PUD_SIZE, image,
+                                            physical_end, memory)) {
+                if (map_kernel_block_1g(&kernel_mappings, va, pa,
+                                        PTE_KERNEL_RW) < 0) {
+                    panic_now("kernel-mapping-allocation");
+                }
+                direct_1g_blocks++;
+                pa += MMU_PUD_SIZE;
+                continue;
+            }
+            if ((pa & (MMU_PMD_SIZE - 1ULL)) == 0
+                && (va & (MMU_PMD_SIZE - 1ULL)) == 0
+                && limit - pa >= MMU_PMD_SIZE
+                && direct_block_is_plain_rw(pa, MMU_PMD_SIZE, image,
+                                            physical_end, memory)) {
+                if (map_kernel_block_2m(&kernel_mappings, va, pa,
+                                        PTE_KERNEL_RW) < 0) {
+                    panic_now("kernel-mapping-allocation");
+                }
+                direct_2m_blocks++;
+                pa += MMU_PMD_SIZE;
+                continue;
+            }
             int reserved = 0;
             if (pa < image || pa >= physical_end) {
                 for (size_t i = 0; i < memory->reserved_count; i++) {
                     BootRamRange r = memory->reserved[i];
-                    if (pa < r.base + r.size && pa + 4096 > r.base) { reserved = 1; break; }
+                    if (pa < r.base + r.size && pa + MMU_PAGE_SIZE > r.base) {
+                        reserved = 1;
+                        break;
+                    }
                 }
             }
-            if (reserved) continue;
-            uint64_t flags = pa >= image && pa < physical_ro_end ? PTE_KERNEL_RO : PTE_KERNEL_RW;
-            map_kernel_range(KERNEL_DIRECT_BASE + pa, pa, MMU_PAGE_SIZE, flags);
+            if (!reserved) {
+                uint64_t flags = pa >= image && pa < physical_ro_end
+                    ? PTE_KERNEL_RO : PTE_KERNEL_RW;
+                map_kernel_range(va, pa, MMU_PAGE_SIZE, flags);
+            }
+            pa += MMU_PAGE_SIZE;
         }
     }
+    LOG_INFO_U("MMU: direct map 1GiB blocks=", direct_1g_blocks);
+    LOG_INFO_U("MMU: direct map 2MiB blocks=", direct_2m_blocks);
     if (!contained) panic_now("image-outside-ram");
     map_kernel_range(KERNEL_IMAGE_BASE, image, text - KERNEL_IMAGE_BASE, PTE_KERNEL_RO);
     map_kernel_range(text, kernel_image_to_physical(__text_start), text_end - text, PTE_KERNEL_RX);

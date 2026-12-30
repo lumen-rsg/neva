@@ -198,6 +198,72 @@ NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec) {
     return NEVA_STATUS_OK;
 }
 
+NevaStatus vm_area_grow_stack_down(VmAreaMap* map, uintptr_t target_page,
+                                   uintptr_t min_stack_base,
+                                   const VmArea** grown_area_out) {
+    if (grown_area_out) *grown_area_out = NULL;
+    if (!map || (target_page & (USER_PAGE_SIZE - 1)) != 0
+        || (min_stack_base & (USER_PAGE_SIZE - 1)) != 0
+        || min_stack_base < USER_MMAP_TOP + USER_PAGE_SIZE
+        || target_page < min_stack_base
+        || target_page >= USER_STACK_TOP) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+
+    VmArea* prev_before_guard = NULL;
+    VmArea* guard = NULL;
+    VmArea* stack = NULL;
+    VmArea* prev = NULL;
+    for (VmArea* area = map->head; area; prev = area, area = area->next) {
+        if (area->kind == VM_AREA_STACK
+            && (area->attributes & VM_AREA_GROW_DOWN) != 0
+            && target_page < area->start && target_page < area->end) {
+            stack = area;
+            if (prev && prev->kind == VM_AREA_GUARD
+                && prev->owner_id == VM_OWNER_STACK_GUARD
+                && prev->end == area->start) {
+                guard = prev;
+            } else {
+                prev_before_guard = prev;
+            }
+            break;
+        }
+        prev_before_guard = prev;
+    }
+    if (!stack) return NEVA_STATUS_NOT_FOUND;
+
+    uintptr_t new_guard_start = target_page - USER_PAGE_SIZE;
+    if (guard) {
+        // Find the VMA immediately preceding `guard` to verify no overlap.
+        prev_before_guard = NULL;
+        for (VmArea* area = map->head; area && area != guard; area = area->next) {
+            prev_before_guard = area;
+        }
+    }
+    if (prev_before_guard && prev_before_guard->end > new_guard_start) {
+        return NEVA_STATUS_ALREADY_EXISTS;
+    }
+
+    if (map->quota) {
+        VmAreaSpec delta = vm_area_spec_from_area(stack);
+        delta.start = target_page;
+        delta.end = stack->start;
+        NevaStatus quota_status = vm_quota_area_charge(map->quota, &delta);
+        if (quota_status != NEVA_STATUS_OK) {
+            return quota_status;
+        }
+    }
+
+    if (guard) {
+        guard->start = new_guard_start;
+        guard->end = target_page;
+    }
+    stack->start = target_page;
+    vm_area_map_rebuild_index(map);
+    if (grown_area_out) *grown_area_out = stack;
+    return NEVA_STATUS_OK;
+}
+
 static NevaStatus vm_area_remove_prepare_internal(
     VmAreaMap* map, uintptr_t start, uintptr_t end, int allow_reserved,
     VmAreaRemoval* removal) {

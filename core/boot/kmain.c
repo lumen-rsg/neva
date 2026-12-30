@@ -8,6 +8,7 @@
 #include "handle.h"
 #include "hw_rng.h"
 #include "hw_rtc.h"
+#include "iommu.h"
 #include "irq.h"
 #include "irq_controller.h"
 #include "kernel_address.h"
@@ -121,6 +122,7 @@ static void boot_init_memory(const DeviceInfo* info) {
 
 static void boot_init_platform_services(const DeviceInfo* info) {
     if (!NEVA_KERNEL_PROBE) {
+        (void)platform_iommu_init(info);
         device_resource_init_empty();
         if (platform_devices_discover(info) < 0) {
             panic_now("platform-device-reset");

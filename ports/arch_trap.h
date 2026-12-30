@@ -13,6 +13,7 @@ typedef struct ArchUserFaultInfo {
 } ArchUserFaultInfo;
 
 int arch_trap_is_syscall(uint64_t syndrome);
+int arch_trap_supports_irq_unmasked_syscall(void);
 int arch_trap_is_kernel_data_abort(uint64_t syndrome);
 int arch_trap_frame_is_user(const TrapFrame* frame);
 int arch_trap_frame_is_kernel(const TrapFrame* frame);

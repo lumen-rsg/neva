@@ -51,6 +51,7 @@ typedef struct {
     DtbCpuEnableMethod cpu_enable_method;
     int is_gic_v3;
     int is_arch_timer;
+    int is_smmu_v3;
     const uint8_t* reg_data;
     uint32_t reg_length;
     const uint8_t* interrupts;
@@ -338,6 +339,17 @@ static int parse(uintptr_t dtb_base, size_t available, DtbInfo* info, BootMemory
                 timer_interrupts_length = node->interrupts_length;
                 timer_parent = node->interrupt_parent;
             }
+            if (depth == 2 && node->is_smmu_v3 && !node->resource_disabled
+                && !info->has_smmu && root_address_cells == 2 && root_size_cells == 2
+                && node->reg_length >= 16) {
+                uintptr_t base = (uintptr_t)be64(node->reg_data);
+                size_t size = (size_t)be64(node->reg_data + 8);
+                if (base != 0 && size >= 0x20000U) {
+                    info->smmu_base = base;
+                    info->smmu_size = size;
+                    info->has_smmu = 1;
+                }
+            }
             depth--;
             continue;
         }
@@ -382,6 +394,7 @@ static int parse(uintptr_t dtb_base, size_t available, DtbInfo* info, BootMemory
             if (string_equals(property_name, property_name_length, "compatible")) {
                 node->is_gic_v3 = string_list_contains(data, property_length, "arm,gic-v3");
                 node->is_arch_timer = string_list_contains(data, property_length, "arm,armv8-timer");
+                node->is_smmu_v3 = string_list_contains(data, property_length, "arm,smmu-v3");
             } else if (string_equals(property_name, property_name_length, "reg")) {
                 node->reg_data = data;
                 node->reg_length = property_length;

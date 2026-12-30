@@ -329,12 +329,17 @@ int vm_area_spec_valid(const VmAreaSpec* spec) {
             return layout == VM_LAYOUT_IMAGE_HEAP
                 && (spec->attributes & VM_AREA_RESERVED) != 0;
         case VM_AREA_STACK:
-            return layout == VM_LAYOUT_STACK
+            return (layout == VM_LAYOUT_STACK
+                    || (spec->start >= USER_MMAP_TOP + USER_PAGE_SIZE
+                        && spec->end == USER_STACK_TOP))
                 && (spec->attributes & (VM_AREA_GROW_DOWN | VM_AREA_RESERVED))
                     == (VM_AREA_GROW_DOWN | VM_AREA_RESERVED);
         case VM_AREA_GUARD:
             return (layout == VM_LAYOUT_IMAGE_HEAP
-                    || layout == VM_LAYOUT_STACK_GUARD)
+                    || layout == VM_LAYOUT_STACK_GUARD
+                    || (layout == VM_LAYOUT_STACK_GAP
+                        && spec->owner_id == VM_OWNER_STACK_GUARD
+                        && spec->end - spec->start == USER_PAGE_SIZE))
                 && spec->prot == VM_PROT_NONE
                 && spec->max_prot == VM_PROT_NONE
                 && (spec->attributes & VM_AREA_RESERVED) != 0;

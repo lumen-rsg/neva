@@ -24,8 +24,8 @@ NevaStatus vm_fault_admit_pager(struct NevaThread* thread,
                                 VmAccessType access,
                                 int* blocked_out);
 void vm_fault_handle_user(struct NevaThread* thread, uintptr_t address,
-                          VmAccessType access, int* blocked_out,
-                          NevaStatus* pager_status_out,
+                          uintptr_t user_sp, VmAccessType access,
+                          int* blocked_out, NevaStatus* pager_status_out,
                           VmFaultResult* fault_result_out);
 
 // Validates the complete range against authoritative VMAs before resolving

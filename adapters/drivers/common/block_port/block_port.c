@@ -368,6 +368,14 @@ static void process_descriptor(NevaBlockPort* port,
     descriptor->status = NEVA_BLOCK_STATUS_OK;
 }
 
+static inline uint64_t read_u64_relaxed(const uint64_t* ptr) {
+#if defined(UINTPTR_MAX) && UINTPTR_MAX == 0xFFFFFFFFUL
+    return *(const volatile uint64_t*)ptr;
+#else
+    return __atomic_load_n(ptr, __ATOMIC_RELAXED);
+#endif
+}
+
 static NevaStatus kick_client_queue(NevaBlockPort* port,
                                     NevaBlockClientQueue* queue,
                                     const NevaBlockHwInfo* hw_info) {
@@ -382,11 +390,11 @@ static NevaStatus kick_client_queue(NevaBlockPort* port,
         || __atomic_load_n(&ring->queue_depth, __ATOMIC_RELAXED) != depth
         || __atomic_load_n(&ring->flags, __ATOMIC_RELAXED) != 0
         || __atomic_load_n(&ring->reserved0, __ATOMIC_RELAXED) != 0
-        || __atomic_load_n(&ring->reserved[0], __ATOMIC_RELAXED) != 0
-        || __atomic_load_n(&ring->reserved[1], __ATOMIC_RELAXED) != 0
+        || read_u64_relaxed(&ring->reserved[0]) != 0
+        || read_u64_relaxed(&ring->reserved[1]) != 0
         || __atomic_load_n(&ring->queue_generation, __ATOMIC_RELAXED)
                != queue->generation
-        || __atomic_load_n(&ring->volume_id, __ATOMIC_RELAXED)
+        || read_u64_relaxed(&ring->volume_id)
                != queue->volume_id) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }

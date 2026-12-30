@@ -37,14 +37,25 @@ extern NevaThread* g_sched_deadline_tail;
 extern void kfree(void* ptr);
 extern void kfree_thread_owned(NevaThread* owner);
 
+typedef struct {
+    NevaThread* head[THREAD_PRIORITY_COUNT];
+    NevaThread* tail[THREAD_PRIORITY_COUNT];
+    uint32_t    prio_mask;
+    uint32_t    count;
+    uint32_t    high_streak;
+} CpuRunqueue;
+
 // registry.c
 int sched_pick_idle_cpu_locked(void);
+int sched_pick_idle_cpu_for_thread_locked(const NevaThread* thread);
 uint32_t sched_pick_idle_cpus_locked(uint32_t max_cpus);
 void sched_wake_idle_cpu_if_needed(int target_cpu);
 void sched_wake_idle_cpus_if_needed(uint32_t cpu_mask);
+void sched_runq_enqueue_locked(NevaThread* thread);
+void sched_runq_remove_locked(NevaThread* thread);
+NevaThread* sched_dequeue_next_locked(uint32_t cpu_id);
 void sched_make_runnable_locked(NevaThread* thread);
 void sched_mark_blocked_locked(NevaThread* thread);
-int sched_find_next_alive_locked(int start);
 int sched_thread_handed_off_locked(const NevaThread* thread);
 uint32_t sched_thread_owner_cpu_locked(const NevaThread* thread);
 NevaThread* sched_parent_thread_locked(const NevaThread* child);

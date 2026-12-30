@@ -24,14 +24,20 @@
 #define MIPS32_CAUSE_EXC_MASK  0x1FU
 #define MIPS32_STATUS_KSU_MASK 0x18U
 #define MIPS32_STATUS_KSU_USER 0x10U
-#define MIPS32_STATUS_EL0_IRQ  0x00008411U // IM7 | IM2 | KSU=2 | IE=1
-#define MIPS32_STATUS_EL1_IRQ  0x00008401U // IM7 | IM2 | KSU=0 | IE=1
+#define MIPS32_STATUS_CU1      (1U << 29)
+#define MIPS32_STATUS_EL0_IRQ  0x00008411U // IM7 | IM2 | KSU=2 | IE=1 (CU1=0)
+#define MIPS32_STATUS_EL1_IRQ  0x00008401U // IM7 | IM2 | KSU=0 | IE=1 (CU1=0)
 #define MIPS32_INSN_SIZE_BYTES 4U
+
+_Static_assert((MIPS32_STATUS_EL0_IRQ & MIPS32_STATUS_CU1) == 0U
+               && (MIPS32_STATUS_EL1_IRQ & MIPS32_STATUS_CU1) == 0U,
+               "CP1 must remain disabled until FPU context save is implemented");
 
 extern uint64_t handle_sync_trap(TrapFrame* frame);
 extern uint64_t handle_irq(TrapFrame* frame);
 extern int mips32_try_fast_tlb_refill(uintptr_t badvaddr, int is_write,
                                        int is_exec);
+extern void mips32_evict_if_nx_exec_pc(AddressSpace* as, uintptr_t pc);
 extern void mips32_set_saved_trap(int active, uint32_t cause,
                                   uintptr_t badvaddr);
 extern void mips32_dcache_wbinv_all(void);
@@ -50,6 +56,10 @@ uint32_t arch_trap_syndrome_class(uint64_t syndrome) {
 
 int arch_trap_is_syscall(uint64_t syndrome) {
     return arch_trap_syndrome_class(syndrome) == MIPS32_EXC_SYS;
+}
+
+int arch_trap_supports_irq_unmasked_syscall(void) {
+    return 0;
 }
 
 int arch_trap_is_kernel_data_abort(uint64_t syndrome) {
@@ -311,7 +321,14 @@ out:
 
 void mips32_complete_trap_return(TrapFrame* frame) {
     if (!frame || !arch_trap_frame_is_user(frame)) return;
+    // Keep CP1 disabled until FPU context save/restore is implemented.
+    frame->cp0_status &= ~MIPS32_STATUS_CU1;
     g_mips32_kernel_sp_top = (uint32_t)((uintptr_t)frame + sizeof(TrapFrame));
+    NevaThread* current_return = scheduler_current_thread();
+    if (current_return && current_return->address_space) {
+        mips32_evict_if_nx_exec_pc(current_return->address_space,
+                                   (uintptr_t)frame->cp0_epc);
+    }
     int flush_dcache = (frame->syscall_ret_cnt != 0U);
     if (frame->syscall_ret_cnt != 0U) {
         uint32_t cnt = frame->syscall_ret_cnt;

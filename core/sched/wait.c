@@ -139,7 +139,11 @@ PagerRequestWaiter* sched_wait_cancel_locked(NevaThread* thread,
                                              int make_runnable) {
     if (!thread || thread->wait.reason == BLOCK_REASON_NONE) return NULL;
     if (thread->wait.reason == BLOCK_REASON_PAGER) {
-        return pager_wait_state_cancel(thread, make_runnable);
+        PagerRequestWaiter* pw = pager_wait_state_cancel(thread, make_runnable);
+        if (make_runnable && thread->state == THREAD_READY) {
+            sched_runq_enqueue_locked(thread);
+        }
+        return pw;
     }
     sched_deadline_unlink_locked(thread);
     if (thread->wait.reason == BLOCK_REASON_EVENT) {
@@ -177,6 +181,9 @@ NevaStatus scheduler_pager_wait_begin(PagerRequestWaiter* waiter) {
     if (!waiter) return NEVA_STATUS_INVALID_ARGUMENT;
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     NevaStatus status = pager_wait_state_begin(waiter);
+    if (status == NEVA_STATUS_OK && waiter->thread) {
+        sched_runq_remove_locked(waiter->thread);
+    }
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
     return status;
@@ -187,8 +194,12 @@ NevaStatus scheduler_pager_wait_complete(PagerRequestWaiter* waiter,
     if (!waiter) return NEVA_STATUS_INVALID_ARGUMENT;
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     NevaStatus status = pager_wait_state_complete(waiter, terminal_status);
+    if (status == NEVA_STATUS_OK && waiter->thread
+        && waiter->thread->state == THREAD_READY) {
+        sched_runq_enqueue_locked(waiter->thread);
+    }
     int wake_cpu = (status == NEVA_STATUS_OK)
-        ? sched_pick_idle_cpu_locked() : -1;
+        ? sched_pick_idle_cpu_for_thread_locked(waiter->thread) : -1;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
     if (status == NEVA_STATUS_OK) {
@@ -232,6 +243,7 @@ int scheduler_commit_current_block(NevaThread* thread) {
         || thread->state >= THREAD_DYING;
     if (!must_switch && thread->state == THREAD_READY
         && cpulocal_current_thread() == thread) {
+        sched_runq_remove_locked(thread);
         thread->state = THREAD_RUNNING;
         thread->running_cpu = cpulocal_get()->cpu_id;
     }
@@ -266,7 +278,7 @@ void scheduler_unblock(NevaThread* t) {
         pager_waiter = sched_wait_cancel_locked(t, NEVA_STATUS_OK, 1);
         woke = (t->state == THREAD_READY);
     }
-    int wake_cpu = woke ? sched_pick_idle_cpu_locked() : -1;
+    int wake_cpu = woke ? sched_pick_idle_cpu_for_thread_locked(t) : -1;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
     sched_finish_pager_wait_cancel(pager_waiter);

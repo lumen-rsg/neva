@@ -97,7 +97,14 @@ void mips32_trap_dispatch(TrapFrame* frame, uint32_t is_tlb_refill) {
     uint32_t is_user = (frame->cp0_status & 0x18U) != 0U;
 
     if (is_tlb_refill != 0U && (exccode == 2U || exccode == 3U)) {
-        if (mips32_jtlb_refill((uintptr_t)frame->cp0_badvaddr) == 0) {
+        uintptr_t exec_pc = ((frame->cp0_cause & 0x80000000U) != 0U)
+            ? ((uintptr_t)frame->cp0_epc + 4U)
+            : (uintptr_t)frame->cp0_epc;
+        int is_exec = (exccode == 2U)
+            && ((frame->cp0_badvaddr & ~3U) == (exec_pc & ~3U));
+        int is_write = (exccode == 3U);
+        if (mips32_jtlb_refill_checked((uintptr_t)frame->cp0_badvaddr,
+                                       is_write, is_exec) == 0) {
             return;
         }
     }

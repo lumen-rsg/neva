@@ -52,7 +52,15 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame) {
     case SYS_FUTEX: {
         NevaThread* current = scheduler_current_thread();
         uintptr_t uaddr = (uintptr_t)frame->x[0];
+        if (frame->x[1] > UINT32_MAX) {
+            frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+            break;
+        }
         uint32_t op = (uint32_t)frame->x[1];
+        if ((op & ~NEVA_FUTEX_FLAGS_MASK) != 0U) {
+            frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+            break;
+        }
         uint32_t cmd = op & NEVA_FUTEX_CMD_MASK;
         uint32_t val = (uint32_t)frame->x[2];
         if (cmd == NEVA_FUTEX_WAIT) {
@@ -67,6 +75,10 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame) {
             frame->x[0] = (uint64_t)scheduler_futex_requeue(
                 current, uaddr, op, val, (uint32_t)frame->x[3],
                 (uintptr_t)frame->x[4]);
+        } else if (cmd == NEVA_FUTEX_CMP_REQUEUE) {
+            frame->x[0] = (uint64_t)scheduler_futex_cmp_requeue(
+                current, uaddr, op, val, (uint32_t)frame->x[3],
+                (uintptr_t)frame->x[4], (uint32_t)frame->x[5]);
         } else {
             frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
         }

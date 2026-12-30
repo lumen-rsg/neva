@@ -595,3 +595,17 @@ wave2_abi_test = executable(
     install: false,
 )
 test('wave2-abi', wave2_abi_test, suite: 'host')
+
+smmuv3_test = executable(
+    'smmuv3_test',
+    files(
+        'smmuv3_test.c',
+        '../../adapters/arch/arm64/smmuv3.c',
+        '../../core/spinlock.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST', '-UNDEBUG'],
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('smmuv3', smmuv3_test, suite: 'host')

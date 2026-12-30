@@ -49,6 +49,10 @@ uint64_t scheduler_switch(uint64_t current_sp) {
 
     uint64_t ipc_flags = ipc_rendezvous_lock();
     (void)spinlock_acquire_irqsave(&g_sched_lock);
+    if (cl) {
+        cl->syscall_depth = 0U;
+        cl->preempt_requested = 0;
+    }
 
     if (g_sched_thread_count == 0) {
         spinlock_release(&g_sched_lock);
@@ -59,46 +63,38 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     NevaThread* previous = cl->current_thread;
     sched_account_cpu_locked(cl->cpu_id, previous, previous != NULL);
     PagerRequestWaiter* pager_waiter = NULL;
+    int previous_still_runnable = 0;
     // Save the current stack pointer into the suspended thread.
     if (previous) {
         previous->kernel_sp = current_sp;
-        // Protect every outgoing kernel stack, not only dead ones. The old CPU
-        // remains on this stack until the assembly trap epilogue installs the
-        // selected thread's SP.
-        cl->retired_thread = previous;
-        // Only demote to READY if still RUNNING (not killed during this quantum)
+        // Only demote to READY if still RUNNING (not killed/blocked during this quantum)
         if (previous->state == THREAD_RUNNING) {
             previous->state = THREAD_READY;
             previous->running_cpu = THREAD_CPU_NONE;
+            previous_still_runnable = 1;
         } else if (previous->state == THREAD_STOPPED) {
+            sched_runq_remove_locked(previous);
             previous->running_cpu = THREAD_CPU_NONE;
         } else if (previous->state == THREAD_DYING) {
+            sched_runq_remove_locked(previous);
             pager_waiter = sched_stop_thread_locked(previous, previous->exit_code);
         } else {
+            sched_runq_remove_locked(previous);
             previous->running_cpu = THREAD_CPU_NONE;
         }
     }
 
-    // Find the highest-priority alive thread (round-robin)
-    // Start from after current thread if possible, otherwise from 0
-    int start = 0;
-    if (previous) {
-        int32_t idx = previous->sched_index;
-        if (idx >= 0 && idx < g_sched_thread_count
-            && g_sched_threads[idx] == previous) {
-            start = (idx + 1) % g_sched_thread_count;
-        } else {
-            for (int i = 0; i < g_sched_thread_count; i++) {
-                if (g_sched_threads[i] == previous) {
-                    start = (i + 1) % g_sched_thread_count;
-                    break;
-                }
-            }
-        }
+    NevaThread* incoming = sched_dequeue_next_locked(cl->cpu_id);
+    if (!incoming && previous_still_runnable) {
+        // No other runnable thread exists on any CPU: keep previous on this
+        // CPU without bouncing through the idle stack.
+        incoming = previous;
     }
 
-    int next = sched_find_next_alive_locked(start);
-    if (next == -1) {
+    if (!incoming) {
+        if (previous) {
+            cl->retired_thread = previous;
+        }
         uint64_t idle_sp = cl->idle_sp;
         cl->current_thread = NULL;
         switch_ttbr0(NULL);
@@ -111,16 +107,26 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         scheduler_enter_idle_stack(idle_sp);
     }
 
-    NevaThread* incoming = g_sched_threads[next];
+    if (previous && incoming != previous) {
+        // Protect every outgoing kernel stack, not only dead ones. The old CPU
+        // remains on this stack until the assembly trap epilogue installs the
+        // selected thread's SP and crosses scheduler_complete_handoff().
+        cl->retired_thread = previous;
+    }
+
     cl->current_thread = incoming;
     incoming->state = THREAD_RUNNING;
     incoming->running_cpu = cl->cpu_id;
+    incoming->last_cpu = cl->cpu_id;
+    __atomic_store_n(&incoming->on_cpu, 1U, __ATOMIC_RELEASE);
     if (cl->cpu_id < MAX_CPUS && incoming != previous) {
         g_cpu_sched_stats[cl->cpu_id].context_switches++;
     }
 
     // Switch TTBR0 if the new thread has its own address space
-    switch_ttbr0(incoming->address_space);
+    if (incoming != previous) {
+        switch_ttbr0(incoming->address_space);
+    }
     sched_arm_running_timer_locked(cl->cpu_id);
     uint64_t next_sp = incoming->kernel_sp;
 
@@ -144,25 +150,17 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     (void)ipc_rendezvous_lock();
     (void)spinlock_acquire_irqsave(&g_sched_lock);
     CpuLocal* cl = cpulocal_get();
+    if (cl) {
+        cl->syscall_depth = 0U;
+        cl->preempt_requested = 0;
+    }
     NevaThread* dead = cl->current_thread;
     sched_account_cpu_locked(cl->cpu_id, dead, dead != NULL);
     PagerRequestWaiter* pager_waiters[SCHED_PAGER_WAITERS_MAX] = { 0 };
     uint32_t waiter_count = 0;
-    int start = 0;
     if (dead) {
         dead->exit_code = exit_code;
-        int32_t idx = dead->sched_index;
-        if (idx >= 0 && idx < g_sched_thread_count
-            && g_sched_threads[idx] == dead) {
-            start = (idx + 1) % g_sched_thread_count;
-        } else {
-            for (int i = 0; i < g_sched_thread_count; i++) {
-                if (g_sched_threads[i] == dead) {
-                    start = (i + 1) % g_sched_thread_count;
-                    break;
-                }
-            }
-        }
+        sched_runq_remove_locked(dead);
         if (whole_group) {
             NevaThread* leader = thread_process_leader(dead);
             leader->tg_exiting = 1;
@@ -218,15 +216,15 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         cl->retired_thread = dead;
     }
 
-    int next = sched_find_next_alive_locked(start);
-    NevaThread* incoming = NULL;
+    NevaThread* incoming = sched_dequeue_next_locked(cl->cpu_id);
     uint64_t target_sp = 0;
     uint64_t idle_sp = cl->idle_sp;
-    if (next >= 0) {
-        incoming = g_sched_threads[next];
+    if (incoming) {
         cl->current_thread = incoming;
         incoming->state = THREAD_RUNNING;
         incoming->running_cpu = cl->cpu_id;
+        incoming->last_cpu = cl->cpu_id;
+        __atomic_store_n(&incoming->on_cpu, 1U, __ATOMIC_RELEASE);
         if (cl->cpu_id < MAX_CPUS) {
             g_cpu_sched_stats[cl->cpu_id].context_switches++;
         }
@@ -275,30 +273,30 @@ void scheduler_start(void) {
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
 
     if (g_sched_thread_count > 0) {
-        // Start the highest-priority thread (not just index 0)
-        int idx = sched_find_next_alive_locked(0);
-        if (idx == -1) {
+        CpuLocal* cl = cpulocal_get();
+        // Start the highest-priority runnable thread
+        NevaThread* first = sched_dequeue_next_locked(cl->cpu_id);
+        if (!first) {
             spinlock_release(&g_sched_lock);
             spinlock_irq_restore(flags);
             LOG_ERROR0("PANIC: No alive threads to start.\n");
             while (1) arch_cpu_wait_event();
         }
 
-        CpuLocal* cl = cpulocal_get();
-
         // Save the idle stack pointer so scheduler_switch() can return here
         // when all threads are blocked/dead (mirrors scheduler_idle()).
         cl->idle_sp = arch_read_stack_pointer();
 
-        cl->current_thread = g_sched_threads[idx];
-        cl->current_thread->state = THREAD_RUNNING;
-        cl->current_thread->running_cpu = cl->cpu_id;
+        cl->current_thread = first;
+        first->state = THREAD_RUNNING;
+        first->running_cpu = cl->cpu_id;
+        first->last_cpu = cl->cpu_id;
+        __atomic_store_n(&first->on_cpu, 1U, __ATOMIC_RELEASE);
         if (cl->cpu_id < MAX_CPUS) {
             g_cpu_sched_stats[cl->cpu_id].last_state_ns = timekeeping_monotonic_ns();
         }
 
         // Switch TTBR0 if the first thread has its own address space
-        NevaThread* first = cl->current_thread;
         switch_ttbr0(first->address_space);
         sched_arm_running_timer_locked(cl->cpu_id);
         uint64_t target_sp = first->kernel_sp;
@@ -346,16 +344,17 @@ void scheduler_idle(void) {
             g_cpu_sched_stats[cl->cpu_id].last_state_ns = timekeeping_monotonic_ns();
         }
         if (g_sched_thread_count > 0) {
-            int next = sched_find_next_alive_locked(0);
-            if (next != -1) {
+            NevaThread* incoming = sched_dequeue_next_locked(cl->cpu_id);
+            if (incoming) {
                 sched_account_cpu_locked(cl->cpu_id, NULL, 0);
                 if (cl->cpu_id < MAX_CPUS) {
                     g_cpu_sched_stats[cl->cpu_id].context_switches++;
                 }
-                NevaThread* incoming = g_sched_threads[next];
                 cl->current_thread = incoming;
                 incoming->state = THREAD_RUNNING;
                 incoming->running_cpu = cl->cpu_id;
+                incoming->last_cpu = cl->cpu_id;
+                __atomic_store_n(&incoming->on_cpu, 1U, __ATOMIC_RELEASE);
 
                 switch_ttbr0(incoming->address_space);
                 sched_arm_running_timer_locked(cl->cpu_id);

@@ -6,6 +6,19 @@
 #include <stddef.h>
 
 static AddressSpace* g_active_space[MAX_CPUS];
+static uint32_t g_jtlb_wired_count = 0U;
+static uint32_t g_jtlb_dcache_line = 0U;
+static uint32_t g_jtlb_icache_line = 0U;
+
+static void jtlb_probe_cache_lines(void) {
+    if (g_jtlb_dcache_line != 0U) return;
+    uint32_t cfg1 = 0U;
+    __asm__ volatile("mfc0 %0, $16, 1" : "=r"(cfg1));
+    uint32_t dl = (cfg1 >> 10) & 7U;
+    uint32_t il = (cfg1 >> 19) & 7U;
+    g_jtlb_dcache_line = (dl >= 1U && dl <= 6U) ? (2U << dl) : MIPS32_DCACHE_LINE;
+    g_jtlb_icache_line = (il >= 1U && il <= 6U) ? (2U << il) : MIPS32_ICACHE_LINE;
+}
 
 static inline void cp0_ssnop_4(void) {
     __asm__ volatile(
@@ -20,6 +33,12 @@ static inline void cp0_ssnop_4(void) {
 static inline void write_pagemask(uint32_t val) {
     __asm__ volatile("mtc0 %0, $5" :: "r"(val) : "memory");
     cp0_ssnop_4();
+}
+
+static inline uint32_t read_wired(void) {
+    uint32_t val;
+    __asm__ volatile("mfc0 %0, $6" : "=r"(val));
+    return (val < MIPS32_JTLB_ENTRIES) ? val : MIPS32_JTLB_ENTRIES;
 }
 
 static inline void write_wired(uint32_t val) {
@@ -82,6 +101,7 @@ static uint32_t dummy_vpn2_for_index(uint32_t idx) {
 }
 
 void mips32_jtlb_init(void) {
+    g_jtlb_wired_count = 0U;
     write_pagemask(0U);
     write_wired(0U);
     write_entrylo0(0U);
@@ -92,6 +112,10 @@ void mips32_jtlb_init(void) {
         tlb_write_indexed();
     }
     write_entryhi(0U);
+}
+
+uint32_t mips32_jtlb_wired_count(void) {
+    return g_jtlb_wired_count;
 }
 
 void mips32_jtlb_set_active_space(uint32_t cpu, AddressSpace* as) {
@@ -183,7 +207,11 @@ uintptr_t mips32_jtlb_unmap_page(AddressSpace* as, uintptr_t vaddr) {
     return (uintptr_t)(old & PTE_OUTPUT_ADDRESS_MASK);
 }
 
-int mips32_jtlb_refill(uintptr_t badvaddr) {
+static inline int jtlb_pte_allows_exec(uint64_t pte) {
+    return (pte & (PTE_VALID | PTE_RO | PTE_UXN)) == (PTE_VALID | PTE_RO);
+}
+
+int mips32_jtlb_refill_checked(uintptr_t badvaddr, int is_write, int is_exec) {
     if (badvaddr > MMU_USER_VA_TOP) {
         return -1;
     }
@@ -195,17 +223,40 @@ int mips32_jtlb_refill(uintptr_t badvaddr) {
     uintptr_t odd_va = even_va + MMU_PAGE_SIZE;
     uint64_t pte_even = mips32_jtlb_lookup_pte(as, even_va);
     uint64_t pte_odd = mips32_jtlb_lookup_pte(as, odd_va);
-    uint64_t target_pte = (badvaddr & MMU_PAGE_SIZE) ? pte_odd : pte_even;
+    int is_odd = (badvaddr & MMU_PAGE_SIZE) != 0U;
+    uint64_t target_pte = is_odd ? pte_odd : pte_even;
     if ((target_pte & PTE_VALID) == 0ULL) {
         return -1;
+    }
+    // Software W^X validation before populating JTLB on MIPS32r1.
+    if (is_exec && !jtlb_pte_allows_exec(target_pte)) {
+        return -1;
+    }
+    if (is_write && ((target_pte & PTE_RO) != 0ULL
+                     || (target_pte & PTE_UXN) == 0ULL)) {
+        return -1;
+    }
+
+    uint32_t lo0 = 0U;
+    uint32_t lo1 = 0U;
+    if (!is_odd) {
+        lo0 = encode_entrylo(pte_even);
+        int sib_ok = is_exec ? jtlb_pte_allows_exec(pte_odd)
+                             : ((pte_odd & PTE_UXN) == (pte_even & PTE_UXN));
+        if (sib_ok) lo1 = encode_entrylo(pte_odd);
+    } else {
+        lo1 = encode_entrylo(pte_odd);
+        int sib_ok = is_exec ? jtlb_pte_allows_exec(pte_even)
+                             : ((pte_even & PTE_UXN) == (pte_odd & PTE_UXN));
+        if (sib_ok) lo0 = encode_entrylo(pte_even);
     }
 
     uint32_t entryhi = (uint32_t)(even_va & ~0x1FFFU) | ((uint32_t)as->asid & 0xFFU);
     write_pagemask(0U);
     write_entryhi(entryhi);
     int32_t idx = tlb_probe();
-    write_entrylo0(encode_entrylo(pte_even));
-    write_entrylo1(encode_entrylo(pte_odd));
+    write_entrylo0(lo0);
+    write_entrylo1(lo1);
     if (idx >= 0) {
         tlb_write_indexed();
     } else {
@@ -214,7 +265,45 @@ int mips32_jtlb_refill(uintptr_t badvaddr) {
     return 0;
 }
 
+int mips32_jtlb_refill(uintptr_t badvaddr) {
+    return mips32_jtlb_refill_checked(badvaddr, 0, 0);
+}
+
+int mips32_jtlb_map_kseg2_wired(uintptr_t kseg2_va, uintptr_t paddr, uint32_t cca) {
+    if (kseg2_va < 0xC0000000UL || (kseg2_va & 0x1FFFUL) != 0UL
+        || (paddr & 0xFFFUL) != 0UL) {
+        return -1;
+    }
+    uint32_t saved_hi = read_entryhi();
+    uint32_t vpn2 = (uint32_t)(kseg2_va & ~0x1FFFUL);
+    write_pagemask(0U);
+    write_entryhi(vpn2);
+    int32_t idx = tlb_probe();
+    uint32_t lo0 = (((uint32_t)paddr >> 12) << MIPS_TLB_PFN_SHIFT)
+        | cca | MIPS_TLB_VALID | MIPS_TLB_DIRTY | MIPS_TLB_GLOBAL;
+    write_entrylo0(lo0);
+    write_entrylo1(0U);
+    if (idx >= 0) {
+        tlb_write_indexed();
+    } else if (g_jtlb_wired_count < MIPS32_JTLB_MAX_WIRED) {
+        uint32_t slot = g_jtlb_wired_count++;
+        write_index(slot);
+        tlb_write_indexed();
+        write_wired(g_jtlb_wired_count);
+    } else {
+        write_entryhi(saved_hi);
+        return -1;
+    }
+    write_entryhi(saved_hi);
+    return 0;
+}
+
 int mips32_jtlb_map_kseg2_page(uintptr_t kseg2_va, uintptr_t paddr, uint32_t cca) {
+    // Wire persistent KSEG2 mappings into [0, Wired) whenever slots remain so
+    // random refills and address_space_arch_invalidate_all() preserve them.
+    if (mips32_jtlb_map_kseg2_wired(kseg2_va, paddr, cca) == 0) {
+        return 0;
+    }
     if (kseg2_va < 0xC0000000UL || (kseg2_va & 0x1FFFUL) != 0UL
         || (paddr & 0xFFFUL) != 0UL) {
         return -1;
@@ -255,14 +344,20 @@ void mips32_cache_sync_range(uintptr_t kseg0_start, size_t bytes) {
     if (bytes == 0U) {
         return;
     }
-    uintptr_t start = kseg0_start & ~((uintptr_t)(MIPS32_DCACHE_LINE - 1U));
-    uintptr_t end = (kseg0_start + bytes + (MIPS32_DCACHE_LINE - 1U))
-        & ~((uintptr_t)(MIPS32_DCACHE_LINE - 1U));
-    for (uintptr_t addr = start; addr < end; addr += MIPS32_DCACHE_LINE) {
+    jtlb_probe_cache_lines();
+    uint32_t dline = g_jtlb_dcache_line;
+    uint32_t iline = g_jtlb_icache_line;
+    uintptr_t dstart = kseg0_start & ~((uintptr_t)(dline - 1U));
+    uintptr_t dend = (kseg0_start + bytes + (dline - 1U))
+        & ~((uintptr_t)(dline - 1U));
+    for (uintptr_t addr = dstart; addr < dend; addr += dline) {
         __asm__ volatile("cache 0x15, 0(%0)" :: "r"(addr) : "memory");
     }
     __asm__ volatile("sync" ::: "memory");
-    for (uintptr_t addr = start; addr < end; addr += MIPS32_ICACHE_LINE) {
+    uintptr_t istart = kseg0_start & ~((uintptr_t)(iline - 1U));
+    uintptr_t iend = (kseg0_start + bytes + (iline - 1U))
+        & ~((uintptr_t)(iline - 1U));
+    for (uintptr_t addr = istart; addr < iend; addr += iline) {
         __asm__ volatile("cache 0x10, 0(%0)" :: "r"(addr) : "memory");
     }
     cp0_ssnop_4();
@@ -294,7 +389,8 @@ void asid_arch_invalidate(uint16_t tag, uintptr_t address, int whole_space) {
         return;
     }
 
-    for (uint32_t i = 0U; i < MIPS32_JTLB_ENTRIES; i++) {
+    uint32_t wired = read_wired();
+    for (uint32_t i = wired; i < MIPS32_JTLB_ENTRIES; i++) {
         write_index(i);
         tlb_read();
         uint32_t hi = read_entryhi();
@@ -313,7 +409,18 @@ void asid_arch_invalidate(uint16_t tag, uintptr_t address, int whole_space) {
 }
 
 void address_space_arch_invalidate_all(void) {
-    mips32_jtlb_init();
+    uint32_t saved_hi = read_entryhi();
+    uint32_t wired = read_wired();
+    write_pagemask(0U);
+    write_entrylo0(0U);
+    write_entrylo1(0U);
+    // Preserve persistent KSEG2 wired entries in [0, wired).
+    for (uint32_t i = wired; i < MIPS32_JTLB_ENTRIES; i++) {
+        write_entryhi(dummy_vpn2_for_index(i));
+        write_index(i);
+        tlb_write_indexed();
+    }
+    write_entryhi(saved_hi);
 }
 
 void address_space_arch_invalidate_global_page(uintptr_t address) {

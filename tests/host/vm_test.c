@@ -1220,6 +1220,81 @@ static int test_retained_and_area_scaling(void) {
     return failed;
 }
 
+static int test_dynamic_stack_growth(void) {
+    int failed = 0;
+    vm_area_pool_init();
+    VmAddressState state = { 0 };
+    vm_address_state_init(&state);
+
+    VmAreaSpec guard = {
+        .start = USER_STACK_GUARD_BASE,
+        .end = USER_STACK_BASE,
+        .prot = VM_PROT_NONE,
+        .max_prot = VM_PROT_NONE,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
+        .attributes = VM_AREA_RESERVED,
+        .kind = VM_AREA_GUARD,
+        .owner_id = VM_OWNER_STACK_GUARD,
+    };
+    VmAreaSpec stack = {
+        .start = USER_STACK_BASE,
+        .end = USER_STACK_TOP,
+        .prot = VM_PROT_READ | VM_PROT_WRITE,
+        .max_prot = VM_PROT_READ | VM_PROT_WRITE,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
+        .attributes = VM_AREA_GROW_DOWN | VM_AREA_RESERVED,
+        .kind = VM_AREA_STACK,
+        .owner_id = VM_OWNER_STACK,
+    };
+    failed += expect(vm_area_insert(&state.areas, &guard) == NEVA_STATUS_OK
+                     && vm_area_insert(&state.areas, &stack) == NEVA_STATUS_OK,
+                     "insert initial stack and guard");
+
+    uintptr_t min_base = USER_STACK_TOP - USER_STACK_MAX_BYTES;
+    uintptr_t target = USER_STACK_BASE - 4 * USER_PAGE_SIZE;
+    const VmArea* grown = NULL;
+    failed += expect(
+        vm_area_grow_stack_down(&state.areas, target, min_base, &grown)
+            == NEVA_STATUS_OK
+        && grown != NULL && grown->start == target && grown->end == USER_STACK_TOP,
+        "stack grows downward into stack gap");
+    const VmArea* moved_guard = vm_area_find(&state.areas, target - USER_PAGE_SIZE);
+    failed += expect(moved_guard != NULL
+                     && moved_guard->kind == VM_AREA_GUARD
+                     && moved_guard->owner_id == VM_OWNER_STACK_GUARD
+                     && moved_guard->start == target - USER_PAGE_SIZE
+                     && moved_guard->end == target,
+                     "4 KiB guard page slides below grown stack");
+    failed += expect(vm_area_check_invariants(&state.areas) == 0,
+                     "grown stack invariants hold");
+
+    // Verify rejection below min_stack_base (preserves permanent guard below limit)
+    failed += expect(
+        vm_area_grow_stack_down(&state.areas, min_base - USER_PAGE_SIZE,
+                                min_base, &grown)
+            == NEVA_STATUS_INVALID_ARGUMENT,
+        "growth below min stack base rejected");
+
+    // Verify fork clones the grown stack and slid guard cleanly
+    VmAddressState child = { 0 };
+    vm_address_state_init(&child);
+    failed += expect(
+        vm_area_clone_inheritable(&child.areas, &state.areas) == NEVA_STATUS_OK
+        && vm_area_check_invariants(&child.areas) == 0
+        && vm_area_find(&child.areas, target) != NULL
+        && vm_area_find(&child.areas, target - USER_PAGE_SIZE) != NULL,
+        "fork clones grown stack and guard");
+
+    failed += expect(vm_address_begin_destroy(&child) == NEVA_STATUS_OK
+                     && vm_address_finish_destroy(&child) == NEVA_STATUS_OK
+                     && vm_address_begin_destroy(&state) == NEVA_STATUS_OK
+                     && vm_address_finish_destroy(&state) == NEVA_STATUS_OK,
+                     "destroy dynamic stack states");
+    failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
+                     "dynamic stack test returns every node");
+    return failed;
+}
+
 int main(void) {
     int failed = 0;
     failed += test_range_and_layout();
@@ -1239,6 +1314,7 @@ int main(void) {
     failed += test_executable_address_policy();
     failed += test_image_relro_mprotect();
     failed += test_retained_and_area_scaling();
+    failed += test_dynamic_stack_growth();
     if (failed == 0) puts("vm_test: PASS");
     return failed == 0 ? 0 : 1;
 }
