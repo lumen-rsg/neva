@@ -523,16 +523,18 @@ static int fat32_ensure_clusters(Fat32File* f, uint64_t needed_size) {
         if (clusters_needed <= 1) goto done;
     }
 
-    // Walk to end of existing chain
+    // Walk to end of existing chain (bounded to prevent cyclic-chain hangs)
     uint32_t last = f->start_cluster;
     uint32_t count = 1;
-    while (1) {
+    while (count <= f->volume->total_clusters) {
         uint32_t next;
         if (fat_read_entry(f->dev, f->volume, last, &next) < 0) return -1;
         if (next >= CLUSTER_EOC) break;
+        if (next < 2 || next >= f->volume->total_clusters + 2) return -1;
         last = next;
         count++;
     }
+    if (count > f->volume->total_clusters) return -1;
 
     // Extend chain until we have enough clusters
     while (count < clusters_needed) {
@@ -555,6 +557,14 @@ static int fat32_update_dir_entry_size(Fat32File* f) {
     if (fat32_read(f->dev, f->volume, f->dir_entry_sector, buf, 1) < 0) return -1;
 
     Fat32DirEntry* entry = (Fat32DirEntry*)(buf + f->dir_entry_offset);
+    uint16_t cl_hi = (uint16_t)(f->start_cluster >> 16);
+    uint16_t cl_lo = (uint16_t)(f->start_cluster & 0xFFFFU);
+    entry->first_cluster_high = cl_hi;
+    entry->first_cluster_low = cl_lo;
+    buf[f->dir_entry_offset + 20] = (uint8_t)(cl_hi & 0xFFU);
+    buf[f->dir_entry_offset + 21] = (uint8_t)((cl_hi >> 8) & 0xFFU);
+    buf[f->dir_entry_offset + 26] = (uint8_t)(cl_lo & 0xFFU);
+    buf[f->dir_entry_offset + 27] = (uint8_t)((cl_lo >> 8) & 0xFFU);
     uint32_t sz = (uint32_t)f->file_size;
     entry->file_size = sz;
     // Byte 28-31: little-endian file size
@@ -590,7 +600,10 @@ static int fat32_file_read_internal(Fat32File* f, char* buffer, uint32_t size) {
     uint32_t cluster = fat_follow_chain(f->dev, f->volume, f->start_cluster, cluster_idx);
     if (cluster == 0) return 0;
 
-    while (bytes_left > 0 && cluster >= 2 && cluster < CLUSTER_EOC) {
+    uint32_t visited = 0;
+    while (bytes_left > 0 && cluster >= 2 && cluster < CLUSTER_EOC
+           && cluster < f->volume->total_clusters + 2
+           && visited++ < f->volume->total_clusters) {
         uint32_t sector_in_cluster = offset_in_cluster / BLOCK_SIZE;
         uint32_t offset_in_sector  = offset_in_cluster % BLOCK_SIZE;
 
@@ -644,7 +657,10 @@ static int fat32_file_write_internal(Fat32File* f, const char* buffer, uint32_t 
     uint32_t cluster = fat_follow_chain(f->dev, f->volume, f->start_cluster, cluster_idx);
     if (cluster == 0) return -1;
 
-    while (bytes_left > 0 && cluster >= 2 && cluster < CLUSTER_EOC) {
+    uint32_t visited = 0;
+    while (bytes_left > 0 && cluster >= 2 && cluster < CLUSTER_EOC
+           && cluster < f->volume->total_clusters + 2
+           && visited++ < f->volume->total_clusters) {
         uint32_t sector_in_cluster = offset_in_cluster / BLOCK_SIZE;
         uint32_t offset_in_sector  = offset_in_cluster % BLOCK_SIZE;
 
@@ -794,6 +810,7 @@ static uint64_t fat32_volume_rpc_unlocked(NevaObject* self, const NevaMessage* m
 
         DirEntry entry;
         if (resolve_path(vol->dev, vol, path, &entry) < 0) return 0;
+        if (entry.attr & FAT32_ATTR_DIR) return 0;
 
         // Allocate file object
         Fat32File* f = (Fat32File*)kmalloc(sizeof(Fat32File));
@@ -865,7 +882,10 @@ static uint64_t fat32_volume_rpc_unlocked(NevaObject* self, const NevaMessage* m
 
         // Find a free directory entry slot in parent
         uint32_t cluster = parent_cluster;
-        while (cluster >= 2 && cluster < CLUSTER_EOC) {
+        uint32_t dir_visited = 0;
+        while (cluster >= 2 && cluster < CLUSTER_EOC
+               && cluster < vol->total_clusters + 2
+               && dir_visited++ < vol->total_clusters) {
             uint32_t sector = cluster_to_sector(vol, cluster);
             for (uint32_t s = 0; s < vol->sectors_per_cluster; s++) {
                 uint8_t buf[BLOCK_SIZE];

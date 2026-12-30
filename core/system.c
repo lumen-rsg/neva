@@ -232,6 +232,10 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
              i < NEVA_MAX_THREADS && total_count < max_entries; i++) {
             NevaThread* t = scheduler_get_thread(i);
             if (!t) continue;
+            if (!process_may_inspect(caller, t)) {
+                scheduler_thread_release(t);
+                continue;
+            }
             NevaProcInfoExV1* e = &entries[batch_count];
             e->pid = t->id;
             e->tgid = t->tgid;

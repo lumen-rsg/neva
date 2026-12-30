@@ -34,6 +34,7 @@
 #define VIRTIO_PCI_CAP_SHM       8U
 #define VIRTIO_GPU_SHM_HOST_VIS  1U
 #define VIRTIO_PCI_COMMON_STATUS 0x14U
+#define VIRTIO_PCI_COMMON_SIZE   56ULL
 
 #define PCI_ECAM_BUS0_BYTES      0x00100000ULL
 #define PCI_ECAM_FUNC_BYTES      4096ULL
@@ -96,22 +97,28 @@ typedef struct {
 
 static int alloc_bar_range(PciBarAllocator* alloc, uint64_t size, int is_64bit,
                            uint64_t* out_addr) {
+    if (size == 0ULL || (size & (size - 1ULL)) != 0ULL) return -1;
     uint64_t align = size > MMU_PAGE_SIZE ? size : MMU_PAGE_SIZE;
     if (is_64bit && alloc->mmio64_end > alloc->mmio64_cur) {
-        uint64_t addr = align_up_u64(alloc->mmio64_cur, align);
-        if (addr >= alloc->mmio64_cur && addr <= alloc->mmio64_end
-            && size <= alloc->mmio64_end - addr) {
-            alloc->mmio64_cur = addr + size;
+        if (alloc->mmio64_cur <= UINT64_MAX - (align - 1ULL)) {
+            uint64_t addr = align_up_u64(alloc->mmio64_cur, align);
+            if (addr >= alloc->mmio64_cur && addr <= alloc->mmio64_end
+                && size <= alloc->mmio64_end - addr) {
+                alloc->mmio64_cur = addr + size;
+                *out_addr = addr;
+                return 0;
+            }
+        }
+    }
+    if (alloc->mmio32_end > alloc->mmio32_cur
+        && alloc->mmio32_cur <= UINT64_MAX - (align - 1ULL)) {
+        uint64_t addr = align_up_u64(alloc->mmio32_cur, align);
+        if (addr >= alloc->mmio32_cur && addr <= alloc->mmio32_end
+            && size <= alloc->mmio32_end - addr) {
+            alloc->mmio32_cur = addr + size;
             *out_addr = addr;
             return 0;
         }
-    }
-    uint64_t addr = align_up_u64(alloc->mmio32_cur, align);
-    if (addr >= alloc->mmio32_cur && addr <= alloc->mmio32_end
-        && size <= alloc->mmio32_end - addr) {
-        alloc->mmio32_cur = addr + size;
-        *out_addr = addr;
-        return 0;
     }
     return -1;
 }
@@ -125,11 +132,19 @@ int platform_discover_pci_devices(const DtbInfo* hardware) {
         return -1;
     }
 
+    uint64_t mmio32_end =
+        hardware->pcie_mmio32_size <= UINT64_MAX - hardware->pcie_mmio32_base
+            ? hardware->pcie_mmio32_base + hardware->pcie_mmio32_size
+            : hardware->pcie_mmio32_base;
+    uint64_t mmio64_end =
+        hardware->pcie_mmio64_size <= UINT64_MAX - hardware->pcie_mmio64_base
+            ? hardware->pcie_mmio64_base + hardware->pcie_mmio64_size
+            : hardware->pcie_mmio64_base;
     PciBarAllocator alloc = {
         .mmio32_cur = hardware->pcie_mmio32_base,
-        .mmio32_end = hardware->pcie_mmio32_base + hardware->pcie_mmio32_size,
+        .mmio32_end = mmio32_end,
         .mmio64_cur = hardware->pcie_mmio64_base,
-        .mmio64_end = hardware->pcie_mmio64_base + hardware->pcie_mmio64_size,
+        .mmio64_end = mmio64_end,
     };
 
     for (uint32_t slot = 0; slot < PCI_MAX_SLOTS; slot++) {
@@ -262,7 +277,10 @@ int platform_discover_pci_devices(const DtbInfo* hardware) {
             }
 
             if (modern_bar >= 6U || bar_size[modern_bar] == 0ULL
-                || (bar_phys[modern_bar] & (MMU_PAGE_SIZE - 1ULL)) != 0ULL) {
+                || (bar_phys[modern_bar] & (MMU_PAGE_SIZE - 1ULL)) != 0ULL
+                || common_off > bar_size[modern_bar]
+                || bar_size[modern_bar] - common_off < VIRTIO_PCI_COMMON_SIZE
+                || bar_phys[modern_bar] > UINT64_MAX - common_off) {
                 continue;
             }
             uint64_t common_pa = bar_phys[modern_bar] + common_off;

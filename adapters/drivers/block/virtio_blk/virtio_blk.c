@@ -12,6 +12,7 @@
 #define VIRTIO_STATUS_FAILED 128U
 #define VIRTIO_F_VERSION_1 (1ULL << 32)
 #define VIRTIO_BLK_F_FLUSH (1ULL << 9)
+#define VIRTIO_BLK_F_DISCARD (1ULL << 13)
 
 #define VIRTIO_MMIO_MAGIC_VALUE 0x000U
 #define VIRTIO_MMIO_VERSION 0x004U
@@ -52,6 +53,7 @@
 #define VIRTIO_BLK_T_IN 0U
 #define VIRTIO_BLK_T_OUT 1U
 #define VIRTIO_BLK_T_FLUSH 4U
+#define VIRTIO_BLK_T_DISCARD 11U
 #define VIRTIO_BLK_S_OK 0U
 
 typedef struct {
@@ -87,9 +89,17 @@ typedef struct {
 } VirtioBlockRequest;
 
 typedef struct {
+    uint64_t sector;
+    uint32_t num_sectors;
+    uint32_t flags;
+} VirtioBlockDiscardSegment;
+
+typedef struct {
     volatile uint32_t* registers;
     uint8_t* dma;
     uint64_t dma_address;
+    uint32_t dma_handle;
+    uint32_t dma_sync_generation;
     uint64_t sector_count;
     uint16_t available_index;
     uint16_t used_index;
@@ -103,6 +113,7 @@ typedef struct {
     uint64_t counter_freq;
     uint64_t irq_observed_count;
     uint8_t flush_supported;
+    uint8_t discard_supported;
 } VirtioBlkDevice;
 
 static VirtioBlkDevice g_dev;
@@ -269,9 +280,10 @@ static int setup_transport(VirtioBlkDevice* dev) {
         reg_write(dev, VIRTIO_MMIO_STATUS, status | VIRTIO_STATUS_FAILED);
         return fail_stage("virtio-version1-feature");
     }
-    uint64_t accepted = offered & VIRTIO_BLK_F_FLUSH;
+    uint64_t accepted = offered & (VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_DISCARD);
     if (dev->version == 2) accepted |= VIRTIO_F_VERSION_1;
     dev->flush_supported = (accepted & VIRTIO_BLK_F_FLUSH) != 0;
+    dev->discard_supported = (accepted & VIRTIO_BLK_F_DISCARD) != 0;
     reg_write(dev, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 0);
     reg_write(dev, VIRTIO_MMIO_DRIVER_FEATURES, (uint32_t)accepted);
     if (dev->version == 2) {
@@ -429,7 +441,28 @@ static int open_device_resources(VirtioBlkDevice* dev) {
     if (dma <= 0) return fail_stage("dma-map");
     dev->dma = (uint8_t*)(uintptr_t)dma;
     dev->dma_address = buffer_info.device_address;
+    dev->dma_handle = (uint32_t)buffer;
+    dev->dma_sync_generation = buffer_info.sync_generation;
     return setup_transport(dev);
+}
+
+static void blk_dma_sync(VirtioBlkDevice* dev, uint32_t method,
+                         uint64_t offset, uint64_t length) {
+    if (!dev || !dev->dma_handle || length == 0) return;
+    NevaDmaSyncV1 sync = {
+        .magic = NEVA_DMA_SYNC_MAGIC,
+        .version = NEVA_DEVICE_ABI_VERSION,
+        .size = sizeof(sync),
+        .offset = offset,
+        .length = length,
+        .expected_generation = dev->dma_sync_generation,
+    };
+    if ((NevaStatus)(int64_t)sys_rpc(
+            dev->dma_handle, method,
+            (uint64_t)(uintptr_t)&sync, sizeof(sync)) == NEVA_STATUS_OK) {
+        dev->dma_sync_generation++;
+        if (dev->dma_sync_generation == 0) dev->dma_sync_generation = 1;
+    }
 }
 
 static uint64_t virtio_blk_now_ns(const VirtioBlkDevice* dev) {
@@ -471,12 +504,16 @@ static int complete_blk_irq(VirtioBlkDevice* dev, uint64_t sector) {
 
 static int submit_io(VirtioBlkDevice* dev, uint32_t type, uint64_t sector,
                      uint32_t sector_count, void* bytes) {
-    if (type != VIRTIO_BLK_T_FLUSH
+    if (type != VIRTIO_BLK_T_FLUSH && type != VIRTIO_BLK_T_DISCARD
         && (sector_count == 0 || sector_count > VBLK_MAX_SECTORS || !bytes)) {
         return -1;
     }
-    uint32_t byte_len =
-        (type == VIRTIO_BLK_T_FLUSH) ? 0U : (sector_count * 512U);
+    uint32_t byte_len = 0U;
+    if (type == VIRTIO_BLK_T_IN || type == VIRTIO_BLK_T_OUT) {
+        byte_len = sector_count * 512U;
+    } else if (type == VIRTIO_BLK_T_DISCARD) {
+        byte_len = sizeof(VirtioBlockDiscardSegment);
+    }
     VringDescriptor* descriptors = (VringDescriptor*)dev->dma;
     VringAvailable* available = (VringAvailable*)(
         dev->dma + VBLK_QUEUE_SIZE * sizeof(VringDescriptor));
@@ -487,10 +524,17 @@ static int submit_io(VirtioBlkDevice* dev, uint32_t type, uint64_t sector,
     uint8_t* completion = dev->dma + VBLK_STATUS_OFFSET;
     if (type == VIRTIO_BLK_T_OUT) {
         memcpy(data, bytes, byte_len);
+    } else if (type == VIRTIO_BLK_T_DISCARD) {
+        VirtioBlockDiscardSegment seg = {
+            .sector = sector,
+            .num_sectors = sector_count,
+            .flags = 0,
+        };
+        memcpy(data, &seg, sizeof(seg));
     }
     request->type = type;
     request->reserved = 0;
-    request->sector = sector;
+    request->sector = (type == VIRTIO_BLK_T_DISCARD) ? 0ULL : sector;
     *completion = 0xFF;
     descriptors[0] = (VringDescriptor){
         .address = dev->dma_address + VBLK_REQUEST_OFFSET,
@@ -515,6 +559,15 @@ static int submit_io(VirtioBlkDevice* dev, uint32_t type, uint64_t sector,
     dev->available_index++;
     available->index = dev->available_index;
     neva_memory_barrier();
+    // Flush descriptors + avail ring and request/write payload for non-coherent
+    // ARM64 DMA engines before kicking hardware.
+    blk_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE, 0U,
+                 VBLK_QUEUE_SIZE * sizeof(VringDescriptor) + sizeof(VringAvailable));
+    blk_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE, VBLK_REQUEST_OFFSET,
+                 sizeof(*request)
+                     + ((type == VIRTIO_BLK_T_OUT || type == VIRTIO_BLK_T_DISCARD)
+                            ? byte_len : 0U));
+    blk_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE, VBLK_STATUS_OFFSET, 64U);
     reg_write(dev, VIRTIO_MMIO_QUEUE_NOTIFY, 0);
     int irq_consumed = 0;
     uint32_t wait_rounds = 0;
@@ -524,6 +577,11 @@ static int submit_io(VirtioBlkDevice* dev, uint32_t type, uint64_t sector,
             if (used->index != dev->used_index) {
                 goto completed;
             }
+        }
+        blk_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_CPU, VBLK_USED_OFFSET,
+                     sizeof(VringUsed));
+        if (used->index != dev->used_index) {
+            goto completed;
         }
         if (dev->irq_handle) {
             if (wait_rounds >= 64U) break;
@@ -536,6 +594,8 @@ static int submit_io(VirtioBlkDevice* dev, uint32_t type, uint64_t sector,
                                    (int64_t)wait, NULL, 0, sector);
                 return -1;
             }
+            blk_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_CPU, VBLK_USED_OFFSET,
+                         sizeof(VringUsed));
             neva_memory_barrier();
             if (used->index != dev->used_index) {
                 irq_consumed = 1;
@@ -555,21 +615,17 @@ static int submit_io(VirtioBlkDevice* dev, uint32_t type, uint64_t sector,
 completed:
     dev->used_index = used->index;
     if (dev->irq_handle) {
-        if (!irq_consumed) {
-            NevaStatus wait = sys_event_wait(
-                dev->irq_event, 0, EVENT_WAIT_NONBLOCK);
-            if (wait == NEVA_STATUS_WOULD_BLOCK) {
-                uint64_t now_ns = virtio_blk_now_ns(dev);
-                wait = sys_event_wait(
-                    dev->irq_event, now_ns + 5000000000ULL, 0);
-            }
-            if (wait != NEVA_STATUS_OK) {
-                log_blk_err_sector("DRV_VIRTIO_BLK: wait fail=",
-                                   (int64_t)wait, NULL, 0, sector);
-                return -1;
+        if (irq_consumed
+            || sys_event_wait(dev->irq_event, 0, EVENT_WAIT_NONBLOCK)
+                   == NEVA_STATUS_OK) {
+            if (complete_blk_irq(dev, sector) < 0) return -1;
+        } else {
+            uint32_t interrupt = reg_read(
+                dev, VIRTIO_MMIO_INTERRUPT_STATUS);
+            if (interrupt) {
+                reg_write(dev, VIRTIO_MMIO_INTERRUPT_ACK, interrupt);
             }
         }
-        if (complete_blk_irq(dev, sector) < 0) return -1;
     } else {
         uint32_t interrupt = reg_read(
             dev, VIRTIO_MMIO_INTERRUPT_STATUS);
@@ -577,12 +633,15 @@ completed:
             reg_write(dev, VIRTIO_MMIO_INTERRUPT_ACK, interrupt);
         }
     }
+    blk_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_CPU, VBLK_STATUS_OFFSET, 64U);
     if (*completion != VIRTIO_BLK_S_OK) {
         log_blk_err_sector("DRV_VIRTIO_BLK: status fail=",
                            (int64_t)*completion, NULL, 0, sector);
         return -1;
     }
     if (type == VIRTIO_BLK_T_IN) {
+        blk_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_CPU, VBLK_DATA_OFFSET,
+                     byte_len);
         memcpy(bytes, data, byte_len);
     }
     return 0;
@@ -598,6 +657,10 @@ static int virtio_blk_query_info(void* ctx, NevaBlockHwInfo* out) {
     if (dev->flush_supported) {
         vol_flags |= NEVA_BLOCK_VOLUME_FLAG_FLUSH;
         caps |= NEVA_BLOCK_CAP_FLUSH;
+    }
+    if (dev->discard_supported) {
+        vol_flags |= NEVA_BLOCK_VOLUME_FLAG_DISCARD;
+        caps |= NEVA_BLOCK_CAP_DISCARD;
     }
     *out = (NevaBlockHwInfo){
         .volume_id = 1ULL,
@@ -649,6 +712,19 @@ static int virtio_blk_flush(void* ctx) {
     return submit_io(dev, VIRTIO_BLK_T_FLUSH, 0, 0, NULL);
 }
 
+static int virtio_blk_discard(void* ctx, uint64_t start_sector,
+                              uint64_t sector_count) {
+    VirtioBlkDevice* dev = (VirtioBlkDevice*)ctx;
+    if (!dev || !dev->discard_supported || sector_count == 0
+        || sector_count > UINT32_MAX
+        || start_sector >= dev->sector_count
+        || sector_count > dev->sector_count - start_sector) {
+        return -1;
+    }
+    return submit_io(dev, VIRTIO_BLK_T_DISCARD, start_sector,
+                     (uint32_t)sector_count, NULL);
+}
+
 static const NevaBlockHwOps g_virtio_blk_ops = {
     .query_info = virtio_blk_query_info,
     .read_sector = virtio_blk_read_sector,
@@ -656,6 +732,7 @@ static const NevaBlockHwOps g_virtio_blk_ops = {
     .flush = virtio_blk_flush,
     .read_sectors = virtio_blk_read_sectors,
     .write_sectors = virtio_blk_write_sectors,
+    .discard = virtio_blk_discard,
 };
 
 void main(void) {

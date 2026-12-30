@@ -337,29 +337,35 @@ static int ext4_read_inode(IBlockDevice* dev, const Ext4Volume* vol,
     if (group >= vol->num_block_groups) return -1;
 
     uint32_t inode_table_block = vol->bgdt[group].bg_inode_table_lo;
-    uint32_t byte_offset = index * vol->inode_size;
-    uint32_t block_offset = byte_offset / vol->block_size;
-    uint32_t offset_in_block = byte_offset % vol->block_size;
+    uint64_t byte_offset = (uint64_t)index * vol->inode_size;
+    uint64_t block_offset = byte_offset / vol->block_size;
+    uint32_t offset_in_block = (uint32_t)(byte_offset % vol->block_size);
 
     if ((uint64_t)inode_table_block + block_offset >= vol->total_blocks) return -1;
     uint8_t* block_buf = (uint8_t*)kmalloc(vol->block_size);
     if (!block_buf) return -1;
-    if (ext4_read_block(dev, vol, inode_table_block + block_offset, block_buf) < 0) {
+    if (ext4_read_block(dev, vol, (uint32_t)((uint64_t)inode_table_block + block_offset), block_buf) < 0) {
         kfree(block_buf);
         return -1;
     }
 
-    // Copy inode data (may span two blocks)
-    uint32_t copy_size = vol->inode_size;
+    // Zero caller's Ext4Inode buffer and copy at most sizeof(Ext4Inode) bytes
+    // (while still honoring vol->inode_size for on-disk stride calculations).
+    uint8_t* dst = (uint8_t*)inode_buf;
+    for (size_t i = 0; i < sizeof(Ext4Inode); i++) dst[i] = 0;
+    uint32_t copy_size = vol->inode_size < (uint32_t)sizeof(Ext4Inode)
+        ? vol->inode_size : (uint32_t)sizeof(Ext4Inode);
     if (offset_in_block + copy_size <= vol->block_size) {
         // Fits in one block
-        uint8_t* dst = (uint8_t*)inode_buf;
         const uint8_t* src = block_buf + offset_in_block;
         for (uint32_t i = 0; i < copy_size; i++) dst[i] = src[i];
     } else {
         // Spans two blocks
+        if ((uint64_t)inode_table_block + block_offset + 1 >= vol->total_blocks) {
+            kfree(block_buf);
+            return -1;
+        }
         uint32_t first_part = vol->block_size - offset_in_block;
-        uint8_t* dst = (uint8_t*)inode_buf;
         const uint8_t* src = block_buf + offset_in_block;
         for (uint32_t i = 0; i < first_part; i++) dst[i] = src[i];
 
@@ -368,7 +374,7 @@ static int ext4_read_inode(IBlockDevice* dev, const Ext4Volume* vol,
             kfree(block_buf);
             return -1;
         }
-        if (ext4_read_block(dev, vol, inode_table_block + block_offset + 1, block_buf2) < 0) {
+        if (ext4_read_block(dev, vol, (uint32_t)((uint64_t)inode_table_block + block_offset + 1), block_buf2) < 0) {
             kfree(block_buf2);
             kfree(block_buf);
             return -1;
@@ -693,19 +699,39 @@ static uint32_t ext4_dx_lookup(IBlockDevice* dev, const Ext4Volume* vol,
         return 0;
     }
 
-    // Parse dx_root: skip fake "." and ".." directory entries
+    // Parse dx_root: skip fake "." and ".." directory entries with full bounds checks
+    if (vol->block_size < 24U + sizeof(Ext4DxRootInfo)) {
+        kfree(block_buf);
+        kfree(inode_buf);
+        return 0;
+    }
     const Ext4DirEntry* dot = (const Ext4DirEntry*)block_buf;
     uint16_t dot_rec_len = rd16(&dot->rec_len);
+    if (dot_rec_len < 12U || (dot_rec_len & 3U) != 0
+        || dot_rec_len > vol->block_size - 12U) {
+        kfree(block_buf);
+        kfree(inode_buf);
+        return 0;
+    }
     const Ext4DirEntry* dotdot = (const Ext4DirEntry*)(block_buf + dot_rec_len);
     uint16_t dotdot_rec_len = rd16(&dotdot->rec_len);
+    uint32_t root_info_off = (uint32_t)dot_rec_len + (uint32_t)dotdot_rec_len;
+    if (dotdot_rec_len < 12U || (dotdot_rec_len & 3U) != 0
+        || root_info_off > vol->block_size - sizeof(Ext4DxRootInfo)) {
+        kfree(block_buf);
+        kfree(inode_buf);
+        return 0;
+    }
 
     // dx_root_info follows the fake entries
     const Ext4DxRootInfo* root_info =
-        (const Ext4DxRootInfo*)(block_buf + dot_rec_len + dotdot_rec_len);
+        (const Ext4DxRootInfo*)(block_buf + root_info_off);
 
     uint8_t hash_version = root_info->hash_version;
     uint8_t indirect_levels = root_info->indirect_levels;
-    if (indirect_levels > DX_MAX_TREE_DEPTH) {
+    if (indirect_levels > DX_MAX_TREE_DEPTH
+        || root_info->info_length < sizeof(Ext4DxRootInfo)
+        || root_info->info_length > vol->block_size - root_info_off) {
         kfree(block_buf);
         kfree(inode_buf);
         return 0;
@@ -715,15 +741,15 @@ static uint32_t ext4_dx_lookup(IBlockDevice* dev, const Ext4Volume* vol,
     uint32_t hash = ext4_dx_hash(name, name_len, hash_version);
 
     // dx_entry array starts after root_info
+    uint32_t entries_offset = root_info_off + root_info->info_length;
     const Ext4DxEntry* entries =
-        (const Ext4DxEntry*)((const uint8_t*)root_info + root_info->info_length);
-
-    // Count entries: fill from dotdot_rec_len to end of block
-    // Entries area: from (dot_rec_len + dotdot_rec_len + info_length) to block_size
-    uint32_t entries_offset = dot_rec_len + dotdot_rec_len + root_info->info_length;
+        (const Ext4DxEntry*)(block_buf + entries_offset);
     int entry_count = (int)((vol->block_size - entries_offset) / sizeof(Ext4DxEntry));
-    // But only consider entries listed in the root (limit to what the first header says)
-    // Actually the count is implicit from the space; we search them all.
+    if (entry_count <= 0) {
+        kfree(block_buf);
+        kfree(inode_buf);
+        return 0;
+    }
 
     // Traverse the tree
     uint32_t next_block = dx_entry_search(entries, entry_count, hash);
@@ -736,7 +762,8 @@ static uint32_t ext4_dx_lookup(IBlockDevice* dev, const Ext4Volume* vol,
     }
 
     for (int level = 0; level <= indirect_levels; level++) {
-        if (ext4_read_block(dev, vol, next_block, node_buf) < 0) {
+        if (next_block == 0 || next_block >= vol->total_blocks
+            || ext4_read_block(dev, vol, next_block, node_buf) < 0) {
             kfree(node_buf);
             kfree(block_buf);
             kfree(inode_buf);
@@ -746,23 +773,41 @@ static uint32_t ext4_dx_lookup(IBlockDevice* dev, const Ext4Volume* vol,
         if (level < indirect_levels) {
             // Interior node: parse dx_node_info + entries
             const Ext4DxNodeInfo* node_info = (const Ext4DxNodeInfo*)node_buf;
+            if (node_info->info_length < sizeof(Ext4DxNodeInfo)
+                || node_info->info_length > vol->block_size) {
+                kfree(node_buf);
+                kfree(block_buf);
+                kfree(inode_buf);
+                return 0;
+            }
             const Ext4DxEntry* node_entries =
                 (const Ext4DxEntry*)(node_buf + node_info->info_length);
             int node_entry_count =
                 (int)((vol->block_size - node_info->info_length) / sizeof(Ext4DxEntry));
+            if (node_entry_count <= 0) {
+                kfree(node_buf);
+                kfree(block_buf);
+                kfree(inode_buf);
+                return 0;
+            }
             next_block = dx_entry_search(node_entries, node_entry_count, hash);
         } else {
             // Leaf block: linear scan of directory entries
             uint32_t offset = 0;
             while (offset < vol->block_size) {
+                if (vol->block_size - offset < sizeof(Ext4DirEntry)) break;
                 const Ext4DirEntry* de = (const Ext4DirEntry*)(node_buf + offset);
                 uint16_t rec_len = rd16(&de->rec_len);
-                if (rec_len == 0) break;
+                if (rec_len < sizeof(Ext4DirEntry) || (rec_len & 3U) != 0
+                    || rec_len > vol->block_size - offset
+                    || de->name_len > rec_len - sizeof(Ext4DirEntry)) {
+                    break;
+                }
 
                 uint32_t ino = rd32(&de->inode);
                 uint8_t nlen = de->name_len;
 
-                if (ino != 0 && nlen == name_len) {
+                if (ino != 0 && ino <= vol->total_inodes && nlen == name_len) {
                     // Compare names
                     int match = 1;
                     for (uint32_t i = 0; i < nlen; i++) {
@@ -926,7 +971,8 @@ static char* ext4_read_symlink(IBlockDevice* dev, const Ext4Volume* vol,
     uint32_t size = rd32(&inode->i_size_lo);
     uint32_t blocks_lo = rd32(&inode->i_blocks_lo);
 
-    if (size == 0 || size > 4096) {
+    if (size == 0 || size > 4096
+        || (blocks_lo == 0 && size > sizeof(inode->i_block))) {
         kfree(inode_buf);
         return NULL;
     }
@@ -1353,9 +1399,14 @@ static uint64_t ext4_volume_rpc_trusted(NevaObject* self, const NevaMessage* msg
         uint32_t dir_inode = 2;
         const char* path = (const char*)msg->arg2;
         if (path) {
-            Ext4DirEntryParsed entry;
-            if (ext4_resolve_path(vol->dev, vol, path, &entry, 0) == 0
-                && entry.file_type == EXT4_FT_DIR) {
+            const char* p = path;
+            while (*p == '/') p++;
+            if (*p != '\0') {
+                Ext4DirEntryParsed entry;
+                if (ext4_resolve_path(vol->dev, vol, path, &entry, 0) < 0
+                    || entry.file_type != EXT4_FT_DIR) {
+                    return (uint64_t)-1;
+                }
                 dir_inode = entry.inode_number;
             }
         }

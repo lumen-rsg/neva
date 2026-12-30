@@ -43,7 +43,8 @@
 #define VRING_DESC_F_NEXT 1U
 #define VRING_DESC_F_WRITE 2U
 #define VNET_QUEUE_SIZE 64U
-#define VNET_DMA_BYTES 131072U
+#define VNET_TX_SLOTS 16U
+#define VNET_TX_SLOT_BYTES 1600U
 #define VNET_RX_DESC_OFFSET 0U
 #define VNET_RX_AVAIL_OFFSET 1024U
 #define VNET_RX_USED_OFFSET 4096U
@@ -51,8 +52,9 @@
 #define VNET_TX_AVAIL_OFFSET 9216U
 #define VNET_TX_USED_OFFSET 12288U
 #define VNET_TX_DATA_OFFSET 16384U
-#define VNET_RX_DATA_OFFSET 20480U
+#define VNET_RX_DATA_OFFSET (VNET_TX_DATA_OFFSET + VNET_TX_SLOTS * VNET_TX_SLOT_BYTES)
 #define VNET_RX_SLOT_BYTES 1536U
+#define VNET_DMA_BYTES 143360U
 #define VNET_HEADER_LEGACY_BYTES 10U
 #define VNET_HEADER_MODERN_BYTES 12U
 
@@ -86,6 +88,8 @@ typedef struct {
     volatile uint32_t* registers;
     uint8_t* dma;
     uint64_t dma_address;
+    uint32_t dma_handle;
+    uint32_t dma_sync_generation;
     uint32_t device_handle;
     uint32_t irq_handle;
     uint32_t irq_event;
@@ -95,6 +99,7 @@ typedef struct {
     uint16_t rx_used;
     uint16_t tx_available;
     uint16_t tx_used;
+    uint32_t tx_slot_in_use;
     uint64_t irq_count;
     uint32_t client_event;
     uint32_t wake_event;
@@ -310,7 +315,28 @@ static int open_device_resources(VirtioNetDevice* dev) {
     if (dma <= 0) return fail_stage("dma-map");
     dev->dma = (uint8_t*)(uintptr_t)dma;
     dev->dma_address = buffer_info.device_address;
+    dev->dma_handle = (uint32_t)buffer;
+    dev->dma_sync_generation = buffer_info.sync_generation;
     return 0;
+}
+
+static void net_dma_sync(VirtioNetDevice* dev, uint32_t method,
+                         uint64_t offset, uint64_t length) {
+    if (!dev || !dev->dma_handle || length == 0) return;
+    NevaDmaSyncV1 sync = {
+        .magic = NEVA_DMA_SYNC_MAGIC,
+        .version = NEVA_DEVICE_ABI_VERSION,
+        .size = sizeof(sync),
+        .offset = offset,
+        .length = length,
+        .expected_generation = dev->dma_sync_generation,
+    };
+    if ((NevaStatus)(int64_t)sys_rpc(
+            dev->dma_handle, method,
+            (uint64_t)(uintptr_t)&sync, sizeof(sync)) == NEVA_STATUS_OK) {
+        dev->dma_sync_generation++;
+        if (dev->dma_sync_generation == 0) dev->dma_sync_generation = 1;
+    }
 }
 
 static uint64_t read_features(VirtioNetDevice* dev) {
@@ -411,6 +437,8 @@ static int setup_device(VirtioNetDevice* dev) {
     }
     available->index = VNET_QUEUE_SIZE;
     neva_memory_barrier();
+    net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE, VNET_RX_DESC_OFFSET,
+                 VNET_RX_USED_OFFSET - VNET_RX_DESC_OFFSET);
     status |= VIRTIO_STATUS_DRIVER_OK;
     reg_write(dev, VIRTIO_MMIO_STATUS, status);
     reg_write(dev, VIRTIO_MMIO_QUEUE_NOTIFY, 0);
@@ -440,46 +468,77 @@ static int virtio_net_query_info(void* ctx, NevaNetHwInfo* out) {
     return 0;
 }
 
+static void virtio_net_reclaim_tx(VirtioNetDevice* dev) {
+    VringUsed* used = (VringUsed*)(dev->dma + VNET_TX_USED_OFFSET);
+    net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_CPU, VNET_TX_USED_OFFSET,
+                 sizeof(VringUsed));
+    neva_memory_barrier();
+    while (dev->tx_used != used->index) {
+        VringUsedElement elem = used->ring[dev->tx_used % VNET_QUEUE_SIZE];
+        dev->tx_used++;
+        uint32_t slot = elem.id / 2U;
+        if (slot < VNET_TX_SLOTS) {
+            dev->tx_slot_in_use &= ~(1U << slot);
+        }
+    }
+}
+
 static int virtio_net_tx_frame(void* ctx, const uint8_t* frame,
                                uint32_t length) {
     VirtioNetDevice* dev = (VirtioNetDevice*)ctx;
     if (!dev || !frame || length == 0 || length > NEVA_PACKET_BYTES_MAX) {
         return -1;
     }
+    virtio_net_reclaim_tx(dev);
+    uint32_t slot = VNET_TX_SLOTS;
+    for (uint32_t attempt = 0; attempt < 2048U; attempt++) {
+        for (uint32_t s = 0; s < VNET_TX_SLOTS; s++) {
+            if ((dev->tx_slot_in_use & (1U << s)) == 0) {
+                slot = s;
+                break;
+            }
+        }
+        if (slot < VNET_TX_SLOTS) break;
+        if ((attempt & 0x3FU) == 0x3FU) sys_yield();
+        virtio_net_reclaim_tx(dev);
+    }
+    if (slot >= VNET_TX_SLOTS) return -1;
+
     VringDescriptor* descriptors = (VringDescriptor*)(
         dev->dma + VNET_TX_DESC_OFFSET);
     VringAvailable* available = (VringAvailable*)(
         dev->dma + VNET_TX_AVAIL_OFFSET);
-    VringUsed* used = (VringUsed*)(dev->dma + VNET_TX_USED_OFFSET);
     uint32_t header_bytes = virtio_net_header_bytes(dev);
-    uint8_t* packet = dev->dma + VNET_TX_DATA_OFFSET;
+    uint32_t slot_offset = VNET_TX_DATA_OFFSET + slot * VNET_TX_SLOT_BYTES;
+    uint8_t* packet = dev->dma + slot_offset;
     for (uint32_t i = 0; i < header_bytes; i++) packet[i] = 0;
     memcpy(packet + header_bytes, frame, length);
-    descriptors[0] = (VringDescriptor){
-        .address = dev->dma_address + VNET_TX_DATA_OFFSET,
+    uint16_t desc_head = (uint16_t)(slot * 2U);
+    descriptors[desc_head] = (VringDescriptor){
+        .address = dev->dma_address + slot_offset,
         .length = header_bytes,
         .flags = VRING_DESC_F_NEXT,
-        .next = 1,
+        .next = (uint16_t)(desc_head + 1U),
     };
-    descriptors[1] = (VringDescriptor){
-        .address = dev->dma_address + VNET_TX_DATA_OFFSET + header_bytes,
+    descriptors[desc_head + 1U] = (VringDescriptor){
+        .address = dev->dma_address + slot_offset + header_bytes,
         .length = length,
     };
-    available->ring[dev->tx_available % VNET_QUEUE_SIZE] = 0;
+    dev->tx_slot_in_use |= (1U << slot);
+    available->ring[dev->tx_available % VNET_QUEUE_SIZE] = desc_head;
     neva_memory_barrier();
     dev->tx_available++;
     available->index = dev->tx_available;
     neva_memory_barrier();
+    net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE, slot_offset,
+                 header_bytes + length);
+    net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE,
+                 VNET_TX_DESC_OFFSET + desc_head * sizeof(VringDescriptor),
+                 2U * sizeof(VringDescriptor));
+    net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE, VNET_TX_AVAIL_OFFSET,
+                 sizeof(VringAvailable));
     reg_write(dev, VIRTIO_MMIO_QUEUE_NOTIFY, 1);
-    for (uint32_t spin = 0; spin < 1000000U; spin++) {
-        neva_memory_barrier();
-        if (used->index != dev->tx_used) {
-            dev->tx_used = used->index;
-            return 0;
-        }
-        if (spin != 0 && (spin & 0xFFFFU) == 0) sys_yield();
-    }
-    return -1;
+    return 0;
 }
 
 static int virtio_net_rx_poll(void* ctx, uint8_t* frame_buf, uint32_t max_len,
@@ -489,6 +548,8 @@ static int virtio_net_rx_poll(void* ctx, uint8_t* frame_buf, uint32_t max_len,
     VringUsed* used = (VringUsed*)(dev->dma + VNET_RX_USED_OFFSET);
     VringAvailable* available = (VringAvailable*)(
         dev->dma + VNET_RX_AVAIL_OFFSET);
+    net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_CPU, VNET_RX_USED_OFFSET,
+                 sizeof(VringUsed));
     neva_memory_barrier();
     while (dev->rx_used != used->index) {
         VringUsedElement element = used->ring[dev->rx_used % VNET_QUEUE_SIZE];
@@ -496,12 +557,15 @@ static int virtio_net_rx_poll(void* ctx, uint8_t* frame_buf, uint32_t max_len,
         dev->rx_used++;
         if (descriptor >= VNET_QUEUE_SIZE) continue;
         uint32_t header_bytes = virtio_net_header_bytes(dev);
-        const uint8_t* packet = dev->dma + VNET_RX_DATA_OFFSET
+        uint32_t rx_offset = VNET_RX_DATA_OFFSET
             + descriptor * VNET_RX_SLOT_BYTES;
+        const uint8_t* packet = dev->dma + rx_offset;
         uint32_t length = element.length > header_bytes
             ? element.length - header_bytes : 0;
         int copied = 0;
         if (length != 0 && length <= max_len) {
+            net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_CPU, rx_offset,
+                         header_bytes + length);
             memcpy(frame_buf, packet + header_bytes, length);
             *out_len = length;
             copied = 1;
@@ -511,6 +575,8 @@ static int virtio_net_rx_poll(void* ctx, uint8_t* frame_buf, uint32_t max_len,
         neva_memory_barrier();
         available->index++;
         neva_memory_barrier();
+        net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE, VNET_RX_AVAIL_OFFSET,
+                     sizeof(VringAvailable));
         if (copied) return 1;
     }
     return 0;

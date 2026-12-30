@@ -169,3 +169,14 @@ typedef struct {
     uint32_t flags;
     uint64_t reserved;
 } NevaLogicalDeviceInfoV1;
+
+_Static_assert(sizeof(NevaDeviceManagerInfoV1) == 32,
+               "NevaDeviceManagerInfoV1 layout changed");
+_Static_assert(sizeof(NevaDeviceManagerListV1) == 40,
+               "NevaDeviceManagerListV1 layout changed");
+_Static_assert(sizeof(NevaLogicalDeviceEntryV1) == 80,
+               "NevaLogicalDeviceEntryV1 layout changed");
+_Static_assert(sizeof(NevaDeviceManagerOpenV1) == 40,
+               "NevaDeviceManagerOpenV1 layout changed");
+_Static_assert(sizeof(NevaLogicalDeviceInfoV1) == 88,
+               "NevaLogicalDeviceInfoV1 layout changed");

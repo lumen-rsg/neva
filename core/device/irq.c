@@ -75,28 +75,37 @@ void device_resource_domain_stopped(NevaObject* domain) {
 #endif
     for (uint32_t i = 0; i < g_device_catalog.device_count; i++) {
         NevaDeviceObject* device = g_device_catalog.devices[i];
+        if (!device) continue;
         NevaIrqObject* irq = device->irq;
-        if (!irq) continue;
         uint64_t device_state = spinlock_acquire_irqsave(&device->lock);
-        spinlock_acquire(&irq->lock);
+        if (irq) spinlock_acquire(&irq->lock);
         // A replacement bind drains the prior deferred pair before it can own
         // this IRQ, so these slots are empty for the one current owner.
-        if (irq->owner_domain == domain && !irq->retired_event
-            && !irq->retired_domain) {
+        int owns_irq = irq && irq->owner_domain == domain
+            && !irq->retired_event && !irq->retired_domain;
+        int owns_resource = device_owner_domain_active_locked(device, domain);
+        if (owns_irq || owns_resource) {
             // Driver death is a DMA ownership boundary. Quiesce the transport
-            // before the reaper can release the domain's buffers or mappings.
+            // before the reaper can release the domain's buffers or mappings,
+            // even when the driver never bound (or already unbound) an IRQ.
             // Readback is the device-visible reset completion fence.
-            if (device_reset_transport(device) < 0) {
-                spinlock_release(&irq->lock);
+            if (device->quiesce && device_reset_transport(device) < 0) {
+                if (irq) spinlock_release(&irq->lock);
                 spinlock_release(&device->lock);
                 spinlock_irq_restore(device_state);
                 panic_now("device-reset-timeout");
             }
             device->reset_generation++;
             if (device->reset_generation == 0) device->reset_generation++;
-            device_irq_detach_locked(irq, device->reset_generation, 1, NULL);
+            device->pending_mapping_retire = 1U;
+            if (owns_resource) {
+                device_owner_domain_mark_retired_locked(device, domain);
+            }
+            if (owns_irq) {
+                device_irq_detach_locked(irq, device->reset_generation, 1, NULL);
+            }
         }
-        spinlock_release(&irq->lock);
+        if (irq) spinlock_release(&irq->lock);
         spinlock_release(&device->lock);
         spinlock_irq_restore(device_state);
     }
@@ -105,19 +114,33 @@ void device_resource_domain_stopped(NevaObject* domain) {
 void device_resource_domain_released(NevaObject* domain) {
     if (!domain) return;
     for (uint32_t i = 0; i < g_device_catalog.device_count; i++) {
-        NevaIrqObject* irq = g_device_catalog.devices[i]->irq;
-        if (!irq) continue;
-        DetachedIrqRefs detached = { 0 };
-        uint64_t irq_state = spinlock_acquire_irqsave(&irq->lock);
-        if (irq->retired_domain == domain) {
-            detached.retired_event = irq->retired_event;
-            detached.retired_domain = irq->retired_domain;
-            irq->retired_event = NULL;
-            irq->retired_domain = NULL;
+        NevaDeviceObject* device = g_device_catalog.devices[i];
+        if (!device) continue;
+        NevaIrqObject* irq = device->irq;
+        if (irq) {
+            DetachedIrqRefs detached = { 0 };
+            uint64_t irq_state = spinlock_acquire_irqsave(&irq->lock);
+            if (irq->retired_domain == domain) {
+                detached.retired_event = irq->retired_event;
+                detached.retired_domain = irq->retired_domain;
+                irq->retired_event = NULL;
+                irq->retired_domain = NULL;
+            }
+            spinlock_release(&irq->lock);
+            spinlock_irq_restore(irq_state);
+            device_irq_release_detached(&detached);
         }
-        spinlock_release(&irq->lock);
-        spinlock_irq_restore(irq_state);
-        device_irq_release_detached(&detached);
+        int retire_maps = 0;
+        uint64_t dev_state = spinlock_acquire_irqsave(&device->lock);
+        if (device->pending_mapping_retire) {
+            device->pending_mapping_retire = 0;
+            retire_maps = 1;
+        }
+        spinlock_release(&device->lock);
+        spinlock_irq_restore(dev_state);
+        if (retire_maps) {
+            device_retire_mappings(device);
+        }
     }
 }
 

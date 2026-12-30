@@ -45,11 +45,12 @@
 #define VIRTIO_MMIO_QUEUE_USED_HIGH   0x0a4
 #define VIRTIO_MMIO_CONFIG            0x100
 
-// Status register bits
+// Status register bits (VirtIO 1.x specification)
 #define VIRTIO_STATUS_ACKNOWLEDGE     1
 #define VIRTIO_STATUS_DRIVER          2
-#define VIRTIO_STATUS_FEATURES_OK     64
 #define VIRTIO_STATUS_DRIVER_OK       4
+#define VIRTIO_STATUS_FEATURES_OK     8
+#define VIRTIO_STATUS_NEEDS_RESET     64
 #define VIRTIO_STATUS_FAILED          128
 
 // Common feature bits
