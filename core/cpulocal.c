@@ -8,7 +8,7 @@ uint32_t g_cpu_count = 1;  // Default to 1 CPU until DTB is parsed
 #if defined(UINTPTR_MAX) && UINTPTR_MAX == 0xFFFFFFFFUL
 static_assert(sizeof(CpuLocal) == 64, "MIPS32 CpuLocal size");
 #else
-static_assert(sizeof(CpuLocal) == 72, "update boot.S CpuLocal stride");
+static_assert(sizeof(CpuLocal) == 128, "update boot.S CpuLocal stride");
 #endif
 
 void cpulocal_init(uint32_t cpu_id) {

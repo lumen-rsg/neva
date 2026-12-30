@@ -17,7 +17,10 @@ HandleEntry* cap_entry_locked(NevaThread* t, neva_handle_t handle) {
 neva_handle_t cap_process_register_locked(NevaThread* t, NevaObject* obj,
                                           uint32_t rights) {
     t = cap_owner(t);
-    if (!t || !t->handles) return cap_global_register_locked(obj);
+    if (!t || (!t->handles && !t->address_space)) {
+        return cap_global_register_locked(obj);
+    }
+    if (!t->handles) return NEVA_INVALID_HANDLE;
 
     uint32_t slot = 0;
     for (uint32_t i = 1; i < t->handle_count; i++) {
@@ -92,9 +95,9 @@ NevaObject* process_handle_acquire(NevaThread* t, neva_handle_t handle,
     uint64_t irq_state = cap_lock();
     NevaObject* obj = NULL;
     uint32_t rights = HANDLE_RIGHT_ALL;
-    if (!t || !t->handles) {
+    if (!t || (!t->handles && !t->address_space)) {
         obj = cap_global_lookup_locked(handle);
-    } else {
+    } else if (t->handles) {
         HandleEntry* entry = cap_entry_locked(t, handle);
         if (entry && (entry->rights & required_rights) == required_rights) {
             obj = entry->obj;

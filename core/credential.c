@@ -12,6 +12,7 @@ typedef struct {
 typedef struct {
     NevaObject base;
     uint32_t target_pid;
+    uint32_t target_generation;
     uint16_t uid;
     uint16_t gid;
     uint8_t consumed;
@@ -66,11 +67,26 @@ NevaObject* credential_authority(void) {
 NevaObject* credential_mint(uint32_t target_pid, uint16_t uid, uint16_t gid) {
     if (target_pid == 0) return NULL;
 
+    uint32_t target_generation = 0;
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
+    NevaThread* target = scheduler_find_by_pid(target_pid);
+    if (!target || target->state >= THREAD_DYING) {
+        if (target) scheduler_thread_release(target);
+        return NULL;
+    }
+    NevaThread* owner = thread_process_leader(target);
+    target_pid = owner ? owner->id : target->id;
+    target_generation = owner ? owner->service_process_generation
+                              : target->service_process_generation;
+    scheduler_thread_release(target);
+#endif
+
     CredentialToken* token = (CredentialToken*)kmalloc(sizeof(CredentialToken));
     if (!token) return NULL;
     object_init_typed(&token->base, &credential_token_vtable,
                       NEVA_OBJECT_CREDENTIAL);
     token->target_pid = target_pid;
+    token->target_generation = target_generation;
     token->uid = uid;
     token->gid = gid;
     token->consumed = 0;
@@ -79,16 +95,23 @@ NevaObject* credential_mint(uint32_t target_pid, uint16_t uid, uint16_t gid) {
 
 int credential_apply(NevaThread* caller, NevaObject* obj) {
     if (!caller || !obj || obj->type != NEVA_OBJECT_CREDENTIAL) return -1;
+    NevaThread* owner = thread_process_leader(caller);
+    if (!owner) return -1;
     CredentialToken* token = (CredentialToken*)obj;
-    if (token->consumed || token->target_pid != caller->id) return -1;
+    if (token->target_pid != owner->id
+        || token->target_generation != owner->service_process_generation) {
+        return -1;
+    }
+    if (__atomic_exchange_n(&token->consumed, 1U, __ATOMIC_ACQ_REL) != 0U) {
+        return -1;
+    }
 
-    token->consumed = 1;
-    caller->uid = token->uid;
-    caller->euid = token->uid;
-    caller->suid = token->uid;
-    caller->gid = token->gid;
-    caller->egid = token->gid;
-    caller->sgid = token->gid;
-    caller->ngroups = 0;
+    owner->uid = token->uid;
+    owner->euid = token->uid;
+    owner->suid = token->uid;
+    owner->gid = token->gid;
+    owner->egid = token->gid;
+    owner->sgid = token->gid;
+    owner->ngroups = 0;
     return 0;
 }

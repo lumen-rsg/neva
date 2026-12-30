@@ -20,6 +20,11 @@ void trap_sys_thread_create(TrapFrame* frame) {
         frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_STATE;
         return;
     }
+    if (scheduler_thread_count() >= (NEVA_MAX_THREADS - 16)
+        || leader->tg_live_threads >= 64U) {
+        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_LIMIT_REACHED;
+        return;
+    }
 
     NevaThreadCreateV1 req = { 0 };
     if (copy_from_user(leader->address_space, &req, (uintptr_t)frame->x[0],

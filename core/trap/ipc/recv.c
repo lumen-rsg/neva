@@ -9,7 +9,7 @@ static NevaThread* ipc_find_sync_sender(uint32_t receiver_id) {
         NevaThread* t = scheduler_get_thread(i);
         if (!t) continue;
         if (t->state == THREAD_BLOCKED && t->ipc_state == IPC_CALLING
-            && t->ipc_peer == receiver_id) {
+            && t->ipc_peer == receiver_id && t->ipc_msg.caller == NULL) {
             return t;
         }
         scheduler_thread_release(t);
@@ -23,7 +23,8 @@ static NevaThread* ipc_find_async_sender(uint32_t receiver_id, int* out_slot) {
         if (!t) continue;
         for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {
             if (t->async_slots[s].target_pid == receiver_id
-                && !t->async_slots[s].completed) {
+                && !t->async_slots[s].completed
+                && t->async_slots[s].msg.caller == NULL) {
                 *out_slot = s;
                 return t;
             }
@@ -35,11 +36,26 @@ static NevaThread* ipc_find_async_sender(uint32_t receiver_id, int* out_slot) {
 
 static void ipc_deliver_sync_sender(TrapFrame* frame, NevaThread* receiver,
                                     NevaThread* sender) {
+    uint32_t delivered_len = 0;
+    if (sender->ipc_buf_paddr && receiver->address_space) {
+        uintptr_t window_va = 0;
+        if (ipc_window_map_at(receiver, sender->ipc_buf_paddr,
+                              sender->ipc_buf_len, &window_va) < 0) {
+            frame->x[0] = (uint64_t)-1;
+            frame->x[4] = 0;
+            frame->x[5] = 0;
+            return;
+        }
+        delivered_len = sender->ipc_buf_len;
+    } else {
+        ipc_window_unmap(receiver);
+    }
+
+    sender->ipc_msg.caller = receiver;
     frame->x[0] = sender->id;              // from_pid
     frame->x[1] = sender->ipc_msg.method;
     frame->x[2] = sender->ipc_msg.arg0;
     frame->x[3] = sender->ipc_msg.arg1;
-
     if (sender->ipc_transfer_handle != 0) {
         frame->x[4] = process_handle_transfer(
             sender, receiver, sender->ipc_transfer_handle,
@@ -47,19 +63,7 @@ static void ipc_deliver_sync_sender(TrapFrame* frame, NevaThread* receiver,
     } else {
         frame->x[4] = 0;
     }
-
-    if (sender->ipc_buf_paddr && receiver->address_space) {
-        if (ipc_window_map(receiver, sender->ipc_buf_paddr,
-                           sender->ipc_buf_len) < 0) {
-            frame->x[0] = (uint64_t)-1;
-            frame->x[5] = 0;
-            return;
-        }
-        frame->x[5] = sender->ipc_buf_len;
-    } else {
-        ipc_window_unmap(receiver);
-        frame->x[5] = 0;
-    }
+    frame->x[5] = delivered_len;
 
     // Store who sent this, so REPLY can unblock them
     receiver->ipc_peer = sender->id;
@@ -69,11 +73,26 @@ static void ipc_deliver_sync_sender(TrapFrame* frame, NevaThread* receiver,
 static void ipc_deliver_async_sender(TrapFrame* frame, NevaThread* receiver,
                                      NevaThread* async_sender, int slot_idx) {
     AsyncIpcSlot* slot = &async_sender->async_slots[slot_idx];
+    uint32_t delivered_len = 0;
+    if (slot->buf_paddr && receiver->address_space) {
+        uintptr_t window_va = 0;
+        if (ipc_window_map_at(receiver, slot->buf_paddr,
+                              slot->buf_len, &window_va) < 0) {
+            frame->x[0] = (uint64_t)-1;
+            frame->x[4] = 0;
+            frame->x[5] = 0;
+            return;
+        }
+        delivered_len = slot->buf_len;
+    } else {
+        ipc_window_unmap(receiver);
+    }
+
+    slot->msg.caller = receiver;
     frame->x[0] = async_sender->id;        // from_pid
     frame->x[1] = slot->msg.method;
     frame->x[2] = slot->msg.arg0;
     frame->x[3] = slot->msg.arg1;
-
     if (slot->transfer_handle != 0) {
         frame->x[4] = process_handle_transfer(
             async_sender, receiver, slot->transfer_handle,
@@ -81,19 +100,7 @@ static void ipc_deliver_async_sender(TrapFrame* frame, NevaThread* receiver,
     } else {
         frame->x[4] = 0;
     }
-
-    if (slot->buf_paddr && receiver->address_space) {
-        if (ipc_window_map(receiver, slot->buf_paddr,
-                           slot->buf_len) < 0) {
-            frame->x[0] = (uint64_t)-1;
-            frame->x[5] = 0;
-            return;
-        }
-        frame->x[5] = slot->buf_len;
-    } else {
-        ipc_window_unmap(receiver);
-        frame->x[5] = 0;
-    }
+    frame->x[5] = delivered_len;
 
     // Store who sent this so REPLY routes to the async slot
     receiver->ipc_peer = async_sender->id;

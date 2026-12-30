@@ -74,3 +74,12 @@ void irq_controller_send_reschedule(void) {
 void irq_controller_wake_cpu(uint32_t cpu_id) {
     (void)cpu_id;
 }
+
+int irq_controller_is_spurious(uint32_t intid) {
+    return intid >= 1020U;
+}
+
+int irq_controller_is_reschedule(uint32_t intid) {
+    (void)intid;
+    return 0;
+}

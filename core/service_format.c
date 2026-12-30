@@ -135,6 +135,8 @@ NevaStatus service_spawn_spec_validate(const uint8_t* bytes, size_t size,
                 return NEVA_STATUS_INVALID_ARGUMENT;
             }
         }
+        uint32_t source_handle = read_le32(record);
+        uint8_t transfer = record[12];
         for (uint16_t previous = 0; previous < index; previous++) {
             const uint8_t* old_record = bytes + bindings_offset
                 + (size_t)previous * sizeof(NevaSpawnHandleV1);
@@ -142,6 +144,11 @@ NevaStatus service_spawn_spec_validate(const uint8_t* bytes, size_t size,
                             read_le16(old_record + 14), name_offset,
                             name_length)) {
                 return NEVA_STATUS_ALREADY_EXISTS;
+            }
+            if (read_le32(old_record) == source_handle
+                && (transfer == NEVA_SPAWN_TRANSFER_MOVE
+                    || old_record[12] == NEVA_SPAWN_TRANSFER_MOVE)) {
+                return NEVA_STATUS_INVALID_ARGUMENT;
             }
         }
         expected_name_offset += name_length;

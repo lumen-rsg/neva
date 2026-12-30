@@ -159,12 +159,48 @@ void service_process_signal_state(NevaThread* thread) {
 }
 
 void service_process_exec_committed(NevaThread* thread) {
-    if (!thread || !thread->service_process) return;
-    NevaProcessObject* process = thread->service_process;
-    uint64_t flags = spinlock_acquire_irqsave(&process->lock);
-    process->exec_committed = 1;
-    spinlock_release(&process->lock);
-    spinlock_irq_restore(flags);
+    if (!thread) return;
+    if (thread->service_process) {
+        NevaProcessObject* process = thread->service_process;
+        uint64_t flags = spinlock_acquire_irqsave(&process->lock);
+        process->exec_committed = 1;
+        __atomic_fetch_add(&process->exec_generation, 1U, __ATOMIC_RELEASE);
+        spinlock_release(&process->lock);
+        spinlock_irq_restore(flags);
+    }
+    service_cancel_calls(thread->id);
+}
+
+void service_process_sync_credentials(NevaThread* thread) {
+    NevaThread* owner = thread_process_leader(thread);
+    if (!owner) return;
+    if (owner->service_process) {
+        NevaProcessObject* process = owner->service_process;
+        uint64_t flags = spinlock_acquire_irqsave(&process->lock);
+        process->uid = owner->uid;
+        process->gid = owner->gid;
+        process->euid = owner->euid;
+        process->egid = owner->egid;
+        spinlock_release(&process->lock);
+        spinlock_irq_restore(flags);
+    }
+    for (int i = 0; i < NEVA_MAX_THREADS; i++) {
+        NevaThread* sibling = scheduler_get_thread(i);
+        if (!sibling) continue;
+        if (sibling != owner && sibling->thread_group_leader == owner) {
+            sibling->uid = owner->uid;
+            sibling->gid = owner->gid;
+            sibling->euid = owner->euid;
+            sibling->egid = owner->egid;
+            sibling->suid = owner->suid;
+            sibling->sgid = owner->sgid;
+            sibling->ngroups = owner->ngroups;
+            for (uint8_t g = 0; g < owner->ngroups && g < 16U; g++) {
+                sibling->groups[g] = owner->groups[g];
+            }
+        }
+        scheduler_thread_release(sibling);
+    }
 }
 
 void service_process_stopped(NevaThread* thread, int exit_status) {
@@ -174,8 +210,9 @@ void service_process_stopped(NevaThread* thread, int exit_status) {
     uint64_t flags = spinlock_acquire_irqsave(&process->lock);
     if (process->state != NEVA_PROCESS_EXITED) {
         process->state = NEVA_PROCESS_EXITED;
-        if (process->job_group) __atomic_store_n(&process->job_group->job_control->orphan_dirty,
-                                                1, __ATOMIC_RELEASE);
+        if (process->job_group) {
+            proc_job_mark_orphan_dirty(process->job_group->job_control);
+        }
         process->last_transition = NEVA_PROCESS_TRANSITION_EXITED;
         process->state_sequence++;
         if (process->state_sequence == 0) process->state_sequence = 1;

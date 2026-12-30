@@ -7,10 +7,16 @@
 
 TrapSyscallResult trap_sys_ipc_call(TrapFrame* frame) {
     NevaThread* caller = scheduler_current_thread();
+    if (!caller || frame->x[0] > UINT32_MAX || frame->x[4] > UINT32_MAX
+        || frame->x[5] > UINT32_MAX) {
+        frame->x[0] = (uint64_t)-1;
+        return trap_syscall_continue();
+    }
     NevaThread* target = ipc_endpoint_resolve(
         caller, (neva_handle_t)frame->x[0]);
 
     if (!target || target->state >= THREAD_DYING) {
+        if (target) scheduler_thread_release(target);
         frame->x[0] = (uint64_t)-1;
         return trap_syscall_continue();
     }
@@ -82,8 +88,28 @@ TrapSyscallResult trap_sys_ipc_call(TrapFrame* frame) {
 
     if (target->state == THREAD_BLOCKED
         && target->wait.reason == BLOCK_REASON_IPC_RECEIVE
-        && target->ipc_state == IPC_RECEIVING) {
-        // Target is already waiting — deliver immediately
+        && target->ipc_state == IPC_RECEIVING
+        && target->kernel_sp != 0) {
+        // Map buffer page FIRST before mutating target state or transferring handles.
+        if (caller->ipc_buf_paddr) {
+            uintptr_t window_va = 0;
+            if (ipc_window_map_at(target, caller->ipc_buf_paddr,
+                                  caller->ipc_buf_len, &window_va) < 0) {
+                caller->ipc_state = IPC_NONE;
+                caller->ipc_peer = 0;
+                scheduler_cancel_current_block(caller);
+                ipc_buffer_cleanup_thread(caller);
+                ipc_rendezvous_unlock(ipc_irq_state);
+                scheduler_thread_release(target);
+                frame->x[0] = (uint64_t)-1;
+                return trap_syscall_continue();
+            }
+        } else {
+            ipc_window_unmap(target);
+        }
+
+        // Mark delivered so a concurrent poll/recv cannot replay this message.
+        caller->ipc_msg.caller = target;
         target->ipc_state = IPC_NONE;
         target->ipc_recv_async = 0;
         target->ipc_msg = caller->ipc_msg;
@@ -96,22 +122,6 @@ TrapSyscallResult trap_sys_ipc_call(TrapFrame* frame) {
                                         HANDLE_RIGHT_KNOWN_MASK);
         } else {
             target->ipc_transfer_handle = 0;
-        }
-
-        // Map buffer page into target's address space if present
-        if (caller->ipc_buf_paddr) {
-            if (ipc_window_map(target, caller->ipc_buf_paddr,
-                               caller->ipc_buf_len) < 0) {
-                caller->ipc_state = IPC_NONE;
-                scheduler_cancel_current_block(caller);
-                ipc_buffer_cleanup_thread(caller);
-                scheduler_thread_release(target);
-                frame->x[0] = (uint64_t)-1;
-                ipc_rendezvous_unlock(ipc_irq_state);
-                return trap_syscall_continue();
-            }
-        } else {
-            ipc_window_unmap(target);
         }
 
         // Deliver results to target's trap frame
@@ -137,24 +147,16 @@ TrapSyscallResult trap_sys_ipc_call(TrapFrame* frame) {
 
 void trap_sys_ipc_async_call(TrapFrame* frame) {
     NevaThread* caller = scheduler_current_thread();
+    if (!caller || frame->x[0] > UINT32_MAX || frame->x[4] > UINT32_MAX
+        || frame->x[5] > UINT32_MAX) {
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
     NevaThread* target = ipc_endpoint_resolve(
         caller, (neva_handle_t)frame->x[0]);
 
     if (!target || target->state >= THREAD_DYING) {
-        frame->x[0] = (uint64_t)-1;
-        return;
-    }
-
-    // Find a free async slot
-    int slot_idx = -1;
-    for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {
-        if (caller->async_slots[s].target_pid == 0) {
-            slot_idx = s;
-            break;
-        }
-    }
-    if (slot_idx < 0) {
-        scheduler_thread_release(target);
+        if (target) scheduler_thread_release(target);
         frame->x[0] = (uint64_t)-1;
         return;
     }
@@ -201,6 +203,22 @@ void trap_sys_ipc_async_call(TrapFrame* frame) {
         return;
     }
 
+    // Find a free async slot under ipc_rendezvous_lock
+    int slot_idx = -1;
+    for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {
+        if (caller->async_slots[s].target_pid == 0) {
+            slot_idx = s;
+            break;
+        }
+    }
+    if (slot_idx < 0) {
+        ipc_rendezvous_unlock(ipc_irq_state);
+        ipc_buffer_release(buf_paddr);
+        scheduler_thread_release(target);
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
+
     // Commit the slot only after validation succeeds.
     AsyncIpcSlot* slot = &caller->async_slots[slot_idx];
     slot->target_pid = target->id;
@@ -219,7 +237,30 @@ void trap_sys_ipc_async_call(TrapFrame* frame) {
     // If target is already RECEIVING, deliver immediately
     if (target->state == THREAD_BLOCKED
         && target->wait.reason == BLOCK_REASON_IPC_RECEIVE
-        && target->ipc_state == IPC_RECEIVING) {
+        && target->ipc_state == IPC_RECEIVING
+        && target->kernel_sp != 0) {
+        // Map buffer FIRST before mutating target state or transferring handles.
+        uint32_t delivered_len = 0;
+        if (slot->buf_paddr && target->address_space) {
+            uintptr_t window_va = 0;
+            if (ipc_window_map_at(target, slot->buf_paddr,
+                                  slot->buf_len, &window_va) < 0) {
+                ipc_buffer_release(slot->buf_paddr);
+                slot->buf_paddr = 0;
+                slot->buf_len = 0;
+                slot->target_pid = 0;
+                caller->async_count--;
+                ipc_rendezvous_unlock(ipc_irq_state);
+                scheduler_thread_release(target);
+                frame->x[0] = (uint64_t)-1;
+                return;
+            }
+            delivered_len = slot->buf_len;
+        } else {
+            ipc_window_unmap(target);
+        }
+
+        slot->msg.caller = target;
         target->ipc_state = IPC_NONE;
         TrapFrame* target_frame = (TrapFrame*)(target->kernel_sp);
         target_frame->x[0] = caller->id;
@@ -235,25 +276,7 @@ void trap_sys_ipc_async_call(TrapFrame* frame) {
         } else {
             target_frame->x[4] = 0;
         }
-
-        // Map buffer if present
-        if (slot->buf_paddr && target->address_space) {
-            if (ipc_window_map(target, slot->buf_paddr,
-                               slot->buf_len) < 0) {
-                ipc_buffer_release(slot->buf_paddr);
-                slot->buf_paddr = 0;
-                slot->target_pid = 0;
-                caller->async_count--;
-                scheduler_thread_release(target);
-                frame->x[0] = (uint64_t)-1;
-                ipc_rendezvous_unlock(ipc_irq_state);
-                return;
-            }
-            target_frame->x[5] = slot->buf_len;
-        } else {
-            target_frame->x[5] = 0;
-            ipc_window_unmap(target);
-        }
+        target_frame->x[5] = delivered_len;
 
         target->ipc_peer = caller->id;
         target->ipc_recv_async = 1;  // So REPLY takes the async path
@@ -262,8 +285,8 @@ void trap_sys_ipc_async_call(TrapFrame* frame) {
 
     // Return slot index — caller continues executing
     frame->x[0] = (uint64_t)slot_idx;
-    scheduler_thread_release(target);
     ipc_rendezvous_unlock(ipc_irq_state);
+    scheduler_thread_release(target);
 }
 
 void trap_sys_ipc_endpoint_create(TrapFrame* frame) {

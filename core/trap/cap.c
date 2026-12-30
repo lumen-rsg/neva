@@ -27,6 +27,10 @@ static int copy_syscall_string(NevaThread* current, uintptr_t user_string,
 void trap_sys_ns_register(TrapFrame* frame) {
     NevaThread* current = scheduler_current_thread();
     char name[SYSCALL_SERVICE_NAME_MAX];
+    if (frame->x[1] > UINT32_MAX || frame->x[2] > UINT32_MAX) {
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
     neva_handle_t h = (neva_handle_t)frame->x[1];
     uint32_t rights = (uint32_t)frame->x[2];
 
@@ -79,6 +83,10 @@ void trap_sys_ns_lookup(TrapFrame* frame) {
 }
 
 void trap_sys_revoke(TrapFrame* frame) {
+    if (frame->x[0] > UINT32_MAX || frame->x[1] > UINT32_MAX) {
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
     NevaThread* current = scheduler_current_thread();
     neva_handle_t handle = (neva_handle_t)frame->x[0];
     uint32_t target_pid = (uint32_t)frame->x[1];
@@ -86,6 +94,10 @@ void trap_sys_revoke(TrapFrame* frame) {
 }
 
 void trap_sys_handle_close(TrapFrame* frame) {
+    if (frame->x[0] > UINT32_MAX) {
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
     NevaThread* current = scheduler_current_thread();
     frame->x[0] = (uint64_t)process_handle_release(
         current, (neva_handle_t)frame->x[0]);

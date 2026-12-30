@@ -58,7 +58,10 @@ typedef struct {
     uint8_t async_slot;
     uint8_t pager_delivery;
     uint8_t durable_transfer_mask;
+    uint8_t payload_writable;
     uint32_t caller_pid;
+    uint32_t caller_exec_generation;
+    AddressSpace* caller_address_space;
     uint16_t caller_euid;
     uint16_t caller_egid;
     uint32_t binding_generation;
@@ -91,6 +94,7 @@ struct NevaServicePort {
     NevaEvent* activation_event;
     NevaProcessFactory* factory;
     NevaServiceBinding* current_binding;
+    uint64_t port_id;
     uint64_t interface_id;
     uint64_t next_invocation;
     uint64_t next_queue_sequence;
@@ -108,6 +112,7 @@ struct NevaServicePort {
 struct NevaRemoteObject {
     NevaObject base;
     NevaRemoteObject* next;
+    NevaRemoteObject* prev;
     uint32_t open_flags;
     NevaServicePort* port;
     uint64_t interface_id;
@@ -154,6 +159,7 @@ struct NevaProcessObject {
     uint8_t resume_consumed;
     uint8_t exec_committed;
     uint8_t exit_waiter_count;
+    uint32_t exec_generation;
     uint32_t reserved_handles;
     VmQuota reserved_quota;
     NevaEvent* exit_waiters[PROCESS_EXIT_WAITER_MAX];
@@ -236,6 +242,22 @@ static inline int proc_state_live(uint32_t state) {
         && state != NEVA_PROCESS_EXITED;
 }
 
+extern uint32_t g_job_orphan_dirty_count;
+
+static inline void proc_job_mark_orphan_dirty(NevaJobControl* job) {
+    if (!job) return;
+    if (__atomic_exchange_n(&job->orphan_dirty, 1U, __ATOMIC_ACQ_REL) == 0U) {
+        __atomic_fetch_add(&g_job_orphan_dirty_count, 1U, __ATOMIC_RELEASE);
+    }
+}
+
+static inline void proc_job_clear_orphan_dirty(NevaJobControl* job) {
+    if (!job) return;
+    if (__atomic_exchange_n(&job->orphan_dirty, 0U, __ATOMIC_ACQ_REL) != 0U) {
+        __atomic_fetch_sub(&g_job_orphan_dirty_count, 1U, __ATOMIC_RELEASE);
+    }
+}
+
 static inline void proc_group_remove_from_job_locked(NevaJobControl* job,
                                                      NevaProcessGroup* group) {
     for (uint32_t i = 0; i < job->group_count; i++) {
@@ -244,7 +266,7 @@ static inline void proc_group_remove_from_job_locked(NevaJobControl* job,
             job->groups[j - 1U] = job->groups[j];
         }
         job->groups[--job->group_count] = NULL;
-        __atomic_store_n(&job->orphan_dirty, 1, __ATOMIC_RELEASE);
+        proc_job_mark_orphan_dirty(job);
         // Group objects are never reused. Preserve their identity for retained
         // wait selectors after the last member exits; retired gates mutation.
         group->retired = 1;
@@ -264,6 +286,7 @@ extern uint32_t g_next_job_control_generation;
 extern uint32_t g_next_process_group_id;
 extern uint32_t g_next_process_group_generation;
 extern uint32_t g_next_session_identity;
+extern uint64_t g_next_port_id;
 extern NevaProcessObject* g_bootstrap_init_process;
 extern void (*g_init_recovery_handler)(void);
 extern uint8_t g_runtime_ready;
@@ -347,6 +370,12 @@ int service_pager_fault_record_valid(const NevaPagerFaultV1* fault);
 void service_cancel_calls(uint32_t process_id);
 void service_wake_sync_caller(uint32_t pid, NevaStatus status,
                               neva_handle_t reply_handle);
+int service_wake_sync_caller_thread(NevaThread* caller, uint64_t result,
+                                    neva_handle_t reply_handle);
+void service_try_wake_async_waiter(NevaServicePort* port, NevaThread* caller,
+                                   uint64_t invocation, uint8_t async_slot);
+void service_port_link_remote_locked(NevaServicePort* port,
+                                     NevaRemoteObject* remote);
 void service_fail_dispatched_call(NevaServicePort* port,
                                   const ServiceCall* delivered,
                                   NevaStatus status);

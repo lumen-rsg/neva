@@ -23,8 +23,9 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
         return 0;
     }
     ipc_window_unmap(server);
+    uint32_t server_owner_pid = thread_process_leader(server)->id;
     uint64_t flags = spinlock_acquire_irqsave(&port->lock);
-    if (binding->owner_pid != server->id
+    if (binding->owner_pid != server_owner_pid
         || binding->state != NEVA_SERVICE_BINDING_CURRENT
         || port->current_binding != binding
         || binding->generation != port->generation) {
@@ -132,9 +133,10 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
             fault->frame_handle = received[0];
         }
     }
+    uintptr_t window_va = USER_IPCBUF_BASE;
     if (delivered.payload_paddr
-        && ipc_window_map(server, delivered.payload_paddr,
-                          delivered.payload_length) < 0) {
+        && ipc_window_map_at(server, delivered.payload_paddr,
+                             delivered.payload_length, &window_va) < 0) {
         for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
             if (received[i] != NEVA_INVALID_HANDLE) {
                 (void)process_handle_release(server, received[i]);
@@ -189,7 +191,7 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
     frame->x[0] = NEVA_STATUS_OK;
     frame->x[1] = delivered.invocation_id;
     frame->x[2] = delivered.method;
-    frame->x[3] = delivered.payload_length ? USER_IPCBUF_BASE : delivered.arg0;
+    frame->x[3] = delivered.payload_length ? window_va : delivered.arg0;
     frame->x[4] = delivered.arg1;
     frame->x[5] = delivered.payload_length;
     frame->x[6] = received[0];

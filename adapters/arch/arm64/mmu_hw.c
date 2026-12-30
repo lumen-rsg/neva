@@ -145,7 +145,8 @@ int arch_mmu_enable(uint16_t lower_asid, uintptr_t lower_root_physical,
         : [sctlr] "=&r"(sctlr)
         : [mair] "r"(mair), [tcr] "r"(tcr),
           [ttbr0] "r"(ttbr0), [ttbr1] "r"(ttbr1),
-          [mmu_bits] "r"((uint64_t)((1ULL << 0) | (1ULL << 2) | (1ULL << 12)
+          [mmu_bits] "r"((uint64_t)((1ULL << 0) | (1ULL << 2) | (1ULL << 3)
+                                    | (1ULL << 4) | (1ULL << 12)
                                     | (1ULL << 14) | (1ULL << 15)
                                     | (1ULL << 19) | (1ULL << 26)))
         : "memory"

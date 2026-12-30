@@ -121,7 +121,7 @@ static NevaStatus process_group_move_locked(NevaJobControl* job, NevaProcessObje
         process->thread->service_process_group_id = target->process_group_id;
         process->thread->service_process_group_generation = target->generation;
     }
-    __atomic_store_n(&job->orphan_dirty, 1, __ATOMIC_RELEASE);
+    proc_job_mark_orphan_dirty(job);
     *old_out = old;
     *new_out = target;
     object_acquire(&target->base); // Post-unlock notification pin.

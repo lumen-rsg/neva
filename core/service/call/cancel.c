@@ -88,31 +88,7 @@ void service_fail_dispatched_call(NevaServicePort* port,
         service_cancel_calls(completed.caller_pid);
         return;
     }
-    if (caller->state == THREAD_BLOCKED
-        && caller->ipc_state == IPC_ASYNC_WAITING
-        && (caller->ipc_wait_slot == 0xFF
-            || caller->ipc_wait_slot == completed.async_slot)) {
-        ServiceCall ready = { 0 };
-        flags = spinlock_acquire_irqsave(&port->lock);
-        ServiceCall* call = &port->calls[index];
-        if (call->state == SERVICE_CALL_COMPLETED
-            && call->invocation_id == completed.invocation_id) {
-            ready = *call;
-            *call = (ServiceCall){ 0 };
-        }
-        spinlock_release(&port->lock);
-        spinlock_irq_restore(flags);
-        if (ready.invocation_id) {
-            TrapFrame* caller_frame = (TrapFrame*)caller->kernel_sp;
-            caller_frame->x[0] = ready.async_slot;
-            caller_frame->x[1] = ready.result;
-            caller_frame->x[2] = NEVA_INVALID_HANDLE;
-            caller->ipc_state = IPC_NONE;
-            caller->ipc_wait_slot = 0xFF;
-            service_release_call_resources(port, &ready);
-            object_release(&port->base);
-            scheduler_unblock(caller);
-        }
-    }
+    service_try_wake_async_waiter(port, caller, completed.invocation_id,
+                                  completed.async_slot);
     scheduler_thread_release(caller);
 }

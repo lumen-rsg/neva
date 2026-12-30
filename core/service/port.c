@@ -1,6 +1,50 @@
 #include "service/service_internal.h"
+#include "logical_device.h"
 
 static uint64_t port_rpc(NevaObject* object, const NevaMessage* message);
+
+void service_port_link_remote_locked(NevaServicePort* port,
+                                     NevaRemoteObject* remote) {
+    remote->prev = NULL;
+    remote->next = port->remotes;
+    if (port->remotes) port->remotes->prev = remote;
+    port->remotes = remote;
+}
+
+static int port_allows_mint_v2(const NevaServicePort* port, uint32_t object_type,
+                               uint64_t interface_id) {
+    if (!port || interface_id == 0
+        || !service_remote_type_matches_interface(object_type, interface_id)) {
+        return 0;
+    }
+    if (port->factory && port->factory->user_scoped) {
+        return object_type == NEVA_OBJECT_REMOTE_OBJECT
+            && interface_id == port->interface_id;
+    }
+    if (interface_id == port->interface_id) return 1;
+    if (port->interface_id == NEVA_BLOCK_VOLUME_INTERFACE_ID) {
+        return object_type == NEVA_OBJECT_REMOTE_OBJECT
+            && interface_id == NEVA_BLOCK_QUEUE_INTERFACE_ID;
+    }
+    if (port->interface_id == NEVA_MOUNT_PROVIDER_INTERFACE_ID
+        || port->interface_id == NEVA_NAMESPACE_INTERFACE_ID) {
+        return interface_id == NEVA_DIRECTORY_INTERFACE_ID
+            || interface_id == NEVA_FILE_INTERFACE_ID
+            || interface_id == NEVA_FILE_DESCRIPTION_INTERFACE_ID
+            || interface_id == NEVA_PAGER_FILE_INTERFACE_ID
+            || interface_id == NEVA_MOUNT_PROVIDER_INTERFACE_ID
+            || interface_id == NEVA_NAMESPACE_INTERFACE_ID;
+    }
+    if (port->interface_id == NEVA_TTY_CONTROLLER_INTERFACE_ID) {
+        return interface_id == NEVA_PTY_MASTER_INTERFACE_ID
+            || interface_id == NEVA_PTY_SLAVE_INTERFACE_ID;
+    }
+    if (port->interface_id == NEVA_DEVICE_MANAGER_INTERFACE_ID) {
+        return object_type == NEVA_OBJECT_REMOTE_OBJECT
+            && interface_id == NEVA_LOGICAL_DEVICE_INTERFACE_ID;
+    }
+    return 0;
+}
 
 static void port_destroy(NevaObject* object) {
     NevaServicePort* port = (NevaServicePort*)object;
@@ -32,8 +76,10 @@ const INevaObjectVTable g_port_vtable = {
 NevaStatus service_port_validate_pager_owner(
         NevaObject* object, const NevaThread* caller,
         uint32_t* generation_out) {
-    if (!object || object->type != NEVA_OBJECT_SERVICE_PORT || !caller
-        || !caller->service_domain || !generation_out) {
+    const NevaThread* owner = caller && caller->thread_group_leader
+        ? caller->thread_group_leader : caller;
+    if (!object || object->type != NEVA_OBJECT_SERVICE_PORT || !owner
+        || !owner->service_domain || !generation_out) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     NevaServicePort* port = (NevaServicePort*)object;
@@ -43,8 +89,8 @@ NevaStatus service_port_validate_pager_owner(
     if (!binding || binding->state != NEVA_SERVICE_BINDING_CURRENT
         || binding->generation != port->generation) {
         status = NEVA_STATUS_BAD_STATE;
-    } else if (binding->owner_pid != caller->id
-               || binding->domain != caller->service_domain) {
+    } else if (binding->owner_pid != owner->id
+               || binding->domain != owner->service_domain) {
         status = NEVA_STATUS_ACCESS_DENIED;
     } else {
         *generation_out = port->generation;
@@ -97,6 +143,45 @@ static uint64_t port_rpc(NevaObject* object, const NevaMessage* message) {
         spinlock_irq_restore(flags);
         return count;
     }
+    if (message->method == SERVICE_PORT_RPC_VERIFY_REMOTE) {
+        if (message->arg0 == 0 || message->arg0 > UINT32_MAX
+            || (message->arg1 != 0 && message->arg2 != sizeof(NevaRemoteObjectInfoV2))
+            || (message->arg1 == 0 && message->arg2 != 0)) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        NevaObject* target = process_handle_acquire(
+            message->caller, (neva_handle_t)message->arg0, 0, NULL);
+        if (!target || !service_remote_type_valid(target->type)) {
+            object_release(target);
+            return (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+        }
+        NevaRemoteObject* remote = (NevaRemoteObject*)target;
+        if (remote->port != port) {
+            object_release(target);
+            return (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED;
+        }
+        NevaStatus status = NEVA_STATUS_OK;
+        if (message->arg1 != 0) {
+            NevaRemoteObjectInfoV2 info = {
+                .magic = NEVA_REMOTE_INFO_MAGIC,
+                .version = NEVA_SERVICE_ABI_VERSION,
+                .size = sizeof(info),
+                .generation = port->generation,
+                .rights = remote->method_rights,
+                .flags = remote->flags,
+                .object_type = remote->base.type,
+                .interface_id = remote->interface_id,
+                .object_id = remote->object_id,
+                .port_id = port->port_id,
+            };
+            if (copy_to_rpc(message, (uintptr_t)message->arg1, &info,
+                            sizeof(info)) < 0) {
+                status = NEVA_STATUS_FAULT;
+            }
+        }
+        object_release(target);
+        return (uint64_t)(int64_t)status;
+    }
     if (message->method == SERVICE_PORT_RPC_MINT_REMOTE) {
         if (message->arg1 != sizeof(NevaRemoteMintV1)) {
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
@@ -117,22 +202,22 @@ static uint64_t port_rpc(NevaObject* object, const NevaMessage* message) {
         if (!remote) return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
         object_init_typed(&remote->base, &g_remote_vtable,
                           NEVA_OBJECT_REMOTE_OBJECT);
+        object_acquire(&remote->base); // Pin across list publication & registration.
         remote->port = (NevaServicePort*)object_acquire(&port->base);
         remote->interface_id = port->interface_id;
         remote->object_id = 0;
         remote->method_rights = mint.rights;
         remote->flags = mint.flags;
         uint64_t flags = spinlock_acquire_irqsave(&port->lock);
-        remote->next = port->remotes;
-        port->remotes = remote;
+        service_port_link_remote_locked(port, remote);
         spinlock_release(&port->lock);
         spinlock_irq_restore(flags);
         uint32_t rights = HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
             | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER;
         neva_handle_t handle = process_handle_register(message->caller,
                                                         &remote->base, rights);
+        object_release(&remote->base);
         if (handle == NEVA_INVALID_HANDLE) {
-            remote->base.vtable->destroy(&remote->base);
             return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
         }
         return handle;
@@ -150,8 +235,7 @@ static uint64_t port_rpc(NevaObject* object, const NevaMessage* message) {
             || mint.version != NEVA_SERVICE_ABI_VERSION
             || mint.size != sizeof(mint) || mint.rights == 0
             || (mint.flags & ~NEVA_REMOTE_FLAGS_MASK) != 0
-            || !service_remote_type_matches_interface(mint.object_type,
-                                                      mint.interface_id)
+            || !port_allows_mint_v2(port, mint.object_type, mint.interface_id)
             || mint.object_id == 0 || mint.reserved0 != 0
             || mint.reserved1 != 0) {
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
@@ -160,22 +244,22 @@ static uint64_t port_rpc(NevaObject* object, const NevaMessage* message) {
         if (!remote) return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
         object_init_typed(&remote->base, &g_remote_vtable,
                           (NevaObjectType)mint.object_type);
+        object_acquire(&remote->base); // Pin across list publication & registration.
         remote->port = (NevaServicePort*)object_acquire(&port->base);
         remote->interface_id = mint.interface_id;
         remote->object_id = mint.object_id;
         remote->method_rights = mint.rights;
         remote->flags = mint.flags;
         uint64_t flags = spinlock_acquire_irqsave(&port->lock);
-        remote->next = port->remotes;
-        port->remotes = remote;
+        service_port_link_remote_locked(port, remote);
         spinlock_release(&port->lock);
         spinlock_irq_restore(flags);
         uint32_t rights = HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
             | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER;
         neva_handle_t handle = process_handle_register(message->caller,
                                                         &remote->base, rights);
+        object_release(&remote->base);
         if (handle == NEVA_INVALID_HANDLE) {
-            remote->base.vtable->destroy(&remote->base);
             return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
         }
         return handle;
@@ -195,6 +279,7 @@ static uint64_t port_rpc(NevaObject* object, const NevaMessage* message) {
             || bind.reserved[0] != 0 || bind.reserved[1] != 0) {
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
         }
+        NevaThread* owner = thread_process_leader(message->caller);
         NevaObject* domain_object = process_handle_acquire_typed(
             message->caller, bind.domain_handle, HANDLE_RIGHT_ADMIN,
             NEVA_OBJECT_SERVICE_DOMAIN, NULL);
@@ -210,8 +295,7 @@ static uint64_t port_rpc(NevaObject* object, const NevaMessage* message) {
             }
         }
         if (!domain_object || !event_object
-            || message->caller->service_domain
-                   != (NevaServiceDomain*)domain_object) {
+            || owner->service_domain != (NevaServiceDomain*)domain_object) {
             object_release(domain_object);
             object_release(event_object);
             return (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED;
@@ -225,28 +309,21 @@ static uint64_t port_rpc(NevaObject* object, const NevaMessage* message) {
         }
         object_init_typed(&binding->base, &g_binding_vtable,
                           NEVA_OBJECT_SERVICE_BINDING);
+        object_acquire(&binding->base); // Local pin across admission & registration.
         binding->port = (NevaServicePort*)object_acquire(&port->base);
         binding->domain = (NevaServiceDomain*)domain_object;
         binding->receive_event = (NevaEvent*)event_object;
         binding->peer_event = NULL;
-        binding->owner_pid = message->caller->id;
+        binding->owner_pid = owner->id;
         binding->state = NEVA_SERVICE_BINDING_CURRENT;
-
-        neva_handle_t handle = process_handle_register(
-            message->caller, &binding->base,
-            HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
-                | HANDLE_RIGHT_ADMIN | HANDLE_RIGHT_INSPECT);
-        if (handle == NEVA_INVALID_HANDLE) {
-            binding->base.vtable->destroy(&binding->base);
-            return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
-        }
 
         uint64_t flags = spinlock_acquire_irqsave(&port->lock);
         int occupied = port->current_binding != NULL;
         if (occupied || bind.expected_generation != port->generation) {
+            binding->state = NEVA_SERVICE_BINDING_RETIRED;
             spinlock_release(&port->lock);
             spinlock_irq_restore(flags);
-            (void)process_handle_release(message->caller, handle);
+            object_release(&binding->base);
             return (uint64_t)(int64_t)(occupied
                 ? NEVA_STATUS_BUSY : NEVA_STATUS_STALE);
         }
@@ -256,6 +333,17 @@ static uint64_t port_rpc(NevaObject* object, const NevaMessage* message) {
         port->current_binding = binding;
         spinlock_release(&port->lock);
         spinlock_irq_restore(flags);
+
+        neva_handle_t handle = process_handle_register(
+            message->caller, &binding->base,
+            HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+                | HANDLE_RIGHT_ADMIN | HANDLE_RIGHT_INSPECT);
+        if (handle == NEVA_INVALID_HANDLE) {
+            service_retire_binding(binding);
+            object_release(&binding->base);
+            return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+        }
+        object_release(&binding->base);
         return handle;
     }
     return (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;

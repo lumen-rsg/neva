@@ -42,8 +42,7 @@ static inline void prng_lock_release(PrngLock* l, uint64_t flags) {
 }
 #endif
 
-static PrngLock g_prng_lock;
-static int g_lock_initialized = 0;
+static PrngLock g_prng_lock = { 0 };
 static uint8_t g_key[32];
 static uint64_t g_reseed_epoch = 0;
 static uint64_t g_bytes_since_reseed = 0;
@@ -60,13 +59,6 @@ static uint64_t read_arch_counter(void) {
 #else
     return 0;
 #endif
-}
-
-static void ensure_lock_init(void) {
-    if (!g_lock_initialized) {
-        prng_lock_init(&g_prng_lock);
-        g_lock_initialized = 1;
-    }
 }
 
 // ============================================================================
@@ -178,7 +170,6 @@ static PrngHwReadFn g_hw_rng_read = NULL;
 
 int prng_attach_hw_rng(PrngHwReadFn read_fn) {
     if (!read_fn) return -1;
-    ensure_lock_init();
     uint8_t hw_seed[32];
     size_t got = read_fn(hw_seed, sizeof(hw_seed));
     if (got == 0) return -1;
@@ -199,7 +190,6 @@ int prng_attach_hw_rng(PrngHwReadFn read_fn) {
 
 void prng_mix_entropy(const uint8_t* data, size_t len) {
     if (!data && len > 0) return;
-    ensure_lock_init();
     uint64_t flags = prng_lock_acquire(&g_prng_lock);
     mix_entropy_locked(data, len);
     g_entropy_flags |= NEVA_ENTROPY_STATUS_READY;
@@ -207,7 +197,6 @@ void prng_mix_entropy(const uint8_t* data, size_t len) {
 }
 
 void prng_seed(uint64_t seed) {
-    ensure_lock_init();
     uint64_t material[4];
     material[0] = seed;
 #if !defined(NEVA_HOST_TEST)
@@ -230,7 +219,6 @@ void prng_seed(uint64_t seed) {
 int prng_fill_bytes(uint8_t* out, size_t len) {
     if (!out && len > 0) return -1;
     if (len == 0) return 0;
-    ensure_lock_init();
 
     uint64_t flags = prng_lock_acquire(&g_prng_lock);
     if (!(g_entropy_flags & NEVA_ENTROPY_STATUS_READY)) {
@@ -239,14 +227,20 @@ int prng_fill_bytes(uint8_t* out, size_t len) {
         g_entropy_flags |= NEVA_ENTROPY_STATUS_READY;
     }
 
+    PrngHwReadFn hw_fn = NULL;
     if (g_hw_rng_read && g_bytes_since_reseed >= PRNG_HW_RESEED_INTERVAL) {
+        hw_fn = g_hw_rng_read;
+    }
+    if (hw_fn) {
+        prng_lock_release(&g_prng_lock, flags);
         uint8_t hw_buf[32];
-        size_t got = g_hw_rng_read(hw_buf, sizeof(hw_buf));
+        size_t got = hw_fn(hw_buf, sizeof(hw_buf));
+        flags = prng_lock_acquire(&g_prng_lock);
         if (got > 0) {
             mix_entropy_locked(hw_buf, got);
-            secure_zero(hw_buf, sizeof(hw_buf));
             g_bytes_since_reseed = 0;
         }
+        secure_zero(hw_buf, sizeof(hw_buf));
     }
 
     // Fast-key-erasure: block 0 rotates g_key with bytes [0..31] and yields
@@ -284,7 +278,6 @@ int prng_fill_bytes(uint8_t* out, size_t len) {
 }
 
 uint32_t prng_entropy_status(void) {
-    ensure_lock_init();
     uint64_t flags = prng_lock_acquire(&g_prng_lock);
     uint32_t status = g_entropy_flags;
     prng_lock_release(&g_prng_lock, flags);
@@ -297,18 +290,28 @@ uint64_t prng_next(void) {
     return val;
 }
 
+static uint64_t prng_uniform(uint64_t range) {
+    if (range <= 1ULL) return 0;
+    uint64_t threshold = (0ULL - range) % range;
+    for (;;) {
+        uint64_t r = prng_next();
+        if (r >= threshold) return r % range;
+    }
+}
+
 uint64_t prng_range(uint64_t lo, uint64_t hi) {
     if (hi <= lo) return lo;
-    uint64_t range = hi - lo;
-    uint64_t r = prng_next();
-    return lo + (r % range);
+    return lo + prng_uniform(hi - lo);
 }
 
 uint64_t prng_range_aligned(uint64_t lo, uint64_t hi, uint64_t alignment) {
-    lo = (lo + alignment - 1) & ~(alignment - 1);
-    hi = hi & ~(alignment - 1);
+    if (alignment == 0ULL || (alignment & (alignment - 1ULL)) != 0ULL) {
+        return lo;
+    }
+    if (lo > UINT64_MAX - (alignment - 1ULL)) return lo;
+    lo = (lo + alignment - 1ULL) & ~(alignment - 1ULL);
+    hi = hi & ~(alignment - 1ULL);
     if (hi <= lo) return lo;
-    uint64_t range = (hi - lo) / alignment;
-    uint64_t r = prng_next();
-    return lo + (r % range) * alignment;
+    uint64_t slots = (hi - lo) / alignment;
+    return lo + prng_uniform(slots) * alignment;
 }

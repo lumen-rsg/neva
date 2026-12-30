@@ -268,6 +268,14 @@ uint32_t mips32_handle_exception(TrapFrame* frame) {
     }
 
     if (exc == MIPS32_EXC_SYS) {
+        if ((frame->cp0_cause & 0x80000000U) != 0U) {
+            // SYSCALL in a branch delay slot is unsupported; fail cleanly.
+            frame->cp0_epc += MIPS32_INSN_SIZE_BYTES;
+            frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+            frame->syscall_ret_buf = 0U;
+            frame->syscall_ret_cnt = 1U;
+            goto out;
+        }
         frame->cp0_epc += MIPS32_INSN_SIZE_BYTES;
         for (size_t i = 0; i < 13; i++) frame->x[i] = 0;
         frame->x[8] = frame->regs[2];
@@ -283,6 +291,8 @@ uint32_t mips32_handle_exception(TrapFrame* frame) {
                                   (uintptr_t)frame->syscall_ret_buf,
                                   8U * sizeof(uint64_t)) < 0) {
                 frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+                frame->syscall_ret_buf = 0U;
+                frame->syscall_ret_cnt = 1U;
                 goto out;
             }
         }

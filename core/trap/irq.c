@@ -11,19 +11,17 @@
 // Debug: count unhandled IRQs and last unknown INTID
 volatile uint32_t g_unhandled_irq_count;
 volatile uint32_t g_last_unknown_intid;
-volatile uint32_t g_irq75_seen;      // INTID 75 acknowledged in handle_irq
-volatile uint32_t g_irq_nontimer;    // count of non-timer (INTID!=30) IRQs
 
 uint64_t handle_irq(TrapFrame* frame) {
     uint32_t intid = irq_controller_acknowledge();
+    if (irq_controller_is_spurious(intid)) {
+        return (uint64_t)frame;
+    }
 
     CpuLocal* cl = cpulocal_get();
     cl->preempt_requested = 0;
 
-    if (intid == 75) g_irq75_seen++;
-    if (intid != 30 && intid != 1) g_irq_nontimer++;
-
-    if (intid == 1) {
+    if (irq_controller_is_reschedule(intid)) {
         cl->preempt_requested = 1;
         irq_controller_eoi(intid);
         extern volatile int g_scheduler_active;
@@ -36,8 +34,8 @@ uint64_t handle_irq(TrapFrame* frame) {
     // Check if handler exists before dispatch
     extern int irq_has_handler(uint32_t intid);
     if (!irq_has_handler(intid)) {
-        g_unhandled_irq_count++;
-        g_last_unknown_intid = intid;
+        __atomic_fetch_add(&g_unhandled_irq_count, 1U, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_last_unknown_intid, intid, __ATOMIC_RELAXED);
     }
 
     irq_dispatch(intid);

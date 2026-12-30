@@ -157,6 +157,11 @@ int elf_load(AddressSpace* as, const void* image, size_t image_size,
                 }
             }
 
+#ifndef NEVA_HOST_TEST
+            if ((ph.p_flags & PF_X) != 0) {
+                mmu_sync_instruction_page(phys);
+            }
+#endif
             if (mmu_map_page(as, va, phys, pte_flags) < 0) {
                 LOG_ERROR0("ELF: failed to map page\n");
                 pmm_free_page(phys);

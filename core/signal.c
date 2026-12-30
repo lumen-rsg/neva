@@ -143,9 +143,15 @@ uint64_t signal_prepare_user_return(TrapFrame* frame) {
     if (!frame || !arch_trap_frame_is_user(frame)) {
         return (uint64_t)frame;
     }
-    service_process_refresh_job_control(scheduler_current_thread());
-    uint64_t flags = scheduler_signal_state_lock();
     NevaThread* current = scheduler_current_thread();
+    if (!current) return (uint64_t)frame;
+    service_process_refresh_job_control(current);
+    if (__atomic_load_n(&current->signals.pending, __ATOMIC_ACQUIRE) == 0U
+        && __atomic_load_n(&current->state, __ATOMIC_ACQUIRE) != THREAD_STOPPED) {
+        return (uint64_t)frame;
+    }
+    uint64_t flags = scheduler_signal_state_lock();
+    current = scheduler_current_thread();
     if (current && arch_trap_frame_is_user(frame) && current->state == THREAD_STOPPED) {
         scheduler_signal_state_unlock(flags);
         return scheduler_switch((uint64_t)frame);

@@ -3,6 +3,7 @@
 int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
                          int paired_transfer) {
     if (!frame || !caller || frame->x[0] > UINT32_MAX
+        || frame->x[4] > UINT32_MAX
         || frame->x[1] == 0 || frame->x[1] > 32
         || frame->x[5] > NEVA_SERVICE_PAYLOAD_MAX
         || (paired_transfer && (frame->x[7] == 0 || frame->x[7] > UINT32_MAX
@@ -58,6 +59,7 @@ int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
     }
     uint32_t payload_length = (uint32_t)frame->x[5];
     uintptr_t payload = 0;
+    uint8_t payload_writable = 0;
     if (payload_length > 0) {
         payload = ipc_buffer_allocate();
         if (!payload
@@ -71,6 +73,9 @@ int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
             frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_FAULT;
             return 0;
         }
+        payload_writable = (uint8_t)(user_range_accessible(
+            caller->address_space, (uintptr_t)frame->x[2],
+            payload_length, 1) != 0);
     }
     if (paired_transfer
         && !service_pair_payload_valid(payload, payload_length,
@@ -102,9 +107,19 @@ int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
     spinlock_irq_restore(registry_flags);
 
     if (!asynchronous) {
+        uint64_t ipc_flags = ipc_rendezvous_lock();
+        caller->kernel_sp = (uint64_t)frame;
+        caller->ipc_peer = 0;
+        caller->ipc_state = IPC_CALLING;
         scheduler_block_thread_until(caller, BLOCK_REASON_IPC_CALL,
                                      frame->x[6]);
+        ipc_rendezvous_unlock(ipc_flags);
     }
+    NevaThread* caller_leader = thread_process_leader(caller);
+    uint32_t exec_gen = caller_leader && caller_leader->service_process
+        ? __atomic_load_n(&caller_leader->service_process->exec_generation,
+                          __ATOMIC_ACQUIRE)
+        : 0U;
     NevaStatus status = NEVA_STATUS_OK;
     int activation = 0;
     NevaEvent* receive_event = NULL;
@@ -164,7 +179,10 @@ int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
             .state = SERVICE_CALL_QUEUED,
             .asynchronous = (uint8_t)asynchronous,
             .async_slot = async_slot,
+            .payload_writable = payload_writable,
             .caller_pid = caller->id,
+            .caller_exec_generation = exec_gen,
+            .caller_address_space = caller->address_space,
             .caller_euid = caller->euid,
             .caller_egid = caller->egid,
             .method = (uint32_t)frame->x[1],
@@ -200,7 +218,12 @@ int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
     spinlock_irq_restore(flags);
     object_release(object);
     if (status != NEVA_STATUS_OK) {
-        if (!asynchronous) scheduler_cancel_current_block(caller);
+        if (!asynchronous) {
+            uint64_t ipc_flags = ipc_rendezvous_lock();
+            caller->ipc_state = IPC_NONE;
+            scheduler_cancel_current_block(caller);
+            ipc_rendezvous_unlock(ipc_flags);
+        }
         for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
             object_release(transfer_objects[i]);
         }
@@ -225,5 +248,5 @@ int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
         frame->x[0] = async_slot;
         return 0;
     }
-    return 1;
+    return scheduler_commit_current_block(caller);
 }

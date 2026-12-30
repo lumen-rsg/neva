@@ -1,7 +1,8 @@
 #include "service/service_internal.h"
 
 int service_syscall_reply(TrapFrame* frame, NevaThread* server) {
-    if (!frame || !server || frame->x[0] > UINT32_MAX) {
+    if (!frame || !server || frame->x[0] > UINT32_MAX
+        || frame->x[3] > UINT32_MAX) {
         frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
         return 0;
     }
@@ -32,16 +33,19 @@ int service_syscall_reply(TrapFrame* frame, NevaThread* server) {
         || server->service_invocation_id != invocation) {
         int was_cancelled = (!call && server->service_binding == binding
                              && server->service_invocation_id == invocation);
+        if (was_cancelled) {
+            server->service_binding = NULL;
+            server->service_invocation_id = 0;
+            server->service_pager_id = 0;
+        }
+        int unmap_orphan = (!was_cancelled && !server->service_binding
+                            && server->service_invocation_id == 0);
         spinlock_release(&port->lock);
         spinlock_irq_restore(flags);
         if (was_cancelled) {
             ipc_window_unmap(server);
-            server->service_binding = NULL;
-            server->service_invocation_id = 0;
-            server->service_pager_id = 0;
             service_abort_received_handles(server);
-        } else if (!server->service_binding
-                   && server->service_invocation_id == 0) {
+        } else if (unmap_orphan) {
             ipc_window_unmap(server);
         }
         object_release(object);
@@ -51,19 +55,32 @@ int service_syscall_reply(TrapFrame* frame, NevaThread* server) {
     completed = *call;
     call->state = SERVICE_CALL_REPLYING;
     port->inflight_calls--;
-    spinlock_release(&port->lock);
-    spinlock_irq_restore(flags);
-    ipc_window_unmap(server);
     server->service_binding = NULL;
     server->service_invocation_id = 0;
     server->service_pager_id = 0;
+    spinlock_release(&port->lock);
+    spinlock_irq_restore(flags);
+    ipc_window_unmap(server);
     service_release_borrowed_handles(server);
     service_forget_durable_handles(server);
 
     NevaThread* caller = completed.pager_delivery
         ? NULL : scheduler_find_by_pid(completed.caller_pid);
+    int caller_replaced = 0;
+    if (caller && !completed.pager_delivery) {
+        NevaThread* caller_leader = thread_process_leader(caller);
+        uint32_t current_exec_gen = caller_leader && caller_leader->service_process
+            ? __atomic_load_n(&caller_leader->service_process->exec_generation,
+                              __ATOMIC_ACQUIRE)
+            : 0U;
+        if (caller->address_space != completed.caller_address_space
+            || current_exec_gen != completed.caller_exec_generation) {
+            caller_replaced = 1;
+        }
+    }
     uint64_t reply_result = frame->x[2];
-    if (caller && completed.payload_paddr && completed.payload_length
+    if (caller && !caller_replaced && completed.payload_paddr
+        && completed.payload_length && completed.payload_writable
         && copy_to_user(caller->address_space,
                         completed.payload_user_vaddr,
                         physical_to_kernel(completed.payload_paddr),
@@ -71,16 +88,18 @@ int service_syscall_reply(TrapFrame* frame, NevaThread* server) {
         reply_result = (uint64_t)(int64_t)NEVA_STATUS_FAULT;
     }
     neva_handle_t reply_handle = NEVA_INVALID_HANDLE;
-    if (caller && frame->x[3] != NEVA_INVALID_HANDLE
-        && frame->x[3] <= UINT32_MAX) {
+    if (caller && !caller_replaced && frame->x[3] != NEVA_INVALID_HANDLE) {
         reply_handle = process_handle_transfer(
             server, caller, (neva_handle_t)frame->x[3],
             HANDLE_RIGHT_KNOWN_MASK);
         if (reply_handle != NEVA_INVALID_HANDLE) {
             (void)process_handle_release(server, (neva_handle_t)frame->x[3]);
+        } else {
+            reply_result = (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
         }
     }
     int committed = 0;
+    int found_slot = 0;
     flags = spinlock_acquire_irqsave(&port->lock);
     for (uint32_t i = 0; i < port->inflight_limit; i++) {
         call = &port->calls[i];
@@ -88,19 +107,27 @@ int service_syscall_reply(TrapFrame* frame, NevaThread* server) {
             || call->invocation_id != invocation) {
             continue;
         }
-        if (completed.asynchronous) {
+        found_slot = 1;
+        if (caller_replaced) {
+            *call = (ServiceCall){ 0 };
+        } else if (completed.asynchronous) {
             call->state = SERVICE_CALL_COMPLETED;
             call->result = reply_result;
             call->reply_handle = reply_handle;
+            committed = 1;
         } else {
             *call = (ServiceCall){ 0 };
+            committed = 1;
         }
-        committed = 1;
         break;
     }
     spinlock_release(&port->lock);
     spinlock_irq_restore(flags);
     if (!committed) {
+        if (found_slot && caller_replaced) {
+            service_release_call_resources(port, &completed);
+            object_release(&port->base);
+        }
         if (caller && reply_handle != NEVA_INVALID_HANDLE) {
             (void)process_handle_release(caller, reply_handle);
         }
@@ -119,40 +146,16 @@ int service_syscall_reply(TrapFrame* frame, NevaThread* server) {
         object_release(&port->base);
     } else if (!completed.asynchronous) {
         service_release_call_resources(port, &completed);
-        if (caller) {
-            TrapFrame* caller_frame = (TrapFrame*)caller->kernel_sp;
-            caller_frame->x[0] = reply_result;
-            caller_frame->x[1] = reply_handle;
-            scheduler_unblock(caller);
+        if (caller
+            && !service_wake_sync_caller_thread(caller, reply_result,
+                                                reply_handle)
+            && reply_handle != NEVA_INVALID_HANDLE) {
+            (void)process_handle_release(caller, reply_handle);
         }
         object_release(&port->base);
-    } else if (caller && caller->state == THREAD_BLOCKED
-               && caller->ipc_state == IPC_ASYNC_WAITING
-               && (caller->ipc_wait_slot == 0xFF
-                   || caller->ipc_wait_slot == completed.async_slot)) {
-        TrapFrame* caller_frame = (TrapFrame*)caller->kernel_sp;
-        caller_frame->x[0] = completed.async_slot;
-        caller_frame->x[1] = reply_result;
-        caller_frame->x[2] = reply_handle;
-        caller->ipc_state = IPC_NONE;
-        caller->ipc_wait_slot = 0xFF;
-        flags = spinlock_acquire_irqsave(&port->lock);
-        ServiceCall* ready = NULL;
-        for (uint32_t i = 0; i < port->inflight_limit; i++) {
-            if (port->calls[i].state == SERVICE_CALL_COMPLETED
-                && port->calls[i].invocation_id == invocation) {
-                ready = &port->calls[i];
-                break;
-            }
-        }
-        if (ready) *ready = (ServiceCall){ 0 };
-        spinlock_release(&port->lock);
-        spinlock_irq_restore(flags);
-        if (ready) {
-            service_release_call_resources(port, &completed);
-            object_release(&port->base);
-            scheduler_unblock(caller);
-        }
+    } else if (caller) {
+        service_try_wake_async_waiter(port, caller, invocation,
+                                      completed.async_slot);
     }
     if (caller) scheduler_thread_release(caller);
     object_release(object);

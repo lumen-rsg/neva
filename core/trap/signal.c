@@ -43,13 +43,12 @@ TrapSyscallResult trap_sys_signal_suspend(TrapFrame* frame) {
 
 void trap_sys_signal_action(TrapFrame* frame, uint64_t syscall_nr) {
     NevaThread* current = scheduler_current_thread();
-    int sig = (int)frame->x[0];
-    sighandler_t new_handler = (sighandler_t)frame->x[1];
-
-    if (sig <= 0 || sig >= NSIG) {
+    if (frame->x[0] == 0 || frame->x[0] >= NSIG) {
         frame->x[0] = (uint64_t)-1;
         return;
     }
+    int sig = (int)frame->x[0];
+    sighandler_t new_handler = (sighandler_t)frame->x[1];
     int update = syscall_nr == SYS_SIGACTION || frame->x[3] != 0;
     if ((update && (sig == SIGKILL || sig == SIGSTOP))
         || (syscall_nr == SYS_SIGNAL_ACTION

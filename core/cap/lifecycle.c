@@ -12,12 +12,12 @@ typedef struct {
     uint32_t domain_accounted_count;
 } HandleCloseBatch;
 
-static void record_revoked_event_pid(uint32_t pids[32], uint32_t* count,
-                                   uint32_t pid) {
+static void record_revoked_event_pid(uint32_t pids[HANDLE_CLOSE_BATCH_CAP],
+                                     uint32_t* count, uint32_t pid) {
     for (uint32_t i = 0; i < *count; i++) {
         if (pids[i] == pid) return;
     }
-    if (*count < 32) pids[(*count)++] = pid;
+    if (*count < HANDLE_CLOSE_BATCH_CAP) pids[(*count)++] = pid;
 }
 
 static int detach_cloexec_locked(NevaThread* t, HandleCloseBatch* batch,
@@ -234,8 +234,7 @@ void process_handle_release_all(NevaThread* t) {
 
 int process_handle_revoke(NevaThread* caller, neva_handle_t handle,
                           uint32_t target_pid) {
-    uint32_t revoked_holder_pids[32] = { 0 };
-    uint32_t revoked_count = 0;
+    caller = cap_owner(caller);
     uint64_t irq_state = cap_lock();
     if (!caller || !caller->handles) {
         cap_unlock(irq_state);
@@ -248,35 +247,70 @@ int process_handle_revoke(NevaThread* caller, neva_handle_t handle,
     }
 
     NevaObject* obj = caller_entry->obj;
-    CapRef** pp = &obj->cap_refs;
-    while (*pp) {
-        CapRef* cur = *pp;
-        if (cur->holder != caller
-            && (target_pid == 0 || cur->holder->id == target_pid)) {
-            if (obj->type == NEVA_OBJECT_EVENT) {
-                record_revoked_event_pid(revoked_holder_pids, &revoked_count,
-                                         cur->holder->id);
+    obj->ref_count++; // Pin object across all revoke batches and notifications.
+    int is_event = obj->type == NEVA_OBJECT_EVENT;
+    cap_unlock(irq_state);
+
+    for (;;) {
+        CapRef* detached[HANDLE_CLOSE_BATCH_CAP] = { 0 };
+        NevaObject* domains[HANDLE_CLOSE_BATCH_CAP] = { 0 };
+        uint32_t revoked_holder_pids[HANDLE_CLOSE_BATCH_CAP] = { 0 };
+        uint32_t detached_count = 0;
+        uint32_t domain_count = 0;
+        uint32_t revoked_count = 0;
+        int more = 0;
+
+        irq_state = cap_lock();
+        CapRef** pp = &obj->cap_refs;
+        while (*pp) {
+            CapRef* cur = *pp;
+            if (cur->holder != caller
+                && (target_pid == 0 || cur->holder->id == target_pid)) {
+                if (detached_count >= HANDLE_CLOSE_BATCH_CAP) {
+                    more = 1;
+                    break;
+                }
+                if (is_event) {
+                    record_revoked_event_pid(revoked_holder_pids,
+                                             &revoked_count, cur->holder->id);
+                }
+                if (cur->holder->handles
+                    && cur->slot < cur->holder->handle_count) {
+                    HandleEntry* holder_entry = &cur->holder->handles[cur->slot];
+                    if (holder_entry->domain_accounted
+                        && cur->holder->service_domain) {
+                        NevaObject* dom =
+                            (NevaObject*)(void*)cur->holder->service_domain;
+                        dom->ref_count++;
+                        domains[domain_count++] = dom;
+                    }
+                    cap_clear_entry_locked(holder_entry);
+                }
+                if (obj->ref_count > 0) obj->ref_count--;
+                *pp = cur->next;
+                detached[detached_count++] = cur;
+            } else {
+                pp = &cur->next;
             }
-            if (cur->holder->handles[cur->slot].domain_accounted) {
-                cap_release_domain_handles(cur->holder, 1);
-            }
-            cap_clear_entry_locked(&cur->holder->handles[cur->slot]);
-            obj->ref_count--;
-            *pp = cur->next;
-            kfree(cur);
-        } else {
-            pp = &cur->next;
         }
+        cap_unlock(irq_state);
+
+        for (uint32_t i = 0; i < detached_count; i++) {
+            kfree(detached[i]);
+        }
+        for (uint32_t i = 0; i < domain_count; i++) {
+            cap_release_domain_handles_object(domains[i], 1);
+            object_release(domains[i]);
+        }
+        if (is_event) {
+            for (uint32_t i = 0; i < revoked_count; i++) {
+                event_capability_removed((NevaEvent*)obj,
+                                         revoked_holder_pids[i]);
+            }
+        }
+        if (!more) break;
     }
 
-    NevaObject* destroy = obj->ref_count == 0 && obj->vtable
-        && obj->vtable->destroy ? obj : NULL;
-    cap_unlock(irq_state);
-    if (!destroy && obj->type == NEVA_OBJECT_EVENT) {
-        for (uint32_t i = 0; i < revoked_count; i++) {
-            event_capability_removed((NevaEvent*)obj, revoked_holder_pids[i]);
-        }
-    }
-    cap_object_destroy(destroy);
+    object_release(obj);
     return 0;
 }

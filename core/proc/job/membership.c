@@ -51,7 +51,7 @@ NevaStatus proc_group_attach_locked(NevaJobControl* job,
         process->process_group_id = group->process_group_id;
         process->process_group_generation = group->generation;
         process->job_flags = NEVA_PROCESS_JOB_FLAG_ATTACHED | process_flags;
-        __atomic_store_n(&job->orphan_dirty, 1, __ATOMIC_RELEASE);
+        proc_job_mark_orphan_dirty(job);
         if (process->thread) {
             process->thread->service_process_group_id = group->process_group_id;
             process->thread->service_process_group_generation = group->generation;
@@ -102,16 +102,7 @@ uint64_t proc_job_create_group(NevaJobControl* job,
     group->leader_process_id = leader->process_id;
     group->leader_process_generation = leader->generation;
 
-    neva_handle_t handle = process_handle_register(
-        message->caller, &group->base,
-        HANDLE_RIGHT_RPC | HANDLE_RIGHT_ADMIN | HANDLE_RIGHT_INSPECT
-            | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_TRANSFER);
-    if (handle == NEVA_INVALID_HANDLE) {
-        group->base.vtable->destroy(&group->base);
-        object_release(object);
-        return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
-    }
-
+    object_acquire(&group->base);  // Local transaction pin across publish.
     object_acquire(&leader->base); // Prepared group membership ownership.
     object_acquire(&group->base);  // Prepared Process membership ownership.
     object_acquire(&group->base);  // Prepared Job registry ownership.
@@ -141,16 +132,29 @@ uint64_t proc_job_create_group(NevaJobControl* job,
     }
     spinlock_release(&job->lock);
     spinlock_irq_restore(flags);
-    object_release(object);
     if (status != NEVA_STATUS_OK) {
+        object_release(object);
         object_release(&leader->base);
         object_release(&group->base);
         object_release(&group->base);
-        (void)process_handle_release(message->caller, handle);
+        object_release(&group->base);
         return (uint64_t)(int64_t)status;
     }
+
+    neva_handle_t handle = process_handle_register(
+        message->caller, &group->base,
+        HANDLE_RIGHT_RPC | HANDLE_RIGHT_ADMIN | HANDLE_RIGHT_INSPECT
+            | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_TRANSFER);
+    if (handle == NEVA_INVALID_HANDLE) {
+        proc_job_control_detach_exit(leader);
+        object_release(object);
+        object_release(&group->base);
+        return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+    }
+    object_release(object);
     proc_job_refresh_orphans(job);
     (void)event_signal(group->state_event, 1);
+    object_release(&group->base); // Release local transaction pin.
     return handle;
 }
 
@@ -227,7 +231,7 @@ uint64_t proc_job_change_member(NevaJobControl* job,
                 process->process_group_id = 0;
                 process->process_group_generation = 0;
                 process->job_flags = 0;
-                __atomic_store_n(&job->orphan_dirty, 1, __ATOMIC_RELEASE);
+                proc_job_mark_orphan_dirty(job);
                 release_process = process;
                 release_group = group;
                 if (group->member_count == 0) {

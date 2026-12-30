@@ -5,10 +5,22 @@
 
 void trap_sys_setuid(TrapFrame* frame) {
     NevaThread* current = scheduler_current_thread();
+    NevaThread* owner = thread_process_leader(current);
+    if (!owner || frame->x[0] > UINT16_MAX) {
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
     uint16_t new_uid = (uint16_t)frame->x[0];
-    if (new_uid == current->uid || new_uid == current->euid
-        || new_uid == current->suid) {
-        current->euid = new_uid;
+    if (owner->euid == 0) {
+        owner->uid = new_uid;
+        owner->euid = new_uid;
+        owner->suid = new_uid;
+        service_process_sync_credentials(owner);
+        frame->x[0] = 0;
+    } else if (new_uid == owner->uid || new_uid == owner->euid
+               || new_uid == owner->suid) {
+        owner->euid = new_uid;
+        service_process_sync_credentials(owner);
         frame->x[0] = 0;
     } else {
         frame->x[0] = (uint64_t)-1;
@@ -17,10 +29,22 @@ void trap_sys_setuid(TrapFrame* frame) {
 
 void trap_sys_setgid(TrapFrame* frame) {
     NevaThread* current = scheduler_current_thread();
+    NevaThread* owner = thread_process_leader(current);
+    if (!owner || frame->x[0] > UINT16_MAX) {
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
     uint16_t new_gid = (uint16_t)frame->x[0];
-    if (new_gid == current->gid || new_gid == current->egid
-        || new_gid == current->sgid) {
-        current->egid = new_gid;
+    if (owner->euid == 0) {
+        owner->gid = new_gid;
+        owner->egid = new_gid;
+        owner->sgid = new_gid;
+        service_process_sync_credentials(owner);
+        frame->x[0] = 0;
+    } else if (new_gid == owner->gid || new_gid == owner->egid
+               || new_gid == owner->sgid) {
+        owner->egid = new_gid;
+        service_process_sync_credentials(owner);
         frame->x[0] = 0;
     } else {
         frame->x[0] = (uint64_t)-1;
@@ -29,10 +53,16 @@ void trap_sys_setgid(TrapFrame* frame) {
 
 void trap_sys_seteuid(TrapFrame* frame) {
     NevaThread* current = scheduler_current_thread();
+    NevaThread* owner = thread_process_leader(current);
+    if (!owner || frame->x[0] > UINT16_MAX) {
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
     uint16_t new_euid = (uint16_t)frame->x[0];
-    if (new_euid == current->uid || new_euid == current->euid
-        || new_euid == current->suid) {
-        current->euid = new_euid;
+    if (owner->euid == 0 || new_euid == owner->uid || new_euid == owner->euid
+        || new_euid == owner->suid) {
+        owner->euid = new_euid;
+        service_process_sync_credentials(owner);
         frame->x[0] = 0;
     } else {
         frame->x[0] = (uint64_t)-1;
@@ -41,10 +71,16 @@ void trap_sys_seteuid(TrapFrame* frame) {
 
 void trap_sys_setegid(TrapFrame* frame) {
     NevaThread* current = scheduler_current_thread();
+    NevaThread* owner = thread_process_leader(current);
+    if (!owner || frame->x[0] > UINT16_MAX) {
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
     uint16_t new_egid = (uint16_t)frame->x[0];
-    if (new_egid == current->gid || new_egid == current->egid
-        || new_egid == current->sgid) {
-        current->egid = new_egid;
+    if (owner->euid == 0 || new_egid == owner->gid || new_egid == owner->egid
+        || new_egid == owner->sgid) {
+        owner->egid = new_egid;
+        service_process_sync_credentials(owner);
         frame->x[0] = 0;
     } else {
         frame->x[0] = (uint64_t)-1;
@@ -53,25 +89,31 @@ void trap_sys_setegid(TrapFrame* frame) {
 
 void trap_sys_getgroups(TrapFrame* frame) {
     NevaThread* current = scheduler_current_thread();
+    NevaThread* owner = thread_process_leader(current);
     uint64_t max_count = frame->x[1];
-    if (max_count > 16) {
+    if (!owner || max_count > 16) {
         frame->x[0] = (uint64_t)-1;
         return;
     }
 
-    int count = current->ngroups;
+    int count = owner->ngroups;
     if ((uint64_t)count > max_count) count = (int)max_count;
     if (count > 0
         && copy_to_user(current->address_space, (uintptr_t)frame->x[0],
-                        current->groups, (size_t)count * sizeof(uint16_t)) < 0) {
+                        owner->groups, (size_t)count * sizeof(uint16_t)) < 0) {
         frame->x[0] = (uint64_t)-1;
         return;
     }
-    frame->x[0] = (uint64_t)current->ngroups;
+    frame->x[0] = (uint64_t)owner->ngroups;
 }
 
 void trap_sys_credential_mint(TrapFrame* frame) {
     NevaThread* current = scheduler_current_thread();
+    if (frame->x[0] > UINT32_MAX || frame->x[1] > UINT32_MAX
+        || frame->x[2] > UINT32_MAX) {
+        frame->x[0] = NEVA_INVALID_HANDLE;
+        return;
+    }
     NevaObject* authority = process_handle_acquire_typed(
         current, (neva_handle_t)frame->x[0], HANDLE_RIGHT_WRITE,
         NEVA_OBJECT_CREDENTIAL_AUTHORITY, NULL);
@@ -104,6 +146,10 @@ void trap_sys_credential_mint(TrapFrame* frame) {
 
 void trap_sys_credential_apply(TrapFrame* frame) {
     NevaThread* current = scheduler_current_thread();
+    if (frame->x[0] > UINT32_MAX) {
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
     neva_handle_t token_handle = (neva_handle_t)frame->x[0];
     NevaObject* token = process_handle_acquire_typed(
         current, token_handle, HANDLE_RIGHT_READ,
@@ -112,8 +158,12 @@ void trap_sys_credential_apply(TrapFrame* frame) {
         frame->x[0] = (uint64_t)-1;
         return;
     }
-    int result = credential_apply(current, token);
+    NevaThread* owner = thread_process_leader(current);
+    int result = credential_apply(owner, token);
     object_release(token);
-    if (result == 0) process_handle_release(current, token_handle);
+    if (result == 0) {
+        service_process_sync_credentials(owner);
+        process_handle_release(current, token_handle);
+    }
     frame->x[0] = (uint64_t)result;
 }

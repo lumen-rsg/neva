@@ -7,9 +7,14 @@ static void remote_destroy(NevaObject* object) {
     NevaServicePort* port = remote->port;
     NevaEvent* event = NULL;
     uint64_t flags = spinlock_acquire_irqsave(&port->lock);
-    NevaRemoteObject** link = &port->remotes;
-    while (*link && *link != remote) link = &(*link)->next;
-    if (*link) *link = remote->next;
+    if (remote->prev) {
+        remote->prev->next = remote->next;
+    } else if (port->remotes == remote) {
+        port->remotes = remote->next;
+    }
+    if (remote->next) remote->next->prev = remote->prev;
+    remote->prev = NULL;
+    remote->next = NULL;
     if (port->current_binding && port->current_binding->receive_event) {
         event = (NevaEvent*)object_acquire(&port->current_binding->receive_event->base);
     }
@@ -95,6 +100,7 @@ static uint64_t remote_rpc(NevaObject* object, const NevaMessage* message) {
             .object_type = remote->base.type,
             .interface_id = remote->interface_id,
             .object_id = remote->object_id,
+            .port_id = remote->port->port_id,
         };
         return copy_to_rpc(message, (uintptr_t)message->arg0, &info,
                            sizeof(info)) < 0

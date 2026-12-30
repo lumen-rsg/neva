@@ -20,15 +20,27 @@ NevaStatus service_process_prepare_fork(NevaThread* parent,
     object_acquire(&process->base); // Unpublished fork transaction ownership.
     process->parent_process_id = parent->id;
 
-    VmQuota zero_quota = { 0 };
-    NevaStatus status = proc_domain_reserve_process(domain, &zero_quota, 0);
+    VmQuota child_quota;
+    vm_quota_snapshot(&child->address_space->vm, &child_quota);
+    uint32_t cloned_handles = 0;
+    if (child->handles) {
+        for (uint32_t slot = 1; slot < child->handle_count; slot++) {
+            if (child->handles[slot].obj) cloned_handles++;
+        }
+    }
+    NevaStatus status = proc_domain_reserve_process(domain, &child_quota,
+                                                    cloned_handles);
     if (status != NEVA_STATUS_OK) {
         object_release(&process->base);
         return status;
     }
+    process->reserved_quota = child_quota;
+    process->reserved_handles = cloned_handles;
+
     int domain_published = 0;
     if (proc_domain_publish_member(domain, child->id) < 0) {
-        proc_domain_release_reservation(domain, &zero_quota, 0, child->id);
+        proc_domain_release_reservation(domain, &child_quota, cloned_handles,
+                                        child->id);
         object_release(&process->base);
         return NEVA_STATUS_BAD_STATE;
     }
@@ -55,7 +67,8 @@ NevaStatus service_process_prepare_fork(NevaThread* parent,
         if (status != NEVA_STATUS_OK) {
             object_release(&process->base);
             object_release(&group->base);
-            proc_domain_release_reservation(domain, &zero_quota, 0, child->id);
+            proc_domain_release_reservation(domain, &child_quota,
+                                            cloned_handles, child->id);
             object_release(&process->base);
             return status;
         }
@@ -68,11 +81,17 @@ NevaStatus service_process_prepare_fork(NevaThread* parent,
     if (status != NEVA_STATUS_OK) {
         if (attached) proc_job_control_detach_exit(process);
         if (domain_published) {
-            proc_domain_release_reservation(domain, &zero_quota, 0, child->id);
+            proc_domain_release_reservation(domain, &child_quota,
+                                            cloned_handles, child->id);
         }
         object_release(&process->base);
         return status;
     }
+    vm_quota_set_parent(&child->address_space->vm, domain,
+                        proc_domain_quota_charge, proc_domain_quota_release);
+    // Address-space teardown releases live VM charges; keep handle/process
+    // reservation on NevaProcessObject for lifecycle teardown.
+    process->reserved_quota = (VmQuota){ 0 };
     object_acquire(&process->base); // Scheduler lifecycle ownership.
     child->service_process = process;
     child->service_domain = domain;
@@ -87,8 +106,8 @@ void service_process_abort_fork(NevaThread* parent, NevaThread* child,
     NevaProcessObject* process = child->service_process;
     NevaServiceDomain* domain = child->service_domain;
     proc_job_control_detach_exit(process);
-    VmQuota zero_quota = { 0 };
-    proc_domain_release_reservation(domain, &zero_quota, 0, child->id);
+    proc_domain_release_reservation(domain, &process->reserved_quota,
+                                    process->reserved_handles, child->id);
     child->service_process = NULL;
     child->service_domain = NULL;
     object_release(&process->base);

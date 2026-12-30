@@ -186,7 +186,7 @@ __secondary_phys:
     dsb sy
     isb
     ldr x1, =g_cpu_locals
-    mov x2, #72
+    mov x2, #128
     madd x1, x20, x2, x1
     msr tpidr_el1, x1
     mrs x1, cpacr_el1
@@ -200,6 +200,7 @@ __secondary_phys:
     mov x29, xzr
     mov x30, xzr
     cbnz x20, .L_secondary_c
+    bl stack_protector_init_boot
     mov x0, x19
     bl kmain
 .L_secondary_c:
@@ -226,5 +227,38 @@ switch_to_user_mode:
     // 3. Set the User Mode Stack Pointer
     msr sp_el0, x1
 
-    // 4. ERET acts as a "return from exception", forcing the CPU into EL0!
+    // 4. Scrub general-purpose registers so no kernel pointers leak to EL0
+    mov x0, xzr
+    mov x1, xzr
+    mov x2, xzr
+    mov x3, xzr
+    mov x4, xzr
+    mov x5, xzr
+    mov x6, xzr
+    mov x7, xzr
+    mov x8, xzr
+    mov x9, xzr
+    mov x10, xzr
+    mov x11, xzr
+    mov x12, xzr
+    mov x13, xzr
+    mov x14, xzr
+    mov x15, xzr
+    mov x16, xzr
+    mov x17, xzr
+    mov x18, xzr
+    mov x19, xzr
+    mov x20, xzr
+    mov x21, xzr
+    mov x22, xzr
+    mov x23, xzr
+    mov x24, xzr
+    mov x25, xzr
+    mov x26, xzr
+    mov x27, xzr
+    mov x28, xzr
+    mov x29, xzr
+    mov x30, xzr
+
+    // 5. ERET acts as a "return from exception", forcing the CPU into EL0!
     eret

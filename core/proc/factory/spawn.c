@@ -130,17 +130,18 @@ NevaStatus proc_factory_authorize_user(NevaProcessFactory* factory,
                                        NevaThread* caller, int claim) {
     if (!factory || !caller) return NEVA_STATUS_INVALID_ARGUMENT;
     if (!factory->user_scoped) return NEVA_STATUS_OK;
-    if (caller->euid == 0) return NEVA_STATUS_ACCESS_DENIED;
+    NevaThread* owner = thread_process_leader(caller);
+    if (!owner || owner->euid == 0) return NEVA_STATUS_ACCESS_DENIED;
 
     uint64_t flags = spinlock_acquire_irqsave(&factory->lock);
     NevaStatus status = NEVA_STATUS_OK;
     if (!factory->owner_bound && claim) {
-        factory->owner_pid = caller->id;
-        factory->owner_uid = caller->euid;
+        factory->owner_pid = owner->id;
+        factory->owner_uid = owner->euid;
         factory->owner_bound = 1;
     } else if (factory->owner_bound
-               && (factory->owner_pid != caller->id
-                   || factory->owner_uid != caller->euid)) {
+               && (factory->owner_pid != owner->id
+                   || factory->owner_uid != owner->euid)) {
         status = NEVA_STATUS_ACCESS_DENIED;
     }
     spinlock_release(&factory->lock);
@@ -315,6 +316,13 @@ NevaStatus proc_factory_spawn(NevaProcessFactory* factory,
     }
     for (uint16_t i = 0; i < child_handle_count; i++) {
         if (child_handles[i] != predicted[i]) {
+            if (caller_process != NEVA_INVALID_HANDLE) {
+                (void)process_handle_release(message->caller, caller_process);
+            }
+            proc_domain_release_reservation(domain, &child_quota,
+                                            child_handle_count, child->id);
+            scheduler_cancel_thread_reservation();
+            process_destroy_unpublished(child);
             status = NEVA_STATUS_BAD_STATE;
             goto release_pins;
         }
@@ -325,6 +333,16 @@ NevaStatus proc_factory_spawn(NevaProcessFactory* factory,
     child->service_domain = domain;
     child->intrinsic_process_handle = child_handles[0];
     if (proc_domain_publish_member(domain, child->id) < 0) {
+        if (caller_process != NEVA_INVALID_HANDLE) {
+            (void)process_handle_release(message->caller, caller_process);
+        }
+        proc_domain_release_reservation(domain, &child_quota,
+                                        child_handle_count, child->id);
+        child->service_process = NULL;
+        child->service_domain = NULL;
+        object_release(&process->base);
+        scheduler_cancel_thread_reservation();
+        process_destroy_unpublished(child);
         status = NEVA_STATUS_BAD_STATE;
         goto release_pins;
     }
@@ -335,7 +353,18 @@ NevaStatus proc_factory_spawn(NevaProcessFactory* factory,
     process->reserved_quota = (VmQuota){ 0 };
     status = process_publish_capability(
         child, (view.header.flags & NEVA_SPAWN_FLAG_START_SUSPENDED) != 0);
-    if (status == NEVA_STATUS_OK) status = (NevaStatus)caller_process;
+    if (status != NEVA_STATUS_OK) {
+        if (caller_process != NEVA_INVALID_HANDLE) {
+            (void)process_handle_release(message->caller, caller_process);
+        }
+        proc_domain_release_reservation(domain, &process->reserved_quota,
+                                        process->reserved_handles,
+                                        process->process_id);
+        object_release(&process->base);
+        scheduler_cancel_thread_reservation();
+        goto release_pins;
+    }
+    status = (NevaStatus)caller_process;
 
 release_pins:
     for (uint16_t i = 0; i < view.header.binding_count; i++) {

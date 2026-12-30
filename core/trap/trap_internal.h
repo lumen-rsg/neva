@@ -71,6 +71,11 @@ void trap_sys_setegid(TrapFrame* frame);
 void trap_sys_getgroups(TrapFrame* frame);
 void trap_sys_credential_mint(TrapFrame* frame);
 void trap_sys_credential_apply(TrapFrame* frame);
+void service_process_sync_credentials(NevaThread* thread);
+
+// Architecture IRQ classification helpers (implemented in adapters/arch/*)
+int irq_controller_is_spurious(uint32_t intid);
+int irq_controller_is_reschedule(uint32_t intid);
 
 // Synchronization & byte streams
 void trap_sys_byte_stream_create(TrapFrame* frame);

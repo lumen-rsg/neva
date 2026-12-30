@@ -164,8 +164,13 @@ static uint64_t factory_rpc(NevaObject* object, const NevaMessage* message) {
             return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
         }
         object_init_typed(&port->base, &g_port_vtable, NEVA_OBJECT_SERVICE_PORT);
+        object_acquire(&port->base); // Creator pin across g_ports[] publication.
         port->activation_event = activation;
         port->factory = (NevaProcessFactory*)object_acquire(&factory->base);
+        port->port_id = __atomic_fetch_add(&g_next_port_id, 1ULL, __ATOMIC_RELAXED);
+        if (port->port_id == 0) {
+            port->port_id = __atomic_fetch_add(&g_next_port_id, 1ULL, __ATOMIC_RELAXED);
+        }
         port->interface_id = create.interface_id;
         port->generation = 1;
         port->next_invocation = 1;
@@ -176,13 +181,7 @@ static uint64_t factory_rpc(NevaObject* object, const NevaMessage* message) {
         port->calls = (ServiceCall*)kmalloc(
             (size_t)create.inflight_limit * sizeof(*port->calls));
         if (!port->calls) {
-            if (activation) object_release(&activation->base);
-            object_release(&factory->base);
-            kfree(port);
-            factory_flags = spinlock_acquire_irqsave(&factory->lock);
-            factory->port_count--;
-            spinlock_release(&factory->lock);
-            spinlock_irq_restore(factory_flags);
+            object_release(&port->base);
             return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
         }
 
@@ -198,22 +197,15 @@ static uint64_t factory_rpc(NevaObject* object, const NevaMessage* message) {
         spinlock_release(&g_port_registry_lock);
         spinlock_irq_restore(registry_flags);
         if (registry_slot < 0) {
-            if (activation) object_release(&activation->base);
-            kfree(port->calls);
-            object_release(&factory->base);
-            kfree(port);
-            factory_flags = spinlock_acquire_irqsave(&factory->lock);
-            factory->port_count--;
-            spinlock_release(&factory->lock);
-            spinlock_irq_restore(factory_flags);
+            object_release(&port->base);
             return (uint64_t)(int64_t)NEVA_STATUS_LIMIT_REACHED;
         }
         neva_handle_t handle = process_handle_register(
             message->caller, &port->base,
             HANDLE_RIGHT_RPC | HANDLE_RIGHT_ADMIN | HANDLE_RIGHT_INSPECT
                 | (factory->user_scoped ? 0 : HANDLE_RIGHT_TRANSFER));
+        object_release(&port->base);
         if (handle == NEVA_INVALID_HANDLE) {
-            port->base.vtable->destroy(&port->base);
             return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
         }
         return handle;

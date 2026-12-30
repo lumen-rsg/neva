@@ -4,6 +4,7 @@
 #include "boot_bundle_blob.h"
 #include "handle.h"
 #include "init_manifest.h"
+#include "spinlock.h"
 #include "user_access.h"
 #include "vfs.h"
 
@@ -18,6 +19,7 @@ typedef struct {
 
 typedef struct {
     IFile interface;
+    SpinLock lock;
     BootBundleObject* bundle;
     NevaBootArtifactView artifact;
     size_t offset;
@@ -46,17 +48,30 @@ static uint64_t artifact_rpc(NevaObject* object, const NevaMessage* message) {
     if (message->method == FILE_RPC_SIZE) return file->artifact.size;
     if (message->method == FILE_RPC_SEEK) {
         if (message->arg0 > file->artifact.size) return (uint64_t)-1;
+        uint64_t flags = spinlock_acquire_irqsave(&file->lock);
         file->offset = (size_t)message->arg0;
-        return file->offset;
+        size_t pos = file->offset;
+        spinlock_release(&file->lock);
+        spinlock_irq_restore(flags);
+        return pos;
     }
     if (message->method == FILE_RPC_READ) {
+        uint64_t flags = spinlock_acquire_irqsave(&file->lock);
+        if (file->offset >= file->artifact.size) {
+            spinlock_release(&file->lock);
+            spinlock_irq_restore(flags);
+            return 0;
+        }
+        size_t start = file->offset;
+        size_t remaining = file->artifact.size - start;
         size_t count = (size_t)message->arg1;
         if (count > FILE_RPC_IO_MAX) count = FILE_RPC_IO_MAX;
-        if (count > file->artifact.size - file->offset) {
-            count = file->artifact.size - file->offset;
-        }
+        if (count > remaining) count = remaining;
+        spinlock_release(&file->lock);
+        spinlock_irq_restore(flags);
+
         if (count == 0) return 0;
-        const uint8_t* source = file->artifact.bytes + file->offset;
+        const uint8_t* source = file->artifact.bytes + start;
         if (message->caller) {
             if (!rpc_range_accessible(message, (uintptr_t)message->arg0,
                                       count, 1)
@@ -71,7 +86,12 @@ static uint64_t artifact_rpc(NevaObject* object, const NevaMessage* message) {
                 target[index] = source[index];
             }
         }
-        file->offset += count;
+        flags = spinlock_acquire_irqsave(&file->lock);
+        size_t next_offset = start + count;
+        if (next_offset > file->artifact.size) next_offset = file->artifact.size;
+        file->offset = next_offset;
+        spinlock_release(&file->lock);
+        spinlock_irq_restore(flags);
         return count;
     }
     return (uint64_t)-1;

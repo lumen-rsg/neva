@@ -70,6 +70,21 @@ static inline void cap_release_domain_handles(NevaThread* thread,
 #endif
 }
 
+#ifndef NEVA_HOST_TEST
+extern void service_domain_release_handles_object(NevaObject* domain_obj,
+                                                  uint32_t count);
+#endif
+
+static inline void cap_release_domain_handles_object(NevaObject* domain_obj,
+                                                     uint32_t count) {
+#ifdef NEVA_HOST_TEST
+    (void)domain_obj;
+    (void)count;
+#else
+    service_domain_release_handles_object(domain_obj, count);
+#endif
+}
+
 uint64_t cap_lock(void);
 void cap_unlock(uint64_t irq_state);
 void cap_lock_release_only(void);

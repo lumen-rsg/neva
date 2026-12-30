@@ -9,9 +9,12 @@ struct NevaThread;
 uintptr_t ipc_buffer_allocate(void);
 void ipc_buffer_release(uintptr_t paddr);
 
-// Replace the fixed receive window transactionally. Mapping ownership is
+// Replace the per-thread receive window transactionally. Mapping ownership is
 // separate from the sender's bounce-page ownership reference.
 int ipc_window_map(struct NevaThread* receiver, uintptr_t paddr, uint32_t length);
+int ipc_window_map_at(struct NevaThread* receiver, uintptr_t paddr,
+                      uint32_t length, uintptr_t* vaddr_out);
+uintptr_t ipc_window_vaddr(const struct NevaThread* receiver);
 void ipc_window_unmap(struct NevaThread* receiver);
 
 // Release all IPC pages and receive mappings owned by a process. Safe to call

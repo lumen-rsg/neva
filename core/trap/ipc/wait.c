@@ -11,12 +11,17 @@ TrapSyscallResult trap_sys_ipc_wait(TrapFrame* frame) {
         for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {
             if (waiter->async_slots[s].target_pid != 0
                 && waiter->async_slots[s].completed) {
-                uint64_t ret = ((uint64_t)s << 32) | waiter->async_slots[s].retval;
+                uint64_t ret = ((uint64_t)s << 32)
+                    | (waiter->async_slots[s].retval & 0xFFFFFFFFULL);
                 if (waiter->async_slots[s].buf_paddr) {
                     ipc_buffer_release(waiter->async_slots[s].buf_paddr);
+                    waiter->async_slots[s].buf_paddr = 0;
+                    waiter->async_slots[s].buf_len = 0;
                 }
                 waiter->async_slots[s].target_pid = 0;
-                waiter->async_count--;
+                waiter->async_slots[s].completed = 0;
+                waiter->async_slots[s].msg.caller = NULL;
+                if (waiter->async_count > 0) waiter->async_count--;
                 frame->x[0] = ret;
                 ipc_rendezvous_unlock(ipc_irq_state);
                 return trap_syscall_continue();
@@ -34,19 +39,24 @@ TrapSyscallResult trap_sys_ipc_wait(TrapFrame* frame) {
         return trap_syscall_continue();
     }
 
-    int s = (int)slot_param;
-    if (s < 0 || s >= IPC_ASYNC_SLOTS || waiter->async_slots[s].target_pid == 0) {
+    if (slot_param >= IPC_ASYNC_SLOTS
+        || waiter->async_slots[slot_param].target_pid == 0) {
         frame->x[0] = (uint64_t)-1;
         ipc_rendezvous_unlock(ipc_irq_state);
         return trap_syscall_continue();
     }
+    int s = (int)slot_param;
     if (waiter->async_slots[s].completed) {
         uint64_t ret = waiter->async_slots[s].retval;
         if (waiter->async_slots[s].buf_paddr) {
             ipc_buffer_release(waiter->async_slots[s].buf_paddr);
+            waiter->async_slots[s].buf_paddr = 0;
+            waiter->async_slots[s].buf_len = 0;
         }
         waiter->async_slots[s].target_pid = 0;
-        waiter->async_count--;
+        waiter->async_slots[s].completed = 0;
+        waiter->async_slots[s].msg.caller = NULL;
+        if (waiter->async_count > 0) waiter->async_count--;
         frame->x[0] = ret;
         ipc_rendezvous_unlock(ipc_irq_state);
         return trap_syscall_continue();

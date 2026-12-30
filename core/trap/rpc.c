@@ -8,6 +8,10 @@ extern uint64_t ipc_console_forward(NevaObject* obj, void* frame, NevaThread* ca
 
 TrapSyscallResult trap_sys_rpc(TrapFrame* frame) {
     NevaThread* current = scheduler_current_thread();
+    if (frame->x[0] > UINT32_MAX || frame->x[1] > UINT32_MAX) {
+        frame->x[0] = (uint64_t)-1;
+        return trap_syscall_continue();
+    }
     uint32_t capability_rights = 0;
     NevaObject* obj = process_handle_acquire_rpc(
         current, (neva_handle_t)frame->x[0],
@@ -29,6 +33,7 @@ TrapSyscallResult trap_sys_rpc(TrapFrame* frame) {
         uint64_t result = obj->vtable->rpc(obj, &msg);
         int returns_handle = (obj->type == NEVA_OBJECT_VFS
                               && (msg.method == VFS_RPC_OPEN
+                                  || msg.method == VFS_RPC_OPEN_EXEC
                                   || msg.method == VFS_RPC_CREATE))
             || (obj->type == NEVA_OBJECT_FRAMEBUFFER
                 && msg.method == FB_RPC_MAP);

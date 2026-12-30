@@ -215,6 +215,19 @@ void service_domain_release_handles(NevaThread* thread, uint32_t count) {
     spinlock_irq_restore(flags);
 }
 
+void service_domain_release_handles_object(NevaObject* domain_obj,
+                                           uint32_t count) {
+    if (!domain_obj || domain_obj->type != NEVA_OBJECT_SERVICE_DOMAIN
+        || count == 0) {
+        return;
+    }
+    NevaServiceDomain* domain = (NevaServiceDomain*)domain_obj;
+    uint64_t flags = spinlock_acquire_irqsave(&domain->lock);
+    if (count <= domain->handle_count) domain->handle_count -= count;
+    spinlock_release(&domain->lock);
+    spinlock_irq_restore(flags);
+}
+
 void proc_domain_release_reservation(NevaServiceDomain* domain,
                                      const VmQuota* quota,
                                      uint32_t handles, uint32_t pid) {

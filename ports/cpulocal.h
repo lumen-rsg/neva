@@ -10,7 +10,7 @@
 #define MAX_CPUS 8
 
 typedef struct CpuLocal {
-    uint32_t    cpu_id;
+    _Alignas(64) uint32_t cpu_id;
     volatile uint32_t online;      // Set to 1 after CPU finishes init
     NevaThread* current_thread;    // Thread currently running on this CPU
     uint64_t    idle_sp;           // Saved SP for idle loop (no thread running)
@@ -22,6 +22,11 @@ typedef struct CpuLocal {
     uint64_t    mpidr;             // Architectural affinity of this CPU
     NevaThread* retired_thread;    // Stack handoff pending after stop/switch
 } CpuLocal;
+
+_Static_assert((sizeof(CpuLocal) % 64U) == 0U, "CpuLocal must be cache-line sized");
+#if defined(NEVA_ARCH_ARM64) || defined(__aarch64__)
+_Static_assert(sizeof(CpuLocal) == 128U, "boot.S g_cpu_locals stride mismatch");
+#endif
 
 // Global per-CPU data array. Extern-accessible for assembly.
 extern CpuLocal g_cpu_locals[MAX_CPUS];

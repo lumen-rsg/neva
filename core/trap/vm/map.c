@@ -33,6 +33,10 @@ void trap_sys_munmap(TrapFrame* frame) {
 }
 
 void trap_sys_mprotect(TrapFrame* frame) {
+    if (frame->x[2] > UINT32_MAX) {
+        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        return;
+    }
     frame->x[0] = (uint64_t)(int64_t)sys_vm_mprotect(
         scheduler_current_thread(), (uintptr_t)frame->x[0],
         (size_t)frame->x[1], (VmProt)frame->x[2]);
@@ -97,6 +101,10 @@ void trap_sys_shm_create(TrapFrame* frame) {
 }
 
 void trap_sys_shm_map(TrapFrame* frame) {
+    if (frame->x[0] > UINT32_MAX) {
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
     neva_handle_t handle = (neva_handle_t)frame->x[0];
     (void)frame->x[1]; // vaddr_hint (currently unused, auto-assign)
     NevaThread* current = scheduler_current_thread();
@@ -116,6 +124,10 @@ void trap_sys_shm_map(TrapFrame* frame) {
 }
 
 void trap_sys_shm_unmap(TrapFrame* frame) {
+    if (frame->x[0] > UINT32_MAX) {
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
     neva_handle_t handle = (neva_handle_t)frame->x[0];
     NevaThread* current = scheduler_current_thread();
 

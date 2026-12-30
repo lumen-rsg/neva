@@ -138,11 +138,24 @@ void gic_send_reschedule(void) {
 }
 
 void gic_send_reschedule_cpu(uint32_t cpu_id) {
-    if (cpu_id >= 16U) {
+    if (cpu_id >= MAX_CPUS || (cpu_id != 0U && !g_cpu_locals[cpu_id].online)) {
         gic_send_reschedule();
         return;
     }
-    uint64_t sgi = ((uint64_t)RESCHEDULE_SGI_ID << 24) | (1ULL << cpu_id);
+    uint64_t mpidr = g_cpu_locals[cpu_id].mpidr;
+    uint64_t aff0 = mpidr & 0xFFULL;
+    if (aff0 >= 16ULL) {
+        gic_send_reschedule();
+        return;
+    }
+    uint64_t aff1 = (mpidr >> 8) & 0xFFULL;
+    uint64_t aff2 = (mpidr >> 16) & 0xFFULL;
+    uint64_t aff3 = (mpidr >> 32) & 0xFFULL;
+    uint64_t sgi = (aff3 << 48)
+        | (aff2 << 32)
+        | ((uint64_t)RESCHEDULE_SGI_ID << 24)
+        | (aff1 << 16)
+        | (1ULL << aff0);
     __asm__ volatile("dsb ishst\nmsr ICC_SGI1R_EL1, %0\nisb"
                      : : "r"(sgi) : "memory");
 }
@@ -155,11 +168,13 @@ uint32_t gic_acknowledge(void) {
 }
 
 void gic_end_of_interrupt(uint32_t intid) {
+    if (intid >= 1020U) return;
     __asm__ volatile("msr ICC_EOIR1_EL1, %0" : : "r"((uint64_t)intid));
     __asm__ volatile("isb" ::: "memory");
 }
 
 static void enable_spi(uint32_t spi_id, uint8_t priority, int edge) {
+    if (spi_id < 32U || spi_id >= 1020U) return;
     uint64_t flags = spinlock_acquire_irqsave(&g_distributor_lock);
     uint32_t reg_idx = spi_id / 32;
     uint32_t bit = spi_id % 32;
@@ -209,6 +224,7 @@ void gic_enable_spi_level(uint32_t spi_id, uint8_t priority) {
 }
 
 void gic_unmask_spi(uint32_t spi_id) {
+    if (spi_id < 32U || spi_id >= 1020U) return;
     // Rearm an already configured interrupt without clearing an edge that
     // arrived while masked, or rewriting another provider's shared fields.
     *GICD_ISENABLER(spi_id / 32U) = 1U << (spi_id % 32U);
@@ -216,6 +232,7 @@ void gic_unmask_spi(uint32_t spi_id) {
 }
 
 void gic_disable_spi(uint32_t spi_id) {
+    if (spi_id < 32U || spi_id >= 1020U) return;
     uint32_t reg_idx = spi_id / 32U;
     uint32_t bit = spi_id % 32U;
     volatile uint32_t* disable =

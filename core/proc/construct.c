@@ -4,6 +4,7 @@
 #include "elf.h"
 #include "handle.h"
 #include "kernel_address.h"
+#include "prng.h"
 #include "thread.h"
 #include "timekeeping.h"
 #include <stddef.h>
@@ -72,8 +73,10 @@ static void init_capability_thread_state(NevaThread* thread, uint32_t pid,
         thread->shm_mappings[i].handle = 0;
     }
 
+    uintptr_t stack_aslr_offset = (uintptr_t)(prng_next() & 0xFF0ULL);
     TrapFrame* frame = (TrapFrame*)(kernel_stack + 16384 - sizeof(TrapFrame));
-    arch_trap_frame_init_user(frame, elf_result->entry_point, USER_STACK_TOP,
+    arch_trap_frame_init_user(frame, elf_result->entry_point,
+                              USER_STACK_TOP - stack_aslr_offset,
                               USER_TRAMPOLINE_BASE, (uint64_t)argc,
                               argc > 0 ? USER_ARGV_BASE : 0, 0);
     thread->kernel_sp = (uint64_t)frame;
@@ -92,8 +95,26 @@ NevaStatus process_construct_capability(
     AddressSpace* as = mmu_create_address_space();
     if (!as) return NEVA_STATUS_NO_MEMORY;
 
+    uintptr_t load_bias = 0;
+    if (image_size >= 18U) {
+        const uint8_t* b = (const uint8_t*)image;
+        if (b[0] == ELFMAG0 && b[1] == ELFMAG1 && b[2] == ELFMAG2
+            && b[3] == ELFMAG3) {
+            uint16_t e_type =
+                (uint16_t)b[16] | (uint16_t)((uint16_t)b[17] << 8);
+            if (e_type == ET_DYN) {
+                load_bias = (uintptr_t)prng_range_aligned(
+                    USER_ET_DYN_BASE, USER_ET_DYN_BASE + 0x00400000ULL,
+                    MMU_PAGE_SIZE);
+            }
+        }
+    }
     ElfLoadResult elf_result;
-    if (elf_load(as, image, image_size, 0, &elf_result) < 0) {
+    int load_status = elf_load(as, image, image_size, load_bias, &elf_result);
+    if (load_status < 0 && load_bias != 0) {
+        load_status = elf_load(as, image, image_size, 0, &elf_result);
+    }
+    if (load_status < 0) {
         destroy_unpublished_resources(NULL, NULL, as);
         return NEVA_STATUS_INVALID_ARGUMENT;
     }

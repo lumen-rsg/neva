@@ -1,5 +1,7 @@
 #include "service/service_internal.h"
 
+uint32_t g_job_orphan_dirty_count = 0;
+
 typedef struct {
     uint32_t count;
     NevaProcessObject* members[NEVA_PROCESS_GROUP_MAX_MEMBERS];
@@ -31,7 +33,7 @@ static int group_orphaned_locked(NevaJobControl* job, NevaProcessGroup* group) {
 static void job_collect_orphans_locked(NevaJobControl* job, OrphanNotice* notice) {
     // A concurrent exit after this store leaves dirty set for the next
     // observer; clearing at the end could erase that lifecycle transition.
-    __atomic_store_n(&job->orphan_dirty, 0, __ATOMIC_RELEASE);
+    proc_job_clear_orphan_dirty(job);
     for (uint32_t i = 0; i < job->group_count; i++) {
         NevaProcessGroup* group = job->groups[i];
         int orphaned = group_orphaned_locked(job, group);
@@ -77,6 +79,9 @@ void proc_job_refresh_orphans(NevaJobControl* job) {
 }
 
 void service_process_refresh_job_control(NevaThread* thread) {
+    if (__atomic_load_n(&g_job_orphan_dirty_count, __ATOMIC_ACQUIRE) == 0U) {
+        return;
+    }
     if (!thread || !thread->service_process) return;
     NevaProcessGroup* group = proc_group_pin(thread->service_process);
     if (!group) return;

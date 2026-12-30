@@ -125,7 +125,10 @@ uint64_t proc_object_rpc(NevaObject* object, const NevaMessage* message) {
         // including the exited child whose wait status has not been consumed.
         if (message->arg0 == 0) return NEVA_STATUS_OK;
         NevaThread* target = scheduler_find_by_pid(process->process_id);
-        if (!target) return (uint64_t)(int64_t)NEVA_STATUS_BAD_STATE;
+        if (!target || target->service_process_generation != process->generation) {
+            if (target) scheduler_thread_release(target);
+            return (uint64_t)(int64_t)NEVA_STATUS_BAD_STATE;
+        }
         int result = scheduler_signal_thread(target, (int)message->arg0);
         scheduler_thread_release(target);
         return result == 0 ? NEVA_STATUS_OK
@@ -134,19 +137,27 @@ uint64_t proc_object_rpc(NevaObject* object, const NevaMessage* message) {
                                       ? result : NEVA_STATUS_BAD_STATE);
     }
     if (message->method == PROCESS_RPC_TERMINATE) {
-        return scheduler_request_kill(process->process_id,
-                                      (int)message->arg0) == 0
-            ? NEVA_STATUS_OK : (uint64_t)(int64_t)NEVA_STATUS_BAD_STATE;
+        NevaThread* target = scheduler_find_by_pid(process->process_id);
+        if (!target || target->service_process_generation != process->generation) {
+            if (target) scheduler_thread_release(target);
+            return (uint64_t)(int64_t)NEVA_STATUS_BAD_STATE;
+        }
+        int result = scheduler_request_kill(process->process_id,
+                                            (int)message->arg0);
+        scheduler_thread_release(target);
+        return result == 0 ? NEVA_STATUS_OK
+            : (uint64_t)(int64_t)NEVA_STATUS_BAD_STATE;
     }
     if (message->method == PROCESS_RPC_DUP_EXIT_EVENT) {
         NevaEvent* event = event_create(0, 1);
         if (!event) return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
-        object_acquire(&event->base); // Process waiter ownership.
+        object_acquire(&event->base); // Local pin across registration.
         uint64_t flags = spinlock_acquire_irqsave(&process->lock);
         int terminal = process->state == NEVA_PROCESS_EXITED;
         int admitted = terminal
             || process->exit_waiter_count < PROCESS_EXIT_WAITER_MAX;
         if (admitted && !terminal) {
+            object_acquire(&event->base); // Process waiter array ownership.
             process->exit_waiters[process->exit_waiter_count++] = event;
         }
         spinlock_release(&process->lock);
@@ -158,22 +169,26 @@ uint64_t proc_object_rpc(NevaObject* object, const NevaMessage* message) {
         neva_handle_t handle = process_handle_register(
             message->caller, &event->base, HANDLE_RIGHT_READ);
         if (handle == NEVA_INVALID_HANDLE) {
+            int removed = 0;
             if (!terminal) {
                 flags = spinlock_acquire_irqsave(&process->lock);
                 for (uint32_t i = 0; i < process->exit_waiter_count; i++) {
                     if (process->exit_waiters[i] != event) continue;
                     process->exit_waiters[i] = process->exit_waiters[
                         --process->exit_waiter_count];
+                    process->exit_waiters[process->exit_waiter_count] = NULL;
+                    removed = 1;
                     break;
                 }
                 spinlock_release(&process->lock);
                 spinlock_irq_restore(flags);
             }
-            object_release(&event->base);
+            if (removed) object_release(&event->base);
+            object_release(&event->base); // Local pin.
             return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
         }
         if (terminal) (void)event_signal(event, 1);
-        if (terminal) object_release(&event->base);
+        object_release(&event->base); // Local pin.
         return handle;
     }
     if (message->method == PROCESS_RPC_DUP_STATE_EVENT) {
@@ -190,7 +205,14 @@ uint64_t proc_object_rpc(NevaObject* object, const NevaMessage* message) {
         spinlock_release(&process->lock);
         spinlock_irq_restore(flags);
         if (!allowed) return (uint64_t)(int64_t)NEVA_STATUS_BAD_STATE;
-        if (scheduler_resume_thread(process->process_id) < 0) {
+        NevaThread* target = scheduler_find_by_pid(process->process_id);
+        if (!target || target->service_process_generation != process->generation) {
+            if (target) scheduler_thread_release(target);
+            return (uint64_t)(int64_t)NEVA_STATUS_BAD_STATE;
+        }
+        int resumed = scheduler_resume_thread(process->process_id);
+        scheduler_thread_release(target);
+        if (resumed < 0) {
             return (uint64_t)(int64_t)NEVA_STATUS_BAD_STATE;
         }
         flags = spinlock_acquire_irqsave(&process->lock);

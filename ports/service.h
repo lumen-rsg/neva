@@ -86,6 +86,8 @@ typedef enum {
     SERVICE_PORT_RPC_RESERVED_EXECUTABLE_SNAPSHOT = 5,
     // Provider-only lifetime query: arg0 object identity, arg1 object type.
     SERVICE_PORT_RPC_COUNT_REMOTE = 6,
+    // Provider-only ownership check: arg0 remote handle, arg1/arg2 optional InfoV2.
+    SERVICE_PORT_RPC_VERIFY_REMOTE = 7,
 } ServicePortRpc;
 
 typedef enum {
@@ -382,7 +384,7 @@ typedef struct {
     uint32_t object_type;
     uint64_t interface_id;
     uint64_t object_id;
-    uint64_t reserved;
+    uint64_t port_id;
 } NevaRemoteObjectInfoV2;
 
 typedef struct {

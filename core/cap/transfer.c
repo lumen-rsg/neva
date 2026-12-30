@@ -52,6 +52,12 @@ static NevaStatus validate_spawn_transfers_locked(
             || entry->flags != transfer->handle_flags) {
             return entry ? NEVA_STATUS_ACCESS_DENIED : NEVA_STATUS_STALE;
         }
+        for (uint16_t prev = 0; prev < i; prev++) {
+            if (transfers[prev].source_handle == transfer->source_handle
+                && (transfers[prev].move || transfer->move)) {
+                return NEVA_STATUS_INVALID_ARGUMENT;
+            }
+        }
     }
     return NEVA_STATUS_OK;
 }
@@ -82,6 +88,7 @@ static uint32_t publish_spawn_transfers_locked(
         CapRef* ref = NULL;
 
         if (transfer->move) {
+            if (!source_entry->obj) continue;
             ref = capref_detach_locked(source_entry->obj, source, source_slot);
             moved_accounted += source_entry->domain_accounted;
             cap_clear_entry_locked(source_entry);

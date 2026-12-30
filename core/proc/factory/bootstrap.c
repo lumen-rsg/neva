@@ -167,7 +167,12 @@ int service_bootstrap_create_devmgr_channel(NevaObject** port_out,
         return -1;
     }
     object_init_typed(&port->base, &g_port_vtable, NEVA_OBJECT_SERVICE_PORT);
+    object_acquire(&port->base); // Creator pin across g_ports[] publication.
     port->factory = (NevaProcessFactory*)object_acquire(&g_root_factory.base);
+    port->port_id = __atomic_fetch_add(&g_next_port_id, 1ULL, __ATOMIC_RELAXED);
+    if (port->port_id == 0) {
+        port->port_id = __atomic_fetch_add(&g_next_port_id, 1ULL, __ATOMIC_RELAXED);
+    }
     port->interface_id = NEVA_DEVICE_MANAGER_INTERFACE_ID;
     port->generation = 1;
     port->next_invocation = 1;
@@ -177,12 +182,7 @@ int service_bootstrap_create_devmgr_channel(NevaObject** port_out,
     port->inflight_limit = 8;
     port->calls = (ServiceCall*)kmalloc(8U * sizeof(*port->calls));
     if (!port->calls) {
-        object_release(&g_root_factory.base);
-        kfree(port);
-        factory_flags = spinlock_acquire_irqsave(&g_root_factory.lock);
-        g_root_factory.port_count--;
-        spinlock_release(&g_root_factory.lock);
-        spinlock_irq_restore(factory_flags);
+        object_release(&port->base);
         return -1;
     }
 
@@ -198,23 +198,18 @@ int service_bootstrap_create_devmgr_channel(NevaObject** port_out,
     spinlock_release(&g_port_registry_lock);
     spinlock_irq_restore(registry_flags);
     if (registry_slot < 0) {
-        kfree(port->calls);
-        object_release(&g_root_factory.base);
-        kfree(port);
-        factory_flags = spinlock_acquire_irqsave(&g_root_factory.lock);
-        g_root_factory.port_count--;
-        spinlock_release(&g_root_factory.lock);
-        spinlock_irq_restore(factory_flags);
+        object_release(&port->base);
         return -1;
     }
 
     NevaRemoteObject* remote = (NevaRemoteObject*)kmalloc(sizeof(*remote));
     if (!remote) {
-        port->base.vtable->destroy(&port->base);
+        object_release(&port->base);
         return -1;
     }
     object_init_typed(&remote->base, &g_remote_vtable,
                       NEVA_OBJECT_REMOTE_OBJECT);
+    object_acquire(&remote->base);
     remote->port = (NevaServicePort*)object_acquire(&port->base);
     remote->interface_id = NEVA_DEVICE_MANAGER_INTERFACE_ID;
     remote->object_id = 1;
@@ -223,13 +218,12 @@ int service_bootstrap_create_devmgr_channel(NevaObject** port_out,
         | (1U << (DEVMGR_RPC_OPEN - 1U));
     remote->flags = NEVA_REMOTE_FLAG_ALLOW_ASYNC;
     uint64_t port_flags = spinlock_acquire_irqsave(&port->lock);
-    remote->next = port->remotes;
-    port->remotes = remote;
+    service_port_link_remote_locked(port, remote);
     spinlock_release(&port->lock);
     spinlock_irq_restore(port_flags);
 
-    *port_out = object_acquire(&port->base);
-    *remote_out = object_acquire(&remote->base);
+    *port_out = &port->base;
+    *remote_out = &remote->base;
     return 0;
 }
 

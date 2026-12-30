@@ -11,6 +11,7 @@
 #include "console.h"
 #include "pmm.h"
 #include "mmu.h"
+#include "physical_access.h"
 #include "user_access.h"
 #include "ipc_buffer.h"
 #include <stdint.h>
@@ -83,6 +84,7 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
     // 1. Find the server thread
     NevaThread* server = scheduler_find_by_pid(server_pid);
     if (!server || server->state >= THREAD_DYING) {
+        if (server) scheduler_thread_release(server);
         frame->x[0] = (uint64_t)-1;
         return (uint64_t)frame;
     }
@@ -111,7 +113,7 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
                 return (uint64_t)frame;
             }
 
-            uint8_t* destination = (uint8_t*)print_page;
+            uint8_t* destination = (uint8_t*)physical_to_kernel(print_page);
             for (uint32_t i = 0; i <= print_length; i++) {
                 destination[i] = (uint8_t)print_text[i];
             }
@@ -147,24 +149,21 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
 
     // 4. Block the caller
     caller->ipc_state = IPC_CALLING;
+    caller->kernel_sp = (uint64_t)frame;
     scheduler_block_thread(caller, BLOCK_REASON_IPC_CALL);
 
     // 5. Try to deliver immediately if server is waiting for IPC
-    if (server->state == THREAD_BLOCKED && server->ipc_state == IPC_RECEIVING) {
-        // Deliver message to server's saved frame (same layout as case 9 in trap.c)
-        TrapFrame* sf = &server->signals.saved_frame;
-        sf->x[0] = caller->id;                        // from_pid
-        sf->x[1] = caller->ipc_msg.method;            // method
-        sf->x[2] = caller->ipc_msg.arg0;              // arg0
-        sf->x[3] = caller->ipc_msg.arg1;              // arg1
-        sf->x[4] = 0;                                 // no handle transfer
-        sf->x[5] = caller->ipc_buf_len;               // buf_len
-
-        // Map buffer page into server's address space
+    if (server->state == THREAD_BLOCKED
+        && server->wait.reason == BLOCK_REASON_IPC_RECEIVE
+        && server->ipc_state == IPC_RECEIVING
+        && server->kernel_sp != 0) {
+        uintptr_t window_va = USER_IPCBUF_BASE;
+        // Map buffer page into server's address space before mutating server state.
         if (caller->ipc_buf_paddr && server->address_space) {
-            if (ipc_window_map(server, caller->ipc_buf_paddr,
-                               caller->ipc_buf_len) < 0) {
+            if (ipc_window_map_at(server, caller->ipc_buf_paddr,
+                                  caller->ipc_buf_len, &window_va) < 0) {
                 caller->ipc_state = IPC_NONE;
+                caller->ipc_peer = 0;
                 scheduler_cancel_current_block(caller);
                 ipc_buffer_cleanup_thread(caller);
                 scheduler_thread_release(server);
@@ -172,10 +171,23 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
                 ipc_rendezvous_unlock(ipc_irq_state);
                 return (uint64_t)frame;
             }
+            if (caller->ipc_msg.method == CONSOLE_RPC_PRINT) {
+                caller->ipc_msg.arg0 = window_va;
+            }
         } else {
             ipc_window_unmap(server);
         }
 
+        // Deliver message to server's saved TrapFrame (same layout as IPC_RECV).
+        TrapFrame* sf = (TrapFrame*)server->kernel_sp;
+        sf->x[0] = caller->id;                        // from_pid
+        sf->x[1] = caller->ipc_msg.method;            // method
+        sf->x[2] = caller->ipc_msg.arg0;              // arg0
+        sf->x[3] = caller->ipc_msg.arg1;              // arg1
+        sf->x[4] = 0;                                 // no handle transfer
+        sf->x[5] = caller->ipc_buf_len;               // buf_len
+
+        caller->ipc_msg.caller = server;              // Mark delivered (prevent replay).
         server->ipc_peer = caller->id;
         server->ipc_recv_async = 0;
         server->ipc_state = IPC_NONE;
@@ -188,5 +200,8 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
     // 6. Context switch — blocks until IPC_REPLY wakes the caller
     ipc_rendezvous_unlock(ipc_irq_state);
     scheduler_thread_release(server);
-    return scheduler_switch((uint64_t)frame);
+    if (scheduler_commit_current_block(caller)) {
+        return scheduler_switch((uint64_t)frame);
+    }
+    return (uint64_t)frame;
 }

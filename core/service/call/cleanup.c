@@ -76,13 +76,74 @@ void service_notify_kernel_completion(const ServiceCall* call,
     call->kernel_completion(call->kernel_context, status, server);
 }
 
+int service_wake_sync_caller_thread(NevaThread* caller, uint64_t result,
+                                    neva_handle_t reply_handle) {
+    if (!caller) return 0;
+    int woke = 0;
+    uint64_t ipc_flags = ipc_rendezvous_lock();
+    if (caller->state == THREAD_BLOCKED
+        && caller->wait.reason == BLOCK_REASON_IPC_CALL
+        && caller->ipc_state == IPC_CALLING
+        && caller->kernel_sp != 0) {
+        TrapFrame* frame = (TrapFrame*)caller->kernel_sp;
+        frame->x[0] = result;
+        frame->x[1] = reply_handle;
+        caller->ipc_state = IPC_NONE;
+        scheduler_unblock(caller);
+        woke = 1;
+    }
+    ipc_rendezvous_unlock(ipc_flags);
+    return woke;
+}
+
 void service_wake_sync_caller(uint32_t pid, NevaStatus status,
                               neva_handle_t reply_handle) {
     NevaThread* caller = scheduler_find_by_pid(pid);
     if (!caller) return;
-    TrapFrame* frame = (TrapFrame*)caller->kernel_sp;
-    frame->x[0] = (uint64_t)(int64_t)status;
-    frame->x[1] = reply_handle;
-    scheduler_unblock(caller);
+    if (!service_wake_sync_caller_thread(caller, (uint64_t)(int64_t)status,
+                                         reply_handle)
+        && reply_handle != NEVA_INVALID_HANDLE) {
+        (void)process_handle_release(caller, reply_handle);
+    }
     scheduler_thread_release(caller);
+}
+
+void service_try_wake_async_waiter(NevaServicePort* port, NevaThread* caller,
+                                   uint64_t invocation, uint8_t async_slot) {
+    if (!port || !caller) return;
+    ServiceCall ready = { 0 };
+    uint64_t ipc_flags = ipc_rendezvous_lock();
+    if (caller->state == THREAD_BLOCKED
+        && caller->wait.reason == BLOCK_REASON_IPC_ASYNC
+        && caller->ipc_state == IPC_ASYNC_WAITING
+        && caller->kernel_sp != 0
+        && (caller->ipc_wait_slot == 0xFF
+            || caller->ipc_wait_slot == async_slot)) {
+        uint64_t flags = spinlock_acquire_irqsave(&port->lock);
+        for (uint32_t i = 0; i < port->inflight_limit; i++) {
+            ServiceCall* call = &port->calls[i];
+            if (call->state == SERVICE_CALL_COMPLETED
+                && call->invocation_id == invocation) {
+                ready = *call;
+                *call = (ServiceCall){ 0 };
+                break;
+            }
+        }
+        spinlock_release(&port->lock);
+        spinlock_irq_restore(flags);
+        if (ready.invocation_id != 0) {
+            TrapFrame* caller_frame = (TrapFrame*)caller->kernel_sp;
+            caller_frame->x[0] = ready.async_slot;
+            caller_frame->x[1] = ready.result;
+            caller_frame->x[2] = ready.reply_handle;
+            caller->ipc_state = IPC_NONE;
+            caller->ipc_wait_slot = 0xFF;
+            scheduler_unblock(caller);
+        }
+    }
+    ipc_rendezvous_unlock(ipc_flags);
+    if (ready.invocation_id != 0) {
+        service_release_call_resources(port, &ready);
+        object_release(&port->base);
+    }
 }

@@ -7,6 +7,9 @@
 #include "handle.h"
 #include "ipc_buffer.h"
 #include "neva_abi.h"
+#include "physical_access.h"
+#include "pmm.h"
+#include "prng.h"
 #include "process_image.h"
 #include "service_runtime.h"
 #include "shm.h"
@@ -109,6 +112,28 @@ static int exec_parse_request(NevaThread* current, const TrapFrame* frame,
     return 0;
 }
 
+static int elf_bytes_is_dyn(const void* image, size_t size) {
+    if (!image || size < 18U) return 0;
+    const uint8_t* b = (const uint8_t*)image;
+    if (b[0] != ELFMAG0 || b[1] != ELFMAG1 || b[2] != ELFMAG2
+        || b[3] != ELFMAG3) {
+        return 0;
+    }
+    uint16_t e_type = (uint16_t)b[16] | (uint16_t)((uint16_t)b[17] << 8);
+    return e_type == ET_DYN;
+}
+
+static int elf_vmo_is_dyn(VmObject* object) {
+    uintptr_t phys = 0;
+    uint64_t gen = 0;
+    if (vm_object_resident_acquire(object, 0, &phys, &gen) != NEVA_STATUS_OK) {
+        return 0;
+    }
+    int is_dyn = elf_bytes_is_dyn(physical_to_kernel(phys), MMU_PAGE_SIZE);
+    (void)pmm_frame_release(phys);
+    return is_dyn;
+}
+
 static AddressSpace* exec_build_address_space(NevaThread* current,
                                               const ExecRequest* req,
                                               ElfLoadResult* elf_out,
@@ -125,9 +150,31 @@ static AddressSpace* exec_build_address_space(NevaThread* current,
     AddressSpace* new_as = mmu_create_address_space();
     int load_status = -1;
     if (new_as) {
-        load_status = req->vmo_executable
-            ? elf_load_vmo(new_as, (VmObject*)req->executable, 0, elf_out)
-            : elf_load(new_as, code_mem, file_size, 0, elf_out);
+        uintptr_t dyn_bias = 0;
+        if (req->vmo_executable) {
+            if (elf_vmo_is_dyn((VmObject*)req->executable)) {
+                dyn_bias = (uintptr_t)prng_range_aligned(
+                    USER_ET_DYN_BASE, USER_ET_DYN_BASE + 0x00400000ULL,
+                    MMU_PAGE_SIZE);
+            }
+            load_status = elf_load_vmo(new_as, (VmObject*)req->executable,
+                                       dyn_bias, elf_out);
+            if (load_status < 0 && dyn_bias != 0) {
+                load_status = elf_load_vmo(new_as, (VmObject*)req->executable,
+                                           0, elf_out);
+            }
+        } else {
+            if (elf_bytes_is_dyn(code_mem, file_size)) {
+                dyn_bias = (uintptr_t)prng_range_aligned(
+                    USER_ET_DYN_BASE, USER_ET_DYN_BASE + 0x00400000ULL,
+                    MMU_PAGE_SIZE);
+            }
+            load_status = elf_load(new_as, code_mem, file_size, dyn_bias,
+                                   elf_out);
+            if (load_status < 0 && dyn_bias != 0) {
+                load_status = elf_load(new_as, code_mem, file_size, 0, elf_out);
+            }
+        }
     }
 
     int setup_ok = new_as && load_status >= 0
@@ -276,8 +323,10 @@ void trap_sys_exec(TrapFrame* frame, uint64_t syscall_nr) {
     exec_reset_signals(current);
     exec_reset_thread_state(current);
 
+    uintptr_t stack_aslr_offset = (uintptr_t)(prng_next() & 0xFF0ULL);
     arch_trap_frame_init_user(
-        frame, elf_result.entry_point, USER_STACK_TOP, USER_TRAMPOLINE_BASE,
-        (uint64_t)actual_argc, (actual_argc > 0) ? USER_ARGV_BASE : 0,
+        frame, elf_result.entry_point, USER_STACK_TOP - stack_aslr_offset,
+        USER_TRAMPOLINE_BASE, (uint64_t)actual_argc,
+        (actual_argc > 0) ? USER_ARGV_BASE : 0,
         exec_info_length ? USER_EXEC_INFO_BASE : 0);
 }

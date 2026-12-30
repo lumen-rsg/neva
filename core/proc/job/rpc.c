@@ -6,6 +6,7 @@ static void job_control_destroy(NevaObject* object) {
     NevaJobControl* job = (NevaJobControl*)object;
     uint64_t flags = spinlock_acquire_irqsave(&job->lock);
     job->terminating = 1;
+    proc_job_clear_orphan_dirty(job);
     KASSERT(job->group_count == 0 && job->member_count == 0,
             "JobControl destroyed with live membership");
     NevaServicePort* manager_port = job->manager_port;
@@ -215,7 +216,8 @@ static uint64_t job_control_rpc(NevaObject* object,
         return job_control_enumerate(job, message);
     }
     if (message->method == JOB_CONTROL_RPC_REGISTER_MANAGER_PORT) {
-        if (message->arg0 == 0 || message->arg1 == 0 || message->arg2 != 0) {
+        if (message->arg0 == 0 || message->arg0 > UINT32_MAX
+            || message->arg1 == 0 || message->arg2 != 0) {
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
         }
         NevaObject* port_object = process_handle_acquire_typed(
@@ -255,7 +257,9 @@ static uint64_t job_control_rpc(NevaObject* object,
         return handle ? handle : (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
     }
     if (message->method == JOB_CONTROL_RPC_RECOVER_GROUP) {
-        if (message->arg0 == 0 || message->arg1 == 0 || message->arg2 != 0) {
+        if (message->arg0 == 0 || message->arg0 > UINT32_MAX
+            || message->arg1 == 0 || message->arg1 > UINT32_MAX
+            || message->arg2 != 0) {
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
         }
         NevaObject* group_object = process_handle_acquire_typed(

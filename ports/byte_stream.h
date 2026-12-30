@@ -26,4 +26,23 @@ typedef enum {
     BYTE_STREAM_RPC_READABLE_BYTES = 7,
     BYTE_STREAM_RPC_STAGE_HANDLE = 8,
     BYTE_STREAM_RPC_DISCARD_STAGED = 9,
+    BYTE_STREAM_RPC_PEER_CRED = 10,
 } ByteStreamRpc;
+
+#define NEVA_BYTE_STREAM_PEER_CRED_MAGIC 0x31435342U // "BSC1"
+#define NEVA_BYTE_STREAM_PEER_CRED_VERSION 1U
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t pid;
+    uint16_t uid;
+    uint16_t gid;
+    uint16_t euid;
+    uint16_t egid;
+    uint32_t reserved;
+} NevaByteStreamPeerCredV1;
+
+_Static_assert(sizeof(NevaByteStreamPeerCredV1) == 24,
+               "NevaByteStreamPeerCredV1 layout changed");

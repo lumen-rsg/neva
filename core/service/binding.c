@@ -81,14 +81,30 @@ void service_retire_binding(NevaServiceBinding* binding) {
             (port->flags & NEVA_SERVICE_PORT_FLAG_ACTIVATABLE) != 0
                 ? NEVA_STATUS_PEER_RESTARTED : NEVA_STATUS_PEER_CLOSED);
     }
-    NevaThread* server = scheduler_find_by_pid(binding->owner_pid);
-    if (server && server->service_binding == binding) {
-        ipc_window_unmap(server);
-        service_abort_received_handles(server);
-        server->service_binding = NULL;
-        server->service_invocation_id = 0;
-        server->service_pager_id = 0;
+    // Clear active server-side binding references across all threads of the
+    // bound process group so no worker retains stale borrowed handles/windows.
+    for (int i = 0; i < NEVA_MAX_THREADS; i++) {
+        NevaThread* worker = scheduler_get_thread(i);
+        if (!worker) continue;
+        int matched = 0;
+        if (thread_process_leader(worker)->id == binding->owner_pid) {
+            flags = spinlock_acquire_irqsave(&port->lock);
+            if (worker->service_binding == binding) {
+                worker->service_binding = NULL;
+                worker->service_invocation_id = 0;
+                worker->service_pager_id = 0;
+                matched = 1;
+            }
+            spinlock_release(&port->lock);
+            spinlock_irq_restore(flags);
+        }
+        if (matched) {
+            ipc_window_unmap(worker);
+            service_abort_received_handles(worker);
+        }
+        scheduler_thread_release(worker);
     }
+    NevaThread* server = scheduler_find_by_pid(binding->owner_pid);
     for (uint32_t i = 0; i < wake_count; i++) {
         service_notify_kernel_completion(
             &completed_sync[i], wake_status[i], server);
@@ -112,39 +128,15 @@ void service_retire_binding(NevaServiceBinding* binding) {
         spinlock_irq_restore(flags);
         if (caller_pid) caller = scheduler_find_by_pid(caller_pid);
         if (!caller) continue;
-        if (caller->state == THREAD_BLOCKED
-            && caller->ipc_state == IPC_ASYNC_WAITING
-            && (caller->ipc_wait_slot == 0xFF
-                || caller->ipc_wait_slot == slot)) {
-            ServiceCall completed = { 0 };
-            flags = spinlock_acquire_irqsave(&port->lock);
-            call = &port->calls[async_indices[i]];
-            if (call->state == SERVICE_CALL_COMPLETED
-                && call->invocation_id == async_invocations[i]) {
-                completed = *call;
-                *call = (ServiceCall){ 0 };
-            }
-            spinlock_release(&port->lock);
-            spinlock_irq_restore(flags);
-            if (completed.invocation_id) {
-                TrapFrame* frame = (TrapFrame*)caller->kernel_sp;
-                frame->x[0] = completed.async_slot;
-                frame->x[1] = completed.result;
-                frame->x[2] = NEVA_INVALID_HANDLE;
-                caller->ipc_state = IPC_NONE;
-                caller->ipc_wait_slot = 0xFF;
-                service_release_call_resources(port, &completed);
-                object_release(&port->base);
-                scheduler_unblock(caller);
-            }
-        }
+        service_try_wake_async_waiter(port, caller, async_invocations[i], slot);
         scheduler_thread_release(caller);
     }
 }
 
 static uint64_t binding_rpc(NevaObject* object, const NevaMessage* message) {
     NevaServiceBinding* binding = (NevaServiceBinding*)object;
-    if (!message || !message->caller || message->caller->id != binding->owner_pid) {
+    if (!message || !message->caller
+        || thread_process_leader(message->caller)->id != binding->owner_pid) {
         return (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED;
     }
     if (message->method == SERVICE_BINDING_RPC_UNBIND) {

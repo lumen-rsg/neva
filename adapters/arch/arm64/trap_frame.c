@@ -98,7 +98,9 @@ void arch_trap_frame_set_pc(TrapFrame* frame, uintptr_t pc) {
 }
 
 void arch_trap_frame_advance_pc(TrapFrame* frame) {
-    if (frame) frame->elr_el1 += ARM64_INSN_SIZE_BYTES;
+    if (frame && frame->elr_el1 <= UINT64_MAX - ARM64_INSN_SIZE_BYTES) {
+        frame->elr_el1 += ARM64_INSN_SIZE_BYTES;
+    }
 }
 
 uintptr_t arch_trap_frame_user_sp(const TrapFrame* frame) {

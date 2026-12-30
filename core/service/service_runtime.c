@@ -8,6 +8,7 @@ uint32_t g_next_job_control_id = 1;
 uint32_t g_next_job_control_generation = 1;
 uint32_t g_next_process_group_id = 1;
 uint32_t g_next_process_group_generation = 1;
+uint64_t g_next_port_id = 1;
 NevaProcessObject* g_bootstrap_init_process;
 void (*g_init_recovery_handler)(void);
 uint8_t g_runtime_ready;

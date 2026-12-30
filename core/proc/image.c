@@ -162,6 +162,7 @@ static int map_trampoline_page(AddressSpace* as, uintptr_t base,
     uint8_t* dst = physical_to_kernel(phys);
     for (size_t i = 0; i < MMU_PAGE_SIZE; i++) dst[i] = 0;
     for (size_t i = 0; i < code_len; i++) dst[i] = code[i];
+    mmu_sync_instruction_page(phys);
 
     if (mmu_map_page(as, base, phys, PTE_USER_PRIVATE_RX) < 0) {
         pmm_free_page(phys);
