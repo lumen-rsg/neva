@@ -1,4 +1,5 @@
 #include "physical_access.h"
+#include "arch_cpu.h"
 #include "arch_mmu.h"
 #include "vm_fault.h"
 
@@ -264,19 +265,93 @@ static NevaStatus pager_mark_shared_dirty(
         kfree(delivery);
     }
 
+    object_irq_state = spinlock_acquire_irqsave(&object->lock);
     uint64_t vm_irq_state = vm_address_lock(&as->vm);
+    resident = vm_object_resident_find_locked(
+        object, object->generation, page_index);
     const VmArea* area = vm_area_find(&as->vm.areas, virtual_page);
-    int still_valid = pager_area_matches(
-        area, virtual_page, backing, object, page_index, VM_ACCESS_WRITE)
+    int still_valid = !object->revoked
+        && (object->seals & VM_OBJECT_SEAL_WRITE) == 0
+        && resident != NULL
+        && resident->physical_address == mapped_physical
+        && resident->dirty_generation != 0
+        && pager_area_matches(
+            area, virtual_page, backing, object, page_index, VM_ACCESS_WRITE)
         && (area->map_flags & VM_MAP_SHARED) != 0
         && mmu_get_physical(as, virtual_page) == mapped_physical;
-    if (!still_valid) {
+    if (resident && resident->physical_address == mapped_physical
+        && resident->writeback_generation != 0) {
+        status = NEVA_STATUS_WOULD_BLOCK;
+    } else if (!still_valid) {
         status = NEVA_STATUS_STALE;
     } else if (mmu_remap_page(
                    as, virtual_page, PTE_USER_VM_OBJECT_RW) < 0) {
         status = NEVA_STATUS_BAD_STATE;
     }
     vm_address_unlock(&as->vm, vm_irq_state);
+    spinlock_release(&object->lock);
+    spinlock_irq_restore(object_irq_state);
+    return status;
+}
+
+static NevaStatus vm_object_promote_private_cow(
+        AddressSpace* as, uintptr_t address, uintptr_t virtual_page,
+        VmAreaBacking* backing, VmObject* object, uint64_t page_index,
+        uintptr_t source_physical) {
+    if (!as || !backing || !object || source_physical == 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (pmm_frame_acquire(source_physical) != 0) {
+        return NEVA_STATUS_STALE;
+    }
+    uintptr_t replacement = vm_failure_test_should_fail(VM_FAILURE_DATA_PAGE)
+        ? 0 : pmm_alloc_committed_page();
+    if (replacement == 0) {
+        (void)pmm_frame_release(source_physical);
+        return NEVA_STATUS_NO_MEMORY;
+    }
+    copy_page(replacement, source_physical);
+    (void)pmm_frame_release(source_physical);
+
+    uint64_t vm_irq_state = vm_address_lock(&as->vm);
+    const VmArea* area = vm_area_find(&as->vm.areas, address);
+    NevaStatus status = NEVA_STATUS_STALE;
+    if (pager_area_matches(area, virtual_page, backing, object, page_index,
+                           VM_ACCESS_WRITE)
+        && (area->map_flags & VM_MAP_PRIVATE) != 0
+        && (as->vm.retained_count == 0U
+            || vm_retained_find(&as->vm, virtual_page) == 0)) {
+        uint64_t priv_flags = pte_flags_for_area(area);
+        uintptr_t current_phys = mmu_get_physical(as, virtual_page);
+        if (current_phys == source_physical) {
+            if (mmu_promote_vm_object_cow(
+                    as, virtual_page, source_physical, replacement,
+                    priv_flags) == 0) {
+                replacement = 0;
+                status = NEVA_STATUS_OK;
+            }
+        } else if (current_phys == 0) {
+            if (mmu_prepare_user_tables(
+                    as, virtual_page, virtual_page + USER_PAGE_SIZE) == 0
+                && mmu_map_page(as, virtual_page, replacement,
+                                priv_flags) == 0) {
+                replacement = 0;
+                status = NEVA_STATUS_OK;
+            } else {
+                mmu_prune_empty_user_tables(
+                    as, virtual_page, virtual_page + USER_PAGE_SIZE);
+                status = NEVA_STATUS_NO_MEMORY;
+            }
+        } else if (page_already_satisfies_access(
+                       as, virtual_page, VM_ACCESS_WRITE)) {
+            status = NEVA_STATUS_OK;
+        }
+    }
+    vm_address_unlock(&as->vm, vm_irq_state);
+    if (replacement != 0) pmm_free_page(replacement);
+    if (status == NEVA_STATUS_OK) {
+        audit_metric_add(AUDIT_METRIC_COW_FAULT, 1);
+    }
     return status;
 }
 
@@ -300,6 +375,7 @@ static NevaStatus vm_fault_admit_pager_pinned_locked(
         status = NEVA_STATUS_ACCESS_DENIED;
         goto unlock;
     }
+    int is_private_vmo_write = 0;
     mapped_physical = mmu_get_physical(as, virtual_page);
     if (mapped_physical != 0) {
         if (page_already_satisfies_access(as, virtual_page, access)) {
@@ -307,8 +383,19 @@ static NevaStatus vm_fault_admit_pager_pinned_locked(
             status = NEVA_STATUS_OK;
             goto unlock;
         }
-        if (access != VM_ACCESS_WRITE
-            || (area->map_flags & VM_MAP_SHARED) == 0) {
+        if (access != VM_ACCESS_WRITE) {
+            status = NEVA_STATUS_BAD_STATE;
+            goto unlock;
+        }
+        if ((area->map_flags & VM_MAP_PRIVATE) != 0) {
+            uintptr_t cow_source = 0;
+            if (mmu_get_cow_page(as, virtual_page, &cow_source) == 0) {
+                // Already promoted to a forked private COW page; delegate to vm_fault_resolve.
+                status = NEVA_STATUS_NOT_FOUND;
+                goto unlock;
+            }
+            is_private_vmo_write = 1;
+        } else if ((area->map_flags & VM_MAP_SHARED) == 0) {
             status = NEVA_STATUS_BAD_STATE;
             goto unlock;
         }
@@ -322,21 +409,33 @@ static NevaStatus vm_fault_admit_pager_pinned_locked(
     status = vm_area_backing_acquire(backing);
     if (status != NEVA_STATUS_OK) goto unlock;
     object = (VmObject*)area->object;
+    if (__atomic_load_n(&object->revoked, __ATOMIC_ACQUIRE)) {
+        status = NEVA_STATUS_STALE;
+        goto unlock;
+    }
     uint64_t delta = virtual_page - area->start;
     if (delta > UINT64_MAX - area->backing_offset) {
         status = NEVA_STATUS_OVERFLOW;
         goto unlock;
     }
     page_index = (area->backing_offset + delta) / USER_PAGE_SIZE;
+    int map_private_write = (access == VM_ACCESS_WRITE
+                             && (area->map_flags & VM_MAP_PRIVATE) != 0);
 
 unlock:
     vm_address_unlock(&as->vm, irq_state);
     if (status != NEVA_STATUS_OK) goto out;
 
     if (mapped_physical != 0) {
-        status = pager_mark_shared_dirty(
-            thread, as, virtual_page, backing, object, page_index,
-            mapped_physical);
+        if (is_private_vmo_write) {
+            status = vm_object_promote_private_cow(
+                as, address, virtual_page, backing, object, page_index,
+                mapped_physical);
+        } else {
+            status = pager_mark_shared_dirty(
+                thread, as, virtual_page, backing, object, page_index,
+                mapped_physical);
+        }
         goto out;
     }
 
@@ -345,6 +444,17 @@ unlock:
     status = vm_object_resident_acquire(
         object, page_index, &cached_physical, &cached_generation);
     if (status == NEVA_STATUS_OK) {
+        if (map_private_write) {
+            status = vm_object_promote_private_cow(
+                as, address, virtual_page, backing, object, page_index,
+                cached_physical);
+            (void)pmm_frame_release(cached_physical);
+            if (status == NEVA_STATUS_OK) {
+                if (object->pager) pager_object_record_cache_hit(object->pager);
+                audit_metric_add(AUDIT_METRIC_PAGER_FAULT, 1);
+            }
+            goto out;
+        }
         uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
         irq_state = vm_address_lock(&as->vm);
         area = vm_area_find(&as->vm.areas, address);
@@ -502,6 +612,16 @@ unlock:
         status = vm_object_anonymous_resident_get_or_alloc(
             object, page_index, &cached_physical, &cached_generation);
         if (status == NEVA_STATUS_OK) {
+            if (map_private_write) {
+                status = vm_object_promote_private_cow(
+                    as, address, virtual_page, backing, object, page_index,
+                    cached_physical);
+                (void)pmm_frame_release(cached_physical);
+                if (status == NEVA_STATUS_OK) {
+                    audit_metric_add(AUDIT_METRIC_MINOR_FAULT, 1);
+                }
+                goto out;
+            }
             uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
             irq_state = vm_address_lock(&as->vm);
             area = vm_area_find(&as->vm.areas, address);
@@ -738,6 +858,93 @@ static VmFaultResult vm_fault_resolve_pinned_locked(
         return VM_FAULT_RESOLVED;
     }
 
+#ifndef NEVA_HOST_TEST
+    if (area->kind == VM_AREA_VM_OBJECT && area->object != NULL
+        && area->accounting != NULL) {
+        VmObject* object = (VmObject*)area->object;
+        VmAreaBacking* backing = (VmAreaBacking*)area->accounting;
+        uint64_t delta = virtual_page - area->start;
+        if (!__atomic_load_n(&object->revoked, __ATOMIC_ACQUIRE)
+            && delta <= UINT64_MAX - area->backing_offset
+            && (object->flags & VM_OBJECT_FLAG_DEVICE_APERTURE) == 0
+            && vm_area_backing_acquire(backing) == NEVA_STATUS_OK) {
+            uint64_t page_index = (area->backing_offset + delta)
+                / USER_PAGE_SIZE;
+            int private_write = (access == VM_ACCESS_WRITE
+                                 && (area->map_flags & VM_MAP_PRIVATE) != 0);
+            uintptr_t existing_phys = mmu_get_physical(as, virtual_page);
+            vm_address_unlock(&as->vm, irq_state);
+
+            VmFaultResult vmo_res = VM_FAULT_INVALID;
+            if (existing_phys != 0 && private_write) {
+                NevaStatus st = vm_object_promote_private_cow(
+                    as, address, virtual_page, backing, object, page_index,
+                    existing_phys);
+                vmo_res = (st == NEVA_STATUS_OK) ? VM_FAULT_RESOLVED
+                    : (st == NEVA_STATUS_NO_MEMORY ? VM_FAULT_NO_MEMORY
+                                                   : VM_FAULT_INVALID);
+            } else if (existing_phys == 0) {
+                uintptr_t cached_physical = 0;
+                uint64_t cached_generation = 0;
+                NevaStatus st = vm_object_resident_acquire(
+                    object, page_index, &cached_physical, &cached_generation);
+                if (st == NEVA_STATUS_NOT_FOUND
+                    && (object->flags & VM_OBJECT_FLAG_ANONYMOUS) != 0) {
+                    st = vm_object_anonymous_resident_get_or_alloc(
+                        object, page_index, &cached_physical,
+                        &cached_generation);
+                }
+                if (st == NEVA_STATUS_OK) {
+                    if (private_write) {
+                        st = vm_object_promote_private_cow(
+                            as, address, virtual_page, backing, object,
+                            page_index, cached_physical);
+                    } else {
+                        uint64_t obj_irq = spinlock_acquire_irqsave(
+                            &object->lock);
+                        irq_state = vm_address_lock(&as->vm);
+                        area = vm_area_find(&as->vm.areas, address);
+                        if (pager_area_matches(area, virtual_page, backing,
+                                               object, page_index, access)
+                            && !object->revoked
+                            && object->generation == cached_generation
+                            && mmu_get_physical(as, virtual_page) == 0) {
+                            uint64_t pte_flags = pager_cached_pte_flags(area);
+                            if (mmu_prepare_user_tables(
+                                    as, virtual_page,
+                                    virtual_page + USER_PAGE_SIZE) < 0
+                                || mmu_map_page(as, virtual_page,
+                                                cached_physical,
+                                                pte_flags) < 0) {
+                                mmu_prune_empty_user_tables(
+                                    as, virtual_page,
+                                    virtual_page + USER_PAGE_SIZE);
+                                st = NEVA_STATUS_NO_MEMORY;
+                            }
+                        } else if (page_already_satisfies_access(
+                                       as, virtual_page, access)) {
+                            st = NEVA_STATUS_OK;
+                        } else {
+                            st = NEVA_STATUS_STALE;
+                        }
+                        vm_address_unlock(&as->vm, irq_state);
+                        spinlock_release(&object->lock);
+                        spinlock_irq_restore(obj_irq);
+                    }
+                    (void)pmm_frame_release(cached_physical);
+                }
+                vmo_res = (st == NEVA_STATUS_OK) ? VM_FAULT_RESOLVED
+                    : (st == NEVA_STATUS_NO_MEMORY ? VM_FAULT_NO_MEMORY
+                                                   : VM_FAULT_INVALID);
+            }
+            vm_area_backing_release(backing);
+            vm_address_unpin(&as->vm);
+            vm_area_backing_reap_deferred();
+            return vmo_res;
+        }
+    }
+#endif
+
     if (!area_is_lazy_private(area)
         || mmu_get_physical(as, virtual_page) != 0
         || (as->vm.retained_count != 0U
@@ -888,21 +1095,33 @@ NevaStatus vm_user_range_prepare(AddressSpace* as, uintptr_t address,
     }
 
     uintptr_t page = page_floor(address);
+    const uint32_t max_retries = 64U;
     while (page < end) {
-        uintptr_t translated = 0;
-        if (mmu_translate_user(as, page, write_access, &translated) < 0) {
+        uint32_t retries = 0U;
+        for (;;) {
+            irq_state = vm_address_lock(&as->vm);
+            uintptr_t translated = 0;
+            int mapped = mmu_translate_user(
+                as, page, write_access, &translated) == 0;
+            vm_address_unlock(&as->vm, irq_state);
+            if (mapped) break;
+
             VmFaultResult result = vm_fault_resolve(
                 as, page, write_access ? VM_ACCESS_WRITE : VM_ACCESS_READ);
-            // A peer CPU may own the shared frame's COW claim. Its bounded
-            // allocation/copy commits without sleeping; no VM or PMM lock is
-            // held here. Recheck the mapping instead of reporting EFAULT for
-            // a valid syscall output buffer. The pin prevents teardown.
-            if (result == VM_FAULT_RETRY) continue;
-            if (result != VM_FAULT_RESOLVED) {
-                vm_address_unpin(&as->vm);
-                return result == VM_FAULT_NO_MEMORY
-                    ? NEVA_STATUS_NO_MEMORY : NEVA_STATUS_FAULT;
+            if (result == VM_FAULT_RESOLVED) break;
+            if (result == VM_FAULT_RETRY) {
+                if (++retries >= max_retries) {
+                    vm_address_unpin(&as->vm);
+                    return NEVA_STATUS_BUSY;
+                }
+#ifndef NEVA_HOST_TEST
+                arch_cpu_wait_event();
+#endif
+                continue;
             }
+            vm_address_unpin(&as->vm);
+            return result == VM_FAULT_NO_MEMORY
+                ? NEVA_STATUS_NO_MEMORY : NEVA_STATUS_FAULT;
         }
         if (page > UINTPTR_MAX - USER_PAGE_SIZE) break;
         page += USER_PAGE_SIZE;

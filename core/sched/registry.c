@@ -27,9 +27,35 @@ int sched_pick_idle_cpu_locked(void) {
     return (int)cpu;
 }
 
+uint32_t sched_pick_idle_cpus_locked(uint32_t max_cpus) {
+    if (max_cpus == 0U || g_sched_idle_cpu_mask == 0U) return 0U;
+    uint32_t self = cpulocal_get()->cpu_id;
+    uint32_t candidate = (self < 32U)
+        ? (g_sched_idle_cpu_mask & ~(1U << self)) : g_sched_idle_cpu_mask;
+    uint32_t selected = 0U;
+    while (candidate != 0U && max_cpus > 0U) {
+        uint32_t cpu = (uint32_t)__builtin_ctz(candidate);
+        uint32_t bit = 1U << cpu;
+        candidate &= ~bit;
+        g_sched_idle_cpu_mask &= ~bit;
+        selected |= bit;
+        max_cpus--;
+    }
+    return selected;
+}
+
 void sched_wake_idle_cpu_if_needed(int target_cpu) {
     if (target_cpu >= 0 && g_scheduler_active) {
         irq_controller_wake_cpu((uint32_t)target_cpu);
+    }
+}
+
+void sched_wake_idle_cpus_if_needed(uint32_t cpu_mask) {
+    if (!g_scheduler_active) return;
+    while (cpu_mask != 0U) {
+        uint32_t cpu = (uint32_t)__builtin_ctz(cpu_mask);
+        cpu_mask &= ~(1U << cpu);
+        irq_controller_wake_cpu(cpu);
     }
 }
 
@@ -315,23 +341,18 @@ NevaThread* scheduler_get_thread(int idx) {
 NevaThread* sched_parent_thread_locked(const NevaThread* child) {
     if (!child || child->parent_pid == 0) return NULL;
     for (int i = 0; i < g_sched_thread_count; i++) {
-        if (g_sched_threads[i] && g_sched_threads[i]->id == child->parent_pid
-            && g_sched_threads[i]->state < THREAD_ZOMBIE) {
-            return g_sched_threads[i];
+        NevaThread* t = g_sched_threads[i];
+        if (t && t->id == child->parent_pid
+            && (t->state < THREAD_ZOMBIE
+                || (t->tg_leader_exited_early && t->tg_live_threads > 0U))) {
+            return t;
         }
     }
     return NULL;
 }
 
 int sched_parent_alive_locked(const NevaThread* thread) {
-    if (!thread || thread->parent_pid == 0) return 0;
-    for (int i = 0; i < g_sched_thread_count; i++) {
-        if (g_sched_threads[i] && g_sched_threads[i]->id == thread->parent_pid
-            && g_sched_threads[i]->state < THREAD_ZOMBIE) {
-            return 1;
-        }
-    }
-    return 0;
+    return sched_parent_thread_locked(thread) != NULL;
 }
 
 int sched_thread_handed_off_locked(const NevaThread* thread) {

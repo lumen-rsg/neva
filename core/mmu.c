@@ -34,6 +34,7 @@
 
 static AddressSpace kernel_as = { 0 }; // Empty TTBR0 for idle/kernel threads.
 static AddressSpace kernel_mappings = { 0 }; // Shared TTBR1, never process-owned.
+static SpinLock g_kernel_mmu_lock = { 0 };
 
 // ============================================================================
 // Page Table Helpers
@@ -201,6 +202,10 @@ static int user_mapping_matches_area(const AddressSpace* as, uintptr_t vaddr,
                 & VM_OBJECT_FLAG_DEVICE_APERTURE) != 0) {
             return backing == PTE_BACKING_DEVICE;
         }
+        if ((area->map_flags & VM_MAP_PRIVATE) != 0) {
+            return backing == PTE_BACKING_VM_OBJECT
+                || backing == PTE_BACKING_PRIVATE;
+        }
         return backing == PTE_BACKING_VM_OBJECT;
     }
     return backing == PTE_BACKING_PRIVATE;
@@ -240,7 +245,8 @@ static int map_page_internal(AddressSpace* as, uintptr_t vaddr,
     }
 
     *pte = make_page_entry(paddr, flags);
-    if (account_resident && materialize_commit) {
+    if (account_resident && materialize_commit
+        && (flags & PTE_BACKING_MASK) == PTE_BACKING_PRIVATE) {
         vm_quota_materialize(&as->vm, vaddr);
     }
     return 0;
@@ -455,7 +461,10 @@ uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr) {
     int account_resident = (flags & PTE_USER) != 0
         && (flags & PTE_BACKING_MASK) != PTE_BACKING_DEVICE
         && as != &kernel_as;
-    if (account_resident) vm_quota_dematerialize(&as->vm, vaddr);
+    if (account_resident
+        && (flags & PTE_BACKING_MASK) == PTE_BACKING_PRIVATE) {
+        vm_quota_dematerialize(&as->vm, vaddr);
+    }
     *pte = 0;
     // A frame may become reusable only after every participating CPU has
     // discarded this address-space-qualified translation.
@@ -534,7 +543,7 @@ void mmu_unmap_range(AddressSpace* as, uintptr_t start, uintptr_t end) {
                 uintptr_t paddr = pte_to_paddr(*pte);
                 uint64_t flags = *pte & ~0x0000FFFFFFFFF000ULL;
                 if ((flags & PTE_USER) != 0
-                    && (flags & PTE_BACKING_MASK) != PTE_BACKING_DEVICE
+                    && (flags & PTE_BACKING_MASK) == PTE_BACKING_PRIVATE
                     && as != &kernel_as) {
                     vm_quota_dematerialize(&as->vm, va);
                 }
@@ -606,12 +615,37 @@ static int table_is_empty(const uint64_t* table) {
     return 1;
 }
 
+#define MMU_PRUNE_BATCH_MAX 64U
+
+static void flush_pruned_tables(AddressSpace* as, uintptr_t* batch,
+                                size_t* count) {
+    if (*count == 0U) return;
+    // Complete ASID-qualified TLB/walk-cache shootdown before returning any
+    // pruned page-table frames to PMM so peer CPUs cannot walk reallocated RAM.
+    mmu_tlb_invalidate_address_space(as);
+    for (size_t i = 0; i < *count; i++) {
+        pmm_free_page(batch[i]);
+    }
+    *count = 0U;
+}
+
+static void record_pruned_table(AddressSpace* as, uintptr_t* batch,
+                                size_t* count, uintptr_t table_pa) {
+    batch[(*count)++] = table_pa;
+    if (*count == MMU_PRUNE_BATCH_MAX) {
+        flush_pruned_tables(as, batch, count);
+    }
+}
+
 void mmu_prune_empty_user_tables(AddressSpace* as, uintptr_t start,
                                  uintptr_t end) {
     if (!as || as == &kernel_as || !as->pgd || start >= end
         || end > USER_STACK_TOP) {
         return;
     }
+
+    uintptr_t pruned[MMU_PRUNE_BATCH_MAX];
+    size_t pruned_count = 0U;
 
     uintptr_t va = start & ~((uintptr_t)MMU_PAGE_SIZE - 1);
     while (va < end) {
@@ -626,8 +660,9 @@ void mmu_prune_empty_user_tables(AddressSpace* as, uintptr_t start,
         unsigned int pud_i = pud_index(va);
         if (!is_table(pud[pud_i])) {
             if (table_is_empty(pud)) {
+                uintptr_t pud_pa = kernel_to_physical(pud);
                 as->pgd[pgd_i] = 0;
-                pmm_free_page(kernel_to_physical(pud));
+                record_pruned_table(as, pruned, &pruned_count, pud_pa);
                 uintptr_t next = ((va >> MMU_PGD_SHIFT) + 1ULL) << MMU_PGD_SHIFT;
                 if (next <= va) break;
                 va = next;
@@ -643,23 +678,30 @@ void mmu_prune_empty_user_tables(AddressSpace* as, uintptr_t start,
         uint64_t* pte_table = is_table(pmd[pmd_i])
             ? physical_to_kernel(pte_to_paddr(pmd[pmd_i])) : NULL;
 
-        if (pte_table && table_is_empty(pte_table)) {
+        uintptr_t pmd_base = va & ~(((uintptr_t)1ULL << MMU_PMD_SHIFT) - 1U);
+        uintptr_t pmd_end = pmd_base + ((uintptr_t)1ULL << MMU_PMD_SHIFT);
+        if (pte_table && table_is_empty(pte_table)
+            && !vm_retained_has_in_range(&as->vm, pmd_base, pmd_end)) {
+            uintptr_t pte_pa = kernel_to_physical(pte_table);
             pmd[pmd_i] = 0;
-            pmm_free_page(kernel_to_physical(pte_table));
+            record_pruned_table(as, pruned, &pruned_count, pte_pa);
         }
         if (table_is_empty(pmd)) {
+            uintptr_t pmd_pa = kernel_to_physical(pmd);
             pud[pud_i] = 0;
-            pmm_free_page(kernel_to_physical(pmd));
+            record_pruned_table(as, pruned, &pruned_count, pmd_pa);
         }
         if (table_is_empty(pud)) {
+            uintptr_t pud_pa = kernel_to_physical(pud);
             as->pgd[pgd_i] = 0;
-            pmm_free_page(kernel_to_physical(pud));
+            record_pruned_table(as, pruned, &pruned_count, pud_pa);
         }
 
         uintptr_t next = ((va >> MMU_PMD_SHIFT) + 1) << MMU_PMD_SHIFT;
         if (next <= va) break;
         va = next;
     }
+    flush_pruned_tables(as, pruned, &pruned_count);
 }
 
 uintptr_t mmu_get_physical(AddressSpace* as, uintptr_t vaddr) {
@@ -682,6 +724,56 @@ int mmu_translate_user(AddressSpace* as, uintptr_t vaddr, int write_access,
 
     uintptr_t page_offset = vaddr & (MMU_PAGE_SIZE - 1);
     *out_paddr = pte_to_paddr(*pte) + page_offset;
+    return 0;
+}
+
+int mmu_translate_and_pin_user_ram(AddressSpace* as, uintptr_t vaddr,
+                                   int write_access, uintptr_t* out_paddr) {
+    if (!as || !as->pgd || !out_paddr || vaddr > MMU_USER_VA_TOP) return -1;
+    if (vm_address_pin(&as->vm) != NEVA_STATUS_OK) return -1;
+
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    int result = -1;
+    uint64_t* pte = walk_table(as->pgd, vaddr, 0);
+    if (pte && (*pte & PTE_VALID) && (*pte & PTE_USER)) {
+        uint64_t backing = *pte & PTE_BACKING_MASK;
+        if (backing != PTE_BACKING_PRIVATE && backing != PTE_BACKING_SHM
+            && backing != PTE_BACKING_VM_OBJECT) {
+            result = -2;
+        } else if (!write_access || (*pte & PTE_RO) == 0) {
+            uintptr_t page_paddr = pte_to_paddr(*pte);
+            if (pmm_frame_pin(page_paddr) == 0) {
+                *out_paddr = page_paddr + (vaddr & (MMU_PAGE_SIZE - 1));
+                result = 0;
+            }
+        }
+    }
+    vm_address_unlock(&as->vm, irq_state);
+    vm_address_unpin(&as->vm);
+    return result;
+}
+
+int mmu_promote_vm_object_cow(AddressSpace* as, uintptr_t vaddr,
+                              uintptr_t expected_vmo_paddr,
+                              uintptr_t replacement_paddr,
+                              uint64_t new_flags) {
+    if (!as || !as->pgd || expected_vmo_paddr == 0 || replacement_paddr == 0
+        || (vaddr & (MMU_PAGE_SIZE - 1)) != 0
+        || (replacement_paddr & (MMU_PAGE_SIZE - 1)) != 0
+        || (new_flags & PTE_BACKING_MASK) != PTE_BACKING_PRIVATE
+        || !user_mapping_matches_area(as, vaddr, new_flags)) {
+        return -1;
+    }
+    uint64_t* pte = walk_table(as->pgd, vaddr, 0);
+    if (!pte || (*pte & PTE_VALID) == 0 || (*pte & PTE_USER) == 0
+        || (*pte & PTE_BACKING_MASK) != PTE_BACKING_VM_OBJECT
+        || pte_to_paddr(*pte) != expected_vmo_paddr) {
+        return -1;
+    }
+    *pte = make_page_entry(replacement_paddr, new_flags);
+    mmu_tlb_invalidate_page(as, vaddr);
+    vm_quota_materialize(&as->vm, vaddr);
+    mapping_frame_release(expected_vmo_paddr, PTE_BACKING_VM_OBJECT);
     return 0;
 }
 
@@ -711,19 +803,28 @@ uint64_t mmu_user_page_state(AddressSpace* as, uintptr_t vaddr) {
 int mmu_map_kernel_mmio(uintptr_t physical_base, size_t byte_length) {
     if (!kernel_mappings.pgd || byte_length == 0) return -1;
     uintptr_t start = physical_base & ~((uintptr_t)MMU_PAGE_SIZE - 1);
-    if (physical_base - start > SIZE_MAX - byte_length) return -1;
-    size_t aligned = ((physical_base - start + byte_length + MMU_PAGE_SIZE - 1)
-                      & ~(size_t)(MMU_PAGE_SIZE - 1));
+    size_t offset = (size_t)(physical_base - start);
+    if (offset > SIZE_MAX - byte_length) return -1;
+    size_t span = offset + byte_length;
+    if (span > SIZE_MAX - (MMU_PAGE_SIZE - 1)) return -1;
+    size_t aligned = (span + MMU_PAGE_SIZE - 1) & ~(size_t)(MMU_PAGE_SIZE - 1);
+    if (aligned == 0 || aligned > UINTPTR_MAX - start) return -1;
+
+    uint64_t flags = spinlock_acquire_irqsave(&g_kernel_mmu_lock);
+    int rc = 0;
     for (size_t off = 0; off < aligned; off += MMU_PAGE_SIZE) {
         uintptr_t pa = start + off;
         uintptr_t va = KERNEL_MMIO_BASE + pa;
         if (mmu_get_physical(&kernel_mappings, va) != 0) continue;
         if (mmu_map_page(&kernel_mappings, va, pa, PTE_DEVICE) < 0) {
-            return -1;
+            rc = -1;
+            break;
         }
     }
-    arch_mmu_publish_pte();
-    return 0;
+    if (rc == 0) arch_mmu_publish_pte();
+    spinlock_release(&g_kernel_mmu_lock);
+    spinlock_irq_restore(flags);
+    return rc;
 }
 
 int mmu_map_range(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr,

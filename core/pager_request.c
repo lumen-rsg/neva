@@ -231,12 +231,15 @@ NevaStatus pager_request_begin(PagerObject* pager, VmObject* object,
         return NEVA_STATUS_LIMIT_REACHED;
     }
 
+    int evicted_retry = 0;
+retry_begin:
     uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
     uint64_t pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
     NevaStatus status = NEVA_STATUS_OK;
     if (object->pager != pager || object->pager_id != pager->pager_id) {
         status = NEVA_STATUS_BAD_HANDLE;
-    } else if (object->pager_generation != pager->generation
+    } else if (object->revoked
+               || object->pager_generation != pager->generation
                || page_index >= object->size_bytes / USER_PAGE_SIZE) {
         status = NEVA_STATUS_STALE;
     } else if (object_page_is_resident_locked(object, page_index)) {
@@ -246,6 +249,7 @@ NevaStatus pager_request_begin(PagerObject* pager, VmObject* object,
         ? find_key_locked(pager, object->object_id, object->generation,
                           page_index)
         : NULL;
+    int try_lru_evict = 0;
     if (existing && existing->state == PAGER_REQUEST_STATE_ACTIVE) {
         if (existing->snapshot_refs == UINT32_MAX) {
             status = NEVA_STATUS_LIMIT_REACHED;
@@ -267,8 +271,13 @@ NevaStatus pager_request_begin(PagerObject* pager, VmObject* object,
             || pager->in_flight_requests >= in_flight_limit
             || pager->in_flight_requests
                 >= resident_limit - pager->resident_pages) {
-            status = NEVA_STATUS_QUOTA_EXCEEDED;
-            audit_metric_add(AUDIT_METRIC_QUOTA_REJECT, 1);
+            if (!evicted_retry && pager->resident_pages > 0
+                && pager->in_flight_requests < in_flight_limit) {
+                try_lru_evict = 1;
+            } else {
+                status = NEVA_STATUS_QUOTA_EXCEEDED;
+                audit_metric_add(AUDIT_METRIC_QUOTA_REJECT, 1);
+            }
         } else {
             candidate->object_id = object->object_id;
             candidate->object_generation = object->generation;
@@ -284,6 +293,16 @@ NevaStatus pager_request_begin(PagerObject* pager, VmObject* object,
     spinlock_irq_restore(pager_irq_state);
     spinlock_release(&object->lock);
     spinlock_irq_restore(object_irq_state);
+
+    if (try_lru_evict) {
+        evicted_retry = 1;
+        if (pager_evict_one_clean_lru(pager)) {
+            goto retry_begin;
+        }
+        audit_metric_add(AUDIT_METRIC_QUOTA_REJECT, 1);
+        release_request(candidate);
+        return NEVA_STATUS_QUOTA_EXCEEDED;
+    }
 
     if (existing || status != NEVA_STATUS_OK) {
         release_request(candidate);
@@ -570,15 +589,21 @@ static void supply_waiters_release(PagerRequestWaiter** waiters,
 }
 
 static void supply_mappings_rollback(PagerRequestWaiter** mapped,
-                                     uint32_t mapped_count) {
+                                     uint32_t mapped_count,
+                                     VmObject* object,
+                                     uintptr_t physical_address) {
     while (mapped_count > 0) {
         PagerRequestWaiter* waiter = mapped[--mapped_count];
         AddressSpace* as = waiter->address_space;
         uint64_t vm_irq_state = vm_address_lock(&as->vm);
-        (void)mmu_unmap_page(as, waiter->virtual_page);
-        mmu_prune_empty_user_tables(
-            as, waiter->virtual_page,
-            waiter->virtual_page + USER_PAGE_SIZE);
+        const VmArea* area = vm_area_find(&as->vm.areas, waiter->virtual_page);
+        if (area && area->kind == VM_AREA_VM_OBJECT && area->object == object
+            && mmu_get_physical(as, waiter->virtual_page) == physical_address) {
+            (void)mmu_unmap_page(as, waiter->virtual_page);
+            mmu_prune_empty_user_tables(
+                as, waiter->virtual_page,
+                waiter->virtual_page + USER_PAGE_SIZE);
+        }
         vm_address_unlock(&as->vm, vm_irq_state);
     }
 }
@@ -774,7 +799,8 @@ NevaStatus pager_request_complete_supply(
         }
     }
     if (status != NEVA_STATUS_OK) {
-        supply_mappings_rollback(mapped, mapped_count);
+        supply_mappings_rollback(
+            mapped, mapped_count, request->object, physical_address);
         (void)pmm_frame_release(physical_address);
         kfree(resident);
     }

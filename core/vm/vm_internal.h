@@ -24,6 +24,7 @@ void vm_area_map_rebuild_index(VmAreaMap* map);
 VmArea* vm_area_node_acquire(void);
 void vm_area_node_release(VmArea* node);
 VmRetainedPage* vm_retained_node_acquire(void);
+VmRetainedPage* vm_fault_claim_node_acquire(void);
 void vm_retained_node_release(VmRetainedPage* node);
 VmRetainedPage** vm_retained_table_acquire(void);
 void vm_retained_table_release(VmRetainedPage** table);

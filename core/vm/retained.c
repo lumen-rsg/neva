@@ -156,6 +156,20 @@ uintptr_t vm_retained_find(const VmAddressState* state,
     return page->physical_address;
 }
 
+int vm_retained_has_in_range(const VmAddressState* state,
+                             uintptr_t start, uintptr_t end) {
+    if (!state || state->retained_count == 0U || start >= end) return 0;
+    for (const VmRetainedPage* page = state->retained_pages; page;
+         page = page->next) {
+        if (page->state == VM_PAGE_RETAINED
+            && page->virtual_address >= start
+            && page->virtual_address < end) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 uintptr_t vm_retained_take(VmAddressState* state, uintptr_t virtual_address) {
     if (!state) return 0;
     VmRetainedPage* page = retained_find_node(state, virtual_address);
@@ -176,7 +190,7 @@ NevaStatus vm_fault_page_claim(VmAddressState* state,
     if (retained_find_node(state, virtual_address) != NULL) {
         return NEVA_STATUS_BUSY;
     }
-    VmRetainedPage* page = vm_retained_node_acquire();
+    VmRetainedPage* page = vm_fault_claim_node_acquire();
     if (!page) return NEVA_STATUS_NO_MEMORY;
     page->virtual_address = virtual_address;
     page->physical_address = 0;

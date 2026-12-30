@@ -18,6 +18,7 @@ typedef struct AddressSpace {
     uint64_t* pgd;          // Root page table (PGD) — 512 entries
     uintptr_t pgd_physical; // Physical root supplied to TTBR; pgd is a kernel pointer.
     uint64_t  asid;         // Lifetime-owned TLB tag; zero only for kernel/retired spaces
+    uint64_t  asid_generation; // ASID rollover epoch (0 = unallocated/deferred)
     uintptr_t user_base;    // Start of user-mapped region
     size_t    user_size;    // Size of user-mapped region
     VmAddressState vm;        // Bounded VMA map, lock, and lifetime pin
@@ -83,6 +84,10 @@ int mmu_get_cow_page(AddressSpace* as, uintptr_t vaddr,
 int mmu_resolve_cow_page(AddressSpace* as, uintptr_t vaddr,
                          uintptr_t expected_paddr,
                          uintptr_t replacement_paddr);
+int mmu_promote_vm_object_cow(AddressSpace* as, uintptr_t vaddr,
+                              uintptr_t expected_vmo_paddr,
+                              uintptr_t replacement_paddr,
+                              uint64_t new_flags);
 
 // Unmap a single page and release its mapping-held ownership reference. Typed
 // callers update the covering VMA in the same VM-lock transaction. Returns the
@@ -115,6 +120,13 @@ uintptr_t mmu_get_physical(AddressSpace* as, uintptr_t vaddr);
 // rejected. Returns 0 on success, -1 for an invalid or inaccessible mapping.
 int mmu_translate_user(AddressSpace* as, uintptr_t vaddr, int write_access,
                        uintptr_t* out_paddr);
+
+// Translate an EL0 RAM mapping while holding as->vm.lock, reject device or
+// unwritable mappings, and pin the underlying physical page via pmm_frame_pin.
+// Returns 0 on success (caller must call pmm_frame_unpin on the page base),
+// -2 if the mapping is a device/non-RAM backing, or -1 otherwise.
+int mmu_translate_and_pin_user_ram(AddressSpace* as, uintptr_t vaddr,
+                                   int write_access, uintptr_t* out_paddr);
 
 // Return 1 only when vaddr resolves to an EL0-accessible executable page.
 int mmu_user_executable(AddressSpace* as, uintptr_t vaddr);

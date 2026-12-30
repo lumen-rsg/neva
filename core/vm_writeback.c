@@ -267,7 +267,12 @@ static NevaStatus writeback_space_invalidate(
             + (uintptr_t)(overlap_start - area->backing_offset);
         uintptr_t virtual_end = area->start
             + (uintptr_t)(overlap_end - area->backing_offset);
-        int unmapped = 0;
+        if (commit) {
+            mmu_unmap_range(address_space, virtual_start, virtual_end);
+            mmu_prune_empty_user_tables(
+                address_space, virtual_start, virtual_end);
+            continue;
+        }
         for (uintptr_t virtual_page = virtual_start;
              virtual_page < virtual_end; virtual_page += USER_PAGE_SIZE) {
             uint64_t page_index = (area->backing_offset
@@ -276,11 +281,6 @@ static NevaStatus writeback_space_invalidate(
             uintptr_t physical = mmu_get_physical(
                 address_space, virtual_page);
             if (physical == 0) continue;
-            if (commit) {
-                (void)mmu_unmap_page(address_space, virtual_page);
-                unmapped = 1;
-                continue;
-            }
             VmObjectResidentPage* resident = resident_find(
                 object, expected_generation, page_index, physical);
             if (!resident) {
@@ -292,10 +292,6 @@ static NevaStatus writeback_space_invalidate(
                 break;
             }
             resident->eviction_mappings++;
-        }
-        if (commit && unmapped) {
-            mmu_prune_empty_user_tables(
-                address_space, virtual_start, virtual_end);
         }
         if (status != NEVA_STATUS_OK) break;
     }
@@ -1034,7 +1030,10 @@ static NevaStatus vm_writeback_start_batch(
             pager, object, page->dirty_generation,
             page->object_generation, page->page_index,
             page->physical_address, &status);
-        if (!grant) goto release_batch;
+        if (!grant) {
+            completion->base.vtable->destroy(&completion->base);
+            goto release_batch;
+        }
         page->record->completion_event = (NevaEvent*)object_acquire(
             &completion->base);
         page->record->grant = (FrameGrant*)object_acquire(&grant->base);

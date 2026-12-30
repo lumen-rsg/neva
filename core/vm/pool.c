@@ -3,8 +3,9 @@
 #include "spinlock.h"
 #include "vm_failure.h"
 
-#define VM_RETAINED_TABLE_POOL_COUNT 16U
+#define VM_RETAINED_TABLE_POOL_COUNT 64U
 #define VM_RETAINED_POOL_NODES 65536U
+#define VM_FAULT_CLAIM_POOL_NODES 2048U
 
 typedef struct VmRetainedTableSlot {
     union {
@@ -21,6 +22,9 @@ static VmRetainedPage g_vm_retained_nodes[VM_RETAINED_POOL_NODES];
 static VmRetainedPage* g_vm_retained_free;
 static size_t g_vm_retained_free_count;
 static SpinLock g_vm_retained_pool_lock;
+static VmRetainedPage g_vm_fault_claim_nodes[VM_FAULT_CLAIM_POOL_NODES];
+static VmRetainedPage* g_vm_fault_claim_free;
+static SpinLock g_vm_fault_claim_pool_lock;
 static VmRetainedTableSlot g_vm_retained_tables[VM_RETAINED_TABLE_POOL_COUNT];
 static VmRetainedTableSlot* g_vm_retained_table_free;
 static SpinLock g_vm_retained_table_lock;
@@ -65,10 +69,34 @@ VmRetainedPage* vm_retained_node_acquire(void) {
     return node;
 }
 
+VmRetainedPage* vm_fault_claim_node_acquire(void) {
+    if (vm_failure_test_should_fail(VM_FAILURE_METADATA)) return NULL;
+    uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_fault_claim_pool_lock);
+    VmRetainedPage* node = g_vm_fault_claim_free;
+    if (node) {
+        g_vm_fault_claim_free = node->next;
+        node->prev = NULL;
+        node->next = NULL;
+        node->hash_next = NULL;
+    }
+    spinlock_release(&g_vm_fault_claim_pool_lock);
+    spinlock_irq_restore(irq_state);
+    return node;
+}
+
 void vm_retained_node_release(VmRetainedPage* node) {
     if (!node) return;
     node->prev = NULL;
     node->hash_next = NULL;
+    if (node >= g_vm_fault_claim_nodes
+        && node < g_vm_fault_claim_nodes + VM_FAULT_CLAIM_POOL_NODES) {
+        uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_fault_claim_pool_lock);
+        node->next = g_vm_fault_claim_free;
+        g_vm_fault_claim_free = node;
+        spinlock_release(&g_vm_fault_claim_pool_lock);
+        spinlock_irq_restore(irq_state);
+        return;
+    }
     uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_retained_pool_lock);
     node->next = g_vm_retained_free;
     g_vm_retained_free = node;
@@ -112,6 +140,7 @@ void vm_area_pool_init(void) {
         g_vm_area_free_count++;
     }
     spinlock_init(&g_vm_retained_pool_lock);
+    spinlock_init(&g_vm_fault_claim_pool_lock);
     spinlock_init(&g_vm_retained_table_lock);
     vm_backing_pool_init();
     g_vm_retained_free = NULL;
@@ -120,6 +149,11 @@ void vm_area_pool_init(void) {
         g_vm_retained_nodes[i].next = g_vm_retained_free;
         g_vm_retained_free = &g_vm_retained_nodes[i];
         g_vm_retained_free_count++;
+    }
+    g_vm_fault_claim_free = NULL;
+    for (size_t i = 0; i < VM_FAULT_CLAIM_POOL_NODES; i++) {
+        g_vm_fault_claim_nodes[i].next = g_vm_fault_claim_free;
+        g_vm_fault_claim_free = &g_vm_fault_claim_nodes[i];
     }
     g_vm_retained_table_free = NULL;
     for (size_t i = 0; i < VM_RETAINED_TABLE_POOL_COUNT; i++) {
