@@ -66,8 +66,7 @@ typedef struct {
                                   uint64_t object_id, uint32_t methods);
     int (*process_alive)(void* ctx, uint32_t system_handle, uint32_t pid);
     void (*memory_barrier)(void* ctx);
-    int (*shm_validate)(void* ctx, uint32_t handle, void* mapping,
-                        size_t required_bytes);
+    int (*shm_validate)(void* ctx, uint32_t handle, size_t required_bytes);
     void* ctx;
 } NevaBlockPortRuntime;
 

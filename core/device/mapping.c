@@ -89,8 +89,14 @@ void device_owner_domain_mark_retired_locked(NevaDeviceObject* device,
     }
 }
 
-static int vmo_belongs_to_device(const VmObject* vmo,
-                                 const NevaDeviceObject* device) {
+static int mmio_should_retire(const NevaMmioObject* region,
+                              const NevaDeviceObject* device) {
+    if (!region || !device || region->device != device) return 0;
+    return !device_generation_current(device, region->reset_generation);
+}
+
+static int vmo_should_retire(const VmObject* vmo,
+                             const NevaDeviceObject* device) {
     if (!vmo || !device) return 0;
     if ((vmo->flags & VM_OBJECT_FLAG_DEVICE_APERTURE) == 0) return 0;
     if (!vmo->device_owner
@@ -98,23 +104,63 @@ static int vmo_belongs_to_device(const VmObject* vmo,
         return 0;
     }
     const NevaMmioObject* region = (const NevaMmioObject*)vmo->device_owner;
-    return region->device == device;
+    return mmio_should_retire(region, device);
 }
 
 static void revoke_aperture_vmo(VmObject* vmo) {
     if (!vmo) return;
     uint64_t irq_state = spinlock_acquire_irqsave(&vmo->lock);
-    vmo->size_bytes = 0;
+    __atomic_store_n(&vmo->size_bytes, 0, __ATOMIC_RELEASE);
     spinlock_release(&vmo->lock);
     spinlock_irq_restore(irq_state);
+}
+
+static int device_reserve_mapping_slot_locked(const NevaThread* thread) {
+    if (!thread) return -1;
+    for (uint32_t i = 0; i < DEVICE_MAPPING_MAX; i++) {
+        if (!thread->device_mappings[i].object) return (int)i;
+    }
+    return -1;
+}
+
+static NevaStatus device_unmap_slot_locked(NevaThread* thread,
+                                           AddressSpace* address_space,
+                                           uint32_t slot,
+                                           NevaObject** released_out) {
+    if (released_out) *released_out = NULL;
+    NevaObject* retained = thread->device_mappings[slot].object;
+    if (!retained) return NEVA_STATUS_NOT_FOUND;
+    uintptr_t start = thread->device_mappings[slot].vaddr;
+    uint32_t page_count = thread->device_mappings[slot].page_count;
+    uintptr_t end = start + (uintptr_t)page_count * PAGE_SIZE;
+    VmAreaRemoval removal = { 0 };
+    NevaStatus status = vm_area_remove_owned_prepare(
+        &address_space->vm.areas, start, end, VM_AREA_DEVICE,
+        thread->device_mappings[slot].owner_id, &removal);
+    if (status != NEVA_STATUS_OK) return status;
+    for (uint32_t i = 0; i < page_count; i++) {
+        (void)mmu_unmap_page(address_space,
+                             start + (uintptr_t)i * PAGE_SIZE);
+    }
+    mmu_prune_empty_user_tables(address_space, start, end);
+    vm_area_remove_commit(&removal);
+    thread->device_mappings[slot].object = NULL;
+    thread->device_mappings[slot].vaddr = 0;
+    thread->device_mappings[slot].page_count = 0;
+    thread->device_mappings[slot].owner_id = 0;
+    if (thread->device_mapping_count > 0U) thread->device_mapping_count--;
+    if (released_out) *released_out = retained;
+    return NEVA_STATUS_OK;
 }
 
 void device_retire_mappings(NevaDeviceObject* device) {
     if (!device) return;
 
-    // Pass 1: Neutralize every device-aperture VMO belonging to this device
-    // (both handle-referenced and VMA-mapped) by zeroing size_bytes under
-    // vmo->lock so no concurrent page fault or mmap can repopulate PTEs.
+    // Pass 1: Neutralize every stale device-aperture VMO belonging to this
+    // device (both handle-referenced and VMA-mapped) by zeroing size_bytes
+    // under vmo->lock so no concurrent page fault or mmap can repopulate PTEs.
+    // Live mappings opened at a newer reset_generation are preserved while the
+    // device remains present.
     for (int index = 0; index < NEVA_MAX_THREADS; index++) {
         NevaThread* thread = scheduler_get_thread(index);
         if (!thread) continue;
@@ -132,7 +178,7 @@ void device_retire_mappings(NevaDeviceObject* device) {
                     thread, token, 0U, NEVA_OBJECT_VM_OBJECT, NULL);
                 if (!pinned) continue;
                 VmObject* vmo = (VmObject*)pinned;
-                if (vmo_belongs_to_device(vmo, device)) {
+                if (vmo_should_retire(vmo, device)) {
                     revoke_aperture_vmo(vmo);
                 }
                 object_release(pinned);
@@ -141,63 +187,73 @@ void device_retire_mappings(NevaDeviceObject* device) {
 
         AddressSpace* as = thread->address_space;
         if (as && vm_address_pin(&as->vm) == NEVA_STATUS_OK) {
-            VmObject* matched[16];
-            uint32_t matched_count = 0;
-            uint64_t irq_state = vm_address_lock(&as->vm);
-            for (const VmArea* area = as->vm.areas.head;
-                 area; area = area->next) {
-                if (area->kind != VM_AREA_VM_OBJECT || !area->object) continue;
-                VmObject* vmo = (VmObject*)area->object;
-                if (!vmo_belongs_to_device(vmo, device)) continue;
-                if (matched_count < 16U) {
-                    matched[matched_count++] =
-                        (VmObject*)object_acquire(&vmo->base);
+            for (;;) {
+                VmObject* matched[16];
+                uint32_t matched_count = 0;
+                int more = 0;
+                uint64_t irq_state = vm_address_lock(&as->vm);
+                for (const VmArea* area = as->vm.areas.head;
+                     area; area = area->next) {
+                    if (area->kind != VM_AREA_VM_OBJECT || !area->object) {
+                        continue;
+                    }
+                    VmObject* vmo = (VmObject*)area->object;
+                    if (!vmo_should_retire(vmo, device)) continue;
+                    if (__atomic_load_n(&vmo->size_bytes,
+                                        __ATOMIC_ACQUIRE) == 0) {
+                        continue;
+                    }
+                    if (matched_count < 16U) {
+                        VmObject* pinned =
+                            (VmObject*)object_acquire(&vmo->base);
+                        if (pinned) matched[matched_count++] = pinned;
+                    } else {
+                        more = 1;
+                        break;
+                    }
                 }
-            }
-            vm_address_unlock(&as->vm, irq_state);
-            for (uint32_t m = 0; m < matched_count; m++) {
-                if (matched[m]) {
+                vm_address_unlock(&as->vm, irq_state);
+                for (uint32_t m = 0; m < matched_count; m++) {
                     revoke_aperture_vmo(matched[m]);
                     object_release(&matched[m]->base);
                 }
+                if (!more || matched_count == 0U) break;
             }
             vm_address_unpin(&as->vm);
         }
         scheduler_thread_release(thread);
     }
 
-    // Pass 2: Synchronously unmap every direct/trapped MMIO mapping and every
-    // device-aperture VMO PTE across all address spaces, with TLB shootdown.
+    // Pass 2: Under as->vm.lock, synchronously unmap every stale direct/trapped
+    // MMIO mapping and every stale device-aperture VMO PTE across all address
+    // spaces, with TLB shootdown, releasing object references outside the lock.
     for (int index = 0; index < NEVA_MAX_THREADS; index++) {
         NevaThread* thread = scheduler_get_thread(index);
         if (!thread) continue;
 
-        for (;;) {
-            NevaObject* target = NULL;
-            for (uint32_t i = 0; i < DEVICE_MAPPING_MAX; i++) {
-                NevaObject* obj = thread->device_mappings[i].object;
-                if (!obj || obj->type != NEVA_OBJECT_MMIO_REGION) continue;
-                const NevaMmioObject* region = (const NevaMmioObject*)obj;
-                if (region->device == device) {
-                    target = obj;
-                    break;
-                }
-            }
-            if (!target
-                || device_unmap_resource(thread, target) != NEVA_STATUS_OK) {
-                break;
-            }
-        }
-
         AddressSpace* as = thread->address_space;
         if (as && vm_address_pin(&as->vm) == NEVA_STATUS_OK) {
+            NevaObject* to_release[DEVICE_MAPPING_MAX];
+            uint32_t release_count = 0;
             int unmapped_any = 0;
             uint64_t irq_state = vm_address_lock(&as->vm);
+            for (uint32_t slot = 0; slot < DEVICE_MAPPING_MAX; slot++) {
+                NevaObject* obj = thread->device_mappings[slot].object;
+                if (!obj || obj->type != NEVA_OBJECT_MMIO_REGION) continue;
+                const NevaMmioObject* region = (const NevaMmioObject*)obj;
+                if (!mmio_should_retire(region, device)) continue;
+                NevaObject* released = NULL;
+                if (device_unmap_slot_locked(thread, as, slot, &released)
+                    == NEVA_STATUS_OK) {
+                    unmapped_any = 1;
+                    if (released) to_release[release_count++] = released;
+                }
+            }
             for (const VmArea* area = as->vm.areas.head;
                  area; area = area->next) {
                 if (area->kind != VM_AREA_VM_OBJECT || !area->object) continue;
                 const VmObject* vmo = (const VmObject*)area->object;
-                if (!vmo_belongs_to_device(vmo, device)) continue;
+                if (!vmo_should_retire(vmo, device)) continue;
                 int area_unmapped = 0;
                 for (uintptr_t va = area->start;
                      va < area->end; va += USER_PAGE_SIZE) {
@@ -216,6 +272,9 @@ void device_retire_mappings(NevaDeviceObject* device) {
             }
             vm_address_unlock(&as->vm, irq_state);
             vm_address_unpin(&as->vm);
+            for (uint32_t r = 0; r < release_count; r++) {
+                object_release(to_release[r]);
+            }
         }
         scheduler_thread_release(thread);
     }
@@ -245,10 +304,14 @@ NevaStatus device_copy_result(const NevaMessage* message, const void* result,
 }
 
 int device_reserve_mapping_slot(NevaThread* thread) {
-    for (uint32_t i = 0; i < DEVICE_MAPPING_MAX; i++) {
-        if (!thread->device_mappings[i].object) return (int)i;
-    }
-    return -1;
+    if (!thread || !thread->address_space) return -1;
+    AddressSpace* address_space = thread->address_space;
+    if (vm_address_pin(&address_space->vm) != NEVA_STATUS_OK) return -1;
+    uint64_t irq_state = vm_address_lock(&address_space->vm);
+    int slot = device_reserve_mapping_slot_locked(thread);
+    vm_address_unlock(&address_space->vm, irq_state);
+    vm_address_unpin(&address_space->vm);
+    return slot;
 }
 
 uintptr_t device_map_resource(NevaThread* thread, NevaObject* object,
@@ -256,11 +319,15 @@ uintptr_t device_map_resource(NevaThread* thread, NevaObject* object,
                               uint32_t page_count, uint64_t pte_flags,
                               VmProt protection) {
     if (!thread || !thread->address_space || !object || page_count == 0) return 0;
-    int slot = device_reserve_mapping_slot(thread);
-    if (slot < 0) return 0;
     AddressSpace* address_space = thread->address_space;
     if (vm_address_pin(&address_space->vm) != NEVA_STATUS_OK) return 0;
     uint64_t irq_state = vm_address_lock(&address_space->vm);
+    int slot = device_reserve_mapping_slot_locked(thread);
+    if (slot < 0) {
+        vm_address_unlock(&address_space->vm, irq_state);
+        vm_address_unpin(&address_space->vm);
+        return 0;
+    }
     uintptr_t length = (uintptr_t)page_count * PAGE_SIZE;
     uintptr_t virtual_address = 0;
     if (vm_area_select_free_range(&address_space->vm.areas,
@@ -290,9 +357,9 @@ uintptr_t device_map_resource(NevaThread* thread, NevaObject* object,
     if (!retained
         || vm_area_insert(&address_space->vm.areas, &specification)
                != NEVA_STATUS_OK) {
-        object_release(retained);
         vm_address_unlock(&address_space->vm, irq_state);
         vm_address_unpin(&address_space->vm);
+        object_release(retained);
         return 0;
     }
     VmAreaRemoval rollback = { 0 };
@@ -303,9 +370,9 @@ uintptr_t device_map_resource(NevaThread* thread, NevaObject* object,
         (void)vm_area_remove_owned(&address_space->vm.areas, virtual_address,
                                    virtual_address + length, VM_AREA_DEVICE,
                                    owner_id);
-        object_release(retained);
         vm_address_unlock(&address_space->vm, irq_state);
         vm_address_unpin(&address_space->vm);
+        object_release(retained);
         return 0;
     }
     uint32_t mapped = 0;
@@ -325,19 +392,19 @@ uintptr_t device_map_resource(NevaThread* thread, NevaObject* object,
         mmu_prune_empty_user_tables(address_space, virtual_address,
                                     virtual_address + length);
         vm_area_remove_commit(&rollback);
-        object_release(retained);
         vm_address_unlock(&address_space->vm, irq_state);
         vm_address_unpin(&address_space->vm);
+        object_release(retained);
         return 0;
     }
     vm_area_remove_cancel(&rollback);
-    vm_address_unlock(&address_space->vm, irq_state);
-    vm_address_unpin(&address_space->vm);
     thread->device_mappings[slot].object = retained;
     thread->device_mappings[slot].vaddr = virtual_address;
     thread->device_mappings[slot].page_count = page_count;
     thread->device_mappings[slot].owner_id = owner_id;
     thread->device_mapping_count++;
+    vm_address_unlock(&address_space->vm, irq_state);
+    vm_address_unpin(&address_space->vm);
     return virtual_address;
 }
 
@@ -345,6 +412,12 @@ NevaStatus device_unmap_resource(NevaThread* thread, NevaObject* object) {
     if (!thread || !thread->address_space || !object) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
+    AddressSpace* address_space = thread->address_space;
+    if (vm_address_pin(&address_space->vm) != NEVA_STATUS_OK) {
+        return NEVA_STATUS_BAD_STATE;
+    }
+    NevaObject* released = NULL;
+    uint64_t irq_state = vm_address_lock(&address_space->vm);
     int slot = -1;
     for (uint32_t i = 0; i < DEVICE_MAPPING_MAX; i++) {
         if (thread->device_mappings[i].object == object) {
@@ -352,51 +425,42 @@ NevaStatus device_unmap_resource(NevaThread* thread, NevaObject* object) {
             break;
         }
     }
-    if (slot < 0) return NEVA_STATUS_NOT_FOUND;
-    AddressSpace* address_space = thread->address_space;
-    if (vm_address_pin(&address_space->vm) != NEVA_STATUS_OK) {
-        return NEVA_STATUS_BAD_STATE;
-    }
-    uint64_t irq_state = vm_address_lock(&address_space->vm);
-    uintptr_t start = thread->device_mappings[slot].vaddr;
-    uintptr_t end = start
-        + (uintptr_t)thread->device_mappings[slot].page_count * PAGE_SIZE;
-    VmAreaRemoval removal = { 0 };
-    NevaStatus status = vm_area_remove_owned_prepare(
-        &address_space->vm.areas, start, end, VM_AREA_DEVICE,
-        thread->device_mappings[slot].owner_id, &removal);
+    NevaStatus status = slot < 0
+        ? NEVA_STATUS_NOT_FOUND
+        : device_unmap_slot_locked(thread, address_space, (uint32_t)slot,
+                                   &released);
     if (status == NEVA_STATUS_OK) {
-        for (uint32_t i = 0; i < thread->device_mappings[slot].page_count; i++) {
-            (void)mmu_unmap_page(address_space,
-                                 start + (uintptr_t)i * PAGE_SIZE);
-        }
-        mmu_prune_empty_user_tables(address_space, start, end);
         mmu_tlb_invalidate_address_space(address_space);
-        vm_area_remove_commit(&removal);
     }
     vm_address_unlock(&address_space->vm, irq_state);
     vm_address_unpin(&address_space->vm);
-    if (status != NEVA_STATUS_OK) return status;
-    NevaObject* retained = thread->device_mappings[slot].object;
-    thread->device_mappings[slot].object = NULL;
-    thread->device_mappings[slot].vaddr = 0;
-    thread->device_mappings[slot].page_count = 0;
-    thread->device_mappings[slot].owner_id = 0;
-    if (thread->device_mapping_count > 0U) thread->device_mapping_count--;
-    object_release(retained);
-    return NEVA_STATUS_OK;
+    if (released) object_release(released);
+    return status;
 }
 
 void device_resource_unmap_all(NevaThread* thread) {
-    if (!thread) return;
-    for (;;) {
-        NevaObject* object = NULL;
-        for (uint32_t i = 0; i < DEVICE_MAPPING_MAX; i++) {
-            if (thread->device_mappings[i].object) {
-                object = thread->device_mappings[i].object;
-                break;
-            }
+    if (!thread || !thread->address_space) return;
+    AddressSpace* address_space = thread->address_space;
+    if (vm_address_pin(&address_space->vm) != NEVA_STATUS_OK) return;
+    NevaObject* to_release[DEVICE_MAPPING_MAX];
+    uint32_t release_count = 0;
+    int unmapped_any = 0;
+    uint64_t irq_state = vm_address_lock(&address_space->vm);
+    for (uint32_t slot = 0; slot < DEVICE_MAPPING_MAX; slot++) {
+        if (!thread->device_mappings[slot].object) continue;
+        NevaObject* released = NULL;
+        if (device_unmap_slot_locked(thread, address_space, slot, &released)
+            == NEVA_STATUS_OK) {
+            unmapped_any = 1;
+            if (released) to_release[release_count++] = released;
         }
-        if (!object || device_unmap_resource(thread, object) != NEVA_STATUS_OK) break;
+    }
+    if (unmapped_any) {
+        mmu_tlb_invalidate_address_space(address_space);
+    }
+    vm_address_unlock(&address_space->vm, irq_state);
+    vm_address_unpin(&address_space->vm);
+    for (uint32_t r = 0; r < release_count; r++) {
+        object_release(to_release[r]);
     }
 }

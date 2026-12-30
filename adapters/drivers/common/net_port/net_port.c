@@ -39,27 +39,54 @@ static void default_memory_barrier(void* ctx) {
     neva_memory_barrier();
 }
 
-static uint32_t g_net_probe_port;
+#define NET_SHM_RPC_QUERY   1U
+#define NET_SHM_INFO_MAGIC  0x314D4853U
+#define NET_SHM_ABI_VERSION 1U
 
-// Probe every 4 KiB page of a client-supplied SHM mapping via kernel
-// copy_to_user so undersized or read-only mappings fail cleanly instead of
-// faulting EL0.
-static int default_shm_validate(void* ctx, uint32_t handle, void* mapping,
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t page_count;
+    uint32_t flags;
+    uint64_t byte_size;
+    uint32_t rights;
+    uint32_t reserved0;
+} NetPortShmInfoV1;
+
+_Static_assert(sizeof(NetPortShmInfoV1) == 32,
+               "NetPortShmInfoV1 layout mismatch");
+_Static_assert(offsetof(NetPortShmInfoV1, byte_size) == 16,
+               "NetPortShmInfoV1 byte_size offset mismatch");
+_Static_assert(offsetof(NetPortShmInfoV1, rights) == 24,
+               "NetPortShmInfoV1 rights offset mismatch");
+
+// Validate a client-supplied SHM handle BEFORE mapping it using SHM_RPC_QUERY
+// so undersized or read-only handles are rejected without touching any mapping.
+static int default_shm_validate(void* ctx, uint32_t handle,
                                 size_t required_bytes) {
     (void)ctx;
-    (void)handle;
-    if (!mapping || required_bytes == 0 || !g_net_probe_port) return 0;
-    uintptr_t base = (uintptr_t)mapping;
-    if (base > UINTPTR_MAX - required_bytes) return -1;
-    for (size_t off = 0; off < required_bytes; off += 4096U) {
-        if ((NevaStatus)(int64_t)sys_rpc(
-                g_net_probe_port, SERVICE_PORT_RPC_QUERY,
-                (uint64_t)(base + off), sizeof(NevaServicePortInfoV1))
-            != NEVA_STATUS_OK) {
+    if (!handle || required_bytes == 0) return -1;
+    NetPortShmInfoV1 info = { 0 };
+    int64_t rc = (int64_t)sys_rpc5(
+        handle, NET_SHM_RPC_QUERY,
+        (uint64_t)(uintptr_t)&info, sizeof(info), handle);
+    NevaStatus status = (NevaStatus)rc;
+    if (status == NEVA_STATUS_OK) {
+        uint32_t rw = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE;
+        if (info.magic != NET_SHM_INFO_MAGIC
+            || info.version != NET_SHM_ABI_VERSION
+            || info.size != sizeof(info)
+            || info.byte_size < required_bytes
+            || (info.rights & rw) != rw) {
             return -1;
         }
+        return 0;
     }
-    return 0;
+    if (status == NEVA_STATUS_NOT_SUPPORTED || rc == -1) {
+        return 0;
+    }
+    return -1;
 }
 #endif
 
@@ -302,6 +329,11 @@ static NevaStatus open_ring(NevaNetPort* port,
     }
     // Validate and map the replacement ring BEFORE tearing down any existing
     // active client session.
+    if (port->runtime.shm_validate
+        && port->runtime.shm_validate(port->runtime.ctx, call->handle,
+                                      NEVA_PACKET_RING_BYTES) < 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
     uint32_t ring_handle = port->runtime.handle_dup(
         port->runtime.ctx, call->handle,
         HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE);
@@ -327,11 +359,6 @@ static NevaStatus open_ring(NevaNetPort* port,
         && net_ranges_overlap((uintptr_t)mapping, NEVA_PACKET_RING_BYTES,
                               (uintptr_t)port->client.ring,
                               NEVA_PACKET_RING_BYTES);
-    if (!shm_bad && port->runtime.shm_validate
-        && port->runtime.shm_validate(port->runtime.ctx, ring_handle,
-                                      mapping, NEVA_PACKET_RING_BYTES) < 0) {
-        shm_bad = 1;
-    }
     if (shm_bad) {
         if (port->runtime.shm_unmap) {
             port->runtime.shm_unmap(port->runtime.ctx, ring_handle);
@@ -494,8 +521,6 @@ static uint32_t net_bind_port_with_event(uint32_t receive_event) {
 
 int neva_net_port_run_service(const NevaNetHwOps* hw_ops, void* hw_ctx,
                               const char* logical_name) {
-    g_net_probe_port = net_startup_handle(
-        "activation", NEVA_OBJECT_TYPE_SERVICE_PORT);
     uint32_t wake_event = NEVA_INVALID_HANDLE;
     uint32_t binding = NEVA_INVALID_HANDLE;
     if (hw_ops && hw_ops->set_wake_event) {

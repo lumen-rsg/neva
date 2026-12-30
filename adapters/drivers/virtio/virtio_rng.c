@@ -82,6 +82,8 @@ static uint16_t g_vrng_avail_idx = 0;
 static uint16_t g_vrng_used_idx = 0;
 static int g_vrng_active = 0;
 static int g_vrng_in_flight = 0;
+static uint32_t g_vrng_in_flight_len = 0;
+static uint64_t g_vrng_seq = 0;
 
 static void vrng_zero(volatile void* ptr, size_t len) {
     volatile uint8_t* p = (volatile uint8_t*)ptr;
@@ -104,7 +106,10 @@ static int vrng_reset(uintptr_t phys) {
     return -1;
 }
 
-static size_t vrng_collect_locked(uint8_t* dst, uint32_t req_len) {
+// Returns 1 if the in-flight descriptor completed (even with 0 bytes),
+// or 0 if hardware has not yet produced a used entry.
+static int vrng_collect_locked(uint8_t* dst, uint32_t req_len, size_t* out_got) {
+    *out_got = 0;
     volatile VrngUsed* used = (volatile VrngUsed*)(g_vrng_ring_va + 4096U);
     uint8_t* dma_va = g_vrng_ring_va + VRNG_DMA_BUF_OFFSET;
     if (kernel_platform()->dma_noncoherent) {
@@ -118,13 +123,15 @@ static size_t vrng_collect_locked(uint8_t* dst, uint32_t req_len) {
     g_vrng_used_idx++;
     uint32_t ack = vrng_read32(g_vrng_mmio_phys, VRNG_MMIO_INT_STATUS);
     if (ack) vrng_write32(g_vrng_mmio_phys, VRNG_MMIO_INT_ACK, ack);
+    if (u_len > g_vrng_in_flight_len) u_len = g_vrng_in_flight_len;
     if (u_len > req_len) u_len = req_len;
     if (kernel_platform()->dma_noncoherent && u_len > 0U) {
         arch_dma_invalidate_range((uintptr_t)dma_va, u_len);
     }
     for (uint32_t j = 0; j < u_len; j++) dst[j] = dma_va[j];
     vrng_zero(dma_va, VRNG_DMA_BUF_MAX);
-    return u_len;
+    *out_got = u_len;
+    return 1;
 }
 
 static size_t vrng_read_safe(uint8_t* dst, uint32_t req_len) {
@@ -132,12 +139,26 @@ static size_t vrng_read_safe(uint8_t* dst, uint32_t req_len) {
     if (req_len > VRNG_DMA_BUF_MAX) req_len = VRNG_DMA_BUF_MAX;
 
     uint64_t flags = spinlock_acquire_irqsave(&g_vrng_lock);
-    if (!g_vrng_active || g_vrng_in_flight) {
+    if (!g_vrng_active) {
         spinlock_release(&g_vrng_lock);
         spinlock_irq_restore(flags);
         return 0;
     }
+    if (g_vrng_in_flight) {
+        // A prior call timed out with a live descriptor in hardware; collect
+        // it if now complete without overwriting the pending descriptor.
+        size_t got = 0;
+        if (vrng_collect_locked(dst, req_len, &got)) {
+            g_vrng_in_flight = 0;
+            g_vrng_in_flight_len = 0;
+        }
+        spinlock_release(&g_vrng_lock);
+        spinlock_irq_restore(flags);
+        return got;
+    }
     g_vrng_in_flight = 1;
+    g_vrng_in_flight_len = req_len;
+    uint64_t my_seq = ++g_vrng_seq;
 
     volatile VrngDesc* desc = (volatile VrngDesc*)g_vrng_ring_va;
     volatile VrngAvail* avail = (volatile VrngAvail*)(g_vrng_ring_va + 128U);
@@ -162,9 +183,10 @@ static size_t vrng_read_safe(uint8_t* dst, uint32_t req_len) {
     // Fast path: QEMU completes synchronously during QUEUE_NOTIFY. Cap
     // IRQ-masked spinning tightly so interrupts are never starved.
     for (int i = 0; i < 256; i++) {
-        size_t got = vrng_collect_locked(dst, req_len);
-        if (got > 0) {
+        size_t got = 0;
+        if (vrng_collect_locked(dst, req_len, &got)) {
             g_vrng_in_flight = 0;
+            g_vrng_in_flight_len = 0;
             spinlock_release(&g_vrng_lock);
             spinlock_irq_restore(flags);
             return got;
@@ -177,9 +199,15 @@ static size_t vrng_read_safe(uint8_t* dst, uint32_t req_len) {
     // enabled, taking the lock only briefly to inspect/complete the ring.
     for (int round = 0; round < 10000; round++) {
         flags = spinlock_acquire_irqsave(&g_vrng_lock);
-        size_t got = vrng_collect_locked(dst, req_len);
-        if (got > 0) {
+        if (!g_vrng_in_flight || g_vrng_seq != my_seq) {
+            spinlock_release(&g_vrng_lock);
+            spinlock_irq_restore(flags);
+            return 0;
+        }
+        size_t got = 0;
+        if (vrng_collect_locked(dst, req_len, &got)) {
             g_vrng_in_flight = 0;
+            g_vrng_in_flight_len = 0;
             spinlock_release(&g_vrng_lock);
             spinlock_irq_restore(flags);
             return got;
@@ -188,9 +216,15 @@ static size_t vrng_read_safe(uint8_t* dst, uint32_t req_len) {
         spinlock_irq_restore(flags);
     }
 
+    // On timeout, keep g_vrng_in_flight = 1 so no later caller overwrites the
+    // live pending descriptor while hardware may still DMA into dma_va.
     flags = spinlock_acquire_irqsave(&g_vrng_lock);
-    size_t got = vrng_collect_locked(dst, req_len);
-    g_vrng_in_flight = 0;
+    size_t got = 0;
+    if (g_vrng_in_flight && g_vrng_seq == my_seq
+        && vrng_collect_locked(dst, req_len, &got)) {
+        g_vrng_in_flight = 0;
+        g_vrng_in_flight_len = 0;
+    }
     spinlock_release(&g_vrng_lock);
     spinlock_irq_restore(flags);
     return got;
@@ -290,6 +324,8 @@ int platform_hw_rng_init(const DeviceInfo* info) {
         g_vrng_queue_num = qnum;
         g_vrng_avail_idx = 0;
         g_vrng_used_idx = 0;
+        g_vrng_in_flight = 0;
+        g_vrng_in_flight_len = 0;
         g_vrng_active = 1;
         spinlock_release(&g_vrng_lock);
         spinlock_irq_restore(flags);

@@ -28,10 +28,14 @@ static NevaStatus retire_device(NevaDeviceObject* device,
         spinlock_irq_restore(irq_state);
         return NEVA_STATUS_IO;
     }
-    device->reset_generation++;
-    if (device->reset_generation == 0) device->reset_generation++;
-    if (remove) device->present = 0;
-    uint32_t generation = device->reset_generation;
+    uint32_t next_generation = device->reset_generation + 1U;
+    if (next_generation == 0) next_generation = 1U;
+    __atomic_store_n(&device->reset_generation, next_generation,
+                     __ATOMIC_RELEASE);
+    if (remove) {
+        __atomic_store_n(&device->present, 0, __ATOMIC_RELEASE);
+    }
+    uint32_t generation = next_generation;
     spinlock_release(&device->lock);
     spinlock_irq_restore(irq_state);
 

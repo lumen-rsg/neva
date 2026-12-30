@@ -78,27 +78,54 @@ static void default_memory_barrier(void* ctx) {
     neva_memory_barrier();
 }
 
-static uint32_t g_block_probe_port;
+#define BLOCK_SHM_RPC_QUERY   1U
+#define BLOCK_SHM_INFO_MAGIC  0x314D4853U
+#define BLOCK_SHM_ABI_VERSION 1U
 
-// Probe every page of a client-supplied SHM mapping via a kernel copy_to_user
-// RPC so undersized or read-only mappings fail cleanly instead of faulting EL0.
-// Wave 2 SHM_RPC_QUERY will additionally allow pre-map size inspection.
-static int default_shm_validate(void* ctx, uint32_t handle, void* mapping,
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t page_count;
+    uint32_t flags;
+    uint64_t byte_size;
+    uint32_t rights;
+    uint32_t reserved0;
+} BlockPortShmInfoV1;
+
+_Static_assert(sizeof(BlockPortShmInfoV1) == 32,
+               "BlockPortShmInfoV1 layout mismatch");
+_Static_assert(offsetof(BlockPortShmInfoV1, byte_size) == 16,
+               "BlockPortShmInfoV1 byte_size offset mismatch");
+_Static_assert(offsetof(BlockPortShmInfoV1, rights) == 24,
+               "BlockPortShmInfoV1 rights offset mismatch");
+
+// Validate a client-supplied SHM handle BEFORE mapping it using SHM_RPC_QUERY
+// so undersized or read-only handles are rejected without touching any mapping.
+static int default_shm_validate(void* ctx, uint32_t handle,
                                 size_t required_bytes) {
     (void)ctx;
-    (void)handle;
-    if (!mapping || required_bytes == 0 || !g_block_probe_port) return 0;
-    uintptr_t base = (uintptr_t)mapping;
-    if (base > UINTPTR_MAX - required_bytes) return -1;
-    for (size_t off = 0; off < required_bytes; off += 4096U) {
-        if ((NevaStatus)(int64_t)sys_rpc(
-                g_block_probe_port, SERVICE_PORT_RPC_QUERY,
-                (uint64_t)(base + off), sizeof(NevaServicePortInfoV1))
-            != NEVA_STATUS_OK) {
+    if (!handle || required_bytes == 0) return -1;
+    BlockPortShmInfoV1 info = { 0 };
+    int64_t rc = (int64_t)sys_rpc5(
+        handle, BLOCK_SHM_RPC_QUERY,
+        (uint64_t)(uintptr_t)&info, sizeof(info), handle);
+    NevaStatus status = (NevaStatus)rc;
+    if (status == NEVA_STATUS_OK) {
+        uint32_t rw = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE;
+        if (info.magic != BLOCK_SHM_INFO_MAGIC
+            || info.version != BLOCK_SHM_ABI_VERSION
+            || info.size != sizeof(info)
+            || info.byte_size < required_bytes
+            || (info.rights & rw) != rw) {
             return -1;
         }
+        return 0;
     }
-    return 0;
+    if (status == NEVA_STATUS_NOT_SUPPORTED || rc == -1) {
+        return 0;
+    }
+    return -1;
 }
 #endif
 
@@ -140,7 +167,6 @@ void neva_block_port_init(NevaBlockPort* port, const NevaBlockHwOps* hw_ops,
         port->runtime = *runtime;
     } else {
 #ifndef NEVA_HOST_TEST
-        g_block_probe_port = activation_port;
         port->runtime = (NevaBlockPortRuntime){
             .handle_dup = default_handle_dup,
             .handle_close = default_handle_close,
@@ -506,6 +532,16 @@ static NevaStatus serve_volume_open_queue(NevaBlockPort* port,
     }
     if (!has_slot) return NEVA_STATUS_LIMIT_REACHED;
 
+    if (port->runtime.shm_validate) {
+        if (port->runtime.shm_validate(port->runtime.ctx, call->handle,
+                                       4096U) < 0
+            || port->runtime.shm_validate(port->runtime.ctx,
+                                          call->second_handle,
+                                          data_bytes) < 0) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+    }
+
     uint32_t ring_handle = port->runtime.handle_dup(
         port->runtime.ctx, call->handle,
         HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE);
@@ -543,14 +579,6 @@ static NevaStatus serve_volume_open_queue(NevaBlockPort* port,
                                  (uintptr_t)data_mapping, data_bytes)
         || mapping_overlaps_active_queues(port, ring_mapping, 4096U)
         || mapping_overlaps_active_queues(port, data_mapping, data_bytes);
-    if (!shm_bad && port->runtime.shm_validate) {
-        if (port->runtime.shm_validate(port->runtime.ctx, ring_handle,
-                                       ring_mapping, 4096U) < 0
-            || port->runtime.shm_validate(port->runtime.ctx, data_handle,
-                                          data_mapping, data_bytes) < 0) {
-            shm_bad = 1;
-        }
-    }
     if (shm_bad) {
         if (port->runtime.shm_unmap) {
             port->runtime.shm_unmap(port->runtime.ctx, ring_handle);

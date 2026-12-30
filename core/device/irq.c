@@ -95,8 +95,10 @@ void device_resource_domain_stopped(NevaObject* domain) {
                 spinlock_irq_restore(device_state);
                 panic_now("device-reset-timeout");
             }
-            device->reset_generation++;
-            if (device->reset_generation == 0) device->reset_generation++;
+            uint32_t next_generation = device->reset_generation + 1U;
+            if (next_generation == 0) next_generation = 1U;
+            __atomic_store_n(&device->reset_generation, next_generation,
+                             __ATOMIC_RELEASE);
             device->pending_mapping_retire = 1U;
             if (owns_resource) {
                 device_owner_domain_mark_retired_locked(device, domain);
