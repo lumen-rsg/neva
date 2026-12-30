@@ -11,6 +11,7 @@
 
 struct PagerRequestRecord;
 struct PagerWritebackRecord;
+struct VmObjectResidentPage;
 
 typedef struct PagerObject {
     NevaObject base;
@@ -29,6 +30,8 @@ typedef struct PagerObject {
     uint64_t next_writeback_id;
     struct PagerRequestRecord* requests;
     struct PagerWritebackRecord* writebacks;
+    struct VmObjectResidentPage* lru_head;
+    struct VmObjectResidentPage* lru_tail;
     uint32_t service_port_generation;
 } PagerObject;
 

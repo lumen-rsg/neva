@@ -23,7 +23,21 @@ typedef enum {
     VM_OBJECT_RPC_QUERY = 1,
     VM_OBJECT_RPC_RESIZE = 2,
     VM_OBJECT_RPC_PREFILL = 3,
+    VM_OBJECT_RPC_SEAL = 4,
+    VM_OBJECT_RPC_REVOKE = 5,
 } VmObjectRpc;
+
+typedef enum {
+    VM_OBJECT_SEAL_SEAL   = 1U << 0,
+    VM_OBJECT_SEAL_SHRINK = 1U << 1,
+    VM_OBJECT_SEAL_GROW   = 1U << 2,
+    VM_OBJECT_SEAL_WRITE  = 1U << 3,
+} VmObjectSealFlags;
+
+#define VM_OBJECT_SEAL_MASK (VM_OBJECT_SEAL_SEAL \
+                             | VM_OBJECT_SEAL_SHRINK \
+                             | VM_OBJECT_SEAL_GROW \
+                             | VM_OBJECT_SEAL_WRITE)
 
 typedef enum {
     PAGER_RPC_QUERY = 1,
@@ -60,6 +74,12 @@ typedef enum {
     VM_OBJECT_FLAG_RESIZABLE = 1U << 2,
     VM_OBJECT_FLAG_EXECUTABLE = 1U << 3,
     VM_OBJECT_FLAG_DEVICE_APERTURE = 1U << 4,
+    // Read-only status bits reported in NevaVmObjectInfoV1.flags (never set at create)
+    VM_OBJECT_FLAG_SEAL_SEAL = 1U << 8,
+    VM_OBJECT_FLAG_SEAL_SHRINK = 1U << 9,
+    VM_OBJECT_FLAG_SEAL_GROW = 1U << 10,
+    VM_OBJECT_FLAG_SEAL_WRITE = 1U << 11,
+    VM_OBJECT_FLAG_REVOKED = 1U << 12,
 } VmObjectFlags;
 
 #define VM_OBJECT_FLAGS_MASK (VM_OBJECT_FLAG_ANONYMOUS \

@@ -91,15 +91,28 @@ static NevaStatus truncate_space_suffix(
             area_length = retained;
         }
         uintptr_t first = area->start + (uintptr_t)area_length;
+        if (commit) {
+            if (first < area->end) {
+#ifdef NEVA_HOST_TEST
+                for (uintptr_t virtual_page = first;
+                     virtual_page < area->end;
+                     virtual_page += USER_PAGE_SIZE) {
+                    if (mmu_get_physical(address_space, virtual_page) != 0) {
+                        (void)mmu_unmap_page(address_space, virtual_page);
+                    }
+                }
+#else
+                mmu_unmap_range(address_space, first, area->end);
+#endif
+                mmu_prune_empty_user_tables(address_space, first, area->end);
+            }
+            continue;
+        }
         for (uintptr_t virtual_page = first;
              virtual_page < area->end; virtual_page += USER_PAGE_SIZE) {
             uintptr_t physical = mmu_get_physical(
                 address_space, virtual_page);
             if (physical == 0) continue;
-            if (commit) {
-                (void)mmu_unmap_page(address_space, virtual_page);
-                continue;
-            }
             uint64_t page_index = (area->backing_offset
                 + (virtual_page - area->start)) / USER_PAGE_SIZE;
             VmObjectResidentPage* resident = truncate_resident_find(
@@ -113,9 +126,6 @@ static NevaStatus truncate_space_suffix(
                 break;
             }
             resident->eviction_mappings++;
-        }
-        if (commit && first < area->end) {
-            mmu_prune_empty_user_tables(address_space, first, area->end);
         }
         if (status != NEVA_STATUS_OK) break;
     }
@@ -135,7 +145,7 @@ NevaStatus vm_object_truncate(VmObject* object, uint64_t offset,
                               uint64_t expected_generation,
                               uint64_t* evicted_pages_out) {
     if (!object || !object->pager || !evicted_pages_out
-        || *evicted_pages_out != 0 || length == 0 || new_size == 0
+        || *evicted_pages_out != 0 || length == 0
         || new_size > NEVA_VMO_MAX_SIZE
         || (offset & (USER_PAGE_SIZE - 1U)) != 0
         || (length & (USER_PAGE_SIZE - 1U)) != 0
@@ -169,7 +179,8 @@ NevaStatus vm_object_truncate(VmObject* object, uint64_t offset,
         || expected_generation != object->generation
         || object->pager_generation != object->pager->generation) {
         status = NEVA_STATUS_STALE;
-    } else if ((object->flags & VM_OBJECT_FLAG_RESIZABLE) == 0) {
+    } else if ((object->flags & VM_OBJECT_FLAG_RESIZABLE) == 0
+               || (object->seals & VM_OBJECT_SEAL_SHRINK) != 0) {
         status = NEVA_STATUS_ACCESS_DENIED;
     } else if (object->generation == UINT64_MAX) {
         status = NEVA_STATUS_LIMIT_REACHED;

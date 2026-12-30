@@ -39,7 +39,9 @@ extern void kfree_thread_owned(NevaThread* owner);
 
 // registry.c
 int sched_pick_idle_cpu_locked(void);
+uint32_t sched_pick_idle_cpus_locked(uint32_t max_cpus);
 void sched_wake_idle_cpu_if_needed(int target_cpu);
+void sched_wake_idle_cpus_if_needed(uint32_t cpu_mask);
 void sched_make_runnable_locked(NevaThread* thread);
 void sched_mark_blocked_locked(NevaThread* thread);
 int sched_find_next_alive_locked(int start);
@@ -59,6 +61,9 @@ PagerRequestWaiter* sched_wait_cancel_locked(NevaThread* thread,
                                              NevaStatus status,
                                              int make_runnable);
 void sched_finish_pager_wait_cancel(PagerRequestWaiter* waiter);
+
+// futex.c
+void sched_futex_unlink_locked(NevaThread* thread);
 
 // signal.c
 int sched_deliverable_signal_locked(const NevaThread* thread);

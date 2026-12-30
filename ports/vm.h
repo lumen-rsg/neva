@@ -317,6 +317,8 @@ NevaStatus vm_retained_publish(VmAddressState* state,
                                uintptr_t physical_address);
 uintptr_t vm_retained_find(const VmAddressState* state,
                            uintptr_t virtual_address);
+int vm_retained_has_in_range(const VmAddressState* state,
+                             uintptr_t start, uintptr_t end);
 uintptr_t vm_retained_take(VmAddressState* state, uintptr_t virtual_address);
 NevaStatus vm_fault_page_claim(VmAddressState* state,
                                uintptr_t virtual_address,

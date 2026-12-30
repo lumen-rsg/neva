@@ -72,21 +72,8 @@ NevaStatus scheduler_event_signal(NevaEvent* event, uint64_t count) {
     uint64_t delivered = 0;
     NevaStatus prepared = event_state_prepare_signal(event, count, &delivered);
     if (prepared != NEVA_STATUS_OK) {
-        uint64_t any_woke = 0;
-        if (prepared == NEVA_STATUS_OVERFLOW) {
-            while (event->any_head) {
-                event_complete_any_locked(event->any_head->thread, NEVA_STATUS_OK);
-                any_woke++;
-            }
-        }
-        int wake_cpu = (any_woke > 0) ? sched_pick_idle_cpu_locked() : -1;
         spinlock_release(&g_sched_lock);
         spinlock_irq_restore(flags);
-        if (any_woke > 0) {
-            audit_metric_add(AUDIT_METRIC_EVENT_WAKE_SIGNALED, any_woke);
-            arch_cpu_send_event();
-            sched_wake_idle_cpu_if_needed(wake_cpu);
-        }
         return prepared;
     }
 
@@ -101,12 +88,16 @@ NevaStatus scheduler_event_signal(NevaEvent* event, uint64_t count) {
         any_woke++;
     }
     uint64_t total_woke = delivered + any_woke;
-    int wake_cpu = (total_woke != 0) ? sched_pick_idle_cpu_locked() : -1;
+    uint32_t wake_count = total_woke > 32U ? 32U : (uint32_t)total_woke;
+    uint32_t wake_mask = (wake_count != 0U)
+        ? sched_pick_idle_cpus_locked(wake_count) : 0U;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
     audit_metric_add(AUDIT_METRIC_EVENT_WAKE_SIGNALED, total_woke);
-    if (total_woke != 0) arch_cpu_send_event();
-    sched_wake_idle_cpu_if_needed(wake_cpu);
+    if (total_woke != 0) {
+        arch_cpu_send_event();
+        sched_wake_idle_cpus_if_needed(wake_mask);
+    }
     return NEVA_STATUS_OK;
 }
 
@@ -129,12 +120,16 @@ NevaStatus scheduler_event_complete(NevaEvent* event, NevaStatus status) {
         event_complete_any_locked(event->any_head->thread, status);
         woke++;
     }
-    int wake_cpu = (woke > 0) ? sched_pick_idle_cpu_locked() : -1;
+    uint32_t wake_count = woke > 32U ? 32U : (uint32_t)woke;
+    uint32_t wake_mask = (wake_count > 0U)
+        ? sched_pick_idle_cpus_locked(wake_count) : 0U;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
     audit_metric_add(AUDIT_METRIC_EVENT_WAKE_COMPLETED, woke);
-    if (woke) arch_cpu_send_event();
-    sched_wake_idle_cpu_if_needed(wake_cpu);
+    if (woke) {
+        arch_cpu_send_event();
+        sched_wake_idle_cpus_if_needed(wake_mask);
+    }
     return result;
 }
 
@@ -296,44 +291,50 @@ void scheduler_event_destroy(NevaEvent* event) {
         event_complete_any_locked(event->any_head->thread, NEVA_STATUS_PEER_CLOSED);
         woke++;
     }
-    int wake_cpu = (woke > 0) ? sched_pick_idle_cpu_locked() : -1;
+    uint32_t wake_count = woke > 32U ? 32U : (uint32_t)woke;
+    uint32_t wake_mask = (wake_count > 0U)
+        ? sched_pick_idle_cpus_locked(wake_count) : 0U;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
     audit_metric_add(AUDIT_METRIC_EVENT_WAKE_REVOKED, woke);
-    if (woke) arch_cpu_send_event();
-    sched_wake_idle_cpu_if_needed(wake_cpu);
+    if (woke) {
+        arch_cpu_send_event();
+        sched_wake_idle_cpus_if_needed(wake_mask);
+    }
 }
 
 void scheduler_event_capability_removed(NevaEvent* event,
                                         uint32_t holder_pid) {
     if (!event || holder_pid == 0) return;
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
-    for (NevaThread* waiter = event->wait_head; waiter;
-         waiter = waiter->wait.queue_next) {
-        if (waiter->id == holder_pid) {
+    uint64_t woke = 0;
+    NevaThread* waiter = event->wait_head;
+    while (waiter) {
+        NevaThread* next = waiter->wait.queue_next;
+        if (waiter->tgid == holder_pid || waiter->id == holder_pid) {
             event_complete_locked(waiter, NEVA_STATUS_PEER_CLOSED);
-            int wake_cpu = sched_pick_idle_cpu_locked();
-            spinlock_release(&g_sched_lock);
-            spinlock_irq_restore(flags);
-            audit_metric_add(AUDIT_METRIC_EVENT_WAKE_REVOKED, 1);
-            arch_cpu_send_event();
-            sched_wake_idle_cpu_if_needed(wake_cpu);
-            return;
+            woke++;
         }
+        waiter = next;
     }
-    for (EventAnyWaiter* waiter = event->any_head; waiter;
-         waiter = waiter->next) {
-        if (waiter->thread && waiter->thread->id == holder_pid) {
-            event_complete_any_locked(waiter->thread, NEVA_STATUS_PEER_CLOSED);
-            int wake_cpu = sched_pick_idle_cpu_locked();
-            spinlock_release(&g_sched_lock);
-            spinlock_irq_restore(flags);
-            audit_metric_add(AUDIT_METRIC_EVENT_WAKE_REVOKED, 1);
-            arch_cpu_send_event();
-            sched_wake_idle_cpu_if_needed(wake_cpu);
-            return;
+    EventAnyWaiter* any_waiter = event->any_head;
+    while (any_waiter) {
+        EventAnyWaiter* next = any_waiter->next;
+        NevaThread* thread = any_waiter->thread;
+        if (thread && (thread->tgid == holder_pid || thread->id == holder_pid)) {
+            event_complete_any_locked(thread, NEVA_STATUS_PEER_CLOSED);
+            woke++;
         }
+        any_waiter = next;
     }
+    uint32_t wake_count = woke > 32U ? 32U : (uint32_t)woke;
+    uint32_t wake_mask = (wake_count > 0U)
+        ? sched_pick_idle_cpus_locked(wake_count) : 0U;
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
+    if (woke > 0) {
+        audit_metric_add(AUDIT_METRIC_EVENT_WAKE_REVOKED, woke);
+        arch_cpu_send_event();
+        sched_wake_idle_cpus_if_needed(wake_mask);
+    }
 }

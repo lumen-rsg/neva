@@ -38,6 +38,15 @@ static void switch_ttbr0(AddressSpace* as) {
 // This is called by the Trap Handler and IRQ Handler!
 uint64_t scheduler_switch(uint64_t current_sp) {
     sched_reap_deferred();
+    CpuLocal* cl = cpulocal_get();
+    NevaThread* outgoing = cl ? cl->current_thread : NULL;
+    // Save outgoing FP/SIMD and TLS state outside g_sched_lock while this CPU
+    // still exclusively owns outgoing (cl->current_thread prevents migration).
+    if (outgoing) {
+        fp_context_save(&outgoing->fp_state);
+        tls_context_save(&outgoing->tls_base);
+    }
+
     uint64_t ipc_flags = ipc_rendezvous_lock();
     (void)spinlock_acquire_irqsave(&g_sched_lock);
 
@@ -46,8 +55,6 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         ipc_rendezvous_unlock(ipc_flags);
         return current_sp;
     }
-
-    CpuLocal* cl = cpulocal_get();
 
     NevaThread* previous = cl->current_thread;
     sched_account_cpu_locked(cl->cpu_id, previous, previous != NULL);
@@ -70,9 +77,6 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         } else {
             previous->running_cpu = THREAD_CPU_NONE;
         }
-
-        fp_context_save(&previous->fp_state);
-        tls_context_save(&previous->tls_base);
     }
 
     // Find the highest-priority alive thread (round-robin)
@@ -98,37 +102,42 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         uint64_t idle_sp = cl->idle_sp;
         cl->current_thread = NULL;
         switch_ttbr0(NULL);
-        tls_context_restore(0);
         spinlock_release(&g_sched_lock);
         ipc_rendezvous_release();
+        tls_context_restore(0);
         sched_finish_pager_wait_cancel(pager_waiter);
         // Keep IRQs masked until scheduler_enter_idle_stack installs the
         // durable per-CPU idle stack.
         scheduler_enter_idle_stack(idle_sp);
     }
 
-    cl->current_thread = g_sched_threads[next];
-    cl->current_thread->state = THREAD_RUNNING;
-    cl->current_thread->running_cpu = cl->cpu_id;
-    if (cl->cpu_id < MAX_CPUS && cl->current_thread != previous) {
+    NevaThread* incoming = g_sched_threads[next];
+    cl->current_thread = incoming;
+    incoming->state = THREAD_RUNNING;
+    incoming->running_cpu = cl->cpu_id;
+    if (cl->cpu_id < MAX_CPUS && incoming != previous) {
         g_cpu_sched_stats[cl->cpu_id].context_switches++;
     }
 
     // Switch TTBR0 if the new thread has its own address space
-    switch_ttbr0(cl->current_thread->address_space);
-
-    fp_context_restore(&cl->current_thread->fp_state);
-    tls_context_restore(cl->current_thread->tls_base);
+    switch_ttbr0(incoming->address_space);
     sched_arm_running_timer_locked(cl->cpu_id);
+    uint64_t next_sp = incoming->kernel_sp;
 
     spinlock_release(&g_sched_lock);
     ipc_rendezvous_release();
+
+    // Restore incoming FP/SIMD and TLS outside global locks while IRQs stay masked.
+    if (incoming != previous) {
+        fp_context_restore(&incoming->fp_state);
+        tls_context_restore(incoming->tls_base);
+    }
     sched_finish_pager_wait_cancel(pager_waiter);
     // Keep IRQs masked until the assembly epilogue installs the selected
     // kernel stack and eret restores that thread's saved PSTATE.
 
     // Return the new stack pointer
-    return cl->current_thread->kernel_sp;
+    return next_sp;
 }
 
 [[noreturn]] static void scheduler_exit_common(int exit_code, int whole_group) {
@@ -210,27 +219,32 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     }
 
     int next = sched_find_next_alive_locked(start);
+    NevaThread* incoming = NULL;
     uint64_t target_sp = 0;
     uint64_t idle_sp = cl->idle_sp;
     if (next >= 0) {
-        cl->current_thread = g_sched_threads[next];
-        cl->current_thread->state = THREAD_RUNNING;
-        cl->current_thread->running_cpu = cl->cpu_id;
+        incoming = g_sched_threads[next];
+        cl->current_thread = incoming;
+        incoming->state = THREAD_RUNNING;
+        incoming->running_cpu = cl->cpu_id;
         if (cl->cpu_id < MAX_CPUS) {
             g_cpu_sched_stats[cl->cpu_id].context_switches++;
         }
-        switch_ttbr0(cl->current_thread->address_space);
-        fp_context_restore(&cl->current_thread->fp_state);
-        tls_context_restore(cl->current_thread->tls_base);
+        switch_ttbr0(incoming->address_space);
         sched_arm_running_timer_locked(cl->cpu_id);
-        target_sp = cl->current_thread->kernel_sp;
+        target_sp = incoming->kernel_sp;
     } else {
         cl->current_thread = NULL;
         switch_ttbr0(NULL);
-        tls_context_restore(0);
     }
     spinlock_release(&g_sched_lock);
     ipc_rendezvous_release();
+    if (incoming) {
+        fp_context_restore(&incoming->fp_state);
+        tls_context_restore(incoming->tls_base);
+    } else {
+        tls_context_restore(0);
+    }
     for (uint32_t i = 0; i < waiter_count; i++) {
         sched_finish_pager_wait_cancel(pager_waiters[i]);
     }
@@ -284,18 +298,20 @@ void scheduler_start(void) {
         }
 
         // Switch TTBR0 if the first thread has its own address space
-        switch_ttbr0(cl->current_thread->address_space);
-        fp_context_restore(&cl->current_thread->fp_state);
-    tls_context_restore(cl->current_thread->tls_base);
+        NevaThread* first = cl->current_thread;
+        switch_ttbr0(first->address_space);
         sched_arm_running_timer_locked(cl->cpu_id);
+        uint64_t target_sp = first->kernel_sp;
 
         spinlock_release(&g_sched_lock);
+        fp_context_restore(&first->fp_state);
+        tls_context_restore(first->tls_base);
         // NOTE: do NOT restore IRQs here. Keep DAIF.I set so the timer
         // can't preempt us between this point and the eret. The eret to
         // EL0 with SPSR=0x340 will unmask IRQs at EL0.
 
         // Kick off the very first thread by forging a return from trap!
-        restore_context_and_eret(cl->current_thread->kernel_sp);
+        restore_context_and_eret(target_sp);
     }
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
@@ -336,16 +352,18 @@ void scheduler_idle(void) {
                 if (cl->cpu_id < MAX_CPUS) {
                     g_cpu_sched_stats[cl->cpu_id].context_switches++;
                 }
-                cl->current_thread = g_sched_threads[next];
-                cl->current_thread->state = THREAD_RUNNING;
-                cl->current_thread->running_cpu = cl->cpu_id;
+                NevaThread* incoming = g_sched_threads[next];
+                cl->current_thread = incoming;
+                incoming->state = THREAD_RUNNING;
+                incoming->running_cpu = cl->cpu_id;
 
-                switch_ttbr0(cl->current_thread->address_space);
-                fp_context_restore(&cl->current_thread->fp_state);
-    tls_context_restore(cl->current_thread->tls_base);
+                switch_ttbr0(incoming->address_space);
                 sched_arm_running_timer_locked(cl->cpu_id);
-                uint64_t target_sp = cl->current_thread->kernel_sp;
+                uint64_t target_sp = incoming->kernel_sp;
                 spinlock_release(&g_sched_lock);
+
+                fp_context_restore(&incoming->fp_state);
+                tls_context_restore(incoming->tls_base);
 
                 // Jump into the thread (doesn't return while thread runs;
                 // scheduler_switch re-enters us on the stable idle stack).

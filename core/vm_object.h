@@ -8,6 +8,7 @@
 
 struct PagerObject;
 struct VmAreaBacking;
+struct VmObject;
 
 #define VM_OBJECT_INLINE_BUCKETS 8U
 #define VM_OBJECT_DYNAMIC_BUCKETS (USER_PAGE_SIZE / sizeof(void*))
@@ -25,6 +26,9 @@ typedef struct VmObjectResidentPage {
     struct VmObjectResidentPage* prev;
     struct VmObjectResidentPage* next;
     struct VmObjectResidentPage* hash_next;
+    struct VmObject* owner_object;
+    struct VmObjectResidentPage* lru_prev;
+    struct VmObjectResidentPage* lru_next;
 } VmObjectResidentPage;
 
 typedef struct VmObject {
@@ -45,6 +49,9 @@ typedef struct VmObject {
     struct PagerObject* pager;
     VmProt max_prot;
     uint32_t flags;
+    uint32_t seals;
+    uint8_t revoked;
+    uint8_t sealing_write;
     uintptr_t device_physical_base;
     NevaObject* device_owner;
     uint32_t device_mmio_flags;
@@ -102,3 +109,7 @@ NevaStatus vm_object_truncate(VmObject* object, uint64_t offset,
                               uint64_t length, uint64_t new_size,
                               uint64_t expected_generation,
                               uint64_t* evicted_pages_out);
+NevaStatus vm_object_add_seals(VmObject* object, uint32_t seals,
+                               uint32_t* current_seals_out);
+NevaStatus vm_object_revoke(VmObject* object);
+int pager_evict_one_clean_lru(struct PagerObject* pager);

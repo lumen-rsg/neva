@@ -214,7 +214,10 @@ void sched_reap_deferred(void) {
         sched_wake_idle_cpu_if_needed(wake_cpu);
         if (!candidate) return;
 
-        if (needs_resource_release && release_thread_resources(candidate) < 0) {
+        if (candidate->thread_group_leader != NULL) {
+            frame_grant_unmap_all(candidate);
+        } else if (needs_resource_release
+                   && release_thread_resources(candidate) < 0) {
             flags = spinlock_acquire_irqsave(&g_sched_lock);
             candidate->lifecycle_refs--;
             spinlock_release(&g_sched_lock);

@@ -10,6 +10,32 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#define NEVA_SHM_INFO_MAGIC  0x314D4853U // "SHM1"
+#define NEVA_SHM_ABI_VERSION 1U
+
+typedef enum {
+    SHM_RPC_QUERY = 1,
+} ShmRpc;
+
+typedef enum {
+    NEVA_SHM_FLAG_OWNS_PAGES = 1U << 0,
+    NEVA_SHM_FLAG_DEVICE     = 1U << 1,
+} NevaShmFlags;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t page_count;
+    uint32_t flags;
+    uint64_t byte_size;
+    uint32_t rights;
+    uint32_t reserved0;
+} NevaShmInfoV1;
+
+_Static_assert(sizeof(NevaShmInfoV1) == 32,
+               "NevaShmInfoV1 layout changed");
+
 // Shared memory region — a kernel object backed by physical pages
 typedef struct ShmRegion {
     NevaObject  base;

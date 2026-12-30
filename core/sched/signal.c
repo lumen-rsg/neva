@@ -6,21 +6,38 @@
 #include "signal_runtime.h"
 
 void sched_notify_sigchld_locked(NevaThread* child) {
+    NevaThread* leader = NULL;
     for (int index = 0; index < g_sched_thread_count; index++) {
-        NevaThread* parent = g_sched_threads[index];
-        if (!parent || parent->id != child->parent_pid
-            || parent->state >= THREAD_DYING) continue;
-        if (parent->signals.handlers[SIGCHLD] == SIG_IGN) return;
-        parent->signals.pending |= 1U << SIGCHLD;
-        if ((parent->signals.blocked & (1U << SIGCHLD)) == 0
-            && !parent->signals.in_signal
-            && parent->signals.handlers[SIGCHLD] != SIG_DFL
-            && (parent->wait.reason == BLOCK_REASON_SIGNAL
-                || parent->wait.reason == BLOCK_REASON_EVENT
-                || parent->wait.reason == BLOCK_REASON_EVENT_ANY)) {
-            (void)sched_wait_cancel_locked(parent, NEVA_STATUS_INTERRUPTED, 1);
+        NevaThread* t = g_sched_threads[index];
+        if (t && t->id == child->parent_pid) {
+            leader = t;
+            break;
         }
-        return;
+    }
+    if (!leader) return;
+    if (leader->signals.handlers[SIGCHLD] == SIG_IGN) return;
+
+    NevaThread* target = (leader->state < THREAD_DYING) ? leader : NULL;
+    if (!target && leader->tg_leader_exited_early && leader->tg_live_threads > 0U) {
+        for (int index = 0; index < g_sched_thread_count; index++) {
+            NevaThread* member = g_sched_threads[index];
+            if (member && member->tgid == leader->id
+                && member->state < THREAD_DYING) {
+                target = member;
+                break;
+            }
+        }
+    }
+    if (!target) return;
+
+    target->signals.pending |= 1U << SIGCHLD;
+    if ((target->signals.blocked & (1U << SIGCHLD)) == 0
+        && !target->signals.in_signal
+        && leader->signals.handlers[SIGCHLD] != SIG_DFL
+        && (target->wait.reason == BLOCK_REASON_SIGNAL
+            || target->wait.reason == BLOCK_REASON_EVENT
+            || target->wait.reason == BLOCK_REASON_EVENT_ANY)) {
+        (void)sched_wait_cancel_locked(target, NEVA_STATUS_INTERRUPTED, 1);
     }
 }
 
@@ -315,6 +332,8 @@ NevaStatus scheduler_signal_process_group(NevaThread* const* members,
                 members[i], signal_number, 1, &member_changed);
             if (status == NEVA_STATUS_OK && sched_deliverable_signal_locked(members[i])
                 && (members[i]->wait.reason == BLOCK_REASON_EVENT
+                    || members[i]->wait.reason == BLOCK_REASON_EVENT_ANY
+                    || members[i]->wait.reason == BLOCK_REASON_FUTEX
                     || members[i]->wait.reason == BLOCK_REASON_CHILD
                     || members[i]->wait.reason == BLOCK_REASON_SIGNAL)) {
                 (void)sched_wait_cancel_locked(members[i], NEVA_STATUS_INTERRUPTED, 1);

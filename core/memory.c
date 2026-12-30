@@ -22,19 +22,21 @@
 // --- Bootstrap heap (phase 1, pre-PMM) ---
 #define BOOTSTRAP_HEAP_SIZE (128 * 1024)  // 128 KB
 #define ALIGNMENT       16
-#define BLOCK_STATE_ALLOCATED 0xA110CA7EU
-#define BLOCK_STATE_FREE      0xF4EEB10CU
-#define BLOCK_GUARD           0x4E455641U
+#define BLOCK_STATE_ALLOCATED 0xA110U
+#define BLOCK_STATE_FREE      0xF4EEU
+#define BLOCK_GUARD           0x4E56U
+#define OWNER_REF_OFFSET_MASK ((1U << 25) - 1U)
 
 // Block header: sits immediately before user data.
 // Total block = header + user area, size is always aligned to 16 bytes.
 typedef struct BlockHeader {
-    uint32_t size;              // Total block size including header (always 16-aligned)
-    uint32_t state;             // BLOCK_STATE_ALLOCATED or BLOCK_STATE_FREE
+    uint32_t size;                  // Total block size including header (always 16-aligned)
+    uint16_t state;                 // BLOCK_STATE_ALLOCATED or BLOCK_STATE_FREE
+    uint16_t guard;                 // Detects malformed or partial headers
     struct BlockHeader* owner_next; // Next block in owner thread's allocation list
-    NevaThread* owner;          // Owning thread, or NULL for untracked allocations
-    uint32_t prev_size;         // Size of physically preceding block (0 at offset 0)
-    uint32_t guard;             // Detects malformed or partial headers
+    NevaThread* owner;              // Owning thread, or NULL for untracked allocations
+    uint32_t prev_size;             // Size of physically preceding block (0 at offset 0)
+    uint32_t owner_prev_ref;        // 0 = head/none, else ((reg + 1) << 25) | (off >> 4)
 #if defined(UINTPTR_MAX) && UINTPTR_MAX == 0xFFFFFFFFUL
     uint32_t _pad32[2];
 #endif
@@ -338,10 +340,11 @@ void* kmalloc(size_t size) {
                     BlockHeader* rem = (BlockHeader*)(reg->base + offset + total);
                     rem->size = (uint32_t)(hdr->size - total);
                     rem->state = BLOCK_STATE_FREE;
+                    rem->guard = BLOCK_GUARD;
                     rem->owner_next = NULL;
                     rem->owner = NULL;
                     rem->prev_size = (uint32_t)total;
-                    rem->guard = BLOCK_GUARD;
+                    rem->owner_prev_ref = 0;
                     hdr->size = (uint32_t)total;
 
                     size_t rem_end = offset + total + rem->size;
@@ -355,14 +358,16 @@ void* kmalloc(size_t size) {
                     free_list_insert_locked(reg, rem);
                 }
                 hdr->state = BLOCK_STATE_ALLOCATED;
+                hdr->guard = BLOCK_GUARD;
                 hdr->owner_next = NULL;
                 hdr->owner = NULL;
-                hdr->guard = BLOCK_GUARD;
+                hdr->owner_prev_ref = 0;
 
                 void* ptr = (uint8_t*)hdr + HEADER_SIZE;
-                zero_payload_words(ptr, hdr->size - HEADER_SIZE);
+                size_t payload_size = hdr->size - HEADER_SIZE;
                 spinlock_release(&g_heap_lock);
                 spinlock_irq_restore(flags);
+                zero_payload_words(ptr, payload_size);
                 return ptr;
             }
             hdr = next_free;
@@ -376,17 +381,19 @@ void* kmalloc(size_t size) {
             BlockHeader* hdr = (BlockHeader*)(reg->base + reg->used);
             hdr->size = (uint32_t)total;
             hdr->state = BLOCK_STATE_ALLOCATED;
+            hdr->guard = BLOCK_GUARD;
             hdr->owner_next = NULL;
             hdr->owner = NULL;
             hdr->prev_size = reg->last_block_size;
-            hdr->guard = BLOCK_GUARD;
+            hdr->owner_prev_ref = 0;
             reg->used += total;
             reg->last_block_size = (uint32_t)total;
 
             void* ptr = (uint8_t*)hdr + HEADER_SIZE;
-            zero_payload_words(ptr, total - HEADER_SIZE);
+            size_t payload_size = total - HEADER_SIZE;
             spinlock_release(&g_heap_lock);
             spinlock_irq_restore(flags);
+            zero_payload_words(ptr, payload_size);
             return ptr;
         }
     }
@@ -397,17 +404,19 @@ void* kmalloc(size_t size) {
         BlockHeader* hdr = (BlockHeader*)(reg->base + reg->used);
         hdr->size = (uint32_t)total;
         hdr->state = BLOCK_STATE_ALLOCATED;
+        hdr->guard = BLOCK_GUARD;
         hdr->owner_next = NULL;
         hdr->owner = NULL;
         hdr->prev_size = reg->last_block_size;
-        hdr->guard = BLOCK_GUARD;
+        hdr->owner_prev_ref = 0;
         reg->used += total;
         reg->last_block_size = (uint32_t)total;
 
         void* ptr = (uint8_t*)hdr + HEADER_SIZE;
-        zero_payload_words(ptr, total - HEADER_SIZE);
+        size_t payload_size = total - HEADER_SIZE;
         spinlock_release(&g_heap_lock);
         spinlock_irq_restore(flags);
+        zero_payload_words(ptr, payload_size);
         return ptr;
     }
 
@@ -535,9 +544,33 @@ static size_t owned_list_limit_locked(void) {
     return limit;
 }
 
-static int owner_unlink_locked(BlockHeader* hdr) {
+static uint32_t owner_ref_encode_locked(const HeapRegion* reg,
+                                        const BlockHeader* hdr) {
+    int r = (int)(reg - heap_regions);
+    size_t offset = (size_t)((const uint8_t*)hdr - reg->base);
+    return (((uint32_t)(r + 1)) << 25) | (uint32_t)((offset >> 4) & OWNER_REF_OFFSET_MASK);
+}
+
+static BlockHeader* owner_ref_decode_locked(uint32_t ref) {
+    uint32_t r1 = ref >> 25;
+    if (r1 == 0 || (int)(r1 - 1U) >= heap_region_count) return NULL;
+    HeapRegion* reg = &heap_regions[r1 - 1U];
+    if (!region_descriptor_valid(reg)) return NULL;
+    size_t offset = (size_t)(ref & OWNER_REF_OFFSET_MASK) << 4;
+    if (offset >= reg->used) return NULL;
+    BlockHeader* candidate = (BlockHeader*)(reg->base + offset);
+    BlockHeader* prev = NULL;
+    if (!validate_block_neighbors_locked(reg, offset, candidate, &prev)) {
+        return NULL;
+    }
+    return candidate;
+}
+
+static int owner_unlink_locked(HeapRegion* reg, BlockHeader* hdr) {
     NevaThread* owner = hdr->owner;
-    if (!owner) return hdr->owner_next == NULL ? 0 : -1;
+    if (!owner) {
+        return (hdr->owner_next == NULL && hdr->owner_prev_ref == 0) ? 0 : -1;
+    }
     if (!owner_allocation_valid_locked(owner)) return -1;
 
     // The owner object contains the list head. Freeing it individually while
@@ -547,42 +580,49 @@ static int owner_unlink_locked(BlockHeader* hdr) {
         return -1;
     }
 
-    BlockHeader* current = (BlockHeader*)owner->owned_allocs;
-    BlockHeader* list_previous = NULL;
-    size_t limit = owned_list_limit_locked();
-    size_t visited = 0;
-    while (current && visited++ < limit) {
-        HeapRegion* reg = NULL;
-        BlockHeader* previous = NULL;
-        current = find_header_locked(current, &reg, &previous);
-        (void)reg;
-        (void)previous;
-        if (!current || current->state != BLOCK_STATE_ALLOCATED
-            || current->owner != owner) {
+    uint32_t self_ref = owner_ref_encode_locked(reg, hdr);
+    BlockHeader* next_owned = hdr->owner_next;
+    if (next_owned) {
+        HeapRegion* next_reg = NULL;
+        BlockHeader* next_phys = NULL;
+        next_owned = find_header_locked(next_owned, &next_reg, &next_phys);
+        (void)next_reg;
+        (void)next_phys;
+        if (!next_owned || next_owned->state != BLOCK_STATE_ALLOCATED
+            || next_owned->owner != owner
+            || next_owned->owner_prev_ref != self_ref) {
             return -1;
         }
-        if (current == hdr) {
-            if (list_previous) {
-                list_previous->owner_next = hdr->owner_next;
-            } else {
-                owner->owned_allocs = hdr->owner_next;
-            }
-            hdr->owner = NULL;
-            hdr->owner_next = NULL;
-            return 0;
-        }
-        list_previous = current;
-        current = current->owner_next;
     }
-    return -1;
+
+    if (hdr->owner_prev_ref == 0) {
+        if ((BlockHeader*)owner->owned_allocs != hdr) return -1;
+        owner->owned_allocs = next_owned;
+        if (next_owned) next_owned->owner_prev_ref = 0;
+    } else {
+        BlockHeader* prev_owned = owner_ref_decode_locked(hdr->owner_prev_ref);
+        if (!prev_owned || prev_owned->state != BLOCK_STATE_ALLOCATED
+            || prev_owned->owner != owner
+            || prev_owned->owner_next != hdr) {
+            return -1;
+        }
+        prev_owned->owner_next = next_owned;
+        if (next_owned) next_owned->owner_prev_ref = hdr->owner_prev_ref;
+    }
+
+    hdr->owner = NULL;
+    hdr->owner_next = NULL;
+    hdr->owner_prev_ref = 0;
+    return 0;
 }
 
 static int owner_link_valid_locked(BlockHeader* target) {
     NevaThread* owner = target->owner;
-    if (!owner) return target->owner_next == NULL;
+    if (!owner) return target->owner_next == NULL && target->owner_prev_ref == 0;
     if (!owner_allocation_valid_locked(owner)) return 0;
 
     BlockHeader* current = (BlockHeader*)owner->owned_allocs;
+    uint32_t expected_prev_ref = 0;
     size_t limit = owned_list_limit_locked();
     size_t visited = 0;
     int matches = 0;
@@ -590,13 +630,14 @@ static int owner_link_valid_locked(BlockHeader* target) {
         HeapRegion* reg = NULL;
         BlockHeader* previous = NULL;
         current = find_header_locked(current, &reg, &previous);
-        (void)reg;
         (void)previous;
         if (!current || current->state != BLOCK_STATE_ALLOCATED
-            || current->owner != owner) {
+            || current->owner != owner
+            || current->owner_prev_ref != expected_prev_ref) {
             return 0;
         }
         if (current == target) matches++;
+        expected_prev_ref = owner_ref_encode_locked(reg, current);
         current = current->owner_next;
     }
     return current == NULL && matches == 1;
@@ -606,9 +647,10 @@ static void free_block_locked(HeapRegion* reg, BlockHeader* hdr,
                               BlockHeader* previous) {
     size_t offset = (size_t)((uint8_t*)hdr - reg->base);
     hdr->state = BLOCK_STATE_FREE;
+    hdr->guard = BLOCK_GUARD;
     hdr->owner = NULL;
     hdr->owner_next = NULL;
-    hdr->guard = BLOCK_GUARD;
+    hdr->owner_prev_ref = 0;
 
     size_t next_offset = offset + hdr->size;
     if (next_offset < reg->used) {
@@ -645,7 +687,7 @@ void kfree(void* ptr) {
     BlockHeader* previous = NULL;
     BlockHeader* hdr = find_block_locked(ptr, &reg, &previous);
     if (!hdr || hdr->state != BLOCK_STATE_ALLOCATED
-        || owner_unlink_locked(hdr) < 0) {
+        || owner_unlink_locked(reg, hdr) < 0) {
         rejected_frees++;
         spinlock_release(&g_heap_lock);
         spinlock_irq_restore(flags);
@@ -787,14 +829,26 @@ void kmalloc_track(void* ptr, NevaThread* owner) {
     }
 
     BlockHeader* head = (BlockHeader*)owner->owned_allocs;
-    if (head && !owner_link_valid_locked(head)) {
-        spinlock_release(&g_heap_lock);
-        spinlock_irq_restore(flags);
-        return;
+    if (head) {
+        HeapRegion* head_reg = NULL;
+        BlockHeader* head_prev = NULL;
+        BlockHeader* valid_head = find_header_locked(head, &head_reg, &head_prev);
+        (void)head_reg;
+        (void)head_prev;
+        if (!valid_head || valid_head->state != BLOCK_STATE_ALLOCATED
+            || valid_head->owner != owner || valid_head->owner_prev_ref != 0) {
+            spinlock_release(&g_heap_lock);
+            spinlock_irq_restore(flags);
+            return;
+        }
     }
 
     hdr->owner = owner;
-    hdr->owner_next = (BlockHeader*)owner->owned_allocs;
+    hdr->owner_next = head;
+    hdr->owner_prev_ref = 0;
+    if (head) {
+        head->owner_prev_ref = owner_ref_encode_locked(reg, hdr);
+    }
     owner->owned_allocs = hdr;
     spinlock_release(&g_heap_lock);
     spinlock_irq_restore(flags);
@@ -830,9 +884,12 @@ void kfree_thread_owned(NevaThread* owner) {
             break;
         }
 
-        owner->owned_allocs = hdr->owner_next;
+        BlockHeader* next_owned = hdr->owner_next;
+        owner->owned_allocs = next_owned;
+        if (next_owned) next_owned->owner_prev_ref = 0;
         hdr->owner = NULL;
         hdr->owner_next = NULL;
+        hdr->owner_prev_ref = 0;
         free_block_locked(reg, hdr, previous);
     }
 
