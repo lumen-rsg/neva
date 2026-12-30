@@ -417,7 +417,64 @@ int main(void) {
     if (pmm_free_count() != pcp_initial) return fail("pcp free count after free");
     if (pmm_commit_reserve(pcp_initial - 16) < 0) return fail("pcp drain on commit reserve");
     pmm_commit_release(pcp_initial - 16);
-    if (pmm_check_invariants() < 0) return fail("pcp invariants");
+
+    // Regression: PCP magazines must never allow pmm_alloc_user_page() to
+    // steal system_reserve_pages or committed_pages.
+    // Case A: kernel alloc+free while at reserve boundary must not cache in PCP.
+    uintptr_t user_drain[ARENA_PAGES];
+    size_t user_drained = 0;
+    while (user_drained < ARENA_PAGES) {
+        uintptr_t p = pmm_alloc_user_page();
+        if (!p) break;
+        user_drain[user_drained++] = p;
+    }
+    if (user_drained != pcp_initial - 16 || pmm_free_count() != 16
+        || pmm_alloc_user_page() != 0) {
+        return fail("pcp reserve drain setup");
+    }
+    uintptr_t kern_res = pmm_alloc_page();
+    if (!kern_res) return fail("pcp kernel reserve alloc");
+    pmm_free_page(kern_res);
+    if (pmm_free_count() != 16 || pmm_alloc_user_page() != 0) {
+        return fail("pcp user stole reserve via free");
+    }
+
+    // Case B: kernel alloc dipping below reserve drains existing PCP magazine
+    // (using order-1 pmm_alloc_pages(1) to enter buddy_alloc_locked while PCP
+    // is non-empty).
+    pmm_free_page(user_drain[--user_drained]);
+    pmm_free_page(user_drain[--user_drained]);
+    uintptr_t kblock = pmm_alloc_pages(1);
+    if (!kblock || pmm_free_count() != 16 || pmm_alloc_user_page() != 0) {
+        return fail("pcp user stole reserve after kernel order-1 dip");
+    }
+    uintptr_t kdip = pmm_alloc_page();
+    if (!kdip || pmm_free_count() != 15 || pmm_alloc_user_page() != 0) {
+        return fail("pcp user stole reserve after kernel order-0 dip");
+    }
+    pmm_free_page(kdip);
+    pmm_free_pages(kblock, 1);
+    if (pmm_free_count() != 18) return fail("pcp case B restore");
+    user_drain[user_drained++] = pmm_alloc_user_page();
+    user_drain[user_drained++] = pmm_alloc_user_page();
+    if (!user_drain[user_drained - 1] || !user_drain[user_drained - 2]
+        || pmm_free_count() != 16 || pmm_alloc_user_page() != 0) {
+        return fail("pcp case B re-drain");
+    }
+
+    // Case C: pmm_commit_restore() pushing floor above free_pages drains PCP.
+    pmm_free_page(user_drain[--user_drained]);
+    pmm_free_page(user_drain[--user_drained]);
+    pmm_commit_restore(4);
+    if (pmm_alloc_user_page() != 0) {
+        return fail("pcp user stole commit after commit_restore");
+    }
+    pmm_commit_release(4);
+
+    for (size_t i = 0; i < user_drained; i++) pmm_free_page(user_drain[i]);
+    if (pmm_free_count() != pcp_initial || pmm_check_invariants() < 0) {
+        return fail("pcp invariants");
+    }
 
     BootMemoryMap map = {.banks = {{base, sizeof(g_arena)}}, .bank_count = 1};
     size_t bytes = pmm_metadata_size(&map);

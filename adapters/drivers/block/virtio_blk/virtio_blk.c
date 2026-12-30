@@ -759,6 +759,25 @@ static int virtio_blk_submit_batch(void* ctx, NevaBlockBatchItem* items,
                 pos++;
                 continue;
             }
+            // Enforce LBA write-ordering: never pipeline overlapping sector
+            // ranges in the same VirtIO wave if either request is a WRITE.
+            int item_is_write = (item->opcode == NEVA_BLOCK_OP_WRITE);
+            uint64_t item_start = item->start_sector;
+            uint64_t item_end = item_start + item->sector_count;
+            int lba_hazard = 0;
+            for (uint32_t w = 0U; w < wave_count; w++) {
+                int w_is_write = (wave[w].type == VIRTIO_BLK_T_OUT);
+                if (!item_is_write && !w_is_write) continue;
+                uint64_t w_start = wave[w].sector;
+                uint64_t w_end = w_start + wave[w].sector_count;
+                if (item_start < w_end && w_start < item_end) {
+                    lba_hazard = 1;
+                    break;
+                }
+            }
+            if (lba_hazard) {
+                break;
+            }
             wave[wave_count] = (VirtioBlkWaveReq){
                 .type = (item->opcode == NEVA_BLOCK_OP_WRITE)
                     ? VIRTIO_BLK_T_OUT : VIRTIO_BLK_T_IN,

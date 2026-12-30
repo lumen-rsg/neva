@@ -92,6 +92,14 @@ static inline uint32_t pmm_current_cpu_index(void) {
 
 static void pmm_pcp_drain_all_locked(void);
 
+static inline int pmm_below_user_headroom_locked(size_t extra_requested) {
+    if (!commit_pool_ready) return 0;
+    if (committed_pages > SIZE_MAX - system_reserve_pages) return 1;
+    size_t floor_pages = committed_pages + system_reserve_pages;
+    if (free_pages < extra_requested) return 1;
+    return (free_pages - extra_requested) < floor_pages;
+}
+
 void pmm_enable_smp(void) {
     pmm_smp_ready = 1;
 }
@@ -167,6 +175,10 @@ void pmm_commit_restore(size_t page_count) {
         // The caller still owns the resident frame. Restoring its promise
         // before releasing that frame therefore cannot overcommit memory.
         committed_pages += page_count;
+        if (pmm_below_user_headroom_locked(0)
+            && __atomic_load_n(&g_pcp_cached_pages, __ATOMIC_RELAXED) > 0) {
+            pmm_pcp_drain_all_locked();
+        }
     } else {
         rejected_frees++;
     }
@@ -373,6 +385,20 @@ static uintptr_t buddy_alloc_locked(int order,
             return 0;
         }
 
+        // Preserve the invariant: whenever free_pages drops below
+        // committed_pages + system_reserve_pages, all PCP magazines must be
+        // empty so lockless PMM_ALLOC_USER pops cannot steal reserve/commit.
+        if (commit_pool_ready && allocation_class != PMM_ALLOC_USER
+            && pmm_below_user_headroom_locked(requested_pages)
+            && __atomic_load_n(&g_pcp_cached_pages, __ATOMIC_RELAXED) > 0) {
+            pmm_pcp_drain_all_locked();
+            avail = order;
+            while (avail < BUDDY_NR_ORDERS && free_lists[avail] == NULL) {
+                avail++;
+            }
+            if (avail >= BUDDY_NR_ORDERS) return 0;
+        }
+
         size_t block = paddr_to_idx(kernel_to_physical(free_lists[avail]));
         if (!block_metadata_matches(block, avail, PAGE_STATE_FREE_HEAD,
                                     PAGE_STATE_FREE_TAIL)
@@ -525,7 +551,7 @@ static void pmm_pcp_drain_all_locked(void) {
 }
 
 static int pcp_or_buddy_free_locked(uintptr_t paddr) {
-    if (!pmm_smp_ready) {
+    if (!pmm_smp_ready || pmm_below_user_headroom_locked(0)) {
         return buddy_free_locked(paddr, 0);
     }
     size_t idx = paddr_to_idx(paddr);
@@ -609,10 +635,7 @@ static uintptr_t pcp_alloc_order0(PmmAllocationClass allocation_class) {
         uintptr_t refill[PMM_PCP_BATCH - 1U];
         uint32_t refilled = 0;
         for (uint32_t i = 0; i < PMM_PCP_BATCH - 1U; i++) {
-            if (commit_pool_ready) {
-                size_t protected_pages = committed_pages + system_reserve_pages;
-                if (free_pages <= protected_pages + PMM_PCP_BATCH) break;
-            }
+            if (pmm_below_user_headroom_locked(PMM_PCP_BATCH + 1U)) break;
             uintptr_t extra = buddy_alloc_locked(0, PMM_ALLOC_USER);
             if (extra == 0) break;
             refill[refilled++] = extra;
