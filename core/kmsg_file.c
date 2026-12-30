@@ -25,6 +25,14 @@ static uint64_t kmsg_file_rpc(NevaObject* self, const NevaMessage* msg) {
         uint32_t max_size = (uint32_t)msg->arg1;
         if (max_size == 0) return 0;
 
+        // Keep read_offset aligned with the live ring window after wraparound
+        // so consecutive reads never stall re-reading the same oldest slice.
+        size_t total = kmsg_total_written();
+        if (total > 16384U) {
+            size_t oldest = total - 16384U;
+            if (f->read_offset < oldest) f->read_offset = oldest;
+        }
+
         if (msg->caller) {
             if (max_size > FILE_RPC_IO_MAX) max_size = FILE_RPC_IO_MAX;
             if (!rpc_range_accessible(msg, (uintptr_t)msg->arg0, max_size, 1)) {

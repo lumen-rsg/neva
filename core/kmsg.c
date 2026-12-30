@@ -27,6 +27,8 @@ static struct {
     char     ring[KMSG_RING_SIZE];
     uint32_t head;            // Next write position (wraps)
     size_t   total_written;   // Monotonically increasing byte count
+    size_t   console_offset;  // Bytes already drained to g_console
+    int      console_draining;
     CpuLogRing cpu[MAX_CPUS];
     SpinLock lock;
     int      initialized;
@@ -130,6 +132,8 @@ void kmsg_init(void) {
     spinlock_init(&g_kmsg.lock);
     g_kmsg.head = 0;
     g_kmsg.total_written = 0;
+    g_kmsg.console_offset = 0;
+    g_kmsg.console_draining = 0;
     g_kmsg.initialized = 1;
 
     // Read timer frequency from the system register (written by firmware/QEMU)
@@ -226,9 +230,11 @@ void kmsg_write(int level, const char* msg) {
     for (size_t i = 0; i < msg_len; i++) record[record_len++] = msg[i];
     record[record_len] = '\0';
 
-    // Serialize the complete record across the global ring, this CPU's ring,
-    // and the console. Keeping console output inside the record lock prevents
-    // one CPU's prefix/body from being spliced into another CPU's record.
+    // Append the complete record to the global and per-CPU rings under the
+    // short IRQ-off spinlock, then drain pending ring bytes to g_console with
+    // the spinlock released and IRQs enabled. Single-drainer ownership keeps
+    // console output ordered identically to the global ring without blocking
+    // interrupts during slow UART TX or deadlocking nested IRQ log writes.
     uint64_t flags = spinlock_acquire_irqsave(&g_kmsg.lock);
 #ifndef NEVA_HOST_TEST
     for (uint32_t cpu = 0; cpu < MAX_CPUS; cpu++) {
@@ -239,9 +245,45 @@ void kmsg_write(int level, const char* msg) {
 #endif
     ring_write(record, record_len);
     cpu_ring_write(&g_kmsg.cpu[cpu_id], record, record_len);
-    if (g_console) console_print(g_console, record);
+    int become_drainer = (g_console != NULL && !g_kmsg.console_draining);
+    if (become_drainer) g_kmsg.console_draining = 1;
     spinlock_release(&g_kmsg.lock);
     spinlock_irq_restore(flags);
+
+    if (!become_drainer) return;
+
+    char chunk[KMSG_RECORD_MAX];
+    for (;;) {
+        size_t chunk_len = 0;
+        IConsole* console = NULL;
+        flags = spinlock_acquire_irqsave(&g_kmsg.lock);
+        if (g_kmsg.total_written > KMSG_RING_SIZE) {
+            size_t oldest = g_kmsg.total_written - KMSG_RING_SIZE;
+            if (g_kmsg.console_offset < oldest) {
+                g_kmsg.console_offset = oldest;
+            }
+        }
+        if (!g_console || g_kmsg.console_offset >= g_kmsg.total_written) {
+            g_kmsg.console_draining = 0;
+            spinlock_release(&g_kmsg.lock);
+            spinlock_irq_restore(flags);
+            break;
+        }
+        size_t available = g_kmsg.total_written - g_kmsg.console_offset;
+        chunk_len = available < (sizeof(chunk) - 1U)
+            ? available : (sizeof(chunk) - 1U);
+        uint32_t start = (uint32_t)(g_kmsg.console_offset % KMSG_RING_SIZE);
+        for (size_t i = 0; i < chunk_len; i++) {
+            chunk[i] = g_kmsg.ring[(start + (uint32_t)i) % KMSG_RING_SIZE];
+        }
+        chunk[chunk_len] = '\0';
+        g_kmsg.console_offset += chunk_len;
+        console = g_console;
+        spinlock_release(&g_kmsg.lock);
+        spinlock_irq_restore(flags);
+
+        console_print(console, chunk);
+    }
 }
 
 size_t kmsg_read(char* buf, size_t bufsize, size_t offset) {

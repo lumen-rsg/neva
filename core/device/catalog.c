@@ -54,7 +54,9 @@ static uint64_t catalog_rpc_list(NevaDeviceCatalogObject* catalog,
         || request.reserved0 != 0 || request.reserved1 != 0) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    NevaDeviceCatalogEntryV1 entries[DEVICE_CATALOG_LIMIT] = { 0 };
+    NevaDeviceCatalogEntryV1 stack_entries[16] = { 0 };
+    NevaDeviceCatalogEntryV1* heap_entries = NULL;
+    NevaDeviceCatalogEntryV1* entries = stack_entries;
     uint64_t catalog_state = spinlock_acquire_irqsave(&catalog->lock);
     if (request.expected_generation != catalog->generation) {
         spinlock_release(&catalog->lock);
@@ -78,12 +80,35 @@ static uint64_t catalog_rpc_list(NevaDeviceCatalogObject* catalog,
                           &request, sizeof(request));
         return NEVA_STATUS_LIMIT_REACHED;
     }
+    if (count > 16U) {
+        spinlock_release(&catalog->lock);
+        spinlock_irq_restore(catalog_state);
+        heap_entries = (NevaDeviceCatalogEntryV1*)kmalloc(
+            (size_t)count * sizeof(NevaDeviceCatalogEntryV1));
+        if (!heap_entries) return NEVA_STATUS_NO_MEMORY;
+        entries = heap_entries;
+        catalog_state = spinlock_acquire_irqsave(&catalog->lock);
+        if (request.expected_generation != catalog->generation) {
+            spinlock_release(&catalog->lock);
+            spinlock_irq_restore(catalog_state);
+            kfree(heap_entries);
+            return NEVA_STATUS_STALE;
+        }
+        if (request.start_index > catalog->published_count
+            || (uint16_t)(catalog->published_count - request.start_index) != count) {
+            spinlock_release(&catalog->lock);
+            spinlock_irq_restore(catalog_state);
+            kfree(heap_entries);
+            return NEVA_STATUS_STALE;
+        }
+    }
     for (uint16_t i = 0; i < count; i++) {
         NevaDeviceObject* device = catalog_visible_device(
             catalog, (uint16_t)(request.start_index + i));
         if (!device) {
             spinlock_release(&catalog->lock);
             spinlock_irq_restore(catalog_state);
+            if (heap_entries) kfree(heap_entries);
             return NEVA_STATUS_BAD_STATE;
         }
         for (uint32_t c = 0; c < sizeof(entries[i].name) && c < DEVICE_NAME_MAX; c++) {
@@ -101,14 +126,17 @@ static uint64_t catalog_rpc_list(NevaDeviceCatalogObject* catalog,
     request.entry_count = count;
     spinlock_release(&catalog->lock);
     spinlock_irq_restore(catalog_state);
+    NevaStatus copy_status = NEVA_STATUS_OK;
     if (copy_to_rpc(message, (uintptr_t)message->arg0,
                     &request, sizeof(request)) < 0
-        || copy_to_rpc(message,
-                       (uintptr_t)message->arg0 + sizeof(request),
-                       entries, (size_t)count * sizeof(entries[0])) < 0) {
-        return NEVA_STATUS_FAULT;
+        || (count > 0U
+            && copy_to_rpc(message,
+                           (uintptr_t)message->arg0 + sizeof(request),
+                           entries, (size_t)count * sizeof(entries[0])) < 0)) {
+        copy_status = NEVA_STATUS_FAULT;
     }
-    return NEVA_STATUS_OK;
+    if (heap_entries) kfree(heap_entries);
+    return copy_status;
 }
 
 static uint64_t catalog_rpc_open(NevaDeviceCatalogObject* catalog,
@@ -181,14 +209,26 @@ static const INevaObjectVTable catalog_vtable = {
 };
 
 static void format_device_name(char* out, const char* prefix, uint32_t index) {
+    char digits[12];
+    uint32_t digit_count = 0;
+    uint32_t value = index;
+    do {
+        digits[digit_count++] = (char)('0' + (value % 10U));
+        value /= 10U;
+    } while (value > 0U && digit_count < sizeof(digits));
+
+    uint32_t max_prefix = (DEVICE_NAME_MAX - 1U) > digit_count
+        ? (DEVICE_NAME_MAX - 1U) - digit_count : 0U;
     uint32_t len = 0;
     if (prefix) {
-        while (prefix[len] != '\0' && len < DEVICE_NAME_MAX - 2U) {
+        while (prefix[len] != '\0' && len < max_prefix) {
             out[len] = prefix[len];
             len++;
         }
     }
-    out[len++] = (char)('0' + (index % 10U));
+    while (digit_count > 0U && len < DEVICE_NAME_MAX - 1U) {
+        out[len++] = digits[--digit_count];
+    }
     out[len] = '\0';
 }
 

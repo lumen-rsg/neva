@@ -108,7 +108,8 @@ static int append_binding(uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES],
     return 0;
 }
 
-static int wait_driver_ready(const DevdContext* ctx, uint32_t unit_id) {
+static int wait_driver_ready(const DevdContext* ctx, uint32_t unit_id,
+                             uint32_t expected_pid) {
     uint64_t now = sys_rpc(ctx->system, SYSTEM_RPC_UPTIME, 0, 0);
     uint64_t deadline = (now + 5000U) * 1000000ULL;
     while (1) {
@@ -116,8 +117,10 @@ static int wait_driver_ready(const DevdContext* ctx, uint32_t unit_id) {
             ctx->control_binding, deadline);
         if (call.status != NEVA_STATUS_OK) return -1;
         NevaStatus reply = (call.method == INITD_CONTROL_READY
-                            && call.arg0 == unit_id)
-            ? NEVA_STATUS_OK : NEVA_STATUS_INVALID_ARGUMENT;
+                            && call.arg0 == unit_id
+                            && (expected_pid == 0U
+                                || call.caller_pid == expected_pid))
+            ? NEVA_STATUS_OK : NEVA_STATUS_ACCESS_DENIED;
         if (sys_service_reply(ctx->control_binding, call.invocation,
                               (uint64_t)(int64_t)reply, 0) != NEVA_STATUS_OK) {
             return -1;
@@ -220,21 +223,33 @@ static int spawn_driver(DevdContext* ctx, NevaDevMgr* mgr,
         ctx->factory, PROCESS_FACTORY_RPC_SPAWN,
         (uint64_t)(uintptr_t)blob, spec->total_size);
     (void)sys_handle_close(port);
-    (void)sys_handle_close((uint32_t)drv_domain);
     if (proc <= 0 || proc > UINT32_MAX) {
         neva_log_kv(NEVA_LOG_ERR, "DEVD: spawn failed for ",
                     rule->driver_artifact);
+        (void)sys_handle_close((uint32_t)drv_domain);
+        if (gpu_remote) (void)sys_handle_close(gpu_remote);
+        (void)sys_handle_close(remote);
+        return -1;
+    }
+    uint32_t expected_pid = 0U;
+    NevaProcessInfoV1 proc_info = { 0 };
+    if ((NevaStatus)(int64_t)sys_rpc(
+            (uint32_t)proc, PROCESS_RPC_QUERY,
+            (uint64_t)(uintptr_t)&proc_info, sizeof(proc_info))
+        == NEVA_STATUS_OK) {
+        expected_pid = proc_info.process_id;
+    }
+
+    if (wait_driver_ready(ctx, unit_id, expected_pid) < 0) {
+        (void)sys_rpc((uint32_t)proc, PROCESS_RPC_TERMINATE, 0, 0);
+        (void)sys_handle_close((uint32_t)proc);
+        (void)sys_handle_close((uint32_t)drv_domain);
         if (gpu_remote) (void)sys_handle_close(gpu_remote);
         (void)sys_handle_close(remote);
         return -1;
     }
     (void)sys_handle_close((uint32_t)proc);
-
-    if (wait_driver_ready(ctx, unit_id) < 0) {
-        if (gpu_remote) (void)sys_handle_close(gpu_remote);
-        (void)sys_handle_close(remote);
-        return -1;
-    }
+    (void)sys_handle_close((uint32_t)drv_domain);
     if (neva_devmgr_register(mgr, rule->name_prefix, rule->device_class,
                              rule->interface_id, rule->capabilities, remote,
                              NULL) < 0) {
@@ -263,14 +278,14 @@ static void probe_hardware_devices(DevdContext* ctx, NevaDevMgr* mgr) {
     }
     struct {
         NevaDeviceCatalogListV1 header;
-        NevaDeviceCatalogEntryV1 entries[16];
+        NevaDeviceCatalogEntryV1 entries[NEVA_DEVICE_CATALOG_MAX];
     } listing = {
         .header = {
             .magic = NEVA_DEVICE_CATALOG_LIST_MAGIC,
             .version = NEVA_DEVICE_ABI_VERSION,
             .size = sizeof(NevaDeviceCatalogListV1),
             .expected_generation = cat_info.generation,
-            .entry_capacity = 16,
+            .entry_capacity = NEVA_DEVICE_CATALOG_MAX,
         },
     };
     if ((NevaStatus)(int64_t)sys_rpc(

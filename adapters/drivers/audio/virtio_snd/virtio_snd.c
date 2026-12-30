@@ -855,7 +855,8 @@ static void ack_pending_irq(VirtioSndDevice* dev) {
 }
 
 static void reap_events(VirtioSndDevice* dev) {
-    sync_dma_chunk(&dev->event_dma, 0U, VSND_EVENT_DMA_BYTES, 1);
+    sync_dma_chunk(&dev->event_dma, VSND_EVENT_USED_OFF,
+                   sizeof(VringCtrlUsed), 1);
     VringCtrlUsed* used =
         (VringCtrlUsed*)(dev->event_dma.cpu + VSND_EVENT_USED_OFF);
     VringCtrlAvail* avail =
@@ -868,9 +869,12 @@ static void reap_events(VirtioSndDevice* dev) {
             used->ring[dev->event_used_idx % VSND_EVENT_QUEUE_SIZE];
         dev->event_used_idx++;
         if (elem.id < VSND_EVENT_QUEUE_SIZE) {
+            uint32_t evt_off = VSND_EVENT_BUF_OFF
+                + elem.id * sizeof(VirtioSndEvent);
+            sync_dma_chunk(&dev->event_dma, evt_off,
+                           sizeof(VirtioSndEvent), 1);
             const VirtioSndEvent* evt = (const VirtioSndEvent*)(
-                dev->event_dma.cpu + VSND_EVENT_BUF_OFF
-                + elem.id * sizeof(VirtioSndEvent));
+                dev->event_dma.cpu + evt_off);
             if (evt->code == VIRTIO_SND_EVT_PCM_XRUN) {
                 if (dev->tx.active && evt->data == dev->tx.stream_id
                     && dev->tx.hdr) {
@@ -888,7 +892,8 @@ static void reap_events(VirtioSndDevice* dev) {
         }
     }
     if (reposted) {
-        sync_dma_chunk(&dev->event_dma, 0U, VSND_EVENT_DMA_BYTES, 0);
+        sync_dma_chunk(&dev->event_dma, VSND_EVENT_AVAIL_OFF,
+                       sizeof(VringCtrlAvail), 0);
         neva_memory_barrier();
         transport_notify_queue(dev, VIRTIO_SND_VQ_EVENT);
     }
@@ -927,20 +932,41 @@ static int send_ctrl_cmd(VirtioSndDevice* dev, const void* req,
     neva_memory_barrier();
     dev->ctrl_avail_idx++;
     avail->index = dev->ctrl_avail_idx;
-    sync_dma_chunk(&dev->ctrl_dma, 0U, VSND_CTRL_DMA_BYTES, 0);
+    // Sync only the exact control command, zeroed response, descriptors, and
+    // avail ring instead of flushing the full 64 KiB DMA region.
+    sync_dma_chunk(&dev->ctrl_dma, VSND_CTRL_CMD_OFF, req_len, 0);
+    sync_dma_chunk(&dev->ctrl_dma, VSND_CTRL_RESP_OFF, resp_len, 0);
+    sync_dma_chunk(&dev->ctrl_dma, VSND_CTRL_DESC_OFF,
+                   2U * sizeof(VringDescriptor), 0);
+    sync_dma_chunk(&dev->ctrl_dma, VSND_CTRL_AVAIL_OFF,
+                   sizeof(VringCtrlAvail), 0);
     neva_memory_barrier();
     transport_notify_queue(dev, VIRTIO_SND_VQ_CONTROL);
 
-    for (uint32_t spin = 0U; spin < 2000000U; spin++) {
-        sync_dma_chunk(&dev->ctrl_dma, 0U, VSND_CTRL_DMA_BYTES, 1);
+    // Fast-path check before waiting on IRQ/sleep (avoids 2M-iter full syncs).
+    for (uint32_t quick = 0U; quick < 32U; quick++) {
+        neva_memory_barrier();
+        if (used->index != dev->ctrl_used_idx) break;
+    }
+    for (uint32_t round = 0U; round < 500U; round++) {
+        sync_dma_chunk(&dev->ctrl_dma, VSND_CTRL_USED_OFF,
+                       sizeof(VringCtrlUsed), 1);
         neva_memory_barrier();
         if (used->index != dev->ctrl_used_idx) {
             dev->ctrl_used_idx = used->index;
+            sync_dma_chunk(&dev->ctrl_dma, VSND_CTRL_RESP_OFF, resp_len, 1);
             memcpy(resp, dev->ctrl_dma.cpu + VSND_CTRL_RESP_OFF, resp_len);
             ack_pending_irq(dev);
             return 0;
         }
-        if ((spin & 0x1FFFU) == 0x1FFFU) {
+        uint32_t wait_ev = dev->irq_thread_started ? dev->wake_event
+                                                   : dev->irq_event;
+        if (wait_ev && dev->system_handle) {
+            uint64_t now_ms = sys_rpc(dev->system_handle, SYSTEM_RPC_UPTIME,
+                                      0, 0);
+            (void)sys_event_wait(wait_ev, (now_ms + 4U) * 1000000ULL, 0);
+            ack_pending_irq(dev);
+        } else {
             (void)sys_sleep(1);
         }
     }
@@ -1158,7 +1184,7 @@ static void reap_tx_used(VirtioSndDevice* dev) {
     VsndStream* tx = &dev->tx;
     if (!tx->active) return;
 
-    sync_dma_chunk(&dev->tx_dma, 0U, VSND_IO_DMA_BYTES, 1);
+    sync_dma_chunk(&dev->tx_dma, VSND_IO_USED_OFF, sizeof(VringIoUsed), 1);
     VringIoUsed* used = (VringIoUsed*)(dev->tx_dma.cpu + VSND_IO_USED_OFF);
     neva_memory_barrier();
 
@@ -1171,6 +1197,7 @@ static void reap_tx_used(VirtioSndDevice* dev) {
             uint32_t slot_off = VSND_IO_DATA_OFF + slot * VSND_IO_SLOT_STRIDE;
             uint32_t xfer_len = sizeof(VirtioSndPcmXfer) + tx->slot_bytes[slot];
             uint32_t st_off = slot_off + ((xfer_len + 63U) & ~63U);
+            sync_dma_chunk(&dev->tx_dma, st_off, sizeof(VirtioSndPcmStatus), 1);
             const VirtioSndPcmStatus* st =
                 (const VirtioSndPcmStatus*)(dev->tx_dma.cpu + st_off);
             if (tx->hdr) {
@@ -1197,7 +1224,7 @@ static void reap_rx_used(VirtioSndDevice* dev) {
     VsndStream* rx = &dev->rx;
     if (!rx->active) return;
 
-    sync_dma_chunk(&dev->rx_dma, 0U, VSND_IO_DMA_BYTES, 1);
+    sync_dma_chunk(&dev->rx_dma, VSND_IO_USED_OFF, sizeof(VringIoUsed), 1);
     VringIoUsed* used = (VringIoUsed*)(dev->rx_dma.cpu + VSND_IO_USED_OFF);
     neva_memory_barrier();
 
@@ -1211,6 +1238,8 @@ static void reap_rx_used(VirtioSndDevice* dev) {
             uint32_t pcm_off = slot_off + 64U;
             uint32_t pcm_len = rx->slot_bytes[slot];
             uint32_t st_off = pcm_off + ((pcm_len + 63U) & ~63U);
+            sync_dma_chunk(&dev->rx_dma, pcm_off, pcm_len, 1);
+            sync_dma_chunk(&dev->rx_dma, st_off, sizeof(VirtioSndPcmStatus), 1);
             const VirtioSndPcmStatus* st =
                 (const VirtioSndPcmStatus*)(dev->rx_dma.cpu + st_off);
             if (rx->hdr && rx->pcm && st->status == VIRTIO_SND_S_OK) {
@@ -1219,8 +1248,9 @@ static void reap_rx_used(VirtioSndDevice* dev) {
                                                 __ATOMIC_ACQUIRE);
                 uint64_t cons = __atomic_load_n(&rx->hdr->consumer_bytes,
                                                 __ATOMIC_ACQUIRE);
-                if (prod >= cons
-                    && (prod - cons) + pcm_len <= NEVA_AUDIO_RING_PCM_BYTES) {
+                uint64_t used_bytes = (prod >= cons) ? (prod - cons) : UINT64_MAX;
+                if (used_bytes <= NEVA_AUDIO_RING_PCM_BYTES
+                    && pcm_len <= NEVA_AUDIO_RING_PCM_BYTES - used_bytes) {
                     ring_copy_in(rx->pcm, prod, dev->rx_dma.cpu + pcm_off,
                                  pcm_len);
                     __atomic_store_n(&rx->hdr->producer_bytes, prod + pcm_len,
@@ -1312,6 +1342,11 @@ static void pump_tx(VirtioSndDevice* dev, int allow_partial) {
             .flags = VRING_DESC_F_WRITE,
             .next = 0U,
         };
+        sync_dma_chunk(&dev->tx_dma, slot_off, xfer_len, 0);
+        sync_dma_chunk(&dev->tx_dma, st_off, 64U, 0);
+        sync_dma_chunk(&dev->tx_dma,
+                       VSND_IO_DESC_OFF + (uint32_t)d0 * sizeof(VringDescriptor),
+                       2U * sizeof(VringDescriptor), 0);
         avail->ring[tx->avail_idx % VSND_IO_QUEUE_SIZE] = d0;
         tx->avail_idx++;
         avail->index = tx->avail_idx;
@@ -1325,7 +1360,7 @@ static void pump_tx(VirtioSndDevice* dev, int allow_partial) {
     }
 
     if (pushed) {
-        sync_dma_chunk(&dev->tx_dma, 0U, VSND_IO_DMA_BYTES, 0);
+        sync_dma_chunk(&dev->tx_dma, VSND_IO_AVAIL_OFF, sizeof(VringIoAvail), 0);
         neva_memory_barrier();
         transport_notify_queue(dev, VIRTIO_SND_VQ_TX);
         if (tx->state == VSND_STREAM_PREPARED) {
@@ -1395,6 +1430,11 @@ static void pump_rx(VirtioSndDevice* dev) {
             .flags = VRING_DESC_F_WRITE,
             .next = 0U,
         };
+        sync_dma_chunk(&dev->rx_dma, slot_off, 64U, 0);
+        sync_dma_chunk(&dev->rx_dma, st_off, 64U, 0);
+        sync_dma_chunk(&dev->rx_dma,
+                       VSND_IO_DESC_OFF + (uint32_t)d0 * sizeof(VringDescriptor),
+                       3U * sizeof(VringDescriptor), 0);
         avail->ring[rx->avail_idx % VSND_IO_QUEUE_SIZE] = d0;
         rx->avail_idx++;
         avail->index = rx->avail_idx;
@@ -1405,7 +1445,7 @@ static void pump_rx(VirtioSndDevice* dev) {
         pushed = 1;
     }
     if (pushed) {
-        sync_dma_chunk(&dev->rx_dma, 0U, VSND_IO_DMA_BYTES, 0);
+        sync_dma_chunk(&dev->rx_dma, VSND_IO_AVAIL_OFF, sizeof(VringIoAvail), 0);
         neva_memory_barrier();
         transport_notify_queue(dev, VIRTIO_SND_VQ_RX);
     }
@@ -1526,14 +1566,16 @@ static int drain_tx_stream(VirtioSndDevice* dev) {
     VsndStream* tx = &dev->tx;
     if (!tx->active || !tx->hdr) return 0;
 
-    for (uint32_t step = 0U; step < 500U; step++) {
+    // Snapshot the client's target byte cursor once so a continuously-writing
+    // client cannot extend DRAIN indefinitely.
+    uint64_t target_prod = __atomic_load_n(&tx->hdr->producer_bytes,
+                                           __ATOMIC_ACQUIRE);
+    for (uint32_t step = 0U; step < 250U; step++) {
         pump_tx(dev, 1);
         reap_tx_used(dev);
-        uint64_t prod = __atomic_load_n(&tx->hdr->producer_bytes,
-                                        __ATOMIC_ACQUIRE);
         uint64_t cons = __atomic_load_n(&tx->hdr->consumer_bytes,
                                         __ATOMIC_ACQUIRE);
-        if (prod == cons && tx->inflight == 0U) {
+        if (cons >= target_prod && tx->inflight == 0U) {
             break;
         }
         (void)sys_sleep(2);

@@ -12,8 +12,9 @@
 #include <stdint.h>
 
 #define DEVICE_MAPPING_MAX NEVA_THREAD_DEVICE_MAPPING_MAX
-#define DEVICE_CATALOG_LIMIT 16U
+#define DEVICE_CATALOG_LIMIT NEVA_DEVICE_CATALOG_MAX
 #define DEVICE_DMA_BUFFER_LIMIT 64U
+#define DEVICE_OWNER_DOMAIN_MAX 16U
 #define DEVICE_NAME_MAX 32U
 
 typedef struct NevaDeviceObject NevaDeviceObject;
@@ -54,6 +55,10 @@ struct NevaDeviceObject {
     void* transport_context;
     int (*quiesce)(void* context);
     int (*access)(void* context, uint32_t offset, int write, uint32_t* value);
+    NevaObject* owner_domains[DEVICE_OWNER_DOMAIN_MAX];
+    uint32_t owner_domain_refs[DEVICE_OWNER_DOMAIN_MAX];
+    uint8_t owner_domain_retired[DEVICE_OWNER_DOMAIN_MAX];
+    uint8_t pending_mapping_retire;
 };
 
 struct NevaIrqObject {
@@ -82,7 +87,9 @@ struct NevaIrqHandleObject {
 
 typedef struct {
     NevaObject base;
+    SpinLock lock;
     NevaDeviceObject* device;
+    NevaObject* owner_domain;
     uintptr_t physical_base;
     uint64_t resource_id;
     uint64_t byte_length;
@@ -96,6 +103,7 @@ struct NevaDmaDomainObject {
     NevaObject base;
     SpinLock lock;
     NevaDeviceObject* device;
+    NevaObject* owner_domain;
     uint64_t domain_id;
     uint64_t maximum_bytes;
     uint64_t charged_bytes;
@@ -106,7 +114,9 @@ struct NevaDmaDomainObject {
 
 typedef struct {
     NevaObject base;
+    SpinLock lock;
     NevaDmaDomainObject* domain;
+    NevaObject* owner_domain;
     uintptr_t physical_base;
     uint64_t buffer_id;
     uint64_t byte_length;
@@ -150,6 +160,15 @@ NevaStatus device_copy_request(const NevaMessage* message, void* request,
                                size_t size);
 NevaStatus device_copy_result(const NevaMessage* message, const void* result,
                               size_t size);
+int device_track_owner_domain_locked(NevaDeviceObject* device,
+                                     NevaObject* domain);
+void device_untrack_owner_domain(NevaDeviceObject* device,
+                                 NevaObject* domain);
+int device_owner_domain_active_locked(const NevaDeviceObject* device,
+                                      const NevaObject* domain);
+void device_owner_domain_mark_retired_locked(NevaDeviceObject* device,
+                                             const NevaObject* domain);
+void device_retire_mappings(NevaDeviceObject* device);
 int device_reserve_mapping_slot(NevaThread* thread);
 uintptr_t device_map_resource(NevaThread* thread, NevaObject* object,
                               uint64_t owner_id, uintptr_t physical_base,

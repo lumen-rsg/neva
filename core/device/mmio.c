@@ -8,12 +8,42 @@
 
 void device_mmio_destroy(NevaObject* object) {
     NevaMmioObject* region = (NevaMmioObject*)object;
+    device_untrack_owner_domain(region->device, region->owner_domain);
+    object_release(region->owner_domain);
     object_release(&region->device->base);
     kfree(region);
 }
 
-static uint64_t mmio_rpc_query(const NevaMmioObject* region,
+static int mmio_caller_has_rights(NevaThread* caller, NevaObject* object,
+                                  uint32_t required_rights) {
+    if (!caller || !object) return 0;
+    NevaThread* owner = thread_process_leader(caller);
+    if (!owner || !owner->handles) return 1;
+    uint32_t needed = required_rights | HANDLE_RIGHT_RPC;
+    for (uint32_t slot = 1U; slot < PROCESS_MAX_HANDLES; slot++) {
+        NevaObject* raw = __atomic_load_n(&owner->handles[slot].obj,
+                                          __ATOMIC_RELAXED);
+        if (raw != object) continue;
+        uint32_t gen = __atomic_load_n(&owner->handles[slot].generation,
+                                       __ATOMIC_RELAXED);
+        neva_handle_t token = (gen << 9U) | slot;
+        NevaObject* pinned = process_handle_acquire_typed(
+            caller, token, needed, NEVA_OBJECT_MMIO_REGION, NULL);
+        if (pinned) {
+            int match = (pinned == object);
+            object_release(pinned);
+            if (match) return 1;
+        }
+    }
+    return 0;
+}
+
+static uint64_t mmio_rpc_query(NevaMmioObject* region,
                                const NevaMessage* message) {
+    uint64_t irq_state = spinlock_acquire_irqsave(&region->lock);
+    uint32_t mapping_generation = region->mapping_generation;
+    spinlock_release(&region->lock);
+    spinlock_irq_restore(irq_state);
     NevaMmioInfoV1 info = {
         .magic = NEVA_MMIO_INFO_MAGIC,
         .version = NEVA_DEVICE_ABI_VERSION,
@@ -22,7 +52,7 @@ static uint64_t mmio_rpc_query(const NevaMmioObject* region,
         .byte_length = region->byte_length,
         .page_offset = region->page_offset,
         .flags = region->flags,
-        .mapping_generation = region->mapping_generation,
+        .mapping_generation = mapping_generation,
     };
     return device_copy_result(message, &info, sizeof(info));
 }
@@ -39,6 +69,16 @@ static uint64_t mmio_rpc_map(NevaObject* object, const NevaMmioObject* region,
         || (request.flags & ~NEVA_MMIO_FLAGS_MASK) != 0
         || (request.flags & ~region->flags) != 0) {
         return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint32_t required_rights = 0;
+    if ((request.flags & NEVA_MMIO_FLAG_READ) != 0) {
+        required_rights |= HANDLE_RIGHT_READ;
+    }
+    if ((request.flags & NEVA_MMIO_FLAG_WRITE) != 0) {
+        required_rights |= HANDLE_RIGHT_WRITE;
+    }
+    if (!mmio_caller_has_rights(message->caller, object, required_rights)) {
+        return NEVA_STATUS_ACCESS_DENIED;
     }
     if ((region->flags & NEVA_MMIO_FLAG_DIRECT) != 0) {
         if ((region->physical_base & (PAGE_SIZE - 1)) != 0
@@ -97,11 +137,23 @@ static uint64_t mmio_rpc_unmap(NevaObject* object, NevaMmioObject* region,
         || request.reserved[0] != 0 || request.reserved[1] != 0) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    if (request.expected_generation != region->mapping_generation) {
+    uint64_t irq_state = spinlock_acquire_irqsave(&region->lock);
+    int matches = (request.expected_generation == region->mapping_generation);
+    spinlock_release(&region->lock);
+    spinlock_irq_restore(irq_state);
+    if (!matches) {
         return NEVA_STATUS_STALE;
     }
     status = device_unmap_resource(message->caller, object);
-    if (status == NEVA_STATUS_OK) region->mapping_generation++;
+    if (status == NEVA_STATUS_OK) {
+        irq_state = spinlock_acquire_irqsave(&region->lock);
+        if (region->mapping_generation == request.expected_generation) {
+            region->mapping_generation++;
+            if (region->mapping_generation == 0U) region->mapping_generation = 1U;
+        }
+        spinlock_release(&region->lock);
+        spinlock_irq_restore(irq_state);
+    }
     return status;
 }
 
@@ -127,6 +179,16 @@ static uint64_t mmio_rpc_create_vmo(NevaObject* object,
         || (request.flags & ~NEVA_MMIO_FLAGS_MASK) != 0
         || (request.flags & ~region->flags) != 0) {
         return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint32_t required_rights = 0;
+    if ((request.flags & NEVA_MMIO_FLAG_READ) != 0) {
+        required_rights |= HANDLE_RIGHT_READ;
+    }
+    if ((request.flags & NEVA_MMIO_FLAG_WRITE) != 0) {
+        required_rights |= HANDLE_RIGHT_WRITE;
+    }
+    if (!mmio_caller_has_rights(message->caller, object, required_rights)) {
+        return NEVA_STATUS_ACCESS_DENIED;
     }
 
     VmProt max_prot = (request.flags & NEVA_MMIO_FLAG_WRITE) != 0
@@ -199,6 +261,7 @@ int device_resource_handle_mmio_fault(NevaThread* thread, TrapFrame* frame,
         return 0;
     }
     uintptr_t resource_start = area->start + region->page_offset;
+    VmProt area_prot = area->prot;
     vm_address_unlock(&address_space->vm, irq_state);
 
     if (!device_generation_current(region->device, region->reset_generation)
@@ -231,7 +294,8 @@ int device_resource_handle_mmio_fault(NevaThread* thread, TrapFrame* frame,
 
     uint32_t offset = (uint32_t)(access.effective_address - resource_start);
     if (access.is_write) {
-        if ((region->flags & NEVA_MMIO_FLAG_WRITE) == 0) {
+        if ((area_prot & VM_PROT_WRITE) == 0
+            || (region->flags & NEVA_MMIO_FLAG_WRITE) == 0) {
             object_release(&region->base);
             return 0;
         }
@@ -245,7 +309,8 @@ int device_resource_handle_mmio_fault(NevaThread* thread, TrapFrame* frame,
         return 1;
     }
 
-    if ((region->flags & NEVA_MMIO_FLAG_READ) == 0) {
+    if ((area_prot & VM_PROT_READ) == 0
+        || (region->flags & NEVA_MMIO_FLAG_READ) == 0) {
         object_release(&region->base);
         return 0;
     }

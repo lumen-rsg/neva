@@ -4,10 +4,104 @@ static uint32_t align_page_u32(uint32_t n) {
     return (n + (VGPU_3D_PAGE_BYTES - 1U)) & ~(VGPU_3D_PAGE_BYTES - 1U);
 }
 
-static Gpu3DContext* find_ctx(VirtioGpuDevice* dev, uint32_t ctx_id) {
-    if (ctx_id == 0U || ctx_id > VGPU_3D_MAX_CONTEXTS) return NULL;
+typedef struct {
+    uint32_t pid;
+    uint32_t state;
+    uint32_t parent_pid;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t reserved;
+} GpuProcInfoEntry;
+
+static int gpu_process_alive(const VirtioGpuDevice* dev, uint32_t pid) {
+    if (!dev || !dev->system_handle || pid == 0U) return 1;
+    GpuProcInfoEntry entries[64];
+    int64_t count = (int64_t)sys_rpc(
+        dev->system_handle, SYSTEM_RPC_PROC_LIST,
+        (uint64_t)(uintptr_t)entries, sizeof(entries));
+    if (count < 0 || count > 64) return 1;
+    for (int64_t i = 0; i < count; i++) {
+        if (entries[i].pid == pid) return 1;
+    }
+    return 0;
+}
+
+// Wave 2 hook for synchronous kernel VM_OBJECT_RPC_REVOKE. Until the kernel
+// supports VMO revocation, returns 0 so hostmem BAR pages are quarantined
+// rather than recycled while a client may still retain live R/W PTEs.
+static int vgpu_try_revoke_hostmem_vmo(uint32_t vmo_handle) {
+    (void)vmo_handle;
+    return 0;
+}
+
+static void hostmem_quarantine_pages(VirtioGpuDevice* dev, uint32_t owner_pid,
+                                     uint32_t start_page, uint32_t page_count,
+                                     uint32_t vmo_handle) {
+    if (page_count == 0U) {
+        if (vmo_handle) (void)sys_handle_close(vmo_handle);
+        return;
+    }
+    if (vmo_handle && vgpu_try_revoke_hostmem_vmo(vmo_handle)) {
+        (void)sys_handle_close(vmo_handle);
+        for (uint32_t i = 0U; i < page_count; i++) {
+            uint32_t p = start_page + i;
+            if (p < dev->hostmem_total_pages) {
+                dev->hostmem_used_bits[p / 64U] &= ~(1ULL << (p % 64U));
+            }
+        }
+        return;
+    }
+    for (uint32_t i = 0U; i < VGPU_HOSTMEM_QUARANTINE_MAX; i++) {
+        if (!dev->hostmem_quarantine[i].active) {
+            dev->hostmem_quarantine[i] = (GpuHostmemQuarantine){
+                .active = 1U,
+                .owner_pid = owner_pid,
+                .start_page = start_page,
+                .page_count = page_count,
+                .vmo_handle = vmo_handle,
+            };
+            return;
+        }
+    }
+    // Fail closed if quarantine table is full: keep hostmem_used_bits set so
+    // these BAR pages can never be exposed to a different client.
+    if (vmo_handle) (void)sys_handle_close(vmo_handle);
+}
+
+static void hostmem_reclaim_quarantined(VirtioGpuDevice* dev) {
+    for (uint32_t i = 0U; i < VGPU_HOSTMEM_QUARANTINE_MAX; i++) {
+        GpuHostmemQuarantine* q = &dev->hostmem_quarantine[i];
+        if (!q->active) continue;
+        if (gpu_process_alive(dev, q->owner_pid)) continue;
+        if (q->vmo_handle) (void)sys_handle_close(q->vmo_handle);
+        for (uint32_t k = 0U; k < q->page_count; k++) {
+            uint32_t p = q->start_page + k;
+            if (p < dev->hostmem_total_pages) {
+                dev->hostmem_used_bits[p / 64U] &= ~(1ULL << (p % 64U));
+            }
+        }
+        memset(q, 0, sizeof(*q));
+    }
+}
+
+static Gpu3DContext* find_ctx_owned(VirtioGpuDevice* dev, uint32_t ctx_id,
+                                    uint32_t caller_pid,
+                                    NevaStatus* status_out) {
+    if (ctx_id == 0U || ctx_id > VGPU_3D_MAX_CONTEXTS) {
+        if (status_out) *status_out = NEVA_STATUS_NOT_FOUND;
+        return NULL;
+    }
     Gpu3DContext* ctx = &dev->contexts[ctx_id - 1U];
-    return ctx->active ? ctx : NULL;
+    if (!ctx->active) {
+        if (status_out) *status_out = NEVA_STATUS_NOT_FOUND;
+        return NULL;
+    }
+    if (ctx->owner_pid != caller_pid) {
+        if (status_out) *status_out = NEVA_STATUS_ACCESS_DENIED;
+        return NULL;
+    }
+    if (status_out) *status_out = NEVA_STATUS_OK;
+    return ctx;
 }
 
 static Gpu3DResource* find_res(VirtioGpuDevice* dev, uint32_t ctx_id,
@@ -21,6 +115,22 @@ static Gpu3DResource* find_res(VirtioGpuDevice* dev, uint32_t ctx_id,
         }
     }
     return NULL;
+}
+
+static Gpu3DResource* find_res_owned(VirtioGpuDevice* dev, uint32_t ctx_id,
+                                     uint32_t res_id, uint32_t caller_pid,
+                                     NevaStatus* status_out) {
+    Gpu3DResource* r = find_res(dev, ctx_id, res_id);
+    if (!r) {
+        if (status_out) *status_out = NEVA_STATUS_NOT_FOUND;
+        return NULL;
+    }
+    if (r->owner_pid != caller_pid) {
+        if (status_out) *status_out = NEVA_STATUS_ACCESS_DENIED;
+        return NULL;
+    }
+    if (status_out) *status_out = NEVA_STATUS_OK;
+    return r;
 }
 
 static int slab_bit_get(const Gpu3DSlab* slab, uint32_t page) {
@@ -220,12 +330,16 @@ static void destroy_resource_entry(VirtioGpuDevice* dev, Gpu3DResource* res) {
             };
             (void)vgpu_send_ctrl_cmd_ext(
                 dev, &unmap, sizeof(unmap), 0ULL, 0U, &resp, sizeof(resp));
-            for (uint32_t i = 0U; i < res->hostmem_page_count; i++) {
-                uint32_t p = res->hostmem_start_page + i;
-                if (p < dev->hostmem_total_pages) {
-                    dev->hostmem_used_bits[p / 64U] &= ~(1ULL << (p % 64U));
-                }
-            }
+            // Do not immediately recycle hostmem BAR slots while the owning
+            // client may still hold live R/W aperture PTEs (NI-SEC-P02).
+            hostmem_quarantine_pages(dev, res->owner_pid,
+                                     res->hostmem_start_page,
+                                     res->hostmem_page_count,
+                                     res->hostmem_vmo);
+            res->hostmem_vmo = NEVA_INVALID_HANDLE;
+        } else if (res->hostmem_vmo) {
+            (void)sys_handle_close(res->hostmem_vmo);
+            res->hostmem_vmo = NEVA_INVALID_HANDLE;
         }
         VirtioGpuCtxResource detach_ctx = {
             .header = {
@@ -497,6 +611,7 @@ static NevaStatus handle_ctx_create(VirtioGpuDevice* dev,
 
     dev->contexts[free_slot] = (Gpu3DContext){
         .active = 1U,
+        .owner_pid = call->caller_pid,
         .ctx_id = ctx_id,
         .cmd_vmo = cmd_vmo,
         .cmd_cpu = (uint8_t*)cmd_map,
@@ -519,8 +634,10 @@ static NevaStatus handle_ctx_destroy(VirtioGpuDevice* dev,
         || req->size != sizeof(*req)) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    Gpu3DContext* ctx = find_ctx(dev, req->ctx_id);
-    if (!ctx) return NEVA_STATUS_NOT_FOUND;
+    NevaStatus ctx_status = NEVA_STATUS_OK;
+    Gpu3DContext* ctx = find_ctx_owned(dev, req->ctx_id, call->caller_pid,
+                                       &ctx_status);
+    if (!ctx) return ctx_status;
 
     for (uint32_t i = 0; i < VGPU_3D_MAX_RESOURCES; i++) {
         if (dev->resources[i].active && dev->resources[i].ctx_id == ctx->ctx_id) {
@@ -560,7 +677,10 @@ static NevaStatus handle_resource_create_3d(VirtioGpuDevice* dev,
         || req->size != sizeof(*req)) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    if (!find_ctx(dev, req->ctx_id)) return NEVA_STATUS_NOT_FOUND;
+    NevaStatus ctx_status = NEVA_STATUS_OK;
+    if (!find_ctx_owned(dev, req->ctx_id, call->caller_pid, &ctx_status)) {
+        return ctx_status;
+    }
 
     int res_slot = -1;
     for (uint32_t i = 0; i < VGPU_3D_MAX_RESOURCES; i++) {
@@ -576,9 +696,16 @@ static NevaStatus handle_resource_create_3d(VirtioGpuDevice* dev,
         uint64_t w = req->width ? req->width : 1U;
         uint64_t h = req->height ? req->height : 1U;
         uint64_t d = req->depth ? req->depth : 1U;
-        raw_size = w * h * d * 4ULL;
+        uint64_t tmp = 0ULL;
+        if (__builtin_mul_overflow(w, h, &tmp)
+            || __builtin_mul_overflow(tmp, d, &tmp)
+            || __builtin_mul_overflow(tmp, 4ULL, &raw_size)) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
     }
-    if (raw_size > VGPU_3D_MAX_RESOURCE_BYTES) return NEVA_STATUS_NO_MEMORY;
+    if (raw_size > VGPU_3D_MAX_RESOURCE_BYTES || req->width > UINT32_MAX / 4U) {
+        return NEVA_STATUS_NO_MEMORY;
+    }
     uint32_t alloc_bytes = align_page_u32((uint32_t)raw_size);
     if (alloc_bytes < VGPU_3D_PAGE_BYTES) alloc_bytes = VGPU_3D_PAGE_BYTES;
     uint32_t npages = alloc_bytes / VGPU_3D_PAGE_BYTES;
@@ -687,6 +814,7 @@ static NevaStatus handle_resource_create_3d(VirtioGpuDevice* dev,
     Gpu3DResource* res = &dev->resources[res_slot];
     *res = (Gpu3DResource){
         .active = 1U,
+        .owner_pid = call->caller_pid,
         .res_id = res_id,
         .ctx_id = req->ctx_id,
         .byte_size = alloc_bytes,
@@ -707,6 +835,7 @@ static int hostmem_alloc_pages(VirtioGpuDevice* dev, uint32_t npages,
         || npages > dev->hostmem_total_pages) {
         return -1;
     }
+    hostmem_reclaim_quarantined(dev);
     uint32_t run_start = 0U;
     uint32_t run_len = 0U;
     for (uint32_t p = 0U; p < dev->hostmem_total_pages; p++) {
@@ -756,7 +885,10 @@ static NevaStatus handle_resource_create_blob(VirtioGpuDevice* dev,
         || req->byte_size > (64ULL * 1024ULL * 1024ULL)) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    if (!find_ctx(dev, req->ctx_id)) return NEVA_STATUS_NOT_FOUND;
+    NevaStatus ctx_status = NEVA_STATUS_OK;
+    if (!find_ctx_owned(dev, req->ctx_id, call->caller_pid, &ctx_status)) {
+        return ctx_status;
+    }
 
     int res_slot = -1;
     for (uint32_t i = 0U; i < VGPU_3D_MAX_RESOURCES; i++) {
@@ -818,6 +950,7 @@ static NevaStatus handle_resource_create_blob(VirtioGpuDevice* dev,
     uint32_t hm_start = 0U;
     uint32_t map_info = 0U;
     uint32_t vmo_handle = NEVA_INVALID_HANDLE;
+    uint32_t retained_vmo = NEVA_INVALID_HANDLE;
 
     if ((req->blob_flags & VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE) != 0U) {
         if (hostmem_alloc_pages(dev, npages, &hm_start) < 0) {
@@ -891,7 +1024,31 @@ static NevaStatus handle_resource_create_blob(VirtioGpuDevice* dev,
             (void)vgpu_send_ctrl_cmd_ext(dev, &unref, sizeof(unref), 0ULL, 0U, &resp, sizeof(resp));
             return NEVA_STATUS_NO_MEMORY;
         }
-        vmo_handle = (uint32_t)created;
+        retained_vmo = (uint32_t)created;
+        vmo_handle = sys_handle_dup(
+            retained_vmo,
+            HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
+                | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER);
+        if (!vmo_handle) {
+            (void)sys_handle_close(retained_vmo);
+            VirtioGpuResourceUnmapBlob unmap = {
+                .header = { .type = VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, .ctx_id = req->ctx_id },
+                .resource_id = res_id,
+            };
+            (void)vgpu_send_ctrl_cmd_ext(dev, &unmap, sizeof(unmap), 0ULL, 0U, &resp, sizeof(resp));
+            hostmem_free_pages(dev, hm_start, npages);
+            VirtioGpuCtxResource detach_ctx = {
+                .header = { .type = VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, .ctx_id = req->ctx_id },
+                .resource_id = res_id,
+            };
+            VirtioGpuResourceUnref unref = {
+                .header = { .type = VIRTIO_GPU_CMD_RESOURCE_UNREF, .ctx_id = req->ctx_id },
+                .resource_id = res_id,
+            };
+            (void)vgpu_send_ctrl_cmd_ext(dev, &detach_ctx, sizeof(detach_ctx), 0ULL, 0U, &resp, sizeof(resp));
+            (void)vgpu_send_ctrl_cmd_ext(dev, &unref, sizeof(unref), 0ULL, 0U, &resp, sizeof(resp));
+            return NEVA_STATUS_NO_MEMORY;
+        }
         mapped = 1;
     }
 
@@ -899,12 +1056,14 @@ static NevaStatus handle_resource_create_blob(VirtioGpuDevice* dev,
         .active = 1U,
         .is_blob = 1U,
         .blob_mapped = mapped ? 1U : 0U,
+        .owner_pid = call->caller_pid,
         .res_id = res_id,
         .ctx_id = req->ctx_id,
         .byte_size = alloc_bytes,
         .blob_mem = req->blob_mem,
         .hostmem_start_page = hm_start,
         .hostmem_page_count = mapped ? npages : 0U,
+        .hostmem_vmo = retained_vmo,
     };
     req->res_id = res_id;
     req->allocated_bytes = alloc_bytes;
@@ -925,9 +1084,11 @@ static NevaStatus handle_resource_op(VirtioGpuDevice* dev,
         || req->size != sizeof(*req)) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    Gpu3DResource* res = find_res(dev, req->ctx_id, req->res_id);
-    if (!res) return NEVA_STATUS_NOT_FOUND;
-    if (res->is_blob) return NEVA_STATUS_INVALID_ARGUMENT;
+    NevaStatus res_status = NEVA_STATUS_OK;
+    Gpu3DResource* res = find_res_owned(dev, req->ctx_id, req->res_id,
+                                        call->caller_pid, &res_status);
+    if (!res) return res_status;
+    if (res->is_blob && !unref) return NEVA_STATUS_INVALID_ARGUMENT;
 
     if (unref) {
         destroy_resource_entry(dev, res);
@@ -970,10 +1131,14 @@ static NevaStatus handle_transfer_3d(VirtioGpuDevice* dev,
         || req->size != sizeof(*req)) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    Gpu3DContext* ctx = find_ctx(dev, req->ctx_id);
-    if (!ctx) return NEVA_STATUS_NOT_FOUND;
-    Gpu3DResource* res = find_res(dev, req->ctx_id, req->res_id);
-    if (!res) return NEVA_STATUS_NOT_FOUND;
+    NevaStatus ctx_status = NEVA_STATUS_OK;
+    Gpu3DContext* ctx = find_ctx_owned(dev, req->ctx_id, call->caller_pid,
+                                       &ctx_status);
+    if (!ctx) return ctx_status;
+    NevaStatus res_status = NEVA_STATUS_OK;
+    Gpu3DResource* res = find_res_owned(dev, req->ctx_id, req->res_id,
+                                        call->caller_pid, &res_status);
+    if (!res) return res_status;
     if (res->is_blob) return NEVA_STATUS_INVALID_ARGUMENT;
 
     if (req->data_length > res->byte_size
@@ -1066,8 +1231,11 @@ static NevaStatus handle_submit_3d(VirtioGpuDevice* dev,
         || req->cmd_bytes > VGPU_3D_CMD_VMO_BYTES - req->cmd_offset) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    Gpu3DContext* ctx = find_ctx(dev, req->ctx_id);
-    if (!ctx || !ctx->cmd_cpu) return NEVA_STATUS_NOT_FOUND;
+    NevaStatus ctx_status = NEVA_STATUS_OK;
+    Gpu3DContext* ctx = find_ctx_owned(dev, req->ctx_id, call->caller_pid,
+                                       &ctx_status);
+    if (!ctx) return ctx_status;
+    if (!ctx->cmd_cpu) return NEVA_STATUS_NOT_FOUND;
 
     if (!dev->submit_dma.handle
         && vgpu_alloc_dma_chunk(dev, VGPU_3D_CMD_VMO_BYTES,
@@ -1119,9 +1287,16 @@ static NevaStatus handle_wait(VirtioGpuDevice* dev,
         || req->size != sizeof(*req)) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    if (!find_ctx(dev, req->ctx_id)) return NEVA_STATUS_NOT_FOUND;
-    if (req->res_id != 0U && !find_res(dev, req->ctx_id, req->res_id)) {
-        return NEVA_STATUS_NOT_FOUND;
+    NevaStatus ctx_status = NEVA_STATUS_OK;
+    if (!find_ctx_owned(dev, req->ctx_id, call->caller_pid, &ctx_status)) {
+        return ctx_status;
+    }
+    if (req->res_id != 0U) {
+        NevaStatus res_status = NEVA_STATUS_OK;
+        if (!find_res_owned(dev, req->ctx_id, req->res_id,
+                            call->caller_pid, &res_status)) {
+            return res_status;
+        }
     }
     // Every fenced command is awaited synchronously until host completion.
     return NEVA_STATUS_OK;

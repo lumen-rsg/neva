@@ -149,6 +149,7 @@ _Static_assert(offsetof(VirtioPciCommonCfg, queue_desc_lo) == 32U,
 #define VGPU_3D_FIRST_RESOURCE_ID     16U
 #define VGPU_HOSTMEM_MAX_PAGES        65536U
 #define VGPU_HOSTMEM_WORDS            (VGPU_HOSTMEM_MAX_PAGES / 64U)
+#define VGPU_HOSTMEM_QUARANTINE_MAX   64U
 
 #define VGPU_DMA_DOMAIN_MAX_BUFFERS \
     (2U + VGPU_SCANOUT_SLOTS * VGPU_MAX_FB_CHUNKS + 1U + VGPU_3D_MAX_SLABS)
@@ -501,6 +502,7 @@ typedef struct {
 
 typedef struct {
     uint8_t active;
+    uint32_t owner_pid;
     uint32_t ctx_id;
     uint32_t cmd_vmo;
     uint8_t* cmd_cpu;
@@ -516,6 +518,7 @@ typedef struct {
     uint8_t active;
     uint8_t is_blob;
     uint8_t blob_mapped;
+    uint32_t owner_pid;
     uint32_t res_id;
     uint32_t ctx_id;
     uint32_t byte_size;
@@ -523,9 +526,18 @@ typedef struct {
     uint32_t blob_mem;
     uint32_t hostmem_start_page;
     uint32_t hostmem_page_count;
+    uint32_t hostmem_vmo;
     uint32_t extent_count;
     Gpu3DExtent extents[VGPU_3D_MAX_RESOURCE_EXTENTS];
 } Gpu3DResource;
+
+typedef struct {
+    uint8_t active;
+    uint32_t owner_pid;
+    uint32_t start_page;
+    uint32_t page_count;
+    uint32_t vmo_handle;
+} GpuHostmemQuarantine;
 
 typedef struct {
     volatile uint32_t* registers;
@@ -597,6 +609,7 @@ typedef struct {
     Gpu3DResource resources[VGPU_3D_MAX_RESOURCES];
     uint64_t hostmem_used_bits[VGPU_HOSTMEM_WORDS];
     uint32_t hostmem_total_pages;
+    GpuHostmemQuarantine hostmem_quarantine[VGPU_HOSTMEM_QUARANTINE_MAX];
 
     uint32_t console_handle;
     uint32_t log_event;

@@ -38,6 +38,56 @@ static void default_memory_barrier(void* ctx) {
     (void)ctx;
     neva_memory_barrier();
 }
+
+#define NET_SHM_RPC_QUERY   1U
+#define NET_SHM_INFO_MAGIC  0x314D4853U
+#define NET_SHM_ABI_VERSION 1U
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t page_count;
+    uint32_t flags;
+    uint64_t byte_size;
+    uint32_t rights;
+    uint32_t reserved0;
+} NetPortShmInfoV1;
+
+_Static_assert(sizeof(NetPortShmInfoV1) == 32,
+               "NetPortShmInfoV1 layout mismatch");
+_Static_assert(offsetof(NetPortShmInfoV1, byte_size) == 16,
+               "NetPortShmInfoV1 byte_size offset mismatch");
+_Static_assert(offsetof(NetPortShmInfoV1, rights) == 24,
+               "NetPortShmInfoV1 rights offset mismatch");
+
+// Validate a client-supplied SHM handle BEFORE mapping it using SHM_RPC_QUERY
+// so undersized or read-only handles are rejected without touching any mapping.
+static int default_shm_validate(void* ctx, uint32_t handle,
+                                size_t required_bytes) {
+    (void)ctx;
+    if (!handle || required_bytes == 0) return -1;
+    NetPortShmInfoV1 info = { 0 };
+    int64_t rc = (int64_t)sys_rpc5(
+        handle, NET_SHM_RPC_QUERY,
+        (uint64_t)(uintptr_t)&info, sizeof(info), handle);
+    NevaStatus status = (NevaStatus)rc;
+    if (status == NEVA_STATUS_OK) {
+        uint32_t rw = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE;
+        if (info.magic != NET_SHM_INFO_MAGIC
+            || info.version != NET_SHM_ABI_VERSION
+            || info.size != sizeof(info)
+            || info.byte_size < required_bytes
+            || (info.rights & rw) != rw) {
+            return -1;
+        }
+        return 0;
+    }
+    if (status == NEVA_STATUS_NOT_SUPPORTED || rc == -1) {
+        return 0;
+    }
+    return -1;
+}
 #endif
 
 static void net_barrier(const NevaNetPort* port) {
@@ -81,6 +131,7 @@ void neva_net_port_init(NevaNetPort* port, const NevaNetHwOps* hw_ops,
             .shm_unmap = default_shm_unmap,
             .event_signal = default_event_signal,
             .memory_barrier = default_memory_barrier,
+            .shm_validate = default_shm_validate,
             .ctx = NULL,
         };
 #endif
@@ -98,16 +149,25 @@ static NevaPacketDescriptorV1* rx_descriptors(const NevaNetPort* port) {
 
 static int ring_valid(const NevaNetPort* port) {
     const NevaPacketRingHeaderV1* ring = port->client.ring;
-    return ring && ring->magic == NEVA_PACKET_RING_MAGIC
-        && ring->version == NEVA_DEVICE_SERVICE_ABI_VERSION
-        && ring->header_size == sizeof(*ring)
-        && ring->descriptor_size == sizeof(NevaPacketDescriptorV1)
-        && ring->queue_depth == NEVA_PACKET_RING_DEPTH
-        && ring->generation == port->client.generation
-        && ring->flags == 0 && ring->reserved0 == 0
-        && ring->reserved[0] == 0 && ring->reserved[1] == 0
-        && ring->tx_producer - ring->tx_consumer <= NEVA_PACKET_RING_DEPTH
-        && ring->rx_producer - ring->rx_consumer <= NEVA_PACKET_RING_DEPTH;
+    if (!ring) return 0;
+    uint32_t tx_prod = __atomic_load_n(&ring->tx_producer, __ATOMIC_ACQUIRE);
+    uint32_t rx_cons = __atomic_load_n(&ring->rx_consumer, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&ring->magic, __ATOMIC_RELAXED) == NEVA_PACKET_RING_MAGIC
+        && __atomic_load_n(&ring->version, __ATOMIC_RELAXED)
+               == NEVA_DEVICE_SERVICE_ABI_VERSION
+        && __atomic_load_n(&ring->header_size, __ATOMIC_RELAXED) == sizeof(*ring)
+        && __atomic_load_n(&ring->descriptor_size, __ATOMIC_RELAXED)
+               == sizeof(NevaPacketDescriptorV1)
+        && __atomic_load_n(&ring->queue_depth, __ATOMIC_RELAXED)
+               == NEVA_PACKET_RING_DEPTH
+        && __atomic_load_n(&ring->generation, __ATOMIC_RELAXED)
+               == port->client.generation
+        && __atomic_load_n(&ring->flags, __ATOMIC_RELAXED) == 0
+        && __atomic_load_n(&ring->reserved0, __ATOMIC_RELAXED) == 0
+        && __atomic_load_n(&ring->reserved[0], __ATOMIC_RELAXED) == 0
+        && __atomic_load_n(&ring->reserved[1], __ATOMIC_RELAXED) == 0
+        && (tx_prod - port->client.tx_consumer) <= NEVA_PACKET_RING_DEPTH
+        && (port->client.rx_producer - rx_cons) <= NEVA_PACKET_RING_DEPTH;
 }
 
 void neva_net_port_close_client(NevaNetPort* port) {
@@ -136,9 +196,15 @@ NevaStatus neva_net_port_process_tx(NevaNetPort* port) {
     }
     NevaPacketRingHeaderV1* ring = port->client.ring;
     NevaPacketDescriptorV1* descriptors = tx_descriptors(port);
+    uint32_t producer = __atomic_load_n(&ring->tx_producer, __ATOMIC_ACQUIRE);
+    uint32_t pending = producer - port->client.tx_consumer;
+    if (pending > NEVA_PACKET_RING_DEPTH) {
+        port->rejected_packets++;
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
     NevaStatus status = NEVA_STATUS_OK;
-    while (ring->tx_consumer != ring->tx_producer) {
-        uint32_t slot = ring->tx_consumer % NEVA_PACKET_RING_DEPTH;
+    for (uint32_t count = 0; count < pending; count++) {
+        uint32_t slot = port->client.tx_consumer % NEVA_PACKET_RING_DEPTH;
         NevaPacketDescriptorV1 snapshot = descriptors[slot];
         uint32_t expected = neva_packet_tx_data_offset(slot);
         int valid = snapshot.packet_id != 0
@@ -162,52 +228,62 @@ NevaStatus neva_net_port_process_tx(NevaNetPort* port) {
             status = NEVA_STATUS_INVALID_ARGUMENT;
         }
         net_barrier(port);
-        ring->tx_consumer++;
+        port->client.tx_consumer++;
+        __atomic_store_n(&ring->tx_consumer, port->client.tx_consumer,
+                         __ATOMIC_RELEASE);
     }
     return status;
 }
 
 void neva_net_port_process_rx(NevaNetPort* port) {
     if (!port || !port->hw_ops || !port->hw_ops->rx_poll) return;
-    uint8_t rx_buf[NEVA_PACKET_BYTES_MAX];
+    uint8_t discard_buf[NEVA_PACKET_BYTES_MAX];
     uint32_t length = 0;
     uint64_t delivered = 0;
     int polled = 0;
-    while (1) {
-        if (port->client.active && ring_valid(port)
-            && port->client.ring->rx_producer - port->client.ring->rx_consumer
-                   >= NEVA_PACKET_RING_DEPTH) {
-            break;
-        }
-        if (port->hw_ops->rx_poll(port->hw_ctx, rx_buf, sizeof(rx_buf),
-                                  &length) <= 0) {
-            break;
-        }
-        polled = 1;
-        if (port->client.active && ring_valid(port) && length != 0
-            && length <= NEVA_PACKET_BYTES_MAX
-            && port->client.ring->rx_producer - port->client.ring->rx_consumer
-                   < NEVA_PACKET_RING_DEPTH) {
-            uint32_t slot = port->client.ring->rx_producer
-                % NEVA_PACKET_RING_DEPTH;
+    for (uint32_t count = 0; count < NEVA_PACKET_RING_DEPTH; count++) {
+        int client_ready = port->client.active && ring_valid(port);
+        if (client_ready) {
+            uint32_t rx_cons = __atomic_load_n(&port->client.ring->rx_consumer,
+                                               __ATOMIC_ACQUIRE);
+            if (port->client.rx_producer - rx_cons >= NEVA_PACKET_RING_DEPTH) {
+                break;
+            }
+            uint32_t slot = port->client.rx_producer % NEVA_PACKET_RING_DEPTH;
             uint32_t offset = neva_packet_rx_data_offset(slot);
-            memcpy((uint8_t*)port->client.ring + offset, rx_buf, length);
-            NevaPacketDescriptorV1* rx_desc = rx_descriptors(port);
-            rx_desc[slot] = (NevaPacketDescriptorV1){
-                .packet_id = (uint32_t)(port->rx_packets + 1U),
-                .length = (uint16_t)length,
-                .flags = NEVA_PACKET_FLAG_RX,
-                .data_offset = offset,
-                .status = NEVA_STATUS_OK,
-                .completion_generation = rx_desc[slot].completion_generation
-                    + 1U,
-            };
-            net_barrier(port);
-            port->client.ring->rx_producer++;
-            port->rx_packets++;
-            delivered++;
-        } else if (length != 0) {
-            port->rejected_packets++;
+            uint8_t* dst = (uint8_t*)port->client.ring + offset;
+            if (port->hw_ops->rx_poll(port->hw_ctx, dst, NEVA_PACKET_BYTES_MAX,
+                                      &length) <= 0) {
+                break;
+            }
+            polled = 1;
+            if (length != 0 && length <= NEVA_PACKET_BYTES_MAX) {
+                NevaPacketDescriptorV1* rx_desc = rx_descriptors(port);
+                rx_desc[slot] = (NevaPacketDescriptorV1){
+                    .packet_id = (uint32_t)(port->rx_packets + 1U),
+                    .length = (uint16_t)length,
+                    .flags = NEVA_PACKET_FLAG_RX,
+                    .data_offset = offset,
+                    .status = NEVA_STATUS_OK,
+                    .completion_generation = rx_desc[slot].completion_generation
+                        + 1U,
+                };
+                net_barrier(port);
+                port->client.rx_producer++;
+                __atomic_store_n(&port->client.ring->rx_producer,
+                                 port->client.rx_producer, __ATOMIC_RELEASE);
+                port->rx_packets++;
+                delivered++;
+            } else if (length != 0) {
+                port->rejected_packets++;
+            }
+        } else {
+            if (port->hw_ops->rx_poll(port->hw_ctx, discard_buf,
+                                      sizeof(discard_buf), &length) <= 0) {
+                break;
+            }
+            polled = 1;
+            if (length != 0) port->rejected_packets++;
         }
     }
     if (polled && port->hw_ops->rx_notify) {
@@ -217,6 +293,15 @@ void neva_net_port_process_rx(NevaNetPort* port) {
         port->runtime.event_signal(port->runtime.ctx,
                                    port->client.event_handle, delivered);
     }
+}
+
+static int net_ranges_overlap(uintptr_t a_start, size_t a_len,
+                              uintptr_t b_start, size_t b_len) {
+    if (a_len == 0 || b_len == 0) return 0;
+    if (a_start > UINTPTR_MAX - a_len || b_start > UINTPTR_MAX - b_len) {
+        return 1;
+    }
+    return a_start < b_start + b_len && b_start < a_start + a_len;
 }
 
 static NevaStatus open_ring(NevaNetPort* port,
@@ -242,9 +327,13 @@ static NevaStatus open_ring(NevaNetPort* port,
         || open->reserved[1] != 0) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    neva_net_port_close_client(port);
-    port->ring_generation++;
-    if (port->ring_generation == 0) port->ring_generation++;
+    // Validate and map the replacement ring BEFORE tearing down any existing
+    // active client session.
+    if (port->runtime.shm_validate
+        && port->runtime.shm_validate(port->runtime.ctx, call->handle,
+                                      NEVA_PACKET_RING_BYTES) < 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
     uint32_t ring_handle = port->runtime.handle_dup(
         port->runtime.ctx, call->handle,
         HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE);
@@ -266,12 +355,31 @@ static NevaStatus open_ring(NevaNetPort* port,
         }
         return NEVA_STATUS_BAD_HANDLE;
     }
+    int shm_bad = port->client.active && port->client.ring
+        && net_ranges_overlap((uintptr_t)mapping, NEVA_PACKET_RING_BYTES,
+                              (uintptr_t)port->client.ring,
+                              NEVA_PACKET_RING_BYTES);
+    if (shm_bad) {
+        if (port->runtime.shm_unmap) {
+            port->runtime.shm_unmap(port->runtime.ctx, ring_handle);
+        }
+        if (port->runtime.handle_close) {
+            port->runtime.handle_close(port->runtime.ctx, ring_handle);
+            port->runtime.handle_close(port->runtime.ctx, event_handle);
+        }
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    neva_net_port_close_client(port);
+    port->ring_generation++;
+    if (port->ring_generation == 0) port->ring_generation++;
     port->client = (NevaNetClient){
         .active = 1,
         .owner_pid = call->caller_pid,
         .ring_handle = ring_handle,
         .event_handle = event_handle,
         .generation = port->ring_generation,
+        .tx_consumer = 0,
+        .rx_producer = 0,
         .ring = (NevaPacketRingHeaderV1*)mapping,
     };
     memset(mapping, 0, NEVA_PACKET_RING_BYTES);

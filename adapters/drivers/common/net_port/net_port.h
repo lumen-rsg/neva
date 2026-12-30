@@ -56,6 +56,7 @@ typedef struct {
     void (*shm_unmap)(void* ctx, uint32_t handle);
     void (*event_signal)(void* ctx, uint32_t handle, uint64_t count);
     void (*memory_barrier)(void* ctx);
+    int (*shm_validate)(void* ctx, uint32_t handle, size_t required_bytes);
     void* ctx;
 } NevaNetPortRuntime;
 
@@ -65,6 +66,8 @@ typedef struct {
     uint32_t ring_handle;
     uint32_t event_handle;
     uint32_t generation;
+    uint32_t tx_consumer;
+    uint32_t rx_producer;
     NevaPacketRingHeaderV1* ring;
 } NevaNetClient;
 

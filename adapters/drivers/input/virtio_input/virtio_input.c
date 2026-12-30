@@ -101,6 +101,8 @@ typedef struct {
     volatile uint32_t* registers;
     uint8_t* dma;
     uint64_t dma_address;
+    uint32_t dma_handle;
+    uint32_t dma_sync_generation;
     uint32_t device_handle;
     uint32_t system_handle;
     uint32_t irq_handle;
@@ -284,6 +286,8 @@ static int open_device_resources(VirtioInputDevice* dev) {
     if (dma <= 0) return fail_stage("dma-map");
     dev->dma = (uint8_t*)(uintptr_t)dma;
     dev->dma_address = buffer_info.device_address;
+    dev->dma_handle = (uint32_t)buffer;
+    dev->dma_sync_generation = buffer_info.sync_generation;
 
     int64_t ready_ev = sys_event_create(0, 1);
     if (ready_ev <= 0 || ready_ev > UINT32_MAX) return fail_stage("ready-ev");
@@ -292,6 +296,25 @@ static int open_device_resources(VirtioInputDevice* dev) {
     if (wake_ev <= 0 || wake_ev > UINT32_MAX) return fail_stage("wake-ev");
     dev->wake_event = (uint32_t)wake_ev;
     return 0;
+}
+
+static void input_dma_sync(VirtioInputDevice* dev, uint32_t method,
+                           uint64_t offset, uint64_t length) {
+    if (!dev || !dev->dma_handle || length == 0) return;
+    NevaDmaSyncV1 sync = {
+        .magic = NEVA_DMA_SYNC_MAGIC,
+        .version = NEVA_DEVICE_ABI_VERSION,
+        .size = sizeof(sync),
+        .offset = offset,
+        .length = length,
+        .expected_generation = dev->dma_sync_generation,
+    };
+    if ((NevaStatus)(int64_t)sys_rpc(
+            dev->dma_handle, method,
+            (uint64_t)(uintptr_t)&sync, sizeof(sync)) == NEVA_STATUS_OK) {
+        dev->dma_sync_generation++;
+        if (dev->dma_sync_generation == 0) dev->dma_sync_generation = 1;
+    }
 }
 
 static int setup_device(VirtioInputDevice* dev) {
@@ -380,6 +403,8 @@ static int setup_device(VirtioInputDevice* dev) {
     neva_memory_barrier();
     avail->index = VINPUT_QUEUE_SIZE;
     neva_memory_barrier();
+    input_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE, VINPUT_DESC_OFFSET,
+                   VINPUT_USED_OFFSET - VINPUT_DESC_OFFSET);
 
     reg_write(dev, VIRTIO_MMIO_STATUS,
               VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER
@@ -450,7 +475,11 @@ static void drain_input_events(VirtioInputDevice* dev) {
 
     VringUsed* used = (VringUsed*)(dev->dma + VINPUT_USED_OFFSET);
     VringAvailable* avail = (VringAvailable*)(dev->dma + VINPUT_AVAIL_OFFSET);
+    input_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_CPU, VINPUT_USED_OFFSET,
+                   sizeof(VringUsed));
     neva_memory_barrier();
+
+    if (dev->used_idx == used->index) return;
 
     uint32_t added = 0;
     uint32_t reposted = 0;
@@ -461,23 +490,23 @@ static void drain_input_events(VirtioInputDevice* dev) {
         VringUsedElement elem = used->ring[dev->used_idx % VINPUT_QUEUE_SIZE];
         dev->used_idx++;
         if (elem.id < VINPUT_QUEUE_SIZE) {
+            uint32_t evt_off = VINPUT_EVENTS_OFFSET
+                + elem.id * sizeof(VirtioInputWireEvent);
+            input_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_CPU, evt_off,
+                           sizeof(VirtioInputWireEvent));
             const VirtioInputWireEvent* wire =
-                (const VirtioInputWireEvent*)(
-                    dev->dma + VINPUT_EVENTS_OFFSET
-                    + elem.id * sizeof(VirtioInputWireEvent));
-            if (wire->type != EV_SYN) {
-                uint32_t next_head = (dev->ring_head + 1U) % VINPUT_RING_CAP;
-                if (next_head != dev->ring_tail) {
-                    dev->ring[dev->ring_head] = (NevaInputEventV1){
-                        .timestamp_ms = now_ms,
-                        .type = wire->type,
-                        .code = wire->code,
-                        .value = (int32_t)wire->value,
-                    };
-                    dev->ring_head = next_head;
-                    dev->event_count++;
-                    added++;
-                }
+                (const VirtioInputWireEvent*)(dev->dma + evt_off);
+            uint32_t next_head = (dev->ring_head + 1U) % VINPUT_RING_CAP;
+            if (next_head != dev->ring_tail) {
+                dev->ring[dev->ring_head] = (NevaInputEventV1){
+                    .timestamp_ms = now_ms,
+                    .type = wire->type,
+                    .code = wire->code,
+                    .value = (int32_t)wire->value,
+                };
+                dev->ring_head = next_head;
+                dev->event_count++;
+                added++;
             }
             avail->ring[avail->index % VINPUT_QUEUE_SIZE] = (uint16_t)elem.id;
             neva_memory_barrier();
@@ -486,6 +515,8 @@ static void drain_input_events(VirtioInputDevice* dev) {
         }
     }
     if (reposted) {
+        input_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE, VINPUT_AVAIL_OFFSET,
+                       sizeof(VringAvailable));
         neva_memory_barrier();
         reg_write(dev, VIRTIO_MMIO_QUEUE_NOTIFY, 0U);
     }

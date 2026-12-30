@@ -120,25 +120,59 @@ int fs_journal_recover(FsJournal* journal) {
         return journal_clear(journal);
     }
 
+    uint64_t dev_sectors = vtable->get_size(journal->dev);
+    uint64_t journal_start = journal->start_sector;
+    uint64_t journal_end = journal_start + journal->sector_count;
+
+    // Pass 1: Validate every entry's header, bounds, non-overlap with the
+    // journal area, and payload CRC32 before mutating any live sector.
     uint32_t payload_offset = 0;
     for (uint32_t i = 0; i < header.entry_count; i++) {
         const FsJournalDiskEntry* disk_entry = &header.entries[i];
-        uint64_t end = disk_entry->target_sector + disk_entry->sector_count;
         if (disk_entry->sector_count == 0
-            || end > vtable->get_size(journal->dev)
-            || payload_offset + disk_entry->sector_count > header.payload_sectors) {
+            || disk_entry->target_sector > UINT32_MAX
+            || disk_entry->sector_count > UINT32_MAX - (uint32_t)disk_entry->target_sector
+            || disk_entry->target_sector > UINT64_MAX - disk_entry->sector_count
+            || disk_entry->sector_count > header.payload_sectors - payload_offset) {
             return journal_clear(journal);
         }
+        uint64_t end = disk_entry->target_sector + disk_entry->sector_count;
+        if (end > dev_sectors
+            || (disk_entry->target_sector < journal_end && end > journal_start)) {
+            return journal_clear(journal);
+        }
+        size_t bytes = (size_t)disk_entry->sector_count * BLOCK_SIZE;
+        if (bytes / BLOCK_SIZE != disk_entry->sector_count) {
+            return journal_clear(journal);
+        }
+        uint8_t* data = (uint8_t*)kmalloc(bytes);
+        if (!data) return -1;
+        int read = vtable->read(journal->dev,
+                                (uint32_t)journal->start_sector + 1 + payload_offset,
+                                data, disk_entry->sector_count);
+        uint32_t crc = read == (int)disk_entry->sector_count
+            ? journal_crc32(data, bytes) : 0;
+        kfree(data);
+        if (read != (int)disk_entry->sector_count
+            || crc != disk_entry->data_crc) {
+            return journal_clear(journal);
+        }
+        payload_offset += disk_entry->sector_count;
+    }
+
+    // Pass 2: All entries verified — replay atomically in FIFO order.
+    payload_offset = 0;
+    for (uint32_t i = 0; i < header.entry_count; i++) {
+        const FsJournalDiskEntry* disk_entry = &header.entries[i];
         size_t bytes = (size_t)disk_entry->sector_count * BLOCK_SIZE;
         uint8_t* data = (uint8_t*)kmalloc(bytes);
         if (!data) return -1;
         int read = vtable->read(journal->dev,
                                 (uint32_t)journal->start_sector + 1 + payload_offset,
                                 data, disk_entry->sector_count);
-        if (read != (int)disk_entry->sector_count
-            || journal_crc32(data, bytes) != disk_entry->data_crc) {
+        if (read != (int)disk_entry->sector_count) {
             kfree(data);
-            return journal_clear(journal);
+            return -1;
         }
         int written = vtable->write(journal->dev,
                                     (uint32_t)disk_entry->target_sector,
@@ -160,29 +194,46 @@ int fs_journal_begin(FsJournal* journal) {
 
 int fs_journal_read(FsJournal* journal, uint64_t sector, void* buffer,
                     uint32_t count) {
-    if (!journal || !buffer || count == 0 || sector > UINT32_MAX) return -1;
+    if (!journal || !buffer || count == 0 || sector > UINT32_MAX
+        || sector > UINT64_MAX - count) {
+        return -1;
+    }
+    int base = journal_block_vtable(journal->dev)->read(
+        journal->dev, (uint32_t)sector, buffer, count);
+    if (base != (int)count) return base;
+
+    // Overlay all matching/overlapping staged writes in FIFO order so newer
+    // writes always supersede older writes and partial overlaps stay coherent.
+    uint64_t req_end = sector + count;
+    uint8_t* dst = (uint8_t*)buffer;
     for (FsJournalEntry* entry = journal->entries; entry; entry = entry->next) {
-        if (entry->sector == sector && entry->count == count) {
-            memcpy(buffer, entry->data, (size_t)count * BLOCK_SIZE);
-            return (int)count;
+        uint64_t entry_end = entry->sector + entry->count;
+        uint64_t ov_start = sector > entry->sector ? sector : entry->sector;
+        uint64_t ov_end = req_end < entry_end ? req_end : entry_end;
+        if (ov_start < ov_end) {
+            size_t dst_off = (size_t)(ov_start - sector) * BLOCK_SIZE;
+            size_t src_off = (size_t)(ov_start - entry->sector) * BLOCK_SIZE;
+            size_t bytes = (size_t)(ov_end - ov_start) * BLOCK_SIZE;
+            memcpy(dst + dst_off, entry->data + src_off, bytes);
         }
     }
-    return journal_block_vtable(journal->dev)->read(
-        journal->dev, (uint32_t)sector, buffer, count);
+    return (int)count;
 }
 
 int fs_journal_write(FsJournal* journal, uint64_t sector, const void* buffer,
                      uint32_t count) {
     if (!journal || !journal->active || !buffer || count == 0
-        || sector > UINT32_MAX || journal->entry_count >= FS_JOURNAL_MAX_ENTRIES
-        || journal->payload_sectors + count >= journal->sector_count) {
+        || sector > UINT32_MAX || count > UINT32_MAX - (uint32_t)sector
+        || journal->entry_count >= FS_JOURNAL_MAX_ENTRIES
+        || count >= journal->sector_count
+        || journal->payload_sectors > journal->sector_count - 1U - count) {
         return -1;
     }
-    for (FsJournalEntry* entry = journal->entries; entry; entry = entry->next) {
-        if (entry->sector == sector && entry->count == count) {
-            memcpy(entry->data, buffer, (size_t)count * BLOCK_SIZE);
-            return (int)count;
-        }
+    uint64_t end = sector + count;
+    uint64_t journal_end = journal->start_sector + journal->sector_count;
+    if (end > journal_block_vtable(journal->dev)->get_size(journal->dev)
+        || (sector < journal_end && end > journal->start_sector)) {
+        return -1;
     }
 
     size_t bytes = (size_t)count * BLOCK_SIZE;
@@ -192,9 +243,13 @@ int fs_journal_write(FsJournal* journal, uint64_t sector, const void* buffer,
     if (!entry) return -1;
     entry->sector = sector;
     entry->count = count;
+    entry->next = NULL;
     memcpy(entry->data, buffer, bytes);
-    entry->next = journal->entries;
-    journal->entries = entry;
+
+    // Append in FIFO order so replay applies newer writes after older writes.
+    FsJournalEntry** tail = &journal->entries;
+    while (*tail) tail = &(*tail)->next;
+    *tail = entry;
     journal->entry_count++;
     journal->payload_sectors += count;
     return (int)count;

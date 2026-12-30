@@ -54,6 +54,7 @@ typedef struct {
                         uint8_t* out);
     int (*write_sectors)(void* ctx, uint64_t start_sector,
                          uint32_t sector_count, const uint8_t* in);
+    int (*discard)(void* ctx, uint64_t start_sector, uint64_t sector_count);
 } NevaBlockHwOps;
 
 typedef struct {
@@ -65,6 +66,7 @@ typedef struct {
                                   uint64_t object_id, uint32_t methods);
     int (*process_alive)(void* ctx, uint32_t system_handle, uint32_t pid);
     void (*memory_barrier)(void* ctx);
+    int (*shm_validate)(void* ctx, uint32_t handle, size_t required_bytes);
     void* ctx;
 } NevaBlockPortRuntime;
 
@@ -76,6 +78,8 @@ typedef struct {
     uint32_t volume_generation;
     uint32_t flags;
     uint32_t queue_depth;
+    uint32_t request_consumer;
+    uint32_t completion_producer;
     uint32_t maximum_request_sectors;
     uint32_t data_bytes;
     uint64_t object_id;

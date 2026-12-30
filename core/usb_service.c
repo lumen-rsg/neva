@@ -121,7 +121,7 @@ static uint64_t lease_rpc_query(const UsbLease* lease,
 static uint64_t lease_rpc_retire(const UsbLease* lease,
                                    const NevaMessage* message) {
     if (message->arg0 || message->arg1 || message->arg2) {
-        return NEVA_STATUS_NOT_SUPPORTED;
+        return NEVA_STATUS_INVALID_ARGUMENT;
     }
     uint64_t flags = spinlock_acquire_irqsave(&g_usb.lock);
     if (lease->generation != g_usb.generation) {

@@ -455,6 +455,7 @@ static uint32_t nevfs_get_block(NevfsVolume* vol, const NevfsInode* ino,
 
     uint32_t dind_index = (logical - 12 - ptrs) / ptrs;
     uint32_t ind_index = (logical - 12 - ptrs) % ptrs;
+    if (dind_index >= ptrs) return 0;
 
     uint32_t* dind_buf = (uint32_t*)kmalloc(NEVFS_BLOCK_SIZE);
     if (!dind_buf) return 0;
@@ -523,6 +524,7 @@ static uint32_t nevfs_alloc_file_block(NevfsVolume* vol, NevfsInode* ino,
     // Double indirect
     uint32_t dind_index = (logical - 12 - ptrs) / ptrs;
     uint32_t ind_index = (logical - 12 - ptrs) % ptrs;
+    if (dind_index >= ptrs) return 0;
 
     if (!ino->i_block[NEVFS_DIND_BLOCK]) {
         uint32_t dind = nevfs_alloc_block(vol);
@@ -1506,7 +1508,14 @@ static uint64_t nevfs_volume_rpc_unlocked(NevaObject* obj, const NevaMessage* ms
         uint32_t existing_ino;
         NevfsInode existing_inode;
         if (nevfs_dir_lookup(vol, &dir_inode, name, &existing_ino, &existing_inode, NULL) == 0) {
-            // Already exists — open it
+            if ((existing_inode.i_mode & NEVFS_S_IFMT) != NEVFS_S_IFREG)
+                return (uint64_t)-1;
+            if (existing_inode.i_flags & NEVFS_FL_IMMUTABLE)
+                return (uint64_t)-1;
+            if (nevfs_check_access(&existing_inode, uid, gid, grps, ngrps,
+                                   NEVFS_ACCESS_WRITE) < 0)
+                return (uint64_t)-1;
+            // Already exists — open it writable
             return nevfs_open_file(vol, existing_ino, &existing_inode, 1);
         }
 
@@ -2008,12 +2017,15 @@ static int nevfs_validate_volume(NevfsVolume* vol) {
                 && type != NEVFS_S_IFLNK) {
                 goto invalid;
             }
-            for (uint32_t pointer = 0; pointer < NEVFS_N_BLOCKS; pointer++) {
-                uint32_t block = inode.i_block[pointer];
-                if (block != 0
-                    && (block < vol->first_data_block
-                        || block >= vol->blocks_count)) {
-                    goto invalid;
+            if (!(type == NEVFS_S_IFLNK && inode.i_blocks == 0
+                  && inode.i_size <= sizeof(inode.i_block))) {
+                for (uint32_t pointer = 0; pointer < NEVFS_N_BLOCKS; pointer++) {
+                    uint32_t block = inode.i_block[pointer];
+                    if (block != 0
+                        && (block < vol->first_data_block
+                            || block >= vol->blocks_count)) {
+                        goto invalid;
+                    }
                 }
             }
         }
