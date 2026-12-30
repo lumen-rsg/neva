@@ -69,7 +69,8 @@ static uint64_t shm_rpc(NevaObject* self, const NevaMessage* msg) {
     if (msg->arg1 != sizeof(NevaShmInfoV1)) {
         return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
     }
-    uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE;
+    // Fail closed to READ-only unless the caller proves exact handle rights via arg2.
+    uint32_t rights = HANDLE_RIGHT_READ;
     if (msg->arg2 != 0) {
         if (msg->arg2 > UINT32_MAX) {
             return (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;

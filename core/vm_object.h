@@ -51,6 +51,7 @@ typedef struct VmObject {
     uint32_t flags;
     uint32_t seals;
     uint8_t revoked;
+    uint8_t sealing_write;
     uintptr_t device_physical_base;
     NevaObject* device_owner;
     uint32_t device_mmio_flags;

@@ -797,6 +797,9 @@ NevaStatus vm_object_add_seals(VmObject* object, uint32_t seals,
     }
 #ifndef NEVA_HOST_TEST
     if (status == NEVA_STATUS_OK && (seals & VM_OBJECT_SEAL_WRITE) != 0) {
+        // Publish sealing_write before scanning address spaces so concurrent
+        // mprotect() write upgrades fail closed with BUSY under as->vm.lock.
+        __atomic_store_n(&object->sealing_write, 1U, __ATOMIC_RELEASE);
         for (uint32_t i = 0; i < space_count && status == NEVA_STATUS_OK; i++) {
             AddressSpace* as = spaces[i].address_space;
             uint64_t vm_irq = vm_address_lock(&as->vm);
@@ -815,9 +818,10 @@ NevaStatus vm_object_add_seals(VmObject* object, uint32_t seals,
 #endif
     uint32_t result_seals = object->seals;
     if (status == NEVA_STATUS_OK) {
-        object->seals |= seals;
-        result_seals = object->seals;
+        result_seals = object->seals | seals;
+        __atomic_store_n(&object->seals, result_seals, __ATOMIC_RELEASE);
     }
+    __atomic_store_n(&object->sealing_write, 0U, __ATOMIC_RELEASE);
     spinlock_release(&object->lock);
     spinlock_irq_restore(irq_state);
 
@@ -849,7 +853,7 @@ NevaStatus vm_object_revoke(VmObject* object) {
 #endif
 
     uint64_t irq_state = spinlock_acquire_irqsave(&object->lock);
-    object->revoked = 1;
+    __atomic_store_n(&object->revoked, 1U, __ATOMIC_RELEASE);
     if (object->generation < UINT64_MAX) {
         object->generation++;
     }

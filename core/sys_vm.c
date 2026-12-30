@@ -81,11 +81,6 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
             && (map_flags & VM_MAP_SHARED) != 0) {
             maximum_protection = (VmProt)(maximum_protection & ~VM_PROT_WRITE);
         }
-        if ((maximum_protection & VM_PROT_WRITE) != 0
-            && (rights & HANDLE_RIGHT_WRITE) == 0
-            && (map_flags & VM_MAP_PRIVATE) == 0) {
-            maximum_protection = (VmProt)(maximum_protection & ~VM_PROT_WRITE);
-        }
         if ((maximum_protection & VM_PROT_EXEC) != 0
             && (rights & HANDLE_RIGHT_EXECUTE_MAP) == 0) {
             maximum_protection = (VmProt)(maximum_protection & ~VM_PROT_EXEC);
@@ -124,11 +119,16 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
         status = NEVA_STATUS_STALE;
         goto out;
     }
-    if (object && (object->seals & VM_OBJECT_SEAL_WRITE) != 0
-        && (map_flags & VM_MAP_SHARED) != 0
+    if (object && (map_flags & VM_MAP_SHARED) != 0
         && (prot & VM_PROT_WRITE) != 0) {
-        status = NEVA_STATUS_ACCESS_DENIED;
-        goto out;
+        if ((object->seals & VM_OBJECT_SEAL_WRITE) != 0) {
+            status = NEVA_STATUS_ACCESS_DENIED;
+            goto out;
+        }
+        if (object->sealing_write) {
+            status = NEVA_STATUS_BUSY;
+            goto out;
+        }
     }
     uint32_t area_attributes = (!backing && (map_flags & VM_MAP_PRIVATE) != 0
                                 && prot == VM_PROT_NONE)
@@ -285,11 +285,17 @@ NevaStatus sys_vm_mprotect(NevaThread* current, uintptr_t address,
                     goto cancel_protection;
                 }
                 if ((area->map_flags & VM_MAP_SHARED) != 0
-                    && (prot & VM_PROT_WRITE) != 0
-                    && (__atomic_load_n(&obj->seals, __ATOMIC_ACQUIRE)
-                        & VM_OBJECT_SEAL_WRITE) != 0) {
-                    status = NEVA_STATUS_ACCESS_DENIED;
-                    goto cancel_protection;
+                    && (prot & VM_PROT_WRITE) != 0) {
+                    if ((__atomic_load_n(&obj->seals, __ATOMIC_ACQUIRE)
+                         & VM_OBJECT_SEAL_WRITE) != 0) {
+                        status = NEVA_STATUS_ACCESS_DENIED;
+                        goto cancel_protection;
+                    }
+                    if (__atomic_load_n(&obj->sealing_write, __ATOMIC_ACQUIRE)
+                        != 0) {
+                        status = NEVA_STATUS_BUSY;
+                        goto cancel_protection;
+                    }
                 }
             }
         }
@@ -577,13 +583,11 @@ int64_t sys_vm_mremap(NevaThread* current, uintptr_t old_address,
 
     uintptr_t new_start = 0;
     VmAreaRemoval fixed_target_removal = { 0 };
-    int has_fixed_target = 0;
     if ((flags & NEVA_MREMAP_FIXED) != 0) {
         status = vm_area_remove_prepare(
             &as->vm.areas, new_address, new_address + rounded_new_len,
             &fixed_target_removal);
         if (status != NEVA_STATUS_OK) goto out_object;
-        has_fixed_target = 1;
         unmap_vm_range_locked(as, new_address, new_address + rounded_new_len);
         vm_area_remove_commit(&fixed_target_removal);
         mmu_prune_empty_user_tables(
@@ -599,7 +603,6 @@ int64_t sys_vm_mremap(NevaThread* current, uintptr_t old_address,
             &as->vm.areas, 0, rounded_new_len, 0, &new_start);
         if (status != NEVA_STATUS_OK) goto out_object;
     }
-    (void)has_fixed_target;
 
     VmAreaSpec moved = {
         .start = new_start,
