@@ -26,12 +26,14 @@ static int gpu_process_alive(const VirtioGpuDevice* dev, uint32_t pid) {
     return 0;
 }
 
-// Wave 2 hook for synchronous kernel VM_OBJECT_RPC_REVOKE. Until the kernel
-// supports VMO revocation, returns 0 so hostmem BAR pages are quarantined
-// rather than recycled while a client may still retain live R/W PTEs.
+// Synchronously revoke the hostmem aperture VMO via VM_OBJECT_RPC_REVOKE so
+// all client PTEs are zapped and TLBI'd before recycling BAR pages (NI-SEC-P02).
+// Falls back to quarantine if revocation returns an error.
 static int vgpu_try_revoke_hostmem_vmo(uint32_t vmo_handle) {
-    (void)vmo_handle;
-    return 0;
+    if (!vmo_handle) return 0;
+    int64_t rc = (int64_t)sys_rpc(
+        vmo_handle, VM_OBJECT_RPC_REVOKE, 0, 0);
+    return (NevaStatus)rc == NEVA_STATUS_OK ? 1 : 0;
 }
 
 static void hostmem_quarantine_pages(VirtioGpuDevice* dev, uint32_t owner_pid,
@@ -1243,9 +1245,6 @@ static NevaStatus handle_submit_3d(VirtioGpuDevice* dev,
         return NEVA_STATUS_NO_MEMORY;
     }
 
-    memcpy(dev->submit_dma.cpu, ctx->cmd_cpu + req->cmd_offset, req->cmd_bytes);
-    vgpu_sync_dma_chunk(&dev->submit_dma, 0U, req->cmd_bytes, 0);
-
     uint64_t fence_id = ++dev->next_fence_id;
     uint32_t wire_flags = VIRTIO_GPU_FLAG_FENCE;
     uint8_t ring_idx = 0U;
@@ -1264,6 +1263,32 @@ static NevaStatus handle_submit_3d(VirtioGpuDevice* dev,
         },
         .size = req->cmd_bytes,
     };
+
+    // Pipeline commands up to 128 KiB asynchronously across 4 DMA slices so
+    // submit returns immediately and handle_wait() awaits actual host fences.
+    if (req->cmd_bytes <= VGPU_3D_ASYNC_SLICE_BYTES) {
+        int slot = vgpu_alloc_async_slot(dev);
+        if (slot < 0) return NEVA_STATUS_IO;
+        uint32_t slice_off = (uint32_t)slot * VGPU_3D_ASYNC_SLICE_BYTES;
+        memcpy(dev->submit_dma.cpu + slice_off,
+               ctx->cmd_cpu + req->cmd_offset, req->cmd_bytes);
+        vgpu_sync_dma_chunk(&dev->submit_dma, slice_off, req->cmd_bytes, 0);
+        if (vgpu_submit_ctrl_cmd_async(
+                dev, (uint32_t)slot, &wire, sizeof(wire),
+                dev->submit_dma.device_address + slice_off, req->cmd_bytes,
+                req->ctx_id, call->caller_pid, fence_id) < 0) {
+            return NEVA_STATUS_IO;
+        }
+        ctx->last_fence_id = fence_id;
+        req->fence_id = fence_id;
+        return NEVA_STATUS_OK;
+    }
+
+    if (dev->async_inflight > 0U && vgpu_wait_fence(dev, UINT64_MAX) < 0) {
+        return NEVA_STATUS_IO;
+    }
+    memcpy(dev->submit_dma.cpu, ctx->cmd_cpu + req->cmd_offset, req->cmd_bytes);
+    vgpu_sync_dma_chunk(&dev->submit_dma, 0U, req->cmd_bytes, 0);
     VirtioGpuCtrlHeader resp = {0};
     if (vgpu_send_ctrl_cmd_ext(dev, &wire, sizeof(wire),
                                dev->submit_dma.device_address, req->cmd_bytes,
@@ -1272,6 +1297,7 @@ static NevaStatus handle_submit_3d(VirtioGpuDevice* dev,
         return NEVA_STATUS_IO;
     }
     dev->completed_fence_id = fence_id;
+    ctx->last_fence_id = fence_id;
     req->fence_id = fence_id;
     return NEVA_STATUS_OK;
 }
@@ -1288,9 +1314,9 @@ static NevaStatus handle_wait(VirtioGpuDevice* dev,
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     NevaStatus ctx_status = NEVA_STATUS_OK;
-    if (!find_ctx_owned(dev, req->ctx_id, call->caller_pid, &ctx_status)) {
-        return ctx_status;
-    }
+    Gpu3DContext* ctx = find_ctx_owned(dev, req->ctx_id, call->caller_pid,
+                                       &ctx_status);
+    if (!ctx) return ctx_status;
     if (req->res_id != 0U) {
         NevaStatus res_status = NEVA_STATUS_OK;
         if (!find_res_owned(dev, req->ctx_id, req->res_id,
@@ -1298,8 +1324,26 @@ static NevaStatus handle_wait(VirtioGpuDevice* dev,
             return res_status;
         }
     }
-    // Every fenced command is awaited synchronously until host completion.
-    return NEVA_STATUS_OK;
+    vgpu_poll_ctrl_completions(dev);
+    uint64_t target_fence = req->fence_id != 0ULL
+        ? req->fence_id : ctx->last_fence_id;
+    if (target_fence == 0ULL || dev->async_inflight == 0ULL) {
+        return NEVA_STATUS_OK;
+    }
+    int pending = 0;
+    for (uint32_t s = 0U; s < VGPU_CTRL_ASYNC_SLOTS; s++) {
+        if (dev->async_fences[s].active
+            && dev->async_fences[s].fence_id <= target_fence) {
+            pending = 1;
+            break;
+        }
+    }
+    if (!pending) return NEVA_STATUS_OK;
+    if ((req->flags & NEVA_GPU_WAIT_FLAG_NONBLOCK) != 0U) {
+        return NEVA_STATUS_WOULD_BLOCK;
+    }
+    return vgpu_wait_fence(dev, target_fence) == 0
+        ? NEVA_STATUS_OK : NEVA_STATUS_IO;
 }
 
 NevaStatus vgpu_3d_serve_call(VirtioGpuDevice* dev,

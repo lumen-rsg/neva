@@ -123,8 +123,9 @@ Item C C8 adds no line discipline or foreground-job policy to EL1. The kernel
 only exposes typed terminal remotes, PL011 receive Events, binding-retirement
 completion, and ProcessGroup validation/signalling. `ttyd` owns canonical/raw
 processing and bounded PTYs; `sessiond` and the shell own foreground policy.
-The expanded supervised graph is bounded at 48 threads and 128 process-local
-handle slots. These are compile-time limits, not dynamically growing tables.
+The expanded supervised graph is bounded at 1024 threads, 16 KiB kernel stacks,
+and 512 process-local handle slots. These are compile-time limits, not dynamically
+growing tables.
 
 User address spaces retain unique ASIDs for their entire lifetime. The bounded
 255-tag pool fails allocation when exhausted; it does not reuse a live owner's

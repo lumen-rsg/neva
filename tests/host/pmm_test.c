@@ -398,6 +398,27 @@ int main(void) {
     for (size_t i = 0; i < count; i++) pmm_free_page(held[i]);
     if (pmm_free_count() != expected || pmm_check_invariants() < 0 || pmm_alloc_pages(8))
         return fail("packed bank coalescing");
+
+    // Verify per-CPU order-0 page magazine (PCP) under SMP mode: refill, fast
+    // pop/push, overflow batch drain, commit-pool drain, and full coalescing.
+    BootMemoryMap pcp_map = {.banks = {{base, sizeof(g_arena)}}, .bank_count = 1};
+    size_t pcp_meta = pmm_metadata_size(&pcp_map);
+    if (pmm_init_map(&pcp_map, base, pcp_meta) < 0) return fail("pcp init");
+    size_t pcp_initial = pmm_free_count();
+    if (pmm_commit_pool_init(16) < 0) return fail("pcp commit pool init");
+    pmm_enable_smp();
+    uintptr_t pcp_pages[96];
+    for (size_t i = 0; i < 96; i++) {
+        pcp_pages[i] = pmm_alloc_user_page();
+        if (!pcp_pages[i]) return fail("pcp alloc");
+    }
+    if (pmm_free_count() != pcp_initial - 96) return fail("pcp free count after alloc");
+    for (size_t i = 0; i < 96; i++) pmm_free_page(pcp_pages[i]);
+    if (pmm_free_count() != pcp_initial) return fail("pcp free count after free");
+    if (pmm_commit_reserve(pcp_initial - 16) < 0) return fail("pcp drain on commit reserve");
+    pmm_commit_release(pcp_initial - 16);
+    if (pmm_check_invariants() < 0) return fail("pcp invariants");
+
     BootMemoryMap map = {.banks = {{base, sizeof(g_arena)}}, .bank_count = 1};
     size_t bytes = pmm_metadata_size(&map);
     if (pmm_init_map(&map, base, bytes - 1) == 0 || pmm_alloc_page()) return fail("short metadata");

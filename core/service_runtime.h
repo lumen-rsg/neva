@@ -76,6 +76,7 @@ NevaStatus service_port_cancel_pager_fault(NevaObject* object,
 int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
                          int paired_transfer);
 int service_syscall_recv(TrapFrame* frame, NevaThread* server);
+void service_syscall_recv_resume(TrapFrame* frame, NevaThread* server);
 int service_syscall_reply(TrapFrame* frame, NevaThread* server);
 int service_syscall_wait(TrapFrame* frame, NevaThread* caller);
 int service_wait_timed_out(NevaThread* caller, BlockReason reason);

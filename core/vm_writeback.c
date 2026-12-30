@@ -17,11 +17,6 @@ extern void* kmalloc(size_t size);
 extern void kfree(void* pointer);
 
 typedef struct {
-    NevaThread* thread;
-    AddressSpace* address_space;
-} WritebackSpace;
-
-typedef struct {
     PagerObject* pager;
     uint64_t object_id;
     uint64_t page_index;
@@ -172,54 +167,6 @@ static NevaEvent* writeback_batch_seal(WritebackBatch* batch) {
     return completion;
 }
 
-static void writeback_spaces_release(WritebackSpace* spaces,
-                                     uint32_t count) {
-    while (count > 0) {
-        WritebackSpace* space = &spaces[--count];
-        vm_address_unpin(&space->address_space->vm);
-        scheduler_thread_release(space->thread);
-    }
-}
-
-static NevaStatus writeback_spaces_collect(WritebackSpace* spaces,
-                                           uint32_t* count_out) {
-    if (!spaces || !count_out || *count_out != 0) {
-        return NEVA_STATUS_INVALID_ARGUMENT;
-    }
-    uint32_t count = 0;
-    for (int index = 0; index < NEVA_MAX_THREADS; index++) {
-        NevaThread* thread = scheduler_get_thread(index);
-        if (!thread) continue;
-        AddressSpace* address_space = thread->address_space;
-        if (!address_space) {
-            scheduler_thread_release(thread);
-            continue;
-        }
-        int duplicate = 0;
-        for (uint32_t existing = 0; existing < count; existing++) {
-            if (spaces[existing].address_space == address_space) {
-                duplicate = 1;
-                break;
-            }
-        }
-        if (duplicate) {
-            scheduler_thread_release(thread);
-            continue;
-        }
-        if (vm_address_pin(&address_space->vm) != NEVA_STATUS_OK) {
-            scheduler_thread_release(thread);
-            writeback_spaces_release(spaces, count);
-            return NEVA_STATUS_BUSY;
-        }
-        spaces[count++] = (WritebackSpace){
-            .thread = thread,
-            .address_space = address_space,
-        };
-    }
-    *count_out = count;
-    return NEVA_STATUS_OK;
-}
-
 static VmObjectResidentPage* resident_find(
         VmObject* object, uint64_t object_generation,
         uint64_t page_index, uintptr_t physical_address) {
@@ -307,13 +254,9 @@ static NevaStatus writeback_invalidate_clean_range(
         return NEVA_STATUS_BUSY;
     }
 
-    WritebackSpace* spaces = (WritebackSpace*)kmalloc(
-        sizeof(WritebackSpace) * NEVA_MAX_THREADS);
-    if (!spaces) return NEVA_STATUS_BUSY;
-    uint32_t space_count = 0;
-    NevaStatus status = writeback_spaces_collect(spaces, &space_count);
+    VmObjectSpaceSet space_set = { 0 };
+    NevaStatus status = vm_object_space_set_collect(object, &space_set);
     if (status != NEVA_STATUS_OK) {
-        kfree(spaces);
         return NEVA_STATUS_BUSY;
     }
 
@@ -323,7 +266,9 @@ static NevaStatus writeback_invalidate_clean_range(
     uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
     uint64_t pager_irq_state = spinlock_acquire_irqsave(
         &object->pager->lock);
-    if (expected_generation == 0
+    if (__atomic_load_n(&object->rmap_generation, __ATOMIC_ACQUIRE)
+            != space_set.rmap_generation
+        || expected_generation == 0
         || object->generation != expected_generation
         || object->pager_generation != object->pager->generation
         || end_page > object->size_bytes / USER_PAGE_SIZE) {
@@ -353,11 +298,16 @@ static NevaStatus writeback_invalidate_clean_range(
     }
     if (status == NEVA_STATUS_OK) {
         writeback_invalidate_counts_reset(object);
-        for (uint32_t index = 0; index < space_count; index++) {
+        for (uint32_t index = 0; index < space_set.count; index++) {
             status = writeback_space_invalidate(
-                spaces[index].address_space, object, first_page, end_page,
+                space_set.spaces[index], object, first_page, end_page,
                 expected_generation, 0);
             if (status != NEVA_STATUS_OK) break;
+        }
+        if (status == NEVA_STATUS_OK
+            && __atomic_load_n(&object->rmap_generation, __ATOMIC_ACQUIRE)
+                   != space_set.rmap_generation) {
+            status = NEVA_STATUS_BUSY;
         }
     }
     if (status == NEVA_STATUS_OK) {
@@ -387,9 +337,9 @@ static NevaStatus writeback_invalidate_clean_range(
         status = NEVA_STATUS_BUSY;
     }
     if (status == NEVA_STATUS_OK) {
-        for (uint32_t index = 0; index < space_count; index++) {
+        for (uint32_t index = 0; index < space_set.count; index++) {
             status = writeback_space_invalidate(
-                spaces[index].address_space, object, first_page, end_page,
+                space_set.spaces[index], object, first_page, end_page,
                 expected_generation, 1);
             if (status != NEVA_STATUS_OK) break;
         }
@@ -426,8 +376,7 @@ static NevaStatus writeback_invalidate_clean_range(
         kfree(evicted);
         evicted = next;
     }
-    writeback_spaces_release(spaces, space_count);
-    kfree(spaces);
+    vm_object_space_set_release(&space_set);
     return status;
 }
 
@@ -745,16 +694,9 @@ retry_snapshot:
     spinlock_irq_restore(object_irq_state);
     if (status != NEVA_STATUS_OK || dirty_generation == 0) goto out;
 
-    WritebackSpace* spaces = (WritebackSpace*)kmalloc(
-        sizeof(WritebackSpace) * NEVA_MAX_THREADS);
-    if (!spaces) {
-        status = NEVA_STATUS_NO_MEMORY;
-        goto out;
-    }
-    uint32_t space_count = 0;
-    status = writeback_spaces_collect(spaces, &space_count);
+    VmObjectSpaceSet space_set = { 0 };
+    status = vm_object_space_set_collect(object, &space_set);
     if (status != NEVA_STATUS_OK) {
-        kfree(spaces);
         goto out;
     }
 
@@ -794,7 +736,9 @@ retry_snapshot:
     uint64_t pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
     resident = resident_find(
         object, object_generation, page_index, physical_address);
-    if (!resident || resident->dirty_generation != dirty_generation
+    if (__atomic_load_n(&object->rmap_generation, __ATOMIC_ACQUIRE)
+            != space_set.rmap_generation
+        || !resident || resident->dirty_generation != dirty_generation
         || resident->pending_dirty_generation != 0
         || resident->writeback_generation != 0
         || writeback_find_locked(
@@ -804,15 +748,20 @@ retry_snapshot:
         status = NEVA_STATUS_LIMIT_REACHED;
     }
     for (uint32_t index = 0;
-         status == NEVA_STATUS_OK && index < space_count; index++) {
+         status == NEVA_STATUS_OK && index < space_set.count; index++) {
         status = writeback_space_protect(
-            spaces[index].address_space, object, page_index,
+            space_set.spaces[index], object, page_index,
             physical_address, 0);
     }
+    if (status == NEVA_STATUS_OK
+        && __atomic_load_n(&object->rmap_generation, __ATOMIC_ACQUIRE)
+               != space_set.rmap_generation) {
+        status = NEVA_STATUS_STALE;
+    }
     for (uint32_t index = 0;
-         status == NEVA_STATUS_OK && index < space_count; index++) {
+         status == NEVA_STATUS_OK && index < space_set.count; index++) {
         status = writeback_space_protect(
-            spaces[index].address_space, object, page_index,
+            space_set.spaces[index], object, page_index,
             physical_address, 1);
     }
     if (status == NEVA_STATUS_OK) {
@@ -831,8 +780,7 @@ retry_snapshot:
         writeback_record_release(record);
         kfree(delivery);
         if (join_existing && status == NEVA_STATUS_STALE) {
-            writeback_spaces_release(spaces, space_count);
-            kfree(spaces);
+            vm_object_space_set_release(&space_set);
             goto retry_snapshot;
         }
         goto release_spaces;
@@ -876,8 +824,7 @@ retry_snapshot:
     }
 
 release_spaces:
-    writeback_spaces_release(spaces, space_count);
-    kfree(spaces);
+    vm_object_space_set_release(&space_set);
 out:
     vm_area_backing_release(backing);
     vm_area_backing_reap_deferred();
@@ -1044,23 +991,21 @@ static NevaStatus vm_writeback_start_batch(
         page->record->state = PAGER_WRITEBACK_ACTIVE;
     }
 
-    WritebackSpace* spaces = (WritebackSpace*)kmalloc(
-        sizeof(WritebackSpace) * NEVA_MAX_THREADS);
-    if (!spaces) {
-        status = NEVA_STATUS_NO_MEMORY;
-        goto release_batch;
-    }
-    uint32_t space_count = 0;
-    status = writeback_spaces_collect(spaces, &space_count);
+    VmObjectSpaceSet space_set = { 0 };
+    status = vm_object_space_set_collect(object, &space_set);
     if (status != NEVA_STATUS_OK) {
-        kfree(spaces);
         goto release_batch;
     }
 
     object_irq_state = spinlock_acquire_irqsave(&object->lock);
     pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
     uint32_t new_pages = 0;
-    for (uint32_t index = 0; index < page_count; index++) {
+    if (__atomic_load_n(&object->rmap_generation, __ATOMIC_ACQUIRE)
+        != space_set.rmap_generation) {
+        status = NEVA_STATUS_STALE;
+    }
+    for (uint32_t index = 0;
+         status == NEVA_STATUS_OK && index < page_count; index++) {
         WritebackBatchPage* page = &pages[index];
         VmObjectResidentPage* resident = resident_find(
             object, object->generation, page->page_index, 0);
@@ -1105,20 +1050,25 @@ static NevaStatus vm_writeback_start_batch(
         WritebackBatchPage* page = &pages[index];
         if (page->state != WRITEBACK_BATCH_NEW) continue;
         for (uint32_t space = 0;
-             status == NEVA_STATUS_OK && space < space_count; space++) {
+             status == NEVA_STATUS_OK && space < space_set.count; space++) {
             status = writeback_space_protect(
-                spaces[space].address_space, object, page->page_index,
+                space_set.spaces[space], object, page->page_index,
                 page->physical_address, 0);
         }
+    }
+    if (status == NEVA_STATUS_OK
+        && __atomic_load_n(&object->rmap_generation, __ATOMIC_ACQUIRE)
+               != space_set.rmap_generation) {
+        status = NEVA_STATUS_STALE;
     }
     for (uint32_t index = 0;
          status == NEVA_STATUS_OK && index < page_count; index++) {
         WritebackBatchPage* page = &pages[index];
         if (page->state != WRITEBACK_BATCH_NEW) continue;
         for (uint32_t space = 0;
-             status == NEVA_STATUS_OK && space < space_count; space++) {
+             status == NEVA_STATUS_OK && space < space_set.count; space++) {
             status = writeback_space_protect(
-                spaces[space].address_space, object, page->page_index,
+                space_set.spaces[space], object, page->page_index,
                 page->physical_address, 1);
         }
     }
@@ -1150,8 +1100,7 @@ static NevaStatus vm_writeback_start_batch(
     spinlock_release(&object->lock);
     spinlock_irq_restore(object_irq_state);
     if (status != NEVA_STATUS_OK) {
-        writeback_spaces_release(spaces, space_count);
-        kfree(spaces);
+        vm_object_space_set_release(&space_set);
         goto release_batch;
     }
 
@@ -1195,8 +1144,7 @@ static NevaStatus vm_writeback_start_batch(
         page->record = NULL;
         page->delivery = NULL;
     }
-    writeback_spaces_release(spaces, space_count);
-    kfree(spaces);
+    vm_object_space_set_release(&space_set);
     *completion_out = writeback_batch_seal(batch);
     status = NEVA_STATUS_OK;
     goto out;

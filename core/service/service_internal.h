@@ -87,6 +87,9 @@ typedef struct {
 
 _Static_assert(offsetof(ServiceCall, queue_sequence) == 0,
                "service queue selector requires a leading sequence");
+_Static_assert(NEVA_THREAD_ASYNC_SERVICE_SLOTS
+                   == NEVA_SERVICE_CALLS_PER_PROCESS_MAX,
+               "thread async service slot count must match ABI max");
 
 struct NevaServicePort {
     NevaObject base;
@@ -368,6 +371,7 @@ void service_notify_kernel_completion(const ServiceCall* call,
                                       NevaStatus status, NevaThread* server);
 int service_pager_fault_record_valid(const NevaPagerFaultV1* fault);
 void service_cancel_calls(uint32_t process_id);
+void service_release_thread_async_slots(NevaThread* thread);
 void service_wake_sync_caller(uint32_t pid, NevaStatus status,
                               neva_handle_t reply_handle);
 int service_wake_sync_caller_thread(NevaThread* caller, uint64_t result,

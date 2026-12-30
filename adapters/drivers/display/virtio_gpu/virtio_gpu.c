@@ -338,11 +338,157 @@ static int wait_for_queue_used(VirtioGpuDevice* dev,
     return -1;
 }
 
+void vgpu_poll_ctrl_completions(VirtioGpuDevice* dev) {
+    if (!dev || !dev->ctrl_dma.cpu || dev->async_inflight == 0U) return;
+    VringUsed* used = (VringUsed*)(dev->ctrl_dma.cpu + VGPU_CTRL_USED_OFFSET);
+    vgpu_sync_dma_chunk(&dev->ctrl_dma, VGPU_CTRL_USED_OFFSET,
+                        sizeof(VringUsed), 1);
+    neva_memory_barrier();
+    while (dev->ctrl_used != used->index) {
+        VringUsedElement elem = used->ring[dev->ctrl_used % VGPU_QUEUE_SIZE];
+        dev->ctrl_used++;
+        for (uint32_t s = 0U; s < VGPU_CTRL_ASYNC_SLOTS; s++) {
+            GpuAsyncFenceSlot* slot = &dev->async_fences[s];
+            if (slot->active && slot->desc_head == (uint16_t)elem.id) {
+                if (slot->fence_id > dev->completed_fence_id) {
+                    dev->completed_fence_id = slot->fence_id;
+                }
+                memset(slot, 0, sizeof(*slot));
+                if (dev->async_inflight > 0U) dev->async_inflight--;
+                break;
+            }
+        }
+    }
+}
+
+static int vgpu_fence_is_pending(const VirtioGpuDevice* dev,
+                                 uint64_t target_fence) {
+    if (!dev || dev->async_inflight == 0U) return 0;
+    for (uint32_t s = 0U; s < VGPU_CTRL_ASYNC_SLOTS; s++) {
+        if (!dev->async_fences[s].active) continue;
+        if (target_fence == UINT64_MAX
+            || dev->async_fences[s].fence_id <= target_fence) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int vgpu_wait_fence(VirtioGpuDevice* dev, uint64_t target_fence) {
+    if (!dev) return -1;
+    vgpu_poll_ctrl_completions(dev);
+    while (vgpu_fence_is_pending(dev, target_fence)) {
+        if (wait_for_queue_used(dev, &dev->ctrl_dma, VGPU_CTRL_USED_OFFSET,
+                                &dev->ctrl_used, 1U) < 0) {
+            return -1;
+        }
+        vgpu_poll_ctrl_completions(dev);
+    }
+    return 0;
+}
+
+int vgpu_alloc_async_slot(VirtioGpuDevice* dev) {
+    if (!dev) return -1;
+    vgpu_poll_ctrl_completions(dev);
+    for (uint32_t s = 0U; s < VGPU_CTRL_ASYNC_SLOTS; s++) {
+        if (!dev->async_fences[s].active) return (int)s;
+    }
+    // All async slots busy: wait for the oldest in-flight fence to complete.
+    uint64_t oldest = UINT64_MAX;
+    for (uint32_t s = 0U; s < VGPU_CTRL_ASYNC_SLOTS; s++) {
+        if (dev->async_fences[s].active
+            && dev->async_fences[s].fence_id < oldest) {
+            oldest = dev->async_fences[s].fence_id;
+        }
+    }
+    if (oldest == UINT64_MAX || vgpu_wait_fence(dev, oldest) < 0) return -1;
+    for (uint32_t s = 0U; s < VGPU_CTRL_ASYNC_SLOTS; s++) {
+        if (!dev->async_fences[s].active) return (int)s;
+    }
+    return -1;
+}
+
+int vgpu_submit_ctrl_cmd_async(VirtioGpuDevice* dev, uint32_t slot,
+                               const void* cmd, uint32_t cmd_len,
+                               uint64_t extra_iova, uint32_t extra_len,
+                               uint32_t ctx_id, uint32_t owner_pid,
+                               uint64_t fence_id) {
+    if (!dev || slot >= VGPU_CTRL_ASYNC_SLOTS || !cmd || cmd_len == 0U
+        || cmd_len > VGPU_CTRL_ASYNC_STRIDE || dev->async_fences[slot].active) {
+        return -1;
+    }
+    uint32_t cmd_off = VGPU_CTRL_ASYNC_CMD_BASE + slot * VGPU_CTRL_ASYNC_STRIDE;
+    uint32_t resp_off = VGPU_CTRL_ASYNC_RESP_BASE + slot * VGPU_CTRL_ASYNC_STRIDE;
+    uint16_t head = (uint16_t)(4U + slot * 3U);
+
+    memcpy(dev->ctrl_dma.cpu + cmd_off, cmd, cmd_len);
+    memset(dev->ctrl_dma.cpu + resp_off, 0, sizeof(VirtioGpuCtrlHeader));
+    sync_dma_chunk(&dev->ctrl_dma, cmd_off, cmd_len);
+
+    VringDescriptor* desc = (VringDescriptor*)(
+        dev->ctrl_dma.cpu + VGPU_CTRL_DESC_OFFSET);
+    VringAvailable* avail = (VringAvailable*)(
+        dev->ctrl_dma.cpu + VGPU_CTRL_AVAIL_OFFSET);
+
+    if (extra_len > 0U && extra_iova != 0ULL) {
+        desc[head] = (VringDescriptor){
+            .address = dev->ctrl_dma.device_address + cmd_off,
+            .length = cmd_len,
+            .flags = VRING_DESC_F_NEXT,
+            .next = (uint16_t)(head + 1U),
+        };
+        desc[head + 1U] = (VringDescriptor){
+            .address = extra_iova,
+            .length = extra_len,
+            .flags = VRING_DESC_F_NEXT,
+            .next = (uint16_t)(head + 2U),
+        };
+        desc[head + 2U] = (VringDescriptor){
+            .address = dev->ctrl_dma.device_address + resp_off,
+            .length = sizeof(VirtioGpuCtrlHeader),
+            .flags = VRING_DESC_F_WRITE,
+            .next = 0,
+        };
+    } else {
+        desc[head] = (VringDescriptor){
+            .address = dev->ctrl_dma.device_address + cmd_off,
+            .length = cmd_len,
+            .flags = VRING_DESC_F_NEXT,
+            .next = (uint16_t)(head + 1U),
+        };
+        desc[head + 1U] = (VringDescriptor){
+            .address = dev->ctrl_dma.device_address + resp_off,
+            .length = sizeof(VirtioGpuCtrlHeader),
+            .flags = VRING_DESC_F_WRITE,
+            .next = 0,
+        };
+    }
+    dev->async_fences[slot] = (GpuAsyncFenceSlot){
+        .active = 1U,
+        .desc_head = head,
+        .ctx_id = ctx_id,
+        .owner_pid = owner_pid,
+        .fence_id = fence_id,
+    };
+    dev->async_inflight++;
+
+    avail->ring[dev->ctrl_available % VGPU_QUEUE_SIZE] = head;
+    neva_memory_barrier();
+    dev->ctrl_available++;
+    avail->index = dev->ctrl_available;
+    neva_memory_barrier();
+    transport_notify_queue(dev, 0U);
+    return 0;
+}
+
 int vgpu_send_ctrl_cmd_ext(VirtioGpuDevice* dev, const void* cmd,
                            uint32_t cmd_len, uint64_t extra_iova,
                            uint32_t extra_len, void* resp, uint32_t resp_len) {
     if (!cmd || !resp || cmd_len == 0 || resp_len == 0
         || cmd_len > 4096U || resp_len > 4096U) {
+        return -1;
+    }
+    if (dev->async_inflight > 0U && vgpu_wait_fence(dev, UINT64_MAX) < 0) {
         return -1;
     }
     uint8_t* dma_cmd = dev->ctrl_dma.cpu + VGPU_CTRL_CMD_OFFSET;
@@ -424,6 +570,9 @@ static int send_ctrl_cmd_pair(VirtioGpuDevice* dev,
         || cmd0_len == 0 || resp0_len == 0 || cmd1_len == 0 || resp1_len == 0
         || cmd0_len > 2048U || resp0_len > 2048U
         || cmd1_len > 2048U || resp1_len > 2048U) {
+        return -1;
+    }
+    if (dev->async_inflight > 0U && vgpu_wait_fence(dev, UINT64_MAX) < 0) {
         return -1;
     }
     uint8_t* dma_cmd0 = dev->ctrl_dma.cpu + VGPU_CTRL_CMD_OFFSET;

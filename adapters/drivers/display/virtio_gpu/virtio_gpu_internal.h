@@ -6,6 +6,7 @@
 #include "display_service.h"
 #include "fbcon.h"
 #include "logical_device.h"
+#include "pager.h"
 #include "service.h"
 
 #include <stddef.h>
@@ -114,6 +115,11 @@ _Static_assert(offsetof(VirtioPciCommonCfg, queue_desc_lo) == 32U,
 #define VGPU_CTRL_CMD1_OFFSET    (VGPU_CTRL_CMD_OFFSET + 2048U)
 #define VGPU_CTRL_RESP_OFFSET    16384U
 #define VGPU_CTRL_RESP1_OFFSET   (VGPU_CTRL_RESP_OFFSET + 2048U)
+#define VGPU_CTRL_ASYNC_SLOTS    4U
+#define VGPU_CTRL_ASYNC_CMD_BASE 24576U
+#define VGPU_CTRL_ASYNC_RESP_BASE 28672U
+#define VGPU_CTRL_ASYNC_STRIDE   256U
+#define VGPU_3D_ASYNC_SLICE_BYTES (VGPU_3D_CMD_VMO_BYTES / VGPU_CTRL_ASYNC_SLOTS)
 
 #define VGPU_CURSOR_DMA_BYTES     65536U
 #define VGPU_CURSOR_DESC_OFFSET   0U
@@ -506,7 +512,16 @@ typedef struct {
     uint32_t ctx_id;
     uint32_t cmd_vmo;
     uint8_t* cmd_cpu;
+    uint64_t last_fence_id;
 } Gpu3DContext;
+
+typedef struct {
+    uint8_t active;
+    uint16_t desc_head;
+    uint32_t ctx_id;
+    uint32_t owner_pid;
+    uint64_t fence_id;
+} GpuAsyncFenceSlot;
 
 typedef struct {
     uint8_t slab_idx;
@@ -603,6 +618,8 @@ typedef struct {
     GpuDmaChunk submit_dma;
     uint64_t next_fence_id;
     uint64_t completed_fence_id;
+    uint32_t async_inflight;
+    GpuAsyncFenceSlot async_fences[VGPU_CTRL_ASYNC_SLOTS];
     uint32_t next_res_id;
     Gpu3DSlab slabs[VGPU_3D_MAX_SLABS];
     Gpu3DContext contexts[VGPU_3D_MAX_CONTEXTS];
@@ -628,6 +645,14 @@ void vgpu_sync_dma_chunk(GpuDmaChunk* chunk, uint32_t offset, uint32_t len,
 int vgpu_send_ctrl_cmd_ext(VirtioGpuDevice* dev, const void* cmd,
                            uint32_t cmd_len, uint64_t extra_iova,
                            uint32_t extra_len, void* resp, uint32_t resp_len);
+void vgpu_poll_ctrl_completions(VirtioGpuDevice* dev);
+int vgpu_wait_fence(VirtioGpuDevice* dev, uint64_t target_fence);
+int vgpu_alloc_async_slot(VirtioGpuDevice* dev);
+int vgpu_submit_ctrl_cmd_async(VirtioGpuDevice* dev, uint32_t slot,
+                               const void* cmd, uint32_t cmd_len,
+                               uint64_t extra_iova, uint32_t extra_len,
+                               uint32_t ctx_id, uint32_t owner_pid,
+                               uint64_t fence_id);
 
 void vgpu_3d_probe_capsets(VirtioGpuDevice* dev);
 NevaStatus vgpu_3d_serve_call(VirtioGpuDevice* dev,

@@ -219,7 +219,7 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame) {
         break;
 
     case SYS_SETGROUPS:
-        frame->x[0] = (uint64_t)-1;
+        trap_sys_setgroups(frame);
         break;
 
     case SYS_SHM_CREATE:

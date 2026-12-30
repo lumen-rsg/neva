@@ -1,4 +1,5 @@
 #include "cap_internal.h"
+#include "shm.h"
 
 HandleEntry* cap_entry_locked(NevaThread* t, neva_handle_t handle) {
     t = cap_owner(t);
@@ -132,6 +133,12 @@ NevaObject* process_handle_acquire_rpc(NevaThread* t, neva_handle_t handle,
     if (entry) {
         uint32_t required = HANDLE_RIGHT_RPC
             | cap_rpc_method_rights(entry->obj->type, method);
+        // Attenuated SHM handles transferred for I/O historically omit
+        // HANDLE_RIGHT_RPC (SHM was syscall-only prior to SHM_RPC_QUERY).
+        // Allow non-mutating SHM_RPC_QUERY on any readable SHM capability.
+        if (entry->obj->type == NEVA_OBJECT_SHM && method == SHM_RPC_QUERY) {
+            required = cap_rpc_method_rights(entry->obj->type, method);
+        }
         if ((entry->rights & required) == required) {
             obj = entry->obj;
             obj->ref_count++;

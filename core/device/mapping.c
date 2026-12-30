@@ -109,7 +109,11 @@ static int vmo_should_retire(const VmObject* vmo,
 
 static void revoke_aperture_vmo(VmObject* vmo) {
     if (!vmo) return;
+    // Synchronously zap all mapped PTEs + TLBI shootdown across address spaces
+    // (NI-SEC-P04 / SYS-05), and zero size_bytes as a fail-closed fallback.
+    (void)vm_object_revoke(vmo);
     uint64_t irq_state = spinlock_acquire_irqsave(&vmo->lock);
+    __atomic_store_n(&vmo->revoked, 1U, __ATOMIC_RELEASE);
     __atomic_store_n(&vmo->size_bytes, 0, __ATOMIC_RELEASE);
     spinlock_release(&vmo->lock);
     spinlock_irq_restore(irq_state);
@@ -178,7 +182,10 @@ void device_retire_mappings(NevaDeviceObject* device) {
                     thread, token, 0U, NEVA_OBJECT_VM_OBJECT, NULL);
                 if (!pinned) continue;
                 VmObject* vmo = (VmObject*)pinned;
-                if (vmo_should_retire(vmo, device)) {
+                if (vmo_should_retire(vmo, device)
+                    && (__atomic_load_n(&vmo->revoked, __ATOMIC_ACQUIRE) == 0U
+                        || __atomic_load_n(&vmo->size_bytes,
+                                           __ATOMIC_ACQUIRE) != 0ULL)) {
                     revoke_aperture_vmo(vmo);
                 }
                 object_release(pinned);
@@ -199,8 +206,9 @@ void device_retire_mappings(NevaDeviceObject* device) {
                     }
                     VmObject* vmo = (VmObject*)area->object;
                     if (!vmo_should_retire(vmo, device)) continue;
-                    if (__atomic_load_n(&vmo->size_bytes,
-                                        __ATOMIC_ACQUIRE) == 0) {
+                    if (__atomic_load_n(&vmo->revoked, __ATOMIC_ACQUIRE) != 0U
+                        && __atomic_load_n(&vmo->size_bytes,
+                                           __ATOMIC_ACQUIRE) == 0ULL) {
                         continue;
                     }
                     if (matched_count < 16U) {

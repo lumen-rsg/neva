@@ -105,6 +105,8 @@ int neva_devmgr_register(NevaDevMgr* mgr, const char* name_prefix,
                          uint32_t device_class, uint64_t interface_id,
                          uint64_t capabilities, uint32_t remote_handle,
                          uint64_t* out_logical_id);
+int neva_devmgr_set_state(NevaDevMgr* mgr, uint64_t logical_id,
+                          uint32_t state);
 NevaStatus neva_devmgr_serve_call(NevaDevMgr* mgr,
                                   const NevaServiceInvocation* call,
                                   uint32_t* reply_handle);

@@ -9,6 +9,7 @@ static VmArea* vm_area_split_at(VmAreaMap* map, VmArea* area,
     area->end = address;
     area->next = right;
     map->area_count++;
+    vm_area_rmap_link(map, right);
     return right;
 }
 
@@ -154,6 +155,7 @@ void vm_area_protect_commit(VmAreaProtection* protection) {
             area->end = merged->end;
             area->next = merged->next;
             map->area_count--;
+            vm_area_rmap_unlink(merged);
             vm_area_release_backing(merged);
             vm_area_node_release(merged);
         } else {

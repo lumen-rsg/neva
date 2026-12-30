@@ -4,6 +4,37 @@
 
 static VmAreaBacking* g_vm_backing_deferred;
 static SpinLock g_vm_backing_deferred_lock;
+static VmAreaRmapHook g_vm_rmap_link;
+static VmAreaRmapHook g_vm_rmap_unlink;
+
+void vm_area_register_rmap_hooks(VmAreaRmapHook link, VmAreaRmapHook unlink) {
+    __atomic_store_n(&g_vm_rmap_link, link, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_vm_rmap_unlink, unlink, __ATOMIC_RELEASE);
+}
+
+void vm_area_rmap_link(const VmAreaMap* map, VmArea* area) {
+    if (!area || area->kind != VM_AREA_VM_OBJECT || !area->object
+        || area->rmap_linked) {
+        return;
+    }
+    VmAreaRmapHook hook = __atomic_load_n(&g_vm_rmap_link, __ATOMIC_ACQUIRE);
+    if (hook) {
+        hook(area->object, area, map ? map->owner_state : NULL);
+    }
+}
+
+void vm_area_rmap_unlink(VmArea* area) {
+    if (!area || !area->rmap_linked) return;
+    VmAreaRmapHook hook = __atomic_load_n(&g_vm_rmap_unlink, __ATOMIC_ACQUIRE);
+    if (hook && area->object) {
+        hook(area->object, area, area->rmap_owner);
+    } else {
+        area->rmap_owner = NULL;
+        area->rmap_prev = NULL;
+        area->rmap_next = NULL;
+        area->rmap_linked = 0;
+    }
+}
 
 void vm_backing_pool_init(void) {
     spinlock_init(&g_vm_backing_deferred_lock);

@@ -11,6 +11,8 @@ int vm_area_spec_valid(const VmAreaSpec* spec);
 
 VmAreaBacking* vm_area_backing(const VmArea* area);
 void vm_area_release_backing(const VmArea* area);
+void vm_area_rmap_link(const VmAreaMap* map, VmArea* area);
+void vm_area_rmap_unlink(VmArea* area);
 void vm_backing_pool_init(void);
 
 void vm_area_copy_spec(VmArea* area, const VmAreaSpec* spec);

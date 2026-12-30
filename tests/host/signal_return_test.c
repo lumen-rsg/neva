@@ -12,6 +12,10 @@ static int g_fatal_exit_code;
 static int g_safe_points;
 
 void service_process_refresh_job_control(NevaThread* thread) { (void)thread; }
+void service_syscall_recv_resume(TrapFrame* frame, NevaThread* server) {
+    (void)frame;
+    (void)server;
+}
 
 uint64_t scheduler_signal_state_lock(void) { return 0; }
 void scheduler_signal_state_unlock(uint64_t flags) { (void)flags; }

@@ -111,21 +111,16 @@ static int default_shm_validate(void* ctx, uint32_t handle,
         handle, BLOCK_SHM_RPC_QUERY,
         (uint64_t)(uintptr_t)&info, sizeof(info), handle);
     NevaStatus status = (NevaStatus)rc;
-    if (status == NEVA_STATUS_OK) {
-        uint32_t rw = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE;
-        if (info.magic != BLOCK_SHM_INFO_MAGIC
-            || info.version != BLOCK_SHM_ABI_VERSION
-            || info.size != sizeof(info)
-            || info.byte_size < required_bytes
-            || (info.rights & rw) != rw) {
-            return -1;
-        }
-        return 0;
+    if (status != NEVA_STATUS_OK) return -1;
+    uint32_t rw = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE;
+    if (info.magic != BLOCK_SHM_INFO_MAGIC
+        || info.version != BLOCK_SHM_ABI_VERSION
+        || info.size != sizeof(info)
+        || info.byte_size < required_bytes
+        || (info.rights & rw) != rw) {
+        return -1;
     }
-    if (status == NEVA_STATUS_NOT_SUPPORTED || rc == -1) {
-        return 0;
-    }
-    return -1;
+    return 0;
 }
 #endif
 
@@ -411,15 +406,15 @@ static NevaStatus kick_client_queue(NevaBlockPort* port,
     for (uint32_t i = 0; i < pending; i++) {
         snapshots[i] = descriptors[(base + i) % depth];
     }
+    uint8_t conflict_mask[NEVA_BLOCK_QUEUE_DEPTH_MAX] = { 0 };
     for (uint32_t i = 0; i < pending; i++) {
-        int conflict = 0;
         for (uint32_t j = 0; j < pending; j++) {
             if (i == j) continue;
             const NevaBlockDescriptorV1* first = &snapshots[i];
             const NevaBlockDescriptorV1* second = &snapshots[j];
             if (first->request_id != 0
                 && first->request_id == second->request_id) {
-                conflict = 1;
+                conflict_mask[i] = 1U;
                 break;
             }
             if (first->opcode == NEVA_BLOCK_OP_FLUSH
@@ -434,11 +429,78 @@ static NevaStatus kick_client_queue(NevaBlockPort* port,
                 + second->data_length;
             if (first->data_offset < second_end
                 && second->data_offset < first_end) {
-                conflict = 1;
+                conflict_mask[i] = 1U;
                 break;
             }
         }
-        if (conflict) {
+    }
+
+    if (port->hw_ops->submit_batch && pending > 1U) {
+        NevaBlockBatchItem batch[NEVA_BLOCK_QUEUE_DEPTH_MAX];
+        uint32_t batch_map[NEVA_BLOCK_QUEUE_DEPTH_MAX];
+        uint32_t batch_count = 0;
+        for (uint32_t i = 0; i < pending; i++) {
+            snapshots[i].transferred_bytes = 0;
+            if (conflict_mask[i] || !descriptor_valid(queue, &snapshots[i])) {
+                snapshots[i].status = NEVA_BLOCK_STATUS_INVALID;
+                continue;
+            }
+            if (snapshots[i].opcode == NEVA_BLOCK_OP_WRITE
+                && (hw_info->volume_flags & NEVA_BLOCK_VOLUME_FLAG_WRITE) == 0) {
+                snapshots[i].status = NEVA_BLOCK_STATUS_READ_ONLY;
+                continue;
+            }
+            if (snapshots[i].opcode == NEVA_BLOCK_OP_FLUSH
+                && (hw_info->volume_flags & NEVA_BLOCK_VOLUME_FLAG_FLUSH) == 0) {
+                snapshots[i].status = NEVA_BLOCK_STATUS_IO;
+                continue;
+            }
+            if (snapshots[i].opcode == NEVA_BLOCK_OP_DISCARD
+                && (hw_info->volume_flags & NEVA_BLOCK_VOLUME_FLAG_DISCARD) == 0) {
+                snapshots[i].status = NEVA_BLOCK_STATUS_IO;
+                continue;
+            }
+            batch[batch_count] = (NevaBlockBatchItem){
+                .opcode = snapshots[i].opcode,
+                .flags = snapshots[i].flags,
+                .start_sector = snapshots[i].start_sector,
+                .sector_count = snapshots[i].sector_count,
+                .data = (snapshots[i].opcode == NEVA_BLOCK_OP_READ
+                         || snapshots[i].opcode == NEVA_BLOCK_OP_WRITE)
+                    ? (queue->data + snapshots[i].data_offset) : NULL,
+                .data_length = snapshots[i].data_length,
+                .status = NEVA_BLOCK_STATUS_IO,
+                .transferred_bytes = 0,
+            };
+            batch_map[batch_count++] = i;
+        }
+        if (batch_count > 0) {
+            (void)port->hw_ops->submit_batch(port->hw_ctx, batch, batch_count);
+            for (uint32_t b = 0; b < batch_count; b++) {
+                uint32_t idx = batch_map[b];
+                snapshots[idx].status = batch[b].status;
+                snapshots[idx].transferred_bytes = batch[b].transferred_bytes;
+            }
+        }
+        for (uint32_t i = 0; i < pending; i++) {
+            uint32_t index = (base + i) % depth;
+            descriptors[index].status = snapshots[i].status;
+            descriptors[index].transferred_bytes = snapshots[i].transferred_bytes;
+            descriptors[index].completion_generation++;
+            queue->request_consumer++;
+            queue->completion_producer++;
+        }
+        block_barrier(port);
+        __atomic_store_n(&ring->request_consumer, queue->request_consumer,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&ring->completion_producer, queue->completion_producer,
+                         __ATOMIC_RELEASE);
+        block_barrier(port);
+        return NEVA_STATUS_OK;
+    }
+
+    for (uint32_t i = 0; i < pending; i++) {
+        if (conflict_mask[i]) {
             snapshots[i].status = NEVA_BLOCK_STATUS_INVALID;
             snapshots[i].transferred_bytes = 0;
         } else {

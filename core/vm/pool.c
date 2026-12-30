@@ -37,6 +37,10 @@ VmArea* vm_area_node_acquire(void) {
         g_vm_area_free = node->next;
         g_vm_area_free_count--;
         node->next = NULL;
+        node->rmap_owner = NULL;
+        node->rmap_prev = NULL;
+        node->rmap_next = NULL;
+        node->rmap_linked = 0;
     }
     spinlock_release(&g_vm_area_pool_lock);
     spinlock_irq_restore(irq_state);

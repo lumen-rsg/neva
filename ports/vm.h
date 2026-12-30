@@ -45,6 +45,7 @@ typedef struct VmArea VmArea;
 typedef struct VmRetainedPage VmRetainedPage;
 typedef struct VmAreaBacking VmAreaBacking;
 typedef void (*VmAreaBackingDestroy)(VmAreaBacking* backing);
+typedef void (*VmAreaRmapHook)(void* object, VmArea* area, void* owner_state);
 
 // One retained object owner shared by every VMA node derived from an original
 // object-backed mmap. Final destruction is deferred until no VM lock is held.
@@ -87,6 +88,10 @@ struct VmArea {
     void* accounting;
     uint64_t owner_id;
     VmArea* next;
+    void* rmap_owner;
+    VmArea* rmap_prev;
+    VmArea* rmap_next;
+    uint8_t rmap_linked;
 };
 
 #define VM_RETAINED_INLINE_BUCKETS  16U
@@ -129,6 +134,7 @@ typedef struct {
     uint32_t find_index_count;
     uint32_t area_count;
     VmQuota* quota;
+    void* owner_state;
 } VmAreaMap;
 
 // Prepared range removal. The caller must exclude mutations of the map between
@@ -206,6 +212,7 @@ void vm_area_backing_release(VmAreaBacking* backing);
 void vm_area_backing_discard(VmAreaBacking* backing);
 void vm_area_backing_reap_deferred(void);
 uint64_t vm_area_backing_reference_count(VmAreaBacking* backing);
+void vm_area_register_rmap_hooks(VmAreaRmapHook link, VmAreaRmapHook unlink);
 
 // Initializes the global no-overcommit pool after permanent PMM/MMU metadata
 // is accounted. Failure means the frozen system reserve cannot be established.

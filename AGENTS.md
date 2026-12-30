@@ -93,7 +93,7 @@ apps/        User-space applications (built as ELF binaries, embedded into ramfs
 > (assembly-free, platformless `core/`), `silt-no-app-asm` (zero assembly in Silt
 > apps/services/app-tests), and `silt-no-hw-in-silt` (zero hardware drivers or raw
 > hardware-delegation ABI in Silt).
-> Each user process has its own TTBR0 page table, 128-slot handle table, and signal state.
+> Each user process has its own TTBR0 page table, 512-slot handle table, and signal state.
 > Path-based kernel spawn is retired; process creation uses ProcessFactory plus
 > an explicit executable capability.
 > Kernel `.text` and `.rodata` are mapped read-only after boot. Stack canaries enabled
@@ -163,7 +163,7 @@ Every kernel object follows this pattern:
 ### Handle Table
 
 Handles are opaque `uint32_t` capability tokens. The kernel maps them to `NevaObject*`
-via per-process tables (128 slots each) with associated capability rights. Kernel threads
+via per-process tables (512 slots each) with associated capability rights. Kernel threads
 use a global table (1024 slots, no rights tracking). Slot 0 is always invalid.
 Userspace never sees pointers — only handle numbers.
 
@@ -317,7 +317,7 @@ per-interface, defined as typed enums in port headers. Userspace mirrors these a
   It validates the complete image before mapping, requires W^X segments and an
   executable entry point, confines load pages below `USER_SHM_BASE`, and rolls
   back its own mappings on any load failure.
-- Stack sizes are currently fixed at 4096 bytes per thread.
+- Kernel thread stacks are 16 KiB per thread (64 KiB user stacks with a 4 KiB guard page).
 - Kernel heap is 128 KB. Be frugal.
 
 ### Comment Style

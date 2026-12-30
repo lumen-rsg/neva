@@ -98,6 +98,27 @@ static const NevaDriverMatchRule g_hw_rules[] = {
         .driver_artifact = "drv-virtio-snd",
         .name_prefix = "audio",
     },
+    {
+        .vendor_id = NEVA_MATCH_ANY_VENDOR,
+        .hardware_id = NEVA_HW_ID_RK3588_SDMMC,
+        .device_class = NEVA_DEVICE_BLOCK,
+        .interface_id = NEVA_BLOCK_VOLUME_INTERFACE_ID,
+        .capabilities = NEVA_BLOCK_CAP_READ | NEVA_BLOCK_CAP_WRITE
+            | NEVA_BLOCK_CAP_QUEUE_RING,
+        .method_rights = BLOCK_METHODS_MASK,
+        .driver_artifact = "drv-dw-sd",
+        .name_prefix = "blk",
+    },
+    {
+        .vendor_id = NEVA_MATCH_ANY_VENDOR,
+        .hardware_id = NEVA_HW_ID_RK3588_USB,
+        .device_class = NEVA_DEVICE_USB,
+        .interface_id = NEVA_INPUT_DRIVER_INTERFACE_ID,
+        .capabilities = NEVA_INPUT_CAPS_MASK,
+        .method_rights = INPUT_METHODS_MASK,
+        .driver_artifact = "drv-rk3588-usb",
+        .name_prefix = "usb",
+    },
 };
 
 static const NevaDriverMatchRule g_ram_disk_rule = {
@@ -220,6 +241,28 @@ int neva_devmgr_register(NevaDevMgr* mgr, const char* name_prefix,
     mgr->device_count++;
     if (out_logical_id) *out_logical_id = logical_id;
     return 0;
+}
+
+int neva_devmgr_set_state(NevaDevMgr* mgr, uint64_t logical_id,
+                          uint32_t state) {
+    if (!mgr || logical_id == 0ULL
+        || state > NEVA_LDEV_STATE_REMOVED) {
+        return -1;
+    }
+    for (uint32_t i = 0; i < NEVA_LOGICAL_DEVICE_MAX; i++) {
+        if (!mgr->slots[i].active
+            || mgr->slots[i].entry.logical_id != logical_id) {
+            continue;
+        }
+        if (mgr->slots[i].entry.state != state) {
+            mgr->generation++;
+            if (mgr->generation == 0) mgr->generation = 1U;
+            mgr->slots[i].entry.state = state;
+            mgr->slots[i].entry.generation = mgr->generation;
+        }
+        return 0;
+    }
+    return -1;
 }
 
 static int slot_matches_filter(const NevaDevMgrSlot* slot,

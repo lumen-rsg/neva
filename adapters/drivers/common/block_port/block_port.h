@@ -46,6 +46,17 @@ typedef struct {
 } NevaBlockHwInfo;
 
 typedef struct {
+    uint32_t opcode;
+    uint32_t flags;
+    uint64_t start_sector;
+    uint32_t sector_count;
+    uint8_t* data;
+    uint32_t data_length;
+    uint32_t status;
+    uint32_t transferred_bytes;
+} NevaBlockBatchItem;
+
+typedef struct {
     int (*query_info)(void* ctx, NevaBlockHwInfo* out);
     int (*read_sector)(void* ctx, uint64_t sector, uint8_t* out_512);
     int (*write_sector)(void* ctx, uint64_t sector, const uint8_t* in_512);
@@ -55,6 +66,7 @@ typedef struct {
     int (*write_sectors)(void* ctx, uint64_t start_sector,
                          uint32_t sector_count, const uint8_t* in);
     int (*discard)(void* ctx, uint64_t start_sector, uint64_t sector_count);
+    int (*submit_batch)(void* ctx, NevaBlockBatchItem* items, uint32_t count);
 } NevaBlockHwOps;
 
 typedef struct {

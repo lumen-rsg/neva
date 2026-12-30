@@ -1,6 +1,28 @@
 #include "service/service_internal.h"
 
+void service_release_thread_async_slots(NevaThread* thread) {
+    if (!thread) return;
+    NevaServicePort* released[NEVA_SERVICE_CALLS_PER_PROCESS_MAX] = { 0 };
+    uint64_t ipc_flags = ipc_rendezvous_lock();
+    for (uint32_t s = 0; s < NEVA_SERVICE_CALLS_PER_PROCESS_MAX; s++) {
+        released[s] = (NevaServicePort*)thread->service_async_ports[s];
+        thread->service_async_ports[s] = NULL;
+        thread->service_async_invocations[s] = 0;
+    }
+    thread->service_recv_resume_handle = NEVA_INVALID_HANDLE;
+    ipc_rendezvous_unlock(ipc_flags);
+    for (uint32_t s = 0; s < NEVA_SERVICE_CALLS_PER_PROCESS_MAX; s++) {
+        if (released[s]) object_release(&released[s]->base);
+    }
+}
+
 void service_cancel_calls(uint32_t process_id) {
+    NevaThread* owner = scheduler_find_by_pid(process_id);
+    if (owner) {
+        service_release_thread_async_slots(owner);
+        scheduler_thread_release(owner);
+    }
+
     NevaServicePort* ports[64] = { 0 };
     uint32_t port_count = 0;
     uint64_t registry_flags = spinlock_acquire_irqsave(&g_port_registry_lock);

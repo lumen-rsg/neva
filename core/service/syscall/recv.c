@@ -1,26 +1,17 @@
 #include "service/service_internal.h"
 
-int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
-    if (!frame || !server || frame->x[0] > UINT32_MAX
-        || service_deadline_expired(frame->x[1])) {
-        frame->x[0] = (uint64_t)(int64_t)(service_deadline_expired(frame->x[1])
-            ? NEVA_STATUS_TIMED_OUT : NEVA_STATUS_INVALID_ARGUMENT);
-        return 0;
-    }
-    NevaObject* object = process_handle_acquire_typed(
-        server, (neva_handle_t)frame->x[0], HANDLE_RIGHT_READ,
-        NEVA_OBJECT_SERVICE_BINDING, NULL);
-    if (!object) {
-        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
-        return 0;
-    }
-    NevaServiceBinding* binding = (NevaServiceBinding*)object;
+// Attempts to dequeue and commit one queued ServiceCall from `binding` into
+// `frame`. Returns:
+//   1  -> call delivered (frame->x[0..12] populated)
+//   0  -> queue empty (frame untouched)
+//  -1  -> terminal error (frame->x[0] populated with error status)
+static int service_recv_dequeue_one(TrapFrame* frame, NevaThread* server,
+                                    NevaServiceBinding* binding) {
     NevaServicePort* port = binding->port;
     ServiceCall delivered = { 0 };
     if (server->service_binding) {
-        object_release(object);
         frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BUSY;
-        return 0;
+        return -1;
     }
     ipc_window_unmap(server);
     uint32_t server_owner_pid = thread_process_leader(server)->id;
@@ -31,9 +22,8 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
         || binding->generation != port->generation) {
         spinlock_release(&port->lock);
         spinlock_irq_restore(flags);
-        object_release(object);
         frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_STALE;
-        return 0;
+        return -1;
     }
     uint32_t queued_index = service_queue_oldest_index(
         port->calls, sizeof(*port->calls), port->inflight_limit);
@@ -42,25 +32,6 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
     if (!call) {
         spinlock_release(&port->lock);
         spinlock_irq_restore(flags);
-        uint64_t deadline = frame->x[1];
-        frame->x[1] = 0;
-        frame->x[2] = 0;
-        frame->x[3] = 0;
-        frame->x[4] = 0;
-        frame->x[5] = 0;
-        frame->x[6] = 0;
-        frame->x[7] = 0;
-        frame->x[8] = 0;
-        frame->x[9] = 0;
-        frame->x[10] = 0;
-        frame->x[11] = 0;
-        int blocked = 0;
-        NevaStatus wait_status = event_wait(
-            binding->receive_event, server, deadline, 0, frame, &blocked);
-        object_release(object);
-        if (blocked) return 1;
-        frame->x[0] = (uint64_t)(int64_t)(wait_status == NEVA_STATUS_OK
-            ? NEVA_STATUS_WOULD_BLOCK : wait_status);
         return 0;
     }
     call->queue_sequence = 0;
@@ -76,9 +47,8 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
         ? NULL : scheduler_find_by_pid(delivered.caller_pid);
     if (!delivered.pager_delivery && !caller) {
         service_fail_dispatched_call(port, &delivered, NEVA_STATUS_CANCELLED);
-        object_release(object);
         frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_CANCELLED;
-        return 0;
+        return -1;
     }
     neva_handle_t received[NEVA_SERVICE_TRANSFER_MAX] = { 0 };
     for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
@@ -101,9 +71,8 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
             }
             if (caller) scheduler_thread_release(caller);
             service_fail_dispatched_call(port, &delivered, NEVA_STATUS_NO_MEMORY);
-            object_release(object);
             frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
-            return 0;
+            return -1;
         }
     }
     if (delivered.pager_delivery) {
@@ -124,9 +93,8 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
             }
             if (caller) scheduler_thread_release(caller);
             service_fail_dispatched_call(port, &delivered, NEVA_STATUS_BAD_STATE);
-            object_release(object);
             frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_STATE;
-            return 0;
+            return -1;
         }
         if (fault->request == PAGER_REQUEST_PAGE_IN
             || fault->request == PAGER_REQUEST_WRITEBACK) {
@@ -144,9 +112,8 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
         }
         if (caller) scheduler_thread_release(caller);
         service_fail_dispatched_call(port, &delivered, NEVA_STATUS_NO_MEMORY);
-        object_release(object);
         frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
-        return 0;
+        return -1;
     }
     int committed = 0;
     flags = spinlock_acquire_irqsave(&port->lock);
@@ -183,9 +150,8 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
             }
         }
         if (caller) scheduler_thread_release(caller);
-        object_release(object);
         frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_CANCELLED;
-        return 0;
+        return -1;
     }
     if (caller) scheduler_thread_release(caller);
     frame->x[0] = NEVA_STATUS_OK;
@@ -202,6 +168,94 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
     frame->x[11] = delivered.remote_object_type;
     frame->x[12] = ((uint64_t)delivered.caller_euid << 16)
         | (uint64_t)delivered.caller_egid;
+    return 1;
+}
+
+void service_syscall_recv_resume(TrapFrame* frame, NevaThread* server) {
+    if (!frame || !server) return;
+    neva_handle_t binding_handle = server->service_recv_resume_handle;
+    server->service_recv_resume_handle = NEVA_INVALID_HANDLE;
+    if (binding_handle == NEVA_INVALID_HANDLE
+        || (NevaStatus)(int64_t)frame->x[0] != NEVA_STATUS_OK) {
+        return;
+    }
+    NevaObject* object = process_handle_acquire_typed(
+        server, binding_handle, HANDLE_RIGHT_READ,
+        NEVA_OBJECT_SERVICE_BINDING, NULL);
+    if (!object) {
+        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+        return;
+    }
+    // Re-check the port queue immediately upon waking from receive_event so
+    // an idle recv delivers the queued call in 1 syscall instead of 2 (PERF-04).
+    // If no call is queued (e.g., custom wake_event), frame->x[0]=OK and x[1]=0
+    // is preserved for sys_service_recv_or_wake() callers.
+    (void)service_recv_dequeue_one(frame, server, (NevaServiceBinding*)object);
     object_release(object);
+}
+
+int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
+    if (!frame || !server || frame->x[0] > UINT32_MAX
+        || service_deadline_expired(frame->x[1])) {
+        frame->x[0] = (uint64_t)(int64_t)(service_deadline_expired(frame->x[1])
+            ? NEVA_STATUS_TIMED_OUT : NEVA_STATUS_INVALID_ARGUMENT);
+        return 0;
+    }
+    neva_handle_t binding_handle = (neva_handle_t)frame->x[0];
+    uint64_t deadline = frame->x[1];
+    NevaObject* object = process_handle_acquire_typed(
+        server, binding_handle, HANDLE_RIGHT_READ,
+        NEVA_OBJECT_SERVICE_BINDING, NULL);
+    if (!object) {
+        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE;
+        return 0;
+    }
+    NevaServiceBinding* binding = (NevaServiceBinding*)object;
+
+    for (uint32_t attempt = 0; attempt < 2U; attempt++) {
+        int dq = service_recv_dequeue_one(frame, server, binding);
+        if (dq != 0) {
+            object_release(object);
+            return 0;
+        }
+        frame->x[1] = 0;
+        frame->x[2] = 0;
+        frame->x[3] = 0;
+        frame->x[4] = 0;
+        frame->x[5] = 0;
+        frame->x[6] = 0;
+        frame->x[7] = 0;
+        frame->x[8] = 0;
+        frame->x[9] = 0;
+        frame->x[10] = 0;
+        frame->x[11] = 0;
+        frame->x[12] = 0;
+        if (attempt > 0) {
+            // receive_event was signaled without a queued call (e.g., driver
+            // custom wake_event). Return WOULD_BLOCK so caller can poll HW.
+            object_release(object);
+            frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_WOULD_BLOCK;
+            return 0;
+        }
+        int blocked = 0;
+        server->service_recv_resume_handle = binding_handle;
+        NevaStatus wait_status = event_wait(
+            binding->receive_event, server, deadline, 0, frame, &blocked);
+        if (blocked) {
+            object_release(object);
+            return 1;
+        }
+        server->service_recv_resume_handle = NEVA_INVALID_HANDLE;
+        if (wait_status == NEVA_STATUS_OK) {
+            // Consumed a pending receive_event signal: re-check port queue
+            // immediately inside this syscall.
+            continue;
+        }
+        object_release(object);
+        frame->x[0] = (uint64_t)(int64_t)wait_status;
+        return 0;
+    }
+    object_release(object);
+    frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_WOULD_BLOCK;
     return 0;
 }

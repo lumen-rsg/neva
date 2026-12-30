@@ -91,7 +91,7 @@ void trap_sys_getgroups(TrapFrame* frame) {
     NevaThread* current = scheduler_current_thread();
     NevaThread* owner = thread_process_leader(current);
     uint64_t max_count = frame->x[1];
-    if (!owner || max_count > 16) {
+    if (!owner || max_count > 64) {
         frame->x[0] = (uint64_t)-1;
         return;
     }
@@ -105,6 +105,31 @@ void trap_sys_getgroups(TrapFrame* frame) {
         return;
     }
     frame->x[0] = (uint64_t)owner->ngroups;
+}
+
+void trap_sys_setgroups(TrapFrame* frame) {
+    NevaThread* current = scheduler_current_thread();
+    NevaThread* owner = thread_process_leader(current);
+    uint64_t count = frame->x[1];
+    if (!owner || owner->euid != 0 || count > 16) {
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
+
+    uint16_t new_groups[16] = { 0 };
+    if (count > 0
+        && copy_from_user(current->address_space, new_groups,
+                          (uintptr_t)frame->x[0],
+                          (size_t)count * sizeof(uint16_t)) < 0) {
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
+    for (uint8_t i = 0; i < 16U; i++) {
+        owner->groups[i] = i < count ? new_groups[i] : 0U;
+    }
+    owner->ngroups = (uint8_t)count;
+    service_process_sync_credentials(owner);
+    frame->x[0] = 0;
 }
 
 void trap_sys_credential_mint(TrapFrame* frame) {

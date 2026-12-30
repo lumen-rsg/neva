@@ -1,4 +1,5 @@
 #include "vm_object.h"
+#include "thread.h"
 
 int pmm_frame_acquire(uintptr_t physical_address) {
     return physical_address != 0 ? 0 : -1;
@@ -160,6 +161,122 @@ static int test_prefill_validation(void) {
     return failed;
 }
 
+static int test_seal_and_revoke(void) {
+    int failed = 0;
+    VmObject* obj = vm_object_create_anonymous(
+        2 * USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+        VM_OBJECT_FLAG_RESIZABLE);
+    failed += expect(obj != NULL, "seal/revoke object created");
+    if (!obj) return failed;
+
+    NevaThread fake_caller = { 0 };
+    NevaMessage seal_query = {
+        .method = VM_OBJECT_RPC_SEAL,
+        .arg0 = 0,
+        .caller = &fake_caller,
+    };
+    failed += expect(obj->base.vtable->rpc(&obj->base, &seal_query) == 0ULL,
+                     "initial seals are zero");
+
+    // Reject unknown seal bit.
+    NevaMessage bad_seal = {
+        .method = VM_OBJECT_RPC_SEAL,
+        .arg0 = 1U << 16,
+        .caller = &fake_caller,
+    };
+    failed += expect((NevaStatus)(int64_t)obj->base.vtable->rpc(
+                         &obj->base, &bad_seal)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "unknown seal bit rejected");
+
+    // Seal shrink: shrink denied, grow still allowed.
+    NevaMessage add_shrink = {
+        .method = VM_OBJECT_RPC_SEAL,
+        .arg0 = VM_OBJECT_SEAL_SHRINK,
+        .caller = &fake_caller,
+    };
+    failed += expect(obj->base.vtable->rpc(&obj->base, &add_shrink)
+                         == VM_OBJECT_SEAL_SHRINK,
+                     "VM_OBJECT_SEAL_SHRINK applied");
+    failed += expect(vm_object_resize_anonymous(obj, USER_PAGE_SIZE)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "shrink blocked by VM_OBJECT_SEAL_SHRINK");
+    failed += expect(vm_object_resize_anonymous(obj, 3 * USER_PAGE_SIZE)
+                         == NEVA_STATUS_OK,
+                     "grow permitted with only shrink seal");
+
+    // Seal grow + write + seal: further seals and resizes denied.
+    NevaMessage add_rest = {
+        .method = VM_OBJECT_RPC_SEAL,
+        .arg0 = VM_OBJECT_SEAL_GROW | VM_OBJECT_SEAL_WRITE
+                | VM_OBJECT_SEAL_SEAL,
+        .caller = &fake_caller,
+    };
+    failed += expect(obj->base.vtable->rpc(&obj->base, &add_rest)
+                         == VM_OBJECT_SEAL_MASK,
+                     "remaining seals applied via RPC");
+    failed += expect(vm_object_resize_anonymous(obj, 4 * USER_PAGE_SIZE)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "grow blocked by VM_OBJECT_SEAL_GROW");
+    NevaMessage add_after_seal = {
+        .method = VM_OBJECT_RPC_SEAL,
+        .arg0 = VM_OBJECT_SEAL_WRITE,
+        .caller = &fake_caller,
+    };
+    failed += expect((NevaStatus)(int64_t)obj->base.vtable->rpc(
+                         &obj->base, &add_after_seal)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "VM_OBJECT_SEAL_SEAL blocks further seal mutations");
+
+    NevaVmObjectInfoV1 info = { 0 };
+    vm_object_get_info(obj, &info);
+    failed += expect((info.flags & (VM_OBJECT_FLAG_SEAL_SEAL
+                                    | VM_OBJECT_FLAG_SEAL_SHRINK
+                                    | VM_OBJECT_FLAG_SEAL_GROW
+                                    | VM_OBJECT_FLAG_SEAL_WRITE))
+                         == (VM_OBJECT_FLAG_SEAL_SEAL
+                             | VM_OBJECT_FLAG_SEAL_SHRINK
+                             | VM_OBJECT_FLAG_SEAL_GROW
+                             | VM_OBJECT_FLAG_SEAL_WRITE),
+                     "query reports all seal status flags");
+    failed += expect((info.flags & VM_OBJECT_FLAG_REVOKED) == 0,
+                     "not revoked prior to VM_OBJECT_RPC_REVOKE");
+
+    // Revoke VMO via RPC: marks revoked, increments generation, rejects resize/seal.
+    uint64_t prev_gen = info.generation;
+    NevaMessage revoke_bad = {
+        .method = VM_OBJECT_RPC_REVOKE,
+        .arg0 = 1,
+        .caller = &fake_caller,
+    };
+    failed += expect((NevaStatus)(int64_t)obj->base.vtable->rpc(
+                         &obj->base, &revoke_bad)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "revoke rejects nonzero arguments");
+    NevaMessage revoke_msg = {
+        .method = VM_OBJECT_RPC_REVOKE,
+        .caller = &fake_caller,
+    };
+    failed += expect((NevaStatus)(int64_t)obj->base.vtable->rpc(
+                         &obj->base, &revoke_msg)
+                         == NEVA_STATUS_OK,
+                     "VM_OBJECT_RPC_REVOKE succeeds");
+    vm_object_get_info(obj, &info);
+    failed += expect((info.flags & VM_OBJECT_FLAG_REVOKED) != 0
+                         && info.generation == prev_gen + 1U,
+                     "revoke sets VM_OBJECT_FLAG_REVOKED and bumps generation");
+    failed += expect(vm_object_resize_anonymous(obj, 2 * USER_PAGE_SIZE)
+                         == NEVA_STATUS_STALE,
+                     "revoked VMO rejects resize with STALE");
+    failed += expect((NevaStatus)(int64_t)obj->base.vtable->rpc(
+                         &obj->base, &add_after_seal)
+                         == NEVA_STATUS_STALE,
+                     "revoked VMO rejects seal with STALE");
+
+    obj->base.vtable->destroy(&obj->base);
+    return failed;
+}
+
 int main(void) {
     int failed = 0;
     failed += expect(vm_object_validate_anonymous(
@@ -215,6 +332,7 @@ int main(void) {
     if (second) second->base.vtable->destroy(&second->base);
     failed += test_resident_scaling();
     failed += test_prefill_validation();
+    failed += test_seal_and_revoke();
 
     if (failed != 0) return 1;
     puts("vm_object_test: PASS");

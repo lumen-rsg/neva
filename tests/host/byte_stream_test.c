@@ -346,6 +346,52 @@ int main(void) {
     assert(got_h3 > 0 && recv_tag == 0x3333ULL);
     process_handle_release(NULL, got_h3);
 
+    // Verify kernel-recorded peer credentials (BYTE_STREAM_RPC_PEER_CRED).
+    NevaThread cred_caller = {
+        .id = 77U,
+        .tgid = 77U,
+        .uid = 1000U,
+        .gid = 100U,
+        .euid = 1000U,
+        .egid = 100U,
+    };
+    neva_handle_t cred_r = 0, cred_w = 0;
+    assert(byte_stream_create(&cred_caller, &cred_r, &cred_w) == NEVA_STATUS_OK);
+    NevaByteStreamPeerCredV1 pc_r = { 0 };
+    NevaByteStreamPeerCredV1 pc_w = { 0 };
+    NevaMessage cred_msg_r = {
+        .method = BYTE_STREAM_RPC_PEER_CRED,
+        .arg0 = (uint64_t)(uintptr_t)&pc_r,
+        .arg1 = sizeof(pc_r),
+        .caller = &cred_caller,
+    };
+    NevaMessage cred_msg_w = {
+        .method = BYTE_STREAM_RPC_PEER_CRED,
+        .arg0 = (uint64_t)(uintptr_t)&pc_w,
+        .arg1 = sizeof(pc_w),
+        .caller = &cred_caller,
+    };
+    assert(stream_rpc(g_handles[cred_r], &cred_msg_r) == NEVA_STATUS_OK);
+    assert(stream_rpc(g_handles[cred_w], &cred_msg_w) == NEVA_STATUS_OK);
+    assert(pc_r.magic == NEVA_BYTE_STREAM_PEER_CRED_MAGIC
+           && pc_r.version == NEVA_BYTE_STREAM_PEER_CRED_VERSION
+           && pc_r.size == sizeof(pc_r)
+           && pc_r.pid == 77U && pc_r.uid == 1000U && pc_r.gid == 100U
+           && pc_r.euid == 1000U && pc_r.egid == 100U);
+    assert(pc_w.magic == NEVA_BYTE_STREAM_PEER_CRED_MAGIC
+           && pc_w.pid == 77U && pc_w.euid == 1000U && pc_w.egid == 100U);
+    // Reject wrong output size or nonzero arg2.
+    NevaMessage cred_bad_size = cred_msg_r;
+    cred_bad_size.arg1 = sizeof(pc_r) - 1U;
+    assert((NevaStatus)(int64_t)stream_rpc(g_handles[cred_r], &cred_bad_size)
+           == NEVA_STATUS_INVALID_ARGUMENT);
+    NevaMessage cred_bad_arg2 = cred_msg_r;
+    cred_bad_arg2.arg2 = 1U;
+    assert((NevaStatus)(int64_t)stream_rpc(g_handles[cred_r], &cred_bad_arg2)
+           == NEVA_STATUS_INVALID_ARGUMENT);
+    process_handle_release(NULL, cred_r);
+    process_handle_release(NULL, cred_w);
+
     // Writer death with uncommitted staged handles drains cleanly.
     assert(stream_rpc(g_handles[writer], &stage_h2) == NEVA_STATUS_OK);
     process_handle_release(NULL, pass_r);

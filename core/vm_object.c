@@ -707,56 +707,51 @@ int pager_evict_one_clean_lru(PagerObject* pager) {
     return 1;
 }
 
+static void vm_object_ensure_rmap_hooks(void) {
 #ifndef NEVA_HOST_TEST
-typedef struct {
-    NevaThread* thread;
-    AddressSpace* address_space;
-} VmObjectSpacePin;
-
-static void vm_object_spaces_release(VmObjectSpacePin* spaces, uint32_t count) {
-    while (count > 0) {
-        VmObjectSpacePin* s = &spaces[--count];
-        vm_address_unpin(&s->address_space->vm);
-        scheduler_thread_release(s->thread);
+    static uint8_t registered = 0;
+    if (!__atomic_load_n(&registered, __ATOMIC_ACQUIRE)) {
+        vm_area_register_rmap_hooks(vm_object_rmap_link, vm_object_rmap_unlink);
+        __atomic_store_n(&registered, 1U, __ATOMIC_RELEASE);
     }
-}
-
-static NevaStatus vm_object_spaces_collect(VmObjectSpacePin* spaces,
-                                           uint32_t* count_out) {
-    uint32_t count = 0;
-    for (int i = 0; i < NEVA_MAX_THREADS; i++) {
-        NevaThread* thread = scheduler_get_thread(i);
-        if (!thread) continue;
-        AddressSpace* as = thread->address_space;
-        if (!as) {
-            scheduler_thread_release(thread);
-            continue;
-        }
-        int duplicate = 0;
-        for (uint32_t j = 0; j < count; j++) {
-            if (spaces[j].address_space == as) {
-                duplicate = 1;
-                break;
-            }
-        }
-        if (duplicate) {
-            scheduler_thread_release(thread);
-            continue;
-        }
-        if (vm_address_pin(&as->vm) != NEVA_STATUS_OK) {
-            scheduler_thread_release(thread);
-            vm_object_spaces_release(spaces, count);
-            return NEVA_STATUS_BUSY;
-        }
-        spaces[count++] = (VmObjectSpacePin){
-            .thread = thread,
-            .address_space = as,
-        };
-    }
-    *count_out = count;
-    return NEVA_STATUS_OK;
-}
 #endif
+}
+
+void vm_object_rmap_link(void* object_ptr, VmArea* area, void* owner_state) {
+    VmObject* object = (VmObject*)object_ptr;
+    if (!object || !area) return;
+    uint64_t irq_state = spinlock_acquire_irqsave(&object->rmap_lock);
+    if (!area->rmap_linked) {
+        area->rmap_owner = owner_state;
+        area->rmap_prev = NULL;
+        area->rmap_next = object->rmap_head;
+        if (object->rmap_head) object->rmap_head->rmap_prev = area;
+        object->rmap_head = area;
+        area->rmap_linked = 1U;
+        __atomic_store_n(&object->rmap_generation,
+                         object->rmap_generation + 1U, __ATOMIC_RELEASE);
+    }
+    spinlock_release(&object->rmap_lock);
+    spinlock_irq_restore(irq_state);
+}
+
+void vm_object_rmap_unlink(void* object_ptr, VmArea* area, void* owner_state) {
+    (void)owner_state;
+    VmObject* object = (VmObject*)object_ptr;
+    if (!object || !area) return;
+    uint64_t irq_state = spinlock_acquire_irqsave(&object->rmap_lock);
+    if (area->rmap_linked) {
+        if (area->rmap_prev) area->rmap_prev->rmap_next = area->rmap_next;
+        else if (object->rmap_head == area) object->rmap_head = area->rmap_next;
+        if (area->rmap_next) area->rmap_next->rmap_prev = area->rmap_prev;
+        area->rmap_prev = NULL;
+        area->rmap_next = NULL;
+        area->rmap_owner = NULL;
+        area->rmap_linked = 0U;
+    }
+    spinlock_release(&object->rmap_lock);
+    spinlock_irq_restore(irq_state);
+}
 
 NevaStatus vm_object_add_seals(VmObject* object, uint32_t seals,
                                uint32_t* current_seals_out) {
@@ -772,64 +767,78 @@ NevaStatus vm_object_add_seals(VmObject* object, uint32_t seals,
         return NEVA_STATUS_OK;
     }
 
-#ifndef NEVA_HOST_TEST
-    VmObjectSpacePin* spaces = NULL;
-    uint32_t space_count = 0;
-    if ((seals & VM_OBJECT_SEAL_WRITE) != 0) {
-        spaces = (VmObjectSpacePin*)kmalloc(
-            sizeof(VmObjectSpacePin) * NEVA_MAX_THREADS);
-        if (!spaces) return NEVA_STATUS_NO_MEMORY;
-        NevaStatus collect_status = vm_object_spaces_collect(
-            spaces, &space_count);
-        if (collect_status != NEVA_STATUS_OK) {
-            kfree(spaces);
-            return collect_status;
-        }
-    }
-#endif
-
-    uint64_t irq_state = spinlock_acquire_irqsave(&object->lock);
     NevaStatus status = NEVA_STATUS_OK;
+    uint32_t result_seals = 0;
+#ifndef NEVA_HOST_TEST
+    for (uint32_t attempt = 0; attempt < 8U; attempt++) {
+        VmObjectSpaceSet space_set = { 0 };
+        if ((seals & VM_OBJECT_SEAL_WRITE) != 0) {
+            status = vm_object_space_set_collect(object, &space_set);
+            if (status != NEVA_STATUS_OK) return status;
+        }
+        uint64_t irq_state = spinlock_acquire_irqsave(&object->lock);
+        status = NEVA_STATUS_OK;
+        int retry = 0;
+        if (object->revoked) {
+            status = NEVA_STATUS_STALE;
+        } else if ((object->seals & VM_OBJECT_SEAL_SEAL) != 0) {
+            status = NEVA_STATUS_ACCESS_DENIED;
+        } else if ((seals & VM_OBJECT_SEAL_WRITE) != 0
+                   && __atomic_load_n(&object->rmap_generation,
+                                      __ATOMIC_ACQUIRE)
+                          != space_set.rmap_generation) {
+            retry = 1;
+        }
+        if (!retry && status == NEVA_STATUS_OK
+            && (seals & VM_OBJECT_SEAL_WRITE) != 0) {
+            __atomic_store_n(&object->sealing_write, 1U, __ATOMIC_RELEASE);
+            for (uint32_t i = 0; i < space_set.count && status == NEVA_STATUS_OK;
+                 i++) {
+                AddressSpace* as = space_set.spaces[i];
+                uint64_t vm_irq = vm_address_lock(&as->vm);
+                for (const VmArea* area = as->vm.areas.head; area;
+                     area = area->next) {
+                    if (area->kind == VM_AREA_VM_OBJECT && area->object == object
+                        && (area->map_flags & VM_MAP_SHARED) != 0
+                        && (area->prot & VM_PROT_WRITE) != 0) {
+                        status = NEVA_STATUS_BUSY;
+                        break;
+                    }
+                }
+                vm_address_unlock(&as->vm, vm_irq);
+            }
+            if (status == NEVA_STATUS_OK
+                && __atomic_load_n(&object->rmap_generation, __ATOMIC_ACQUIRE)
+                       != space_set.rmap_generation) {
+                retry = 1;
+            }
+        }
+        result_seals = object->seals;
+        if (!retry && status == NEVA_STATUS_OK) {
+            result_seals = object->seals | seals;
+            __atomic_store_n(&object->seals, result_seals, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&object->sealing_write, 0U, __ATOMIC_RELEASE);
+        spinlock_release(&object->lock);
+        spinlock_irq_restore(irq_state);
+        vm_object_space_set_release(&space_set);
+        if (!retry) break;
+        status = NEVA_STATUS_BUSY;
+    }
+#else
+    uint64_t irq_state = spinlock_acquire_irqsave(&object->lock);
     if (object->revoked) {
         status = NEVA_STATUS_STALE;
     } else if ((object->seals & VM_OBJECT_SEAL_SEAL) != 0) {
         status = NEVA_STATUS_ACCESS_DENIED;
     }
-#ifndef NEVA_HOST_TEST
-    if (status == NEVA_STATUS_OK && (seals & VM_OBJECT_SEAL_WRITE) != 0) {
-        // Publish sealing_write before scanning address spaces so concurrent
-        // mprotect() write upgrades fail closed with BUSY under as->vm.lock.
-        __atomic_store_n(&object->sealing_write, 1U, __ATOMIC_RELEASE);
-        for (uint32_t i = 0; i < space_count && status == NEVA_STATUS_OK; i++) {
-            AddressSpace* as = spaces[i].address_space;
-            uint64_t vm_irq = vm_address_lock(&as->vm);
-            for (const VmArea* area = as->vm.areas.head; area;
-                 area = area->next) {
-                if (area->kind == VM_AREA_VM_OBJECT && area->object == object
-                    && (area->map_flags & VM_MAP_SHARED) != 0
-                    && (area->prot & VM_PROT_WRITE) != 0) {
-                    status = NEVA_STATUS_BUSY;
-                    break;
-                }
-            }
-            vm_address_unlock(&as->vm, vm_irq);
-        }
-    }
-#endif
-    uint32_t result_seals = object->seals;
+    result_seals = object->seals;
     if (status == NEVA_STATUS_OK) {
         result_seals = object->seals | seals;
         __atomic_store_n(&object->seals, result_seals, __ATOMIC_RELEASE);
     }
-    __atomic_store_n(&object->sealing_write, 0U, __ATOMIC_RELEASE);
     spinlock_release(&object->lock);
     spinlock_irq_restore(irq_state);
-
-#ifndef NEVA_HOST_TEST
-    if (spaces) {
-        vm_object_spaces_release(spaces, space_count);
-        kfree(spaces);
-    }
 #endif
     if (status == NEVA_STATUS_OK && current_seals_out) {
         *current_seals_out = result_seals;
@@ -841,50 +850,55 @@ NevaStatus vm_object_revoke(VmObject* object) {
     if (!object) return NEVA_STATUS_INVALID_ARGUMENT;
 
 #ifndef NEVA_HOST_TEST
-    VmObjectSpacePin* spaces = (VmObjectSpacePin*)kmalloc(
-        sizeof(VmObjectSpacePin) * NEVA_MAX_THREADS);
-    if (!spaces) return NEVA_STATUS_NO_MEMORY;
-    uint32_t space_count = 0;
-    NevaStatus status = vm_object_spaces_collect(spaces, &space_count);
-    if (status != NEVA_STATUS_OK) {
-        kfree(spaces);
-        return status;
-    }
-#endif
+    for (uint32_t attempt = 0; attempt < 8U; attempt++) {
+        VmObjectSpaceSet space_set = { 0 };
+        NevaStatus status = vm_object_space_set_collect(object, &space_set);
+        if (status != NEVA_STATUS_OK) return status;
 
+        uint64_t irq_state = spinlock_acquire_irqsave(&object->lock);
+        __atomic_store_n(&object->revoked, 1U, __ATOMIC_RELEASE);
+        if (object->generation < UINT64_MAX) {
+            object->generation++;
+        }
+        for (uint32_t i = 0; i < space_set.count; i++) {
+            AddressSpace* as = space_set.spaces[i];
+            uint64_t vm_irq = vm_address_lock(&as->vm);
+            int zapped_any = 0;
+            for (const VmArea* area = as->vm.areas.head; area;
+                 area = area->next) {
+                if (area->kind != VM_AREA_VM_OBJECT || area->object != object) {
+                    continue;
+                }
+                (void)vm_fault_page_cancel_range(&as->vm, area->start,
+                                                 area->end);
+                mmu_unmap_range(as, area->start, area->end);
+                mmu_prune_empty_user_tables(as, area->start, area->end);
+                zapped_any = 1;
+            }
+            if (zapped_any) {
+                mmu_tlb_invalidate_address_space(as);
+            }
+            vm_address_unlock(&as->vm, vm_irq);
+        }
+        int changed = __atomic_load_n(&object->rmap_generation,
+                                      __ATOMIC_ACQUIRE)
+            != space_set.rmap_generation;
+        spinlock_release(&object->lock);
+        spinlock_irq_restore(irq_state);
+        vm_object_space_set_release(&space_set);
+        if (!changed) return NEVA_STATUS_OK;
+    }
+    return NEVA_STATUS_BUSY;
+#else
     uint64_t irq_state = spinlock_acquire_irqsave(&object->lock);
     __atomic_store_n(&object->revoked, 1U, __ATOMIC_RELEASE);
     if (object->generation < UINT64_MAX) {
         object->generation++;
     }
-#ifndef NEVA_HOST_TEST
-    for (uint32_t i = 0; i < space_count; i++) {
-        AddressSpace* as = spaces[i].address_space;
-        uint64_t vm_irq = vm_address_lock(&as->vm);
-        int zapped_any = 0;
-        for (const VmArea* area = as->vm.areas.head; area; area = area->next) {
-            if (area->kind != VM_AREA_VM_OBJECT || area->object != object) {
-                continue;
-            }
-            (void)vm_fault_page_cancel_range(&as->vm, area->start, area->end);
-            mmu_unmap_range(as, area->start, area->end);
-            mmu_prune_empty_user_tables(as, area->start, area->end);
-            zapped_any = 1;
-        }
-        if (zapped_any) {
-            mmu_tlb_invalidate_address_space(as);
-        }
-        vm_address_unlock(&as->vm, vm_irq);
-    }
-#endif
     spinlock_release(&object->lock);
     spinlock_irq_restore(irq_state);
-
-#ifndef NEVA_HOST_TEST
-    vm_object_spaces_release(spaces, space_count);
-    kfree(spaces);
-#endif
     return NEVA_STATUS_OK;
+#endif
 }
 
 static uint64_t vm_object_rpc(NevaObject* base, const NevaMessage* message) {
@@ -1227,6 +1241,8 @@ VmObject* vm_object_create_anonymous(uint64_t size_bytes,
 
     object_init_typed(&object->base, &vm_object_vtable,
                       NEVA_OBJECT_VM_OBJECT);
+    vm_object_ensure_rmap_hooks();
+    spinlock_init(&object->rmap_lock);
     object->object_id = object_id;
     object->generation = 1;
     object->size_bytes = size_bytes;
@@ -1266,6 +1282,8 @@ VmObject* vm_object_create_device_aperture(NevaObject* owner,
 
     object_init_typed(&object->base, &vm_object_vtable,
                       NEVA_OBJECT_VM_OBJECT);
+    vm_object_ensure_rmap_hooks();
+    spinlock_init(&object->rmap_lock);
     object->object_id = object_id;
     object->generation = 1;
     object->size_bytes = size_bytes;
@@ -1325,6 +1343,8 @@ VmObject* vm_object_create_pager(
 
     object_init_typed(&object->base, &vm_object_vtable,
                       NEVA_OBJECT_VM_OBJECT);
+    vm_object_ensure_rmap_hooks();
+    spinlock_init(&object->rmap_lock);
     object->object_id = object_id;
     object->generation = 1;
     object->size_bytes = request->size_bytes;

@@ -124,19 +124,36 @@ int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
     int activation = 0;
     NevaEvent* receive_event = NULL;
     uint8_t async_slot = 0;
+    int async_slot_reserved = 0;
+    uint64_t reserved_invocation = 0;
+    if (asynchronous) {
+        uint64_t ipc_flags = ipc_rendezvous_lock();
+        async_slot = NEVA_SERVICE_CALLS_PER_PROCESS_MAX;
+        for (uint8_t s = 0; s < NEVA_SERVICE_CALLS_PER_PROCESS_MAX; s++) {
+            if (!caller->service_async_ports[s]) {
+                async_slot = s;
+                caller->service_async_ports[s] = object_acquire(&port->base);
+                caller->service_async_invocations[s] = 0;
+                async_slot_reserved = 1;
+                break;
+            }
+        }
+        ipc_rendezvous_unlock(ipc_flags);
+        if (!async_slot_reserved) {
+            status = NEVA_STATUS_LIMIT_REACHED;
+        }
+    }
     uint64_t flags = spinlock_acquire_irqsave(&port->lock);
     uint32_t caller_calls = 0;
-    uint8_t used_slots = 0;
     for (uint32_t i = 0; i < port->inflight_limit; i++) {
         if (port->calls[i].state != SERVICE_CALL_FREE
             && port->calls[i].caller_pid == caller->id) {
             caller_calls++;
-            if (port->calls[i].asynchronous) {
-                used_slots |= (uint8_t)(1U << port->calls[i].async_slot);
-            }
         }
     }
-    if (caller_calls >= NEVA_SERVICE_CALLS_PER_PROCESS_MAX) {
+    if (status != NEVA_STATUS_OK) {
+        // Keep pre-lock async slot reservation error.
+    } else if (caller_calls >= NEVA_SERVICE_CALLS_PER_PROCESS_MAX) {
         status = NEVA_STATUS_LIMIT_REACHED;
     } else if (!port->current_binding
                && (port->flags & NEVA_SERVICE_PORT_FLAG_ACTIVATABLE) == 0) {
@@ -158,15 +175,6 @@ int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
         }
         if (!call) status = NEVA_STATUS_LIMIT_REACHED;
     }
-    if (status == NEVA_STATUS_OK && asynchronous) {
-        while (async_slot < NEVA_SERVICE_CALLS_PER_PROCESS_MAX
-               && (used_slots & (1U << async_slot)) != 0) {
-            async_slot++;
-        }
-        if (async_slot >= NEVA_SERVICE_CALLS_PER_PROCESS_MAX) {
-            status = NEVA_STATUS_LIMIT_REACHED;
-        }
-    }
     if (status == NEVA_STATUS_OK && port->next_queue_sequence == 0) {
         status = NEVA_STATUS_LIMIT_REACHED;
     }
@@ -174,6 +182,8 @@ int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
         object_acquire(&port->base); // Queue ownership.
         uint64_t invocation = port->next_invocation++;
         if (invocation == 0) invocation = port->next_invocation++;
+        reserved_invocation = ((uint64_t)port->generation << 32)
+            | (uint32_t)invocation;
         *call = (ServiceCall){
             .queue_sequence = port->next_queue_sequence++,
             .state = SERVICE_CALL_QUEUED,
@@ -187,8 +197,7 @@ int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
             .caller_egid = caller->egid,
             .method = (uint32_t)frame->x[1],
             .remote_object_type = remote->base.type,
-            .invocation_id = ((uint64_t)port->generation << 32)
-                | (uint32_t)invocation,
+            .invocation_id = reserved_invocation,
             .interface_id = remote->interface_id,
             .object_id = remote->object_id,
             .arg0 = frame->x[2],
@@ -216,6 +225,23 @@ int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
     }
     spinlock_release(&port->lock);
     spinlock_irq_restore(flags);
+    if (async_slot_reserved) {
+        NevaServicePort* dropped_slot_port = NULL;
+        uint64_t ipc_flags = ipc_rendezvous_lock();
+        if (status == NEVA_STATUS_OK) {
+            if (caller->service_async_ports[async_slot] == port) {
+                caller->service_async_invocations[async_slot] =
+                    reserved_invocation;
+            }
+        } else if (caller->service_async_ports[async_slot] == port) {
+            dropped_slot_port =
+                (NevaServicePort*)caller->service_async_ports[async_slot];
+            caller->service_async_ports[async_slot] = NULL;
+            caller->service_async_invocations[async_slot] = 0;
+        }
+        ipc_rendezvous_unlock(ipc_flags);
+        if (dropped_slot_port) object_release(&dropped_slot_port->base);
+    }
     object_release(object);
     if (status != NEVA_STATUS_OK) {
         if (!asynchronous) {

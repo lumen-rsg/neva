@@ -168,6 +168,7 @@ void service_process_exec_committed(NevaThread* thread) {
         spinlock_release(&process->lock);
         spinlock_irq_restore(flags);
     }
+    service_release_thread_async_slots(thread);
     service_cancel_calls(thread->id);
 }
 
@@ -245,7 +246,12 @@ static void process_notify_exit(NevaProcessObject* process) {
 }
 
 void service_process_resources_released(NevaThread* thread) {
-    if (!thread || !thread->service_process || !thread->service_domain) return;
+    if (!thread) return;
+    service_release_thread_async_slots(thread);
+    if (!thread->service_process || !thread->service_domain) {
+        service_cancel_calls(thread->id);
+        return;
+    }
     NevaProcessObject* process = thread->service_process;
     int bootstrap_init_died = process == g_bootstrap_init_process;
     device_resource_domain_released((NevaObject*)thread->service_domain);

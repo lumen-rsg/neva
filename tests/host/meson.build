@@ -578,3 +578,20 @@ cow_copyout_test = executable(
     install: false,
 )
 test('cow-copyout', cow_copyout_test, suite: 'host')
+
+wave2_abi_test = executable(
+    'wave2_abi_test',
+    files(
+        'wave2_abi_test.c',
+        '../../core/shm.c',
+        '../../core/service/port.c',
+        '../../core/cap/rights.c',
+        '../../core/spinlock.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST', '-UNDEBUG'],
+    include_directories: host_include_dirs,
+    link_with: physical_access_native,
+    install: false,
+)
+test('wave2-abi', wave2_abi_test, suite: 'host')

@@ -7,6 +7,7 @@ void vm_address_state_init(VmAddressState* state) {
     vm_area_map_init(&state->areas);
     state->quota = (VmQuota){ 0 };
     state->areas.quota = &state->quota;
+    state->areas.owner_state = state;
     state->retained_pages = NULL;
     for (size_t i = 0; i < VM_RETAINED_INLINE_BUCKETS; i++) {
         state->retained_inline_buckets[i] = NULL;

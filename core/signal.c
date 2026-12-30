@@ -145,6 +145,10 @@ uint64_t signal_prepare_user_return(TrapFrame* frame) {
     }
     NevaThread* current = scheduler_current_thread();
     if (!current) return (uint64_t)frame;
+    if (__builtin_expect(
+            current->service_recv_resume_handle != NEVA_INVALID_HANDLE, 0)) {
+        service_syscall_recv_resume(frame, current);
+    }
     service_process_refresh_job_control(current);
     if (__atomic_load_n(&current->signals.pending, __ATOMIC_ACQUIRE) == 0U
         && __atomic_load_n(&current->state, __ATOMIC_ACQUIRE) != THREAD_STOPPED) {

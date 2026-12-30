@@ -396,6 +396,7 @@ static void* begin_request_thread(void* context_pointer) {
 int main(void) {
     int failed = 0;
     vm_area_pool_init();
+    vm_area_register_rmap_hooks(vm_object_rmap_link, vm_object_rmap_unlink);
 
     NevaObject port;
     NevaObject domain;

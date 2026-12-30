@@ -69,6 +69,7 @@ void trap_sys_setgid(TrapFrame* frame);
 void trap_sys_seteuid(TrapFrame* frame);
 void trap_sys_setegid(TrapFrame* frame);
 void trap_sys_getgroups(TrapFrame* frame);
+void trap_sys_setgroups(TrapFrame* frame);
 void trap_sys_credential_mint(TrapFrame* frame);
 void trap_sys_credential_apply(TrapFrame* frame);
 void service_process_sync_credentials(NevaThread* thread);

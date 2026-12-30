@@ -72,21 +72,16 @@ static int default_shm_validate(void* ctx, uint32_t handle,
         handle, NET_SHM_RPC_QUERY,
         (uint64_t)(uintptr_t)&info, sizeof(info), handle);
     NevaStatus status = (NevaStatus)rc;
-    if (status == NEVA_STATUS_OK) {
-        uint32_t rw = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE;
-        if (info.magic != NET_SHM_INFO_MAGIC
-            || info.version != NET_SHM_ABI_VERSION
-            || info.size != sizeof(info)
-            || info.byte_size < required_bytes
-            || (info.rights & rw) != rw) {
-            return -1;
-        }
-        return 0;
+    if (status != NEVA_STATUS_OK) return -1;
+    uint32_t rw = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE;
+    if (info.magic != NET_SHM_INFO_MAGIC
+        || info.version != NET_SHM_ABI_VERSION
+        || info.size != sizeof(info)
+        || info.byte_size < required_bytes
+        || (info.rights & rw) != rw) {
+        return -1;
     }
-    if (status == NEVA_STATUS_NOT_SUPPORTED || rc == -1) {
-        return 0;
-    }
-    return -1;
+    return 0;
 }
 #endif
 

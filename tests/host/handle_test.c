@@ -3,6 +3,7 @@
 #include "vfs.h"
 #include "event.h"
 #include "service.h"
+#include "shm.h"
 #include "system.h"
 #include "vm_object.h"
 #include "cap/cap_internal.h"
@@ -676,6 +677,36 @@ int main(void) {
         failed += expect(scaled_obj.ref_count == 0
                          && scaled_obj.cap_refs == NULL,
                          "batched release-all frees remaining >64 handles cleanly");
+    }
+
+    {
+        NevaThread shm_proc = { .id = 32 };
+        NevaObject shm_obj;
+        object_init_typed(&shm_obj, &test_vtable, NEVA_OBJECT_SHM);
+        failed += expect(handle_table_init(&shm_proc) == 0,
+                         "shm query handle table initialized");
+        neva_handle_t ro_transfer = process_handle_register(
+            &shm_proc, &shm_obj, HANDLE_RIGHT_READ | HANDLE_RIGHT_TRANSFER);
+        neva_handle_t wo_only = process_handle_register(
+            &shm_proc, &shm_obj, HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
+        uint32_t out_rights = 0;
+        NevaObject* got = process_handle_acquire_rpc(
+            &shm_proc, ro_transfer, SHM_RPC_QUERY, &out_rights);
+        failed += expect(got == &shm_obj
+                         && out_rights == (HANDLE_RIGHT_READ | HANDLE_RIGHT_TRANSFER),
+                         "SHM_RPC_QUERY succeeds on attenuated READ|TRANSFER SHM without RPC right");
+        if (got) object_release(got);
+        NevaObject* denied_wo = process_handle_acquire_rpc(
+            &shm_proc, wo_only, SHM_RPC_QUERY, NULL);
+        failed += expect(denied_wo == NULL,
+                         "SHM_RPC_QUERY rejects SHM handle lacking READ right");
+        if (denied_wo) object_release(denied_wo);
+        NevaObject* denied_unknown = process_handle_acquire_rpc(
+            &shm_proc, ro_transfer, 99U, NULL);
+        failed += expect(denied_unknown == NULL,
+                         "non-query SHM RPC still requires HANDLE_RIGHT_RPC");
+        if (denied_unknown) object_release(denied_unknown);
+        process_handle_release_all(&shm_proc);
     }
 
     if (failed != 0) return 1;

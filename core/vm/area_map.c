@@ -103,6 +103,7 @@ void vm_area_map_init(VmAreaMap* map) {
     map->find_index_count = 0;
     map->area_count = 0;
     map->quota = NULL;
+    map->owner_state = NULL;
 }
 
 void vm_area_map_destroy(VmAreaMap* map) {
@@ -113,6 +114,7 @@ void vm_area_map_destroy(VmAreaMap* map) {
         if (map->quota) {
             vm_quota_area_release(map->quota, area, area->start, area->end);
         }
+        vm_area_rmap_unlink(area);
         vm_area_release_backing(area);
         vm_area_node_release(area);
         area = next;
@@ -173,6 +175,7 @@ NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec) {
             previous->end = next->end;
             previous->next = next->next;
             map->area_count--;
+            vm_area_rmap_unlink(next);
             vm_area_release_backing(next);
             vm_area_node_release(next);
             vm_area_map_rebuild_index(map);
@@ -190,6 +193,7 @@ NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec) {
     if (previous) previous->next = inserted;
     else map->head = inserted;
     map->area_count++;
+    vm_area_rmap_link(map, inserted);
     vm_area_map_rebuild_index(map);
     return NEVA_STATUS_OK;
 }
@@ -300,6 +304,7 @@ void vm_area_remove_commit(VmAreaRemoval* removal) {
             if (previous) previous->next = area;
             else map->head = area;
             map->area_count--;
+            vm_area_rmap_unlink(removed);
             vm_area_release_backing(removed);
             vm_area_node_release(removed);
             continue;
@@ -323,6 +328,7 @@ void vm_area_remove_commit(VmAreaRemoval* removal) {
         area->end = start;
         area->next = split_node;
         map->area_count++;
+        vm_area_rmap_link(map, split_node);
         split_node = NULL;
         break;
     }

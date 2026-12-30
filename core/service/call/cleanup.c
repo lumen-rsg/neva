@@ -112,6 +112,7 @@ void service_try_wake_async_waiter(NevaServicePort* port, NevaThread* caller,
                                    uint64_t invocation, uint8_t async_slot) {
     if (!port || !caller) return;
     ServiceCall ready = { 0 };
+    NevaServicePort* slot_port = NULL;
     uint64_t ipc_flags = ipc_rendezvous_lock();
     if ((caller->state == THREAD_BLOCKED || caller->state == THREAD_STOPPED)
         && caller->wait.reason == BLOCK_REASON_IPC_ASYNC
@@ -132,6 +133,13 @@ void service_try_wake_async_waiter(NevaServicePort* port, NevaThread* caller,
         spinlock_release(&port->lock);
         spinlock_irq_restore(flags);
         if (ready.invocation_id != 0) {
+            if (ready.async_slot < NEVA_SERVICE_CALLS_PER_PROCESS_MAX
+                && caller->service_async_ports[ready.async_slot] == port) {
+                slot_port =
+                    (NevaServicePort*)caller->service_async_ports[ready.async_slot];
+                caller->service_async_ports[ready.async_slot] = NULL;
+                caller->service_async_invocations[ready.async_slot] = 0;
+            }
             TrapFrame* caller_frame = (TrapFrame*)caller->kernel_sp;
             caller_frame->x[0] = ready.async_slot;
             caller_frame->x[1] = ready.result;
@@ -145,5 +153,6 @@ void service_try_wake_async_waiter(NevaServicePort* port, NevaThread* caller,
     if (ready.invocation_id != 0) {
         service_release_call_resources(port, &ready);
         object_release(&port->base);
+        if (slot_port) object_release(&slot_port->base);
     }
 }

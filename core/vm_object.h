@@ -6,7 +6,9 @@
 #include "pager.h"
 #include "spinlock.h"
 
+struct AddressSpace;
 struct PagerObject;
+struct VmArea;
 struct VmAreaBacking;
 struct VmObject;
 
@@ -59,7 +61,27 @@ typedef struct VmObject {
     VmObjectResidentPage* resident_inline_buckets[VM_OBJECT_INLINE_BUCKETS];
     VmObjectResidentPage** resident_buckets;
     uint32_t resident_bucket_mask;
+    SpinLock rmap_lock;
+    struct VmArea* rmap_head;
+    uint64_t rmap_generation;
 } VmObject;
+
+#define VM_OBJECT_STACK_SPACES 16U
+
+typedef struct {
+    struct AddressSpace* inline_spaces[VM_OBJECT_STACK_SPACES];
+    struct AddressSpace** spaces;
+    uint32_t count;
+    uint64_t rmap_generation;
+} VmObjectSpaceSet;
+
+void vm_object_rmap_link(void* object_ptr, struct VmArea* area,
+                         void* owner_state);
+void vm_object_rmap_unlink(void* object_ptr, struct VmArea* area,
+                           void* owner_state);
+NevaStatus vm_object_space_set_collect(VmObject* object,
+                                       VmObjectSpaceSet* set);
+void vm_object_space_set_release(VmObjectSpaceSet* set);
 
 NevaStatus vm_object_validate_anonymous(uint64_t size_bytes,
                                         VmProt max_prot, uint32_t flags);

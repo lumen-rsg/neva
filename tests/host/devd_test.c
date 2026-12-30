@@ -94,6 +94,18 @@ static void test_hardware_matching(void) {
                0x1234U, NEVA_HARDWARE_ID(NEVA_BUS_PCI, 0x9999U),
                NEVA_DEVICE_NETWORK) == NULL);
 
+    const NevaDriverMatchRule* rk_sd = neva_devd_match_hardware(
+        0x2207U, NEVA_HW_ID_RK3588_SDMMC, NEVA_DEVICE_BLOCK);
+    assert(rk_sd != NULL);
+    assert(strcmp(rk_sd->driver_artifact, "drv-dw-sd") == 0);
+    assert(rk_sd->interface_id == NEVA_BLOCK_VOLUME_INTERFACE_ID);
+
+    const NevaDriverMatchRule* rk_usb = neva_devd_match_hardware(
+        0x2207U, NEVA_HW_ID_RK3588_USB, NEVA_DEVICE_USB);
+    assert(rk_usb != NULL);
+    assert(strcmp(rk_usb->driver_artifact, "drv-rk3588-usb") == 0);
+    assert(strcmp(rk_usb->name_prefix, "usb") == 0);
+
     const NevaDriverMatchRule* ram = neva_devd_ram_disk_rule();
     assert(ram != NULL);
     assert(strcmp(ram->driver_artifact, "drv-ram-blk") == 0);
@@ -222,6 +234,14 @@ static void test_devmgr_registry_and_rpc(void) {
     open_req.requested_rights = HANDLE_RIGHT_ADMIN;
     assert(neva_devmgr_serve_call(&mgr, &o_call, &reply_handle)
            == NEVA_STATUS_INVALID_ARGUMENT);
+
+    // 8. State transitions (resetting -> online -> offline) bump generation.
+    uint32_t prev_gen = mgr.generation;
+    assert(neva_devmgr_set_state(&mgr, net_id, NEVA_LDEV_STATE_RESETTING) == 0);
+    assert(mgr.generation == prev_gen + 1U);
+    assert(neva_devmgr_set_state(&mgr, net_id, NEVA_LDEV_STATE_ONLINE) == 0);
+    assert(mgr.generation == prev_gen + 2U);
+    assert(neva_devmgr_set_state(&mgr, 9999ULL, NEVA_LDEV_STATE_OFFLINE) == -1);
 }
 
 int main(void) {

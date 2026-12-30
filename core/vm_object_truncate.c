@@ -13,58 +13,100 @@
 extern void* kmalloc(size_t size);
 extern void kfree(void* pointer);
 
-typedef struct {
-    NevaThread* thread;
-    AddressSpace* address_space;
-} VmObjectTruncateSpace;
-
-static void truncate_spaces_release(VmObjectTruncateSpace* spaces,
-                                    uint32_t count) {
-    while (count > 0) {
-        VmObjectTruncateSpace* space = &spaces[--count];
-        vm_address_unpin(&space->address_space->vm);
-        scheduler_thread_release(space->thread);
-    }
+static inline AddressSpace* vm_object_space_from_owner(void* owner_state) {
+    if (!owner_state) return NULL;
+    return (AddressSpace*)((uint8_t*)owner_state - offsetof(AddressSpace, vm));
 }
 
-static NevaStatus truncate_spaces_collect(VmObjectTruncateSpace* spaces,
-                                          uint32_t* count_out) {
-    if (!spaces || !count_out || *count_out != 0) {
-        return NEVA_STATUS_INVALID_ARGUMENT;
-    }
-    uint32_t count = 0;
-    for (int index = 0; index < NEVA_MAX_THREADS; index++) {
-        NevaThread* thread = scheduler_get_thread(index);
-        if (!thread) continue;
-        AddressSpace* address_space = thread->address_space;
-        if (!address_space) {
-            scheduler_thread_release(thread);
-            continue;
+void vm_object_space_set_release(VmObjectSpaceSet* set) {
+    if (!set) return;
+    if (set->spaces) {
+        while (set->count > 0) {
+            AddressSpace* as = set->spaces[--set->count];
+            vm_address_unpin(&as->vm);
         }
+        if (set->spaces != set->inline_spaces) {
+            kfree(set->spaces);
+        }
+    }
+    set->spaces = NULL;
+    set->count = 0;
+    set->rmap_generation = 0;
+}
+
+static NevaStatus vm_object_collect_into(VmObject* object,
+                                         AddressSpace** spaces,
+                                         uint32_t capacity,
+                                         uint32_t* count_out,
+                                         uint64_t* gen_out) {
+    uint32_t count = 0;
+    NevaStatus status = NEVA_STATUS_OK;
+    uint64_t rmap_irq = spinlock_acquire_irqsave(&object->rmap_lock);
+    uint64_t gen = object->rmap_generation;
+    for (const VmArea* area = object->rmap_head; area; area = area->rmap_next) {
+        AddressSpace* as = vm_object_space_from_owner(area->rmap_owner);
+        if (!as) continue;
         int duplicate = 0;
-        for (uint32_t existing = 0; existing < count; existing++) {
-            if (spaces[existing].address_space == address_space) {
+        for (uint32_t i = 0; i < count; i++) {
+            if (spaces[i] == as) {
                 duplicate = 1;
                 break;
             }
         }
-        if (duplicate) {
-            scheduler_thread_release(thread);
-            continue;
+        if (duplicate) continue;
+        if (count >= capacity) {
+            status = NEVA_STATUS_LIMIT_REACHED;
+            break;
         }
-        NevaStatus status = vm_address_pin(&address_space->vm);
-        if (status != NEVA_STATUS_OK) {
-            scheduler_thread_release(thread);
-            truncate_spaces_release(spaces, count);
-            return NEVA_STATUS_BUSY;
+        if (vm_address_pin(&as->vm) != NEVA_STATUS_OK) {
+            status = NEVA_STATUS_BUSY;
+            break;
         }
-        spaces[count++] = (VmObjectTruncateSpace){
-            .thread = thread,
-            .address_space = address_space,
-        };
+        spaces[count++] = as;
+    }
+    spinlock_release(&object->rmap_lock);
+    spinlock_irq_restore(rmap_irq);
+
+    if (status != NEVA_STATUS_OK) {
+        while (count > 0) {
+            vm_address_unpin(&spaces[--count]->vm);
+        }
+        return status;
     }
     *count_out = count;
+    *gen_out = gen;
     return NEVA_STATUS_OK;
+}
+
+NevaStatus vm_object_space_set_collect(VmObject* object,
+                                       VmObjectSpaceSet* set) {
+    if (!object || !set) return NEVA_STATUS_INVALID_ARGUMENT;
+    set->spaces = set->inline_spaces;
+    set->count = 0;
+    set->rmap_generation = 0;
+    NevaStatus status = vm_object_collect_into(
+        object, set->inline_spaces, VM_OBJECT_STACK_SPACES,
+        &set->count, &set->rmap_generation);
+    if (status != NEVA_STATUS_LIMIT_REACHED) {
+        if (status != NEVA_STATUS_OK) set->spaces = NULL;
+        return status;
+    }
+    AddressSpace** heap_spaces = (AddressSpace**)kmalloc(
+        sizeof(AddressSpace*) * NEVA_MAX_THREADS);
+    if (!heap_spaces) {
+        set->spaces = NULL;
+        return NEVA_STATUS_NO_MEMORY;
+    }
+    set->spaces = heap_spaces;
+    status = vm_object_collect_into(
+        object, heap_spaces, NEVA_MAX_THREADS,
+        &set->count, &set->rmap_generation);
+    if (status != NEVA_STATUS_OK) {
+        kfree(heap_spaces);
+        set->spaces = NULL;
+        set->count = 0;
+    }
+    return status;
 }
 
 static VmObjectResidentPage* truncate_resident_find(
@@ -154,158 +196,172 @@ NevaStatus vm_object_truncate(VmObject* object, uint64_t offset,
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
 
-    VmObjectTruncateSpace* spaces = (VmObjectTruncateSpace*)kmalloc(
-        sizeof(VmObjectTruncateSpace) * NEVA_MAX_THREADS);
-    if (!spaces) return NEVA_STATUS_NO_MEMORY;
-    uint32_t space_count = 0;
-    NevaStatus status = truncate_spaces_collect(spaces, &space_count);
-    if (status != NEVA_STATUS_OK) {
-        kfree(spaces);
-        return status;
-    }
-
+    VmObjectSpaceSet space_set = { 0 };
+    NevaStatus status = NEVA_STATUS_BUSY;
     PagerRequestRecord* cancelled[PAGER_REQUEST_MAX_IN_FLIGHT] = { 0 };
     uint32_t cancelled_count = 0;
     VmObjectResidentPage* evicted = NULL;
     uint64_t evicted_pages = 0;
-    uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
-    uint64_t pager_irq_state = spinlock_acquire_irqsave(
-        &object->pager->lock);
-    uint64_t old_size = object->size_bytes;
-    uint64_t new_generation = object->generation + 1U;
-    uint64_t new_page_count = new_size / USER_PAGE_SIZE;
 
-    if (expected_generation == 0
-        || expected_generation != object->generation
-        || object->pager_generation != object->pager->generation) {
-        status = NEVA_STATUS_STALE;
-    } else if ((object->flags & VM_OBJECT_FLAG_RESIZABLE) == 0
-               || (object->seals & VM_OBJECT_SEAL_SHRINK) != 0) {
-        status = NEVA_STATUS_ACCESS_DENIED;
-    } else if (object->generation == UINT64_MAX) {
-        status = NEVA_STATUS_LIMIT_REACHED;
-    } else if (new_size >= old_size || offset != new_size
-               || length != old_size - new_size) {
-        status = NEVA_STATUS_INVALID_ARGUMENT;
-    }
+    for (uint32_t attempt = 0; attempt < 8U; attempt++) {
+        cancelled_count = 0;
+        evicted = NULL;
+        evicted_pages = 0;
+        status = vm_object_space_set_collect(object, &space_set);
+        if (status != NEVA_STATUS_OK) return status;
 
-    if (status == NEVA_STATUS_OK) {
-        for (PagerRequestRecord* request = object->pager->requests;
-             request; request = request->next) {
-            if (request->object != object
-                || request->state == PAGER_REQUEST_STATE_TERMINAL) {
-                continue;
-            }
-            if (request->object_generation != expected_generation) {
-                status = NEVA_STATUS_BAD_STATE;
-                break;
-            }
-            if (request->state != PAGER_REQUEST_STATE_ACTIVE) {
-                status = NEVA_STATUS_BUSY;
-                break;
-            }
-            if (request->page_index >= new_page_count) {
-                if (cancelled_count >= PAGER_REQUEST_MAX_IN_FLIGHT) {
-                    status = NEVA_STATUS_LIMIT_REACHED;
+        uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
+        uint64_t pager_irq_state = spinlock_acquire_irqsave(
+            &object->pager->lock);
+        uint64_t old_size = object->size_bytes;
+        uint64_t new_generation = object->generation + 1U;
+        uint64_t new_page_count = new_size / USER_PAGE_SIZE;
+        int retry = 0;
+
+        if (__atomic_load_n(&object->rmap_generation, __ATOMIC_ACQUIRE)
+            != space_set.rmap_generation) {
+            retry = 1;
+        } else if (expected_generation == 0
+                   || expected_generation != object->generation
+                   || object->pager_generation != object->pager->generation) {
+            status = NEVA_STATUS_STALE;
+        } else if ((object->flags & VM_OBJECT_FLAG_RESIZABLE) == 0
+                   || (object->seals & VM_OBJECT_SEAL_SHRINK) != 0) {
+            status = NEVA_STATUS_ACCESS_DENIED;
+        } else if (object->generation == UINT64_MAX) {
+            status = NEVA_STATUS_LIMIT_REACHED;
+        } else if (new_size >= old_size || offset != new_size
+                   || length != old_size - new_size) {
+            status = NEVA_STATUS_INVALID_ARGUMENT;
+        }
+
+        if (!retry && status == NEVA_STATUS_OK) {
+            for (PagerRequestRecord* request = object->pager->requests;
+                 request; request = request->next) {
+                if (request->object != object
+                    || request->state == PAGER_REQUEST_STATE_TERMINAL) {
+                    continue;
+                }
+                if (request->object_generation != expected_generation) {
+                    status = NEVA_STATUS_BAD_STATE;
                     break;
                 }
-                cancelled[cancelled_count++] = request;
-            }
-        }
-    }
-
-    if (status == NEVA_STATUS_OK) {
-        truncate_mapping_counts_reset(object);
-        for (uint32_t index = 0; index < space_count; index++) {
-            status = truncate_space_suffix(
-                object, spaces[index].address_space,
-                expected_generation, new_size, 0);
-            if (status != NEVA_STATUS_OK) break;
-        }
-    }
-
-    if (status == NEVA_STATUS_OK) {
-        for (VmObjectResidentPage* page = object->resident;
-             page; page = page->next) {
-            if (page->object_generation != expected_generation) {
-                status = NEVA_STATUS_BAD_STATE;
-                break;
-            }
-            if (page->page_index < new_page_count) continue;
-            uint64_t expected_references = 1U + page->eviction_mappings;
-            if (page->dirty_generation != 0
-                || page->pending_dirty_generation != 0
-                || page->writeback_generation != 0
-                || pmm_frame_refcount(page->physical_address)
-                    != expected_references
-                || pmm_frame_pincount(page->physical_address) != 0) {
-                status = NEVA_STATUS_BUSY;
-                break;
-            }
-            evicted_pages++;
-        }
-    }
-    if (status == NEVA_STATUS_OK
-        && (object->resident_pages < evicted_pages
-            || object->pager->resident_pages < evicted_pages)) {
-        status = NEVA_STATUS_BAD_STATE;
-    }
-
-    if (status == NEVA_STATUS_OK) {
-        for (PagerRequestRecord* request = object->pager->requests;
-             request; request = request->next) {
-            if (request->object != object
-                || request->state != PAGER_REQUEST_STATE_ACTIVE) {
-                continue;
-            }
-            if (request->page_index >= new_page_count) {
-                request->state = PAGER_REQUEST_STATE_TERMINATING;
-                continue;
-            }
-            request->object_generation = new_generation;
-            if (request->grant) {
-                request->grant->object_generation = new_generation;
-            }
-            for (PagerRequestWaiter* waiter = request->wait_head;
-                 waiter; waiter = waiter->next) {
-                waiter->object_generation = new_generation;
+                if (request->state != PAGER_REQUEST_STATE_ACTIVE) {
+                    status = NEVA_STATUS_BUSY;
+                    break;
+                }
+                if (request->page_index >= new_page_count) {
+                    if (cancelled_count >= PAGER_REQUEST_MAX_IN_FLIGHT) {
+                        status = NEVA_STATUS_LIMIT_REACHED;
+                        break;
+                    }
+                    cancelled[cancelled_count++] = request;
+                }
             }
         }
 
-        for (uint32_t index = 0; index < space_count; index++) {
-            status = truncate_space_suffix(
-                object, spaces[index].address_space,
-                expected_generation, new_size, 1);
-            if (status != NEVA_STATUS_OK) break;
-        }
-    }
-
-    if (status == NEVA_STATUS_OK) {
-        VmObjectResidentPage* page = object->resident;
-        while (page) {
-            VmObjectResidentPage* next = page->next;
-            page->eviction_mappings = 0;
-            if (page->page_index >= new_page_count) {
-                vm_object_resident_unlink_locked(object, page);
-                page->next = evicted;
-                evicted = page;
-            } else {
-                page->object_generation = new_generation;
+        if (!retry && status == NEVA_STATUS_OK) {
+            truncate_mapping_counts_reset(object);
+            for (uint32_t index = 0; index < space_set.count; index++) {
+                status = truncate_space_suffix(
+                    object, space_set.spaces[index],
+                    expected_generation, new_size, 0);
+                if (status != NEVA_STATUS_OK) break;
             }
-            page = next;
+            if (status == NEVA_STATUS_OK
+                && __atomic_load_n(&object->rmap_generation, __ATOMIC_ACQUIRE)
+                       != space_set.rmap_generation) {
+                retry = 1;
+            }
         }
-        object->resident_pages -= evicted_pages;
-        object->pager->resident_pages -= evicted_pages;
-        pager_object_record_evictions_locked(object->pager, evicted_pages);
-        object->size_bytes = new_size;
-        object->generation = new_generation;
-    } else {
-        truncate_mapping_counts_reset(object);
+
+        if (!retry && status == NEVA_STATUS_OK) {
+            for (VmObjectResidentPage* page = object->resident;
+                 page; page = page->next) {
+                if (page->object_generation != expected_generation) {
+                    status = NEVA_STATUS_BAD_STATE;
+                    break;
+                }
+                if (page->page_index < new_page_count) continue;
+                uint64_t expected_references = 1U + page->eviction_mappings;
+                if (page->dirty_generation != 0
+                    || page->pending_dirty_generation != 0
+                    || page->writeback_generation != 0
+                    || pmm_frame_refcount(page->physical_address)
+                        != expected_references
+                    || pmm_frame_pincount(page->physical_address) != 0) {
+                    status = NEVA_STATUS_BUSY;
+                    break;
+                }
+                evicted_pages++;
+            }
+        }
+        if (!retry && status == NEVA_STATUS_OK
+            && (object->resident_pages < evicted_pages
+                || object->pager->resident_pages < evicted_pages)) {
+            status = NEVA_STATUS_BAD_STATE;
+        }
+
+        if (!retry && status == NEVA_STATUS_OK) {
+            for (PagerRequestRecord* request = object->pager->requests;
+                 request; request = request->next) {
+                if (request->object != object
+                    || request->state != PAGER_REQUEST_STATE_ACTIVE) {
+                    continue;
+                }
+                if (request->page_index >= new_page_count) {
+                    request->state = PAGER_REQUEST_STATE_TERMINATING;
+                    continue;
+                }
+                request->object_generation = new_generation;
+                if (request->grant) {
+                    request->grant->object_generation = new_generation;
+                }
+                for (PagerRequestWaiter* waiter = request->wait_head;
+                     waiter; waiter = waiter->next) {
+                    waiter->object_generation = new_generation;
+                }
+            }
+
+            for (uint32_t index = 0; index < space_set.count; index++) {
+                status = truncate_space_suffix(
+                    object, space_set.spaces[index],
+                    expected_generation, new_size, 1);
+                if (status != NEVA_STATUS_OK) break;
+            }
+        }
+
+        if (!retry && status == NEVA_STATUS_OK) {
+            VmObjectResidentPage* page = object->resident;
+            while (page) {
+                VmObjectResidentPage* next = page->next;
+                page->eviction_mappings = 0;
+                if (page->page_index >= new_page_count) {
+                    vm_object_resident_unlink_locked(object, page);
+                    page->next = evicted;
+                    evicted = page;
+                } else {
+                    page->object_generation = new_generation;
+                }
+                page = next;
+            }
+            object->resident_pages -= evicted_pages;
+            object->pager->resident_pages -= evicted_pages;
+            pager_object_record_evictions_locked(object->pager, evicted_pages);
+            object->size_bytes = new_size;
+            object->generation = new_generation;
+        } else {
+            truncate_mapping_counts_reset(object);
+        }
+        spinlock_release(&object->pager->lock);
+        spinlock_irq_restore(pager_irq_state);
+        spinlock_release(&object->lock);
+        spinlock_irq_restore(object_irq_state);
+
+        if (!retry) break;
+        vm_object_space_set_release(&space_set);
+        status = NEVA_STATUS_BUSY;
     }
-    spinlock_release(&object->pager->lock);
-    spinlock_irq_restore(pager_irq_state);
-    spinlock_release(&object->lock);
-    spinlock_irq_restore(object_irq_state);
 
     while (evicted) {
         VmObjectResidentPage* next = evicted->next;
@@ -323,7 +379,6 @@ NevaStatus vm_object_truncate(VmObject* object, uint64_t offset,
         }
         *evicted_pages_out = evicted_pages;
     }
-    truncate_spaces_release(spaces, space_count);
-    kfree(spaces);
+    vm_object_space_set_release(&space_set);
     return status;
 }

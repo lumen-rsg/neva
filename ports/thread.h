@@ -237,6 +237,10 @@ typedef struct NevaThread {
     neva_handle_t intrinsic_process_handle;
     neva_handle_t service_borrowed_handles[NEVA_SERVICE_TRANSFER_MAX];
     neva_handle_t service_durable_handles[NEVA_SERVICE_TRANSFER_MAX];
+#define NEVA_THREAD_ASYNC_SERVICE_SLOTS 4U
+    void* service_async_ports[NEVA_THREAD_ASYNC_SERVICE_SLOTS];
+    uint64_t service_async_invocations[NEVA_THREAD_ASYNC_SERVICE_SLOTS];
+    neva_handle_t service_recv_resume_handle;
 
     // Thread-group sharing (POSIX threads). Standalone/leader threads have
     // thread_group_leader == NULL and tgid == id.

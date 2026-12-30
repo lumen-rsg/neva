@@ -8,6 +8,7 @@
 #include "net.h"
 #include "pager.h"
 #include "service.h"
+#include "shm.h"
 #include "system.h"
 #include "usb_abi.h"
 #include "vfs.h"
@@ -182,8 +183,8 @@ uint32_t cap_rpc_method_rights(NevaObjectType type, uint32_t method) {
             ? HANDLE_RIGHT_WRITE : HANDLE_RIGHT_INSPECT;
     case NEVA_OBJECT_VM_OBJECT:
         if (method == VM_OBJECT_RPC_QUERY) return HANDLE_RIGHT_INSPECT;
-        if (method == VM_OBJECT_RPC_RESIZE || method == 4U || method == 5U) {
-            // 4 = VM_OBJECT_RPC_SEAL, 5 = VM_OBJECT_RPC_REVOKE.
+        if (method == VM_OBJECT_RPC_RESIZE || method == VM_OBJECT_RPC_SEAL
+            || method == VM_OBJECT_RPC_REVOKE) {
             return HANDLE_RIGHT_WRITE;
         }
         if (method == VM_OBJECT_RPC_PREFILL) return HANDLE_RIGHT_ADMIN;
@@ -209,8 +210,7 @@ uint32_t cap_rpc_method_rights(NevaObjectType type, uint32_t method) {
     case NEVA_OBJECT_DMA_BUFFER:
         return device_family_method_rights(type, method);
     case NEVA_OBJECT_SHM:
-        // 1 = SHM_RPC_QUERY.
-        return method == 1U ? HANDLE_RIGHT_READ : 0;
+        return method == SHM_RPC_QUERY ? HANDLE_RIGHT_READ : 0;
     case NEVA_OBJECT_UNKNOWN:
     case NEVA_OBJECT_DRIVER:
     case NEVA_OBJECT_IPC_ENDPOINT:
