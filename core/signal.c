@@ -166,7 +166,7 @@ int signal_prepare_user_frame(TrapFrame* frame, NevaThread* thread) {
     return (uint64_t)(uintptr_t)frame;
 }
 
-uint64_t signal_prepare_user_return(TrapFrame* frame) {
+__attribute__((used)) uint64_t signal_prepare_user_return(TrapFrame* frame) {
     int on_retired_stack = 0;
     for (;;) {
         if (!frame || !arch_trap_frame_is_user(frame)) {

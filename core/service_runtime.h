@@ -73,10 +73,10 @@ NevaStatus service_port_cancel_pager_fault(NevaObject* object,
 
 // Stable-port syscalls. A return value of one means the caller was blocked and
 // the trap handler must switch; zero means frame->x[0...] already holds output.
-int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
-                         int paired_transfer);
-int service_syscall_recv(TrapFrame* frame, NevaThread* server);
-void service_syscall_recv_resume(TrapFrame* frame, NevaThread* server);
-int service_syscall_reply(TrapFrame* frame, NevaThread* server);
-int service_syscall_wait(TrapFrame* frame, NevaThread* caller);
+[[gnu::noinline]] int service_syscall_call(TrapFrame* frame, NevaThread* caller,
+                                           int asynchronous, int paired_transfer);
+[[gnu::noinline]] int service_syscall_recv(TrapFrame* frame, NevaThread* server);
+[[gnu::noinline]] void service_syscall_recv_resume(TrapFrame* frame, NevaThread* server);
+[[gnu::noinline]] int service_syscall_reply(TrapFrame* frame, NevaThread* server);
+[[gnu::noinline]] int service_syscall_wait(TrapFrame* frame, NevaThread* caller);
 int service_wait_timed_out(NevaThread* caller, BlockReason reason);

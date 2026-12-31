@@ -19,7 +19,10 @@ typedef struct {
 // on hard-IRQ dispatch and eliminating global lock contention across CPUs.
 static _Alignas(64) uint8_t g_irq_head[IRQ_DIRECT_MAX];
 static _Alignas(64) IrqSlot g_irq_slots[IRQ_MAX_HANDLERS];
-static _Alignas(64) SpinLock irq_table_lock;
+static struct {
+    _Alignas(64) SpinLock lock;
+    uint8_t pad[64 - sizeof(SpinLock)];
+} irq_table_lock;
 static uint32_t g_irq_count = 0U;
 static uint32_t g_irq_overflow_count = 0U;
 
@@ -28,7 +31,7 @@ static int irq_is_ppi(uint32_t intid) {
 }
 
 void irq_init(void) {
-    spinlock_init(&irq_table_lock);
+    spinlock_init(&irq_table_lock.lock);
     for (uint32_t i = 0; i < IRQ_DIRECT_MAX; i++) {
         g_irq_head[i] = 0U;
     }
@@ -47,7 +50,7 @@ void irq_init(void) {
 int irq_register(uint32_t intid, irq_handler_fn handler, void* ctx) {
     if (!handler) return -1;
 
-    uint64_t irq_state = spinlock_acquire_irqsave(&irq_table_lock);
+    uint64_t irq_state = spinlock_acquire_irqsave(&irq_table_lock.lock);
 
     // A PPI is per-CPU even though its INTID is shared. Secondary CPUs may
     // repeat the primary CPU's registration, but never replace its callback.
@@ -61,13 +64,13 @@ int irq_register(uint32_t intid, irq_handler_fn handler, void* ctx) {
         while (slot >= 0) {
             if (irq_is_ppi(intid)) {
                 int result = g_irq_slots[slot].handler == handler ? 0 : -1;
-                spinlock_release(&irq_table_lock);
+                spinlock_release(&irq_table_lock.lock);
                 spinlock_irq_restore(irq_state);
                 return result;
             }
             if (g_irq_slots[slot].handler == handler
                 && g_irq_slots[slot].ctx == ctx) {
-                spinlock_release(&irq_table_lock);
+                spinlock_release(&irq_table_lock.lock);
                 spinlock_irq_restore(irq_state);
                 return -1;
             }
@@ -80,7 +83,7 @@ int irq_register(uint32_t intid, irq_handler_fn handler, void* ctx) {
             if (g_irq_slots[i].intid != intid) continue;
             if (g_irq_slots[i].handler == handler
                 && g_irq_slots[i].ctx == ctx) {
-                spinlock_release(&irq_table_lock);
+                spinlock_release(&irq_table_lock.lock);
                 spinlock_irq_restore(irq_state);
                 return -1;
             }
@@ -89,7 +92,7 @@ int irq_register(uint32_t intid, irq_handler_fn handler, void* ctx) {
     }
 
     if (g_irq_count >= IRQ_MAX_HANDLERS || chain_count >= IRQ_SHARED_CHAIN_MAX) {
-        spinlock_release(&irq_table_lock);
+        spinlock_release(&irq_table_lock.lock);
         spinlock_irq_restore(irq_state);
         return -1;
     }
@@ -114,7 +117,7 @@ int irq_register(uint32_t intid, irq_handler_fn handler, void* ctx) {
                          __ATOMIC_RELEASE);
     }
 
-    spinlock_release(&irq_table_lock);
+    spinlock_release(&irq_table_lock.lock);
     spinlock_irq_restore(irq_state);
     return 0;
 }

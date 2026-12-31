@@ -33,11 +33,16 @@ SECTIONS
     . = ALIGN(4096);
     __rodata_end = .;
     .data : AT(ADDR(.data) - __image_virt_base + __image_phys_base) {
+        *(.data.stack_chk_guard)
+        . = ALIGN(64);
         *(.data .data.*)
     } :data
     .bss (NOLOAD) : AT(ADDR(.bss) - __image_virt_base + __image_phys_base) {
         . = ALIGN(16);
         __bss_start = .;
+        . = ALIGN(64);
+        *(.bss.port_registry_lock)
+        . = ALIGN(64);
         *(.bss .bss.*) *(COMMON)
         . = ALIGN(16);
         __bss_end = .;

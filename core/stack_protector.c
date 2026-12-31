@@ -8,9 +8,10 @@
 #include "panic.h"
 #include "prng.h"
 
+__attribute__((used, section(".data.stack_chk_guard"))) _Alignas(64)
 uintptr_t __stack_chk_guard = (uintptr_t)0xDEADBEEFCAFEBABEULL;
 
-__attribute__((no_stack_protector)) void stack_protector_init_boot(void) {
+__attribute__((used, no_stack_protector)) void stack_protector_init_boot(void) {
     uint64_t seed = arch_counter_read() ^ 0x9E3779B97F4A7C15ULL;
     if (seed == 0) seed = 0xD1B54A32D192ED03ULL;
     prng_seed(seed);
@@ -20,6 +21,6 @@ __attribute__((no_stack_protector)) void stack_protector_init_boot(void) {
     __stack_chk_guard = (uintptr_t)guard;
 }
 
-[[noreturn]] __attribute__((no_stack_protector)) void __stack_chk_fail(void) {
+[[noreturn]] __attribute__((used, no_stack_protector)) void __stack_chk_fail(void) {
     panic_now("stack-smashing");
 }

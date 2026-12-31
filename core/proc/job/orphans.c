@@ -1,9 +1,8 @@
 #include "service/service_internal.h"
 
-// Isolate on a full 64-byte cacheline so adjacent translation units' hot locks
-// (such as capability_lock) cannot be packed into bytes [+4..+63].
-_Alignas(64) uint32_t g_job_orphan_dirty_count = 0;
-uint8_t g_job_orphan_dirty_cacheline_pad[56] = { 0 };
+// Isolate on a full 64-byte cacheline so LTO cannot pack adjacent globals into
+// bytes [+4..+63] or dead-strip a separate pad object.
+NevaCachelineU32 g_job_orphan_dirty_count = { 0 };
 
 typedef struct {
     uint32_t count;
@@ -82,7 +81,7 @@ void proc_job_refresh_orphans(NevaJobControl* job) {
 }
 
 void service_process_refresh_job_control(NevaThread* thread) {
-    if (__atomic_load_n(&g_job_orphan_dirty_count, __ATOMIC_ACQUIRE) == 0U) {
+    if (__atomic_load_n(&g_job_orphan_dirty_count.value, __ATOMIC_ACQUIRE) == 0U) {
         return;
     }
     if (!thread || !thread->service_process) return;

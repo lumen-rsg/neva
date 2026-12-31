@@ -140,7 +140,7 @@ void boot_start_secondaries(const DeviceInfo* info) {
 }
 
 // Secondary CPU entry point. Called from boot assembly after per-CPU stack setup.
-void kmain_secondary(uint32_t cpu_id) {
+__attribute__((used)) void kmain_secondary(uint32_t cpu_id) {
     if (cpu_id == 0 || cpu_id >= g_cpu_count) {
         while (1) arch_cpu_wait_event();
     }

@@ -409,7 +409,7 @@ void scheduler_start(void) {
 }
 
 // Idle loop entry point for secondary CPUs (and idle re-entry from scheduler_switch).
-void scheduler_idle(void) {
+__attribute__((used)) void scheduler_idle(void) {
     CpuLocal* cl = cpulocal_get();
 
     while (!__atomic_load_n(&g_scheduler_active, __ATOMIC_ACQUIRE)) {

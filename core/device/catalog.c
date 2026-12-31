@@ -314,7 +314,8 @@ void device_resource_init_empty(void) {
     (void)object_acquire(&g_device_catalog.base); // Boot-lifetime catalog registry.
 }
 
-int device_resource_register(const DeviceDescriptor* descriptor) {
+// Retained for tools/check_kernel_service_boundary.py under LTO.
+__attribute__((used)) int device_resource_register(const DeviceDescriptor* descriptor) {
     if (!descriptor || g_device_catalog.device_count >= DEVICE_CATALOG_LIMIT) {
         return -1;
     }

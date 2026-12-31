@@ -12,7 +12,7 @@
 volatile uint32_t g_unhandled_irq_count;
 volatile uint32_t g_last_unknown_intid;
 
-uint64_t handle_irq(TrapFrame* frame) {
+__attribute__((used)) uint64_t handle_irq(TrapFrame* frame) {
     uint32_t intid = irq_controller_acknowledge();
     if (irq_controller_is_spurious(intid)) {
         return (uint64_t)frame;
