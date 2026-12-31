@@ -25,16 +25,42 @@ int service_syscall_wait(TrapFrame* frame, NevaThread* caller) {
         NevaServicePort* port =
             (NevaServicePort*)caller->service_async_ports[slot];
         if (!port) continue;
+        uint64_t inv = caller->service_async_invocations[slot];
         uint64_t flags = spinlock_acquire_irqsave(&port->lock);
-        for (uint32_t i = 0; i < port->inflight_limit; i++) {
-            ServiceCall* call = &port->calls[i];
-            if (call->state == SERVICE_CALL_COMPLETED
-                && call->caller_pid == caller->id
-                && call->async_slot == slot) {
-                completed = *call;
-                *call = (ServiceCall){ 0 };
-                found_port = port;
-                break;
+        service_port_ensure_init_locked(port);
+        if (inv != 0U) {
+            uint32_t idx = service_invocation_slot(inv);
+            if (idx < port->inflight_limit) {
+                ServiceCall* call = &port->calls[idx];
+                if (call->state == SERVICE_CALL_COMPLETED
+                    && call->invocation_id == inv
+                    && call->caller_pid == caller->id
+                    && call->async_slot == slot) {
+                    completed = *call;
+                    if (completed.payload_length <= port->payload_bytes) {
+                        port->payload_bytes -= completed.payload_length;
+                    }
+                    service_port_free_slot_locked(port, idx);
+                    found_port = port;
+                }
+            }
+        } else {
+            uint32_t occupied = (~port->free_mask) & service_port_full_mask(port);
+            while (occupied != 0U) {
+                uint32_t i = (uint32_t)__builtin_ctz(occupied);
+                occupied &= occupied - 1U;
+                ServiceCall* call = &port->calls[i];
+                if (call->state == SERVICE_CALL_COMPLETED
+                    && call->caller_pid == caller->id
+                    && call->async_slot == slot) {
+                    completed = *call;
+                    if (completed.payload_length <= port->payload_bytes) {
+                        port->payload_bytes -= completed.payload_length;
+                    }
+                    service_port_free_slot_locked(port, i);
+                    found_port = port;
+                    break;
+                }
             }
         }
         spinlock_release(&port->lock);
@@ -54,7 +80,7 @@ int service_syscall_wait(TrapFrame* frame, NevaThread* caller) {
     ipc_rendezvous_unlock(ipc_flags);
 
     if (found_port) {
-        service_release_call_resources(found_port, &completed);
+        service_release_call_resources_no_port_lock(&completed);
         object_release(&found_port->base); // Call ownership.
         object_release(&found_port->base); // Async slot ownership.
         frame->x[0] = completed.async_slot;
@@ -104,7 +130,11 @@ int service_wait_timed_out(NevaThread* caller, BlockReason reason) {
         NevaServicePort* port = ports[p];
         ServiceCall timed_out = { 0 };
         uint64_t flags = spinlock_acquire_irqsave(&port->lock);
-        for (uint32_t i = 0; i < port->inflight_limit; i++) {
+        service_port_ensure_init_locked(port);
+        uint32_t occupied = (~port->free_mask) & service_port_full_mask(port);
+        while (occupied != 0U) {
+            uint32_t i = (uint32_t)__builtin_ctz(occupied);
+            occupied &= occupied - 1U;
             ServiceCall* call = &port->calls[i];
             if (call->asynchronous || call->caller_pid != caller->id
                 || (call->state != SERVICE_CALL_QUEUED
@@ -119,14 +149,17 @@ int service_wait_timed_out(NevaThread* caller, BlockReason reason) {
                 && port->inflight_calls > 0) {
                 port->inflight_calls--;
             }
-            *call = (ServiceCall){ 0 };
+            if (call->payload_length <= port->payload_bytes) {
+                port->payload_bytes -= call->payload_length;
+            }
+            service_port_free_slot_locked(port, i);
             cancelled = 1;
             break;
         }
         spinlock_release(&port->lock);
         spinlock_irq_restore(flags);
         if (timed_out.invocation_id) {
-            service_release_call_resources(port, &timed_out);
+            service_release_call_resources_no_port_lock(&timed_out);
             object_release(&port->base); // Call ownership.
         }
         object_release(&port->base); // Registry snapshot.

@@ -15,12 +15,10 @@ int service_deadline_expired(uint64_t deadline) {
 
 void service_release_payload(NevaServicePort* port, uintptr_t paddr,
                              uint32_t length) {
-    if (paddr) ipc_buffer_release(paddr);
-    uint64_t flags = spinlock_acquire_irqsave(&g_port_registry_lock);
-    if (length <= g_service_payload_bytes) g_service_payload_bytes -= length;
-    spinlock_release(&g_port_registry_lock);
-    spinlock_irq_restore(flags);
-    flags = spinlock_acquire_irqsave(&port->lock);
+    if (paddr) ipc_bounce_release(paddr);
+    if (length == 0U) return;
+    service_global_payload_release(length);
+    uint64_t flags = spinlock_acquire_irqsave(&port->lock);
     if (length <= port->payload_bytes) port->payload_bytes -= length;
     spinlock_release(&port->lock);
     spinlock_irq_restore(flags);
@@ -30,6 +28,17 @@ void service_release_call_resources(NevaServicePort* port,
                                     const ServiceCall* call) {
     if (!call) return;
     service_release_payload(port, call->payload_paddr, call->payload_length);
+    for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
+        object_release(call->transfer_objects[i]);
+    }
+}
+
+void service_release_call_resources_no_port_lock(const ServiceCall* call) {
+    if (!call) return;
+    if (call->payload_paddr) ipc_bounce_release(call->payload_paddr);
+    if (call->payload_length > 0U) {
+        service_global_payload_release(call->payload_length);
+    }
     for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
         object_release(call->transfer_objects[i]);
     }
@@ -121,13 +130,16 @@ void service_try_wake_async_waiter(NevaServicePort* port, NevaThread* caller,
         && (caller->ipc_wait_slot == 0xFF
             || caller->ipc_wait_slot == async_slot)) {
         uint64_t flags = spinlock_acquire_irqsave(&port->lock);
-        for (uint32_t i = 0; i < port->inflight_limit; i++) {
-            ServiceCall* call = &port->calls[i];
+        uint32_t idx = service_invocation_slot(invocation);
+        if (idx < port->inflight_limit) {
+            ServiceCall* call = &port->calls[idx];
             if (call->state == SERVICE_CALL_COMPLETED
                 && call->invocation_id == invocation) {
                 ready = *call;
-                *call = (ServiceCall){ 0 };
-                break;
+                if (ready.payload_length <= port->payload_bytes) {
+                    port->payload_bytes -= ready.payload_length;
+                }
+                service_port_free_slot_locked(port, idx);
             }
         }
         spinlock_release(&port->lock);
@@ -151,7 +163,7 @@ void service_try_wake_async_waiter(NevaServicePort* port, NevaThread* caller,
     }
     ipc_rendezvous_unlock(ipc_flags);
     if (ready.invocation_id != 0) {
-        service_release_call_resources(port, &ready);
+        service_release_call_resources_no_port_lock(&ready);
         object_release(&port->base);
         if (slot_port) object_release(&slot_port->base);
     }

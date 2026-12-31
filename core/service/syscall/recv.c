@@ -1,5 +1,57 @@
 #include "service/service_internal.h"
 
+__attribute__((noinline))
+static void service_recv_release_handles(NevaThread* server,
+                                         const neva_handle_t* handles,
+                                         uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) {
+        if (handles[i] != NEVA_INVALID_HANDLE) {
+            (void)process_handle_release(server, handles[i]);
+        }
+    }
+}
+
+__attribute__((noinline))
+static int service_recv_register_transfers(NevaThread* server,
+                                           const ServiceCall* delivered,
+                                           neva_handle_t* received) {
+    for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
+        if (!delivered->transfer_objects[i]) continue;
+        received[i] = process_handle_register_with_flags(
+            server, delivered->transfer_objects[i],
+            delivered->transfer_rights[i] & ~HANDLE_RIGHT_TRANSFER,
+            delivered->transfer_flags[i]);
+        if (received[i] == NEVA_INVALID_HANDLE) {
+            service_recv_release_handles(server, received, i);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+__attribute__((noinline))
+static int service_recv_prepare_pager(const ServiceCall* delivered,
+                                      uintptr_t bounce_pa,
+                                      const neva_handle_t* received) {
+    NevaPagerFaultV1* fault = bounce_pa
+        ? (NevaPagerFaultV1*)physical_to_kernel(bounce_pa) : NULL;
+    if (!service_pager_fault_record_valid(fault)
+        || delivered->payload_length != sizeof(*fault)
+        || ((fault->request == PAGER_REQUEST_PAGE_IN
+             || fault->request == PAGER_REQUEST_WRITEBACK)
+            && received[0] == NEVA_INVALID_HANDLE)
+        || (fault->request != PAGER_REQUEST_PAGE_IN
+            && fault->request != PAGER_REQUEST_WRITEBACK
+            && received[0] != NEVA_INVALID_HANDLE)) {
+        return -1;
+    }
+    if (fault->request == PAGER_REQUEST_PAGE_IN
+        || fault->request == PAGER_REQUEST_WRITEBACK) {
+        fault->frame_handle = received[0];
+    }
+    return 0;
+}
+
 // Attempts to dequeue and commit one queued ServiceCall from `binding` into
 // `frame`. Returns:
 //   1  -> call delivered (frame->x[0..12] populated)
@@ -13,8 +65,10 @@ static int service_recv_dequeue_one(TrapFrame* frame, NevaThread* server,
         frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BUSY;
         return -1;
     }
-    ipc_window_unmap(server);
+    ipc_window_release_nonpersistent(server);
     uint32_t server_owner_pid = thread_process_leader(server)->id;
+    uintptr_t bounce_pa = 0;
+
     uint64_t flags = spinlock_acquire_irqsave(&port->lock);
     if (binding->owner_pid != server_owner_pid
         || binding->state != NEVA_SERVICE_BINDING_CURRENT
@@ -25,106 +79,69 @@ static int service_recv_dequeue_one(TrapFrame* frame, NevaThread* server,
         frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_STALE;
         return -1;
     }
-    uint32_t queued_index = service_queue_oldest_index(
-        port->calls, sizeof(*port->calls), port->inflight_limit);
-    ServiceCall* call = queued_index == SERVICE_QUEUE_INDEX_NONE
-        ? NULL : &port->calls[queued_index];
-    if (!call) {
+    uint32_t queued_index = service_port_dequeue_slot_locked(port);
+    if (queued_index == SERVICE_QUEUE_INDEX_NONE) {
         spinlock_release(&port->lock);
         spinlock_irq_restore(flags);
         return 0;
     }
+    ServiceCall* call = &port->calls[queued_index];
+    bounce_pa = call->payload_paddr;
     call->queue_sequence = 0;
     call->state = SERVICE_CALL_DISPATCHED;
     call->binding_generation = binding->generation;
+    // Transfer exclusive ownership of the temporary bounce page to this recv
+    // path so concurrent cancellation cannot free it while we copy into the
+    // server's persistent receive window.
+    call->payload_paddr = 0;
     port->queued_calls--;
     port->inflight_calls++;
     delivered = *call;
     spinlock_release(&port->lock);
     spinlock_irq_restore(flags);
 
-    NevaThread* caller = delivered.pager_delivery
-        ? NULL : scheduler_find_by_pid(delivered.caller_pid);
-    if (!delivered.pager_delivery && !caller) {
-        service_fail_dispatched_call(port, &delivered, NEVA_STATUS_CANCELLED);
-        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_CANCELLED;
-        return -1;
-    }
     neva_handle_t received[NEVA_SERVICE_TRANSFER_MAX] = { 0 };
-    for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
-        if (!delivered.transfer_objects[i]) continue;
-        received[i] = process_handle_register(
-            server, delivered.transfer_objects[i],
-            delivered.transfer_rights[i] & ~HANDLE_RIGHT_TRANSFER);
-        if (received[i] != NEVA_INVALID_HANDLE
-            && process_handle_set_flags(server, received[i],
-                                        delivered.transfer_flags[i])
-                   != NEVA_STATUS_OK) {
-            (void)process_handle_release(server, received[i]);
-            received[i] = NEVA_INVALID_HANDLE;
-        }
-        if (received[i] == NEVA_INVALID_HANDLE) {
-            for (uint32_t j = 0; j < i; j++) {
-                if (received[j] != NEVA_INVALID_HANDLE) {
-                    (void)process_handle_release(server, received[j]);
-                }
-            }
-            if (caller) scheduler_thread_release(caller);
+    if (delivered.transfer_objects[0] || delivered.transfer_objects[1]) {
+        if (service_recv_register_transfers(server, &delivered, received) < 0) {
+            if (bounce_pa) ipc_bounce_release(bounce_pa);
             service_fail_dispatched_call(port, &delivered, NEVA_STATUS_NO_MEMORY);
             frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
             return -1;
         }
     }
-    if (delivered.pager_delivery) {
-        NevaPagerFaultV1* fault = delivered.payload_paddr
-            ? physical_to_kernel(delivered.payload_paddr) : NULL;
-        if (!service_pager_fault_record_valid(fault)
-            || delivered.payload_length != sizeof(*fault)
-            || ((fault->request == PAGER_REQUEST_PAGE_IN
-                 || fault->request == PAGER_REQUEST_WRITEBACK)
-                && received[0] == NEVA_INVALID_HANDLE)
-            || (fault->request != PAGER_REQUEST_PAGE_IN
-                && fault->request != PAGER_REQUEST_WRITEBACK
-                && received[0] != NEVA_INVALID_HANDLE)) {
-            for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
-                if (received[i] != NEVA_INVALID_HANDLE) {
-                    (void)process_handle_release(server, received[i]);
-                }
-            }
-            if (caller) scheduler_thread_release(caller);
-            service_fail_dispatched_call(port, &delivered, NEVA_STATUS_BAD_STATE);
-            frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_STATE;
-            return -1;
-        }
-        if (fault->request == PAGER_REQUEST_PAGE_IN
-            || fault->request == PAGER_REQUEST_WRITEBACK) {
-            fault->frame_handle = received[0];
-        }
-    }
-    uintptr_t window_va = USER_IPCBUF_BASE;
-    if (delivered.payload_paddr
-        && ipc_window_map_at(server, delivered.payload_paddr,
-                             delivered.payload_length, &window_va) < 0) {
-        for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
-            if (received[i] != NEVA_INVALID_HANDLE) {
-                (void)process_handle_release(server, received[i]);
-            }
-        }
-        if (caller) scheduler_thread_release(caller);
-        service_fail_dispatched_call(port, &delivered, NEVA_STATUS_NO_MEMORY);
-        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+    if (delivered.pager_delivery
+        && service_recv_prepare_pager(&delivered, bounce_pa, received) < 0) {
+        if (bounce_pa) ipc_bounce_release(bounce_pa);
+        service_recv_release_handles(server, received, NEVA_SERVICE_TRANSFER_MAX);
+        service_fail_dispatched_call(port, &delivered, NEVA_STATUS_BAD_STATE);
+        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_BAD_STATE;
         return -1;
     }
+
+    uintptr_t window_va = USER_IPCBUF_BASE;
+    if (bounce_pa != 0U) {
+        int delivered_ok = ipc_window_deliver_payload(
+            server, physical_to_kernel(bounce_pa),
+            delivered.payload_length, &window_va);
+        ipc_bounce_release(bounce_pa);
+        bounce_pa = 0;
+        if (delivered_ok < 0) {
+            service_recv_release_handles(
+                server, received, NEVA_SERVICE_TRANSFER_MAX);
+            service_fail_dispatched_call(
+                port, &delivered, NEVA_STATUS_NO_MEMORY);
+            frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+            return -1;
+        }
+    }
+
     int committed = 0;
     flags = spinlock_acquire_irqsave(&port->lock);
     if (binding == port->current_binding
         && binding->state == NEVA_SERVICE_BINDING_CURRENT) {
-        for (uint32_t i = 0; i < port->inflight_limit; i++) {
-            call = &port->calls[i];
-            if (call->state != SERVICE_CALL_DISPATCHED
-                || call->invocation_id != delivered.invocation_id) {
-                continue;
-            }
+        call = &port->calls[queued_index];
+        if (call->state == SERVICE_CALL_DISPATCHED
+            && call->invocation_id == delivered.invocation_id) {
             server->service_binding = binding;
             server->service_invocation_id = delivered.invocation_id;
             server->service_pager_id = delivered.pager_delivery
@@ -137,23 +154,17 @@ static int service_recv_dequeue_one(TrapFrame* frame, NevaThread* server,
                 }
             }
             committed = 1;
-            break;
         }
     }
     spinlock_release(&port->lock);
     spinlock_irq_restore(flags);
     if (!committed) {
-        ipc_window_unmap(server);
-        for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
-            if (received[i] != NEVA_INVALID_HANDLE) {
-                (void)process_handle_release(server, received[i]);
-            }
-        }
-        if (caller) scheduler_thread_release(caller);
+        ipc_window_clear_active_len(server);
+        service_recv_release_handles(server, received, NEVA_SERVICE_TRANSFER_MAX);
         frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_CANCELLED;
         return -1;
     }
-    if (caller) scheduler_thread_release(caller);
+
     frame->x[0] = NEVA_STATUS_OK;
     frame->x[1] = delivered.invocation_id;
     frame->x[2] = delivered.method;
@@ -166,7 +177,8 @@ static int service_recv_dequeue_one(TrapFrame* frame, NevaThread* server,
     frame->x[9] = delivered.interface_id;
     frame->x[10] = delivered.object_id;
     frame->x[11] = delivered.remote_object_type;
-    frame->x[12] = ((uint64_t)delivered.caller_euid << 16)
+    frame->x[12] = ((uint64_t)delivered.caller_tgid << NEVA_SERVICE_META_TGID_SHIFT)
+        | ((uint64_t)delivered.caller_euid << NEVA_SERVICE_META_EUID_SHIFT)
         | (uint64_t)delivered.caller_egid;
     return 1;
 }

@@ -3,7 +3,14 @@
 #include <stdint.h>
 
 #include "object.h"
+#include "spinlock.h"
 #include "thread.h"
+
+struct NevaWaitSet;
+struct NevaWaitSetEntry;
+
+#define NEVA_EVENT_INDEX_NONE    UINT32_MAX
+#define NEVA_WAITSET_MAX_ENTRIES 128U
 
 typedef struct NevaEvent {
     NevaObject base;
@@ -13,10 +20,47 @@ typedef struct NevaEvent {
     NevaThread* wait_tail;
     EventAnyWaiter* any_head;
     EventAnyWaiter* any_tail;
+    struct NevaWaitSetEntry* waitset_head;
+    uint32_t wait_count;
     NevaStatus completion_status;
     uint8_t destroyed;
     uint8_t completed;
 } NevaEvent;
+
+typedef struct NevaWaitSetReadyItem {
+    uint64_t key;
+    uint32_t flags;
+    NevaStatus status;
+} NevaWaitSetReadyItem;
+
+typedef struct NevaWaitSetEntry {
+    struct NevaWaitSet* set;
+    NevaEvent* event;
+    uint64_t key;
+    uint32_t flags;
+    NevaStatus ready_status;
+    uint8_t active;
+    uint8_t ready;
+    struct NevaWaitSetEntry* event_prev;
+    struct NevaWaitSetEntry* event_next;
+    struct NevaWaitSetEntry* ready_prev;
+    struct NevaWaitSetEntry* ready_next;
+} NevaWaitSetEntry;
+
+// Internal persistent WaitSet kernel object (NV-H17) ready for Perf Wave 2
+// epoll/kqueue-style syscall wiring without per-wait handle-array copies.
+typedef struct NevaWaitSet {
+    NevaObject base;
+    SpinLock lock;
+    NevaEvent* wakeup_event;
+    NevaWaitSetEntry* ready_head;
+    NevaWaitSetEntry* ready_tail;
+    NevaWaitSetEntry* entries;
+    uint32_t capacity;
+    uint32_t entry_count;
+    uint32_t ready_count;
+    uint8_t destroyed;
+} NevaWaitSet;
 
 NevaEvent* event_create(uint64_t initial_count, uint64_t maximum_count);
 NevaStatus event_signal(NevaEvent* event, uint64_t count);
@@ -27,6 +71,23 @@ NevaStatus event_wait(NevaEvent* event, NevaThread* thread,
 NevaStatus event_wait_any(NevaEvent* const* events, uint32_t count,
                           NevaThread* thread, uint64_t deadline_ns,
                           uint32_t flags, TrapFrame* frame, int* blocked_out);
+NevaStatus event_wait_any_ex(NevaEvent* const* events, uint32_t count,
+                             NevaThread* thread, uint64_t deadline_ns,
+                             uint32_t flags, TrapFrame* frame,
+                             int* blocked_out, uint32_t* ready_index_out,
+                             uint64_t* ready_mask_out);
+
+// Internal WaitSet management API (NV-H17).
+NevaWaitSet* waitset_create(uint32_t capacity);
+NevaStatus waitset_add(NevaWaitSet* set, NevaEvent* event, uint64_t key,
+                       uint32_t flags);
+NevaStatus waitset_mod(NevaWaitSet* set, NevaEvent* event, uint64_t key,
+                       uint32_t flags);
+NevaStatus waitset_del(NevaWaitSet* set, NevaEvent* event);
+NevaStatus waitset_wait(NevaWaitSet* set, NevaThread* thread,
+                        uint64_t deadline_ns, uint32_t flags, TrapFrame* frame,
+                        NevaWaitSetReadyItem* out_items, uint32_t max_items,
+                        uint32_t* out_count, int* blocked_out);
 
 // Capability removal is distinct from object death: revoking one process's
 // handle must terminate only that process's pending wait.

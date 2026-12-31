@@ -8,6 +8,7 @@ typedef struct {
     NevaObject base;
     uint32_t target_pid;
     uint32_t target_generation;
+    int32_t target_sched_index;
 } IpcEndpoint;
 
 extern void* kmalloc(size_t size);
@@ -38,6 +39,7 @@ NevaObject* ipc_endpoint_create(uint32_t target_pid) {
     if (target_pid == 0) return NULL;
 
     uint32_t target_generation = 0;
+    int32_t target_sched_index = -1;
 #if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
     NevaThread* target = scheduler_find_by_pid(target_pid);
     if (!target || target->state >= THREAD_DYING) {
@@ -45,6 +47,7 @@ NevaObject* ipc_endpoint_create(uint32_t target_pid) {
         return NULL;
     }
     target_generation = target->service_process_generation;
+    target_sched_index = target->sched_index;
     scheduler_thread_release(target);
 #endif
 
@@ -54,6 +57,7 @@ NevaObject* ipc_endpoint_create(uint32_t target_pid) {
                       NEVA_OBJECT_IPC_ENDPOINT);
     endpoint->target_pid = target_pid;
     endpoint->target_generation = target_generation;
+    endpoint->target_sched_index = target_sched_index;
     return &endpoint->base;
 }
 
@@ -64,9 +68,24 @@ NevaThread* ipc_endpoint_resolve(NevaThread* caller,
         NEVA_OBJECT_IPC_ENDPOINT, NULL);
     if (!obj) return NULL;
 
-    uint32_t target_pid = ((IpcEndpoint*)obj)->target_pid;
-    uint32_t target_generation = ((IpcEndpoint*)obj)->target_generation;
+    IpcEndpoint* ep = (IpcEndpoint*)obj;
+    uint32_t target_pid = ep->target_pid;
+    uint32_t target_generation = ep->target_generation;
+    int32_t sched_idx = ep->target_sched_index;
     object_release(obj);
+
+    // O(1) direct index lookup via cached scheduler slot before O(T) fallback.
+    if (sched_idx >= 0 && sched_idx < NEVA_MAX_THREADS) {
+        NevaThread* target = scheduler_get_thread(sched_idx);
+        if (target) {
+            if (target->id == target_pid
+                && target->service_process_generation == target_generation) {
+                return target;
+            }
+            scheduler_thread_release(target);
+        }
+    }
+
     NevaThread* target = scheduler_find_by_pid(target_pid);
     if (!target) return NULL;
     if (target->service_process_generation != target_generation) {

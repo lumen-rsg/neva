@@ -40,7 +40,11 @@ void service_cancel_calls(uint32_t process_id) {
         ServiceCall cancelled[NEVA_SERVICE_CALLS_PER_PROCESS_MAX] = { 0 };
         uint32_t cancelled_count = 0;
         uint64_t flags = spinlock_acquire_irqsave(&port->lock);
-        for (uint32_t i = 0; i < port->inflight_limit; i++) {
+        service_port_ensure_init_locked(port);
+        uint32_t occupied = (~port->free_mask) & service_port_full_mask(port);
+        while (occupied != 0U) {
+            uint32_t i = (uint32_t)__builtin_ctz(occupied);
+            occupied &= occupied - 1U;
             ServiceCall* call = &port->calls[i];
             if (call->state == SERVICE_CALL_FREE
                 || call->caller_pid != process_id) {
@@ -53,15 +57,18 @@ void service_cancel_calls(uint32_t process_id) {
                 && port->inflight_calls > 0) {
                 port->inflight_calls--;
             }
+            if (call->payload_length <= port->payload_bytes) {
+                port->payload_bytes -= call->payload_length;
+            }
             if (cancelled_count < NEVA_SERVICE_CALLS_PER_PROCESS_MAX) {
                 cancelled[cancelled_count++] = *call;
             }
-            *call = (ServiceCall){ 0 };
+            service_port_free_slot_locked(port, i);
         }
         spinlock_release(&port->lock);
         spinlock_irq_restore(flags);
         for (uint32_t i = 0; i < cancelled_count; i++) {
-            service_release_call_resources(port, &cancelled[i]);
+            service_release_call_resources_no_port_lock(&cancelled[i]);
             object_release(&port->base);
         }
         object_release(&port->base);
@@ -72,40 +79,49 @@ void service_fail_dispatched_call(NevaServicePort* port,
                                   const ServiceCall* delivered,
                                   NevaStatus status) {
     ServiceCall completed = { 0 };
-    uint32_t index = port->inflight_limit;
+    uint32_t idx = service_invocation_slot(delivered->invocation_id);
+    int matched = 0;
     uint64_t flags = spinlock_acquire_irqsave(&port->lock);
-    for (uint32_t i = 0; i < port->inflight_limit; i++) {
-        ServiceCall* call = &port->calls[i];
+    if (idx < port->inflight_limit) {
+        ServiceCall* call = &port->calls[idx];
         if (call->state == SERVICE_CALL_DISPATCHED
             && call->invocation_id == delivered->invocation_id) {
             completed = *call;
-            index = i;
+            matched = 1;
             if (call->asynchronous) {
                 call->state = SERVICE_CALL_COMPLETED;
                 call->result = (uint64_t)(int64_t)status;
             } else {
-                *call = (ServiceCall){ 0 };
+                if (call->payload_length <= port->payload_bytes) {
+                    port->payload_bytes -= call->payload_length;
+                }
+                service_port_free_slot_locked(port, idx);
             }
             if (port->inflight_calls > 0) port->inflight_calls--;
-            break;
         }
     }
     spinlock_release(&port->lock);
     spinlock_irq_restore(flags);
-    if (index == port->inflight_limit) return;
+    if (!matched) return;
     if (!completed.asynchronous) {
         service_notify_kernel_completion(&completed, status, NULL);
-        service_release_call_resources(port, &completed);
+        service_release_call_resources_no_port_lock(&completed);
         if (!completed.pager_delivery) {
-            service_wake_sync_caller(completed.caller_pid, status,
-                                     NEVA_INVALID_HANDLE);
+            NevaThread* caller = service_resolve_thread(
+                completed.caller_pid, completed.caller_sched_index);
+            if (caller) {
+                (void)service_wake_sync_caller_thread(
+                    caller, (uint64_t)(int64_t)status, NEVA_INVALID_HANDLE);
+                scheduler_thread_release(caller);
+            }
         }
         object_release(&port->base);
         return;
     }
 
     NevaThread* caller = completed.pager_delivery
-        ? NULL : scheduler_find_by_pid(completed.caller_pid);
+        ? NULL : service_resolve_thread(completed.caller_pid,
+                                        completed.caller_sched_index);
     if (!caller) {
         service_cancel_calls(completed.caller_pid);
         return;

@@ -31,6 +31,7 @@ void service_retire_binding(NevaServiceBinding* binding) {
     uint32_t async_count = 0;
 
     uint64_t flags = spinlock_acquire_irqsave(&port->lock);
+    service_port_ensure_init_locked(port);
     if (binding->state != NEVA_SERVICE_BINDING_CURRENT
         || port->current_binding != binding
         || binding->generation != port->generation) {
@@ -40,7 +41,10 @@ void service_retire_binding(NevaServiceBinding* binding) {
     }
     binding->state = NEVA_SERVICE_BINDING_RETIRED;
     port->current_binding = NULL;
-    for (uint32_t i = 0; i < port->inflight_limit; i++) {
+    uint32_t occ = service_port_full_mask(port) & ~port->free_mask;
+    while (occ != 0U) {
+        uint32_t i = (uint32_t)__builtin_ctz(occ);
+        occ &= occ - 1U;
         ServiceCall* call = &port->calls[i];
         int retire = call->state == SERVICE_CALL_DISPATCHED
             && call->binding_generation == binding->generation;
@@ -52,6 +56,7 @@ void service_retire_binding(NevaServiceBinding* binding) {
         if (!retire) continue;
         if (call->state == SERVICE_CALL_QUEUED && port->queued_calls > 0) {
             port->queued_calls--;
+            service_port_unlink_queued_locked(port, i);
         }
         if (call->state == SERVICE_CALL_DISPATCHED && port->inflight_calls > 0) {
             port->inflight_calls--;
@@ -68,8 +73,11 @@ void service_retire_binding(NevaServiceBinding* binding) {
             wake_pids[wake_count] = call->caller_pid;
             wake_status[wake_count] = result;
             completed_sync[wake_count] = *call;
+            if (call->payload_length <= port->payload_bytes) {
+                port->payload_bytes -= call->payload_length;
+            }
             wake_count++;
-            *call = (ServiceCall){ 0 };
+            service_port_free_slot_locked(port, i);
             release_refs++;
         }
     }
@@ -108,7 +116,7 @@ void service_retire_binding(NevaServiceBinding* binding) {
     for (uint32_t i = 0; i < wake_count; i++) {
         service_notify_kernel_completion(
             &completed_sync[i], wake_status[i], server);
-        service_release_call_resources(port, &completed_sync[i]);
+        service_release_call_resources_no_port_lock(&completed_sync[i]);
         if (!completed_sync[i].pager_delivery) {
             service_wake_sync_caller(wake_pids[i], wake_status[i],
                                      NEVA_INVALID_HANDLE);

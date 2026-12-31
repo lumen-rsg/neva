@@ -33,6 +33,7 @@ extern void kfree(void* ptr);
 typedef struct {
     NevaObject base;
     uint32_t server_pid;
+    int32_t server_sched_index;
 } IpcConsole;
 
 static const char* ipc_console_get_type(NevaObject* obj) {
@@ -66,7 +67,25 @@ NevaObject* ipc_console_create(uint32_t server_pid) {
     object_init_typed(&ic->base, &ipc_console_vtable,
                       NEVA_OBJECT_IPC_CONSOLE);
     ic->server_pid = server_pid;
+    ic->server_sched_index = -1;
+    NevaThread* server = scheduler_find_by_pid(server_pid);
+    if (server) {
+        ic->server_sched_index = server->sched_index;
+        scheduler_thread_release(server);
+    }
     return &ic->base;
+}
+
+static NevaThread* ipc_console_resolve_server(uint32_t server_pid,
+                                              int32_t sched_index) {
+    if (sched_index >= 0 && sched_index < NEVA_MAX_THREADS) {
+        NevaThread* server = scheduler_get_thread(sched_index);
+        if (server) {
+            if (server->id == server_pid) return server;
+            scheduler_thread_release(server);
+        }
+    }
+    return scheduler_find_by_pid(server_pid);
 }
 
 // Forward an RPC call as IPC to the server process.
@@ -76,47 +95,45 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
     IpcConsole* ic = (IpcConsole*)obj;
     TrapFrame* frame = (TrapFrame*)frame_ptr;
     uint32_t server_pid = ic->server_pid;
+    int32_t server_sched_index = ic->server_sched_index;
     // The trap dispatcher transfers its pinned reference here. Nothing below
     // needs the proxy after copying its immutable server identity, so release
     // it before any path can context-switch indefinitely.
     object_release(obj);
 
-    // 1. Find the server thread
-    NevaThread* server = scheduler_find_by_pid(server_pid);
+    // 1. Find the server thread (O(1) cached slot lookup with O(T) fallback).
+    NevaThread* server = ipc_console_resolve_server(server_pid,
+                                                    server_sched_index);
     if (!server || server->state >= THREAD_DYING) {
         if (server) scheduler_thread_release(server);
         frame->x[0] = (uint64_t)-1;
         return (uint64_t)frame;
     }
 
-    // 2. Marshal PRINT before changing IPC state. The proxy bypasses ordinary
-    // object dispatch, so it must enforce the EL0 boundary itself.
+    // 2. Marshal PRINT directly into the IPC page (single copy, no stack buffer).
     uintptr_t print_page = 0;
     uint32_t print_length = 0;
     if ((uint32_t)frame->x[1] == CONSOLE_RPC_PRINT) {
-        char print_text[CONSOLE_RPC_TEXT_MAX];
-        int length = copy_string_from_user(caller->address_space, print_text,
-                                           sizeof(print_text),
-                                           (uintptr_t)frame->x[2]);
-        if (length < 0) {
+        print_page = ipc_buffer_allocate();
+        if (!print_page) {
             scheduler_thread_release(server);
             frame->x[0] = (uint64_t)-1;
             return (uint64_t)frame;
         }
-
+        char* destination = (char*)physical_to_kernel(print_page);
+        int length = copy_string_from_user(caller->address_space, destination,
+                                           CONSOLE_RPC_TEXT_MAX,
+                                           (uintptr_t)frame->x[2]);
+        if (length < 0) {
+            ipc_buffer_release(print_page);
+            scheduler_thread_release(server);
+            frame->x[0] = (uint64_t)-1;
+            return (uint64_t)frame;
+        }
         print_length = (uint32_t)length;
-        if (print_length > 0) {
-            print_page = ipc_buffer_allocate();
-            if (!print_page) {
-                scheduler_thread_release(server);
-                frame->x[0] = (uint64_t)-1;
-                return (uint64_t)frame;
-            }
-
-            uint8_t* destination = (uint8_t*)physical_to_kernel(print_page);
-            for (uint32_t i = 0; i <= print_length; i++) {
-                destination[i] = (uint8_t)print_text[i];
-            }
+        if (print_length == 0U) {
+            ipc_buffer_release(print_page);
+            print_page = 0;
         }
     }
 
@@ -158,7 +175,7 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
         && server->ipc_state == IPC_RECEIVING
         && server->kernel_sp != 0) {
         uintptr_t window_va = USER_IPCBUF_BASE;
-        // Map buffer page into server's address space before mutating server state.
+        // Map buffer page FIRST before mutating server state.
         if (caller->ipc_buf_paddr && server->address_space) {
             if (ipc_window_map_at(server, caller->ipc_buf_paddr,
                                   caller->ipc_buf_len, &window_va) < 0) {
@@ -192,10 +209,10 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
         server->ipc_recv_async = 0;
         server->ipc_state = IPC_NONE;
         scheduler_unblock(server);
+    } else {
+        // Server is not waiting yet; register on O(1) pending-sender list.
+        ipc_pending_enqueue_sync(server, caller);
     }
-    // If server is not waiting, the message stays in caller's ipc_msg.
-    // When server later calls sys_ipc_recv or sys_ipc_poll, it will find
-    // the caller in IPC_CALLING state (standard IPC rendezvous).
 
     // 6. Context switch — blocks until IPC_REPLY wakes the caller
     ipc_rendezvous_unlock(ipc_irq_state);
