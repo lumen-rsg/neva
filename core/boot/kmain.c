@@ -30,6 +30,7 @@ extern void load_vectors(void);
 extern void kmalloc_early_init(void);
 extern void kmalloc_init_dynamic(void);
 extern void scheduler_start(void);
+extern void stack_protector_reseed(void);
 extern char __end[];
 
 IConsole* g_console = NULL;
@@ -146,11 +147,26 @@ static void boot_init_platform_services(const DeviceInfo* info) {
     }
 
     prng_seed(arch_counter_read());
+    uint64_t boot_entropy[8] = {
+        arch_counter_read(),
+        arch_virtual_counter_read(),
+        arch_counter_frequency(),
+        rtc_epoch,
+        (uint64_t)info->ram_base,
+        (uint64_t)info->ram_size,
+        ((uint64_t)info->cpu_count << 32) | (uint64_t)(uintptr_t)info->platform_handle,
+        arch_cpu_affinity_id(),
+    };
+    prng_mix_entropy((const uint8_t*)boot_entropy, sizeof(boot_entropy));
     if (!NEVA_KERNEL_PROBE
         && platform_hw_rng_init(info) == 0
         && prng_attach_hw_rng(platform_hw_rng_read) == 0) {
         LOG_INFO0("csprng: hardware entropy source attached\n");
+    } else if (!NEVA_KERNEL_PROBE) {
+        LOG_WARN0("csprng: hardware entropy source unavailable; using timer/RTC mix\n");
     }
+    uint64_t post_counter = arch_counter_read();
+    prng_mix_entropy((const uint8_t*)&post_counter, sizeof(post_counter));
 }
 
 static void boot_finish_smp_and_schedule(const DeviceInfo* info) {
@@ -160,7 +176,7 @@ static void boot_finish_smp_and_schedule(const DeviceInfo* info) {
     scheduler_start();
 }
 
-__attribute__((used)) void kmain(uintptr_t boot_arg) {
+__attribute__((used, no_stack_protector)) void kmain(uintptr_t boot_arg) {
     boot_init_early_core();
 
     static DeviceInfo info;
@@ -169,6 +185,9 @@ __attribute__((used)) void kmain(uintptr_t boot_arg) {
 
     boot_init_memory(&info);
     boot_init_platform_services(&info);
+    // Refresh the kernel stack canary from the HW-RNG-seeded CSPRNG while
+    // single-core with IRQs off and no active guarded caller frame.
+    stack_protector_reseed();
 
     if (NEVA_KERNEL_PROBE) {
         LOG_INFO0("KERNEL_PROBE: production MMU/PMM/IRQ/timer ready; no user services\n");

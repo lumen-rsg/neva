@@ -30,7 +30,81 @@ extern void* memcpy(void* dest, const void* src, size_t n);
 extern void* memset(void* s, int c, size_t n);
 
 #ifndef NEVA_B2_RECOVERY_TEST
+#define BOOT_ASLR_PIE_FLOOR_PREFERRED ((uintptr_t)0x00100000ULL)
+#define BOOT_ASLR_STACK_OFFSET_MASK   0x7FF0ULL
+
 static NevaObject* g_boot_bundle;
+
+static uintptr_t boot_choose_pie_bias(const void* image, size_t image_size,
+                                      int* is_dyn_out) {
+    *is_dyn_out = 0;
+    if (!image || image_size < sizeof(ElfNative_Ehdr)) return 0;
+    ElfNative_Ehdr hdr;
+    __builtin_memcpy(&hdr, image, sizeof(hdr));
+    if (hdr.e_ident[0] != ELFMAG0 || hdr.e_ident[1] != ELFMAG1
+        || hdr.e_ident[2] != ELFMAG2 || hdr.e_ident[3] != ELFMAG3
+        || hdr.e_ident[4] != ELF_NATIVE_CLASS
+        || hdr.e_ident[5] != ELFDATA2LSB
+        || hdr.e_type != ET_DYN) {
+        return 0;
+    }
+    *is_dyn_out = 1;
+
+    if (hdr.e_ehsize != sizeof(ElfNative_Ehdr)
+        || hdr.e_phentsize != sizeof(ElfNative_Phdr)
+        || hdr.e_phnum == 0 || hdr.e_phnum > 64U
+        || hdr.e_phoff < sizeof(ElfNative_Ehdr)
+        || hdr.e_phoff > image_size
+        || (size_t)hdr.e_phnum
+               > (image_size - (size_t)hdr.e_phoff)
+                     / sizeof(ElfNative_Phdr)) {
+        return 0;
+    }
+
+    const uint8_t* raw = (const uint8_t*)image;
+    int have_load = 0;
+    uintptr_t min_vaddr = UINTPTR_MAX;
+    uintptr_t max_page_end = 0;
+    for (uint16_t i = 0; i < hdr.e_phnum; i++) {
+        ElfNative_Phdr ph;
+        __builtin_memcpy(
+            &ph, raw + (size_t)hdr.e_phoff + (size_t)i * sizeof(ph),
+            sizeof(ph));
+        if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
+        uintptr_t seg_start = (uintptr_t)ph.p_vaddr;
+        if (ph.p_memsz > UINTPTR_MAX - seg_start) return 0;
+        uintptr_t seg_end = seg_start + (uintptr_t)ph.p_memsz;
+        if (seg_end > UINTPTR_MAX - (MMU_PAGE_SIZE - 1U)) return 0;
+        uintptr_t page_end = (seg_end + (MMU_PAGE_SIZE - 1U))
+            & ~((uintptr_t)MMU_PAGE_SIZE - 1U);
+        if (seg_start < min_vaddr) min_vaddr = seg_start;
+        if (page_end > max_page_end) max_page_end = page_end;
+        have_load = 1;
+    }
+    if (!have_load || max_page_end > USER_IMAGE_LIMIT) return 0;
+
+    uintptr_t min_bias = 0;
+    if (min_vaddr < USER_CODE_BASE) {
+        uintptr_t delta = USER_CODE_BASE - min_vaddr;
+        min_bias = (delta + (MMU_PAGE_SIZE - 1U))
+            & ~((uintptr_t)MMU_PAGE_SIZE - 1U);
+    }
+    uintptr_t max_bias = (USER_IMAGE_LIMIT - max_page_end)
+        & ~((uintptr_t)MMU_PAGE_SIZE - 1U);
+    if (min_bias > max_bias) return 0;
+
+    uintptr_t bias_lo = min_bias;
+    if (bias_lo < BOOT_ASLR_PIE_FLOOR_PREFERRED
+        && BOOT_ASLR_PIE_FLOOR_PREFERRED <= max_bias) {
+        bias_lo = BOOT_ASLR_PIE_FLOOR_PREFERRED;
+    }
+    if (bias_lo == 0 && max_bias >= MMU_PAGE_SIZE) {
+        bias_lo = MMU_PAGE_SIZE;
+    }
+    return (uintptr_t)prng_range_aligned(
+        (uint64_t)bias_lo, (uint64_t)max_bias + (uint64_t)MMU_PAGE_SIZE,
+        (uint64_t)MMU_PAGE_SIZE);
+}
 
 static int process_map_recovery_startup_info(NevaThread* thread,
                                              neva_handle_t console) {
@@ -117,8 +191,11 @@ static int setup_user_thread(NevaThread* t, uintptr_t entry_point,
     uint8_t* sig = (uint8_t*)&t->signals;
     for (size_t i = 0; i < sizeof(SignalState); i++) sig[i] = 0;
 
+    uintptr_t stack_aslr_offset =
+        (uintptr_t)(prng_next() & BOOT_ASLR_STACK_OFFSET_MASK);
     TrapFrame* frame = (TrapFrame*)(k_stack + 16384 - sizeof(TrapFrame));
-    arch_trap_frame_init_user(frame, entry_point, USER_STACK_TOP,
+    arch_trap_frame_init_user(frame, entry_point,
+                              USER_STACK_TOP - stack_aslr_offset,
                               USER_TRAMPOLINE_BASE, (uint64_t)actual_argc,
                               (actual_argc > 0) ? USER_ARGV_BASE : 0, 0);
     t->kernel_sp = (uint64_t)frame;
@@ -203,8 +280,11 @@ static uint64_t task_spawn_boot_image(const char* argv_buf, size_t argv_len,
         return (uint64_t)-1;
     }
 
+    int is_dyn = 0;
+    uintptr_t load_bias = boot_choose_pie_bias(code_mem, file_size, &is_dyn);
     ElfLoadResult elf_result;
-    int loaded = elf_load(as, code_mem, file_size, 0, &elf_result);
+    int loaded = (!is_dyn || load_bias != 0)
+        ? elf_load(as, code_mem, file_size, load_bias, &elf_result) : -1;
     if (loaded < 0) {
         process_destroy_unpublished(NULL);
         if (mmu_destroy_address_space(as) == NEVA_STATUS_OK) kfree(as);

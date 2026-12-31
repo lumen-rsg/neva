@@ -530,6 +530,50 @@ int main(int argc, char** argv) {
                         USER_CODE_BASE + 1) < 0) return 1;
     if (expect_rejected("ET_DYN above image limit", sizeof(g_image),
                         USER_IMAGE_LIMIT) < 0) return 1;
+    if (expect_rejected("ET_DYN segment crossing image limit", sizeof(g_image),
+                        USER_IMAGE_LIMIT - MMU_PAGE_SIZE) < 0) return 1;
+
+    // Widened ET_DYN PIE ASLR window: verify legal biases from USER_CODE_BASE
+    // through USER_IMAGE_LIMIT - image_size (all keeping heap guard < USER_SHM_BASE).
+    {
+        static const uintptr_t wide_biases[] = {
+            USER_CODE_BASE,
+            0x00100000ULL,
+            0x01C34000ULL,
+            USER_IMAGE_LIMIT - 2 * MMU_PAGE_SIZE,
+        };
+        for (size_t bi = 0; bi < sizeof(wide_biases) / sizeof(wide_biases[0]); bi++) {
+            reset_environment();
+            make_valid_image();
+            Elf64_Ehdr* dyn_hdr = (Elf64_Ehdr*)g_image;
+            dyn_hdr->e_type = ET_DYN;
+            dyn_hdr->e_entry = 0;
+            Elf64_Phdr* ph = (Elf64_Phdr*)(g_image + dyn_hdr->e_phoff);
+            ph[0].p_vaddr = 0;
+            ph[1].p_vaddr = MMU_PAGE_SIZE;
+            uintptr_t bias = wide_biases[bi];
+            result = (ElfLoadResult){ 0 };
+            if (elf_load(&g_address_space, g_image, sizeof(g_image),
+                         bias, &result) != 0
+                || result.load_bias != bias
+                || result.entry_point != bias
+                || result.brk_base != bias + 2 * MMU_PAGE_SIZE
+                || result.brk_base + USER_DEFAULT_BRK_RESERVE + USER_PAGE_SIZE
+                       > USER_SHM_BASE
+                || active_mapping_count() != 2) {
+                puts("elf_test: widened PIE ASLR load bias failed");
+                return 1;
+            }
+            const VmArea* guard = vm_area_find(
+                &g_address_space.vm.areas,
+                result.brk_base + USER_DEFAULT_BRK_RESERVE);
+            if (!guard || guard->kind != VM_AREA_GUARD
+                || guard->owner_id != VM_OWNER_HEAP_GUARD) {
+                puts("elf_test: widened PIE ASLR heap guard missing");
+                return 1;
+            }
+        }
+    }
 
     // Single-segment text-only ET_EXEC (zero .data/.bss) loads cleanly with W^X.
     reset_environment();

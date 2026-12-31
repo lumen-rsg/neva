@@ -1,7 +1,9 @@
 #include "boot_bundle_format.h"
+#include "../../core/boot_bundle_ed25519.c"
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static int expect(int condition, const char* message) {
     if (condition) return 0;
@@ -163,12 +165,400 @@ static int test_external(const char* path) {
     return failed;
 }
 
+static uint8_t parse_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return (uint8_t)(c - '0');
+    if (c >= 'a' && c <= 'f') return (uint8_t)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (uint8_t)(c - 'A' + 10);
+    return 0;
+}
+
+static void decode_hex(const char* hex, uint8_t* out, size_t out_len) {
+    for (size_t i = 0; i < out_len; i++) {
+        out[i] = (uint8_t)((parse_hex_nibble(hex[2U * i]) << 4)
+                           | parse_hex_nibble(hex[2U * i + 1U]));
+    }
+}
+
+static void put_le16(uint8_t* dst, uint16_t val) {
+    dst[0] = (uint8_t)val;
+    dst[1] = (uint8_t)(val >> 8);
+}
+
+static void put_le32(uint8_t* dst, uint32_t val) {
+    dst[0] = (uint8_t)val;
+    dst[1] = (uint8_t)(val >> 8);
+    dst[2] = (uint8_t)(val >> 16);
+    dst[3] = (uint8_t)(val >> 24);
+}
+
+static void put_le64(uint8_t* dst, uint64_t val) {
+    put_le32(dst, (uint32_t)val);
+    put_le32(dst + 4, (uint32_t)(val >> 32));
+}
+
+static int test_ed25519_rfc8032(void) {
+    int failed = 0;
+
+    // RFC 8032 Section 7.1 TEST 1 (empty message)
+    uint8_t pk1[32], sig1[64];
+    decode_hex("d75a980182b10ab7d54bfed3c964073a"
+               "0ee172f3daa62325af021a68f707511a", pk1, 32);
+    decode_hex("e5564300c360ac729086e2cc806e828a"
+               "84877f1eb8e5d974d873e06522490155"
+               "5fb8821590a33bacc61e39701cf9b46b"
+               "d25bf5f0595bbe24655141438e7a100b", sig1, 64);
+    failed += expect(boot_bundle_ed25519_verify(pk1, NULL, 0, sig1) == 1,
+                     "RFC 8032 TEST 1 (empty message, NULL ptr)");
+    failed += expect(boot_bundle_ed25519_verify(pk1, (const uint8_t*)"", 0, sig1) == 1,
+                     "RFC 8032 TEST 1 (empty message)");
+
+    // RFC 8032 Section 7.1 TEST 2 (1-byte message 0x72)
+    uint8_t pk2[32], sig2[64];
+    const uint8_t msg2[1] = { 0x72U };
+    decode_hex("3d4017c3e843895a92b70aa74d1b7ebc"
+               "9c982ccf2ec4968cc0cd55f12af4660c", pk2, 32);
+    decode_hex("92a009a9f0d4cab8720e820b5f642540"
+               "a2b27b5416503f8fb3762223ebdb69da"
+               "085ac1e43e15996e458f3613d0f11d8c"
+               "387b2eaeb4302aeeb00d291612bb0c00", sig2, 64);
+    failed += expect(boot_bundle_ed25519_verify(pk2, msg2, sizeof(msg2), sig2) == 1,
+                     "RFC 8032 TEST 2 (1-byte message)");
+
+    // RFC 8032 Section 7.1 TEST 3 (2-byte message 0xaf82)
+    uint8_t pk3[32], sig3[64];
+    const uint8_t msg3[2] = { 0xafU, 0x82U };
+    decode_hex("fc51cd8e6218a1a38da47ed00230f058"
+               "0816ed13ba3303ac5deb911548908025", pk3, 32);
+    decode_hex("6291d657deec24024827e69c3abe01a3"
+               "0ce548a284743a445e3680d7db5ac3ac"
+               "18ff9b538d16f290ae67f760984dc659"
+               "4a7c15e9716ed28dc027beceea1ec40a", sig3, 64);
+    failed += expect(boot_bundle_ed25519_verify(pk3, msg3, sizeof(msg3), sig3) == 1,
+                     "RFC 8032 TEST 3 (2-byte message)");
+
+    // RFC 8032 Section 7.1 TEST SHA(abc) (64-byte message)
+    uint8_t pk_sha[32], msg_sha[64], sig_sha[64];
+    decode_hex("ec172b93ad5e563bf4932c70e1245034"
+               "c35467ef2efd4d64ebf819683467e2bf", pk_sha, 32);
+    decode_hex("ddaf35a193617abacc417349ae204131"
+               "12e6fa4e89a97ea20a9eeee64b55d39a"
+               "2192992a274fc1a836ba3c23a3feebbd"
+               "454d4423643ce80e2a9ac94fa54ca49f", msg_sha, 64);
+    decode_hex("dc2a4459e7369633a52b1bf277839a00"
+               "201009a3efbf3ecb69bea2186c26b589"
+               "09351fc9ac90b3ecfdfbc7c66431e030"
+               "3dca179c138ac17ad9bef1177331a704", sig_sha, 64);
+    failed += expect(
+        boot_bundle_ed25519_verify(pk_sha, msg_sha, sizeof(msg_sha), sig_sha) == 1,
+        "RFC 8032 TEST SHA(abc) (64-byte message)");
+
+    // Multi-block SHA-512 message (257 bytes spans 3 SHA-512 blocks)
+    uint8_t msg_multi[257], sig3_multi[64];
+    for (size_t i = 0; i < sizeof(msg_multi); i++) {
+        msg_multi[i] = (uint8_t)((i * 37U + 11U) & 0xFFU);
+    }
+    decode_hex("f85d17573fc321b51d99e86bde173cfd"
+               "a4f2e8027455b34272ff1b807944c74c"
+               "ce2e5634d202536bb885fcbb1b69231f"
+               "27a100524aef1cd0d2a23bf721a7f103", sig3_multi, 64);
+    failed += expect(
+        boot_bundle_ed25519_verify(pk3, msg_multi, sizeof(msg_multi), sig3_multi) == 1,
+        "Ed25519 multi-block SHA-512 message (257 bytes)");
+
+    // Negative: NULL inputs
+    failed += expect(boot_bundle_ed25519_verify(NULL, msg2, 1, sig2) == 0,
+                     "reject NULL public key");
+    failed += expect(boot_bundle_ed25519_verify(pk2, msg2, 1, NULL) == 0,
+                     "reject NULL signature");
+    failed += expect(boot_bundle_ed25519_verify(pk2, NULL, 1, sig2) == 0,
+                     "reject NULL message with nonzero length");
+
+    // Negative: single-bit flips in R, S, public key, and message
+    uint8_t bad_sig[64];
+    memcpy(bad_sig, sig2, 64);
+    bad_sig[0] ^= 0x01U;
+    failed += expect(boot_bundle_ed25519_verify(pk2, msg2, sizeof(msg2), bad_sig) == 0,
+                     "reject flipped bit in signature R");
+    memcpy(bad_sig, sig2, 64);
+    bad_sig[32] ^= 0x01U;
+    failed += expect(boot_bundle_ed25519_verify(pk2, msg2, sizeof(msg2), bad_sig) == 0,
+                     "reject flipped bit in signature S");
+    uint8_t bad_pk[32];
+    memcpy(bad_pk, pk2, 32);
+    bad_pk[0] ^= 0x01U;
+    failed += expect(boot_bundle_ed25519_verify(bad_pk, msg2, sizeof(msg2), sig2) == 0,
+                     "reject wrong public key");
+    uint8_t bad_msg[1] = { 0x73U };
+    failed += expect(boot_bundle_ed25519_verify(pk2, bad_msg, sizeof(bad_msg), sig2) == 0,
+                     "reject modified message");
+
+    // Negative: non-canonical S >= L (S == L, S == L + 1, S with top bits set)
+    memcpy(bad_sig, sig1, 64);
+    memcpy(bad_sig + 32, g_ed25519_l, 32);
+    failed += expect(boot_bundle_ed25519_verify(pk1, NULL, 0, bad_sig) == 0,
+                     "reject non-canonical S == L");
+    bad_sig[32] += 1U;
+    failed += expect(boot_bundle_ed25519_verify(pk1, NULL, 0, bad_sig) == 0,
+                     "reject non-canonical S == L + 1");
+    memcpy(bad_sig, sig1, 64);
+    bad_sig[63] |= 0x80U;
+    failed += expect(boot_bundle_ed25519_verify(pk1, NULL, 0, bad_sig) == 0,
+                     "reject S with high bits set");
+
+    // Negative: non-canonical y >= p (y == p and y == p + 1) in A and R
+    uint8_t noncanon_p[32];
+    memcpy(noncanon_p, g_ed25519_p_bytes, 32);
+    memcpy(bad_sig, sig1, 64);
+    memcpy(bad_sig, noncanon_p, 32);
+    failed += expect(boot_bundle_ed25519_verify(noncanon_p, NULL, 0, sig1) == 0,
+                     "reject non-canonical public key y == p");
+    failed += expect(boot_bundle_ed25519_verify(pk1, NULL, 0, bad_sig) == 0,
+                     "reject non-canonical signature R y == p");
+    noncanon_p[0] = 0xeeU;
+    memcpy(bad_sig, noncanon_p, 32);
+    failed += expect(boot_bundle_ed25519_verify(noncanon_p, NULL, 0, sig1) == 0,
+                     "reject non-canonical public key y == p + 1");
+    failed += expect(boot_bundle_ed25519_verify(pk1, NULL, 0, bad_sig) == 0,
+                     "reject non-canonical signature R y == p + 1");
+
+    // Negative: non-canonical zero x with sign bit 1 (y == 1 and y == p - 1)
+    uint8_t noncanon_zero_pos[32] = { 0 };
+    noncanon_zero_pos[0] = 0x01U;
+    noncanon_zero_pos[31] = 0x80U;
+    uint8_t noncanon_zero_neg[32];
+    memcpy(noncanon_zero_neg, g_ed25519_p_bytes, 32);
+    noncanon_zero_neg[0] = 0xecU;
+    noncanon_zero_neg[31] = 0xffU;
+    failed += expect(boot_bundle_ed25519_verify(noncanon_zero_pos, NULL, 0, sig1) == 0,
+                     "reject non-canonical zero-x sign=1 (y=1)");
+    failed += expect(boot_bundle_ed25519_verify(noncanon_zero_neg, NULL, 0, sig1) == 0,
+                     "reject non-canonical zero-x sign=1 (y=p-1)");
+
+    // Negative: all 8 small-order torsion points rejected as public key or R
+    static const char* const torsion_hex[8] = {
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    };
+    uint8_t zero_s_sig[64];
+    memset(zero_s_sig, 0, sizeof(zero_s_sig));
+    for (size_t i = 0; i < 8U; i++) {
+        uint8_t torsion[32];
+        decode_hex(torsion_hex[i], torsion, 32);
+        memcpy(zero_s_sig, torsion, 32);
+        failed += expect(boot_bundle_ed25519_verify(torsion, NULL, 0, zero_s_sig) == 0,
+                         "reject small-order torsion key and R with S=0");
+        memcpy(bad_sig, sig1, 64);
+        memcpy(bad_sig, torsion, 32);
+        failed += expect(boot_bundle_ed25519_verify(pk1, NULL, 0, bad_sig) == 0,
+                         "reject small-order torsion R");
+        failed += expect(boot_bundle_ed25519_verify(torsion, NULL, 0, sig1) == 0,
+                         "reject small-order torsion public key");
+    }
+
+    return failed;
+}
+
+static size_t build_signed_external_bundle(uint8_t out[336],
+                                           uint64_t rollback_index,
+                                           const uint8_t key_id[32],
+                                           const uint8_t sig[64]) {
+    static const uint8_t payload[16] = {
+        'N', 'E', 'V', 'A', '_', 'I', 'N', 'I',
+        'T', '_', 'B', 'I', 'N', '_', 'V', '1',
+    };
+    const size_t payload_offset = NEVA_BOOT_BUNDLE_HEADER_SIZE
+        + NEVA_BOOT_BUNDLE_ENTRY_SIZE; // 224
+    const size_t sig_offset = payload_offset + sizeof(payload); // 240
+    const size_t total_size = sig_offset + NEVA_BOOT_BUNDLE_SIGNATURE_SIZE; // 336
+
+    memset(out, 0, total_size);
+    put_le32(out + 0, NEVA_BOOT_BUNDLE_MAGIC);
+    put_le16(out + 4, NEVA_BOOT_BUNDLE_FORMAT_VERSION);
+    put_le16(out + 6, NEVA_BOOT_BUNDLE_HEADER_SIZE);
+    put_le32(out + 8, NEVA_BOOT_BUNDLE_FLAG_EXTERNAL);
+    put_le32(out + 12, 1U);
+    put_le32(out + 16, NEVA_BOOT_BUNDLE_ENTRY_SIZE);
+    put_le32(out + 20, NEVA_BOOT_SIGNATURE_ED25519);
+    put_le64(out + 24, total_size);
+    put_le64(out + 32, NEVA_BOOT_BUNDLE_HEADER_SIZE);
+    put_le64(out + 40, payload_offset);
+    put_le64(out + 48, sig_offset);
+    put_le32(out + 56, NEVA_BOOT_BUNDLE_SIGNATURE_SIZE);
+    put_le32(out + 60, NEVA_BOOT_DIGEST_SHA256);
+    put_le64(out + 104, rollback_index);
+
+    uint8_t* entry = out + NEVA_BOOT_BUNDLE_HEADER_SIZE;
+    memcpy(entry, "init", 4U);
+    put_le32(entry + 32, NEVA_BOOT_ARTIFACT_EXECUTABLE);
+    put_le32(entry + 36,
+             NEVA_BOOT_ARTIFACT_FLAG_REQUIRED | NEVA_BOOT_ARTIFACT_FLAG_RECOVERY);
+    put_le64(entry + 40, payload_offset);
+    put_le64(entry + 48, sizeof(payload));
+    boot_bundle_sha256(payload, sizeof(payload), entry + 56);
+
+    memcpy(out + payload_offset, payload, sizeof(payload));
+
+    uint8_t digest[32];
+    boot_bundle_sha256(out, payload_offset, digest);
+    memcpy(out + 64, digest, 8U);
+    memcpy(out + 72, digest, 32U);
+
+    memcpy(out + sig_offset, key_id, 32U);
+    memcpy(out + sig_offset + 32U, sig, 64U);
+    return total_size;
+}
+
+static int test_external_ed25519_bundle(void) {
+    int failed = 0;
+
+    uint8_t pk1[32], pk2[32], kid1[32], kid2[32], expected_kid1[32];
+    uint8_t sig42[64], sig43[64];
+    decode_hex("d75a980182b10ab7d54bfed3c964073a"
+               "0ee172f3daa62325af021a68f707511a", pk1, 32);
+    decode_hex("3d4017c3e843895a92b70aa74d1b7ebc"
+               "9c982ccf2ec4968cc0cd55f12af4660c", pk2, 32);
+    decode_hex("21fe31dfa154a261626bf854046fd227"
+               "1b7bed4b6abe45aa58877ef47f9721b9", expected_kid1, 32);
+    decode_hex("3b3ad8d681705b1108894ac5d4a3bf9a"
+               "9e364543784e75f5159fa63fa743865b"
+               "946c9f16200257be6d6a7eb9678cf718"
+               "2f22a94db19da7bd73901ef910c5130c", sig42, 64);
+    decode_hex("01601c74a9fe2b45ae145892d28f5eb5"
+               "e387e812051c28cbd74952d7e67dca23"
+               "44cc5c8cd1f8b23c65bb29c7ebd17226"
+               "ce828bbfbf9e0eb2cfe1bc823f74110d", sig43, 64);
+
+    boot_bundle_ed25519_key_id(pk1, kid1);
+    boot_bundle_ed25519_key_id(pk2, kid2);
+    failed += expect(memcmp(kid1, expected_kid1, 32U) == 0,
+                     "ed25519 key_id matches SHA-256(public_key)");
+
+    NevaBootTrustedKey keys[2];
+    memcpy(keys[0].key_id, kid1, 32U);
+    memcpy(keys[0].public_key, pk1, 32U);
+    keys[0].flags = NEVA_BOOT_TRUSTED_KEY_ACTIVE;
+    memcpy(keys[1].key_id, kid2, 32U);
+    memcpy(keys[1].public_key, pk2, 32U);
+    keys[1].flags = NEVA_BOOT_TRUSTED_KEY_ACTIVE;
+    NevaBootKeyStore store = { .keys = keys, .key_count = 2U };
+
+    uint8_t bundle42[336], bundle43[336];
+    size_t len42 = build_signed_external_bundle(bundle42, 42, kid1, sig42);
+    size_t len43 = build_signed_external_bundle(bundle43, 43, kid1, sig43);
+
+    NevaBootBundleView view;
+    failed += expect(boot_bundle_validate(
+                         bundle42, len42, NEVA_BOOT_TRUST_EXTERNAL, 42,
+                         boot_bundle_verify_ed25519, &store, &view)
+                         == NEVA_STATUS_OK
+                     && view.rollback_index == 42 && view.artifact_count == 1,
+                     "accept real Ed25519-signed external bundle (rollback 42)");
+    failed += expect(boot_bundle_validate(
+                         bundle43, len43, NEVA_BOOT_TRUST_EXTERNAL, 42,
+                         boot_bundle_verify_ed25519, &store, &view)
+                         == NEVA_STATUS_OK
+                     && view.rollback_index == 43,
+                     "accept newer Ed25519-signed external bundle (rollback 43)");
+
+    // Rollback floor violation
+    failed += expect(boot_bundle_validate(
+                         bundle42, len42, NEVA_BOOT_TRUST_EXTERNAL, 43,
+                         boot_bundle_verify_ed25519, &store, &view)
+                         == NEVA_STATUS_ACCESS_DENIED
+                     && view.bytes == NULL && view.artifact_count == 0,
+                     "reject valid signed bundle below rollback floor");
+
+    // Forged signature (flipped bit in R and S)
+    bundle42[len42 - 64U] ^= 0x01U;
+    failed += expect(boot_bundle_validate(
+                         bundle42, len42, NEVA_BOOT_TRUST_EXTERNAL, 42,
+                         boot_bundle_verify_ed25519, &store, &view)
+                         == NEVA_STATUS_ACCESS_DENIED
+                     && view.bytes == NULL,
+                     "reject forged Ed25519 signature (R bit flip)");
+    bundle42[len42 - 64U] ^= 0x01U;
+    bundle42[len42 - 1U] ^= 0x01U;
+    failed += expect(boot_bundle_validate(
+                         bundle42, len42, NEVA_BOOT_TRUST_EXTERNAL, 42,
+                         boot_bundle_verify_ed25519, &store, &view)
+                         == NEVA_STATUS_ACCESS_DENIED
+                     && view.bytes == NULL,
+                     "reject forged Ed25519 signature (S bit flip)");
+    bundle42[len42 - 1U] ^= 0x01U;
+
+    // Wrong key store (only key 2 trusted)
+    NevaBootKeyStore wrong_store = { .keys = &keys[1], .key_count = 1U };
+    failed += expect(boot_bundle_validate(
+                         bundle42, len42, NEVA_BOOT_TRUST_EXTERNAL, 42,
+                         boot_bundle_verify_ed25519, &wrong_store, &view)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "reject bundle signed by untrusted key");
+
+    // Revoked key
+    NevaBootTrustedKey revoked_key = keys[0];
+    revoked_key.flags = NEVA_BOOT_TRUSTED_KEY_ACTIVE | NEVA_BOOT_TRUSTED_KEY_REVOKED;
+    NevaBootKeyStore revoked_store = { .keys = &revoked_key, .key_count = 1U };
+    failed += expect(boot_bundle_validate(
+                         bundle42, len42, NEVA_BOOT_TRUST_EXTERNAL, 42,
+                         boot_bundle_verify_ed25519, &revoked_store, &view)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "reject bundle signed by revoked key");
+
+    // Inactive key
+    NevaBootTrustedKey inactive_key = keys[0];
+    inactive_key.flags = 0U;
+    NevaBootKeyStore inactive_store = { .keys = &inactive_key, .key_count = 1U };
+    failed += expect(boot_bundle_validate(
+                         bundle42, len42, NEVA_BOOT_TRUST_EXTERNAL, 42,
+                         boot_bundle_verify_ed25519, &inactive_store, &view)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "reject bundle signed by inactive key");
+
+    // Mismatched key_id vs SHA-256(public_key) in key store
+    NevaBootTrustedKey mismatched_key = keys[0];
+    memcpy(mismatched_key.public_key, pk2, 32U);
+    NevaBootKeyStore mismatched_store = { .keys = &mismatched_key, .key_count = 1U };
+    failed += expect(boot_bundle_validate(
+                         bundle42, len42, NEVA_BOOT_TRUST_EXTERNAL, 42,
+                         boot_bundle_verify_ed25519, &mismatched_store, &view)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "reject misconfigured key_id != SHA-256(pubkey)");
+
+    // Tampered payload byte -> SHA-256 mismatch (IO error before signature)
+    bundle42[224] ^= 0x80U;
+    failed += expect(boot_bundle_validate(
+                         bundle42, len42, NEVA_BOOT_TRUST_EXTERNAL, 42,
+                         boot_bundle_verify_ed25519, &store, &view)
+                         == NEVA_STATUS_IO,
+                     "reject tampered external payload bytes");
+    bundle42[224] ^= 0x80U;
+
+    // Tampered rollback_index with recomputed descriptor digest -> Ed25519 rejects
+    uint8_t tampered_rb[336];
+    build_signed_external_bundle(tampered_rb, 99, kid1, sig42);
+    failed += expect(boot_bundle_validate(
+                         tampered_rb, sizeof(tampered_rb),
+                         NEVA_BOOT_TRUST_EXTERNAL, 42,
+                         boot_bundle_verify_ed25519, &store, &view)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "reject tampered rollback_index with old signature");
+
+    return failed;
+}
+
 int main(int argc, char** argv) {
     if (argc != 3) {
         fprintf(stderr, "usage: %s <embedded> <external>\n", argv[0]);
         return 2;
     }
-    int failed = test_embedded(argv[1]) + test_external(argv[2]);
+    int failed = test_embedded(argv[1]) + test_external(argv[2])
+        + test_ed25519_rfc8032() + test_external_ed25519_bundle();
     if (failed) return 1;
     puts("boot_bundle_test: PASS");
     return 0;

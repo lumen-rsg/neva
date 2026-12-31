@@ -44,6 +44,7 @@ FORBIDDEN_SYMBOLS = {
 }
 
 REQUIRED_SYMBOLS = {
+    "boot_bundle_verify_ed25519",
     "device_resource_register",
     "service_bootstrap_catalog_lookup",
     "service_bootstrap_catalog_publish",

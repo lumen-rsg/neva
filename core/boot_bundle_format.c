@@ -282,6 +282,11 @@ static void sha256_bytes(const uint8_t* bytes, size_t size,
     sha256_final(&context, digest);
 }
 
+void boot_bundle_sha256(const uint8_t* bytes, size_t size,
+                        uint8_t digest[32]) {
+    sha256_bytes(bytes, size, digest);
+}
+
 static int bytes_equal(const uint8_t* left, const uint8_t* right,
                        size_t size) {
     uint8_t difference = 0;

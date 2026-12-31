@@ -200,11 +200,17 @@ static uint64_t bundle_rpc(NevaObject* object, const NevaMessage* message) {
         if (message->arg1 < bundle->view.artifact_count) {
             return (uint64_t)(int64_t)NEVA_STATUS_LIMIT_REACHED;
         }
-        NevaBootArtifactV1 records[NEVA_BOOT_ARTIFACT_MAX];
+        size_t bytes = bundle->view.artifact_count * sizeof(NevaBootArtifactV1);
+        if (bytes == 0) return 0;
+        NevaBootArtifactV1* records = (NevaBootArtifactV1*)kmalloc(bytes);
+        if (!records) {
+            return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+        }
         for (uint32_t index = 0; index < bundle->view.artifact_count; index++) {
             NevaBootArtifactView artifact;
             if (boot_bundle_artifact_at(&bundle->view, index, &artifact)
                 != NEVA_STATUS_OK) {
+                kfree(records);
                 return (uint64_t)(int64_t)NEVA_STATUS_BAD_STATE;
             }
             records[index] = (NevaBootArtifactV1){
@@ -217,9 +223,10 @@ static uint64_t bundle_rpc(NevaObject* object, const NevaMessage* message) {
                 records[index].sha256[offset] = artifact.sha256[offset];
             }
         }
-        size_t bytes = bundle->view.artifact_count * sizeof(records[0]);
-        return copy_to_rpc(message, (uintptr_t)message->arg0,
-                           records, bytes) < 0
+        int copied = copy_to_rpc(message, (uintptr_t)message->arg0,
+                                 records, bytes);
+        kfree(records);
+        return copied < 0
             ? (uint64_t)(int64_t)NEVA_STATUS_FAULT
             : bundle->view.artifact_count;
     }
@@ -292,6 +299,17 @@ static int bundle_profile_valid(const NevaBootBundleView* view) {
     return valid;
 }
 
+static SpinLock g_boot_bundle_rollback_lock = { 0 };
+static uint64_t g_boot_bundle_rollback_floor = 0;
+
+uint64_t boot_bundle_rollback_floor(void) {
+    uint64_t flags = spinlock_acquire_irqsave(&g_boot_bundle_rollback_lock);
+    uint64_t floor = g_boot_bundle_rollback_floor;
+    spinlock_release(&g_boot_bundle_rollback_lock);
+    spinlock_irq_restore(flags);
+    return floor;
+}
+
 NevaObject* boot_bundle_init_embedded(void) {
     BootBundleObject* bundle = (BootBundleObject*)kmalloc(sizeof(*bundle));
     if (!bundle) return NULL;
@@ -308,6 +326,52 @@ NevaObject* boot_bundle_init_embedded(void) {
     bundle->view = view;
     bundle->flags = 0;
     object_acquire(&bundle->base); // Kernel-image lifetime ownership.
+    return &bundle->base;
+}
+
+__attribute__((used))
+NevaObject* boot_bundle_init_external(const void* bytes, size_t size,
+                                      const NevaBootKeyStore* key_store,
+                                      uint64_t minimum_rollback_index) {
+    if (!bytes || size == 0 || !key_store || !key_store->keys
+        || key_store->key_count == 0) {
+        return NULL;
+    }
+
+    uint64_t floor = boot_bundle_rollback_floor();
+    uint64_t effective_floor = minimum_rollback_index > floor
+        ? minimum_rollback_index : floor;
+
+    BootBundleObject* bundle = (BootBundleObject*)kmalloc(sizeof(*bundle));
+    if (!bundle) return NULL;
+    NevaBootBundleView view = { 0 };
+    NevaStatus status = boot_bundle_validate(
+        bytes, size, NEVA_BOOT_TRUST_EXTERNAL, effective_floor,
+        boot_bundle_verify_ed25519, (void*)key_store, &view);
+    if (status != NEVA_STATUS_OK || !bundle_profile_valid(&view)) {
+        kfree(bundle);
+        return NULL;
+    }
+
+    // Enforce monotonic anti-rollback commit atomically against concurrent callers.
+    uint64_t irq_flags = spinlock_acquire_irqsave(&g_boot_bundle_rollback_lock);
+    if (view.rollback_index < g_boot_bundle_rollback_floor) {
+        spinlock_release(&g_boot_bundle_rollback_lock);
+        spinlock_irq_restore(irq_flags);
+        kfree(bundle);
+        return NULL;
+    }
+    if (view.rollback_index > g_boot_bundle_rollback_floor) {
+        g_boot_bundle_rollback_floor = view.rollback_index;
+    }
+    spinlock_release(&g_boot_bundle_rollback_lock);
+    spinlock_irq_restore(irq_flags);
+
+    object_init_typed(&bundle->base, &bundle_vtable,
+                      NEVA_OBJECT_BOOT_BUNDLE);
+    bundle->view = view;
+    bundle->flags = NEVA_BOOT_BUNDLE_FLAG_EXTERNAL;
+    object_acquire(&bundle->base);
     return &bundle->base;
 }
 

@@ -52,6 +52,81 @@ static void init_thread_credentials(NevaThread* thread,
     }
 }
 
+#define CONSTRUCT_ASLR_PIE_FLOOR_PREFERRED ((uintptr_t)0x00100000ULL)
+#define CONSTRUCT_ASLR_STACK_OFFSET_MASK   0x7FF0ULL
+
+static uintptr_t construct_choose_pie_bias(const void* image,
+                                           size_t image_size,
+                                           int* is_dyn_out) {
+    *is_dyn_out = 0;
+    if (!image || image_size < sizeof(ElfNative_Ehdr)) return 0;
+    ElfNative_Ehdr hdr;
+    __builtin_memcpy(&hdr, image, sizeof(hdr));
+    if (hdr.e_ident[0] != ELFMAG0 || hdr.e_ident[1] != ELFMAG1
+        || hdr.e_ident[2] != ELFMAG2 || hdr.e_ident[3] != ELFMAG3
+        || hdr.e_ident[4] != ELF_NATIVE_CLASS
+        || hdr.e_ident[5] != ELFDATA2LSB
+        || hdr.e_type != ET_DYN) {
+        return 0;
+    }
+    *is_dyn_out = 1;
+
+    if (hdr.e_ehsize != sizeof(ElfNative_Ehdr)
+        || hdr.e_phentsize != sizeof(ElfNative_Phdr)
+        || hdr.e_phnum == 0 || hdr.e_phnum > 64U
+        || hdr.e_phoff < sizeof(ElfNative_Ehdr)
+        || hdr.e_phoff > image_size
+        || (size_t)hdr.e_phnum
+               > (image_size - (size_t)hdr.e_phoff)
+                     / sizeof(ElfNative_Phdr)) {
+        return 0;
+    }
+
+    const uint8_t* raw = (const uint8_t*)image;
+    int have_load = 0;
+    uintptr_t min_vaddr = UINTPTR_MAX;
+    uintptr_t max_page_end = 0;
+    for (uint16_t i = 0; i < hdr.e_phnum; i++) {
+        ElfNative_Phdr ph;
+        __builtin_memcpy(
+            &ph, raw + (size_t)hdr.e_phoff + (size_t)i * sizeof(ph),
+            sizeof(ph));
+        if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
+        uintptr_t seg_start = (uintptr_t)ph.p_vaddr;
+        if (ph.p_memsz > UINTPTR_MAX - seg_start) return 0;
+        uintptr_t seg_end = seg_start + (uintptr_t)ph.p_memsz;
+        if (seg_end > UINTPTR_MAX - (MMU_PAGE_SIZE - 1U)) return 0;
+        uintptr_t page_end = (seg_end + (MMU_PAGE_SIZE - 1U))
+            & ~((uintptr_t)MMU_PAGE_SIZE - 1U);
+        if (seg_start < min_vaddr) min_vaddr = seg_start;
+        if (page_end > max_page_end) max_page_end = page_end;
+        have_load = 1;
+    }
+    if (!have_load || max_page_end > USER_IMAGE_LIMIT) return 0;
+
+    uintptr_t min_bias = 0;
+    if (min_vaddr < USER_CODE_BASE) {
+        uintptr_t delta = USER_CODE_BASE - min_vaddr;
+        min_bias = (delta + (MMU_PAGE_SIZE - 1U))
+            & ~((uintptr_t)MMU_PAGE_SIZE - 1U);
+    }
+    uintptr_t max_bias = (USER_IMAGE_LIMIT - max_page_end)
+        & ~((uintptr_t)MMU_PAGE_SIZE - 1U);
+    if (min_bias > max_bias) return 0;
+
+    uintptr_t bias_lo = min_bias;
+    if (bias_lo < CONSTRUCT_ASLR_PIE_FLOOR_PREFERRED
+        && CONSTRUCT_ASLR_PIE_FLOOR_PREFERRED <= max_bias) {
+        bias_lo = CONSTRUCT_ASLR_PIE_FLOOR_PREFERRED;
+    }
+    if (bias_lo == 0 && max_bias >= MMU_PAGE_SIZE) {
+        bias_lo = MMU_PAGE_SIZE;
+    }
+    return (uintptr_t)prng_range_aligned(
+        (uint64_t)bias_lo, (uint64_t)max_bias + (uint64_t)MMU_PAGE_SIZE,
+        (uint64_t)MMU_PAGE_SIZE);
+}
+
 static void init_capability_thread_state(NevaThread* thread, uint32_t pid,
                                          AddressSpace* as,
                                          uint8_t* kernel_stack,
@@ -73,7 +148,8 @@ static void init_capability_thread_state(NevaThread* thread, uint32_t pid,
         thread->shm_mappings[i].handle = 0;
     }
 
-    uintptr_t stack_aslr_offset = (uintptr_t)(prng_next() & 0xFF0ULL);
+    uintptr_t stack_aslr_offset =
+        (uintptr_t)(prng_next() & CONSTRUCT_ASLR_STACK_OFFSET_MASK);
     TrapFrame* frame = (TrapFrame*)(kernel_stack + 16384 - sizeof(TrapFrame));
     arch_trap_frame_init_user(frame, elf_result->entry_point,
                               USER_STACK_TOP - stack_aslr_offset,
@@ -95,25 +171,11 @@ NevaStatus process_construct_capability(
     AddressSpace* as = mmu_create_address_space();
     if (!as) return NEVA_STATUS_NO_MEMORY;
 
-    uintptr_t load_bias = 0;
-    if (image_size >= 18U) {
-        const uint8_t* b = (const uint8_t*)image;
-        if (b[0] == ELFMAG0 && b[1] == ELFMAG1 && b[2] == ELFMAG2
-            && b[3] == ELFMAG3) {
-            uint16_t e_type =
-                (uint16_t)b[16] | (uint16_t)((uint16_t)b[17] << 8);
-            if (e_type == ET_DYN) {
-                load_bias = (uintptr_t)prng_range_aligned(
-                    USER_ET_DYN_BASE, USER_ET_DYN_BASE + 0x00400000ULL,
-                    MMU_PAGE_SIZE);
-            }
-        }
-    }
+    int is_dyn = 0;
+    uintptr_t load_bias = construct_choose_pie_bias(image, image_size, &is_dyn);
     ElfLoadResult elf_result;
-    int load_status = elf_load(as, image, image_size, load_bias, &elf_result);
-    if (load_status < 0 && load_bias != 0) {
-        load_status = elf_load(as, image, image_size, 0, &elf_result);
-    }
+    int load_status = (!is_dyn || load_bias != 0)
+        ? elf_load(as, image, image_size, load_bias, &elf_result) : -1;
     if (load_status < 0) {
         destroy_unpublished_resources(NULL, NULL, as);
         return NEVA_STATUS_INVALID_ARGUMENT;

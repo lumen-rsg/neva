@@ -112,26 +112,89 @@ static int exec_parse_request(NevaThread* current, const TrapFrame* frame,
     return 0;
 }
 
-static int elf_bytes_is_dyn(const void* image, size_t size) {
-    if (!image || size < 18U) return 0;
-    const uint8_t* b = (const uint8_t*)image;
-    if (b[0] != ELFMAG0 || b[1] != ELFMAG1 || b[2] != ELFMAG2
-        || b[3] != ELFMAG3) {
-        return 0;
-    }
-    uint16_t e_type = (uint16_t)b[16] | (uint16_t)((uint16_t)b[17] << 8);
-    return e_type == ET_DYN;
-}
+// Preferred lower floor for ET_DYN PIE ASLR (leaves a 1 MiB null-guard gap
+// while opening ~55 MiB of page-aligned entropy below USER_IMAGE_LIMIT).
+#define EXEC_ASLR_PIE_FLOOR_PREFERRED ((uintptr_t)0x00100000ULL)
+// 11-bit (32 KiB, 16-byte aligned) user stack randomization within the initial
+// 64 KiB stack VMA, preserving at least 32 KiB of unprobed initial headroom.
+#define EXEC_ASLR_STACK_OFFSET_MASK   0x7FF0ULL
 
-static int elf_vmo_is_dyn(VmObject* object) {
-    uintptr_t phys = 0;
-    uint64_t gen = 0;
-    if (vm_object_resident_acquire(object, 0, &phys, &gen) != NEVA_STATUS_OK) {
+static uintptr_t exec_choose_pie_bias(const void* header_bytes,
+                                      size_t accessible_size,
+                                      int* is_dyn_out) {
+    *is_dyn_out = 0;
+    if (!header_bytes || accessible_size < sizeof(ElfNative_Ehdr)) {
         return 0;
     }
-    int is_dyn = elf_bytes_is_dyn(physical_to_kernel(phys), MMU_PAGE_SIZE);
-    (void)pmm_frame_release(phys);
-    return is_dyn;
+    ElfNative_Ehdr hdr;
+    __builtin_memcpy(&hdr, header_bytes, sizeof(hdr));
+    if (hdr.e_ident[0] != ELFMAG0 || hdr.e_ident[1] != ELFMAG1
+        || hdr.e_ident[2] != ELFMAG2 || hdr.e_ident[3] != ELFMAG3
+        || hdr.e_ident[4] != ELF_NATIVE_CLASS
+        || hdr.e_ident[5] != ELFDATA2LSB
+        || hdr.e_type != ET_DYN) {
+        return 0;
+    }
+    *is_dyn_out = 1;
+
+    if (hdr.e_ehsize != sizeof(ElfNative_Ehdr)
+        || hdr.e_phentsize != sizeof(ElfNative_Phdr)
+        || hdr.e_phnum == 0 || hdr.e_phnum > 64U
+        || hdr.e_phoff < sizeof(ElfNative_Ehdr)
+        || hdr.e_phoff > accessible_size
+        || (size_t)hdr.e_phnum
+               > (accessible_size - (size_t)hdr.e_phoff)
+                     / sizeof(ElfNative_Phdr)) {
+        return 0;
+    }
+
+    const uint8_t* raw = (const uint8_t*)header_bytes;
+    int have_load = 0;
+    uintptr_t min_vaddr = UINTPTR_MAX;
+    uintptr_t max_page_end = 0;
+    for (uint16_t i = 0; i < hdr.e_phnum; i++) {
+        ElfNative_Phdr ph;
+        __builtin_memcpy(
+            &ph, raw + (size_t)hdr.e_phoff + (size_t)i * sizeof(ph),
+            sizeof(ph));
+        if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
+        uintptr_t seg_start = (uintptr_t)ph.p_vaddr;
+        if (ph.p_memsz > UINTPTR_MAX - seg_start) return 0;
+        uintptr_t seg_end = seg_start + (uintptr_t)ph.p_memsz;
+        if (seg_end > UINTPTR_MAX - (MMU_PAGE_SIZE - 1U)) return 0;
+        uintptr_t page_end = (seg_end + (MMU_PAGE_SIZE - 1U))
+            & ~((uintptr_t)MMU_PAGE_SIZE - 1U);
+        if (seg_start < min_vaddr) min_vaddr = seg_start;
+        if (page_end > max_page_end) max_page_end = page_end;
+        have_load = 1;
+    }
+    if (!have_load || max_page_end > USER_IMAGE_LIMIT) {
+        return 0;
+    }
+
+    uintptr_t min_bias = 0;
+    if (min_vaddr < USER_CODE_BASE) {
+        uintptr_t delta = USER_CODE_BASE - min_vaddr;
+        min_bias = (delta + (MMU_PAGE_SIZE - 1U))
+            & ~((uintptr_t)MMU_PAGE_SIZE - 1U);
+    }
+    uintptr_t max_bias = (USER_IMAGE_LIMIT - max_page_end)
+        & ~((uintptr_t)MMU_PAGE_SIZE - 1U);
+    if (min_bias > max_bias) {
+        return 0;
+    }
+
+    uintptr_t bias_lo = min_bias;
+    if (bias_lo < EXEC_ASLR_PIE_FLOOR_PREFERRED
+        && EXEC_ASLR_PIE_FLOOR_PREFERRED <= max_bias) {
+        bias_lo = EXEC_ASLR_PIE_FLOOR_PREFERRED;
+    }
+    if (bias_lo == 0 && max_bias >= MMU_PAGE_SIZE) {
+        bias_lo = MMU_PAGE_SIZE;
+    }
+    return (uintptr_t)prng_range_aligned(
+        (uint64_t)bias_lo, (uint64_t)max_bias + (uint64_t)MMU_PAGE_SIZE,
+        (uint64_t)MMU_PAGE_SIZE);
 }
 
 static AddressSpace* exec_build_address_space(NevaThread* current,
@@ -151,28 +214,34 @@ static AddressSpace* exec_build_address_space(NevaThread* current,
     int load_status = -1;
     if (new_as) {
         uintptr_t dyn_bias = 0;
+        int is_dyn = 0;
         if (req->vmo_executable) {
-            if (elf_vmo_is_dyn((VmObject*)req->executable)) {
-                dyn_bias = (uintptr_t)prng_range_aligned(
-                    USER_ET_DYN_BASE, USER_ET_DYN_BASE + 0x00400000ULL,
-                    MMU_PAGE_SIZE);
-            }
-            load_status = elf_load_vmo(new_as, (VmObject*)req->executable,
-                                       dyn_bias, elf_out);
-            if (load_status < 0 && dyn_bias != 0) {
-                load_status = elf_load_vmo(new_as, (VmObject*)req->executable,
-                                           0, elf_out);
+            // Pin page 0 across ELF inspection and load so non-resident page 0
+            // fails closed rather than silently disabling PIE ASLR.
+            VmObject* vmo = (VmObject*)req->executable;
+            uintptr_t meta_phys = 0;
+            uint64_t meta_gen = 0;
+            if (vm_object_resident_acquire(vmo, 0, &meta_phys, &meta_gen)
+                == NEVA_STATUS_OK) {
+                dyn_bias = exec_choose_pie_bias(
+                    physical_to_kernel(meta_phys), MMU_PAGE_SIZE, &is_dyn);
+                if (!is_dyn || dyn_bias != 0) {
+                    load_status = elf_load_vmo(new_as, vmo, dyn_bias, elf_out);
+                }
+                (void)pmm_frame_release(meta_phys);
+                // Reject any concurrent VMO generation swap that turned ET_EXEC
+                // into ET_DYN without randomized load bias.
+                if (load_status >= 0
+                    && ((!is_dyn && elf_out->load_bias != 0)
+                        || (is_dyn && elf_out->load_bias != dyn_bias))) {
+                    load_status = -1;
+                }
             }
         } else {
-            if (elf_bytes_is_dyn(code_mem, file_size)) {
-                dyn_bias = (uintptr_t)prng_range_aligned(
-                    USER_ET_DYN_BASE, USER_ET_DYN_BASE + 0x00400000ULL,
-                    MMU_PAGE_SIZE);
-            }
-            load_status = elf_load(new_as, code_mem, file_size, dyn_bias,
-                                   elf_out);
-            if (load_status < 0 && dyn_bias != 0) {
-                load_status = elf_load(new_as, code_mem, file_size, 0, elf_out);
+            dyn_bias = exec_choose_pie_bias(code_mem, file_size, &is_dyn);
+            if (!is_dyn || dyn_bias != 0) {
+                load_status = elf_load(new_as, code_mem, file_size, dyn_bias,
+                                       elf_out);
             }
         }
     }
@@ -323,7 +392,8 @@ void trap_sys_exec(TrapFrame* frame, uint64_t syscall_nr) {
     exec_reset_signals(current);
     exec_reset_thread_state(current);
 
-    uintptr_t stack_aslr_offset = (uintptr_t)(prng_next() & 0xFF0ULL);
+    uintptr_t stack_aslr_offset =
+        (uintptr_t)(prng_next() & EXEC_ASLR_STACK_OFFSET_MASK);
     arch_trap_frame_init_user(
         frame, elf_result.entry_point, USER_STACK_TOP - stack_aslr_offset,
         USER_TRAMPOLINE_BASE, (uint64_t)actual_argc,

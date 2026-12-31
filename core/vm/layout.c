@@ -1,4 +1,19 @@
 #include "vm_internal.h"
+#include "prng.h"
+
+#if defined(NEVA_HOST_TEST) || (defined(__STDC_HOSTED__) && __STDC_HOSTED__ != 0)
+[[gnu::weak]] uint64_t prng_next(void) {
+    return 0;
+}
+#endif
+
+#if defined(UINTPTR_MAX) && UINTPTR_MAX == 0xFFFFFFFFUL
+#define VM_MMAP_ASLR_MAX_JITTER ((uintptr_t)0x01000000UL) // 16 MiB (12 bits)
+#define VM_MMAP_ASLR_PAGE_MASK  0xFFFULL
+#else
+#define VM_MMAP_ASLR_MAX_JITTER ((uintptr_t)0x10000000ULL) // 256 MiB (16 bits)
+#define VM_MMAP_ASLR_PAGE_MASK  0xFFFFULL
+#endif
 
 int vm_prot_valid(VmProt prot) {
     uint32_t value = (uint32_t)prot;
@@ -309,6 +324,27 @@ NevaStatus vm_mmap_select_range(const VmAreaMap* map, uintptr_t hint,
             if (vm_layout_classify(aligned_hint, end) == VM_LAYOUT_MMAP_ARENA
                 && vm_range_is_free(map, aligned_hint, end)) {
                 *selected_start = aligned_hint;
+                return NEVA_STATUS_OK;
+            }
+        }
+    }
+
+    uintptr_t arena_span = USER_MMAP_TOP - USER_MMAP_BASE;
+    uintptr_t slack = arena_span - rounded_length;
+    if (slack >= USER_PAGE_SIZE) {
+        uintptr_t jitter_pages = 0;
+        if (slack >= VM_MMAP_ASLR_MAX_JITTER) {
+            jitter_pages = (uintptr_t)(prng_next() & VM_MMAP_ASLR_PAGE_MASK);
+        } else {
+            uint32_t avail_pages = (uint32_t)(slack / USER_PAGE_SIZE);
+            jitter_pages = (uintptr_t)((uint32_t)prng_next() % (avail_pages + 1U));
+        }
+        if (jitter_pages > 0) {
+            uintptr_t jitter_top = USER_MMAP_TOP - jitter_pages * USER_PAGE_SIZE;
+            NevaStatus status = vm_area_select_free_range(
+                map, USER_MMAP_BASE, jitter_top, rounded_length,
+                VM_SEARCH_TOP_DOWN, selected_start);
+            if (status == NEVA_STATUS_OK) {
                 return NEVA_STATUS_OK;
             }
         }

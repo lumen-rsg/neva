@@ -1,5 +1,6 @@
 #pragma once
 
+#include "boot_bundle_format.h"
 #include "object.h"
 
 #include <stddef.h>
@@ -9,6 +10,16 @@
 // The returned object retains immutable kernel-image storage for the lifetime
 // of every opened artifact.
 NevaObject* boot_bundle_init_embedded(void);
+
+// Validate an external signed bundle using the kernel Ed25519 verifier, a
+// pinned root-of-trust key store, and a monotonic minimum rollback floor.
+// The caller must keep the backing storage immutable for the object's lifetime.
+NevaObject* boot_bundle_init_external(const void* bytes, size_t size,
+                                      const NevaBootKeyStore* key_store,
+                                      uint64_t minimum_rollback_index);
+
+// Return the highest external rollback index committed since boot.
+uint64_t boot_bundle_rollback_floor(void);
 
 // Trusted kernel-only lookup used to load the fixed init image without VFS or
 // a process-visible handle. The pointer remains valid for the kernel lifetime.

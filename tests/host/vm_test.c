@@ -1,7 +1,19 @@
 #include "vm.h"
+#include "prng.h"
 
 #include <pthread.h>
 #include <stdio.h>
+
+static int g_test_prng_active = 0;
+static uint64_t g_test_prng_state = 0;
+
+uint64_t prng_next(void) {
+    if (!g_test_prng_active) return 0;
+    uint64_t z = (g_test_prng_state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
 
 #define TEST_BASE USER_MMAP_BASE
 #define TEST_PAGE(index) (TEST_BASE + (uintptr_t)(index) * USER_PAGE_SIZE)
@@ -1295,11 +1307,101 @@ static int test_dynamic_stack_growth(void) {
     return failed;
 }
 
+static int test_mmap_aslr_jitter(void) {
+    const uint32_t private_flags = VM_MAP_PRIVATE | VM_MAP_ANONYMOUS
+        | VM_MAP_INHERIT;
+    vm_area_pool_init();
+    VmAreaMap map;
+    vm_area_map_init(&map);
+    int failed = 0;
+
+    g_test_prng_state = 0x123456789ABCDEF0ULL;
+    g_test_prng_active = 1;
+
+    // Repeated unhinted selections produce non-deterministic, page-aligned,
+    // non-overlapping addresses strictly within [USER_MMAP_BASE, USER_MMAP_TOP).
+    uintptr_t first = 0;
+    uintptr_t saw_non_top = 0;
+    uintptr_t distinct = 0;
+    uintptr_t prev = 0;
+    for (size_t i = 0; i < 64U; i++) {
+        uintptr_t selected = 0;
+        NevaStatus st = vm_mmap_select_range(
+            &map, 0, 2 * USER_PAGE_SIZE, private_flags, &selected);
+        failed += expect(st == NEVA_STATUS_OK
+                         && (selected & (USER_PAGE_SIZE - 1)) == 0
+                         && selected >= USER_MMAP_BASE
+                         && selected + 2 * USER_PAGE_SIZE <= USER_MMAP_TOP,
+                         "jittered mmap selection is aligned and in arena");
+        if (i == 0) first = selected;
+        if (selected != USER_MMAP_TOP - 2 * USER_PAGE_SIZE) saw_non_top++;
+        if (i > 0 && selected != prev) distinct++;
+        prev = selected;
+
+        VmAreaSpec area = anonymous_area(selected, selected + 2 * USER_PAGE_SIZE,
+                                         1000U + i);
+        failed += expect(vm_area_insert(&map, &area) == NEVA_STATUS_OK,
+                         "insert jittered mmap area without overlap");
+    }
+    failed += expect(first != 0 && saw_non_top > 0 && distinct >= 60U,
+                     "mmap ASLR jitter produces varied non-top addresses");
+    failed += expect(vm_area_check_invariants(&map) == 0,
+                     "jittered mmap VMA invariants hold");
+
+    // Explicit free hint and FIXED_NOREPLACE bypass ASLR jitter.
+    uintptr_t explicit_hint = USER_MMAP_BASE + 16 * USER_PAGE_SIZE;
+    uintptr_t selected = 0;
+    failed += expect(vm_mmap_select_range(&map, explicit_hint, USER_PAGE_SIZE,
+                                          private_flags, &selected)
+                         == NEVA_STATUS_OK
+                     && selected == explicit_hint,
+                     "free hint is honored without ASLR jitter");
+    failed += expect(vm_mmap_select_range(&map, explicit_hint, USER_PAGE_SIZE,
+                                          private_flags | VM_MAP_FIXED_NOREPLACE,
+                                          &selected)
+                         == NEVA_STATUS_OK
+                     && selected == explicit_hint,
+                     "fixed mmap is honored without ASLR jitter");
+    vm_area_map_destroy(&map);
+
+    // Fallback when jittered sub-arena is full but space remains at top of arena.
+    vm_area_map_init(&map);
+    VmAreaSpec lower_block = anonymous_area(USER_MMAP_BASE,
+                                            USER_MMAP_TOP - 8 * USER_PAGE_SIZE,
+                                            2001U);
+    failed += expect(vm_area_insert(&map, &lower_block) == NEVA_STATUS_OK,
+                     "fill lower mmap arena leaving top 8 pages");
+    failed += expect(vm_mmap_select_range(&map, 0, 4 * USER_PAGE_SIZE,
+                                          private_flags, &selected)
+                         == NEVA_STATUS_OK
+                     && selected >= USER_MMAP_TOP - 8 * USER_PAGE_SIZE
+                     && selected + 4 * USER_PAGE_SIZE <= USER_MMAP_TOP,
+                     "jitter falls back cleanly to remaining top space");
+    vm_area_map_destroy(&map);
+
+    // Full arena still reports NO_MEMORY under ASLR jitter.
+    vm_area_map_init(&map);
+    VmAreaSpec full = anonymous_area(USER_MMAP_BASE, USER_MMAP_TOP, 2002U);
+    failed += expect(vm_area_insert(&map, &full) == NEVA_STATUS_OK,
+                     "fill arena for exhaustion under jitter");
+    failed += expect(vm_mmap_select_range(&map, 0, USER_PAGE_SIZE,
+                                          private_flags, &selected)
+                         == NEVA_STATUS_NO_MEMORY,
+                     "exhausted arena returns NO_MEMORY with jitter enabled");
+    vm_area_map_destroy(&map);
+
+    g_test_prng_active = 0;
+    failed += expect(vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
+                     "mmap ASLR jitter test returns every node");
+    return failed;
+}
+
 int main(void) {
     int failed = 0;
     failed += test_range_and_layout();
     failed += test_brk_adjustment();
     failed += test_mmap_validation_and_selection();
+    failed += test_mmap_aslr_jitter();
     failed += test_common_range_selection();
     failed += test_insert_merge_and_overlap();
     failed += test_remove_splits_and_reservations();
