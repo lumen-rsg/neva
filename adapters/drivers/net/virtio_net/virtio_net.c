@@ -903,6 +903,20 @@ static int virtio_net_tx_frame(void* ctx, const uint8_t* frame,
     return 0;
 }
 
+static void virtio_net_rx_notify(void* ctx) {
+    VirtioNetDevice* dev = (VirtioNetDevice*)ctx;
+    if (!dev || !dev->rx_reposted) return;
+    VringAvailable* available = (VringAvailable*)(
+        dev->dma + VNET_RX_AVAIL_OFFSET);
+    neva_memory_barrier();
+    available->index = dev->rx_available;
+    neva_memory_barrier();
+    net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE, VNET_RX_AVAIL_OFFSET,
+                 sizeof(VringAvailable));
+    dev->rx_reposted = 0U;
+    transport_notify_queue(dev, 0U);
+}
+
 static int virtio_net_rx_poll(void* ctx, uint8_t* frame_buf, uint32_t max_len,
                               uint32_t* out_len) {
     VirtioNetDevice* dev = (VirtioNetDevice*)ctx;
@@ -941,23 +955,10 @@ static int virtio_net_rx_poll(void* ctx, uint8_t* frame_buf, uint32_t max_len,
         dev->rx_reposted = 1U;
         if (copied) return 1;
     }
-    return 0;
-}
-
-static void virtio_net_rx_notify(void* ctx) {
-    VirtioNetDevice* dev = (VirtioNetDevice*)ctx;
-    if (!dev) return;
     if (dev->rx_reposted) {
-        VringAvailable* available = (VringAvailable*)(
-            dev->dma + VNET_RX_AVAIL_OFFSET);
-        neva_memory_barrier();
-        available->index = dev->rx_available;
-        neva_memory_barrier();
-        net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE, VNET_RX_AVAIL_OFFSET,
-                     sizeof(VringAvailable));
-        dev->rx_reposted = 0U;
+        virtio_net_rx_notify(dev);
     }
-    transport_notify_queue(dev, 0U);
+    return 0;
 }
 
 static void virtio_net_set_client_event(void* ctx, uint32_t event_handle) {
@@ -1007,11 +1008,18 @@ static void virtio_net_service_irq(void* ctx) {
                   (uint64_t)(uintptr_t)&complete, sizeof(complete));
 }
 
+static int virtio_net_has_pending_irq(void* ctx) {
+    const VirtioNetDevice* dev = (const VirtioNetDevice*)ctx;
+    if (!dev || !dev->irq_handle || !dev->irq_thread_started) return 0;
+    return __atomic_load_n(&dev->irq_pending, __ATOMIC_ACQUIRE) != 0U;
+}
+
 static const NevaNetHwOps g_virtio_net_ops = {
     .query_info = virtio_net_query_info,
     .tx_frame = virtio_net_tx_frame,
     .rx_poll = virtio_net_rx_poll,
     .service_irq = virtio_net_service_irq,
+    .has_pending_irq = virtio_net_has_pending_irq,
     .rx_notify = virtio_net_rx_notify,
     .tx_notify = virtio_net_tx_notify,
     .set_client_event = virtio_net_set_client_event,

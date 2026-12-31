@@ -806,19 +806,21 @@ static void drain_input_events(VirtioInputDevice* dev) {
                    sizeof(VringUsed));
     neva_memory_barrier();
 
-    if (dev->used_idx == used->index) return;
+    uint16_t target_used = used->index;
+    if (dev->used_idx == target_used) return;
 
     // Invalidate the entire 512-byte event slot region once per batch instead
     // of issuing one DMA sync syscall per 8-byte wire event.
     input_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_CPU, VINPUT_EVENTS_OFFSET,
                    (uint64_t)VINPUT_QUEUE_SIZE * sizeof(VirtioInputWireEvent));
+    neva_memory_barrier();
 
     uint32_t added = 0;
     uint32_t reposted = 0;
     uint16_t aidx = avail->index;
     uint64_t now_ms = virtio_input_now_ms(dev);
 
-    while (dev->used_idx != used->index) {
+    while (dev->used_idx != target_used) {
         VringUsedElement elem = used->ring[dev->used_idx % VINPUT_QUEUE_SIZE];
         dev->used_idx++;
         if (elem.id < VINPUT_QUEUE_SIZE) {

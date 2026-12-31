@@ -566,7 +566,10 @@ int neva_net_port_run_service(const NevaNetHwOps* hw_ops, void* hw_ctx,
         ? sys_rpc(system_handle, SYSTEM_RPC_COUNTER_FREQUENCY, 0, 0) : 0;
     int need_rx_poll = 1;
     while (1) {
-        if (need_rx_poll || !wake_event) {
+        int irq_pending = (hw_ops && hw_ops->has_pending_irq)
+            ? hw_ops->has_pending_irq(hw_ctx)
+            : (wake_event ? 1 : 0);
+        if (need_rx_poll || !wake_event || irq_pending) {
             if (hw_ops->service_irq) hw_ops->service_irq(hw_ctx);
             neva_net_port_process_rx(&port);
             need_rx_poll = 0;
