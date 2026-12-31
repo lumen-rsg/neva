@@ -485,6 +485,92 @@ int main(void) {
     if (pmm_metadata_size(&map)) return fail("overlapping banks");
     map.bank_count = 1; map.banks[0] = (BootRamRange){UINTPTR_MAX - PAGE_SIZE + 1, PAGE_SIZE};
     if (pmm_metadata_size(&map)) return fail("overflowing bank");
-    puts("pmm_test: PASS (legacy and sparse banks, ownership/COW, pthread stress, invalid setup)");
+#if UINTPTR_MAX > 0xFFFFFFFFUL
+    // Reject maps whose packed slot count exceeds the 24-bit free-list index limit.
+    map.bank_count = 1;
+    map.reserved_count = 0;
+    map.banks[0] = (BootRamRange){0x40000000UL, (size_t)0xFFFFFFUL * PAGE_SIZE};
+    if (pmm_metadata_size(&map)) return fail("24-bit slot cap not enforced");
+#endif
+
+    // Verify metadata-only free lists never touch free physical RAM during init,
+    // split, or merge, and that unsorted/overlapping/adjacent/sub-page/cross-bank
+    // reservations produce exact free/reserved partitioning.
+    for (size_t i = 0; i < sizeof(g_arena); i++) g_arena[i] = 0xA5U;
+    BootMemoryMap complex = {
+        .banks = {
+            {base, 512 * PAGE_SIZE},
+            {base + 1024 * PAGE_SIZE, 512 * PAGE_SIZE},
+        },
+        .bank_count = 2,
+        .reserved = {
+            // Unsorted, overlapping, adjacent, sub-page, and cross-bank ranges.
+            {base + 1200 * PAGE_SIZE + 7, PAGE_SIZE},         // bank 1: pages 176..177
+            {base + 400 * PAGE_SIZE, 200 * PAGE_SIZE},        // spans bank 0 tail into hole
+            {base + 300 * PAGE_SIZE, 16 * PAGE_SIZE},         // bank 0: pages 300..315
+            {base + 310 * PAGE_SIZE, 16 * PAGE_SIZE},         // overlaps -> 300..325
+            {base + 326 * PAGE_SIZE, 4 * PAGE_SIZE},          // adjacent -> 300..329
+            {base + 900 * PAGE_SIZE, 150 * PAGE_SIZE},        // hole into bank 1 head (0..25)
+            {base + 10 * PAGE_SIZE, 4 * PAGE_SIZE},           // bank 0: pages 10..13
+        },
+        .reserved_count = 7,
+    };
+    size_t complex_meta_bytes = pmm_metadata_size(&complex);
+    size_t complex_meta_pages = complex_meta_bytes / PAGE_SIZE;
+    uintptr_t complex_meta = base + 20 * PAGE_SIZE;
+    if (!complex_meta_bytes
+        || pmm_init_map(&complex, complex_meta, complex_meta_bytes) < 0
+        || pmm_check_invariants() < 0) {
+        return fail("complex reservation init");
+    }
+    // Expected reserved in bank 0: [10..14)=4, metadata=complex_meta_pages,
+    // [300..330)=30, [400..512)=112 -> 146 + complex_meta_pages.
+    // Expected reserved in bank 1: [0..26)=26, [176..178)=2 -> 28.
+    size_t expected_complex_free = (512U - 146U - complex_meta_pages) + (512U - 28U);
+    if (pmm_free_count() != expected_complex_free) {
+        return fail("complex reservation free count");
+    }
+    // Ensure not a single byte outside the metadata region was touched by init.
+    for (size_t i = 0; i < sizeof(g_arena); i++) {
+        uintptr_t addr = base + i;
+        if (addr >= complex_meta && addr < complex_meta + complex_meta_bytes) continue;
+        if (g_arena[i] != 0xA5U) return fail("pmm init touched free physical RAM");
+    }
+    // Exercise split + merge across orders without writing to allocated pages,
+    // then re-verify free RAM remains completely untouched.
+    uintptr_t a8 = pmm_alloc_pages(8);
+    uintptr_t a4 = pmm_alloc_pages(4);
+    uintptr_t a0 = pmm_alloc_page();
+    if (!a8 || !a4 || !a0 || pmm_check_invariants() < 0) {
+        return fail("complex reservation alloc");
+    }
+    pmm_free_page(a0);
+    pmm_free_pages(a4, 4);
+    pmm_free_pages(a8, 8);
+    if (pmm_free_count() != expected_complex_free || pmm_check_invariants() < 0) {
+        return fail("complex reservation free");
+    }
+    for (size_t i = 0; i < sizeof(g_arena); i++) {
+        uintptr_t addr = base + i;
+        if (addr >= complex_meta && addr < complex_meta + complex_meta_bytes) continue;
+        if (g_arena[i] != 0xA5U) return fail("pmm split/merge touched free physical RAM");
+    }
+
+    // All-reserved bank (only metadata + reserved ranges, zero free pages).
+    BootMemoryMap full_res = {
+        .banks = {{base, 128 * PAGE_SIZE}},
+        .bank_count = 1,
+        .reserved = {{base + 4 * PAGE_SIZE, 124 * PAGE_SIZE}},
+        .reserved_count = 1,
+    };
+    size_t full_meta = pmm_metadata_size(&full_res);
+    if (!full_meta || full_meta > 4 * PAGE_SIZE
+        || pmm_init_map(&full_res, base, 4 * PAGE_SIZE) < 0
+        || pmm_free_count() != 0 || pmm_alloc_page() != 0
+        || pmm_check_invariants() < 0) {
+        return fail("fully reserved bank");
+    }
+
+    puts("pmm_test: PASS (legacy and sparse banks, ownership/COW, pthread stress, invalid setup, zero-RAM-touch)");
     return 0;
 }
