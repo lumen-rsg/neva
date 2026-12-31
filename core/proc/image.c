@@ -10,6 +10,57 @@
 #include <stddef.h>
 #include <stdint.h>
 
+static struct {
+    _Alignas(64) SpinLock lock;
+    uintptr_t exit_trampoline_phys;
+    uintptr_t sig_trampoline_phys;
+} g_shared_trampolines = { 0 };
+
+static void zero_page_words(void* page) {
+    uint64_t* words = (uint64_t*)page;
+    for (size_t i = 0; i < USER_PAGE_SIZE / sizeof(uint64_t); i++) {
+        words[i] = 0;
+    }
+}
+
+static uintptr_t acquire_shared_trampoline(uintptr_t* slot,
+                                           const uint8_t* code,
+                                           size_t code_len) {
+    uintptr_t phys = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (phys != 0 && pmm_frame_acquire(phys) == 0) {
+        return phys;
+    }
+
+    uintptr_t candidate = pmm_alloc_user_page();
+    if (candidate == 0) return 0;
+    uint8_t* dst = physical_to_kernel(candidate);
+    zero_page_words(dst);
+    for (size_t i = 0; i < code_len; i++) dst[i] = code[i];
+    mmu_sync_instruction_page(candidate);
+
+    uint64_t flags = spinlock_acquire_irqsave(&g_shared_trampolines.lock);
+    phys = *slot;
+    if (phys == 0) {
+        // Retain 1 permanent kernel ref + 1 mapping ref for this caller.
+        if (pmm_frame_acquire(candidate) == 0) {
+            __atomic_store_n(slot, candidate, __ATOMIC_RELEASE);
+            phys = candidate;
+            candidate = 0;
+        }
+    } else if (pmm_frame_acquire(phys) != 0) {
+        phys = 0;
+    }
+    spinlock_release(&g_shared_trampolines.lock);
+    spinlock_irq_restore(flags);
+
+    if (phys != 0) {
+        if (candidate != 0) pmm_free_page(candidate);
+        return phys;
+    }
+    // Fallback to private trampoline page if shared refcount saturated.
+    return candidate;
+}
+
 int process_publish_area(AddressSpace* as, const VmAreaSpec* spec) {
     uint64_t irq_state = vm_address_lock(&as->vm);
     NevaStatus status = vm_area_insert(&as->vm.areas, spec);
@@ -86,7 +137,7 @@ int process_copy_exec_info(AddressSpace* destination, AddressSpace* source,
     uintptr_t physical = pmm_alloc_committed_page();
     if (!physical) return -1;
     uint8_t* page = physical_to_kernel(physical);
-    for (size_t index = 0; index < USER_PAGE_SIZE; index++) page[index] = 0;
+    zero_page_words(page);
     if (copy_from_user(source, page, user_source, length) < 0) {
         pmm_free_page(physical);
         return -1;
@@ -153,19 +204,18 @@ static int map_trampoline_page(AddressSpace* as, uintptr_t base,
     };
     if (process_publish_area(as, &spec) < 0) return -1;
 
-    uintptr_t phys = pmm_alloc_user_page();
+    uintptr_t* slot = (owner_id == VM_OWNER_EXIT_TRAMPOLINE)
+        ? &g_shared_trampolines.exit_trampoline_phys
+        : &g_shared_trampolines.sig_trampoline_phys;
+    uintptr_t phys = acquire_shared_trampoline(slot, code, code_len);
     if (phys == 0) {
         (void)label;
         LOG_ERROR0("process image: failed to allocate trampoline\n");
         return -1;
     }
-    uint8_t* dst = physical_to_kernel(phys);
-    for (size_t i = 0; i < MMU_PAGE_SIZE; i++) dst[i] = 0;
-    for (size_t i = 0; i < code_len; i++) dst[i] = code[i];
-    mmu_sync_instruction_page(phys);
 
     if (mmu_map_page(as, base, phys, PTE_USER_PRIVATE_RX) < 0) {
-        pmm_free_page(phys);
+        (void)pmm_frame_mapping_release(phys);
         return -1;
     }
     return 0;
@@ -224,7 +274,7 @@ static int map_argv_page(AddressSpace* as, const uint8_t* buf, size_t len,
     if (!argv_phys) return -1;
 
     uint8_t* page = physical_to_kernel(argv_phys);
-    for (size_t i = 0; i < MMU_PAGE_SIZE; i++) page[i] = 0;
+    zero_page_words(page);
 
     size_t str_offset = ptr_area;
     uintptr_t* ptrs = (uintptr_t*)page;

@@ -185,6 +185,9 @@ void service_process_sync_credentials(NevaThread* thread) {
         spinlock_release(&process->lock);
         spinlock_irq_restore(flags);
     }
+    if (__atomic_load_n(&owner->tg_live_threads, __ATOMIC_ACQUIRE) <= 1U) {
+        return;
+    }
     for (int i = 0; i < NEVA_MAX_THREADS; i++) {
         NevaThread* sibling = scheduler_get_thread(i);
         if (!sibling) continue;

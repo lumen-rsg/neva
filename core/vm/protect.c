@@ -5,10 +5,18 @@ static VmArea* vm_area_split_at(VmAreaMap* map, VmArea* area,
     vm_area_copy(right, area);
     right->start = address;
     right->backing_offset += address - area->start;
+    right->prev = area;
     right->next = area->next;
+    if (area->next) area->next->prev = right;
+    else map->tail = right;
     area->end = address;
     area->next = right;
+    if ((right->attributes & VM_AREA_UNCOMMITTED) != 0) {
+        map->uncommitted_count++;
+    }
     map->area_count++;
+    map->find_index_count = map->area_count;
+    vm_area_rb_insert(map, right);
     vm_area_rmap_link(map, right);
     return right;
 }
@@ -36,9 +44,8 @@ NevaStatus vm_area_protect_prepare(VmAreaMap* map, uintptr_t start,
     size_t splits = 0;
     VmAreaBacking* split_backings[2] = { NULL, NULL };
     uint64_t commit_pages = 0;
-    for (const VmArea* area = map->head; area && covered_end < end;
-         area = area->next) {
-        if (area->end <= covered_end) continue;
+    for (const VmArea* area = vm_area_lower_bound(map, start);
+         area && covered_end < end; area = area->next) {
         if (area->start > covered_end) return NEVA_STATUS_NOT_FOUND;
         if ((area->kind == VM_AREA_ANONYMOUS || area->kind == VM_AREA_VM_OBJECT)
             && (area->attributes & VM_AREA_RESERVED) == 0) {
@@ -124,14 +131,15 @@ NevaStatus vm_area_protect_prepare(VmAreaMap* map, uintptr_t start,
 void vm_area_protect_commit(VmAreaProtection* protection) {
     if (!protection || !protection->map) return;
     VmAreaMap* map = protection->map;
-    VmArea* area = map->head;
-    while (area && area->end <= protection->start) area = area->next;
+    VmArea* area = vm_area_lower_bound_mut(map, protection->start);
 
     if (area && protection->start > area->start) {
         VmArea* node = protection->split_nodes;
         protection->split_nodes = node->next;
         area = vm_area_split_at(map, area, protection->start, node);
     }
+    VmArea* first_modified = area;
+    VmArea* last_modified = NULL;
     while (area && area->start < protection->end) {
         if (protection->end < area->end) {
             VmArea* node = protection->split_nodes;
@@ -139,34 +147,54 @@ void vm_area_protect_commit(VmAreaProtection* protection) {
             (void)vm_area_split_at(map, area, protection->end, node);
         }
         area->prot = protection->prot;
-        if (protection->prot != VM_PROT_NONE) {
+        if (protection->prot != VM_PROT_NONE
+            && (area->attributes & VM_AREA_UNCOMMITTED) != 0) {
             area->attributes &= ~VM_AREA_UNCOMMITTED;
+            if (map->uncommitted_count > 0U) map->uncommitted_count--;
         }
+        last_modified = area;
         area = area->next;
     }
 
-    // Coalesce only semantically identical neighbors. Distinct mmap calls keep
-    // their owner identity and therefore remain separate.
-    area = map->head;
-    while (area && area->next) {
-        VmAreaSpec next = vm_area_spec_from_area(area->next);
-        if (vm_area_merges_before(area, &next)) {
-            VmArea* merged = area->next;
-            area->end = merged->end;
-            area->next = merged->next;
+    // Coalesce only semantically identical neighbors across the modified span
+    // (including its immediate predecessor and successor boundaries) in O(K).
+    VmArea* scan = (first_modified && first_modified->prev)
+        ? first_modified->prev : first_modified;
+    VmArea* stop = last_modified ? last_modified->next : NULL;
+    while (scan && scan->next) {
+        if (stop && scan == stop) break;
+        VmArea* merged = scan->next;
+        VmAreaSpec next_spec = vm_area_spec_from_area(merged);
+        if (vm_area_merges_before(scan, &next_spec)) {
+            if (merged == stop) stop = merged->next;
+            scan->end = merged->end;
+            if (merged->prev) merged->prev->next = merged->next;
+            else map->head = merged->next;
+            if (merged->next) merged->next->prev = merged->prev;
+            else map->tail = merged->prev;
+            if (map->stack_area == merged) map->stack_area = scan;
+            if ((merged->attributes & VM_AREA_UNCOMMITTED) != 0
+                && map->uncommitted_count > 0U) {
+                map->uncommitted_count--;
+            }
+            VmArea* succ = merged->next;
+            vm_area_rb_erase(map, merged);
+            if (succ) vm_area_rb_recompute_gap(succ);
+            merged->prev = NULL;
+            merged->next = NULL;
             map->area_count--;
+            map->find_index_count = map->area_count;
             vm_area_rmap_unlink(merged);
             vm_area_release_backing(merged);
             vm_area_node_release(merged);
         } else {
-            area = area->next;
+            scan = scan->next;
         }
     }
 
     release_protect_split_nodes(protection->split_nodes);
     protection->split_nodes = NULL;
 
-    vm_area_map_rebuild_index(map);
     protection->commit_pages = 0;
     protection->map = NULL;
 }

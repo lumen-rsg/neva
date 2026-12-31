@@ -2,8 +2,10 @@
 
 #include "spinlock.h"
 
-static VmAreaBacking* g_vm_backing_deferred;
-static SpinLock g_vm_backing_deferred_lock;
+static struct {
+    _Alignas(64) SpinLock lock;
+    VmAreaBacking* head;
+} g_vm_backing_deferred_state;
 static VmAreaRmapHook g_vm_rmap_link;
 static VmAreaRmapHook g_vm_rmap_unlink;
 
@@ -37,8 +39,8 @@ void vm_area_rmap_unlink(VmArea* area) {
 }
 
 void vm_backing_pool_init(void) {
-    spinlock_init(&g_vm_backing_deferred_lock);
-    g_vm_backing_deferred = NULL;
+    spinlock_init(&g_vm_backing_deferred_state.lock);
+    g_vm_backing_deferred_state.head = NULL;
 }
 
 VmAreaBacking* vm_area_backing(const VmArea* area) {
@@ -94,10 +96,10 @@ void vm_area_backing_release(VmAreaBacking* backing) {
     spinlock_irq_restore(irq_state);
     if (!defer) return;
 
-    irq_state = spinlock_acquire_irqsave(&g_vm_backing_deferred_lock);
-    backing->deferred_next = g_vm_backing_deferred;
-    g_vm_backing_deferred = backing;
-    spinlock_release(&g_vm_backing_deferred_lock);
+    irq_state = spinlock_acquire_irqsave(&g_vm_backing_deferred_state.lock);
+    backing->deferred_next = g_vm_backing_deferred_state.head;
+    g_vm_backing_deferred_state.head = backing;
+    spinlock_release(&g_vm_backing_deferred_state.lock);
     spinlock_irq_restore(irq_state);
 }
 
@@ -114,13 +116,13 @@ void vm_area_backing_discard(VmAreaBacking* backing) {
 void vm_area_backing_reap_deferred(void) {
     for (;;) {
         uint64_t irq_state = spinlock_acquire_irqsave(
-            &g_vm_backing_deferred_lock);
-        VmAreaBacking* backing = g_vm_backing_deferred;
+            &g_vm_backing_deferred_state.lock);
+        VmAreaBacking* backing = g_vm_backing_deferred_state.head;
         if (backing) {
-            g_vm_backing_deferred = backing->deferred_next;
+            g_vm_backing_deferred_state.head = backing->deferred_next;
             backing->deferred_next = NULL;
         }
-        spinlock_release(&g_vm_backing_deferred_lock);
+        spinlock_release(&g_vm_backing_deferred_state.lock);
         spinlock_irq_restore(irq_state);
         if (!backing) return;
         if (backing->destroy) backing->destroy(backing);

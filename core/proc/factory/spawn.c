@@ -8,7 +8,8 @@ static NevaStatus map_startup_page(
     uintptr_t physical = pmm_alloc_committed_page();
     if (!physical) return NEVA_STATUS_NO_MEMORY;
     uint8_t* page = physical_to_kernel(physical);
-    for (size_t i = 0; i < MMU_PAGE_SIZE; i++) page[i] = 0;
+    uint64_t* words = (uint64_t*)(void*)page;
+    for (size_t i = 0; i < MMU_PAGE_SIZE / sizeof(uint64_t); i++) words[i] = 0;
 
     uint16_t handle_count = (uint16_t)(view->header.binding_count + 2U);
     uint32_t handles_offset = sizeof(NevaStartupInfoV1);

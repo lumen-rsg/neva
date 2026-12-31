@@ -145,11 +145,85 @@ NevaStatus vm_mmap_validate(size_t length, VmProt prot, uint32_t map_flags,
 static int vm_range_is_free(const VmAreaMap* map, uintptr_t start,
                             uintptr_t end) {
     if (!map || start >= end) return 0;
-    for (const VmArea* area = map->head; area && area->start < end;
-         area = area->next) {
-        if (area->end > start) return 0;
+    const VmArea* area = vm_area_lower_bound(map, start);
+    return !area || area->start >= end;
+}
+
+static const VmArea* vm_area_last_starting_before(const VmAreaMap* map,
+                                                  uintptr_t limit) {
+    const VmArea* node = map->rb_root;
+    const VmArea* result = NULL;
+    while (node) {
+        if (node->start < limit) {
+            result = node;
+            node = node->rb_right;
+        } else {
+            node = node->rb_left;
+        }
     }
-    return 1;
+    return result;
+}
+
+static int select_top_down_subtree(const VmArea* node, uintptr_t arena_start,
+                                   uintptr_t arena_end,
+                                   uintptr_t rounded_length,
+                                   uintptr_t* selected_start) {
+    if (!node || node->rb_subtree_gap < rounded_length) return 0;
+
+    // Right subtree first (highest addresses). Prune if node->start >= arena_end
+    // because every node in right subtree also has start >= arena_end.
+    if (node->rb_right && node->start < arena_end
+        && select_top_down_subtree(node->rb_right, arena_start, arena_end,
+                                   rounded_length, selected_start)) {
+        return 1;
+    }
+
+    if (node->start > arena_start && node->start < arena_end) {
+        uintptr_t gap_lo = (node->prev && node->prev->end > arena_start)
+            ? node->prev->end : arena_start;
+        if (node->start > gap_lo && rounded_length <= node->start - gap_lo) {
+            *selected_start = node->start - rounded_length;
+            return 1;
+        }
+    }
+
+    // Left subtree (lower addresses). Prune if node->start <= arena_start
+    // because every node in left subtree also has start <= arena_start.
+    if (node->rb_left && node->start > arena_start
+        && select_top_down_subtree(node->rb_left, arena_start, arena_end,
+                                   rounded_length, selected_start)) {
+        return 1;
+    }
+    return 0;
+}
+
+static int select_bottom_up_subtree(const VmArea* node, uintptr_t arena_start,
+                                    uintptr_t arena_end,
+                                    uintptr_t rounded_length,
+                                    uintptr_t* selected_start) {
+    if (!node || node->rb_subtree_gap < rounded_length) return 0;
+
+    if (node->rb_left && node->start > arena_start
+        && select_bottom_up_subtree(node->rb_left, arena_start, arena_end,
+                                    rounded_length, selected_start)) {
+        return 1;
+    }
+
+    if (node->start > arena_start && node->start < arena_end) {
+        uintptr_t gap_lo = (node->prev && node->prev->end > arena_start)
+            ? node->prev->end : arena_start;
+        if (node->start > gap_lo && rounded_length <= node->start - gap_lo) {
+            *selected_start = gap_lo;
+            return 1;
+        }
+    }
+
+    if (node->rb_right && node->start < arena_end
+        && select_bottom_up_subtree(node->rb_right, arena_start, arena_end,
+                                    rounded_length, selected_start)) {
+        return 1;
+    }
+    return 0;
 }
 
 NevaStatus vm_area_select_free_range(const VmAreaMap* map,
@@ -171,38 +245,32 @@ NevaStatus vm_area_select_free_range(const VmAreaMap* map,
         return NEVA_STATUS_NO_MEMORY;
     }
 
-    uintptr_t cursor = arena_start;
-    uintptr_t highest = 0;
-    int found = 0;
-    for (const VmArea* area = map->head; area && cursor < arena_end;
-         area = area->next) {
-        if (area->end <= cursor) continue;
-        if (area->start >= arena_end) break;
+    const VmArea* last_in_arena = vm_area_last_starting_before(map, arena_end);
+    uintptr_t after_start = (last_in_arena && last_in_arena->end > arena_start)
+        ? last_in_arena->end : arena_start;
 
-        uintptr_t gap_end = area->start < arena_end
-            ? area->start : arena_end;
-        if (gap_end > cursor && rounded_length <= gap_end - cursor) {
-            if (direction == VM_SEARCH_BOTTOM_UP) {
-                *selected_start = cursor;
-                return NEVA_STATUS_OK;
-            }
-            highest = gap_end - rounded_length;
-            found = 1;
-        }
-        if (area->end > cursor) cursor = area->end;
-    }
-
-    if (cursor < arena_end && rounded_length <= arena_end - cursor) {
-        if (direction == VM_SEARCH_BOTTOM_UP) {
-            *selected_start = cursor;
+    if (direction == VM_SEARCH_TOP_DOWN) {
+        if (after_start < arena_end
+            && rounded_length <= arena_end - after_start) {
+            *selected_start = arena_end - rounded_length;
             return NEVA_STATUS_OK;
         }
-        highest = arena_end - rounded_length;
-        found = 1;
+        if (select_top_down_subtree(map->rb_root, arena_start, arena_end,
+                                    rounded_length, selected_start)) {
+            return NEVA_STATUS_OK;
+        }
+        return NEVA_STATUS_NO_MEMORY;
     }
-    if (!found) return NEVA_STATUS_NO_MEMORY;
-    *selected_start = highest;
-    return NEVA_STATUS_OK;
+
+    if (select_bottom_up_subtree(map->rb_root, arena_start, arena_end,
+                                 rounded_length, selected_start)) {
+        return NEVA_STATUS_OK;
+    }
+    if (after_start < arena_end && rounded_length <= arena_end - after_start) {
+        *selected_start = after_start;
+        return NEVA_STATUS_OK;
+    }
+    return NEVA_STATUS_NO_MEMORY;
 }
 
 NevaStatus vm_mmap_select_range(const VmAreaMap* map, uintptr_t hint,

@@ -180,6 +180,16 @@ ShmRegion* shm_create_from_pages(uintptr_t* pages, uint32_t page_count) {
     return shm;
 }
 
+static int shm_pages_contiguous_2m(const uintptr_t* pages, uint32_t count) {
+    if (count != 512U) return 0;
+    uintptr_t base = pages[0];
+    if ((base & ((1ULL << 21) - 1ULL)) != 0) return 0;
+    for (uint32_t i = 1U; i < 512U; i++) {
+        if (pages[i] != base + (uintptr_t)i * PAGE_SIZE) return 0;
+    }
+    return 1;
+}
+
 uintptr_t shm_map(NevaThread* t, ShmRegion* shm, uint32_t handle,
                   uint32_t rights) {
     t = thread_process_leader(t);
@@ -259,34 +269,26 @@ uintptr_t shm_map(NevaThread* t, ShmRegion* shm, uint32_t handle,
         return 0;
     }
 
-    VmAreaRemoval rollback = { 0 };
-    if (vm_area_remove_owned_prepare(&as->vm.areas, vaddr, end,
-                                     kind, handle, &rollback)
-        != NEVA_STATUS_OK) {
+    // NV-H12 / VM-12: Map 2 MiB-aligned contiguous regions via a single PMD
+    // block descriptor when eligible; otherwise batch 4 KiB page mappings.
+    int map_rc = -1;
+    if ((vaddr & ((1ULL << 21) - 1ULL)) == 0
+        && shm_pages_contiguous_2m(shm->pages, shm->page_count)) {
+        map_rc = mmu_map_user_block_2m(as, vaddr, shm->pages[0], mapping_flags);
+    }
+    if (map_rc != 0) {
+        const VmArea* inserted_area = vm_area_find(&as->vm.areas, vaddr);
+        map_rc = mmu_map_pages_batch(as, inserted_area, vaddr, shm->pages,
+                                     shm->page_count, mapping_flags);
+    }
+    if (map_rc != 0) {
+        mmu_prune_empty_user_tables(as, vaddr, end);
         (void)vm_area_remove_owned(&as->vm.areas, vaddr, end, kind, handle);
         vm_address_unlock(&as->vm, irq_state);
         vm_address_unpin(&as->vm);
         object_release(&mapped_region->base);
         return 0;
     }
-
-    // Map all pages only after the complete typed range is reserved.
-    for (uint32_t i = 0; i < shm->page_count; i++) {
-        int rc = mmu_map_page(as, vaddr + i * PAGE_SIZE,
-                              shm->pages[i], mapping_flags);
-        if (rc != 0) {
-            if (i > 0U) {
-                mmu_unmap_range(as, vaddr, vaddr + (uintptr_t)i * PAGE_SIZE);
-            }
-            mmu_prune_empty_user_tables(as, vaddr, end);
-            vm_area_remove_commit(&rollback);
-            vm_address_unlock(&as->vm, irq_state);
-            vm_address_unpin(&as->vm);
-            object_release(&mapped_region->base);
-            return 0;
-        }
-    }
-    vm_area_remove_cancel(&rollback);
 
     // Publish the mapping slot while still holding as->vm.lock.
     t->shm_mappings[slot].handle     = handle;
@@ -363,19 +365,36 @@ int shm_unmap(NevaThread* t, uint32_t handle) {
 void shm_unmap_all(NevaThread* t) {
     if (!t || t->thread_group_leader != NULL || !t->address_space) return;
     AddressSpace* as = t->address_space;
-    uint32_t handles[SHM_MAX_MAPPINGS] = { 0 };
-    uint32_t count = 0;
+    ShmRegion* to_release[SHM_MAX_MAPPINGS] = { 0 };
+    uint32_t release_count = 0;
     if (vm_address_pin(&as->vm) != NEVA_STATUS_OK) return;
     uint64_t irq_state = vm_address_lock(&as->vm);
     for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
-        if (t->shm_mappings[i].region && t->shm_mappings[i].handle != 0) {
-            handles[count++] = t->shm_mappings[i].handle;
+        ShmMapping* mapping = &t->shm_mappings[i];
+        if (!mapping->region || mapping->handle == 0) continue;
+        ShmRegion* shm = mapping->region;
+        VmAreaKind kind = shm->owns_pages ? VM_AREA_SHM : VM_AREA_DEVICE;
+        uintptr_t vaddr = mapping->vaddr;
+        uintptr_t end = vaddr + (uintptr_t)mapping->page_count * PAGE_SIZE;
+        const VmArea* area = vm_area_find(&as->vm.areas, vaddr);
+        if (area && area->end >= end && area->kind == kind
+            && area->owner_id == mapping->handle) {
+            mmu_unmap_range(as, vaddr, end);
+            mmu_prune_empty_user_tables(as, vaddr, end);
+            (void)vm_area_remove_owned(&as->vm.areas, vaddr, end, kind,
+                                       mapping->handle);
+            mapping->handle     = 0;
+            mapping->vaddr      = 0;
+            mapping->page_count = 0;
+            mapping->region     = NULL;
+            mapping->writable   = 0;
+            to_release[release_count++] = shm;
         }
     }
     vm_address_unlock(&as->vm, irq_state);
     vm_address_unpin(&as->vm);
 
-    for (uint32_t i = 0; i < count; i++) {
-        (void)shm_unmap(t, handles[i]);
+    for (uint32_t i = 0; i < release_count; i++) {
+        object_release(&to_release[i]->base);
     }
 }

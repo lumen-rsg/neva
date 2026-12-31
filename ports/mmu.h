@@ -19,6 +19,7 @@ typedef struct AddressSpace {
     uintptr_t pgd_physical; // Physical root supplied to TTBR; pgd is a kernel pointer.
     uint64_t  asid;         // Lifetime-owned TLB tag; zero only for kernel/retired spaces
     uint64_t  asid_generation; // ASID rollover epoch (0 = unallocated/deferred)
+    uint64_t  asid_cookie;  // Atomic packed (generation << 16) | tag for lock-free fast paths
     uintptr_t user_base;    // Start of user-mapped region
     size_t    user_size;    // Size of user-mapped region
     VmAddressState vm;        // Bounded VMA map, lock, and lifetime pin
@@ -114,6 +115,68 @@ void mmu_prune_empty_user_tables(AddressSpace* as, uintptr_t start,
 
 // Get the physical address mapped at a virtual address (0 if not mapped)
 uintptr_t mmu_get_physical(AddressSpace* as, uintptr_t vaddr);
+
+#if !defined(NEVA_HOST_TEST) && (MMU_VA_BITS == 48)
+// Single-walk fast-path helpers for 4-level page tables (caller holds as->vm.lock).
+uint64_t* mmu_walk_user_pte(AddressSpace* as, uintptr_t vaddr, int alloc);
+int mmu_map_page_area_pte(AddressSpace* as, const VmArea* area, uintptr_t vaddr,
+                          uint64_t* pte, uintptr_t paddr, uint64_t flags);
+int mmu_resolve_cow_pte(AddressSpace* as, const VmArea* area, uintptr_t vaddr,
+                        uint64_t* pte, uintptr_t expected_paddr,
+                        uintptr_t replacement_paddr);
+int mmu_promote_vm_object_cow_pte(AddressSpace* as, const VmArea* area,
+                                  uintptr_t vaddr, uint64_t* pte,
+                                  uintptr_t expected_vmo_paddr,
+                                  uintptr_t replacement_paddr,
+                                  uint64_t new_flags);
+int mmu_map_pages_batch(AddressSpace* as, const VmArea* area, uintptr_t vaddr,
+                        const uintptr_t* paddrs, size_t count, uint64_t flags);
+int mmu_map_user_block_2m(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr,
+                          uint64_t flags);
+int mmu_prepare_split_range(AddressSpace* as, uintptr_t start, uintptr_t end);
+void mmu_unmap_vmo_only_range(AddressSpace* as, uintptr_t start, uintptr_t end);
+int mmu_count_private_pages_range(AddressSpace* as, uintptr_t start,
+                                  uintptr_t end, size_t* count_out);
+void mmu_hide_private_range(AddressSpace* as, uintptr_t start, uintptr_t end,
+                            VmRetainedReservation* retained);
+void mmu_restore_private_range(AddressSpace* as, uintptr_t start, uintptr_t end,
+                               VmProt prot);
+uintptr_t mmu_get_vmo_physical(AddressSpace* as, uintptr_t vaddr);
+#else
+static inline int mmu_map_pages_batch(AddressSpace* as, const VmArea* area,
+                                      uintptr_t vaddr, const uintptr_t* paddrs,
+                                      size_t count, uint64_t flags) {
+    (void)area;
+    for (size_t i = 0; i < count; i++) {
+        if (mmu_map_page(as, vaddr + i * MMU_PAGE_SIZE, paddrs[i], flags) < 0) {
+            while (i > 0) {
+                i--;
+                (void)mmu_unmap_page(as, vaddr + i * MMU_PAGE_SIZE);
+            }
+            return -1;
+        }
+    }
+    return 0;
+}
+static inline int mmu_map_user_block_2m(AddressSpace* as, uintptr_t vaddr,
+                                        uintptr_t paddr, uint64_t flags) {
+    (void)as; (void)vaddr; (void)paddr; (void)flags;
+    return -1;
+}
+static inline int mmu_prepare_split_range(AddressSpace* as, uintptr_t start,
+                                          uintptr_t end) {
+    (void)as; (void)start; (void)end;
+    return 0;
+}
+static inline void mmu_unmap_vmo_only_range(AddressSpace* as, uintptr_t start,
+                                            uintptr_t end) {
+    mmu_unmap_range(as, start, end);
+}
+static inline uintptr_t mmu_get_vmo_physical(AddressSpace* as,
+                                             uintptr_t vaddr) {
+    return mmu_get_physical(as, vaddr);
+}
+#endif
 
 // Translate an EL0-accessible virtual address. The returned physical address
 // includes the page offset. If write_access is non-zero, read-only mappings are

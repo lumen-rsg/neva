@@ -87,11 +87,18 @@ struct VmArea {
     void* object;
     void* accounting;
     uint64_t owner_id;
+    VmArea* prev;
     VmArea* next;
+    VmArea* rb_parent;
+    VmArea* rb_left;
+    VmArea* rb_right;
+    uintptr_t rb_subtree_gap;
     void* rmap_owner;
     VmArea* rmap_prev;
     VmArea* rmap_next;
     uint8_t rmap_linked;
+    uint8_t rb_color;
+    uint8_t pool_is_dynamic;
 };
 
 #define VM_RETAINED_INLINE_BUCKETS  16U
@@ -102,6 +109,8 @@ struct VmRetainedPage {
     uintptr_t physical_address;
     uint64_t claim_id;
     uint8_t state;
+    uint8_t pool_kind;
+    uint8_t pool_is_dynamic;
     VmRetainedPage* prev;
     VmRetainedPage* next;
     VmRetainedPage* hash_next;
@@ -126,13 +135,14 @@ typedef struct {
     uint64_t owner_id;
 } VmAreaSpec;
 
-#define VM_AREA_INDEX_SLOTS 32U
-
 typedef struct {
     VmArea* head;
-    const VmArea* find_index[VM_AREA_INDEX_SLOTS];
+    VmArea* tail;
+    VmArea* rb_root;
+    VmArea* stack_area;
     uint32_t find_index_count;
     uint32_t area_count;
+    uint32_t uncommitted_count;
     VmQuota* quota;
     void* owner_state;
 } VmAreaMap;
@@ -175,6 +185,8 @@ typedef struct {
     uint32_t retained_bucket_mask;
     uint32_t retained_count;
     uint32_t faulting_count;
+    uintptr_t retained_min_va;
+    uintptr_t retained_max_va;
     VmQuota quota;
     SpinLock lock;
     SpinLock lifetime_lock;
@@ -218,7 +230,10 @@ void vm_area_register_rmap_hooks(VmAreaRmapHook link, VmAreaRmapHook unlink);
 // is accounted. Failure means the frozen system reserve cannot be established.
 NevaStatus vm_quota_system_init(uint64_t managed_pages,
                                 uint64_t available_pages);
+int vm_area_counts_commit(const VmArea* area);
+void vm_quota_area_delta(const VmAreaSpec* spec, VmQuota* accum);
 NevaStatus vm_quota_area_charge(VmQuota* quota, const VmAreaSpec* spec);
+NevaStatus vm_quota_area_charge_batch(VmQuota* quota, const VmQuota* delta);
 void vm_quota_area_release(VmQuota* quota, const VmArea* area,
                            uintptr_t start, uintptr_t end);
 NevaStatus vm_quota_commit_acquire(VmQuota* quota, uint64_t pages);
@@ -228,17 +243,29 @@ void vm_quota_set_parent(VmAddressState* state, void* context,
                          VmQuotaParentCharge charge,
                          VmQuotaParentRelease release);
 NevaStatus vm_quota_resident_acquire(VmAddressState* state);
+NevaStatus vm_quota_resident_acquire_batch(VmAddressState* state,
+                                           uint64_t pages);
 void vm_quota_resident_release(VmAddressState* state);
+void vm_quota_resident_release_batch(VmAddressState* state, uint64_t pages);
 NevaStatus vm_quota_pin_acquire(VmAddressState* state, uint64_t pages);
 void vm_quota_pin_release(VmAddressState* state, uint64_t pages);
 void vm_quota_materialize(VmAddressState* state, uintptr_t virtual_address);
+void vm_quota_materialize_area(VmAddressState* state, const VmArea* area);
 void vm_quota_dematerialize(VmAddressState* state, uintptr_t virtual_address);
+void vm_quota_dematerialize_area(VmAddressState* state, const VmArea* area);
+void vm_quota_dematerialize_batch(VmAddressState* state, uint64_t pages);
 // Transfer one lazy private commitment into frame-owned COW credit. This does
 // not alter the global committed-page pool.
 NevaStatus vm_quota_transfer_to_cow(VmAddressState* state,
                                     uintptr_t virtual_address);
+NevaStatus vm_quota_transfer_to_cow_area(VmAddressState* state,
+                                         const VmArea* area);
+NevaStatus vm_quota_transfer_to_cow_batch(VmAddressState* state,
+                                          uint64_t pages);
 void vm_quota_restore_from_cow(VmAddressState* state,
                                uintptr_t virtual_address);
+void vm_quota_restore_from_cow_area(VmAddressState* state, const VmArea* area);
+void vm_quota_restore_from_cow_batch(VmAddressState* state, uint64_t pages);
 
 void vm_area_map_init(VmAreaMap* map);
 void vm_area_map_destroy(VmAreaMap* map);
@@ -309,7 +336,11 @@ NevaStatus vm_area_remove_owned(VmAreaMap* map, uintptr_t start, uintptr_t end,
                                 VmAreaKind kind, uint64_t owner_id);
 NevaStatus vm_area_clone_inheritable(VmAreaMap* destination,
                                      const VmAreaMap* source);
+#define VM_MADV_NORMAL   0U
+#define VM_MADV_DONTNEED 4U
+
 const VmArea* vm_area_find(const VmAreaMap* map, uintptr_t address);
+const VmArea* vm_area_lower_bound(const VmAreaMap* map, uintptr_t address);
 // Authoritative execute permission, independent of resident page-table state.
 // Pins the address space and takes its VM lock; does not fault pages in.
 int vm_address_executable(VmAddressState* state, uintptr_t address);

@@ -63,7 +63,17 @@ static void retained_link(VmAddressState* state, VmRetainedPage* node) {
     state->retained_buckets[bucket] = node;
 
     state->retained_count++;
-    if (node->state == VM_PAGE_FAULTING) state->faulting_count++;
+    if (node->state == VM_PAGE_FAULTING) {
+        state->faulting_count++;
+    } else if (node->state == VM_PAGE_RETAINED) {
+        if (node->virtual_address < state->retained_min_va) {
+            state->retained_min_va = node->virtual_address;
+        }
+        uintptr_t page_end = node->virtual_address + USER_PAGE_SIZE;
+        if (page_end > state->retained_max_va) {
+            state->retained_max_va = page_end;
+        }
+    }
     retained_maybe_grow(state);
 }
 
@@ -87,6 +97,10 @@ static void retained_unlink(VmAddressState* state, VmRetainedPage* node) {
         state->faulting_count--;
     }
     if (state->retained_count > 0) state->retained_count--;
+    if (state->retained_count <= state->faulting_count) {
+        state->retained_min_va = UINTPTR_MAX;
+        state->retained_max_va = 0U;
+    }
 
     node->prev = NULL;
     node->next = NULL;
@@ -105,26 +119,20 @@ NevaStatus vm_retained_reserve(size_t count,
     if (!reservation || reservation->nodes || reservation->count != 0) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    for (size_t i = 0; i < count; i++) {
-        VmRetainedPage* node = vm_retained_node_acquire();
-        if (!node) {
-            vm_retained_cancel(reservation);
-            return NEVA_STATUS_NO_MEMORY;
-        }
-        node->next = reservation->nodes;
-        reservation->nodes = node;
-        reservation->count++;
+    if (count == 0) return NEVA_STATUS_OK;
+    VmRetainedPage* nodes = NULL;
+    if (!vm_retained_nodes_acquire_batch(count, &nodes)) {
+        return NEVA_STATUS_NO_MEMORY;
     }
+    reservation->nodes = nodes;
+    reservation->count = count;
     return NEVA_STATUS_OK;
 }
 
 void vm_retained_cancel(VmRetainedReservation* reservation) {
     if (!reservation) return;
-    while (reservation->nodes) {
-        VmRetainedPage* next = reservation->nodes->next;
-        vm_retained_node_release(reservation->nodes);
-        reservation->nodes = next;
-    }
+    vm_retained_nodes_release_list(reservation->nodes);
+    reservation->nodes = NULL;
     reservation->count = 0;
 }
 
@@ -158,7 +166,26 @@ uintptr_t vm_retained_find(const VmAddressState* state,
 
 int vm_retained_has_in_range(const VmAddressState* state,
                              uintptr_t start, uintptr_t end) {
-    if (!state || state->retained_count == 0U || start >= end) return 0;
+    if (!state || state->retained_count <= state->faulting_count
+        || start >= end) {
+        return 0;
+    }
+    if (end <= state->retained_min_va || start >= state->retained_max_va) {
+        return 0;
+    }
+    if (state->retained_count > 16U
+        && (end - start) <= 16U * USER_PAGE_SIZE) {
+        uintptr_t va = start & ~(uintptr_t)(USER_PAGE_SIZE - 1U);
+        while (va < end) {
+            if (va >= start) {
+                const VmRetainedPage* page = retained_find_node(state, va);
+                if (page && page->state == VM_PAGE_RETAINED) return 1;
+            }
+            if (end - va <= USER_PAGE_SIZE) break;
+            va += USER_PAGE_SIZE;
+        }
+        return 0;
+    }
     for (const VmRetainedPage* page = state->retained_pages; page;
          page = page->next) {
         if (page->state == VM_PAGE_RETAINED

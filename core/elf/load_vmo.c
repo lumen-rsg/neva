@@ -46,6 +46,8 @@ static int elf_vmo_publish(AddressSpace* as, VmObject* object,
                            const uint8_t* metadata, size_t metadata_size,
                            size_t image_size, const ElfNative_Ehdr* hdr,
                            uintptr_t load_bias, uintptr_t brk_base) {
+    // Share one VmAreaBacking across all direct read-only VMO segments.
+    VmAreaBacking* shared_backing = NULL;
     uint64_t irq_state = vm_address_lock(&as->vm);
     for (uint16_t i = 0; i < hdr->e_phnum; i++) {
         ElfNative_Phdr ph;
@@ -63,13 +65,16 @@ static int elf_vmo_publish(AddressSpace* as, VmObject* object,
         uint64_t file_page_offset = 0;
         if (elf_vmo_segment_is_direct(&ph)) {
             file_page_offset = ph.p_offset & ~(uint64_t)(MMU_PAGE_SIZE - 1U);
-            NevaObject* retained = object_acquire(&object->base);
-            backing = vm_object_mapping_backing_create_owned(
-                (VmObject*)retained);
-            if (!backing) {
-                object_release(retained);
-                goto fail;
+            if (!shared_backing) {
+                NevaObject* retained = object_acquire(&object->base);
+                shared_backing = vm_object_mapping_backing_create_owned(
+                    (VmObject*)retained);
+                if (!shared_backing) {
+                    object_release(retained);
+                    goto fail;
+                }
             }
+            backing = shared_backing;
         }
         VmAreaSpec spec = {
             .start = range.page_start,
@@ -85,7 +90,6 @@ static int elf_vmo_publish(AddressSpace* as, VmObject* object,
             .owner_id = elf_segment_owner(i),
         };
         if (vm_area_insert(&as->vm.areas, &spec) != NEVA_STATUS_OK) {
-            vm_area_backing_discard(backing);
             goto fail;
         }
     }
@@ -109,6 +113,7 @@ fail:
     elf_vmo_unpublish_locked(as, metadata, metadata_size, image_size, hdr,
                              load_bias, brk_base);
     vm_address_unlock(&as->vm, irq_state);
+    vm_area_backing_discard(shared_backing);
     vm_area_backing_reap_deferred();
     return -1;
 }
@@ -156,9 +161,6 @@ static int elf_vmo_copy_writable(AddressSpace* as, VmObject* object,
                 goto fail;
             }
             uint8_t* dst = physical_to_kernel(destination);
-            for (size_t offset = 0; offset < MMU_PAGE_SIZE; offset++) {
-                dst[offset] = 0;
-            }
             uintptr_t copy_start = va > range.segment_start
                 ? va : range.segment_start;
             uintptr_t page_limit = va + MMU_PAGE_SIZE;
@@ -166,9 +168,16 @@ static int elf_vmo_copy_writable(AddressSpace* as, VmObject* object,
             if (copy_start < copy_end) {
                 size_t page_off = (size_t)(copy_start - va);
                 size_t copy_len = (size_t)(copy_end - copy_start);
+                if (page_off > 0) elf_zero_bytes(dst, page_off);
                 const uint8_t* src =
                     (const uint8_t*)physical_to_kernel(source);
                 elf_copy_bytes(dst + page_off, src + page_off, copy_len);
+                size_t tail_off = page_off + copy_len;
+                if (tail_off < MMU_PAGE_SIZE) {
+                    elf_zero_bytes(dst + tail_off, MMU_PAGE_SIZE - tail_off);
+                }
+            } else {
+                elf_zero_bytes(dst, MMU_PAGE_SIZE);
             }
             (void)pmm_frame_release(source);
             if (mmu_map_page(as, va, destination, PTE_USER_PRIVATE_RW) < 0) {

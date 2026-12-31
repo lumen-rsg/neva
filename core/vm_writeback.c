@@ -225,7 +225,7 @@ static NevaStatus writeback_space_invalidate(
             uint64_t page_index = (area->backing_offset
                 + (virtual_page - area->start)) / USER_PAGE_SIZE;
             if (page_index < first_page || page_index >= end_page) continue;
-            uintptr_t physical = mmu_get_physical(
+            uintptr_t physical = mmu_get_vmo_physical(
                 address_space, virtual_page);
             if (physical == 0) continue;
             VmObjectResidentPage* resident = resident_find(
@@ -377,6 +377,49 @@ static NevaStatus writeback_invalidate_clean_range(
         evicted = next;
     }
     vm_object_space_set_release(&space_set);
+    return status;
+}
+
+static NevaStatus writeback_space_protect_batch(
+        AddressSpace* address_space, VmObject* object,
+        const WritebackBatchPage* pages, uint32_t page_count, int commit) {
+    uint64_t vm_irq_state = vm_address_lock(&address_space->vm);
+    NevaStatus status = NEVA_STATUS_OK;
+    for (const VmArea* area = address_space->vm.areas.head;
+         area && status == NEVA_STATUS_OK; area = area->next) {
+        if (area->kind != VM_AREA_VM_OBJECT || area->object != object
+            || (area->map_flags & VM_MAP_SHARED) == 0
+            || (area->prot & VM_PROT_WRITE) == 0) {
+            continue;
+        }
+        uint64_t area_length = area->end - area->start;
+        for (uint32_t index = 0; index < page_count; index++) {
+            const WritebackBatchPage* page = &pages[index];
+            if (page->state != WRITEBACK_BATCH_NEW) continue;
+            uint64_t page_offset = page->page_index * USER_PAGE_SIZE;
+            if (page_offset < area->backing_offset
+                || page_offset - area->backing_offset >= area_length) {
+                continue;
+            }
+            uintptr_t virtual_page = area->start
+                + (uintptr_t)(page_offset - area->backing_offset);
+            uintptr_t mapped = mmu_get_vmo_physical(address_space,
+                                                    virtual_page);
+            if (mapped == 0) continue;
+            if (mapped != page->physical_address) {
+                status = NEVA_STATUS_BAD_STATE;
+                break;
+            }
+            if (commit
+                && mmu_remap_page(
+                       address_space, virtual_page,
+                       PTE_USER_VM_OBJECT_RO) < 0) {
+                status = NEVA_STATUS_BAD_STATE;
+                break;
+            }
+        }
+    }
+    vm_address_unlock(&address_space->vm, vm_irq_state);
     return status;
 }
 
@@ -1045,32 +1088,20 @@ static NevaStatus vm_writeback_start_batch(
             || new_pages - 1U > UINT64_MAX - pager->next_writeback_id)) {
         status = NEVA_STATUS_LIMIT_REACHED;
     }
-    for (uint32_t index = 0;
-         status == NEVA_STATUS_OK && index < page_count; index++) {
-        WritebackBatchPage* page = &pages[index];
-        if (page->state != WRITEBACK_BATCH_NEW) continue;
-        for (uint32_t space = 0;
-             status == NEVA_STATUS_OK && space < space_set.count; space++) {
-            status = writeback_space_protect(
-                space_set.spaces[space], object, page->page_index,
-                page->physical_address, 0);
-        }
+    for (uint32_t space = 0;
+         status == NEVA_STATUS_OK && space < space_set.count; space++) {
+        status = writeback_space_protect_batch(
+            space_set.spaces[space], object, pages, page_count, 0);
     }
     if (status == NEVA_STATUS_OK
         && __atomic_load_n(&object->rmap_generation, __ATOMIC_ACQUIRE)
                != space_set.rmap_generation) {
         status = NEVA_STATUS_STALE;
     }
-    for (uint32_t index = 0;
-         status == NEVA_STATUS_OK && index < page_count; index++) {
-        WritebackBatchPage* page = &pages[index];
-        if (page->state != WRITEBACK_BATCH_NEW) continue;
-        for (uint32_t space = 0;
-             status == NEVA_STATUS_OK && space < space_set.count; space++) {
-            status = writeback_space_protect(
-                space_set.spaces[space], object, page->page_index,
-                page->physical_address, 1);
-        }
+    for (uint32_t space = 0;
+         status == NEVA_STATUS_OK && space < space_set.count; space++) {
+        status = writeback_space_protect_batch(
+            space_set.spaces[space], object, pages, page_count, 1);
     }
     if (status == NEVA_STATUS_OK) {
         for (uint32_t index = 0; index < page_count; index++) {

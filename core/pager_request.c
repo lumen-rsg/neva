@@ -17,8 +17,12 @@
 extern void* kmalloc(size_t size);
 extern void kfree(void* pointer);
 
-static SpinLock g_pager_cookie_lock = { 0 };
-static uint64_t g_next_pager_cookie = 1;
+static struct {
+    _Alignas(64) uint64_t next_cookie;
+#if __GCC_ATOMIC_LLONG_LOCK_FREE < 2
+    SpinLock lock;
+#endif
+} g_pager_cookie = { .next_cookie = 1 };
 
 typedef struct {
     PagerObject* pager;
@@ -26,12 +30,23 @@ typedef struct {
 } PagerDeliveryContext;
 
 static uint64_t allocate_cookie(void) {
-    uint64_t irq_state = spinlock_acquire_irqsave(&g_pager_cookie_lock);
-    uint64_t cookie = g_next_pager_cookie;
-    if (g_next_pager_cookie != 0) g_next_pager_cookie++;
-    spinlock_release(&g_pager_cookie_lock);
-    spinlock_irq_restore(irq_state);
+#if __GCC_ATOMIC_LLONG_LOCK_FREE >= 2
+    uint64_t cookie = __atomic_load_n(&g_pager_cookie.next_cookie, __ATOMIC_RELAXED);
+    while (cookie != 0) {
+        if (__atomic_compare_exchange_n(&g_pager_cookie.next_cookie, &cookie, cookie + 1U,
+                                        1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            return cookie;
+        }
+    }
+    return 0;
+#else
+    uint64_t irq = spinlock_acquire_irqsave(&g_pager_cookie.lock);
+    uint64_t cookie = g_pager_cookie.next_cookie;
+    if (g_pager_cookie.next_cookie != 0) g_pager_cookie.next_cookie++;
+    spinlock_release(&g_pager_cookie.lock);
+    spinlock_irq_restore(irq);
     return cookie;
+#endif
 }
 
 static int access_allowed(const VmObject* object, PagerAccess access) {
