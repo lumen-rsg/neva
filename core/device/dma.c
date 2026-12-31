@@ -39,6 +39,10 @@ static uint64_t dma_buffer_rpc_query(NevaDmaBufferObject* buffer,
     uint32_t sync_generation = buffer->sync_generation;
     spinlock_release(&buffer->lock);
     spinlock_irq_restore(irq_state);
+    uint32_t flags = buffer->flags;
+    if (!kernel_platform()->dma_noncoherent) {
+        flags |= NEVA_DMA_FLAG_COHERENT;
+    }
     NevaDmaBufferInfoV1 info = {
         .magic = NEVA_DMA_BUFFER_MAGIC,
         .version = NEVA_DEVICE_ABI_VERSION,
@@ -46,7 +50,7 @@ static uint64_t dma_buffer_rpc_query(NevaDmaBufferObject* buffer,
         .buffer_id = buffer->buffer_id,
         .byte_length = buffer->byte_length,
         .device_address = buffer->physical_base,
-        .flags = buffer->flags,
+        .flags = flags,
         .sync_generation = sync_generation,
     };
     return device_copy_result(message, &info, sizeof(info));
@@ -65,12 +69,14 @@ static uint64_t dma_buffer_rpc_map_cpu(NevaObject* object,
         | PTE_INNER_SH | PTE_ATTR_NORMAL | PTE_PXN | PTE_UXN
         | PTE_BACKING_DEVICE;
     if ((buffer->flags & NEVA_DMA_FLAG_CPU_WRITE) == 0) flags |= PTE_RO;
+    NevaStatus map_status = NEVA_STATUS_NO_MEMORY;
     uintptr_t mapped = device_map_resource(
         message->caller, object, buffer->buffer_id,
         buffer->physical_base, page_count, flags,
         (buffer->flags & NEVA_DMA_FLAG_CPU_WRITE)
-            ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ);
-    return mapped ? mapped : (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+            ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ,
+        &map_status);
+    return mapped ? mapped : (uint64_t)(int64_t)map_status;
 }
 
 static uint64_t dma_buffer_rpc_unmap_cpu(NevaObject* object,
@@ -162,6 +168,10 @@ static const INevaObjectVTable dma_buffer_vtable = {
 
 static uint64_t dma_domain_rpc_query(NevaDmaDomainObject* domain,
                                      const NevaMessage* message) {
+    uint32_t domain_flags = NEVA_DMA_FLAGS_MASK;
+    if (!kernel_platform()->dma_noncoherent) {
+        domain_flags |= NEVA_DMA_FLAG_COHERENT;
+    }
     NevaDmaDomainInfoV1 info;
     uint64_t irq_state = spinlock_acquire_irqsave(&domain->lock);
     info = (NevaDmaDomainInfoV1){
@@ -170,7 +180,7 @@ static uint64_t dma_domain_rpc_query(NevaDmaDomainObject* domain,
         .size = sizeof(info),
         .domain_id = domain->domain_id,
         .mode = NEVA_DMA_BOUNCE,
-        .flags = NEVA_DMA_FLAGS_MASK,
+        .flags = domain_flags,
         .buffer_count = domain->buffer_count,
         .maximum_buffers = domain->maximum_buffers,
         .charged_bytes = domain->charged_bytes,

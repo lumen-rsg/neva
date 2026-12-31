@@ -3,6 +3,8 @@
 #include "boot_bundle.h"
 #include "ram_blk.h"
 
+static NevaRamBlk g_ram;
+
 static uint32_t startup_handle(const char* name, uint32_t type) {
     NevaStartupHandleV1 record;
     if (neva_startup_find(name, &record) != NEVA_STATUS_OK
@@ -40,6 +42,9 @@ void main(void) {
         neva_log_err("DRV_RAM_BLK: invalid image size");
         sys_exit(1);
     }
+    // Reserve lazy demand-zero COW backing space without eagerly copying the
+    // BootBundle image; unmodified sectors stream directly from the BootBundle
+    // artifact, eliminating both the boot copy stall and up to 16 MiB RAM dup.
     size_t map_bytes = (size_t)((image_size + 4095U) & ~4095ULL);
     uint8_t* backing = (uint8_t*)sys_mmap(
         NULL, map_bytes, VM_PROT_READ | VM_PROT_WRITE,
@@ -50,29 +55,12 @@ void main(void) {
         sys_exit(1);
     }
 
-    static uint8_t chunk_buf[FILE_RPC_IO_MAX];
-    size_t offset = 0;
-    while (offset < (size_t)image_size) {
-        size_t chunk = (size_t)image_size - offset;
-        if (chunk > sizeof(chunk_buf)) chunk = sizeof(chunk_buf);
-        uint64_t got = sys_rpc(
-            image, FILE_RPC_READ,
-            (uint64_t)(uintptr_t)chunk_buf, chunk);
-        if (got == (uint64_t)-1 || got == 0 || got > chunk) {
-            neva_log_err("DRV_RAM_BLK: image read failed");
-            sys_exit(1);
-        }
-        memcpy(backing + offset, chunk_buf, (size_t)got);
-        offset += (size_t)got;
-    }
-    (void)sys_handle_close(image);
-
-    NevaRamBlk ram;
-    if (neva_ram_blk_init(&ram, backing, (size_t)image_size, 1ULL) < 0) {
+    if (neva_ram_blk_init_lazy(&g_ram, backing, image,
+                               (size_t)image_size, 1ULL) < 0) {
         sys_exit(1);
     }
     neva_log_ok("DRV_RAM_BLK: ready");
-    if (neva_block_port_run_service(&g_neva_ram_blk_ops, &ram, "blk0") < 0) {
+    if (neva_block_port_run_service(&g_neva_ram_blk_ops, &g_ram, "blk0") < 0) {
         sys_exit(1);
     }
 }

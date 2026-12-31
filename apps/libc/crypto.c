@@ -31,30 +31,51 @@ static const uint32_t sha256_k[64] = {
 #define SHA256_sigma0(x) (SHA256_ROTR(x, 7) ^ SHA256_ROTR(x, 18) ^ ((x) >> 3))
 #define SHA256_sigma1(x) (SHA256_ROTR(x, 17) ^ SHA256_ROTR(x, 19) ^ ((x) >> 10))
 
-static void sha256_transform(Sha256Ctx* ctx, const uint8_t block[64]) {
+#define SHA256_ROUND(a, b, c, d, e, f, g, h, idx, wv) do { \
+    uint32_t t1_ = (h) + SHA256_SIGMA1(e) + SHA256_CH(e, f, g) \
+        + sha256_k[(idx)] + (wv); \
+    uint32_t t2_ = SHA256_SIGMA0(a) + SHA256_MAJ(a, b, c); \
+    (d) += t1_; \
+    (h) = t1_ + t2_; \
+} while (0)
+
+static void sha256_transform_words(uint32_t state[8], const uint32_t in[16]) {
     uint32_t w[64];
     for (int i = 0; i < 16; i++) {
-        w[i] = ((uint32_t)block[i * 4] << 24)
-             | ((uint32_t)block[i * 4 + 1] << 16)
-             | ((uint32_t)block[i * 4 + 2] << 8)
-             | (uint32_t)block[i * 4 + 3];
+        w[i] = in[i];
     }
     for (int i = 16; i < 64; i++) {
-        w[i] = SHA256_sigma1(w[i - 2]) + w[i - 7] + SHA256_sigma0(w[i - 15]) + w[i - 16];
+        w[i] = SHA256_sigma1(w[i - 2]) + w[i - 7]
+            + SHA256_sigma0(w[i - 15]) + w[i - 16];
     }
 
-    uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3];
-    uint32_t e = ctx->state[4], f = ctx->state[5], g = ctx->state[6], h = ctx->state[7];
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
 
-    for (int i = 0; i < 64; i++) {
-        uint32_t t1 = h + SHA256_SIGMA1(e) + SHA256_CH(e, f, g) + sha256_k[i] + w[i];
-        uint32_t t2 = SHA256_SIGMA0(a) + SHA256_MAJ(a, b, c);
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
+    for (int i = 0; i < 64; i += 8) {
+        SHA256_ROUND(a, b, c, d, e, f, g, h, i + 0, w[i + 0]);
+        SHA256_ROUND(h, a, b, c, d, e, f, g, i + 1, w[i + 1]);
+        SHA256_ROUND(g, h, a, b, c, d, e, f, i + 2, w[i + 2]);
+        SHA256_ROUND(f, g, h, a, b, c, d, e, i + 3, w[i + 3]);
+        SHA256_ROUND(e, f, g, h, a, b, c, d, i + 4, w[i + 4]);
+        SHA256_ROUND(d, e, f, g, h, a, b, c, i + 5, w[i + 5]);
+        SHA256_ROUND(c, d, e, f, g, h, a, b, i + 6, w[i + 6]);
+        SHA256_ROUND(b, c, d, e, f, g, h, a, i + 7, w[i + 7]);
     }
 
-    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
-    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+static void sha256_transform(Sha256Ctx* ctx, const uint8_t block[64]) {
+    uint32_t words[16];
+    for (int i = 0; i < 16; i++) {
+        words[i] = ((uint32_t)block[i * 4] << 24)
+                 | ((uint32_t)block[i * 4 + 1] << 16)
+                 | ((uint32_t)block[i * 4 + 2] << 8)
+                 | (uint32_t)block[i * 4 + 3];
+    }
+    sha256_transform_words(ctx->state, words);
 }
 
 void sha256_init(Sha256Ctx* ctx) {
@@ -66,29 +87,37 @@ void sha256_init(Sha256Ctx* ctx) {
 }
 
 void sha256_update(Sha256Ctx* ctx, const uint8_t* data, size_t len) {
-    size_t idx = (size_t)(ctx->count % 64);
+    size_t idx = (size_t)(ctx->count & 63U);
     ctx->count += len;
 
-    for (size_t i = 0; i < len; i++) {
-        ctx->buffer[idx++] = data[i];
-        if (idx == 64) {
-            sha256_transform(ctx, ctx->buffer);
-            idx = 0;
-        }
+    size_t offset = 0;
+    if (idx != 0U && idx + len >= 64U) {
+        size_t fill = 64U - idx;
+        memcpy(ctx->buffer + idx, data, fill);
+        sha256_transform(ctx, ctx->buffer);
+        offset = fill;
+        idx = 0U;
+    }
+    while (offset + 64U <= len) {
+        sha256_transform(ctx, data + offset);
+        offset += 64U;
+    }
+    if (offset < len) {
+        memcpy(ctx->buffer + idx, data + offset, len - offset);
     }
 }
 
 void sha256_final(Sha256Ctx* ctx, uint8_t hash[32]) {
     uint64_t bits = ctx->count * 8;
-    size_t idx = (size_t)(ctx->count % 64);
+    size_t idx = (size_t)(ctx->count & 63U);
 
     ctx->buffer[idx++] = 0x80;
     if (idx > 56) {
-        while (idx < 64) ctx->buffer[idx++] = 0;
+        memset(ctx->buffer + idx, 0, 64U - idx);
         sha256_transform(ctx, ctx->buffer);
         idx = 0;
     }
-    while (idx < 56) ctx->buffer[idx++] = 0;
+    memset(ctx->buffer + idx, 0, 56U - idx);
 
     // Append length in big-endian
     for (int i = 7; i >= 0; i--) {
@@ -124,42 +153,6 @@ int neva_constant_time_equal(const uint8_t* lhs, const uint8_t* rhs,
     return difference == 0;
 }
 
-static void hmac_sha256(const uint8_t* key, size_t key_len,
-                        const uint8_t* data, size_t data_len,
-                        uint8_t output[32]) {
-    uint8_t key_block[64] = { 0 };
-    if (key_len > sizeof(key_block)) {
-        sha256(key, key_len, key_block);
-    } else {
-        for (size_t i = 0; i < key_len; i++) key_block[i] = key[i];
-    }
-
-    uint8_t inner_pad[64];
-    uint8_t outer_pad[64];
-    for (size_t i = 0; i < sizeof(key_block); i++) {
-        inner_pad[i] = key_block[i] ^ 0x36U;
-        outer_pad[i] = key_block[i] ^ 0x5CU;
-    }
-
-    uint8_t inner_hash[32];
-    Sha256Ctx context;
-    sha256_init(&context);
-    sha256_update(&context, inner_pad, sizeof(inner_pad));
-    sha256_update(&context, data, data_len);
-    sha256_final(&context, inner_hash);
-
-    sha256_init(&context);
-    sha256_update(&context, outer_pad, sizeof(outer_pad));
-    sha256_update(&context, inner_hash, sizeof(inner_hash));
-    sha256_final(&context, output);
-
-    neva_secure_clear(&context, sizeof(context));
-    neva_secure_clear(key_block, sizeof(key_block));
-    neva_secure_clear(inner_pad, sizeof(inner_pad));
-    neva_secure_clear(outer_pad, sizeof(outer_pad));
-    neva_secure_clear(inner_hash, sizeof(inner_hash));
-}
-
 int neva_pbkdf2_sha256(const uint8_t* password, size_t password_len,
                        const uint8_t* salt, size_t salt_len,
                        uint32_t iterations, uint8_t output[32]) {
@@ -167,29 +160,91 @@ int neva_pbkdf2_sha256(const uint8_t* password, size_t password_len,
         return -1;
     }
 
-    uint8_t block[36];
-    for (size_t i = 0; i < salt_len; i++) block[i] = salt[i];
-    block[salt_len] = 0;
-    block[salt_len + 1] = 0;
-    block[salt_len + 2] = 0;
-    block[salt_len + 3] = 1;
-
-    uint8_t accumulator[32];
-    uint8_t round[32];
-    hmac_sha256(password, password_len, block, salt_len + 4, round);
-    for (size_t i = 0; i < sizeof(accumulator); i++) {
-        accumulator[i] = round[i];
+    // Derive HMAC key block once and cache the SHA-256 midstates after the
+    // 64-byte ipad and opad blocks. This cuts per-iteration SHA-256
+    // compressions in half (2 instead of 4) and eliminates per-round padding
+    // and endian serialization overhead.
+    uint8_t key_block[64] = { 0 };
+    if (password_len > sizeof(key_block)) {
+        sha256(password, password_len, key_block);
+    } else if (password_len > 0) {
+        memcpy(key_block, password, password_len);
     }
+
+    uint8_t pad_block[64];
+    Sha256Ctx mid;
+    uint32_t ipad_state[8];
+    uint32_t opad_state[8];
+
+    for (size_t i = 0; i < sizeof(pad_block); i++) {
+        pad_block[i] = key_block[i] ^ 0x36U;
+    }
+    sha256_init(&mid);
+    sha256_transform(&mid, pad_block);
+    for (int i = 0; i < 8; i++) ipad_state[i] = mid.state[i];
+
+    for (size_t i = 0; i < sizeof(pad_block); i++) {
+        pad_block[i] = key_block[i] ^ 0x5CU;
+    }
+    sha256_init(&mid);
+    sha256_transform(&mid, pad_block);
+    for (int i = 0; i < 8; i++) opad_state[i] = mid.state[i];
+
+    neva_secure_clear(key_block, sizeof(key_block));
+    neva_secure_clear(pad_block, sizeof(pad_block));
+
+    // Round 1 inner block: salt (<=32 B) || BE32(1) || 0x80 || zeros || bitlen.
+    uint8_t first_block[64] = { 0 };
+    if (salt_len > 0) memcpy(first_block, salt, salt_len);
+    first_block[salt_len + 3U] = 1U;
+    first_block[salt_len + 4U] = 0x80U;
+    uint32_t first_bits = (uint32_t)((64U + salt_len + 4U) * 8U);
+    first_block[60] = (uint8_t)(first_bits >> 24);
+    first_block[61] = (uint8_t)(first_bits >> 16);
+    first_block[62] = (uint8_t)(first_bits >> 8);
+    first_block[63] = (uint8_t)(first_bits);
+
+    for (int i = 0; i < 8; i++) mid.state[i] = ipad_state[i];
+    sha256_transform(&mid, first_block);
+
+    // Every subsequent inner and outer hash hashes exactly 32 bytes after the
+    // 64-byte pad (96 bytes = 768 bits), so words[8..15] are constant.
+    uint32_t words[16] = { 0 };
+    words[8] = 0x80000000U;
+    words[15] = 768U;
+
+    uint32_t st[8];
+    uint32_t acc[8];
+    for (int i = 0; i < 8; i++) words[i] = mid.state[i];
+    for (int i = 0; i < 8; i++) st[i] = opad_state[i];
+    sha256_transform_words(st, words);
+    for (int i = 0; i < 8; i++) acc[i] = st[i];
+
     for (uint32_t iteration = 1; iteration < iterations; iteration++) {
-        hmac_sha256(password, password_len, round, sizeof(round), round);
-        for (size_t i = 0; i < sizeof(accumulator); i++) {
-            accumulator[i] ^= round[i];
-        }
-    }
-    for (size_t i = 0; i < sizeof(accumulator); i++) output[i] = accumulator[i];
+        for (int i = 0; i < 8; i++) words[i] = st[i];
+        for (int i = 0; i < 8; i++) st[i] = ipad_state[i];
+        sha256_transform_words(st, words);
 
-    neva_secure_clear(block, sizeof(block));
-    neva_secure_clear(accumulator, sizeof(accumulator));
-    neva_secure_clear(round, sizeof(round));
+        for (int i = 0; i < 8; i++) words[i] = st[i];
+        for (int i = 0; i < 8; i++) st[i] = opad_state[i];
+        sha256_transform_words(st, words);
+
+        for (int i = 0; i < 8; i++) acc[i] ^= st[i];
+    }
+
+    for (int i = 0; i < 8; i++) {
+        output[i * 4]     = (uint8_t)(acc[i] >> 24);
+        output[i * 4 + 1] = (uint8_t)(acc[i] >> 16);
+        output[i * 4 + 2] = (uint8_t)(acc[i] >> 8);
+        output[i * 4 + 3] = (uint8_t)(acc[i]);
+    }
+
+    neva_secure_clear(&mid, sizeof(mid));
+    neva_secure_clear(ipad_state, sizeof(ipad_state));
+    neva_secure_clear(opad_state, sizeof(opad_state));
+    neva_secure_clear(first_block, sizeof(first_block));
+    neva_secure_clear(words, sizeof(words));
+    neva_secure_clear(st, sizeof(st));
+    neva_secure_clear(acc, sizeof(acc));
     return 0;
 }

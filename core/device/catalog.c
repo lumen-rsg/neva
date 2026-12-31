@@ -102,26 +102,31 @@ static uint64_t catalog_rpc_list(NevaDeviceCatalogObject* catalog,
             return NEVA_STATUS_STALE;
         }
     }
-    for (uint16_t i = 0; i < count; i++) {
-        NevaDeviceObject* device = catalog_visible_device(
-            catalog, (uint16_t)(request.start_index + i));
-        if (!device) {
-            spinlock_release(&catalog->lock);
-            spinlock_irq_restore(catalog_state);
-            if (heap_entries) kfree(heap_entries);
-            return NEVA_STATUS_BAD_STATE;
+    uint16_t visible = 0;
+    uint16_t written = 0;
+    for (uint16_t slot = 0;
+         slot < catalog->device_count && written < count; slot++) {
+        NevaDeviceObject* device = catalog->devices[slot];
+        if (!device->present) continue;
+        if (visible++ < request.start_index) continue;
+        NevaDeviceCatalogEntryV1* out = &entries[written++];
+        for (uint32_t c = 0; c < sizeof(out->name) && c < DEVICE_NAME_MAX; c++) {
+            out->name[c] = device->name[c];
         }
-        for (uint32_t c = 0; c < sizeof(entries[i].name) && c < DEVICE_NAME_MAX; c++) {
-            entries[i].name[c] = device->name[c];
-        }
-        entries[i].device_id = device->device_id;
-        entries[i].device_class = device->device_class;
-        entries[i].flags = device->flags;
-        entries[i].irq_count = device->has_irq ? 1 : 0;
-        entries[i].mmio_count = (uint16_t)device->mmio_count;
-        entries[i].dma_mode = device->dma_mode;
-        entries[i].vendor_id = device->vendor_id;
-        entries[i].hardware_id = device->hardware_id;
+        out->device_id = device->device_id;
+        out->device_class = device->device_class;
+        out->flags = device->flags;
+        out->irq_count = device->has_irq ? 1 : 0;
+        out->mmio_count = (uint16_t)device->mmio_count;
+        out->dma_mode = device->dma_mode;
+        out->vendor_id = device->vendor_id;
+        out->hardware_id = device->hardware_id;
+    }
+    if (written != count) {
+        spinlock_release(&catalog->lock);
+        spinlock_irq_restore(catalog_state);
+        if (heap_entries) kfree(heap_entries);
+        return NEVA_STATUS_BAD_STATE;
     }
     request.entry_count = count;
     spinlock_release(&catalog->lock);

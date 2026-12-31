@@ -32,7 +32,7 @@ typedef struct {
 
 #define NEVA_BLOCK_PORT_QUEUE_MAX 4U
 #define NEVA_BLOCK_PORT_DATA_BYTES 4096U
-#define NEVA_BLOCK_PORT_DATA_BYTES_MAX 65536U
+#define NEVA_BLOCK_PORT_DATA_BYTES_MAX (512U * 1024U)
 #define NEVA_BLOCK_PORT_SECTORS_MAX 128U
 
 typedef struct {
@@ -78,7 +78,8 @@ typedef struct {
                                   uint64_t object_id, uint32_t methods);
     int (*process_alive)(void* ctx, uint32_t system_handle, uint32_t pid);
     void (*memory_barrier)(void* ctx);
-    int (*shm_validate)(void* ctx, uint32_t handle, size_t required_bytes);
+    int (*shm_validate)(void* ctx, uint32_t handle, size_t required_bytes,
+                        size_t* actual_bytes_out);
     void* ctx;
 } NevaBlockPortRuntime;
 
@@ -94,6 +95,8 @@ typedef struct {
     uint32_t completion_producer;
     uint32_t maximum_request_sectors;
     uint32_t data_bytes;
+    size_t mapped_ring_bytes;
+    size_t mapped_data_bytes;
     uint64_t object_id;
     uint64_t volume_id;
     uint32_t owner_pid;

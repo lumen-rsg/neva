@@ -62,6 +62,13 @@ static int default_process_alive(void* ctx, uint32_t system_handle,
                                  uint32_t pid) {
     (void)ctx;
     if (!system_handle) return 1;
+    NevaProcInfoSingleV1 single = { 0 };
+    int64_t status = (int64_t)sys_rpc5(
+        system_handle, SYSTEM_RPC_PROC_INFO_SINGLE,
+        (uint64_t)(uintptr_t)&single, sizeof(single), pid);
+    if (status == NEVA_STATUS_OK) return 1;
+    if (status == NEVA_STATUS_NOT_FOUND) return 0;
+    if (status == NEVA_STATUS_ACCESS_DENIED) return 1;
     BlockPortProcessInfo processes[64];
     int64_t count = (int64_t)sys_rpc(
         system_handle, SYSTEM_RPC_PROC_LIST,
@@ -101,9 +108,12 @@ _Static_assert(offsetof(BlockPortShmInfoV1, rights) == 24,
                "BlockPortShmInfoV1 rights offset mismatch");
 
 // Validate a client-supplied SHM handle BEFORE mapping it using SHM_RPC_QUERY
-// so undersized or read-only handles are rejected without touching any mapping.
+// so undersized or read-only handles are rejected without touching any mapping,
+// and return the actual validated byte size so pipelined queues use the full
+// client-provided data window.
 static int default_shm_validate(void* ctx, uint32_t handle,
-                                size_t required_bytes) {
+                                size_t required_bytes,
+                                size_t* actual_bytes_out) {
     (void)ctx;
     if (!handle || required_bytes == 0) return -1;
     BlockPortShmInfoV1 info = { 0 };
@@ -117,18 +127,17 @@ static int default_shm_validate(void* ctx, uint32_t handle,
         || info.version != BLOCK_SHM_ABI_VERSION
         || info.size != sizeof(info)
         || info.byte_size < required_bytes
+        || (info.byte_size & 4095ULL) != 0ULL
         || (info.rights & rw) != rw) {
         return -1;
+    }
+    if (actual_bytes_out) {
+        *actual_bytes_out = info.byte_size > SIZE_MAX
+            ? SIZE_MAX : (size_t)info.byte_size;
     }
     return 0;
 }
 #endif
-
-static void block_barrier(const NevaBlockPort* port) {
-    if (port && port->runtime.memory_barrier) {
-        port->runtime.memory_barrier(port->runtime.ctx);
-    }
-}
 
 static void copy_logical_name(char dst[NEVA_LOGICAL_DEVICE_NAME_MAX],
                               const char* src) {
@@ -376,6 +385,22 @@ static inline uint64_t read_u64_relaxed(const uint64_t* ptr) {
 #endif
 }
 
+static int descriptors_conflict(const NevaBlockDescriptorV1* first,
+                                const NevaBlockDescriptorV1* second) {
+    if (first->request_id != 0 && first->request_id == second->request_id) {
+        return 1;
+    }
+    if (first->opcode == NEVA_BLOCK_OP_FLUSH
+        || second->opcode == NEVA_BLOCK_OP_FLUSH
+        || first->opcode == NEVA_BLOCK_OP_DISCARD
+        || second->opcode == NEVA_BLOCK_OP_DISCARD) {
+        return 0;
+    }
+    uint64_t first_end = (uint64_t)first->data_offset + first->data_length;
+    uint64_t second_end = (uint64_t)second->data_offset + second->data_length;
+    return first->data_offset < second_end && second->data_offset < first_end;
+}
+
 static NevaStatus kick_client_queue(NevaBlockPort* port,
                                     NevaBlockClientQueue* queue,
                                     const NevaBlockHwInfo* hw_info) {
@@ -398,7 +423,6 @@ static NevaStatus kick_client_queue(NevaBlockPort* port,
                != queue->volume_id) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    block_barrier(port);
     uint32_t producer = __atomic_load_n(&ring->request_producer, __ATOMIC_ACQUIRE);
     uint32_t comp_consumer = __atomic_load_n(&ring->completion_consumer,
                                              __ATOMIC_ACQUIRE);
@@ -408,6 +432,9 @@ static NevaStatus kick_client_queue(NevaBlockPort* port,
         || queue->completion_producer - comp_consumer > depth) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
+    if (pending == 0U) {
+        return NEVA_STATUS_OK;
+    }
     NevaBlockDescriptorV1* descriptors =
         (NevaBlockDescriptorV1*)((uint8_t*)ring + sizeof(*ring));
     NevaBlockDescriptorV1 snapshots[NEVA_BLOCK_QUEUE_DEPTH_MAX];
@@ -415,30 +442,13 @@ static NevaStatus kick_client_queue(NevaBlockPort* port,
         snapshots[i] = descriptors[(base + i) % depth];
     }
     uint8_t conflict_mask[NEVA_BLOCK_QUEUE_DEPTH_MAX] = { 0 };
-    for (uint32_t i = 0; i < pending; i++) {
-        for (uint32_t j = 0; j < pending; j++) {
-            if (i == j) continue;
-            const NevaBlockDescriptorV1* first = &snapshots[i];
-            const NevaBlockDescriptorV1* second = &snapshots[j];
-            if (first->request_id != 0
-                && first->request_id == second->request_id) {
-                conflict_mask[i] = 1U;
-                break;
-            }
-            if (first->opcode == NEVA_BLOCK_OP_FLUSH
-                || second->opcode == NEVA_BLOCK_OP_FLUSH
-                || first->opcode == NEVA_BLOCK_OP_DISCARD
-                || second->opcode == NEVA_BLOCK_OP_DISCARD) {
-                continue;
-            }
-            uint64_t first_end = (uint64_t)first->data_offset
-                + first->data_length;
-            uint64_t second_end = (uint64_t)second->data_offset
-                + second->data_length;
-            if (first->data_offset < second_end
-                && second->data_offset < first_end) {
-                conflict_mask[i] = 1U;
-                break;
+    if (pending > 1U) {
+        for (uint32_t i = 0; i < pending; i++) {
+            for (uint32_t j = i + 1U; j < pending; j++) {
+                if (descriptors_conflict(&snapshots[i], &snapshots[j])) {
+                    conflict_mask[i] = 1U;
+                    conflict_mask[j] = 1U;
+                }
             }
         }
     }
@@ -498,12 +508,10 @@ static NevaStatus kick_client_queue(NevaBlockPort* port,
             queue->request_consumer++;
             queue->completion_producer++;
         }
-        block_barrier(port);
         __atomic_store_n(&ring->request_consumer, queue->request_consumer,
                          __ATOMIC_RELEASE);
         __atomic_store_n(&ring->completion_producer, queue->completion_producer,
                          __ATOMIC_RELEASE);
-        block_barrier(port);
         return NEVA_STATUS_OK;
     }
 
@@ -518,15 +526,13 @@ static NevaStatus kick_client_queue(NevaBlockPort* port,
         descriptors[index].status = snapshots[i].status;
         descriptors[index].transferred_bytes = snapshots[i].transferred_bytes;
         descriptors[index].completion_generation++;
-        block_barrier(port);
         queue->request_consumer++;
         queue->completion_producer++;
-        __atomic_store_n(&ring->request_consumer, queue->request_consumer,
-                         __ATOMIC_RELEASE);
-        __atomic_store_n(&ring->completion_producer, queue->completion_producer,
-                         __ATOMIC_RELEASE);
     }
-    block_barrier(port);
+    __atomic_store_n(&ring->request_consumer, queue->request_consumer,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&ring->completion_producer, queue->completion_producer,
+                     __ATOMIC_RELEASE);
     return NEVA_STATUS_OK;
 }
 
@@ -545,8 +551,11 @@ static int mapping_overlaps_active_queues(const NevaBlockPort* port,
     for (uint32_t i = 0; i < NEVA_BLOCK_PORT_QUEUE_MAX; i++) {
         const NevaBlockClientQueue* q = &port->queues[i];
         if (!q->active) continue;
-        if (ranges_overlap(start, len, (uintptr_t)q->ring, 4096U)
-            || ranges_overlap(start, len, (uintptr_t)q->data, q->data_bytes)) {
+        size_t q_ring_bytes = q->mapped_ring_bytes ? q->mapped_ring_bytes : 4096U;
+        size_t q_data_bytes = q->mapped_data_bytes ? q->mapped_data_bytes
+                                                   : (size_t)q->data_bytes;
+        if (ranges_overlap(start, len, (uintptr_t)q->ring, q_ring_bytes)
+            || ranges_overlap(start, len, (uintptr_t)q->data, q_data_bytes)) {
             return 1;
         }
     }
@@ -583,11 +592,11 @@ static NevaStatus serve_volume_open_queue(NevaBlockPort* port,
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     uint32_t req_bytes = open->maximum_request_sectors * 512U;
-    uint32_t data_bytes = (req_bytes + 4095U) & ~4095U;
-    if (data_bytes < NEVA_BLOCK_PORT_DATA_BYTES) {
-        data_bytes = NEVA_BLOCK_PORT_DATA_BYTES;
+    uint32_t min_data_bytes = (req_bytes + 4095U) & ~4095U;
+    if (min_data_bytes < NEVA_BLOCK_PORT_DATA_BYTES) {
+        min_data_bytes = NEVA_BLOCK_PORT_DATA_BYTES;
     }
-    if (data_bytes > NEVA_BLOCK_PORT_DATA_BYTES_MAX) {
+    if (min_data_bytes > NEVA_BLOCK_PORT_DATA_BYTES_MAX) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     // Check slot availability without tearing down existing active queues until
@@ -602,13 +611,30 @@ static NevaStatus serve_volume_open_queue(NevaBlockPort* port,
     }
     if (!has_slot) return NEVA_STATUS_LIMIT_REACHED;
 
+    uint32_t data_bytes = min_data_bytes;
+    size_t mapped_ring_bytes = 4096U;
+    size_t mapped_data_bytes = min_data_bytes;
     if (port->runtime.shm_validate) {
+        size_t actual_ring_bytes = 0;
+        size_t actual_data_bytes = 0;
         if (port->runtime.shm_validate(port->runtime.ctx, call->handle,
-                                       4096U) < 0
+                                       4096U, &actual_ring_bytes) < 0
             || port->runtime.shm_validate(port->runtime.ctx,
                                           call->second_handle,
-                                          data_bytes) < 0) {
+                                          min_data_bytes,
+                                          &actual_data_bytes) < 0) {
             return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        if (actual_ring_bytes >= 4096U) {
+            mapped_ring_bytes = actual_ring_bytes;
+        }
+        if (actual_data_bytes >= min_data_bytes) {
+            mapped_data_bytes = actual_data_bytes;
+            if (actual_data_bytes > NEVA_BLOCK_PORT_DATA_BYTES_MAX) {
+                data_bytes = NEVA_BLOCK_PORT_DATA_BYTES_MAX;
+            } else {
+                data_bytes = (uint32_t)actual_data_bytes;
+            }
         }
     }
 
@@ -645,10 +671,10 @@ static NevaStatus serve_volume_open_queue(NevaBlockPort* port,
         }
         return NEVA_STATUS_BAD_HANDLE;
     }
-    int shm_bad = ranges_overlap((uintptr_t)ring_mapping, 4096U,
-                                 (uintptr_t)data_mapping, data_bytes)
-        || mapping_overlaps_active_queues(port, ring_mapping, 4096U)
-        || mapping_overlaps_active_queues(port, data_mapping, data_bytes);
+    int shm_bad = ranges_overlap((uintptr_t)ring_mapping, mapped_ring_bytes,
+                                 (uintptr_t)data_mapping, mapped_data_bytes)
+        || mapping_overlaps_active_queues(port, ring_mapping, mapped_ring_bytes)
+        || mapping_overlaps_active_queues(port, data_mapping, mapped_data_bytes);
     if (shm_bad) {
         if (port->runtime.shm_unmap) {
             port->runtime.shm_unmap(port->runtime.ctx, ring_handle);
@@ -704,6 +730,8 @@ static NevaStatus serve_volume_open_queue(NevaBlockPort* port,
         .completion_producer = 0,
         .maximum_request_sectors = open->maximum_request_sectors,
         .data_bytes = data_bytes,
+        .mapped_ring_bytes = mapped_ring_bytes,
+        .mapped_data_bytes = mapped_data_bytes,
         .object_id = object_id,
         .volume_id = hw_info->volume_id,
         .owner_pid = call->caller_pid,
@@ -712,7 +740,6 @@ static NevaStatus serve_volume_open_queue(NevaBlockPort* port,
         .data = (uint8_t*)data_mapping,
     };
     memset(ring_mapping, 0, 4096U);
-    memset(data_mapping, 0, data_bytes);
     *queue->ring = (NevaBlockRingHeaderV1){
         .magic = NEVA_BLOCK_RING_MAGIC,
         .version = NEVA_BLOCK_ABI_VERSION,

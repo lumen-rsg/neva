@@ -90,8 +90,9 @@ static uint64_t mmio_rpc_map(NevaObject* object, const NevaMmioObject* region,
             || (request.length / PAGE_SIZE) > UINT32_MAX) {
             return NEVA_STATUS_INVALID_ARGUMENT;
         }
-        if (device_reserve_mapping_slot(message->caller) < 0) {
-            return NEVA_STATUS_LIMIT_REACHED;
+        if (device_track_mmio_mapper(region->device, region->reset_generation,
+                                     message->caller->id) < 0) {
+            return NEVA_STATUS_STALE;
         }
         uint64_t attr = (region->flags & NEVA_MMIO_FLAG_PREFETCHABLE) != 0
             ? PTE_ATTR_NORMAL_NC : PTE_ATTR_DEVICE;
@@ -100,30 +101,51 @@ static uint64_t mmio_rpc_map(NevaObject* object, const NevaMmioObject* region,
         if ((request.flags & NEVA_MMIO_FLAG_WRITE) == 0) {
             pte_flags |= PTE_RO;
         }
+        NevaStatus map_status = NEVA_STATUS_NO_MEMORY;
         uintptr_t mapped = device_map_resource(
             message->caller, object, region->resource_id,
             region->physical_base + (uintptr_t)request.offset,
             (uint32_t)(request.length / PAGE_SIZE), pte_flags,
             (request.flags & NEVA_MMIO_FLAG_WRITE)
-                ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ);
-        return mapped ? mapped : (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+                ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ,
+            &map_status);
+        if (!mapped) {
+            device_untrack_mmio_mapper(region->device, message->caller->id);
+            return (uint64_t)(int64_t)map_status;
+        }
+        if (!device_generation_current(region->device,
+                                       region->reset_generation)) {
+            (void)device_unmap_resource(message->caller, object);
+            return NEVA_STATUS_STALE;
+        }
+        return mapped;
     }
     if (request.offset != 0 || request.length != region->byte_length) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    if (device_reserve_mapping_slot(message->caller) < 0) {
-        return NEVA_STATUS_LIMIT_REACHED;
+    if (device_track_mmio_mapper(region->device, region->reset_generation,
+                                 message->caller->id) < 0) {
+        return NEVA_STATUS_STALE;
     }
     // Supervisor-only leaf: EL0 accesses trap and are confined to the
     // exact sub-page resource by device_resource_handle_mmio_fault().
+    NevaStatus map_status = NEVA_STATUS_NO_MEMORY;
     uintptr_t mapped = device_map_resource(
         message->caller, object, region->resource_id,
         region->physical_base & ~(uintptr_t)(PAGE_SIZE - 1), 1,
         PTE_DEVICE | PTE_NG | PTE_BACKING_DEVICE,
         (request.flags & NEVA_MMIO_FLAG_WRITE)
-            ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ);
-    return mapped ? mapped + region->page_offset
-                  : (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+            ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ,
+        &map_status);
+    if (!mapped) {
+        device_untrack_mmio_mapper(region->device, message->caller->id);
+        return (uint64_t)(int64_t)map_status;
+    }
+    if (!device_generation_current(region->device, region->reset_generation)) {
+        (void)device_unmap_resource(message->caller, object);
+        return NEVA_STATUS_STALE;
+    }
+    return mapped + region->page_offset;
 }
 
 static uint64_t mmio_rpc_unmap(NevaObject* object, NevaMmioObject* region,
@@ -189,6 +211,9 @@ static uint64_t mmio_rpc_create_vmo(NevaObject* object,
     }
     if (!mmio_caller_has_rights(message->caller, object, required_rights)) {
         return NEVA_STATUS_ACCESS_DENIED;
+    }
+    if (device_mark_aperture_vmo(region->device, region->reset_generation) < 0) {
+        return NEVA_STATUS_STALE;
     }
 
     VmProt max_prot = (request.flags & NEVA_MMIO_FLAG_WRITE) != 0
