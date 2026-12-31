@@ -19,14 +19,14 @@ static int alloc_caprefs(CapRef** nodes, uint32_t count) {
 #endif
 
 static uint32_t find_spawn_caller_slot_locked(
-    NevaThread* source, const ProcessHandleTable* source_table,
+    NevaThread* source, ProcessHandleTable* source_table,
     const SpawnHandleTransfer* transfers, uint16_t transfer_count) {
     uint32_t caller_slot = cap_bitmap_find_free_locked(source_table);
     if (caller_slot != 0U) return caller_slot;
 
     for (uint16_t i = 0; i < transfer_count; i++) {
         if (!transfers[i].move) continue;
-        if (cap_entry_locked(source, transfers[i].source_handle)) {
+        if (cap_entry_locked(source, source_table, transfers[i].source_handle)) {
             return cap_handle_slot(transfers[i].source_handle);
         }
     }
@@ -34,11 +34,12 @@ static uint32_t find_spawn_caller_slot_locked(
 }
 
 static NevaStatus validate_spawn_transfers_locked(
-    NevaThread* source, const SpawnHandleTransfer* transfers,
-    uint16_t transfer_count) {
+    NevaThread* source, ProcessHandleTable* source_table,
+    const SpawnHandleTransfer* transfers, uint16_t transfer_count) {
     for (uint16_t i = 0; i < transfer_count; i++) {
         const SpawnHandleTransfer* transfer = &transfers[i];
-        HandleEntry* entry = cap_entry_locked(source, transfer->source_handle);
+        HandleEntry* entry = cap_entry_locked(
+            source, source_table, transfer->source_handle);
         if (!entry || entry->obj != transfer->pinned_object
             || transfer->requested_rights == 0
             || (transfer->requested_rights & ~entry->rights) != 0
@@ -141,13 +142,19 @@ NevaStatus process_handle_commit_spawn(
         || (uint32_t)transfer_count + 3U > PROCESS_MAX_HANDLES) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    ProcessHandleTable* src_table = cap_table_for_owner(source);
-    ProcessHandleTable* dst_table = cap_table_for_owner(destination);
-    if (!src_table || !dst_table) return NEVA_STATUS_INVALID_ARGUMENT;
+    ProcessHandleTable* src_table = cap_table_pin(source);
+    ProcessHandleTable* dst_table = cap_table_pin(destination);
+    if (!src_table || !dst_table) {
+        cap_table_release(src_table);
+        cap_table_release(dst_table);
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
 
     int account_caller = source->service_domain != NULL;
     if (account_caller
         && cap_reserve_domain_handles(source, 1) != NEVA_STATUS_OK) {
+        cap_table_release(src_table);
+        cap_table_release(dst_table);
         return NEVA_STATUS_QUOTA_EXCEEDED;
     }
 
@@ -161,6 +168,8 @@ NevaStatus process_handle_commit_spawn(
     }
     if (alloc_caprefs(prepared, needed) < 0) {
         if (account_caller) cap_release_domain_handles(source, 1);
+        cap_table_release(src_table);
+        cap_table_release(dst_table);
         return NEVA_STATUS_NO_MEMORY;
     }
 #else
@@ -168,12 +177,16 @@ NevaStatus process_handle_commit_spawn(
 #endif
 
     uint64_t irq_state = cap_tables_lock_two(src_table, dst_table);
-    if (destination->handle_count != 1U) {
+    if (!cap_table_attached_locked(source, src_table)
+        || !cap_table_attached_locked(destination, dst_table)
+        || destination->handle_count != 1U) {
         cap_tables_unlock_two(src_table, dst_table, irq_state);
 #ifdef NEVA_HOST_TEST
         free_caprefs(prepared, needed);
 #endif
         if (account_caller) cap_release_domain_handles(source, 1);
+        cap_table_release(src_table);
+        cap_table_release(dst_table);
         return NEVA_STATUS_BAD_STATE;
     }
 
@@ -185,17 +198,21 @@ NevaStatus process_handle_commit_spawn(
         free_caprefs(prepared, needed);
 #endif
         if (account_caller) cap_release_domain_handles(source, 1);
+        cap_table_release(src_table);
+        cap_table_release(dst_table);
         return NEVA_STATUS_LIMIT_REACHED;
     }
 
     NevaStatus validation = validate_spawn_transfers_locked(
-        source, transfers, transfer_count);
+        source, src_table, transfers, transfer_count);
     if (validation != NEVA_STATUS_OK) {
         cap_tables_unlock_two(src_table, dst_table, irq_state);
 #ifdef NEVA_HOST_TEST
         free_caprefs(prepared, needed);
 #endif
         if (account_caller) cap_release_domain_handles(source, 1);
+        cap_table_release(src_table);
+        cap_table_release(dst_table);
         return validation;
     }
 
@@ -224,6 +241,8 @@ NevaStatus process_handle_commit_spawn(
     cap_tables_unlock_two(src_table, dst_table, irq_state);
 
     if (moved_accounted) cap_release_domain_handles(source, moved_accounted);
+    cap_table_release(src_table);
+    cap_table_release(dst_table);
 #ifdef NEVA_HOST_TEST
     return node_index == needed ? NEVA_STATUS_OK : NEVA_STATUS_BAD_STATE;
 #else
@@ -240,13 +259,19 @@ NevaStatus process_handle_commit_fork(
         || !parent_process_handle) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    ProcessHandleTable* parent_table = cap_table_for_owner(parent);
-    ProcessHandleTable* child_table = cap_table_for_owner(child);
-    if (!parent_table || !child_table) return NEVA_STATUS_INVALID_ARGUMENT;
+    ProcessHandleTable* parent_table = cap_table_pin(parent);
+    ProcessHandleTable* child_table = cap_table_pin(child);
+    if (!parent_table || !child_table) {
+        cap_table_release(parent_table);
+        cap_table_release(child_table);
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
 
     int account_parent = parent->service_domain != NULL;
     if (account_parent
         && cap_reserve_domain_handles(parent, 1) != NEVA_STATUS_OK) {
+        cap_table_release(parent_table);
+        cap_table_release(child_table);
         return NEVA_STATUS_QUOTA_EXCEEDED;
     }
     CapRef* parent_ref = NULL;
@@ -254,14 +279,18 @@ NevaStatus process_handle_commit_fork(
     parent_ref = (CapRef*)kmalloc(sizeof(*parent_ref));
     if (!parent_ref) {
         if (account_parent) cap_release_domain_handles(parent, 1);
+        cap_table_release(parent_table);
+        cap_table_release(child_table);
         return NEVA_STATUS_NO_MEMORY;
     }
 #endif
 
     NevaObject* destroy_old = NULL;
     uint64_t irq_state = cap_tables_lock_two(parent_table, child_table);
-    HandleEntry* child_entry = cap_entry_locked(child, child_intrinsic_handle);
-    uint32_t parent_slot = cap_bitmap_find_free_locked(parent_table);
+    HandleEntry* child_entry = cap_entry_locked(
+        child, child_table, child_intrinsic_handle);
+    uint32_t parent_slot = cap_table_attached_locked(parent, parent_table)
+        ? cap_bitmap_find_free_locked(parent_table) : 0U;
     if (!child_entry || child_entry->obj != expected_parent_process
         || parent_slot == 0U) {
         cap_tables_unlock_two(parent_table, child_table, irq_state);
@@ -269,6 +298,8 @@ NevaStatus process_handle_commit_fork(
         kfree(parent_ref);
 #endif
         if (account_parent) cap_release_domain_handles(parent, 1);
+        cap_table_release(parent_table);
+        cap_table_release(child_table);
         return child_entry ? NEVA_STATUS_LIMIT_REACHED : NEVA_STATUS_STALE;
     }
 
@@ -279,6 +310,8 @@ NevaStatus process_handle_commit_fork(
         cap_tables_unlock_two(parent_table, child_table, irq_state);
         kfree(parent_ref);
         if (account_parent) cap_release_domain_handles(parent, 1);
+        cap_table_release(parent_table);
+        cap_table_release(child_table);
         return NEVA_STATUS_BAD_STATE;
     }
 #endif
@@ -298,5 +331,7 @@ NevaStatus process_handle_commit_fork(
         0, (uint8_t)account_parent);
     cap_tables_unlock_two(parent_table, child_table, irq_state);
     cap_object_destroy(destroy_old);
+    cap_table_release(parent_table);
+    cap_table_release(child_table);
     return NEVA_STATUS_OK;
 }

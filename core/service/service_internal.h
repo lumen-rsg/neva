@@ -518,7 +518,7 @@ static inline NevaThread* service_resolve_thread(uint32_t pid,
     if (sched_index >= 0 && sched_index < NEVA_MAX_THREADS) {
         NevaThread* t = scheduler_get_thread(sched_index);
         if (t) {
-            if (t->id == pid) return t;
+            if (t->id == pid && t->state < THREAD_DYING) return t;
             scheduler_thread_release(t);
         }
     }

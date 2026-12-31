@@ -75,37 +75,17 @@ static void waitset_detach_locked(NevaEvent* event, NevaWaitSetEntry* entry) {
     entry->event_next = NULL;
 }
 
-__attribute__((noinline))
-static void waitset_notify_event(NevaEvent* event, NevaStatus status,
-                                 int detach_all) {
-    if (!event) return;
-    typedef struct {
-        NevaWaitSet* set;
-        NevaWaitSetEntry* entry;
-    } PendingNotify;
+typedef struct {
+    NevaWaitSet* set;
+    NevaWaitSetEntry* entry;
+} WaitSetPendingNotify;
 
-    PendingNotify pending[16];
-    uint32_t pending_count = 0U;
-
-    uint64_t attach_irq = spinlock_acquire_irqsave(&g_waitset_attach_lock.lock);
-    NevaWaitSetEntry* cur = event->waitset_head;
-    while (cur) {
-        NevaWaitSetEntry* next = cur->event_next;
-        NevaWaitSet* set = cur->set;
-        if (detach_all) waitset_detach_locked(event, cur);
-        if (set && pending_count < 16U && waitset_try_acquire(&set->base)) {
-            pending[pending_count].set = set;
-            pending[pending_count].entry = cur;
-            pending_count++;
-        }
-        cur = next;
-    }
-    spinlock_release(&g_waitset_attach_lock.lock);
-    spinlock_irq_restore(attach_irq);
-
-    for (uint32_t i = 0; i < pending_count; i++) {
-        NevaWaitSet* set = pending[i].set;
-        NevaWaitSetEntry* entry = pending[i].entry;
+static void waitset_deliver_batch(NevaEvent* event, NevaStatus status,
+                                  const WaitSetPendingNotify* batch,
+                                  uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) {
+        NevaWaitSet* set = batch[i].set;
+        NevaWaitSetEntry* entry = batch[i].entry;
         NevaEvent* wake = NULL;
 
         uint64_t set_irq = spinlock_acquire_irqsave(&set->lock);
@@ -125,6 +105,101 @@ static void waitset_notify_event(NevaEvent* event, NevaStatus status,
         }
         object_release(&set->base);
     }
+}
+
+__attribute__((noinline))
+static void waitset_notify_event(NevaEvent* event, NevaStatus status,
+                                 int detach_all) {
+    if (!event) return;
+    WaitSetPendingNotify stack_buf[16];
+
+    if (detach_all) {
+        // Drain in bounded batches until every attached waitset is detached
+        // and notified (zero silent drops even with >16 waitsets).
+        for (;;) {
+            uint32_t count = 0U;
+            uint64_t attach_irq =
+                spinlock_acquire_irqsave(&g_waitset_attach_lock.lock);
+            while (count < 16U && event->waitset_head != NULL) {
+                NevaWaitSetEntry* cur = event->waitset_head;
+                NevaWaitSet* set = cur->set;
+                waitset_detach_locked(event, cur);
+                if (set && waitset_try_acquire(&set->base)) {
+                    stack_buf[count].set = set;
+                    stack_buf[count].entry = cur;
+                    count++;
+                }
+            }
+            int more = (event->waitset_head != NULL);
+            spinlock_release(&g_waitset_attach_lock.lock);
+            spinlock_irq_restore(attach_irq);
+            if (count > 0U) {
+                waitset_deliver_batch(event, status, stack_buf, count);
+            }
+            if (!more) return;
+        }
+    }
+
+    // Common fast path: <= 16 attached waitsets use stack buffer with zero
+    // heap allocation. If > 16 waitsets watch the same event, allocate an
+    // exact buffer outside the lock so no waiter is silently dropped.
+    WaitSetPendingNotify* buf = stack_buf;
+    uint32_t cap = 16U;
+    uint32_t count = 0U;
+
+    for (;;) {
+        uint32_t total = 0U;
+        uint64_t attach_irq =
+            spinlock_acquire_irqsave(&g_waitset_attach_lock.lock);
+        for (NevaWaitSetEntry* cur = event->waitset_head; cur;
+             cur = cur->event_next) {
+            total++;
+        }
+        if (total <= cap) {
+            count = 0U;
+            for (NevaWaitSetEntry* cur = event->waitset_head; cur;
+                 cur = cur->event_next) {
+                NevaWaitSet* set = cur->set;
+                if (set && waitset_try_acquire(&set->base)) {
+                    buf[count].set = set;
+                    buf[count].entry = cur;
+                    count++;
+                }
+            }
+            spinlock_release(&g_waitset_attach_lock.lock);
+            spinlock_irq_restore(attach_irq);
+            break;
+        }
+        spinlock_release(&g_waitset_attach_lock.lock);
+        spinlock_irq_restore(attach_irq);
+
+        uint32_t next_cap = total + 8U;
+        WaitSetPendingNotify* next_buf = (WaitSetPendingNotify*)kmalloc(
+            (size_t)next_cap * sizeof(WaitSetPendingNotify));
+        if (!next_buf) {
+            // OOM fallback: notify as many waitsets as fit in the current buffer.
+            attach_irq = spinlock_acquire_irqsave(&g_waitset_attach_lock.lock);
+            count = 0U;
+            for (NevaWaitSetEntry* cur = event->waitset_head;
+                 cur && count < cap; cur = cur->event_next) {
+                NevaWaitSet* set = cur->set;
+                if (set && waitset_try_acquire(&set->base)) {
+                    buf[count].set = set;
+                    buf[count].entry = cur;
+                    count++;
+                }
+            }
+            spinlock_release(&g_waitset_attach_lock.lock);
+            spinlock_irq_restore(attach_irq);
+            break;
+        }
+        if (buf != stack_buf) kfree(buf);
+        buf = next_buf;
+        cap = next_cap;
+    }
+
+    if (count > 0U) waitset_deliver_batch(event, status, buf, count);
+    if (buf != stack_buf) kfree(buf);
 }
 
 static void event_destroy_object(NevaObject* object) {
@@ -244,16 +319,19 @@ NevaStatus event_wait_any_ex(NevaEvent* const* events, uint32_t count,
         if (!events[i]) return NEVA_STATUS_INVALID_ARGUMENT;
     }
 
-    // Pre-scan readiness before scheduler_event_wait_any consumes a token so
-    // immediate returns expose the ready index in frame->x[1] and bitmask in
-    // frame->x[2] without breaking existing callers that only inspect x[0].
-    uint64_t pre_mask = event_scan_ready_mask(events, count);
-    frame->x[1] = NEVA_EVENT_INDEX_NONE;
-    frame->x[2] = 0U;
+    // Only write extended outputs (frame->x[1..2]) when explicitly requested by
+    // an extended caller. Legacy SYS_EVENT_WAIT_ANY wrappers treat x1/x2 as
+    // input-only under LTO and must see them preserved intact.
+    int want_ext = (ready_index_out != NULL || ready_mask_out != NULL);
+    uint64_t pre_mask = want_ext ? event_scan_ready_mask(events, count) : 0U;
+    if (want_ext) {
+        frame->x[1] = NEVA_EVENT_INDEX_NONE;
+        frame->x[2] = 0U;
+    }
 
     NevaStatus status = scheduler_event_wait_any(
         events, count, thread, deadline_ns, flags, frame, blocked_out);
-    if (!*blocked_out
+    if (want_ext && !*blocked_out
         && status != NEVA_STATUS_WOULD_BLOCK
         && status != NEVA_STATUS_INTERRUPTED
         && status != NEVA_STATUS_TIMED_OUT

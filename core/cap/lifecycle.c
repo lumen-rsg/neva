@@ -32,7 +32,7 @@ static void record_revoked_event_pid(uint32_t pids[HANDLE_CLOSE_BATCH_CAP],
 static int detach_cloexec_locked(NevaThread* t, ProcessHandleTable* table,
                                  HandleCloseBatch* batch,
                                  uint32_t* next_slot) {
-    if (!t || !table || !batch || !next_slot) return 0;
+    if (!cap_table_attached_locked(t, table) || !batch || !next_slot) return 0;
 
     uint32_t start = *next_slot;
     uint32_t limit = t->handle_count;
@@ -113,13 +113,14 @@ static void finish_close_batch(NevaThread* t, HandleCloseBatch* batch) {
 
 int process_handle_release(NevaThread* t, neva_handle_t handle) {
     t = cap_owner(t);
-    ProcessHandleTable* table = cap_table_for_owner(t);
+    ProcessHandleTable* table = cap_table_pin(t);
     if (!table) return -1;
 
     uint64_t irq_state = cap_table_lock(table);
-    HandleEntry* entry = cap_entry_locked(t, handle);
+    HandleEntry* entry = cap_entry_locked(t, table, handle);
     if (!entry) {
         cap_table_unlock(table, irq_state);
+        cap_table_release(table);
         return -1;
     }
 
@@ -132,6 +133,7 @@ int process_handle_release(NevaThread* t, neva_handle_t handle) {
     int notify_event = obj->type == NEVA_OBJECT_EVENT;
     NevaObject* destroy = notify_event ? NULL : cap_object_drop_atomic(obj);
     cap_table_unlock(table, irq_state);
+    cap_table_release(table);
 
 #ifdef NEVA_HOST_TEST
     if (detached) kfree(detached);
@@ -154,9 +156,13 @@ int process_handle_clone_all(NevaThread* destination, const NevaThread* source) 
     destination = cap_owner(destination);
     if (!destination || !src || destination == src) return -1;
 
-    ProcessHandleTable* src_table = cap_table_for_owner(src);
-    ProcessHandleTable* dst_table = cap_table_for_owner(destination);
-    if (!src_table || !dst_table) return -1;
+    ProcessHandleTable* src_table = cap_table_pin(src);
+    ProcessHandleTable* dst_table = cap_table_pin(destination);
+    if (!src_table || !dst_table) {
+        cap_table_release(src_table);
+        cap_table_release(dst_table);
+        return -1;
+    }
 
 #ifdef NEVA_HOST_TEST
     CapRef* host_nodes[PROCESS_MAX_HANDLES] = { 0 };
@@ -164,9 +170,13 @@ int process_handle_clone_all(NevaThread* destination, const NevaThread* source) 
     for (;;) {
         uint32_t needed = 0U;
         uint64_t irq_state = cap_tables_lock_two(src_table, dst_table);
-        if (destination->handle_count != 1U) {
+        if (!cap_table_attached_locked(src, src_table)
+            || !cap_table_attached_locked(destination, dst_table)
+            || destination->handle_count != 1U) {
             cap_tables_unlock_two(src_table, dst_table, irq_state);
             for (uint32_t i = 0; i < host_cap; i++) kfree(host_nodes[i]);
+            cap_table_release(src_table);
+            cap_table_release(dst_table);
             return -1;
         }
         for (uint32_t w = 0; w < PROCESS_HANDLE_BITMAP_WORDS; w++) {
@@ -195,6 +205,8 @@ int process_handle_clone_all(NevaThread* destination, const NevaThread* source) 
             }
             cap_tables_unlock_two(src_table, dst_table, irq_state);
             for (uint32_t i = node_idx; i < host_cap; i++) kfree(host_nodes[i]);
+            cap_table_release(src_table);
+            cap_table_release(dst_table);
             return 0;
         }
         cap_tables_unlock_two(src_table, dst_table, irq_state);
@@ -202,6 +214,8 @@ int process_handle_clone_all(NevaThread* destination, const NevaThread* source) 
             host_nodes[host_cap] = (CapRef*)kmalloc(sizeof(CapRef));
             if (!host_nodes[host_cap]) {
                 for (uint32_t i = 0; i < host_cap; i++) kfree(host_nodes[i]);
+                cap_table_release(src_table);
+                cap_table_release(dst_table);
                 return -1;
             }
             host_cap++;
@@ -209,8 +223,12 @@ int process_handle_clone_all(NevaThread* destination, const NevaThread* source) 
     }
 #else
     uint64_t irq_state = cap_tables_lock_two(src_table, dst_table);
-    if (destination->handle_count != 1U) {
+    if (!cap_table_attached_locked(src, src_table)
+        || !cap_table_attached_locked(destination, dst_table)
+        || destination->handle_count != 1U) {
         cap_tables_unlock_two(src_table, dst_table, irq_state);
+        cap_table_release(src_table);
+        cap_table_release(dst_table);
         return -1;
     }
     uint32_t limit = src->handle_count;
@@ -243,13 +261,15 @@ int process_handle_clone_all(NevaThread* destination, const NevaThread* source) 
         }
     }
     cap_tables_unlock_two(src_table, dst_table, irq_state);
+    cap_table_release(src_table);
+    cap_table_release(dst_table);
     return 0;
 #endif
 }
 
 void process_handle_close_on_exec(NevaThread* t) {
     t = cap_owner(t);
-    ProcessHandleTable* table = cap_table_for_owner(t);
+    ProcessHandleTable* table = cap_table_pin(t);
     if (!table) return;
 
     uint32_t next_slot = 1;
@@ -261,18 +281,24 @@ void process_handle_close_on_exec(NevaThread* t) {
         finish_close_batch(t, &batch);
         if (!more) break;
     }
+    cap_table_release(table);
 }
 
 #ifndef NEVA_HOST_TEST
 AddressSpace* process_handle_exec_commit(NevaThread* t, AddressSpace* new_as) {
     t = cap_owner(t);
     if (!t || !new_as) return NULL;
-    ProcessHandleTable* table = cap_table_for_owner(t);
+    ProcessHandleTable* table = cap_table_pin(t);
     if (!table) return NULL;
 
     uint32_t next_slot = 1;
     HandleCloseBatch batch = { 0 };
     uint64_t irq_state = cap_table_lock(table);
+    if (!cap_table_attached_locked(t, table)) {
+        cap_table_unlock(table, irq_state);
+        cap_table_release(table);
+        return NULL;
+    }
     int more = detach_cloexec_locked(t, table, &batch, &next_slot);
     AddressSpace* old_as = t->address_space;
     t->address_space = new_as;
@@ -291,15 +317,17 @@ AddressSpace* process_handle_exec_commit(NevaThread* t, AddressSpace* new_as) {
         cap_table_unlock(table, irq_state);
         finish_close_batch(t, &extra);
     }
+    cap_table_release(table);
     return old_as;
 }
 #endif
 
 void process_handle_release_all(NevaThread* t) {
     if (!t || t->thread_group_leader != NULL) return;
-    ProcessHandleTable* table = cap_table_for_owner(t);
+    ProcessHandleTable* table = cap_table_pin(t);
     if (!table) return;
 
+    int detached_owner = 0;
     uint32_t next_slot = 1;
     for (;;) {
         NevaObject* destroy[HANDLE_CLOSE_BATCH_CAP] = { 0 };
@@ -312,9 +340,9 @@ void process_handle_release_all(NevaThread* t) {
         int done = 0;
 
         uint64_t irq_state = cap_table_lock(table);
-        if (t->handles != table->entries) {
+        if (!cap_table_attached_locked(t, table)) {
             cap_table_unlock(table, irq_state);
-            return;
+            break;
         }
         uint32_t limit = t->handle_count;
         if (limit > PROCESS_MAX_HANDLES) limit = PROCESS_MAX_HANDLES;
@@ -360,8 +388,12 @@ void process_handle_release_all(NevaThread* t) {
             }
         }
         if (!batch_full) {
+            SpinLock* lookup_stripe = cap_table_lookup_stripe_lock(t);
+            spinlock_acquire(lookup_stripe);
             __atomic_store_n(&t->handles, (HandleEntry*)NULL, __ATOMIC_RELEASE);
             t->handle_count = 0;
+            spinlock_release(lookup_stripe);
+            detached_owner = 1;
             done = 1;
         }
         cap_table_unlock(table, irq_state);
@@ -377,25 +409,28 @@ void process_handle_release_all(NevaThread* t) {
         }
         if (done) break;
     }
+    if (detached_owner) cap_table_release(table);
     cap_table_release(table);
 }
 
 int process_handle_revoke(NevaThread* caller, neva_handle_t handle,
                           uint32_t target_pid) {
     caller = cap_owner(caller);
-    ProcessHandleTable* caller_table = cap_table_for_owner(caller);
+    ProcessHandleTable* caller_table = cap_table_pin(caller);
     if (!caller_table) return -1;
 
     uint64_t irq_state = cap_table_lock(caller_table);
-    HandleEntry* caller_entry = cap_entry_locked(caller, handle);
+    HandleEntry* caller_entry = cap_entry_locked(caller, caller_table, handle);
     if (!caller_entry || (caller_entry->rights & HANDLE_RIGHT_TRANSFER) == 0U) {
         cap_table_unlock(caller_table, irq_state);
+        cap_table_release(caller_table);
         return -1;
     }
     NevaObject* obj = caller_entry->obj;
     cap_object_inc_ref(obj); // Pin object across all revoke batches.
     int is_event = obj->type == NEVA_OBJECT_EVENT;
     cap_table_unlock(caller_table, irq_state);
+    cap_table_release(caller_table);
 
     SpinLock* stripe = cap_ref_stripe_lock(obj);
 
@@ -450,16 +485,19 @@ int process_handle_revoke(NevaThread* caller, neva_handle_t handle,
                 HandleEntry* holder_entry = &target_table->entries[slot];
                 if (holder_entry->obj == obj) {
                     NevaThread* holder = target_table->owner;
-                    if (is_event && holder) {
-                        record_revoked_event_pid(revoked_holder_pids,
-                                                 &revoked_count, holder->id);
-                    }
-                    if (holder_entry->domain_accounted
-                        && holder && holder->service_domain) {
-                        NevaObject* dom =
-                            (NevaObject*)(void*)holder->service_domain;
-                        cap_object_inc_ref(dom);
-                        domains[domain_count++] = dom;
+                    if (cap_table_attached_locked(holder, target_table)) {
+                        if (is_event) {
+                            record_revoked_event_pid(revoked_holder_pids,
+                                                     &revoked_count,
+                                                     holder->id);
+                        }
+                        if (holder_entry->domain_accounted
+                            && holder->service_domain) {
+                            NevaObject* dom =
+                                (NevaObject*)(void*)holder->service_domain;
+                            cap_object_inc_ref(dom);
+                            domains[domain_count++] = dom;
+                        }
                     }
                     detached = capref_unlink_locked(obj, holder_entry);
                     cap_clear_entry_locked(target_table, slot);

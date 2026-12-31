@@ -872,9 +872,11 @@ void ipc_buffer_cleanup_thread(NevaThread* thread) {
     ipc_pending_cleanup_thread(thread);
     ipc_window_unmap_internal(thread, 1);
 
-    // When a process leader tears down or execs, sweep any sibling persistent
-    // windows still referencing this AddressSpace before mmu_destroy runs.
-    if (thread->thread_group_leader == NULL && thread->address_space != NULL) {
+    // When a process leader tears down or execs (never on a live multi-threaded
+    // leader recovering from a send-side map error), sweep any dead/exiting
+    // sibling persistent windows still referencing this AddressSpace.
+    if (thread->thread_group_leader == NULL && thread->address_space != NULL
+        && (thread->state >= THREAD_DYING || thread->tg_live_threads <= 1U)) {
         AddressSpace* target_as = thread->address_space;
         for (int i = 0; i < NEVA_MAX_THREADS; i++) {
             IpcWindowSlot* slot = &g_ipc_windows[i];
@@ -887,7 +889,7 @@ void ipc_buffer_cleanup_thread(NevaThread* thread) {
             int is_sib = 0;
             int had_map = 0;
             uint64_t wirq = spinlock_acquire_irqsave(&g_ipc_window_lock.lock);
-            if (slot->owner_as == target_as) {
+            if (slot->owner_as == target_as && slot->owner != thread) {
                 va = slot->vaddr;
                 pa = slot->persistent_pa;
                 tid = slot->owner_tid;
@@ -898,6 +900,7 @@ void ipc_buffer_cleanup_thread(NevaThread* thread) {
                 slot->owner_tid = 0U;
                 slot->vaddr = 0U;
                 slot->persistent_pa = 0U;
+                slot->prev_len = 0U;
                 slot->is_sibling = 0U;
                 __atomic_store_n(&slot->mapped, 0U, __ATOMIC_RELEASE);
             }

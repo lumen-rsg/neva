@@ -41,10 +41,9 @@ static inline ProcessHandleTable* cap_table_from_entries(HandleEntry* entries) {
                                         - offsetof(ProcessHandleTable, entries));
 }
 
-static inline ProcessHandleTable* cap_table_for_owner(NevaThread* owner) {
-    if (!owner) return NULL;
-    HandleEntry* entries = __atomic_load_n(&owner->handles, __ATOMIC_ACQUIRE);
-    return cap_table_from_entries(entries);
+static inline int cap_table_attached_locked(const NevaThread* owner,
+                                            const ProcessHandleTable* table) {
+    return owner != NULL && table != NULL && owner->handles == table->entries;
 }
 
 static inline void cap_table_acquire(ProcessHandleTable* table) {
@@ -219,6 +218,8 @@ void cap_unlock(uint64_t irq_state);
 void cap_lock_release_only(void);
 
 SpinLock* cap_ref_stripe_lock(const NevaObject* obj);
+SpinLock* cap_table_lookup_stripe_lock(const NevaThread* owner);
+ProcessHandleTable* cap_table_pin(NevaThread* owner);
 
 neva_handle_t cap_global_register_locked(NevaObject* obj);
 NevaObject* cap_global_lookup_locked(neva_handle_t handle);
@@ -234,7 +235,8 @@ void capref_move_locked(NevaObject* obj, HandleEntry* src_entry,
 
 uint32_t cap_rpc_method_rights(NevaObjectType type, uint32_t method);
 
-HandleEntry* cap_entry_locked(NevaThread* t, neva_handle_t handle);
+HandleEntry* cap_entry_locked(NevaThread* t, ProcessHandleTable* table,
+                              neva_handle_t handle);
 neva_handle_t cap_process_register_node_locked(NevaThread* t,
                                                ProcessHandleTable* table,
                                                NevaObject* obj,

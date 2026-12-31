@@ -79,7 +79,8 @@ NevaThread* ipc_endpoint_resolve(NevaThread* caller,
         NevaThread* target = scheduler_get_thread(sched_idx);
         if (target) {
             if (target->id == target_pid
-                && target->service_process_generation == target_generation) {
+                && target->service_process_generation == target_generation
+                && target->state < THREAD_DYING) {
                 return target;
             }
             scheduler_thread_release(target);

@@ -12,6 +12,7 @@ static NevaObject* handle_table[CAP_MAX_GLOBAL_HANDLES] = { 0 };
 static neva_handle_t next_free = 1;
 static CapAlignedLock capability_lock = { 0 };
 static CapAlignedLock g_cap_ref_stripes[CAP_REF_LOCK_STRIPES] = { 0 };
+static CapAlignedLock g_cap_table_lookup_stripes[CAP_REF_LOCK_STRIPES] = { 0 };
 
 uint64_t cap_lock(void) {
     return spinlock_acquire_irqsave(&capability_lock.lock);
@@ -29,6 +30,23 @@ void cap_lock_release_only(void) {
 SpinLock* cap_ref_stripe_lock(const NevaObject* obj) {
     uintptr_t h = ((uintptr_t)obj >> 6) ^ ((uintptr_t)obj >> 12);
     return &g_cap_ref_stripes[h & (CAP_REF_LOCK_STRIPES - 1U)].lock;
+}
+
+SpinLock* cap_table_lookup_stripe_lock(const NevaThread* owner) {
+    uintptr_t h = ((uintptr_t)owner >> 6) ^ ((uintptr_t)owner >> 12);
+    return &g_cap_table_lookup_stripes[h & (CAP_REF_LOCK_STRIPES - 1U)].lock;
+}
+
+ProcessHandleTable* cap_table_pin(NevaThread* owner) {
+    if (!owner) return NULL;
+    SpinLock* stripe = cap_table_lookup_stripe_lock(owner);
+    uint64_t irq_state = spinlock_acquire_irqsave(stripe);
+    HandleEntry* entries = __atomic_load_n(&owner->handles, __ATOMIC_ACQUIRE);
+    ProcessHandleTable* table = cap_table_from_entries(entries);
+    if (table) cap_table_acquire(table);
+    spinlock_release(stripe);
+    spinlock_irq_restore(irq_state);
+    return table;
 }
 
 void capref_link_locked(NevaObject* obj, NevaThread* holder, uint32_t slot,

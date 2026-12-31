@@ -81,7 +81,9 @@ static NevaThread* ipc_console_resolve_server(uint32_t server_pid,
     if (sched_index >= 0 && sched_index < NEVA_MAX_THREADS) {
         NevaThread* server = scheduler_get_thread(sched_index);
         if (server) {
-            if (server->id == server_pid) return server;
+            if (server->id == server_pid && server->state < THREAD_DYING) {
+                return server;
+            }
             scheduler_thread_release(server);
         }
     }
