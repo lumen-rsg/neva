@@ -134,10 +134,29 @@ static uint64_t port_rpc(NevaObject* object, const NevaMessage* message) {
         for (NevaRemoteObject* remote = port->remotes; remote; remote = remote->next) {
             if (remote->object_id == message->arg0 && remote->base.type == message->arg1) count++;
         }
-        for (uint32_t i = 0; i < port->inflight_limit; i++) {
-            ServiceCall* call = &port->calls[i];
-            if (call->state != SERVICE_CALL_FREE && call->object_id == message->arg0
-                && call->remote_object_type == message->arg1) count++;
+        if (port->calls && port->inflight_limit > 0U) {
+            if (port->queue_init) {
+                uint32_t occ = service_port_full_mask(port) & ~port->free_mask;
+                while (occ != 0U) {
+                    uint32_t i = (uint32_t)__builtin_ctz(occ);
+                    occ &= occ - 1U;
+                    ServiceCall* call = &port->calls[i];
+                    if (call->state != SERVICE_CALL_FREE
+                        && call->object_id == message->arg0
+                        && call->remote_object_type == message->arg1) {
+                        count++;
+                    }
+                }
+            } else {
+                for (uint32_t i = 0; i < port->inflight_limit; i++) {
+                    ServiceCall* call = &port->calls[i];
+                    if (call->state != SERVICE_CALL_FREE
+                        && call->object_id == message->arg0
+                        && call->remote_object_type == message->arg1) {
+                        count++;
+                    }
+                }
+            }
         }
         spinlock_release(&port->lock);
         spinlock_irq_restore(flags);

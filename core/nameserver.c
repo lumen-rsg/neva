@@ -17,17 +17,22 @@ typedef struct {
     int active;
 } ServiceEntry;
 
+typedef struct {
+    _Alignas(64) SpinLock lock;
+    uint8_t pad[64U - sizeof(SpinLock)];
+} NsAlignedLock;
+
 static ServiceEntry services[MAX_SERVICES];
 static int service_count = 0;
-static SpinLock service_lock = { 0 };
+static NsAlignedLock service_lock = { 0 };
 
 void ns_init(void) {
-    uint64_t irq_state = spinlock_acquire_irqsave(&service_lock);
+    uint64_t irq_state = spinlock_acquire_irqsave(&service_lock.lock);
     for (int i = 0; i < MAX_SERVICES; i++) {
         services[i].active = 0;
     }
     service_count = 0;
-    spinlock_release(&service_lock);
+    spinlock_release(&service_lock.lock);
     spinlock_irq_restore(irq_state);
 }
 
@@ -38,7 +43,7 @@ int ns_register(const char* name, NevaObject* obj, uint32_t rights, uint32_t own
     int len = 0;
     while (name[len] && len < MAX_NAME_LEN) len++;
     if (len == 0 || len >= MAX_NAME_LEN) return -1;
-    uint64_t irq_state = spinlock_acquire_irqsave(&service_lock);
+    uint64_t irq_state = spinlock_acquire_irqsave(&service_lock.lock);
 
     // Check for duplicate
     for (int i = 0; i < MAX_SERVICES; i++) {
@@ -48,7 +53,7 @@ int ns_register(const char* name, NevaObject* obj, uint32_t rights, uint32_t own
                 if (services[i].name[j] != name[j]) { match = 0; break; }
             }
             if (match) {
-                spinlock_release(&service_lock);
+                spinlock_release(&service_lock.lock);
                 spinlock_irq_restore(irq_state);
                 return -1; // Duplicate name
             }
@@ -57,7 +62,7 @@ int ns_register(const char* name, NevaObject* obj, uint32_t rights, uint32_t own
 
     // Find a free slot
     if (service_count >= MAX_SERVICES) {
-        spinlock_release(&service_lock);
+        spinlock_release(&service_lock.lock);
         spinlock_irq_restore(irq_state);
         return -1;
     }
@@ -67,7 +72,7 @@ int ns_register(const char* name, NevaObject* obj, uint32_t rights, uint32_t own
         if (!services[i].active) { slot = i; break; }
     }
     if (slot < 0) {
-        spinlock_release(&service_lock);
+        spinlock_release(&service_lock.lock);
         spinlock_irq_restore(irq_state);
         return -1;
     }
@@ -79,10 +84,10 @@ int ns_register(const char* name, NevaObject* obj, uint32_t rights, uint32_t own
     services[slot].owner_pid = owner_pid;
     services[slot].active = 1;
     // Registry entries own an object reference independently of the
-    // registering process capability.
+    // registering process capability (lock-free atomic refcount).
     object_acquire(obj);
     service_count++;
-    spinlock_release(&service_lock);
+    spinlock_release(&service_lock.lock);
     spinlock_irq_restore(irq_state);
 
     return 0;
@@ -93,7 +98,8 @@ NevaObject* ns_lookup(const char* name, uint32_t* rights_out) {
 
     int len = 0;
     while (name[len] && len < MAX_NAME_LEN) len++;
-    uint64_t irq_state = spinlock_acquire_irqsave(&service_lock);
+    if (len == 0 || len >= MAX_NAME_LEN) return NULL;
+    uint64_t irq_state = spinlock_acquire_irqsave(&service_lock.lock);
 
     for (int i = 0; i < MAX_SERVICES; i++) {
         if (!services[i].active) continue;
@@ -105,12 +111,12 @@ NevaObject* ns_lookup(const char* name, uint32_t* rights_out) {
         if (match) {
             if (rights_out) *rights_out = services[i].rights;
             NevaObject* obj = object_acquire(services[i].obj);
-            spinlock_release(&service_lock);
+            spinlock_release(&service_lock.lock);
             spinlock_irq_restore(irq_state);
             return obj;
         }
     }
-    spinlock_release(&service_lock);
+    spinlock_release(&service_lock.lock);
     spinlock_irq_restore(irq_state);
     return NULL;
 }
@@ -120,7 +126,7 @@ void ns_unregister_owner(uint32_t owner_pid) {
 
     NevaObject* released[MAX_SERVICES] = { 0 };
     int release_count = 0;
-    uint64_t irq_state = spinlock_acquire_irqsave(&service_lock);
+    uint64_t irq_state = spinlock_acquire_irqsave(&service_lock.lock);
     for (int i = 0; i < MAX_SERVICES; i++) {
         if (!services[i].active || services[i].owner_pid != owner_pid) continue;
         released[release_count++] = services[i].obj;
@@ -130,7 +136,7 @@ void ns_unregister_owner(uint32_t owner_pid) {
         services[i].active = 0;
         service_count--;
     }
-    spinlock_release(&service_lock);
+    spinlock_release(&service_lock.lock);
     spinlock_irq_restore(irq_state);
 
     for (int i = 0; i < release_count; i++) object_release(released[i]);

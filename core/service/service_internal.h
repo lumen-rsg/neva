@@ -60,6 +60,8 @@ typedef struct {
     uint8_t durable_transfer_mask;
     uint8_t payload_writable;
     uint32_t caller_pid;
+    uint32_t caller_tgid;
+    int32_t caller_sched_index;
     uint32_t caller_exec_generation;
     AddressSpace* caller_address_space;
     uint16_t caller_euid;
@@ -93,6 +95,7 @@ _Static_assert(NEVA_THREAD_ASYNC_SERVICE_SLOTS
 
 struct NevaServicePort {
     NevaObject base;
+    uint8_t _lock_pad[64U - sizeof(NevaObject)];
     SpinLock lock;
     NevaEvent* activation_event;
     NevaProcessFactory* factory;
@@ -108,6 +111,12 @@ struct NevaServicePort {
     uint16_t queued_calls;
     uint16_t inflight_calls;
     uint32_t payload_bytes;
+    uint32_t free_mask;
+    uint8_t queue_head;
+    uint8_t queue_tail;
+    uint8_t queue_init;
+    uint8_t queue_next[NEVA_SERVICE_INFLIGHT_MAX];
+    uint8_t queue_prev[NEVA_SERVICE_INFLIGHT_MAX];
     ServiceCall* calls;
     NevaRemoteObject* remotes; // Weak list; remote destruction unlinks under port lock.
 };
@@ -364,6 +373,7 @@ void service_release_payload(NevaServicePort* port, uintptr_t paddr,
                              uint32_t length);
 void service_release_call_resources(NevaServicePort* port,
                                     const ServiceCall* call);
+void service_release_call_resources_no_port_lock(const ServiceCall* call);
 void service_release_borrowed_handles(NevaThread* server);
 void service_forget_durable_handles(NevaThread* server);
 void service_abort_received_handles(NevaThread* server);
@@ -383,3 +393,134 @@ void service_port_link_remote_locked(NevaServicePort* port,
 void service_fail_dispatched_call(NevaServicePort* port,
                                   const ServiceCall* delivered,
                                   NevaStatus status);
+
+// O(1) ServicePort slot bitmap, FIFO queue, invocation-ID indexing, and
+// lock-free global payload quota helpers (NV-C04 / PERF-IPC-08).
+#define SERVICE_SLOT_NONE 0xFFU
+
+static inline uint32_t service_port_full_mask(const NevaServicePort* port) {
+    uint32_t limit = port->inflight_limit;
+    if (limit > NEVA_SERVICE_INFLIGHT_MAX) limit = NEVA_SERVICE_INFLIGHT_MAX;
+    return limit == 32U ? UINT32_MAX : ((1U << limit) - 1U);
+}
+
+static inline void service_port_ensure_init_locked(NevaServicePort* port) {
+    if (__builtin_expect(port->queue_init != 0U, 1)) return;
+    port->free_mask = service_port_full_mask(port);
+    port->queue_head = SERVICE_SLOT_NONE;
+    port->queue_tail = SERVICE_SLOT_NONE;
+    for (uint32_t i = 0; i < NEVA_SERVICE_INFLIGHT_MAX; i++) {
+        port->queue_next[i] = SERVICE_SLOT_NONE;
+        port->queue_prev[i] = SERVICE_SLOT_NONE;
+    }
+    port->queue_init = 1U;
+}
+
+static inline uint32_t service_port_alloc_slot_locked(NevaServicePort* port) {
+    service_port_ensure_init_locked(port);
+    uint32_t avail = port->free_mask & service_port_full_mask(port);
+    if (avail == 0U) return SERVICE_QUEUE_INDEX_NONE;
+    uint32_t slot = (uint32_t)__builtin_ctz(avail);
+    port->free_mask &= ~(1U << slot);
+    return slot;
+}
+
+static inline void service_port_enqueue_slot_locked(NevaServicePort* port,
+                                                    uint32_t slot) {
+    port->queue_prev[slot] = port->queue_tail;
+    port->queue_next[slot] = SERVICE_SLOT_NONE;
+    if (port->queue_tail != SERVICE_SLOT_NONE) {
+        port->queue_next[port->queue_tail] = (uint8_t)slot;
+    } else {
+        port->queue_head = (uint8_t)slot;
+    }
+    port->queue_tail = (uint8_t)slot;
+}
+
+static inline void service_port_unlink_queued_locked(NevaServicePort* port,
+                                                     uint32_t slot) {
+    uint8_t prev = port->queue_prev[slot];
+    uint8_t next = port->queue_next[slot];
+    if (prev != SERVICE_SLOT_NONE) {
+        port->queue_next[prev] = next;
+    } else if (port->queue_head == slot) {
+        port->queue_head = next;
+    }
+    if (next != SERVICE_SLOT_NONE) {
+        port->queue_prev[next] = prev;
+    } else if (port->queue_tail == slot) {
+        port->queue_tail = prev;
+    }
+    port->queue_prev[slot] = SERVICE_SLOT_NONE;
+    port->queue_next[slot] = SERVICE_SLOT_NONE;
+}
+
+static inline uint32_t service_port_dequeue_slot_locked(NevaServicePort* port) {
+    service_port_ensure_init_locked(port);
+    uint8_t head = port->queue_head;
+    if (head == SERVICE_SLOT_NONE) return SERVICE_QUEUE_INDEX_NONE;
+    service_port_unlink_queued_locked(port, head);
+    return (uint32_t)head;
+}
+
+static inline void service_port_free_slot_locked(NevaServicePort* port,
+                                                 uint32_t slot) {
+    if (port->calls[slot].state == SERVICE_CALL_QUEUED) {
+        service_port_unlink_queued_locked(port, slot);
+    }
+    port->calls[slot] = (ServiceCall){ 0 };
+    port->free_mask |= (1U << slot);
+}
+
+static inline uint64_t service_make_invocation_id(uint32_t generation,
+                                                  uint64_t* next_inv,
+                                                  uint32_t slot) {
+    uint32_t seq = (uint32_t)(((*next_inv)++) & 0x07FFFFFFULL);
+    if (seq == 0U) seq = (uint32_t)(((*next_inv)++) & 0x07FFFFFFULL);
+    return ((uint64_t)generation << 32)
+        | ((uint64_t)seq << 5)
+        | (uint64_t)(slot & 0x1FU);
+}
+
+static inline uint32_t service_invocation_slot(uint64_t invocation) {
+    return (uint32_t)(invocation & 0x1FU);
+}
+
+static inline int service_global_payload_reserve(uint32_t length) {
+    if (length == 0U) return 0;
+    uint32_t cur = __atomic_load_n(&g_service_payload_bytes, __ATOMIC_RELAXED);
+    for (;;) {
+        if (length > NEVA_SERVICE_GLOBAL_PAYLOAD_MAX - cur) return -1;
+        if (__atomic_compare_exchange_n(&g_service_payload_bytes, &cur,
+                                        cur + length, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED)) {
+            return 0;
+        }
+    }
+}
+
+static inline void service_global_payload_release(uint32_t length) {
+    if (length == 0U) return;
+    uint32_t cur = __atomic_load_n(&g_service_payload_bytes, __ATOMIC_RELAXED);
+    for (;;) {
+        uint32_t next = length <= cur ? cur - length : 0U;
+        if (__atomic_compare_exchange_n(&g_service_payload_bytes, &cur, next,
+                                        0, __ATOMIC_RELEASE,
+                                        __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
+}
+
+static inline NevaThread* service_resolve_thread(uint32_t pid,
+                                                 int32_t sched_index) {
+    if (pid == 0U) return NULL;
+    if (sched_index >= 0 && sched_index < NEVA_MAX_THREADS) {
+        NevaThread* t = scheduler_get_thread(sched_index);
+        if (t) {
+            if (t->id == pid && t->state < THREAD_DYING) return t;
+            scheduler_thread_release(t);
+        }
+    }
+    return scheduler_find_by_pid(pid);
+}

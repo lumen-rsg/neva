@@ -91,12 +91,16 @@ _Static_assert(sizeof(NevaMessage) == 40,
 
 typedef struct NevaObject NevaObject;
 
-// Capability reference: tracks which process holds a handle to which object
+// Capability reference: tracks which process holds a handle to which object.
+// Doubly-linked for O(1) detach. Embedded in HandleEntry in production kernels
+// so capability mutations never allocate or free heap memory inside locks.
 typedef struct CapRef {
+    struct CapRef*     prev;
     struct CapRef*     next;
     struct NevaThread* holder;
+#ifdef NEVA_HOST_TEST
     uint32_t           slot;
-    uint32_t           rights;
+#endif
 } CapRef;
 
 // 2. Update the VTable to include RPC dispatch

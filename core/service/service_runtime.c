@@ -12,13 +12,17 @@ uint64_t g_next_port_id = 1;
 NevaProcessObject* g_bootstrap_init_process;
 void (*g_init_recovery_handler)(void);
 uint8_t g_runtime_ready;
-SpinLock g_port_registry_lock;
-NevaServicePort* g_ports[64];
-uint32_t g_service_payload_bytes;
-SpinLock g_bootstrap_catalog_lock;
-NevaObject* g_bootstrap_catalog;
+
+// Cacheline-isolated hot synchronization globals (NV-H02). Placing each lock
+// and atomic counter on its own 64-byte line with g_ports[64] (512B, exact
+// multiple of 64) trailing prevents adjacent TU .bss symbols from colliding.
+_Alignas(64) SpinLock g_port_registry_lock;
+_Alignas(64) uint32_t g_service_payload_bytes;
+_Alignas(64) SpinLock g_bootstrap_catalog_lock;
+_Alignas(64) NevaObject* g_bootstrap_catalog;
 uint32_t g_bootstrap_catalog_rights;
 uint32_t g_bootstrap_catalog_owner;
+_Alignas(64) NevaServicePort* g_ports[64];
 
 void service_runtime_init(void) {
     if (g_runtime_ready) return;

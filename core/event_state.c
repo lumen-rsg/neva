@@ -24,10 +24,12 @@ NevaStatus event_state_prepare_signal(NevaEvent* event, uint64_t count,
     *wake_count = 0;
     if (event->destroyed) return NEVA_STATUS_PEER_CLOSED;
 
-    uint64_t waiter_count = 0;
-    for (NevaThread* waiter = event->wait_head; waiter;
-         waiter = waiter->wait.queue_next) {
-        waiter_count++;
+    uint64_t waiter_count = event->wait_count;
+    if (__builtin_expect(waiter_count == 0U && event->wait_head != NULL, 0)) {
+        for (NevaThread* waiter = event->wait_head; waiter;
+             waiter = waiter->wait.queue_next) {
+            waiter_count++;
+        }
     }
     uint64_t delivered = count < waiter_count ? count : waiter_count;
     uint64_t remainder = count - delivered;
@@ -47,18 +49,22 @@ void event_state_enqueue(NevaEvent* event, NevaThread* thread) {
     if (event->wait_tail) event->wait_tail->wait.queue_next = thread;
     else event->wait_head = thread;
     event->wait_tail = thread;
+    event->wait_count++;
 }
 
 void event_state_unlink(NevaEvent* event, NevaThread* thread) {
     if (!event || !thread || thread->wait.source != event) return;
     NevaThread* previous = thread->wait.queue_previous;
     NevaThread* next = thread->wait.queue_next;
+    int linked = (previous != NULL) || (next != NULL)
+        || (event->wait_head == thread) || (event->wait_tail == thread);
     if (previous) previous->wait.queue_next = next;
     else if (event->wait_head == thread) event->wait_head = next;
     if (next) next->wait.queue_previous = previous;
     else if (event->wait_tail == thread) event->wait_tail = previous;
     thread->wait.queue_previous = NULL;
     thread->wait.queue_next = NULL;
+    if (linked && event->wait_count > 0U) event->wait_count--;
 }
 
 void event_state_mark_destroyed(NevaEvent* event) {

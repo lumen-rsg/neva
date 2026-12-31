@@ -161,6 +161,20 @@ typedef enum {
 #define NEVA_BOOT_INFO_FLAG_EXTERNAL (1U << 0)
 #define NEVA_BOOT_INFO_FLAGS_MASK NEVA_BOOT_INFO_FLAG_EXTERNAL
 
+// SYS_SERVICE_RECV metadata register x[12] bit packing (append-only v1):
+//   bits [15:0]  caller_egid (uint16_t)
+//   bits [31:16] caller_euid (uint16_t)
+//   bits [63:32] caller_tgid (uint32_t; 0 on legacy kernels -> caller_pid)
+#define NEVA_SERVICE_META_EGID_MASK  0xFFFFU
+#define NEVA_SERVICE_META_EUID_SHIFT 16U
+#define NEVA_SERVICE_META_TGID_SHIFT 32U
+
+static inline uint32_t neva_service_meta_caller_tgid(uint64_t meta,
+                                                     uint32_t caller_pid) {
+    uint32_t tgid = (uint32_t)(meta >> NEVA_SERVICE_META_TGID_SHIFT);
+    return tgid != 0U ? tgid : caller_pid;
+}
+
 typedef struct {
     uint32_t magic;
     uint16_t version;

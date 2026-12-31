@@ -20,6 +20,11 @@ typedef struct {
     uint32_t flags;
     uint32_t generation;
     uint8_t domain_accounted;
+#ifdef NEVA_HOST_TEST
+    CapRef* cap_ref;
+#else
+    CapRef cap_ref;
+#endif
 } HandleEntry;
 
 typedef struct {
@@ -48,12 +53,21 @@ void object_release(NevaObject* obj);
 // For kernel threads (t->handles == NULL), these fall through to the global table.
 int           handle_table_init(struct NevaThread* t);
 neva_handle_t process_handle_register(struct NevaThread* t, NevaObject* obj, uint32_t rights);
+neva_handle_t process_handle_register_with_flags(struct NevaThread* t,
+                                                 NevaObject* obj,
+                                                 uint32_t rights,
+                                                 uint32_t flags);
 // Process acquire functions atomically validate the token/rights and pin the
 // object. The caller must pair every non-NULL result with object_release().
 NevaObject*   process_handle_acquire(struct NevaThread* t,
                                      neva_handle_t handle,
                                      uint32_t required_rights,
                                      uint32_t* rights_out);
+NevaObject*   process_handle_acquire_with_flags(struct NevaThread* t,
+                                                neva_handle_t handle,
+                                                uint32_t required_rights,
+                                                uint32_t* rights_out,
+                                                uint32_t* flags_out);
 NevaObject*   process_handle_acquire_typed(struct NevaThread* t,
                                            neva_handle_t handle,
                                            uint32_t required_rights,
@@ -79,6 +93,10 @@ neva_handle_t process_handle_transfer(struct NevaThread* source,
                                       struct NevaThread* destination,
                                       neva_handle_t source_handle,
                                       uint32_t requested_rights);
+neva_handle_t process_handle_move(struct NevaThread* source,
+                                  struct NevaThread* destination,
+                                  neva_handle_t source_handle,
+                                  uint32_t requested_rights);
 int           process_handle_release(struct NevaThread* t, neva_handle_t handle);
 int           process_handle_clone_all(struct NevaThread* destination,
                                        const struct NevaThread* source);

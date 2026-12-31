@@ -34,10 +34,19 @@ typedef struct {
 } ByteStreamHandleItem;
 
 typedef struct {
-    SpinLock lock;
-    uint32_t graph_state;
+    _Alignas(64) SpinLock lock;
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
+    // Non-IRQ-off per-direction locks serialize concurrent readers with readers
+    // and writers with writers outside stream->lock without lock-stealing spins.
+    // Canonical lock order: {read_lock | write_lock} -> lock.
+    _Alignas(64) SpinLock read_lock;
+    _Alignas(64) SpinLock write_lock;
+#endif
+    _Alignas(64) uint32_t graph_state;
     uint32_t head;
     uint32_t count;
+    uint32_t read_inflight;
+    uint32_t write_inflight;
     uint64_t read_pos;
     uint64_t write_pos;
     uint32_t handle_head;
@@ -192,7 +201,12 @@ static int stream_pin_user_pages(AddressSpace* as, uintptr_t vaddr,
                                  size_t first, size_t size, int write_access,
                                  uintptr_t io_pages[2],
                                  uintptr_t pinned_pages[2]) {
-    if (!as || vm_address_pin(&as->vm) != NEVA_STATUS_OK) return -1;
+    if (!as || vaddr > MMU_USER_VA_TOP
+        || vaddr + size - 1U < vaddr
+        || vaddr + size - 1U > MMU_USER_VA_TOP
+        || vm_address_pin(&as->vm) != NEVA_STATUS_OK) {
+        return -1;
+    }
     uint64_t irq_state = vm_address_lock(&as->vm);
     const VmArea* area0 = vm_area_find(&as->vm.areas, vaddr);
     const VmArea* area1 = first < size
@@ -262,6 +276,79 @@ static void stream_unpin_user_pages(const uintptr_t pinned_pages[2]) {
 }
 #endif
 
+static uint32_t stream_clamp_read_size_locked(const ByteStream* stream,
+                                              uint32_t size) {
+    if (size > stream->count) size = stream->count;
+    if (stream->handle_count > 0) {
+        uint64_t front_pos = stream->handles[stream->handle_head].attach_pos;
+        if (front_pos > stream->read_pos) {
+            uint64_t until_front = front_pos - stream->read_pos;
+            if ((uint64_t)size > until_front) size = (uint32_t)until_front;
+        } else {
+            for (uint32_t i = 1; i < stream->handle_count; i++) {
+                uint32_t idx = (stream->handle_head + i) % NEVA_BYTE_STREAM_HANDLE_CAP;
+                uint64_t next_pos = stream->handles[idx].attach_pos;
+                if (next_pos > stream->read_pos) {
+                    uint64_t until_next = next_pos - stream->read_pos;
+                    if ((uint64_t)size > until_next) size = (uint32_t)until_next;
+                    break;
+                }
+            }
+        }
+    }
+    return size;
+}
+
+static int64_t stream_copy_ring_read(const ByteStream* stream,
+                                     uint32_t start_ring, uint32_t size,
+                                     size_t first,
+                                     const uintptr_t io_pages[2]) {
+    size_t done = 0;
+    while (done < size) {
+        uint32_t ring_pos = (start_ring + (uint32_t)done)
+            % NEVA_BYTE_STREAM_CAPACITY;
+        size_t contig = NEVA_BYTE_STREAM_CAPACITY - ring_pos;
+        size_t page_rem = done < first ? (first - done) : (size - done);
+        size_t chunk = size - done;
+        if (contig < chunk) chunk = contig;
+        if (page_rem < chunk) chunk = page_rem;
+        uintptr_t destination = done < first
+            ? io_pages[0] + done
+            : io_pages[1] + (done - first);
+        if (fault_access_copy((void*)destination,
+                              &stream->bytes[ring_pos], chunk) < 0) {
+            return NEVA_STATUS_FAULT;
+        }
+        done += chunk;
+    }
+    return (int64_t)size;
+}
+
+static int64_t stream_copy_ring_write(ByteStream* stream,
+                                      uint32_t start_ring, uint32_t size,
+                                      size_t first,
+                                      const uintptr_t io_pages[2]) {
+    size_t done = 0;
+    while (done < size) {
+        uint32_t ring_pos = (start_ring + (uint32_t)done)
+            % NEVA_BYTE_STREAM_CAPACITY;
+        size_t contig = NEVA_BYTE_STREAM_CAPACITY - ring_pos;
+        size_t page_rem = done < first ? (first - done) : (size - done);
+        size_t chunk = size - done;
+        if (contig < chunk) chunk = contig;
+        if (page_rem < chunk) chunk = page_rem;
+        uintptr_t source = done < first
+            ? io_pages[0] + done
+            : io_pages[1] + (done - first);
+        if (fault_access_copy(&stream->bytes[ring_pos],
+                              (const void*)source, chunk) < 0) {
+            return NEVA_STATUS_FAULT;
+        }
+        done += chunk;
+    }
+    return (int64_t)size;
+}
+
 static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
     ByteStream* stream = ((ByteStreamEndpoint*)object)->stream;
     int reader = object->type == NEVA_OBJECT_BYTE_STREAM_READER;
@@ -281,15 +368,32 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
         }
         uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
-        if (!stream->change) {
-            stream->change = event_create(0, 1);
-            if (stream->change) object_acquire(&stream->change->base);
-        }
         NevaEvent* event = stream->change;
         if (event) object_acquire(&event->base);
         stream_unlock(stream, flags);
-        if (!event) return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
-        neva_handle_t handle = process_handle_register(msg->caller, &event->base, HANDLE_RIGHT_READ);
+
+        if (!event) {
+            // Allocate change event outside the IRQ-off stream spinlock.
+            NevaEvent* fresh = event_create(0, 1);
+            if (!fresh) return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+            object_acquire(&fresh->base); // Local ownership until installed/dropped.
+
+            flags = spinlock_acquire_irqsave(&stream->lock);
+            if (!stream->change) {
+                stream->change = fresh;
+                object_acquire(&fresh->base); // Stream ownership.
+                event = fresh;
+                fresh = NULL;
+            } else {
+                event = stream->change;
+                object_acquire(&event->base);
+            }
+            stream_unlock(stream, flags);
+            if (fresh) object_release(&fresh->base);
+        }
+
+        neva_handle_t handle = process_handle_register(
+            msg->caller, &event->base, HANDLE_RIGHT_READ);
         object_release(&event->base);
         return handle ? handle : (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
     }
@@ -300,16 +404,19 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
         uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
         uint32_t bits = 0;
         if (reader) {
-            if (stream->count > 0) bits |= NEVA_BYTE_STREAM_READABLE;
+            uint32_t avail = stream->count > stream->read_inflight
+                ? stream->count - stream->read_inflight : 0U;
+            if (avail > 0) bits |= NEVA_BYTE_STREAM_READABLE;
             if (stream_handle_ready_locked(stream)) bits |= NEVA_BYTE_STREAM_HANDLE_READY;
-            if (stream->count > 0 && stream->handle_count > 0
+            if (avail > 0 && stream->handle_count > 0
                 && stream->handles[stream->handle_head].attach_pos == stream->read_pos) {
                 bits |= NEVA_BYTE_STREAM_AT_HANDLE_BOUNDARY;
             }
             if (!stream->writer_alive) bits |= NEVA_BYTE_STREAM_PEER_CLOSED;
         } else {
             if (!stream->reader_alive) bits |= NEVA_BYTE_STREAM_PEER_CLOSED;
-            else if (NEVA_BYTE_STREAM_CAPACITY - stream->count >= NEVA_BYTE_STREAM_IO_MAX) {
+            else if (NEVA_BYTE_STREAM_CAPACITY - stream->count - stream->write_inflight
+                     >= NEVA_BYTE_STREAM_IO_MAX) {
                 bits |= NEVA_BYTE_STREAM_WRITABLE;
             }
         }
@@ -322,7 +429,8 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
         }
         uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
-        uint32_t count = stream->count;
+        uint32_t count = stream->count > stream->read_inflight
+            ? stream->count - stream->read_inflight : 0U;
         stream_unlock(stream, flags);
         return (uint64_t)count;
     }
@@ -350,9 +458,12 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
         }
 
         NevaByteStreamPeerCredV1 writer_cred = capture_thread_cred(msg->caller);
-        uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
         NevaStatus status;
         NevaEvent* event = NULL;
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
+        spinlock_acquire(&stream->write_lock);
+#endif
+        uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
         if (!stream->reader_alive) {
             status = NEVA_STATUS_PEER_CLOSED;
         } else if (!staged && stream->staged_count != 0) {
@@ -386,6 +497,9 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
             event = stream_changed_locked(stream);
         }
         stream_unlock(stream, flags);
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
+        spinlock_release(&stream->write_lock);
+#endif
         if (status != NEVA_STATUS_OK) {
             if (edge_reserved) stream_graph_release_edge(stream, target);
             object_release(target);
@@ -401,6 +515,9 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
         }
         NevaObject* discarded[NEVA_BYTE_STREAM_HANDLE_CAP];
         uint32_t discarded_count = 0;
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
+        spinlock_acquire(&stream->write_lock);
+#endif
         uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
         while (stream->staged_count > 0) {
             stream->staged_count--;
@@ -409,6 +526,9 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
             discarded[discarded_count++] = stream->handles[idx].object;
         }
         stream_unlock(stream, flags);
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
+        spinlock_release(&stream->write_lock);
+#endif
         for (uint32_t i = 0; i < discarded_count; i++) {
             stream_graph_release_edge(stream, discarded[i]);
             object_release(discarded[i]);
@@ -426,20 +546,31 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
             return (uint64_t)(int64_t)NEVA_STATUS_FAULT;
         }
         NevaByteStreamPeerCredV1 reader_cred = capture_thread_cred(msg->caller);
+        ByteStreamHandleItem item = { 0 };
+        NevaEvent* event = NULL;
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
+        spinlock_acquire(&stream->read_lock);
+#endif
         uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
         if (!stream_handle_ready_locked(stream)) {
             int64_t empty_status = (stream->writer_alive || stream->count > 0)
                 ? NEVA_STATUS_WOULD_BLOCK : 0;
             stream_unlock(stream, flags);
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
+            spinlock_release(&stream->read_lock);
+#endif
             return (uint64_t)empty_status;
         }
-        ByteStreamHandleItem item = stream->handles[stream->handle_head];
+        item = stream->handles[stream->handle_head];
         stream->handle_head =
             (stream->handle_head + 1U) % NEVA_BYTE_STREAM_HANDLE_CAP;
         stream->handle_count--;
         stream->reader_cred = reader_cred;
-        NevaEvent* event = stream_changed_locked(stream);
+        event = stream_changed_locked(stream);
         stream_unlock(stream, flags);
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
+        spinlock_release(&stream->read_lock);
+#endif
         stream_graph_release_edge(stream, item.object);
         stream_notify(event);
 
@@ -467,8 +598,29 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
     uintptr_t pinned_pages[2] = { 0 };
     size_t first = MMU_PAGE_SIZE - (msg->arg0 & (MMU_PAGE_SIZE - 1));
     if (first > size) first = size;
-    // Resolve demand paging and COW BEFORE the stream lock, then pin the
-    // physical frames under as->vm.lock so concurrent munmap cannot free them.
+
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
+    // Fast path (NV-C06): pin already-mapped writable/readable user pages in a
+    // single VM lock before falling back to rpc_range_accessible (demand paging/COW).
+    if (msg->caller) {
+        int write_access = reader ? 1 : 0;
+        if (stream_pin_user_pages(msg->caller->address_space, msg->arg0, first,
+                                  size, write_access, io_pages, pinned_pages) < 0) {
+            if (!rpc_range_accessible(msg, msg->arg0, size, write_access)
+                || stream_pin_user_pages(msg->caller->address_space, msg->arg0,
+                                         first, size, write_access, io_pages,
+                                         pinned_pages) < 0) {
+                return (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+            }
+        }
+    } else {
+        if (!rpc_range_accessible(msg, msg->arg0, size, reader ? 1 : 0)) {
+            return (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+        }
+        io_pages[0] = msg->arg0;
+        io_pages[1] = msg->arg0 + first;
+    }
+#else
     if (!rpc_range_accessible(msg, msg->arg0, size, reader ? 1 : 0)) {
         return (uint64_t)(int64_t)NEVA_STATUS_FAULT;
     }
@@ -482,56 +634,98 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
         io_pages[0] = msg->arg0;
         io_pages[1] = msg->arg0 + first;
     }
+#endif
 
     NevaByteStreamPeerCredV1 caller_cred = msg->caller
         ? capture_thread_cred(msg->caller) : (NevaByteStreamPeerCredV1){ 0 };
-    uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
-    int64_t result;
+    int64_t result = 0;
     NevaEvent* event = NULL;
+
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
+    // Two-phase lock-dropped ring transfer (NV-C06): per-direction non-IRQ-off
+    // spinlocks serialize same-direction access while allowing concurrent
+    // reader + writer to copy disjoint ring ranges in parallel outside
+    // IRQ-off stream->lock.
+    if (reader) {
+        uint32_t start_ring = 0;
+        uint32_t reserved = 0;
+        spinlock_acquire(&stream->read_lock);
+        uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
+        if (msg->caller) stream->reader_cred = caller_cred;
+        if (!stream->count) {
+            result = stream->writer_alive ? NEVA_STATUS_WOULD_BLOCK : 0;
+        } else {
+            reserved = stream_clamp_read_size_locked(stream, size);
+            start_ring = stream->head;
+            stream->read_inflight = reserved;
+        }
+        stream_unlock(stream, flags);
+        if (reserved > 0U) {
+            result = stream_copy_ring_read(
+                stream, start_ring, reserved, first, io_pages);
+            flags = spinlock_acquire_irqsave(&stream->lock);
+            if (result > 0) {
+                stream->head =
+                    (stream->head + reserved) % NEVA_BYTE_STREAM_CAPACITY;
+                stream->count -= reserved;
+                stream->read_pos += reserved;
+                event = stream_changed_locked(stream);
+            }
+            stream->read_inflight = 0U;
+            stream_unlock(stream, flags);
+        }
+        spinlock_release(&stream->read_lock);
+    } else {
+        uint32_t start_ring = 0;
+        uint32_t reserved = 0;
+        spinlock_acquire(&stream->write_lock);
+        uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
+        if (!stream->reader_alive) {
+            result = NEVA_STATUS_PEER_CLOSED;
+        } else if (NEVA_BYTE_STREAM_CAPACITY - stream->count < size) {
+            // Every request up to IO_MAX is indivisible, including a full buffer.
+            result = NEVA_STATUS_WOULD_BLOCK;
+        } else {
+            if (msg->caller) stream->writer_cred = caller_cred;
+            start_ring = (stream->head + stream->count)
+                % NEVA_BYTE_STREAM_CAPACITY;
+            reserved = size;
+            stream->write_inflight = reserved;
+        }
+        stream_unlock(stream, flags);
+        if (reserved > 0U) {
+            result = stream_copy_ring_write(
+                stream, start_ring, reserved, first, io_pages);
+            flags = spinlock_acquire_irqsave(&stream->lock);
+            if (result > 0) {
+                if (stream->staged_count > 0) {
+                    for (uint32_t i = 0; i < stream->staged_count; i++) {
+                        uint32_t idx = (stream->handle_head + stream->handle_count + i)
+                            % NEVA_BYTE_STREAM_HANDLE_CAP;
+                        stream->handles[idx].attach_pos = stream->write_pos;
+                    }
+                    stream->handle_count += stream->staged_count;
+                    stream->staged_count = 0;
+                }
+                stream->count += reserved;
+                stream->write_pos += reserved;
+                event = stream_changed_locked(stream);
+            }
+            stream->write_inflight = 0U;
+            stream_unlock(stream, flags);
+        }
+        spinlock_release(&stream->write_lock);
+    }
+#else
+    uint64_t flags = spinlock_acquire_irqsave(&stream->lock);
     if (reader) {
         if (msg->caller) stream->reader_cred = caller_cred;
         if (!stream->count) {
             result = stream->writer_alive ? NEVA_STATUS_WOULD_BLOCK : 0;
         } else {
-            if (size > stream->count) size = stream->count;
-            if (stream->handle_count > 0) {
-                uint64_t front_pos = stream->handles[stream->handle_head].attach_pos;
-                if (front_pos > stream->read_pos) {
-                    uint64_t until_front = front_pos - stream->read_pos;
-                    if ((uint64_t)size > until_front) size = (uint32_t)until_front;
-                } else {
-                    for (uint32_t i = 1; i < stream->handle_count; i++) {
-                        uint32_t idx = (stream->handle_head + i) % NEVA_BYTE_STREAM_HANDLE_CAP;
-                        uint64_t next_pos = stream->handles[idx].attach_pos;
-                        if (next_pos > stream->read_pos) {
-                            uint64_t until_next = next_pos - stream->read_pos;
-                            if ((uint64_t)size > until_next) size = (uint32_t)until_next;
-                            break;
-                        }
-                    }
-                }
-            }
-            result = size;
-            size_t done = 0;
-            while (done < size) {
-                uint32_t ring_pos = (stream->head + (uint32_t)done)
-                    % NEVA_BYTE_STREAM_CAPACITY;
-                size_t contig = NEVA_BYTE_STREAM_CAPACITY - ring_pos;
-                size_t page_rem = done < first
-                    ? (first - done) : (size - done);
-                size_t chunk = size - done;
-                if (contig < chunk) chunk = contig;
-                if (page_rem < chunk) chunk = page_rem;
-                uintptr_t destination = done < first
-                    ? io_pages[0] + done
-                    : io_pages[1] + (done - first);
-                if (fault_access_copy((void*)destination,
-                                      &stream->bytes[ring_pos], chunk) < 0) {
-                    result = NEVA_STATUS_FAULT;
-                    break;
-                }
-                done += chunk;
-            }
+            size = stream_clamp_read_size_locked(stream, size);
+            result = stream_copy_ring_read(
+                stream, stream->head, size, first, io_pages);
             if (result > 0) {
                 stream->head = (stream->head + size) % NEVA_BYTE_STREAM_CAPACITY;
                 stream->count -= size;
@@ -548,27 +742,7 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
         if (msg->caller) stream->writer_cred = caller_cred;
         uint32_t tail = (stream->head + stream->count)
             % NEVA_BYTE_STREAM_CAPACITY;
-        result = size;
-        size_t done = 0;
-        while (done < size) {
-            uint32_t ring_pos = (tail + (uint32_t)done)
-                % NEVA_BYTE_STREAM_CAPACITY;
-            size_t contig = NEVA_BYTE_STREAM_CAPACITY - ring_pos;
-            size_t page_rem = done < first
-                ? (first - done) : (size - done);
-            size_t chunk = size - done;
-            if (contig < chunk) chunk = contig;
-            if (page_rem < chunk) chunk = page_rem;
-            uintptr_t source = done < first
-                ? io_pages[0] + done
-                : io_pages[1] + (done - first);
-            if (fault_access_copy(&stream->bytes[ring_pos],
-                                  (const void*)source, chunk) < 0) {
-                result = NEVA_STATUS_FAULT;
-                break;
-            }
-            done += chunk;
-        }
+        result = stream_copy_ring_write(stream, tail, size, first, io_pages);
         if (result > 0) {
             if (stream->staged_count > 0) {
                 for (uint32_t i = 0; i < stream->staged_count; i++) {
@@ -585,6 +759,8 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
         }
     }
     stream_unlock(stream, flags);
+#endif
+
     stream_unpin_user_pages(pinned_pages);
     stream_notify(event);
     return (uint64_t)result;
