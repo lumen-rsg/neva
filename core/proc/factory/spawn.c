@@ -132,17 +132,19 @@ NevaStatus proc_factory_authorize_user(NevaProcessFactory* factory,
     if (!factory || !caller) return NEVA_STATUS_INVALID_ARGUMENT;
     if (!factory->user_scoped) return NEVA_STATUS_OK;
     NevaThread* owner = thread_process_leader(caller);
-    if (!owner || owner->euid == 0) return NEVA_STATUS_ACCESS_DENIED;
+    if (!owner) return NEVA_STATUS_ACCESS_DENIED;
+    uint16_t owner_euid = thread_cred_snapshot(owner).euid;
+    if (owner_euid == 0U) return NEVA_STATUS_ACCESS_DENIED;
 
     uint64_t flags = spinlock_acquire_irqsave(&factory->lock);
     NevaStatus status = NEVA_STATUS_OK;
     if (!factory->owner_bound && claim) {
         factory->owner_pid = owner->id;
-        factory->owner_uid = owner->euid;
+        factory->owner_uid = owner_euid;
         factory->owner_bound = 1;
     } else if (factory->owner_bound
                && (factory->owner_pid != owner->id
-                   || factory->owner_uid != owner->euid)) {
+                   || factory->owner_uid != owner_euid)) {
         status = NEVA_STATUS_ACCESS_DENIED;
     }
     spinlock_release(&factory->lock);

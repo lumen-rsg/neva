@@ -41,19 +41,19 @@ static inline uint64_t dispatch_el0_syscall(TrapFrame* frame, CpuLocal* cpu) {
         return (uint64_t)frame;
     }
     if (syscall_nr == SYS_GETUID) {
-        frame->x[0] = current ? (uint64_t)current->uid : 0;
+        frame->x[0] = (uint64_t)thread_cred_snapshot(current).uid;
         return (uint64_t)frame;
     }
     if (syscall_nr == SYS_GETGID) {
-        frame->x[0] = current ? (uint64_t)current->gid : 0;
+        frame->x[0] = (uint64_t)thread_cred_snapshot(current).gid;
         return (uint64_t)frame;
     }
     if (syscall_nr == SYS_GETEUID) {
-        frame->x[0] = current ? (uint64_t)current->euid : 0;
+        frame->x[0] = (uint64_t)thread_cred_snapshot(current).euid;
         return (uint64_t)frame;
     }
     if (syscall_nr == SYS_GETEGID) {
-        frame->x[0] = current ? (uint64_t)current->egid : 0;
+        frame->x[0] = (uint64_t)thread_cred_snapshot(current).egid;
         return (uint64_t)frame;
     }
 

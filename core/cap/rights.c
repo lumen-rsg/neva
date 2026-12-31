@@ -148,13 +148,10 @@ uint32_t cap_rpc_method_rights(NevaObjectType type, uint32_t method) {
     case NEVA_OBJECT_INPUT:
         return HANDLE_RIGHT_READ;
     case NEVA_OBJECT_SYSTEM:
-        if (method == SYSTEM_RPC_POWEROFF || method == SYSTEM_RPC_REBOOT) {
-            return HANDLE_RIGHT_ADMIN;
-        }
-        if (method == SYSTEM_RPC_SET_COMM) {
-            return HANDLE_RIGHT_WRITE;
-        }
-        return HANDLE_RIGHT_READ;
+        // SYSTEM_RPC_SET_COMM only names msg->caller->comm; bootstrap.system
+        // is distributed with READ|RPC[|ADMIN|TRANSFER] and never WRITE.
+        return (method == SYSTEM_RPC_POWEROFF || method == SYSTEM_RPC_REBOOT)
+            ? HANDLE_RIGHT_ADMIN : HANDLE_RIGHT_READ;
     case NEVA_OBJECT_FRAMEBUFFER:
         return method == FB_RPC_FLUSH ? HANDLE_RIGHT_WRITE : HANDLE_RIGHT_READ;
     case NEVA_OBJECT_PROCESS_FACTORY:

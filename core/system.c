@@ -84,12 +84,13 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
                 continue;
             }
 
+            NevaCredSnapshot cred = thread_cred_snapshot(t);
             ProcInfoEntry* entry = &entries[batch_count];
             entry->pid = t->id;
             entry->state = (uint32_t)t->state;
             entry->parent_pid = t->parent_pid;
-            entry->uid = (uint32_t)t->euid;
-            entry->gid = (uint32_t)t->egid;
+            entry->uid = (uint32_t)cred.euid;
+            entry->gid = (uint32_t)cred.egid;
             entry->_pad = 0;
             batch_count++;
             total_count++;
@@ -236,12 +237,13 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
                 scheduler_thread_release(t);
                 continue;
             }
+            NevaCredSnapshot cred = thread_cred_snapshot(t);
             NevaProcInfoExV1* e = &entries[batch_count];
             e->pid = t->id;
             e->tgid = t->tgid;
             e->parent_pid = t->parent_pid;
-            e->uid = (uint32_t)t->euid;
-            e->gid = (uint32_t)t->egid;
+            e->uid = (uint32_t)cred.euid;
+            e->gid = (uint32_t)cred.egid;
             e->state = (uint32_t)t->state;
             if (t->address_space) {
                 uint64_t res = __atomic_load_n(
@@ -302,6 +304,7 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
             if (release_target) scheduler_thread_release(target);
             return (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED;
         }
+        NevaCredSnapshot cred = thread_cred_snapshot(target);
         NevaProcInfoSingleV1 info = {
             .magic = NEVA_PROC_INFO_SINGLE_MAGIC,
             .version = NEVA_PROC_INFO_SINGLE_VERSION,
@@ -310,10 +313,10 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
             .tgid = target->tgid,
             .parent_pid = target->parent_pid,
             .state = (uint32_t)target->state,
-            .uid = (uint32_t)target->uid,
-            .gid = (uint32_t)target->gid,
-            .euid = (uint32_t)target->euid,
-            .egid = (uint32_t)target->egid,
+            .uid = (uint32_t)cred.uid,
+            .gid = (uint32_t)cred.gid,
+            .euid = (uint32_t)cred.euid,
+            .egid = (uint32_t)cred.egid,
             .start_time_ns = target->start_time_ns,
         };
         if (release_target) scheduler_thread_release(target);

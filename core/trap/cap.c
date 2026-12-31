@@ -91,6 +91,17 @@ void trap_sys_revoke(TrapFrame* frame) {
     NevaThread* current = scheduler_current_thread();
     neva_handle_t handle = (neva_handle_t)frame->x[0];
     uint32_t target_pid = (uint32_t)frame->x[1];
+
+    // Validate caller's handle and TRANSFER right before looking up target_pid
+    // so an invalid handle (e.g. 0) cannot act as a cross-UID PID oracle.
+    NevaObject* caller_obj = process_handle_acquire(
+        current, handle, HANDLE_RIGHT_TRANSFER, NULL);
+    if (!caller_obj) {
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
+    object_release(caller_obj);
+
     if (target_pid != 0U) {
         NevaThread* target = scheduler_find_by_pid(target_pid);
         if (target) {

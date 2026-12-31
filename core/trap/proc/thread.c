@@ -92,6 +92,10 @@ void trap_sys_thread_create(TrapFrame* frame) {
     kmalloc_track(sibling, sibling);
     kmalloc_track(kstack, sibling);
 
+    // Pre-reap any pending zombie outside leader->cred_lock so cred_lock
+    // never wraps release_thread_resources() with IRQs disabled.
+    scheduler_reap_if_near_limit();
+
     // Serialize credential snapshot + thread-group publication against
     // concurrent set*id/setgroups/credential_apply so a newly published
     // sibling can never retain stale pre-drop credentials.
@@ -108,7 +112,7 @@ void trap_sys_thread_create(TrapFrame* frame) {
         sibling->capability_sandboxed = leader->capability_sandboxed;
         tid = scheduler_alloc_pid();
         sibling->id = tid;
-        if (scheduler_add_group_thread(leader, sibling) < 0) {
+        if (scheduler_add_group_thread_no_reap(leader, sibling) < 0) {
             add_status = NEVA_STATUS_LIMIT_REACHED;
         }
     }

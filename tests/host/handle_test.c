@@ -625,12 +625,12 @@ int main(void) {
         cap_rpc_method_rights(NEVA_OBJECT_SYSTEM, SYSTEM_RPC_UPTIME)
             == HANDLE_RIGHT_READ
         && cap_rpc_method_rights(NEVA_OBJECT_SYSTEM, SYSTEM_RPC_SET_COMM)
-            == HANDLE_RIGHT_WRITE
+            == HANDLE_RIGHT_READ
         && cap_rpc_method_rights(NEVA_OBJECT_SYSTEM, SYSTEM_RPC_POWEROFF)
             == HANDLE_RIGHT_ADMIN
         && cap_rpc_method_rights(NEVA_OBJECT_SYSTEM, SYSTEM_RPC_REBOOT)
             == HANDLE_RIGHT_ADMIN,
-        "system RPCs enforce READ/WRITE/ADMIN rights by method");
+        "system poweroff/reboot RPCs require ADMIN while queries and SET_COMM require READ");
 
     {
         NevaThread scaled = { .id = 30 };

@@ -399,6 +399,8 @@ void service_process_sync_credentials_locked(NevaThread* owner);
 // Publishes a constructed thread, or returns -1 without taking ownership.
 int scheduler_add_thread(NevaThread* thread);
 int scheduler_add_thread_mode(NevaThread* thread, int start_suspended);
+void scheduler_reap_if_near_limit(void);
+int scheduler_add_group_thread_no_reap(NevaThread* leader, NevaThread* sibling);
 int scheduler_add_group_thread(NevaThread* leader, NevaThread* sibling);
 // Reserve publication capacity before an all-or-nothing spawn commit. A
 // successful reservation must be consumed or cancelled exactly once.

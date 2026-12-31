@@ -119,15 +119,16 @@ static void stream_graph_release_edge(ByteStream* container, NevaObject* object)
 
 static NevaByteStreamPeerCredV1 capture_thread_cred(NevaThread* caller) {
     NevaThread* owner = thread_process_leader(caller);
+    NevaCredSnapshot cred = thread_cred_snapshot(owner);
     return (NevaByteStreamPeerCredV1){
         .magic = NEVA_BYTE_STREAM_PEER_CRED_MAGIC,
         .version = NEVA_BYTE_STREAM_PEER_CRED_VERSION,
         .size = sizeof(NevaByteStreamPeerCredV1),
         .pid = owner ? (owner->tgid ? owner->tgid : owner->id) : 0,
-        .uid = owner ? owner->uid : 0,
-        .gid = owner ? owner->gid : 0,
-        .euid = owner ? owner->euid : 0,
-        .egid = owner ? owner->egid : 0,
+        .uid = cred.uid,
+        .gid = cred.gid,
+        .euid = cred.euid,
+        .egid = cred.egid,
         .reserved = 0,
     };
 }

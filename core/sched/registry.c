@@ -751,12 +751,15 @@ int scheduler_add_thread_mode(NevaThread* thread, int start_suspended) {
     return result;
 }
 
-int scheduler_add_group_thread(NevaThread* leader, NevaThread* sibling) {
-    if (!leader || !sibling) return -1;
+void scheduler_reap_if_near_limit(void) {
     if (g_scheduler_active
         && sched_live_thread_count() >= (SCHED_MAX_THREADS - 8U)) {
         sched_reap_one_sync(NULL);
     }
+}
+
+int scheduler_add_group_thread_no_reap(NevaThread* leader, NevaThread* sibling) {
+    if (!leader || !sibling) return -1;
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     int result = -1;
     if (!leader->tg_exiting
@@ -775,6 +778,12 @@ int scheduler_add_group_thread(NevaThread* leader, NevaThread* sibling) {
         sched_wake_idle_cpu_if_needed(wake_cpu);
     }
     return result;
+}
+
+int scheduler_add_group_thread(NevaThread* leader, NevaThread* sibling) {
+    if (!leader || !sibling) return -1;
+    scheduler_reap_if_near_limit();
+    return scheduler_add_group_thread_no_reap(leader, sibling);
 }
 
 int scheduler_reserve_thread(void) {

@@ -179,7 +179,7 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
     uint32_t area_attributes = (!backing && (map_flags & VM_MAP_PRIVATE) != 0
                                 && prot == VM_PROT_NONE)
         ? VM_AREA_UNCOMMITTED : 0;
-    if (current->euid != 0) {
+    if (thread_cred_snapshot(current).euid != 0U) {
         if (as->vm.areas.area_count >= VM_UNPRIVILEGED_MAX_AREAS
             || vm_area_pool_available() <= VM_AREA_POOL_PRIVILEGED_RESERVE) {
             status = NEVA_STATUS_QUOTA_EXCEEDED;
@@ -425,7 +425,7 @@ NevaStatus sys_vm_mprotect(NevaThread* current, uintptr_t address,
             }
         }
     }
-    if (current->euid != 0 && retain_count > 0) {
+    if (thread_cred_snapshot(current).euid != 0U && retain_count > 0) {
         if (as->vm.retained_count + retain_count > VM_UNPRIVILEGED_MAX_RETAINED
             || vm_retained_pool_available()
                    <= retain_count + VM_RETAINED_POOL_PRIVILEGED_RESERVE) {

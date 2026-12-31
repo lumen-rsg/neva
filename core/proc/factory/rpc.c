@@ -122,7 +122,7 @@ static uint64_t factory_rpc(NevaObject* object, const NevaMessage* message) {
             && (create.flags != 0
                 || create.interface_id
                        != NEVA_USER_CATALOG_INTERFACE_BASE
-                              + message->caller->euid)) {
+                              + thread_cred_snapshot(message->caller).euid)) {
             return (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED;
         }
         NevaEvent* activation = NULL;
