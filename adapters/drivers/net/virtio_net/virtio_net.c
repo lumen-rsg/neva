@@ -3,6 +3,13 @@
 #include "device_abi.h"
 #include "net_port/net_port.h"
 
+#ifndef NEVA_DMA_FLAG_COHERENT
+#define NEVA_DMA_FLAG_COHERENT (1U << 4)
+#endif
+#ifndef NEVA_HW_ID_VIRTIO_NET_PCI
+#define NEVA_HW_ID_VIRTIO_NET_PCI NEVA_HARDWARE_ID(NEVA_BUS_PCI, 0x1041U)
+#endif
+
 #define VIRTIO_MAGIC 0x74726976U
 #define VIRTIO_DEVICE_NETWORK 1U
 #define VIRTIO_STATUS_ACKNOWLEDGE 1U
@@ -13,6 +20,11 @@
 #define VIRTIO_F_VERSION_1 (1ULL << 32)
 #define VIRTIO_NET_F_MAC (1ULL << 5)
 #define VIRTIO_NET_F_STATUS (1ULL << 16)
+
+#define VIRTIO_PCI_CAP_COMMON_CFG 1U
+#define VIRTIO_PCI_CAP_NOTIFY_CFG 2U
+#define VIRTIO_PCI_CAP_ISR_CFG    3U
+#define VIRTIO_PCI_CAP_DEVICE_CFG 4U
 
 #define VIRTIO_MMIO_MAGIC_VALUE 0x000U
 #define VIRTIO_MMIO_VERSION 0x004U
@@ -42,6 +54,7 @@
 
 #define VRING_DESC_F_NEXT 1U
 #define VRING_DESC_F_WRITE 2U
+#define VRING_AVAIL_F_NO_INTERRUPT 1U
 #define VNET_QUEUE_SIZE 64U
 #define VNET_TX_SLOTS 16U
 #define VNET_TX_SLOT_BYTES 1600U
@@ -54,9 +67,33 @@
 #define VNET_TX_DATA_OFFSET 16384U
 #define VNET_RX_DATA_OFFSET (VNET_TX_DATA_OFFSET + VNET_TX_SLOTS * VNET_TX_SLOT_BYTES)
 #define VNET_RX_SLOT_BYTES 1536U
-#define VNET_DMA_BYTES 143360U
+// Rounded up to a power-of-two page count (64 pages = 256 KiB) to match the
+// kernel buddy DMA allocator so allocated_bytes fits within create.maximum_bytes.
+#define VNET_DMA_BYTES 262144U
 #define VNET_HEADER_LEGACY_BYTES 10U
 #define VNET_HEADER_MODERN_BYTES 12U
+
+typedef struct {
+    uint32_t device_feature_select;
+    uint32_t device_feature;
+    uint32_t driver_feature_select;
+    uint32_t driver_feature;
+    uint16_t msix_config;
+    uint16_t num_queues;
+    uint8_t  device_status;
+    uint8_t  config_generation;
+    uint16_t queue_select;
+    uint16_t queue_size;
+    uint16_t queue_msix_vector;
+    uint16_t queue_enable;
+    uint16_t queue_notify_off;
+    uint32_t queue_desc_lo;
+    uint32_t queue_desc_hi;
+    uint32_t queue_avail_lo;
+    uint32_t queue_avail_hi;
+    uint32_t queue_used_lo;
+    uint32_t queue_used_hi;
+} VirtioPciCommonCfg;
 
 typedef struct {
     uint64_t address;
@@ -86,10 +123,25 @@ typedef struct {
 
 typedef struct {
     volatile uint32_t* registers;
+    uint8_t is_pci;
+    volatile uint8_t* pci_bar0;
+    size_t pci_bar0_bytes;
+    uint32_t pci_cfg_handle;
+    const volatile uint8_t* pci_cfg;
+    volatile VirtioPciCommonCfg* pci_common;
+    volatile uint8_t* pci_notify_base;
+    uint32_t pci_notify_bytes;
+    uint32_t pci_notify_off_mult;
+    uint16_t pci_queue_notify_off[2];
+    const volatile uint8_t* pci_isr;
+    volatile uint8_t* pci_device_cfg;
+    uint32_t pci_device_cfg_bytes;
+
     uint8_t* dma;
     uint64_t dma_address;
     uint32_t dma_handle;
     uint32_t dma_sync_generation;
+    uint8_t dma_coherent;
     uint32_t device_handle;
     uint32_t irq_handle;
     uint32_t irq_event;
@@ -97,9 +149,13 @@ typedef struct {
     uint32_t reset_generation;
     uint32_t version;
     uint16_t rx_used;
+    uint16_t rx_used_cached;
+    uint16_t rx_available;
+    uint8_t rx_reposted;
     uint16_t tx_available;
     uint16_t tx_used;
     uint32_t tx_slot_in_use;
+    uint8_t tx_pending_notify;
     uint64_t irq_count;
     uint32_t client_event;
     uint32_t wake_event;
@@ -134,9 +190,204 @@ static void reg_write(VirtioNetDevice* dev, uint32_t offset, uint32_t value) {
     dev->registers[offset / sizeof(uint32_t)] = value;
 }
 
+static uint32_t pci_cfg_read32(const volatile uint8_t* base, uint32_t offset) {
+    uint32_t b0 = (uint32_t)base[offset + 0U];
+    uint32_t b1 = (uint32_t)base[offset + 1U];
+    uint32_t b2 = (uint32_t)base[offset + 2U];
+    uint32_t b3 = (uint32_t)base[offset + 3U];
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+static uint32_t transport_net_cfg_read32(const VirtioNetDevice* dev,
+                                         uint32_t cfg_offset) {
+    if (dev->is_pci) {
+        if (cfg_offset + 4U > dev->pci_device_cfg_bytes) return 0U;
+        return *(const volatile uint32_t*)(dev->pci_device_cfg + cfg_offset);
+    }
+    return reg_read(dev, VIRTIO_MMIO_CONFIG + cfg_offset);
+}
+
+static void transport_notify_queue(VirtioNetDevice* dev, uint32_t queue_index) {
+    if (dev->is_pci) {
+        if (queue_index >= 2U) return;
+        uint32_t off = (uint32_t)dev->pci_queue_notify_off[queue_index]
+            * dev->pci_notify_off_mult;
+        if (off + sizeof(uint16_t) <= dev->pci_notify_bytes) {
+            *(volatile uint16_t*)(dev->pci_notify_base + off) =
+                (uint16_t)queue_index;
+            neva_memory_barrier();
+        }
+    } else {
+        reg_write(dev, VIRTIO_MMIO_QUEUE_NOTIFY, queue_index);
+    }
+}
+
+static uint32_t transport_read_ack_isr(VirtioNetDevice* dev) {
+    if (dev->is_pci) {
+        return (uint32_t)(*dev->pci_isr);
+    }
+    uint32_t status = reg_read(dev, VIRTIO_MMIO_INTERRUPT_STATUS);
+    if (status) reg_write(dev, VIRTIO_MMIO_INTERRUPT_ACK, status);
+    return status;
+}
+
+static uint8_t transport_get_status(const VirtioNetDevice* dev) {
+    if (dev->is_pci) {
+        return dev->pci_common->device_status;
+    }
+    return (uint8_t)reg_read(dev, VIRTIO_MMIO_STATUS);
+}
+
+static void transport_set_status(VirtioNetDevice* dev, uint8_t status) {
+    if (dev->is_pci) {
+        dev->pci_common->device_status = status;
+        neva_memory_barrier();
+        (void)dev->pci_common->device_status;
+    } else {
+        reg_write(dev, VIRTIO_MMIO_STATUS, status);
+    }
+}
+
 static uint32_t virtio_net_header_bytes(const VirtioNetDevice* dev) {
     return dev->version == 2U ? VNET_HEADER_MODERN_BYTES
                               : VNET_HEADER_LEGACY_BYTES;
+}
+
+static int open_and_map_mmio(VirtioNetDevice* dev, uint32_t index,
+                             uint32_t open_rights, uint32_t map_flags,
+                             size_t map_bytes, uint32_t* out_handle,
+                             NevaMmioInfoV1* out_info, int64_t* out_mapped) {
+    NevaDeviceResourceOpenV1 res_open = {
+        .magic = NEVA_DEVICE_RESOURCE_OPEN_MAGIC,
+        .version = NEVA_DEVICE_ABI_VERSION,
+        .size = sizeof(res_open),
+        .resource_index = index,
+        .expected_reset_generation = dev->reset_generation,
+        .requested_rights = open_rights,
+    };
+    int64_t h = (int64_t)sys_rpc(
+        dev->device_handle, DEVICE_RPC_OPEN_MMIO,
+        (uint64_t)(uintptr_t)&res_open, sizeof(res_open));
+    if (h <= 0 || h > UINT32_MAX) return -1;
+
+    NevaMmioInfoV1 info = {0};
+    if ((NevaStatus)(int64_t)sys_rpc(
+            (uint32_t)h, MMIO_RPC_QUERY,
+            (uint64_t)(uintptr_t)&info, sizeof(info)) != NEVA_STATUS_OK
+        || info.magic != NEVA_MMIO_INFO_MAGIC || info.byte_length == 0U) {
+        (void)sys_handle_close((uint32_t)h);
+        return -1;
+    }
+
+    size_t req_len = map_bytes ? map_bytes : (size_t)info.byte_length;
+    if (req_len > info.byte_length) req_len = (size_t)info.byte_length;
+    NevaMmioMapV1 map = {
+        .magic = NEVA_MMIO_MAP_MAGIC,
+        .version = NEVA_DEVICE_ABI_VERSION,
+        .size = sizeof(map),
+        .length = req_len,
+        .flags = map_flags,
+    };
+    int64_t mapped = (int64_t)sys_rpc(
+        (uint32_t)h, MMIO_RPC_MAP, (uint64_t)(uintptr_t)&map, sizeof(map));
+    if (mapped <= 0) {
+        (void)sys_handle_close((uint32_t)h);
+        return -1;
+    }
+    if (out_handle) *out_handle = (uint32_t)h;
+    if (out_info) *out_info = info;
+    if (out_mapped) *out_mapped = mapped;
+    return 0;
+}
+
+static int setup_pci_mmio_views(VirtioNetDevice* dev, uint32_t mmio_count) {
+    NevaMmioInfoV1 bar0_info = {0};
+    int64_t bar0_mapped = 0;
+    uint32_t bar0_h = NEVA_INVALID_HANDLE;
+    uint32_t rw_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
+        | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT;
+    if (open_and_map_mmio(dev, 0U, rw_rights, NEVA_MMIO_FLAGS_MASK, 0U,
+                          &bar0_h, &bar0_info, &bar0_mapped) < 0) {
+        return fail_stage("pci-bar0-map");
+    }
+    dev->pci_bar0 = (volatile uint8_t*)(uintptr_t)bar0_mapped;
+    dev->pci_bar0_bytes = (size_t)bar0_info.byte_length;
+
+    if (mmio_count < 2U) return fail_stage("pci-cfg-missing");
+    NevaMmioInfoV1 cfg_info = {0};
+    int64_t cfg_mapped = 0;
+    // MMIO_RPC_MAP requires HANDLE_RIGHT_WRITE on the handle; region flags
+    // (NEVA_MMIO_FLAG_READ | NEVA_MMIO_FLAG_DIRECT) keep PCI config read-only.
+    if (open_and_map_mmio(dev, 1U, rw_rights, NEVA_MMIO_FLAG_READ, 4096U,
+                          &dev->pci_cfg_handle, &cfg_info, &cfg_mapped) < 0) {
+        return fail_stage("pci-cfg-map");
+    }
+    dev->pci_cfg = (const volatile uint8_t*)(uintptr_t)cfg_mapped;
+
+    uint16_t pci_status = *(const volatile uint16_t*)(dev->pci_cfg + 0x06U);
+    if ((pci_status & 0x0010U) == 0U) return fail_stage("pci-no-caps");
+
+    uint8_t common_bar = 0xFFU;
+    uint8_t ptr = (uint8_t)(*(dev->pci_cfg + 0x34U) & 0xFCU);
+    for (uint32_t step = 0; step < 48U && ptr >= 0x40U && ptr <= 0xECU; step++) {
+        uint8_t cap_id = *(dev->pci_cfg + ptr);
+        uint8_t next = (uint8_t)(*(dev->pci_cfg + ptr + 1U) & 0xFCU);
+        uint8_t cap_len = *(dev->pci_cfg + ptr + 2U);
+        if (cap_id == 0x09U && cap_len >= 16U) {
+            uint8_t cfg_type = *(dev->pci_cfg + ptr + 3U);
+            uint8_t cap_bar = *(dev->pci_cfg + ptr + 4U);
+            uint32_t cap_off = pci_cfg_read32(dev->pci_cfg, ptr + 8U);
+            if (cfg_type == VIRTIO_PCI_CAP_COMMON_CFG
+                && common_bar == 0xFFU
+                && cap_off <= dev->pci_bar0_bytes
+                && sizeof(VirtioPciCommonCfg) <= dev->pci_bar0_bytes - cap_off) {
+                common_bar = cap_bar;
+                dev->pci_common =
+                    (volatile VirtioPciCommonCfg*)(dev->pci_bar0 + cap_off);
+            }
+        }
+        if (next == ptr) break;
+        ptr = next;
+    }
+    if (common_bar == 0xFFU || !dev->pci_common) return fail_stage("pci-common");
+
+    ptr = (uint8_t)(*(dev->pci_cfg + 0x34U) & 0xFCU);
+    for (uint32_t step = 0; step < 48U && ptr >= 0x40U && ptr <= 0xECU; step++) {
+        uint8_t cap_id = *(dev->pci_cfg + ptr);
+        uint8_t next = (uint8_t)(*(dev->pci_cfg + ptr + 1U) & 0xFCU);
+        uint8_t cap_len = *(dev->pci_cfg + ptr + 2U);
+        if (cap_id == 0x09U && cap_len >= 16U) {
+            uint8_t cfg_type = *(dev->pci_cfg + ptr + 3U);
+            uint8_t cap_bar = *(dev->pci_cfg + ptr + 4U);
+            uint32_t cap_off = pci_cfg_read32(dev->pci_cfg, ptr + 8U);
+            uint32_t cap_bytes = pci_cfg_read32(dev->pci_cfg, ptr + 12U);
+            if (cap_bar == common_bar && cap_off < dev->pci_bar0_bytes) {
+                if (cfg_type == VIRTIO_PCI_CAP_NOTIFY_CFG && cap_len >= 20U) {
+                    dev->pci_notify_base = dev->pci_bar0 + cap_off;
+                    dev->pci_notify_bytes =
+                        (uint32_t)(dev->pci_bar0_bytes - cap_off);
+                    dev->pci_notify_off_mult =
+                        pci_cfg_read32(dev->pci_cfg, ptr + 16U);
+                } else if (cfg_type == VIRTIO_PCI_CAP_ISR_CFG
+                           && cap_off + 1U <= dev->pci_bar0_bytes) {
+                    dev->pci_isr =
+                        (const volatile uint8_t*)(dev->pci_bar0 + cap_off);
+                } else if (cfg_type == VIRTIO_PCI_CAP_DEVICE_CFG
+                           && cap_off + 8U <= dev->pci_bar0_bytes) {
+                    uint32_t avail = (uint32_t)(dev->pci_bar0_bytes - cap_off);
+                    dev->pci_device_cfg = dev->pci_bar0 + cap_off;
+                    dev->pci_device_cfg_bytes =
+                        cap_bytes < avail ? cap_bytes : avail;
+                }
+            }
+        }
+        if (next == ptr) break;
+        ptr = next;
+    }
+    if (!dev->pci_notify_base || !dev->pci_isr || !dev->pci_device_cfg) {
+        return fail_stage("pci-caps");
+    }
+    return 0;
 }
 
 static uint32_t open_scoped_or_catalog_device(void) {
@@ -152,13 +403,13 @@ static uint32_t open_scoped_or_catalog_device(void) {
     NevaDeviceCatalogInfoV1 info;
     struct {
         NevaDeviceCatalogListV1 header;
-        NevaDeviceCatalogEntryV1 entries[8];
+        NevaDeviceCatalogEntryV1 entries[16];
     } listing = {
         .header = {
             .magic = NEVA_DEVICE_CATALOG_LIST_MAGIC,
             .version = NEVA_DEVICE_ABI_VERSION,
             .size = sizeof(NevaDeviceCatalogListV1),
-            .entry_capacity = 8,
+            .entry_capacity = 16,
         },
     };
     if ((NevaStatus)(int64_t)sys_rpc(
@@ -176,11 +427,15 @@ static uint32_t open_scoped_or_catalog_device(void) {
     }
     int selected = -1;
     for (uint16_t i = 0; i < listing.header.entry_count; i++) {
-        if (listing.entries[i].hardware_id == NEVA_HW_ID_VIRTIO_NET
-            || (listing.entries[i].hardware_id == 0
-                && listing.entries[i].device_class == NEVA_DEVICE_NETWORK)) {
+        if (listing.entries[i].hardware_id == NEVA_HW_ID_VIRTIO_NET_PCI) {
             selected = i;
             break;
+        }
+        if (selected < 0
+            && (listing.entries[i].hardware_id == NEVA_HW_ID_VIRTIO_NET
+                || (listing.entries[i].hardware_id == 0
+                    && listing.entries[i].device_class == NEVA_DEVICE_NETWORK))) {
+            selected = i;
         }
     }
     if (selected < 0) return NEVA_INVALID_HANDLE;
@@ -216,10 +471,12 @@ static int open_device_resources(VirtioNetDevice* dev) {
             (uint64_t)(uintptr_t)&device_info, sizeof(device_info))
             != NEVA_STATUS_OK
         || device_info.device_class != NEVA_DEVICE_NETWORK
-        || device_info.irq_count != 1 || device_info.mmio_count != 1) {
+        || device_info.irq_count != 1 || device_info.mmio_count == 0U) {
         return fail_stage("device-query");
     }
     dev->reset_generation = device_info.reset_generation;
+    dev->is_pci =
+        (device_info.hardware_id == NEVA_HW_ID_VIRTIO_NET_PCI) ? 1U : 0U;
 
     NevaDeviceResourceOpenV1 resource = {
         .magic = NEVA_DEVICE_RESOURCE_OPEN_MAGIC,
@@ -262,23 +519,29 @@ static int open_device_resources(VirtioNetDevice* dev) {
     }
     dev->irq_generation = (uint32_t)generation;
 
-    resource.requested_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
-        | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT;
-    int64_t mmio = (int64_t)sys_rpc(
-        dev->device_handle, DEVICE_RPC_OPEN_MMIO,
-        (uint64_t)(uintptr_t)&resource, sizeof(resource));
-    NevaMmioMapV1 map = {
-        .magic = NEVA_MMIO_MAP_MAGIC,
-        .version = NEVA_DEVICE_ABI_VERSION,
-        .size = sizeof(map),
-        .length = 0x200,
-        .flags = NEVA_MMIO_FLAGS_MASK,
-    };
-    int64_t mapped = mmio > 0 ? (int64_t)sys_rpc(
-        (uint32_t)mmio, MMIO_RPC_MAP,
-        (uint64_t)(uintptr_t)&map, sizeof(map)) : -1;
-    if (mapped <= 0) return fail_stage("mmio-map");
-    dev->registers = (volatile uint32_t*)(uintptr_t)mapped;
+    if (dev->is_pci) {
+        if (setup_pci_mmio_views(dev, device_info.mmio_count) < 0) {
+            return -1;
+        }
+    } else {
+        resource.requested_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
+            | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT;
+        int64_t mmio = (int64_t)sys_rpc(
+            dev->device_handle, DEVICE_RPC_OPEN_MMIO,
+            (uint64_t)(uintptr_t)&resource, sizeof(resource));
+        NevaMmioMapV1 map = {
+            .magic = NEVA_MMIO_MAP_MAGIC,
+            .version = NEVA_DEVICE_ABI_VERSION,
+            .size = sizeof(map),
+            .length = 0x200,
+            .flags = NEVA_MMIO_FLAGS_MASK,
+        };
+        int64_t mapped = mmio > 0 ? (int64_t)sys_rpc(
+            (uint32_t)mmio, MMIO_RPC_MAP,
+            (uint64_t)(uintptr_t)&map, sizeof(map)) : -1;
+        if (mapped <= 0) return fail_stage("mmio-map");
+        dev->registers = (volatile uint32_t*)(uintptr_t)mapped;
+    }
 
     NevaDmaDomainCreateV1 create = {
         .magic = NEVA_DMA_DOMAIN_CREATE_MAGIC,
@@ -317,12 +580,18 @@ static int open_device_resources(VirtioNetDevice* dev) {
     dev->dma_address = buffer_info.device_address;
     dev->dma_handle = (uint32_t)buffer;
     dev->dma_sync_generation = buffer_info.sync_generation;
+    dev->dma_coherent =
+        (buffer_info.flags & NEVA_DMA_FLAG_COHERENT) != 0U ? 1U : 0U;
     return 0;
 }
 
 static void net_dma_sync(VirtioNetDevice* dev, uint32_t method,
                          uint64_t offset, uint64_t length) {
     if (!dev || !dev->dma_handle || length == 0) return;
+    if (dev->dma_coherent) {
+        neva_memory_barrier();
+        return;
+    }
     NevaDmaSyncV1 sync = {
         .magic = NEVA_DMA_SYNC_MAGIC,
         .version = NEVA_DEVICE_ABI_VERSION,
@@ -340,6 +609,15 @@ static void net_dma_sync(VirtioNetDevice* dev, uint32_t method,
 }
 
 static uint64_t read_features(VirtioNetDevice* dev) {
+    if (dev->is_pci) {
+        dev->pci_common->device_feature_select = 0U;
+        neva_memory_barrier();
+        uint64_t features = dev->pci_common->device_feature;
+        dev->pci_common->device_feature_select = 1U;
+        neva_memory_barrier();
+        features |= (uint64_t)dev->pci_common->device_feature << 32;
+        return features;
+    }
     reg_write(dev, VIRTIO_MMIO_DEVICE_FEATURES_SEL, 0);
     uint64_t features = reg_read(dev, VIRTIO_MMIO_DEVICE_FEATURES);
     if (dev->version == 2) {
@@ -349,15 +627,57 @@ static uint64_t read_features(VirtioNetDevice* dev) {
     return features;
 }
 
+static void write_features(VirtioNetDevice* dev, uint64_t accepted) {
+    if (dev->is_pci) {
+        dev->pci_common->driver_feature_select = 0U;
+        dev->pci_common->driver_feature = (uint32_t)accepted;
+        dev->pci_common->driver_feature_select = 1U;
+        dev->pci_common->driver_feature = (uint32_t)(accepted >> 32);
+        neva_memory_barrier();
+        return;
+    }
+    reg_write(dev, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 0);
+    reg_write(dev, VIRTIO_MMIO_DRIVER_FEATURES, (uint32_t)accepted);
+    if (dev->version == 2) {
+        reg_write(dev, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 1);
+        reg_write(dev, VIRTIO_MMIO_DRIVER_FEATURES, (uint32_t)(accepted >> 32));
+    }
+}
+
 static int setup_queue(VirtioNetDevice* dev, uint32_t queue,
                        uint32_t descriptor_offset, uint32_t available_offset,
                        uint32_t used_offset) {
-    reg_write(dev, VIRTIO_MMIO_QUEUE_SEL, queue);
-    if (reg_read(dev, VIRTIO_MMIO_QUEUE_NUM_MAX) < VNET_QUEUE_SIZE) return -1;
-    reg_write(dev, VIRTIO_MMIO_QUEUE_NUM, VNET_QUEUE_SIZE);
     uint64_t descriptor = dev->dma_address + descriptor_offset;
     uint64_t available = dev->dma_address + available_offset;
     uint64_t used = dev->dma_address + used_offset;
+    if (dev->is_pci) {
+        dev->pci_common->queue_select = (uint16_t)queue;
+        neva_memory_barrier();
+        if (dev->pci_common->queue_size < VNET_QUEUE_SIZE) return -1;
+        dev->pci_common->queue_size = VNET_QUEUE_SIZE;
+        dev->pci_common->queue_msix_vector = 0xFFFFU;
+        dev->pci_common->queue_desc_lo = (uint32_t)descriptor;
+        dev->pci_common->queue_desc_hi = (uint32_t)(descriptor >> 32);
+        dev->pci_common->queue_avail_lo = (uint32_t)available;
+        dev->pci_common->queue_avail_hi = (uint32_t)(available >> 32);
+        dev->pci_common->queue_used_lo = (uint32_t)used;
+        dev->pci_common->queue_used_hi = (uint32_t)(used >> 32);
+        uint16_t noff = dev->pci_common->queue_notify_off;
+        if (queue >= 2U
+            || (uint32_t)noff * dev->pci_notify_off_mult + sizeof(uint16_t)
+                > dev->pci_notify_bytes) {
+            return -1;
+        }
+        dev->pci_queue_notify_off[queue] = noff;
+        neva_memory_barrier();
+        dev->pci_common->queue_enable = 1U;
+        neva_memory_barrier();
+        return 0;
+    }
+
+    reg_write(dev, VIRTIO_MMIO_QUEUE_SEL, queue);
+    if (reg_read(dev, VIRTIO_MMIO_QUEUE_NUM_MAX) < VNET_QUEUE_SIZE) return -1;
+    reg_write(dev, VIRTIO_MMIO_QUEUE_NUM, VNET_QUEUE_SIZE);
     if (dev->version == 1) {
         if ((descriptor & 4095U) != 0 || (descriptor >> 12) > UINT32_MAX) {
             return -1;
@@ -378,41 +698,41 @@ static int setup_queue(VirtioNetDevice* dev, uint32_t queue,
 }
 
 static int setup_device(VirtioNetDevice* dev) {
-    if (reg_read(dev, VIRTIO_MMIO_MAGIC_VALUE) != VIRTIO_MAGIC
-        || reg_read(dev, VIRTIO_MMIO_DEVICE_ID) != VIRTIO_DEVICE_NETWORK) {
-        return fail_stage("virtio-identity");
+    if (dev->is_pci) {
+        dev->version = 2U;
+    } else {
+        if (reg_read(dev, VIRTIO_MMIO_MAGIC_VALUE) != VIRTIO_MAGIC
+            || reg_read(dev, VIRTIO_MMIO_DEVICE_ID) != VIRTIO_DEVICE_NETWORK) {
+            return fail_stage("virtio-identity");
+        }
+        dev->version = reg_read(dev, VIRTIO_MMIO_VERSION);
+        if (dev->version != 1 && dev->version != 2) {
+            return fail_stage("virtio-version");
+        }
     }
-    dev->version = reg_read(dev, VIRTIO_MMIO_VERSION);
-    if (dev->version != 1 && dev->version != 2) {
-        return fail_stage("virtio-version");
-    }
-    reg_write(dev, VIRTIO_MMIO_STATUS, 0);
+    transport_set_status(dev, 0U);
     neva_memory_barrier();
     for (uint32_t spin = 0; spin < 1000000U
-                            && reg_read(dev, VIRTIO_MMIO_STATUS) != 0; spin++) {
+                            && transport_get_status(dev) != 0U; spin++) {
         if ((spin & 0xFFFFU) == 0) sys_yield();
     }
-    if (reg_read(dev, VIRTIO_MMIO_STATUS) != 0) {
+    if (transport_get_status(dev) != 0U) {
         return fail_stage("virtio-reset");
     }
-    uint32_t status = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER;
-    reg_write(dev, VIRTIO_MMIO_STATUS, status);
+    uint8_t status = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER;
+    transport_set_status(dev, status);
     uint64_t offered = read_features(dev);
     if (dev->version == 2 && (offered & VIRTIO_F_VERSION_1) == 0) {
         return fail_stage("virtio-modern");
     }
     uint64_t accepted = offered & (VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS);
     if (dev->version == 2) accepted |= VIRTIO_F_VERSION_1;
-    reg_write(dev, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 0);
-    reg_write(dev, VIRTIO_MMIO_DRIVER_FEATURES, (uint32_t)accepted);
+    write_features(dev, accepted);
     if (dev->version == 2) {
-        reg_write(dev, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 1);
-        reg_write(dev, VIRTIO_MMIO_DRIVER_FEATURES, (uint32_t)(accepted >> 32));
         status |= VIRTIO_STATUS_FEATURES_OK;
-        reg_write(dev, VIRTIO_MMIO_STATUS, status);
-        if ((reg_read(dev, VIRTIO_MMIO_STATUS) & VIRTIO_STATUS_FEATURES_OK)
-            == 0) {
-            reg_write(dev, VIRTIO_MMIO_STATUS, status | VIRTIO_STATUS_FAILED);
+        transport_set_status(dev, status);
+        if ((transport_get_status(dev) & VIRTIO_STATUS_FEATURES_OK) == 0U) {
+            transport_set_status(dev, status | VIRTIO_STATUS_FAILED);
             return fail_stage("virtio-features");
         }
     }
@@ -435,16 +755,25 @@ static int setup_device(VirtioNetDevice* dev) {
         };
         available->ring[i] = (uint16_t)i;
     }
-    available->index = VNET_QUEUE_SIZE;
+    dev->rx_available = VNET_QUEUE_SIZE;
+    available->index = dev->rx_available;
+
+    // Suppress TX-completion interrupts; TX slots are reclaimed in batches.
+    VringAvailable* tx_avail = (VringAvailable*)(
+        dev->dma + VNET_TX_AVAIL_OFFSET);
+    tx_avail->flags = VRING_AVAIL_F_NO_INTERRUPT;
+
     neva_memory_barrier();
     net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE, VNET_RX_DESC_OFFSET,
                  VNET_RX_USED_OFFSET - VNET_RX_DESC_OFFSET);
+    net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE, VNET_TX_AVAIL_OFFSET,
+                 sizeof(VringAvailable));
     status |= VIRTIO_STATUS_DRIVER_OK;
-    reg_write(dev, VIRTIO_MMIO_STATUS, status);
-    reg_write(dev, VIRTIO_MMIO_QUEUE_NOTIFY, 0);
+    transport_set_status(dev, status);
+    transport_notify_queue(dev, 0U);
 
-    uint32_t mac_low = reg_read(dev, VIRTIO_MMIO_CONFIG);
-    uint32_t mac_high = reg_read(dev, VIRTIO_MMIO_CONFIG + 4);
+    uint32_t mac_low = transport_net_cfg_read32(dev, 0U);
+    uint32_t mac_high = transport_net_cfg_read32(dev, 4U);
     dev->mac[0] = (uint8_t)mac_low;
     dev->mac[1] = (uint8_t)(mac_low >> 8);
     dev->mac[2] = (uint8_t)(mac_low >> 16);
@@ -469,18 +798,36 @@ static int virtio_net_query_info(void* ctx, NevaNetHwInfo* out) {
 }
 
 static void virtio_net_reclaim_tx(VirtioNetDevice* dev) {
+    if (dev->tx_slot_in_use == 0U) return;
     VringUsed* used = (VringUsed*)(dev->dma + VNET_TX_USED_OFFSET);
-    net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_CPU, VNET_TX_USED_OFFSET,
-                 sizeof(VringUsed));
+    if (!dev->dma_coherent) {
+        net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_CPU, VNET_TX_USED_OFFSET,
+                     sizeof(VringUsed));
+    }
     neva_memory_barrier();
-    while (dev->tx_used != used->index) {
+    uint16_t u_idx = used->index;
+    while (dev->tx_used != u_idx) {
         VringUsedElement elem = used->ring[dev->tx_used % VNET_QUEUE_SIZE];
         dev->tx_used++;
-        uint32_t slot = elem.id / 2U;
+        uint32_t slot = (dev->version == 2U) ? elem.id : (elem.id / 2U);
         if (slot < VNET_TX_SLOTS) {
             dev->tx_slot_in_use &= ~(1U << slot);
         }
     }
+}
+
+static void virtio_net_tx_notify(void* ctx) {
+    VirtioNetDevice* dev = (VirtioNetDevice*)ctx;
+    if (!dev || !dev->tx_pending_notify) return;
+    VringAvailable* available = (VringAvailable*)(
+        dev->dma + VNET_TX_AVAIL_OFFSET);
+    neva_memory_barrier();
+    available->index = dev->tx_available;
+    neva_memory_barrier();
+    net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE, VNET_TX_AVAIL_OFFSET,
+                 sizeof(VringAvailable));
+    dev->tx_pending_notify = 0U;
+    transport_notify_queue(dev, 1U);
 }
 
 static int virtio_net_tx_frame(void* ctx, const uint8_t* frame,
@@ -489,20 +836,24 @@ static int virtio_net_tx_frame(void* ctx, const uint8_t* frame,
     if (!dev || !frame || length == 0 || length > NEVA_PACKET_BYTES_MAX) {
         return -1;
     }
-    virtio_net_reclaim_tx(dev);
-    uint32_t slot = VNET_TX_SLOTS;
-    for (uint32_t attempt = 0; attempt < 2048U; attempt++) {
-        for (uint32_t s = 0; s < VNET_TX_SLOTS; s++) {
-            if ((dev->tx_slot_in_use & (1U << s)) == 0) {
-                slot = s;
-                break;
-            }
-        }
-        if (slot < VNET_TX_SLOTS) break;
-        if ((attempt & 0x3FU) == 0x3FU) sys_yield();
+    uint32_t in_use = dev->tx_slot_in_use;
+    if (in_use != 0U
+        && (dev->dma_coherent
+            || (uint32_t)__builtin_popcount(in_use) >= (VNET_TX_SLOTS / 2U))) {
         virtio_net_reclaim_tx(dev);
     }
-    if (slot >= VNET_TX_SLOTS) return -1;
+    uint32_t free_mask = (~dev->tx_slot_in_use) & ((1U << VNET_TX_SLOTS) - 1U);
+    if (free_mask == 0U) {
+        if (dev->tx_pending_notify) virtio_net_tx_notify(dev);
+        for (uint32_t attempt = 0; attempt < 2048U; attempt++) {
+            virtio_net_reclaim_tx(dev);
+            free_mask = (~dev->tx_slot_in_use) & ((1U << VNET_TX_SLOTS) - 1U);
+            if (free_mask != 0U) break;
+            if ((attempt & 0x3FU) == 0x3FU) sys_yield();
+        }
+        if (free_mask == 0U) return -1;
+    }
+    uint32_t slot = (uint32_t)__builtin_ctz(free_mask);
 
     VringDescriptor* descriptors = (VringDescriptor*)(
         dev->dma + VNET_TX_DESC_OFFSET);
@@ -511,34 +862,59 @@ static int virtio_net_tx_frame(void* ctx, const uint8_t* frame,
     uint32_t header_bytes = virtio_net_header_bytes(dev);
     uint32_t slot_offset = VNET_TX_DATA_OFFSET + slot * VNET_TX_SLOT_BYTES;
     uint8_t* packet = dev->dma + slot_offset;
-    for (uint32_t i = 0; i < header_bytes; i++) packet[i] = 0;
+    memset(packet, 0, header_bytes);
     memcpy(packet + header_bytes, frame, length);
-    uint16_t desc_head = (uint16_t)(slot * 2U);
-    descriptors[desc_head] = (VringDescriptor){
-        .address = dev->dma_address + slot_offset,
-        .length = header_bytes,
-        .flags = VRING_DESC_F_NEXT,
-        .next = (uint16_t)(desc_head + 1U),
-    };
-    descriptors[desc_head + 1U] = (VringDescriptor){
-        .address = dev->dma_address + slot_offset + header_bytes,
-        .length = length,
-    };
+
+    uint16_t desc_head;
+    uint32_t desc_count;
+    if (dev->version == 2U) {
+        desc_head = (uint16_t)slot;
+        desc_count = 1U;
+        descriptors[desc_head] = (VringDescriptor){
+            .address = dev->dma_address + slot_offset,
+            .length = header_bytes + length,
+            .flags = 0U,
+            .next = 0U,
+        };
+    } else {
+        desc_head = (uint16_t)(slot * 2U);
+        desc_count = 2U;
+        descriptors[desc_head] = (VringDescriptor){
+            .address = dev->dma_address + slot_offset,
+            .length = header_bytes,
+            .flags = VRING_DESC_F_NEXT,
+            .next = (uint16_t)(desc_head + 1U),
+        };
+        descriptors[desc_head + 1U] = (VringDescriptor){
+            .address = dev->dma_address + slot_offset + header_bytes,
+            .length = length,
+        };
+    }
     dev->tx_slot_in_use |= (1U << slot);
     available->ring[dev->tx_available % VNET_QUEUE_SIZE] = desc_head;
-    neva_memory_barrier();
     dev->tx_available++;
-    available->index = dev->tx_available;
-    neva_memory_barrier();
+    dev->tx_pending_notify = 1U;
+
     net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE, slot_offset,
                  header_bytes + length);
     net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE,
                  VNET_TX_DESC_OFFSET + desc_head * sizeof(VringDescriptor),
-                 2U * sizeof(VringDescriptor));
-    net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE, VNET_TX_AVAIL_OFFSET,
-                 sizeof(VringAvailable));
-    reg_write(dev, VIRTIO_MMIO_QUEUE_NOTIFY, 1);
+                 desc_count * sizeof(VringDescriptor));
     return 0;
+}
+
+static void virtio_net_rx_notify(void* ctx) {
+    VirtioNetDevice* dev = (VirtioNetDevice*)ctx;
+    if (!dev || !dev->rx_reposted) return;
+    VringAvailable* available = (VringAvailable*)(
+        dev->dma + VNET_RX_AVAIL_OFFSET);
+    neva_memory_barrier();
+    available->index = dev->rx_available;
+    neva_memory_barrier();
+    net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE, VNET_RX_AVAIL_OFFSET,
+                 sizeof(VringAvailable));
+    dev->rx_reposted = 0U;
+    transport_notify_queue(dev, 0U);
 }
 
 static int virtio_net_rx_poll(void* ctx, uint8_t* frame_buf, uint32_t max_len,
@@ -548,10 +924,13 @@ static int virtio_net_rx_poll(void* ctx, uint8_t* frame_buf, uint32_t max_len,
     VringUsed* used = (VringUsed*)(dev->dma + VNET_RX_USED_OFFSET);
     VringAvailable* available = (VringAvailable*)(
         dev->dma + VNET_RX_AVAIL_OFFSET);
-    net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_CPU, VNET_RX_USED_OFFSET,
-                 sizeof(VringUsed));
-    neva_memory_barrier();
-    while (dev->rx_used != used->index) {
+    if (dev->rx_used == dev->rx_used_cached) {
+        net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_CPU, VNET_RX_USED_OFFSET,
+                     sizeof(VringUsed));
+        neva_memory_barrier();
+        dev->rx_used_cached = used->index;
+    }
+    while (dev->rx_used != dev->rx_used_cached) {
         VringUsedElement element = used->ring[dev->rx_used % VNET_QUEUE_SIZE];
         uint32_t descriptor = element.id;
         dev->rx_used++;
@@ -570,21 +949,16 @@ static int virtio_net_rx_poll(void* ctx, uint8_t* frame_buf, uint32_t max_len,
             *out_len = length;
             copied = 1;
         }
-        available->ring[available->index % VNET_QUEUE_SIZE] =
+        available->ring[dev->rx_available % VNET_QUEUE_SIZE] =
             (uint16_t)descriptor;
-        neva_memory_barrier();
-        available->index++;
-        neva_memory_barrier();
-        net_dma_sync(dev, DMA_BUFFER_RPC_SYNC_FOR_DEVICE, VNET_RX_AVAIL_OFFSET,
-                     sizeof(VringAvailable));
+        dev->rx_available++;
+        dev->rx_reposted = 1U;
         if (copied) return 1;
     }
+    if (dev->rx_reposted) {
+        virtio_net_rx_notify(dev);
+    }
     return 0;
-}
-
-static void virtio_net_rx_notify(void* ctx) {
-    VirtioNetDevice* dev = (VirtioNetDevice*)ctx;
-    if (dev) reg_write(dev, VIRTIO_MMIO_QUEUE_NOTIFY, 0);
 }
 
 static void virtio_net_set_client_event(void* ctx, uint32_t event_handle) {
@@ -603,8 +977,6 @@ static void virtio_net_irq_thread(uint64_t arg) {
         if (sys_event_wait(dev->irq_event, NEVA_DEADLINE_INFINITE, 0)
             == NEVA_STATUS_OK) {
             __atomic_store_n(&dev->irq_pending, 1U, __ATOMIC_RELEASE);
-            uint32_t ev = __atomic_load_n(&dev->client_event, __ATOMIC_ACQUIRE);
-            if (ev != 0) (void)sys_event_signal(ev, 1);
             uint32_t wake = __atomic_load_n(&dev->wake_event, __ATOMIC_ACQUIRE);
             if (wake != 0) (void)sys_event_signal(wake, 1);
         }
@@ -623,8 +995,7 @@ static void virtio_net_service_irq(void* ctx) {
                != NEVA_STATUS_OK) {
         return;
     }
-    uint32_t interrupt = reg_read(dev, VIRTIO_MMIO_INTERRUPT_STATUS);
-    if (interrupt) reg_write(dev, VIRTIO_MMIO_INTERRUPT_ACK, interrupt);
+    (void)transport_read_ack_isr(dev);
     dev->irq_count++;
     NevaIrqCompleteV1 complete = {
         .magic = NEVA_IRQ_COMPLETE_MAGIC,
@@ -637,12 +1008,20 @@ static void virtio_net_service_irq(void* ctx) {
                   (uint64_t)(uintptr_t)&complete, sizeof(complete));
 }
 
+static int virtio_net_has_pending_irq(void* ctx) {
+    const VirtioNetDevice* dev = (const VirtioNetDevice*)ctx;
+    if (!dev || !dev->irq_handle || !dev->irq_thread_started) return 0;
+    return __atomic_load_n(&dev->irq_pending, __ATOMIC_ACQUIRE) != 0U;
+}
+
 static const NevaNetHwOps g_virtio_net_ops = {
     .query_info = virtio_net_query_info,
     .tx_frame = virtio_net_tx_frame,
     .rx_poll = virtio_net_rx_poll,
     .service_irq = virtio_net_service_irq,
+    .has_pending_irq = virtio_net_has_pending_irq,
     .rx_notify = virtio_net_rx_notify,
+    .tx_notify = virtio_net_tx_notify,
     .set_client_event = virtio_net_set_client_event,
     .set_wake_event = virtio_net_set_wake_event,
 };

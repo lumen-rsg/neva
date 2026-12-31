@@ -17,8 +17,14 @@
 #define UART0_ICR   ((volatile uint32_t *)(UART0_BASE + 0x44))
 #define UART0_INTID 33U
 #define UART_RX_IRQ ((1U << 4) | (1U << 6))
+#define PL011_RX_RING_SIZE 1024U
+#define PL011_RX_RING_MASK (PL011_RX_RING_SIZE - 1U)
 
 static UartConsole g_pl011;
+_Alignas(64) static SpinLock g_pl011_rx_lock;
+static uint8_t g_pl011_rx_ring[PL011_RX_RING_SIZE];
+static uint32_t g_pl011_rx_head;
+static uint32_t g_pl011_rx_tail;
 
 static void pl011_putc_raw(void* hw, char c) {
     (void)hw;
@@ -26,19 +32,52 @@ static void pl011_putc_raw(void* hw, char c) {
     *UART0_DR = (uint8_t)c;
 }
 
+static void pl011_drain_hw_rx_locked(void) {
+    while ((*UART0_FR & (1U << 4)) == 0U) {
+        uint8_t ch = (uint8_t)(*UART0_DR & 0xFFU);
+        uint32_t next = (g_pl011_rx_head + 1U) & PL011_RX_RING_MASK;
+        if (next != g_pl011_rx_tail) {
+            g_pl011_rx_ring[g_pl011_rx_head] = ch;
+            g_pl011_rx_head = next;
+        }
+    }
+}
+
 static int pl011_getc_raw(void* hw) {
     (void)hw;
-    if (*UART0_FR & (1U << 4)) return -1;
-    return (int)(*UART0_DR & 0xFFU);
+    uint64_t flags = spinlock_acquire_irqsave(&g_pl011_rx_lock);
+    pl011_drain_hw_rx_locked();
+    int value = -1;
+    if (g_pl011_rx_tail != g_pl011_rx_head) {
+        value = (int)g_pl011_rx_ring[g_pl011_rx_tail];
+        g_pl011_rx_tail = (g_pl011_rx_tail + 1U) & PL011_RX_RING_MASK;
+    }
+    spinlock_release(&g_pl011_rx_lock);
+    spinlock_irq_restore(flags);
+    return value;
+}
+
+static int pl011_has_rx_data(void* hw) {
+    (void)hw;
+    uint64_t flags = spinlock_acquire_irqsave(&g_pl011_rx_lock);
+    pl011_drain_hw_rx_locked();
+    int has = (g_pl011_rx_tail != g_pl011_rx_head) ? 1 : 0;
+    spinlock_release(&g_pl011_rx_lock);
+    spinlock_irq_restore(flags);
+    return has;
 }
 
 static const UartConsoleOps g_pl011_ops = {
     .putc_raw = pl011_putc_raw,
     .getc_raw = pl011_getc_raw,
-    .has_rx_data = NULL,
+    .has_rx_data = pl011_has_rx_data,
 };
 
 IConsole* pl011_uart_init(void) {
+    spinlock_init(&g_pl011_rx_lock);
+    g_pl011_rx_head = 0U;
+    g_pl011_rx_tail = 0U;
+
     // 1. Disable UART
     *UART0_CR = 0;
 
@@ -61,6 +100,10 @@ static void pl011_rx_irq(uint32_t intid, void* context) {
     UartConsole* uc = (UartConsole*)context;
     uint32_t pending = *UART0_MIS & UART_RX_IRQ;
     if (!pending) return;
+    uint64_t flags = spinlock_acquire_irqsave(&g_pl011_rx_lock);
+    pl011_drain_hw_rx_locked();
+    spinlock_release(&g_pl011_rx_lock);
+    spinlock_irq_restore(flags);
     *UART0_ICR = pending;
     uart_console_signal_rx(uc);
 }

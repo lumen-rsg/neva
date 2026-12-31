@@ -198,6 +198,7 @@ NevaStatus neva_net_port_process_tx(NevaNetPort* port) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     NevaStatus status = NEVA_STATUS_OK;
+    uint32_t sent = 0;
     for (uint32_t count = 0; count < pending; count++) {
         uint32_t slot = port->client.tx_consumer % NEVA_PACKET_RING_DEPTH;
         NevaPacketDescriptorV1 snapshot = descriptors[slot];
@@ -218,42 +219,64 @@ NevaStatus neva_net_port_process_tx(NevaNetPort* port) {
         descriptors[slot].completion_generation++;
         if (result == 0) {
             port->tx_packets++;
+            sent++;
         } else {
             port->rejected_packets++;
             status = NEVA_STATUS_INVALID_ARGUMENT;
         }
-        net_barrier(port);
         port->client.tx_consumer++;
+    }
+    if (sent > 0 && port->hw_ops->tx_notify) {
+        port->hw_ops->tx_notify(port->hw_ctx);
+    }
+    if (pending > 0) {
+        net_barrier(port);
         __atomic_store_n(&ring->tx_consumer, port->client.tx_consumer,
                          __ATOMIC_RELEASE);
     }
     return status;
 }
 
+static __attribute__((noinline)) void net_port_drain_discard(NevaNetPort* port,
+                                                             int* polled) {
+    uint8_t discard_buf[NEVA_PACKET_BYTES_MAX];
+    uint32_t length = 0;
+    for (uint32_t count = 0; count < NEVA_PACKET_RING_DEPTH; count++) {
+        if (port->hw_ops->rx_poll(port->hw_ctx, discard_buf,
+                                  sizeof(discard_buf), &length) <= 0) {
+            break;
+        }
+        *polled = 1;
+        if (length != 0) port->rejected_packets++;
+    }
+}
+
 void neva_net_port_process_rx(NevaNetPort* port) {
     if (!port || !port->hw_ops || !port->hw_ops->rx_poll) return;
-    uint8_t discard_buf[NEVA_PACKET_BYTES_MAX];
     uint32_t length = 0;
     uint64_t delivered = 0;
     int polled = 0;
-    for (uint32_t count = 0; count < NEVA_PACKET_RING_DEPTH; count++) {
-        int client_ready = port->client.active && ring_valid(port);
-        if (client_ready) {
-            uint32_t rx_cons = __atomic_load_n(&port->client.ring->rx_consumer,
-                                               __ATOMIC_ACQUIRE);
+    int client_ready = port->client.active && ring_valid(port);
+    if (client_ready) {
+        NevaPacketRingHeaderV1* ring = port->client.ring;
+        NevaPacketDescriptorV1* rx_desc = rx_descriptors(port);
+        uint32_t rx_cons = __atomic_load_n(&ring->rx_consumer, __ATOMIC_ACQUIRE);
+        for (uint32_t count = 0; count < NEVA_PACKET_RING_DEPTH; count++) {
             if (port->client.rx_producer - rx_cons >= NEVA_PACKET_RING_DEPTH) {
-                break;
+                rx_cons = __atomic_load_n(&ring->rx_consumer, __ATOMIC_ACQUIRE);
+                if (port->client.rx_producer - rx_cons >= NEVA_PACKET_RING_DEPTH) {
+                    break;
+                }
             }
             uint32_t slot = port->client.rx_producer % NEVA_PACKET_RING_DEPTH;
             uint32_t offset = neva_packet_rx_data_offset(slot);
-            uint8_t* dst = (uint8_t*)port->client.ring + offset;
+            uint8_t* dst = (uint8_t*)ring + offset;
             if (port->hw_ops->rx_poll(port->hw_ctx, dst, NEVA_PACKET_BYTES_MAX,
                                       &length) <= 0) {
                 break;
             }
             polled = 1;
             if (length != 0 && length <= NEVA_PACKET_BYTES_MAX) {
-                NevaPacketDescriptorV1* rx_desc = rx_descriptors(port);
                 rx_desc[slot] = (NevaPacketDescriptorV1){
                     .packet_id = (uint32_t)(port->rx_packets + 1U),
                     .length = (uint16_t)length,
@@ -263,23 +286,20 @@ void neva_net_port_process_rx(NevaNetPort* port) {
                     .completion_generation = rx_desc[slot].completion_generation
                         + 1U,
                 };
-                net_barrier(port);
                 port->client.rx_producer++;
-                __atomic_store_n(&port->client.ring->rx_producer,
-                                 port->client.rx_producer, __ATOMIC_RELEASE);
                 port->rx_packets++;
                 delivered++;
             } else if (length != 0) {
                 port->rejected_packets++;
             }
-        } else {
-            if (port->hw_ops->rx_poll(port->hw_ctx, discard_buf,
-                                      sizeof(discard_buf), &length) <= 0) {
-                break;
-            }
-            polled = 1;
-            if (length != 0) port->rejected_packets++;
         }
+        if (delivered > 0) {
+            net_barrier(port);
+            __atomic_store_n(&ring->rx_producer, port->client.rx_producer,
+                             __ATOMIC_RELEASE);
+        }
+    } else {
+        net_port_drain_discard(port, &polled);
     }
     if (polled && port->hw_ops->rx_notify) {
         port->hw_ops->rx_notify(port->hw_ctx);
@@ -402,6 +422,20 @@ NevaStatus neva_net_port_serve_call(NevaNetPort* port,
     if (call->object_type != NEVA_OBJECT_TYPE_REMOTE_OBJECT) {
         return NEVA_STATUS_BAD_HANDLE;
     }
+    if (call->interface_id == NEVA_NET_DRIVER_INTERFACE_ID) {
+        if (call->method == NET_DRIVER_RPC_KICK && call->payload_length == 0) {
+            NevaStatus status = neva_net_port_process_tx(port);
+            if (port->hw_ops->service_irq) {
+                port->hw_ops->service_irq(port->hw_ctx);
+            }
+            neva_net_port_process_rx(port);
+            return status;
+        }
+        if (call->method == NET_DRIVER_RPC_CLOSE && call->payload_length == 0) {
+            neva_net_port_close_client(port);
+            return NEVA_STATUS_OK;
+        }
+    }
     NevaNetHwInfo hw_info;
     if (port->hw_ops->query_info(port->hw_ctx, &hw_info) < 0) {
         return NEVA_STATUS_IO;
@@ -452,16 +486,6 @@ NevaStatus neva_net_port_serve_call(NevaNetPort* port,
     }
     if (call->method == NET_DRIVER_RPC_OPEN_RING) {
         return open_ring(port, call, &hw_info);
-    }
-    if (call->method == NET_DRIVER_RPC_KICK && call->payload_length == 0) {
-        NevaStatus status = neva_net_port_process_tx(port);
-        if (port->hw_ops->service_irq) port->hw_ops->service_irq(port->hw_ctx);
-        neva_net_port_process_rx(port);
-        return status;
-    }
-    if (call->method == NET_DRIVER_RPC_CLOSE && call->payload_length == 0) {
-        neva_net_port_close_client(port);
-        return NEVA_STATUS_OK;
     }
     return NEVA_STATUS_NOT_SUPPORTED;
 }
@@ -540,9 +564,16 @@ int neva_net_port_run_service(const NevaNetHwOps* hw_ops, void* hw_ctx,
                                         : net_startup_handle("system", 0);
     uint64_t counter_freq = system_handle
         ? sys_rpc(system_handle, SYSTEM_RPC_COUNTER_FREQUENCY, 0, 0) : 0;
+    int need_rx_poll = 1;
     while (1) {
-        if (hw_ops->service_irq) hw_ops->service_irq(hw_ctx);
-        neva_net_port_process_rx(&port);
+        int irq_pending = (hw_ops && hw_ops->has_pending_irq)
+            ? hw_ops->has_pending_irq(hw_ctx)
+            : (wake_event ? 1 : 0);
+        if (need_rx_poll || !wake_event || irq_pending) {
+            if (hw_ops->service_irq) hw_ops->service_irq(hw_ctx);
+            neva_net_port_process_rx(&port);
+            need_rx_poll = 0;
+        }
         uint64_t deadline = NEVA_DEADLINE_INFINITE;
         if (!wake_event) {
             uint64_t now_ns = 0;
@@ -564,10 +595,16 @@ int neva_net_port_run_service(const NevaNetHwOps* hw_ops, void* hw_ctx,
         if (call.status == NEVA_STATUS_WOULD_BLOCK
             || call.status == NEVA_STATUS_TIMED_OUT
             || call.status == NEVA_STATUS_CANCELLED) {
+            need_rx_poll = 1;
             continue;
         }
         if (call.status != NEVA_STATUS_OK) return -1;
         NevaStatus status = neva_net_port_serve_call(&port, &call);
+        if (call.interface_id == NEVA_NET_DRIVER_INTERFACE_ID
+            && call.method == NET_DRIVER_RPC_OPEN_RING
+            && status == NEVA_STATUS_OK) {
+            need_rx_poll = 1;
+        }
         if (sys_service_reply(binding, call.invocation,
                               (uint64_t)(int64_t)status, 0)
             != NEVA_STATUS_OK) {

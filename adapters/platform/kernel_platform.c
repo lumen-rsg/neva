@@ -13,6 +13,8 @@
 #define FDT_FALLBACK_SCAN_BYTES 0x100000UL
 
 static DtbInfo g_boot_dtb;
+static BootMemoryMap g_boot_mem_map;
+static int g_boot_mem_valid;
 static uintptr_t g_boot_dtb_va;
 
 extern IConsole* pl011_uart_init(void);
@@ -103,11 +105,23 @@ static int bootargs_has_token(const char* bootargs, const char* token) {
     return 0;
 }
 
+static uint32_t read_be32(uintptr_t addr) {
+    const uint8_t* b = (const uint8_t*)addr;
+    return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16)
+        | ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+}
+
 int platform_boot_discover(uintptr_t boot_arg, DeviceInfo* out_info) {
     if (!out_info) return -1;
     *out_info = (DeviceInfo){ 0 };
+    g_boot_mem_valid = 0;
     g_boot_dtb_va = scan_fdt_fallback(boot_arg);
-    if (g_boot_dtb_va == 0 || dtb_parse(g_boot_dtb_va, &g_boot_dtb) < 0) {
+    if (g_boot_dtb_va == 0) return -1;
+
+    uint32_t dtb_total = read_be32(g_boot_dtb_va + 4U);
+    if (dtb_parse_memory(g_boot_dtb_va, dtb_total, &g_boot_dtb, &g_boot_mem_map) == 0) {
+        g_boot_mem_valid = 1;
+    } else if (dtb_parse(g_boot_dtb_va, &g_boot_dtb) < 0) {
         g_boot_dtb_va = 0;
         return -1;
     }
@@ -165,8 +179,13 @@ int kernel_boot_memory(const DeviceInfo* info, BootMemoryMap* map) {
         || g_boot_dtb.timer_intid != 30) {
         return -1;
     }
-    if (dtb_parse_memory(g_boot_dtb_va, g_boot_dtb.dtb_size, &g_boot_dtb, map) < 0
-        || !pmm_metadata_size(map)) return -1;
+    if (g_boot_mem_valid) {
+        *map = g_boot_mem_map;
+    } else if (dtb_parse_memory(g_boot_dtb_va, g_boot_dtb.dtb_size,
+                                &g_boot_dtb, map) < 0) {
+        return -1;
+    }
+    if (!pmm_metadata_size(map)) return -1;
     uintptr_t image = kernel_image_to_physical((void*)KERNEL_IMAGE_BASE);
     uintptr_t end = kernel_image_to_physical(__end);
     for (size_t i = 0; i < map->bank_count; i++) {
@@ -237,7 +256,9 @@ static int sd_access(uint32_t offset, int write, uint32_t* value) {
     if (write && offset == 0 && (*value & ((1U << 25) | (1U << 5)))) return -1;
     if (write) *sd_register(offset) = *value;
     else *value = *sd_register(offset);
-    __asm__ volatile("dsb sy" ::: "memory");
+    if (offset != 0x200U) {
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
     return 0;
 }
 

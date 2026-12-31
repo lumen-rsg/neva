@@ -25,7 +25,7 @@ typedef struct {
 // Static command/result storage survives handle destruction and process reaping.
 // The hardware's private DMA arena is likewise never owned by an EL0 mapping.
 static struct {
-    SpinLock lock;
+    _Alignas(64) SpinLock lock;
     UsbTransport* transport;
     NevaObject* domain;
     uint64_t generation, transport_generation;
@@ -85,7 +85,7 @@ static uint64_t lease_rpc_submit(const UsbLease* lease,
             .request = input.request, .value = input.value, .index = input.index,
             .length = input.length,
         };
-        for (size_t i = 0; i < sizeof(input.data); i++) g_usb.request.data[i] = input.data[i];
+        __builtin_memcpy(g_usb.request.data, input.data, sizeof(input.data));
         g_usb.result = (NevaUsbResultV1){
             .magic = NEVA_USB_RESULT_MAGIC, .version = NEVA_USB_ABI_VERSION,
             .size = sizeof(g_usb.result), .generation = lease->generation,
@@ -111,7 +111,7 @@ static uint64_t lease_rpc_query(const UsbLease* lease,
     if (g_usb.cancel) {
         result.status = NEVA_STATUS_CANCELLED;
         result.actual_length = result.speed = 0;
-        for (size_t i = 0; i < sizeof(result.data); i++) result.data[i] = 0;
+        __builtin_memset(result.data, 0, sizeof(result.data));
     }
     unlock(flags);
     return copy_to_rpc(message, message->arg0, &result, sizeof(result)) < 0
@@ -244,12 +244,12 @@ int usb_service_idle(void) {
     return idle;
 }
 
-void usb_service_pump(void) {
+static int usb_service_pump_once(void) {
     uint64_t flags = spinlock_acquire_irqsave(&g_usb.lock);
     if (!g_usb.active || g_usb.pumping || (!g_usb.cancel
         && g_usb.result.state != NEVA_USB_OPENING && g_usb.result.state != NEVA_USB_QUEUED)) {
         unlock(flags);
-        return;
+        return 0;
     }
     g_usb.pumping = 1;
     uint32_t opening = g_usb.result.state == NEVA_USB_OPENING;
@@ -277,10 +277,18 @@ void usb_service_pump(void) {
         g_usb.result.status = status;
         g_usb.result.actual_length = output.actual_length;
         g_usb.result.speed = output.speed;
-        for (size_t i = 0; i < sizeof(output.data); i++) g_usb.result.data[i] = output.data[i];
+        size_t copy_len = output.actual_length <= sizeof(g_usb.result.data)
+            ? output.actual_length : sizeof(g_usb.result.data);
+        if (copy_len > 0U) {
+            __builtin_memcpy(g_usb.result.data, output.data, copy_len);
+        }
+        if (copy_len < sizeof(g_usb.result.data)) {
+            __builtin_memset(g_usb.result.data + copy_len, 0,
+                             sizeof(g_usb.result.data) - copy_len);
+        }
         g_usb.pumping = 0;
         unlock(flags);
-        return;
+        return 1;
     }
     unlock(flags);
     if (transport_generation && info.state == USB_TRANSPORT_READY)
@@ -293,10 +301,15 @@ void usb_service_pump(void) {
     g_usb.result.status = info.state != USB_TRANSPORT_IDLE ? NEVA_STATUS_IO
         : g_usb.cancel ? NEVA_STATUS_CANCELLED : status;
     g_usb.result.actual_length = g_usb.result.speed = 0;
-    for (size_t i = 0; i < sizeof(g_usb.result.data); i++) g_usb.result.data[i] = 0;
+    __builtin_memset(g_usb.result.data, 0, sizeof(g_usb.result.data));
     g_usb.active = g_usb.pumping = g_usb.cancel = 0;
     unlock(flags);
     object_release(domain);
+    return 1;
+}
+
+void usb_service_pump(void) {
+    (void)usb_service_pump_once();
 }
 
 #ifndef NEVA_HOST_TEST
@@ -304,8 +317,9 @@ static IConsole* g_usb_console;
 static uint32_t g_reset_method;
 
 static _Noreturn void usb_worker(void) {
+    uint32_t busy_burst = 0U;
     for (;;) {
-        usb_service_pump();
+        int did_work = usb_service_pump_once();
         const IConsoleVTable* console = (const IConsoleVTable*)g_usb_console->base.vtable;
         char c = console->getc(g_usb_console);
         if (c == 'h') {
@@ -318,9 +332,17 @@ static _Noreturn void usb_worker(void) {
             LOG_INFO0("KERNEL_PROBE_RESETTING\n");
             (void)platform_system_reset(g_reset_method);
         }
+        // Back off when idle to avoid 1000 Hz wakeups while preserving prompt
+        // responsiveness during active USB transfers.
+        if (did_work && busy_burst < 8U) {
+            busy_burst++;
+            continue;
+        }
+        busy_burst = 0U;
+        uint64_t sleep_ms = did_work ? 1ULL : (usb_service_idle() ? 25ULL : 4ULL);
         // SVC saves this EL1 thread's continuation before blocking, just as
         // for EL0. WFE alone consumes our own lock-release SEV and busy-loops.
-        arch_kernel_sleep_ms(1);
+        arch_kernel_sleep_ms(sleep_ms);
     }
 }
 

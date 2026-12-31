@@ -4,6 +4,9 @@
 #include "kernel_address.h"
 #include "timekeeping.h"
 #include "debug.h"
+#if defined(NEVA_USB_SERVICE) && NEVA_USB_SERVICE
+#include "arch_cpu.h"
+#endif
 
 #define XHCI_BASE 0xfc000000UL
 #define XHCI_BYTES 0x10000U
@@ -90,7 +93,20 @@ static void invalidate(const void* p, size_t bytes) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+static size_t align_cache_span(size_t bytes, size_t max_bytes) {
+    if (bytes == 0U) return 0U;
+    size_t mask = g_cache_line - 1U;
+    size_t aligned = (bytes + mask) & ~mask;
+    return aligned > max_bytes ? max_bytes : aligned;
+}
+
 static void delay_ms(uint32_t ms) {
+#if defined(NEVA_USB_SERVICE) && NEVA_USB_SERVICE
+    if (ms > 0U) {
+        arch_kernel_sleep_ms(ms);
+        return;
+    }
+#endif
     uint64_t deadline = timekeeping_deadline_after_ms(ms);
     while (!timekeeping_deadline_reached(timekeeping_monotonic_ticks(), deadline))
         __asm__ volatile("yield");
@@ -98,8 +114,17 @@ static void delay_ms(uint32_t ms) {
 
 static int wait_bits(uint32_t offset, uint32_t mask, uint32_t wanted, uint32_t ms) {
     uint64_t deadline = timekeeping_deadline_after_ms(ms);
+    uint32_t spins = 0U;
     do {
         if ((reg_read(offset) & mask) == wanted) return 0;
+#if defined(NEVA_USB_SERVICE) && NEVA_USB_SERVICE
+        if (++spins >= 64U) {
+            arch_kernel_sleep_ms(1);
+            continue;
+        }
+#else
+        (void)spins;
+#endif
         __asm__ volatile("yield");
     } while (!timekeeping_deadline_reached(timekeeping_monotonic_ticks(), deadline));
     LOG_INFO_X("USB_PROBE: wait offset=", offset);
@@ -129,9 +154,18 @@ static int poll_event(Trb* out) {
 }
 
 static int next_event(Trb* out, uint64_t deadline) {
+    uint32_t spins = 0U;
     do {
         int status = poll_event(out);
         if (status != 1) return status;
+#if defined(NEVA_USB_SERVICE) && NEVA_USB_SERVICE
+        if (++spins >= 64U) {
+            arch_kernel_sleep_ms(1);
+            continue;
+        }
+#else
+        (void)spins;
+#endif
         __asm__ volatile("yield");
     } while (!timekeeping_deadline_reached(timekeeping_monotonic_ticks(), deadline));
     LOG_INFO_X("USB_PROBE: event timeout status=", reg_read(g_op + 4));
@@ -187,9 +221,12 @@ static Trb* transfer_append(uint64_t parameter, uint32_t status, uint32_t contro
 static int control_transfer(const UsbTransportRequest* request, UsbTransportResult* result) {
     uint16_t length = request->length;
     int input = (request->request_type & 0x80) != 0;
-    for (size_t i = 0; i < sizeof(g_dma.data); i++) g_dma.data[i] = 0;
-    if (!input) for (size_t i = 0; i < length; i++) g_dma.data[i] = request->data[i];
-    clean(g_dma.data, sizeof(g_dma.data));
+    size_t dma_span = align_cache_span(length, sizeof(g_dma.data));
+    if (dma_span > 0U) {
+        __builtin_memset(g_dma.data, 0, dma_span);
+        if (!input && length > 0U) __builtin_memcpy(g_dma.data, request->data, length);
+        clean(g_dma.data, dma_span);
+    }
     uint64_t setup = request->request_type | ((uint64_t)request->request << 8)
         | ((uint64_t)request->value << 16) | ((uint64_t)request->index << 32)
         | ((uint64_t)length << 48);
@@ -221,9 +258,9 @@ static int control_transfer(const UsbTransportRequest* request, UsbTransportResu
             LOG_INFO_X("USB_TRANSPORT: transfer event status=", event.status);
             return -1;
         }
-        invalidate(g_dma.data, sizeof(g_dma.data));
+        if (dma_span > 0U) invalidate(g_dma.data, dma_span);
         result->actual_length = actual;
-        if (input) for (size_t i = 0; i < actual; i++) result->data[i] = g_dma.data[i];
+        if (input && actual > 0U) __builtin_memcpy(result->data, g_dma.data, actual);
         return 0;
     }
     return -1;
@@ -291,10 +328,10 @@ static int interrupt_configure(const UsbTransportRequest* request) {
     // Copy only the slot context; EP0 is unchanged. Context Entries names the
     // highest enabled endpoint, not the number of endpoints.
     invalidate(g_dma.output, sizeof(g_dma.output));
-    for (size_t i = 0; i < sizeof(g_dma.input); i++) g_dma.input[i] = 0;
+    __builtin_memset(g_dma.input, 0, sizeof(g_dma.input));
     uint32_t* input = (uint32_t*)g_dma.input;
     uint32_t* slot = (uint32_t*)(g_dma.input + g_context_bytes);
-    for (size_t i = 0; i < g_context_bytes; i++) ((uint8_t*)slot)[i] = g_dma.output[i];
+    __builtin_memcpy(slot, g_dma.output, g_context_bytes);
     input[1] = 1U | (1U << id);
     slot[0] = (slot[0] & ~(31U << 27)) | (id << 27);
     uint32_t* ep = (uint32_t*)(g_dma.input + (id + 1) * g_context_bytes);
@@ -325,8 +362,9 @@ static int interrupt_poll(const UsbTransportRequest* request, UsbTransportResult
             g_interrupt_cycle ^= CYCLE;
         }
         // Only reuse this buffer after the preceding TD's matching completion.
-        for (size_t i = 0; i < sizeof(g_dma.interrupt_data); i++) g_dma.interrupt_data[i] = 0;
-        clean(g_dma.interrupt_data, sizeof(g_dma.interrupt_data));
+        size_t intr_span = align_cache_span(request->length, sizeof(g_dma.interrupt_data));
+        __builtin_memset(g_dma.interrupt_data, 0, intr_span);
+        clean(g_dma.interrupt_data, intr_span);
         g_interrupt_pending = &g_dma.interrupt[g_interrupt_next++];
         uint32_t control = TYPE(1) | IOC | (1U << 2) | g_interrupt_cycle;
         *g_interrupt_pending = (Trb){dma_address(g_dma.interrupt_data), request->length, control ^ CYCLE};
@@ -352,9 +390,12 @@ static int interrupt_poll(const UsbTransportRequest* request, UsbTransportResult
             || event.parameter != dma_address(g_interrupt_pending)
             || (code != 1 && code != 13) || residual > request->length
             || (code == 1 && residual)) return -1;
-        invalidate(g_dma.interrupt_data, sizeof(g_dma.interrupt_data));
+        size_t intr_span = align_cache_span(request->length, sizeof(g_dma.interrupt_data));
+        invalidate(g_dma.interrupt_data, intr_span);
         result->actual_length = request->length - residual;
-        for (size_t n = 0; n < result->actual_length; n++) result->data[n] = g_dma.interrupt_data[n];
+        if (result->actual_length > 0U) {
+            __builtin_memcpy(result->data, g_dma.interrupt_data, result->actual_length);
+        }
         g_interrupt_pending = NULL;
         return 0;
     }
@@ -402,7 +443,7 @@ static int start(void) {
     reg_write(g_op, 2);
     if (wait_bits(g_op, 2, 0, 1000) || wait_bits(g_op + 4, 1U << 11, 0, 1000)
         || !(reg_read(g_op + 8) & 1)) return -1;
-    for (size_t i = 0; i < sizeof(g_dma); i++) ((uint8_t*)&g_dma)[i] = 0;
+    __builtin_memset(&g_dma, 0, sizeof(g_dma));
     g_command_next = g_event_next = g_transfer_next = 0;
     g_command_cycle = g_event_cycle = g_transfer_cycle = CYCLE;
     g_slot = g_speed = g_interrupt_id = g_interrupt_packet = g_interrupt_next = 0;

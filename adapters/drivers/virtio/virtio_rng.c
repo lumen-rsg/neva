@@ -45,7 +45,7 @@
 #define VRNG_DESC_F_WRITE         2U
 #define VRNG_QUEUE_DESIRED        8U
 #define VRNG_DMA_BUF_OFFSET       5120U
-#define VRNG_DMA_BUF_MAX          64U
+#define VRNG_DMA_BUF_MAX          1024U
 
 typedef struct {
     uint64_t addr;
@@ -72,7 +72,7 @@ typedef struct {
     VrngUsedElem ring[VRNG_QUEUE_DESIRED];
 } VrngUsed;
 
-static SpinLock g_vrng_lock;
+_Alignas(64) static SpinLock g_vrng_lock;
 static int g_vrng_lock_init = 0;
 static uintptr_t g_vrng_mmio_phys = 0;
 static uintptr_t g_vrng_ring_phys = 0;
@@ -83,11 +83,19 @@ static uint16_t g_vrng_used_idx = 0;
 static int g_vrng_active = 0;
 static int g_vrng_in_flight = 0;
 static uint32_t g_vrng_in_flight_len = 0;
-static uint64_t g_vrng_seq = 0;
+static uint32_t g_vrng_seq = 0;
 
 static void vrng_zero(volatile void* ptr, size_t len) {
+    uintptr_t addr = (uintptr_t)ptr;
+    size_t i = 0;
+    if ((addr & 7U) == 0U) {
+        volatile uint64_t* p64 = (volatile uint64_t*)ptr;
+        size_t words = len / sizeof(uint64_t);
+        for (size_t w = 0; w < words; w++) p64[w] = 0ULL;
+        i = words * sizeof(uint64_t);
+    }
     volatile uint8_t* p = (volatile uint8_t*)ptr;
-    for (size_t i = 0; i < len; i++) p[i] = 0;
+    for (; i < len; i++) p[i] = 0;
 }
 
 static inline uint32_t vrng_read32(uintptr_t phys, uint32_t offset) {
@@ -117,19 +125,24 @@ static int vrng_collect_locked(uint8_t* dst, uint32_t req_len, size_t* out_got) 
                                   sizeof(VrngUsed));
     }
     arch_memory_barrier_system();
-    if (used->idx == g_vrng_used_idx) return 0;
+    uint16_t cur_used = __atomic_load_n(&g_vrng_used_idx, __ATOMIC_RELAXED);
+    if (used->idx == cur_used) return 0;
 
-    uint32_t u_len = used->ring[g_vrng_used_idx % g_vrng_queue_num].len;
-    g_vrng_used_idx++;
+    uint32_t u_len = used->ring[cur_used % g_vrng_queue_num].len;
+    __atomic_store_n(&g_vrng_used_idx, (uint16_t)(cur_used + 1U),
+                     __ATOMIC_RELAXED);
     uint32_t ack = vrng_read32(g_vrng_mmio_phys, VRNG_MMIO_INT_STATUS);
     if (ack) vrng_write32(g_vrng_mmio_phys, VRNG_MMIO_INT_ACK, ack);
-    if (u_len > g_vrng_in_flight_len) u_len = g_vrng_in_flight_len;
+    uint32_t wipe_len = g_vrng_in_flight_len;
+    if (u_len > wipe_len) u_len = wipe_len;
     if (u_len > req_len) u_len = req_len;
     if (kernel_platform()->dma_noncoherent && u_len > 0U) {
         arch_dma_invalidate_range((uintptr_t)dma_va, u_len);
     }
-    for (uint32_t j = 0; j < u_len; j++) dst[j] = dma_va[j];
-    vrng_zero(dma_va, VRNG_DMA_BUF_MAX);
+    if (u_len > 0U) {
+        __builtin_memcpy(dst, dma_va, u_len);
+    }
+    vrng_zero(dma_va, wipe_len > 0U ? wipe_len : VRNG_DMA_BUF_MAX);
     *out_got = u_len;
     return 1;
 }
@@ -144,21 +157,22 @@ static size_t vrng_read_safe(uint8_t* dst, uint32_t req_len) {
         spinlock_irq_restore(flags);
         return 0;
     }
-    if (g_vrng_in_flight) {
+    if (__atomic_load_n(&g_vrng_in_flight, __ATOMIC_RELAXED)) {
         // A prior call timed out with a live descriptor in hardware; collect
         // it if now complete without overwriting the pending descriptor.
         size_t got = 0;
         if (vrng_collect_locked(dst, req_len, &got)) {
-            g_vrng_in_flight = 0;
+            __atomic_store_n(&g_vrng_in_flight, 0, __ATOMIC_RELEASE);
             g_vrng_in_flight_len = 0;
         }
         spinlock_release(&g_vrng_lock);
         spinlock_irq_restore(flags);
         return got;
     }
-    g_vrng_in_flight = 1;
+    uint32_t my_seq = __atomic_load_n(&g_vrng_seq, __ATOMIC_RELAXED) + 1U;
+    __atomic_store_n(&g_vrng_seq, my_seq, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_vrng_in_flight, 1, __ATOMIC_RELEASE);
     g_vrng_in_flight_len = req_len;
-    uint64_t my_seq = ++g_vrng_seq;
 
     volatile VrngDesc* desc = (volatile VrngDesc*)g_vrng_ring_va;
     volatile VrngAvail* avail = (volatile VrngAvail*)(g_vrng_ring_va + 128U);
@@ -185,7 +199,7 @@ static size_t vrng_read_safe(uint8_t* dst, uint32_t req_len) {
     for (int i = 0; i < 256; i++) {
         size_t got = 0;
         if (vrng_collect_locked(dst, req_len, &got)) {
-            g_vrng_in_flight = 0;
+            __atomic_store_n(&g_vrng_in_flight, 0, __ATOMIC_RELEASE);
             g_vrng_in_flight_len = 0;
             spinlock_release(&g_vrng_lock);
             spinlock_irq_restore(flags);
@@ -196,17 +210,32 @@ static size_t vrng_read_safe(uint8_t* dst, uint32_t req_len) {
     spinlock_irq_restore(flags);
 
     // Slow path for asynchronous devices: poll with lock released and IRQs
-    // enabled, taking the lock only briefly to inspect/complete the ring.
+    // enabled, taking the lock only when used->idx advances or state changes.
+    volatile VrngUsed* used = (volatile VrngUsed*)(g_vrng_ring_va + 4096U);
+    int noncoherent = kernel_platform()->dma_noncoherent;
     for (int round = 0; round < 10000; round++) {
+        if (!__atomic_load_n(&g_vrng_in_flight, __ATOMIC_ACQUIRE)
+            || __atomic_load_n(&g_vrng_seq, __ATOMIC_ACQUIRE) != my_seq) {
+            return 0;
+        }
+        if (noncoherent) {
+            arch_dma_invalidate_range((uintptr_t)(g_vrng_ring_va + 4096U),
+                                      sizeof(VrngUsed));
+        }
+        arch_memory_barrier_system();
+        if (used->idx == __atomic_load_n(&g_vrng_used_idx, __ATOMIC_RELAXED)) {
+            continue;
+        }
         flags = spinlock_acquire_irqsave(&g_vrng_lock);
-        if (!g_vrng_in_flight || g_vrng_seq != my_seq) {
+        if (!__atomic_load_n(&g_vrng_in_flight, __ATOMIC_RELAXED)
+            || __atomic_load_n(&g_vrng_seq, __ATOMIC_RELAXED) != my_seq) {
             spinlock_release(&g_vrng_lock);
             spinlock_irq_restore(flags);
             return 0;
         }
         size_t got = 0;
         if (vrng_collect_locked(dst, req_len, &got)) {
-            g_vrng_in_flight = 0;
+            __atomic_store_n(&g_vrng_in_flight, 0, __ATOMIC_RELEASE);
             g_vrng_in_flight_len = 0;
             spinlock_release(&g_vrng_lock);
             spinlock_irq_restore(flags);
@@ -220,9 +249,10 @@ static size_t vrng_read_safe(uint8_t* dst, uint32_t req_len) {
     // live pending descriptor while hardware may still DMA into dma_va.
     flags = spinlock_acquire_irqsave(&g_vrng_lock);
     size_t got = 0;
-    if (g_vrng_in_flight && g_vrng_seq == my_seq
+    if (__atomic_load_n(&g_vrng_in_flight, __ATOMIC_RELAXED)
+        && __atomic_load_n(&g_vrng_seq, __ATOMIC_RELAXED) == my_seq
         && vrng_collect_locked(dst, req_len, &got)) {
-        g_vrng_in_flight = 0;
+        __atomic_store_n(&g_vrng_in_flight, 0, __ATOMIC_RELEASE);
         g_vrng_in_flight_len = 0;
     }
     spinlock_release(&g_vrng_lock);
@@ -323,8 +353,9 @@ int platform_hw_rng_init(const DeviceInfo* info) {
         g_vrng_ring_va = vring_va;
         g_vrng_queue_num = qnum;
         g_vrng_avail_idx = 0;
-        g_vrng_used_idx = 0;
-        g_vrng_in_flight = 0;
+        __atomic_store_n(&g_vrng_used_idx, 0U, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_vrng_in_flight, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_vrng_seq, 0U, __ATOMIC_RELEASE);
         g_vrng_in_flight_len = 0;
         g_vrng_active = 1;
         spinlock_release(&g_vrng_lock);

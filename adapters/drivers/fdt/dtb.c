@@ -236,7 +236,7 @@ static int parse(uintptr_t dtb_base, size_t available, DtbInfo* info, BootMemory
         return -1;
     }
 
-    for (size_t i = 0; i < sizeof(*info); i++) ((uint8_t*)info)[i] = 0;
+    __builtin_memset(info, 0, sizeof(*info));
     if (map) {
         *map = (BootMemoryMap){0};
         for (uint32_t i = reserve_offset; i + 16 < reserve_offset + reserve_size; i += 16) {
@@ -281,7 +281,7 @@ static int parse(uintptr_t dtb_base, size_t available, DtbInfo* info, BootMemory
             if (aligned > struct_size - position) return -1;
 
             NodeState* node = &stack[depth];
-            for (size_t i = 0; i < sizeof(*node); i++) ((uint8_t*)node)[i] = 0;
+            __builtin_memset(node, 0, sizeof(*node));
             node->name = (const char*)structure + position;
             node->name_length = name_length;
             node->cpu_enabled = 1;
@@ -375,145 +375,22 @@ static int parse(uintptr_t dtb_base, size_t available, DtbInfo* info, BootMemory
 
             if (string_equals(property_name, property_name_length, "#address-cells")) {
                 if (property_length != 4) return -1;
-                node->address_cells = be32(data);
+                uint32_t cells = be32(data);
+                node->address_cells = cells;
+                if (depth == 1) root_address_cells = cells;
+                if (node->is_cpus) {
+                    cpu_address_cells = cells;
+                    if (cpu_address_cells != 1 && cpu_address_cells != 2) return -1;
+                }
             } else if (string_equals(property_name, property_name_length, "#size-cells")) {
                 if (property_length != 4) return -1;
-                node->size_cells = be32(data);
+                uint32_t cells = be32(data);
+                node->size_cells = cells;
+                if (depth == 1) root_size_cells = cells;
             } else if (string_equals(property_name, property_name_length, "ranges")) {
                 node->empty_ranges = property_length == 0;
-            } else if (string_equals(property_name, property_name_length, "device_type")) {
-                node->memory_type = property_string_equals(data, property_length, "memory");
-            }
-            if (depth == 1 && property_length == 4) {
-                if (string_equals(property_name, property_name_length, "#address-cells")) {
-                    root_address_cells = be32(data);
-                } else if (string_equals(property_name, property_name_length, "#size-cells")) {
-                    root_size_cells = be32(data);
-                }
-            }
-            if (string_equals(property_name, property_name_length, "compatible")) {
-                node->is_gic_v3 = string_list_contains(data, property_length, "arm,gic-v3");
-                node->is_arch_timer = string_list_contains(data, property_length, "arm,armv8-timer");
-                node->is_smmu_v3 = string_list_contains(data, property_length, "arm,smmu-v3");
-            } else if (string_equals(property_name, property_name_length, "reg")) {
-                node->reg_data = data;
-                node->reg_length = property_length;
-            } else if (string_equals(property_name, property_name_length, "interrupts")) {
-                node->interrupts = data;
-                node->interrupts_length = property_length;
-            } else if (string_equals(property_name, property_name_length, "#interrupt-cells")
-                       && property_length == 4) {
-                node->interrupt_cells = be32(data);
-            } else if (string_equals(property_name, property_name_length, "phandle")
-                       && property_length == 4) {
-                node->phandle = be32(data);
-            } else if (string_equals(property_name, property_name_length, "interrupt-parent")
-                       && property_length == 4) {
-                node->interrupt_parent = be32(data);
-            } else if (string_equals(property_name, property_name_length, "status")) {
-                node->resource_disabled = (depth > 1 && stack[depth - 2].resource_disabled)
-                    || (!property_string_equals(data, property_length, "okay")
-                        && !property_string_equals(data, property_length, "ok"));
-            }
-
-            // These are diagnostic labels, never authority for MMIO or allocation.
-            char* label = NULL;
-            size_t label_capacity = 0;
-            if (depth == 1 && string_equals(property_name, property_name_length, "model")) {
-                label = info->model;
-                label_capacity = sizeof(info->model);
-            } else if (depth == 1
-                       && string_equals(property_name, property_name_length, "compatible")) {
-                label = info->primary_compatible;
-                label_capacity = sizeof(info->primary_compatible);
-            } else if (depth == 2 && node_name_matches(node, "chosen")
-                       && string_equals(property_name, property_name_length, "stdout-path")) {
-                label = info->stdout_path;
-                label_capacity = sizeof(info->stdout_path);
-            } else if (depth == 2 && node_name_matches(node, "chosen")
-                       && string_equals(property_name, property_name_length, "bootargs")) {
-                label = info->bootargs;
-                label_capacity = sizeof(info->bootargs);
-            }
-            if (label && copy_property_string(label, label_capacity, data, property_length) < 0) {
-                return -1;
-            }
-
-            if (node->is_psci && string_equals(property_name, property_name_length, "method")) {
-                if (property_string_equals(data, property_length, "hvc")) {
-                    info->psci_conduit = PSCI_CONDUIT_HVC;
-                } else if (property_string_equals(data, property_length, "smc")) {
-                    info->psci_conduit = PSCI_CONDUIT_SMC;
-                } else {
-                    return -1;
-                }
-            } else if (node->is_cpus
-                       && string_equals(property_name, property_name_length,
-                                        "#address-cells")) {
-                if (property_length != 4) return -1;
-                cpu_address_cells = be32(data);
-                if (cpu_address_cells != 1 && cpu_address_cells != 2) return -1;
-            } else if (node->is_cpu) {
-                if (string_equals(property_name, property_name_length, "device_type")) {
-                    if (!property_string_equals(data, property_length, "cpu")) return -1;
-                    node->cpu_has_device_type = 1;
-                } else if (string_equals(property_name, property_name_length, "status")) {
-                    if (property_string_equals(data, property_length, "disabled")) {
-                        node->cpu_enabled = 0;
-                    } else if (!property_string_equals(data, property_length, "okay")
-                               && !property_string_equals(data, property_length, "ok")) {
-                        return -1;
-                    }
-                } else if (string_equals(property_name, property_name_length, "reg")) {
-                    if (cpu_address_cells == 0
-                        || property_length != cpu_address_cells * sizeof(uint32_t)) {
-                        return -1;
-                    }
-                    node->cpu_mpidr = cpu_address_cells == 1 ? be32(data) : be64(data);
-                    node->cpu_has_reg = 1;
-                } else if (string_equals(property_name, property_name_length,
-                                         "enable-method")) {
-                    node->cpu_enable_method = property_string_equals(
-                        data, property_length, "psci")
-                        ? DTB_CPU_ENABLE_PSCI : DTB_CPU_ENABLE_UNSUPPORTED;
-                }
-            } else if ((node_name_matches(node, "pl011")
-                        || node_name_matches(node, "uart"))
-                       && string_equals(property_name, property_name_length, "reg")) {
-                if (property_length >= 16) info->uart_base = (uintptr_t)be64(data);
-            } else if ((node_name_matches(node, "pl031")
-                        || node_name_matches(node, "rtc"))
-                       && string_equals(property_name, property_name_length, "reg")) {
-                if (property_length >= 16) info->rtc_base = (uintptr_t)be64(data);
-            } else if (node_name_matches(node, "intc")
-                       && string_equals(property_name, property_name_length, "reg")) {
-                if (property_length >= 32) {
-                    info->gicd_base = (uintptr_t)be64(data);
-                    info->gicr_base = (uintptr_t)be64(data + 16);
-                }
-            } else if (node_name_matches(node, "virtio_mmio")) {
-                if (string_equals(property_name, property_name_length, "reg")) {
-                    if (property_length >= 16 && info->virtio_mmio_base == 0) {
-                        info->virtio_mmio_base = (uintptr_t)be64(data);
-                    }
-                    info->virtio_mmio_count++;
-                } else if (string_equals(property_name, property_name_length,
-                                         "interrupts")) {
-                    // GIC interrupt specifiers are <type, number, flags>.
-                    // The first cell is zero for an SPI; the SPI-relative
-                    // number is the second cell and architectural INTIDs add 32.
-                    if (property_length >= 12 && be32(data) == 0
-                        && info->virtio_spi_base == 0) {
-                        info->virtio_spi_base = be32(data + 4) + 32;
-                    }
-                }
-            } else if (node_name_matches(node, "pcie")) {
-                if (string_equals(property_name, property_name_length, "reg")) {
-                    if (property_length >= 16) {
-                        info->pcie_ecam_base = be64(data);
-                        info->pcie_ecam_size = (size_t)be64(data + 8);
-                    }
-                } else if (string_equals(property_name, property_name_length, "ranges")) {
+                if (!node->is_psci && !node->is_cpus && !node->is_cpu
+                    && node_name_matches(node, "pcie")) {
                     for (uint32_t off = 0; off + 28U <= property_length; off += 28U) {
                         const uint8_t* p = data + off;
                         uint32_t space = (be32(p) >> 24) & 3U;
@@ -527,24 +404,136 @@ static int parse(uintptr_t dtb_base, size_t available, DtbInfo* info, BootMemory
                             info->pcie_mmio64_size = sz;
                         }
                     }
-                } else if (string_equals(property_name, property_name_length,
-                                         "interrupt-map")) {
-                    for (uint32_t off = 0; off + 40U <= property_length; off += 40U) {
-                        const uint8_t* p = data + off;
-                        uint32_t child_hi = be32(p);
-                        uint32_t pin = be32(p + 12);
-                        uint32_t irq_type = be32(p + 28);
-                        uint32_t irq_num = be32(p + 32);
-                        if (child_hi == 0U && pin >= 1U && pin <= 4U && irq_type == 0U) {
-                            info->pcie_intx_spi[pin - 1U] = irq_num + 32U;
-                        }
+                }
+            } else if (string_equals(property_name, property_name_length, "device_type")) {
+                node->memory_type = property_string_equals(data, property_length, "memory");
+                if (node->is_cpu) {
+                    if (!property_string_equals(data, property_length, "cpu")) return -1;
+                    node->cpu_has_device_type = 1;
+                }
+            } else if (string_equals(property_name, property_name_length, "compatible")) {
+                node->is_gic_v3 = string_list_contains(data, property_length, "arm,gic-v3");
+                node->is_arch_timer = string_list_contains(data, property_length, "arm,armv8-timer");
+                node->is_smmu_v3 = string_list_contains(data, property_length, "arm,smmu-v3");
+                if (depth == 1
+                    && copy_property_string(info->primary_compatible,
+                                            sizeof(info->primary_compatible),
+                                            data, property_length) < 0) {
+                    return -1;
+                }
+            } else if (string_equals(property_name, property_name_length, "reg")) {
+                node->reg_data = data;
+                node->reg_length = property_length;
+                if (node->is_cpu) {
+                    if (cpu_address_cells == 0
+                        || property_length != cpu_address_cells * sizeof(uint32_t)) {
+                        return -1;
+                    }
+                    node->cpu_mpidr = cpu_address_cells == 1 ? be32(data) : be64(data);
+                    node->cpu_has_reg = 1;
+                } else if (node_name_matches(node, "pl011")
+                           || node_name_matches(node, "uart")) {
+                    if (property_length >= 16) info->uart_base = (uintptr_t)be64(data);
+                } else if (node_name_matches(node, "pl031")
+                           || node_name_matches(node, "rtc")) {
+                    if (property_length >= 16) info->rtc_base = (uintptr_t)be64(data);
+                } else if (node_name_matches(node, "intc")) {
+                    if (property_length >= 32) {
+                        info->gicd_base = (uintptr_t)be64(data);
+                        info->gicr_base = (uintptr_t)be64(data + 16);
+                    }
+                } else if (node_name_matches(node, "virtio_mmio")) {
+                    if (property_length >= 16 && info->virtio_mmio_base == 0) {
+                        info->virtio_mmio_base = (uintptr_t)be64(data);
+                    }
+                    info->virtio_mmio_count++;
+                } else if (node_name_matches(node, "pcie")) {
+                    if (property_length >= 16) {
+                        info->pcie_ecam_base = be64(data);
+                        info->pcie_ecam_size = (size_t)be64(data + 8);
+                    }
+                } else if (node_name_matches(node, "memory")) {
+                    if (property_length >= 16) {
+                        info->ram_base = (uintptr_t)be64(data);
+                        info->ram_size = (size_t)be64(data + 8);
                     }
                 }
-            } else if (node_name_matches(node, "memory")
-                       && string_equals(property_name, property_name_length, "reg")) {
-                if (property_length >= 16) {
-                    info->ram_base = (uintptr_t)be64(data);
-                    info->ram_size = (size_t)be64(data + 8);
+            } else if (string_equals(property_name, property_name_length, "interrupts")) {
+                node->interrupts = data;
+                node->interrupts_length = property_length;
+                if (!node->is_psci && !node->is_cpus && !node->is_cpu
+                    && node_name_matches(node, "virtio_mmio")) {
+                    // GIC interrupt specifiers are <type, number, flags>.
+                    // The first cell is zero for an SPI; the SPI-relative
+                    // number is the second cell and architectural INTIDs add 32.
+                    if (property_length >= 12 && be32(data) == 0
+                        && info->virtio_spi_base == 0) {
+                        info->virtio_spi_base = be32(data + 4) + 32;
+                    }
+                }
+            } else if (string_equals(property_name, property_name_length, "#interrupt-cells")
+                       && property_length == 4) {
+                node->interrupt_cells = be32(data);
+            } else if (string_equals(property_name, property_name_length, "phandle")
+                       && property_length == 4) {
+                node->phandle = be32(data);
+            } else if (string_equals(property_name, property_name_length, "interrupt-parent")
+                       && property_length == 4) {
+                node->interrupt_parent = be32(data);
+            } else if (string_equals(property_name, property_name_length, "status")) {
+                int is_ok = property_string_equals(data, property_length, "okay")
+                    || property_string_equals(data, property_length, "ok");
+                node->resource_disabled =
+                    (depth > 1 && stack[depth - 2].resource_disabled) || !is_ok;
+                if (node->is_cpu) {
+                    if (property_string_equals(data, property_length, "disabled")) {
+                        node->cpu_enabled = 0;
+                    } else if (!is_ok) {
+                        return -1;
+                    }
+                }
+            } else if (depth == 1 && string_equals(property_name, property_name_length, "model")) {
+                if (copy_property_string(info->model, sizeof(info->model),
+                                         data, property_length) < 0) {
+                    return -1;
+                }
+            } else if (depth == 2 && node_name_matches(node, "chosen")) {
+                if (string_equals(property_name, property_name_length, "stdout-path")) {
+                    if (copy_property_string(info->stdout_path, sizeof(info->stdout_path),
+                                             data, property_length) < 0) {
+                        return -1;
+                    }
+                } else if (string_equals(property_name, property_name_length, "bootargs")) {
+                    if (copy_property_string(info->bootargs, sizeof(info->bootargs),
+                                             data, property_length) < 0) {
+                        return -1;
+                    }
+                }
+            } else if (node->is_psci
+                       && string_equals(property_name, property_name_length, "method")) {
+                if (property_string_equals(data, property_length, "hvc")) {
+                    info->psci_conduit = PSCI_CONDUIT_HVC;
+                } else if (property_string_equals(data, property_length, "smc")) {
+                    info->psci_conduit = PSCI_CONDUIT_SMC;
+                } else {
+                    return -1;
+                }
+            } else if (node->is_cpu
+                       && string_equals(property_name, property_name_length, "enable-method")) {
+                node->cpu_enable_method = property_string_equals(
+                    data, property_length, "psci")
+                    ? DTB_CPU_ENABLE_PSCI : DTB_CPU_ENABLE_UNSUPPORTED;
+            } else if (string_equals(property_name, property_name_length, "interrupt-map")
+                       && node_name_matches(node, "pcie")) {
+                for (uint32_t off = 0; off + 40U <= property_length; off += 40U) {
+                    const uint8_t* p = data + off;
+                    uint32_t child_hi = be32(p);
+                    uint32_t pin = be32(p + 12);
+                    uint32_t irq_type = be32(p + 28);
+                    uint32_t irq_num = be32(p + 32);
+                    if (child_hi == 0U && pin >= 1U && pin <= 4U && irq_type == 0U) {
+                        info->pcie_intx_spi[pin - 1U] = irq_num + 32U;
+                    }
                 }
             }
 

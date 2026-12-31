@@ -160,8 +160,14 @@ typedef struct {
     int32_t csi_cur;
     uint32_t dirty_min_row;
     uint32_t dirty_max_row;
+    uint32_t top_row;
     FbconCell cells[FBCON_MAX_ROWS][FBCON_MAX_COLS];
 } Fbcon;
+
+static inline uint32_t fbcon_phys_row(const Fbcon* fb, uint32_t row) {
+    uint32_t idx = fb->top_row + row;
+    return idx >= fb->rows ? (idx - fb->rows) : idx;
+}
 
 static inline void fbcon_mark_row(Fbcon* fb, uint32_t row) {
     if (row >= fb->rows) return;
@@ -170,13 +176,15 @@ static inline void fbcon_mark_row(Fbcon* fb, uint32_t row) {
 }
 
 static inline void fbcon_clear_row(Fbcon* fb, uint32_t row) {
+    uint32_t prow = fbcon_phys_row(fb, row);
+    const FbconCell blank = {
+        .ch = ' ',
+        .fg = FBCON_COLOR_DEFAULT_FG,
+        .bg = FBCON_COLOR_DEFAULT_BG,
+        .attr = 0,
+    };
     for (uint32_t c = 0; c < fb->cols; c++) {
-        fb->cells[row][c] = (FbconCell){
-            .ch = ' ',
-            .fg = FBCON_COLOR_DEFAULT_FG,
-            .bg = FBCON_COLOR_DEFAULT_BG,
-            .attr = 0,
-        };
+        fb->cells[prow][c] = blank;
     }
     fbcon_mark_row(fb, row);
 }
@@ -201,6 +209,7 @@ static inline void fbcon_init(Fbcon* fb, uint32_t* pixels,
     fb->esc_state = 0;
     fb->csi_param_count = 0;
     fb->csi_cur = -1;
+    fb->top_row = 0;
     for (uint32_t r = 0; r < fb->rows; r++) {
         fbcon_clear_row(fb, r);
     }
@@ -209,11 +218,8 @@ static inline void fbcon_init(Fbcon* fb, uint32_t* pixels,
 }
 
 static inline void fbcon_scroll_up(Fbcon* fb) {
-    for (uint32_t r = 1; r < fb->rows; r++) {
-        for (uint32_t c = 0; c < fb->cols; c++) {
-            fb->cells[r - 1U][c] = fb->cells[r][c];
-        }
-    }
+    fb->top_row++;
+    if (fb->top_row >= fb->rows) fb->top_row = 0U;
     fbcon_clear_row(fb, fb->rows - 1U);
     fb->dirty_min_row = 0;
     fb->dirty_max_row = fb->rows;
@@ -324,7 +330,7 @@ static inline void fbcon_put_byte(Fbcon* fb, uint8_t ch) {
         return;
     }
     if (ch >= 32U && ch < 127U) {
-        fb->cells[fb->cur_row][fb->cur_col] = (FbconCell){
+        fb->cells[fbcon_phys_row(fb, fb->cur_row)][fb->cur_col] = (FbconCell){
             .ch = ch,
             .fg = fb->cur_fg,
             .bg = fb->cur_bg,
@@ -355,9 +361,24 @@ static inline void fbcon_render_dirty(Fbcon* fb, uint32_t* out_y,
     uint32_t r1 = fb->dirty_max_row;
     if (r1 > fb->rows) r1 = fb->rows;
 
+    uint32_t stride = fb->stride_pixels;
     for (uint32_t r = r0; r < r1; r++) {
+        uint32_t prow = fbcon_phys_row(fb, r);
+        uint32_t* row_base = fb->pixels + (size_t)(r * FBCON_CELL_H) * stride;
         for (uint32_t c = 0; c < fb->cols; c++) {
-            FbconCell cell = fb->cells[r][c];
+            FbconCell cell = fb->cells[prow][c];
+            uint32_t bg = g_fbcon_palette[cell.bg < 19U ? cell.bg : FBCON_COLOR_DEFAULT_BG];
+            uint8_t ch = cell.ch;
+            if (ch < 32U || ch > 126U) ch = ' ';
+            uint32_t* dst = row_base + (size_t)(c * FBCON_CELL_W);
+            uint32_t blank[8] = { bg, bg, bg, bg, bg, bg, bg, bg };
+            if (ch == ' ') {
+                for (uint32_t py = 0; py < FBCON_CELL_H; py++) {
+                    __builtin_memcpy(dst, blank, sizeof(blank));
+                    dst += stride;
+                }
+                continue;
+            }
             uint8_t fg_idx = cell.fg;
             if ((cell.attr & FBCON_ATTR_BOLD) != 0U && fg_idx < 8U) {
                 fg_idx = (uint8_t)(fg_idx + 8U);
@@ -366,18 +387,22 @@ static inline void fbcon_render_dirty(Fbcon* fb, uint32_t* out_y,
                 fg_idx = FBCON_COLOR_DIM_FG;
             }
             uint32_t fg = g_fbcon_palette[fg_idx < 19U ? fg_idx : FBCON_COLOR_DEFAULT_FG];
-            uint32_t bg = g_fbcon_palette[cell.bg < 19U ? cell.bg : FBCON_COLOR_DEFAULT_BG];
-            uint8_t ch = cell.ch;
-            if (ch < 32U || ch > 126U) ch = ' ';
             const uint8_t* glyph = g_fbcon_font8x16[ch - 32U];
             for (uint32_t py = 0; py < FBCON_CELL_H; py++) {
-                uint32_t* dst = fb->pixels
-                    + (size_t)(r * FBCON_CELL_H + py) * fb->stride_pixels
-                    + (size_t)(c * FBCON_CELL_W);
                 uint8_t bits = glyph[py];
-                for (uint32_t px = 0; px < FBCON_CELL_W; px++) {
-                    dst[px] = (bits & (0x80U >> px)) ? fg : bg;
+                if (bits == 0U) {
+                    __builtin_memcpy(dst, blank, sizeof(blank));
+                } else {
+                    dst[0] = (bits & 0x80U) ? fg : bg;
+                    dst[1] = (bits & 0x40U) ? fg : bg;
+                    dst[2] = (bits & 0x20U) ? fg : bg;
+                    dst[3] = (bits & 0x10U) ? fg : bg;
+                    dst[4] = (bits & 0x08U) ? fg : bg;
+                    dst[5] = (bits & 0x04U) ? fg : bg;
+                    dst[6] = (bits & 0x02U) ? fg : bg;
+                    dst[7] = (bits & 0x01U) ? fg : bg;
                 }
+                dst += stride;
             }
         }
     }

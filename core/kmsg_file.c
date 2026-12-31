@@ -38,14 +38,18 @@ static uint64_t kmsg_file_rpc(NevaObject* self, const NevaMessage* msg) {
             if (!rpc_range_accessible(msg, (uintptr_t)msg->arg0, max_size, 1)) {
                 return (uint64_t)-1;
             }
-            char* data = (char*)kmalloc(FILE_RPC_IO_MAX);
-            if (!data) return (uint64_t)-1;
-            size_t n = kmsg_read(data, (size_t)max_size, f->read_offset);
-            if (copy_to_rpc(msg, (uintptr_t)msg->arg0, data, n) < 0) {
-                kfree(data);
-                return (uint64_t)-1;
+            char stack_buf[512];
+            char* heap_buf = NULL;
+            char* data = stack_buf;
+            if (max_size > sizeof(stack_buf)) {
+                heap_buf = (char*)kmalloc((size_t)max_size);
+                if (!heap_buf) return (uint64_t)-1;
+                data = heap_buf;
             }
-            kfree(data);
+            size_t n = kmsg_read(data, (size_t)max_size, f->read_offset);
+            int copy_rc = copy_to_rpc(msg, (uintptr_t)msg->arg0, data, n);
+            if (heap_buf) kfree(heap_buf);
+            if (copy_rc < 0) return (uint64_t)-1;
             f->read_offset += n;
             return (uint64_t)n;
         }

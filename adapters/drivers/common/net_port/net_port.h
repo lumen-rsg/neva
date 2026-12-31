@@ -44,7 +44,9 @@ typedef struct {
     int (*rx_poll)(void* ctx, uint8_t* frame_buf, uint32_t max_len,
                    uint32_t* out_len);
     void (*service_irq)(void* ctx);
+    int (*has_pending_irq)(void* ctx);
     void (*rx_notify)(void* ctx);
+    void (*tx_notify)(void* ctx);
     void (*set_client_event)(void* ctx, uint32_t event_handle);
     void (*set_wake_event)(void* ctx, uint32_t event_handle);
 } NevaNetHwOps;

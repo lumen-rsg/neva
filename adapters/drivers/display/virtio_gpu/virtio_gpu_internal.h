@@ -12,6 +12,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef NEVA_DMA_FLAG_COHERENT
+#define NEVA_DMA_FLAG_COHERENT (1U << 4)
+#endif
+
 #define INITD_CONTROL_READY 1U
 
 #define VIRTIO_MAGIC               0x74726976U
@@ -106,27 +110,32 @@ _Static_assert(offsetof(VirtioPciCommonCfg, queue_desc_lo) == 32U,
 #define VRING_DESC_F_NEXT  1U
 #define VRING_DESC_F_WRITE 2U
 
-#define VGPU_QUEUE_SIZE          16U
-#define VGPU_CTRL_DMA_BYTES      65536U
-#define VGPU_CTRL_DESC_OFFSET    0U
-#define VGPU_CTRL_AVAIL_OFFSET   256U
-#define VGPU_CTRL_USED_OFFSET    4096U
-#define VGPU_CTRL_CMD_OFFSET     8192U
-#define VGPU_CTRL_CMD1_OFFSET    (VGPU_CTRL_CMD_OFFSET + 2048U)
-#define VGPU_CTRL_RESP_OFFSET    16384U
-#define VGPU_CTRL_RESP1_OFFSET   (VGPU_CTRL_RESP_OFFSET + 2048U)
-#define VGPU_CTRL_ASYNC_SLOTS    4U
-#define VGPU_CTRL_ASYNC_CMD_BASE 24576U
+#define VGPU_CTRL_QUEUE_SIZE      32U
+#define VGPU_CTRL_DMA_BYTES       65536U
+#define VGPU_CTRL_DESC_OFFSET     0U
+#define VGPU_CTRL_AVAIL_OFFSET    512U
+#define VGPU_CTRL_USED_OFFSET     4096U
+#define VGPU_CTRL_CMD_OFFSET      8192U
+#define VGPU_CTRL_BATCH_MAX       4U
+#define VGPU_CTRL_BATCH_STRIDE    1024U
+#define VGPU_CTRL_RESP_OFFSET     16384U
+#define VGPU_CTRL_ASYNC_SLOTS     4U
+#define VGPU_CTRL_ASYNC_DESC_BASE 8U
+#define VGPU_CTRL_ASYNC_CMD_BASE  24576U
 #define VGPU_CTRL_ASYNC_RESP_BASE 28672U
-#define VGPU_CTRL_ASYNC_STRIDE   256U
+#define VGPU_CTRL_ASYNC_STRIDE    256U
 #define VGPU_3D_ASYNC_SLICE_BYTES (VGPU_3D_CMD_VMO_BYTES / VGPU_CTRL_ASYNC_SLOTS)
 
+#define VGPU_CURSOR_QUEUE_SIZE    16U
+#define VGPU_CURSOR_ASYNC_SLOTS   8U
 #define VGPU_CURSOR_DMA_BYTES     65536U
 #define VGPU_CURSOR_DESC_OFFSET   0U
 #define VGPU_CURSOR_AVAIL_OFFSET  256U
 #define VGPU_CURSOR_USED_OFFSET   4096U
 #define VGPU_CURSOR_CMD_OFFSET    8192U
+#define VGPU_CURSOR_CMD_STRIDE    128U
 #define VGPU_CURSOR_RESP_OFFSET   16384U
+#define VGPU_CURSOR_RESP_STRIDE   64U
 #define VGPU_CURSOR_PIXELS_OFFSET 32768U
 #define VGPU_CURSOR_BYTES \
     (NEVA_DISPLAY_CURSOR_WIDTH * NEVA_DISPLAY_CURSOR_HEIGHT * 4U)
@@ -217,9 +226,9 @@ typedef struct {
 typedef struct {
     uint16_t flags;
     uint16_t index;
-    uint16_t ring[VGPU_QUEUE_SIZE];
+    uint16_t ring[VGPU_CTRL_QUEUE_SIZE];
     uint16_t used_event;
-} VringAvailable;
+} VringCtrlAvailable;
 
 typedef struct {
     uint32_t id;
@@ -229,9 +238,23 @@ typedef struct {
 typedef struct {
     uint16_t flags;
     uint16_t index;
-    VringUsedElement ring[VGPU_QUEUE_SIZE];
+    VringUsedElement ring[VGPU_CTRL_QUEUE_SIZE];
     uint16_t available_event;
-} VringUsed;
+} VringCtrlUsed;
+
+typedef struct {
+    uint16_t flags;
+    uint16_t index;
+    uint16_t ring[VGPU_CURSOR_QUEUE_SIZE];
+    uint16_t used_event;
+} VringCursorAvailable;
+
+typedef struct {
+    uint16_t flags;
+    uint16_t index;
+    VringUsedElement ring[VGPU_CURSOR_QUEUE_SIZE];
+    uint16_t available_event;
+} VringCursorUsed;
 
 typedef struct {
     uint32_t type;
@@ -482,6 +505,7 @@ typedef struct {
     uint64_t device_address;
     uint32_t byte_length;
     uint32_t sync_generation;
+    uint8_t coherent;
 } GpuDmaChunk;
 
 typedef struct {
@@ -491,7 +515,15 @@ typedef struct {
     uint8_t* cpu;
     uint32_t resource_id;
     uint8_t allocated;
+    uint8_t zero_copy;
 } GpuScanoutBuffer;
+
+typedef struct {
+    const void* cmd;
+    uint32_t cmd_len;
+    void* resp;
+    uint32_t resp_len;
+} GpuCtrlBatchItem;
 
 typedef struct {
     uint32_t capset_id;
@@ -546,6 +578,9 @@ typedef struct {
     Gpu3DExtent extents[VGPU_3D_MAX_RESOURCE_EXTENTS];
 } Gpu3DResource;
 
+#define VGPU_3D_RES_HASH_SIZE 1024U
+#define VGPU_3D_RES_HASH_MASK (VGPU_3D_RES_HASH_SIZE - 1U)
+
 typedef struct {
     uint8_t active;
     uint32_t owner_pid;
@@ -553,6 +588,16 @@ typedef struct {
     uint32_t page_count;
     uint32_t vmo_handle;
 } GpuHostmemQuarantine;
+
+typedef struct {
+    Gpu3DResource resources[VGPU_3D_MAX_RESOURCES];
+    int16_t res_hash[VGPU_3D_RES_HASH_SIZE];
+    uint32_t res_hash_tombstones;
+    uint64_t hostmem_used_bits[VGPU_HOSTMEM_WORDS];
+    uint32_t hostmem_alloc_cursor;
+    uint32_t hostmem_quarantine_count;
+    GpuHostmemQuarantine hostmem_quarantine[VGPU_HOSTMEM_QUARANTINE_MAX];
+} Gpu3DState;
 
 typedef struct {
     volatile uint32_t* registers;
@@ -576,6 +621,7 @@ typedef struct {
     uint32_t device_handle;
     uint32_t system_handle;
     uint64_t counter_freq;
+    uint64_t counter_epoch;
     uint32_t dma_domain;
     uint32_t irq_handle;
     uint32_t irq_event;
@@ -588,6 +634,7 @@ typedef struct {
     uint8_t virgl_3d;
 
     uint32_t vring_event;
+    uint32_t vring_waiters;
     uint32_t display_event;
     uint32_t config_changed;
     uint32_t irq_thread_started;
@@ -599,6 +646,8 @@ typedef struct {
     GpuDmaChunk cursor_dma;
     uint16_t cursor_available;
     uint16_t cursor_used;
+    uint8_t cursor_slot_busy[VGPU_CURSOR_ASYNC_SLOTS];
+    uint32_t cursor_inflight;
     uint32_t cursor_vmo;
     uint8_t* cursor_cpu;
     uint8_t cursor_ready;
@@ -623,19 +672,19 @@ typedef struct {
     uint32_t next_res_id;
     Gpu3DSlab slabs[VGPU_3D_MAX_SLABS];
     Gpu3DContext contexts[VGPU_3D_MAX_CONTEXTS];
-    Gpu3DResource resources[VGPU_3D_MAX_RESOURCES];
-    uint64_t hostmem_used_bits[VGPU_HOSTMEM_WORDS];
     uint32_t hostmem_total_pages;
-    GpuHostmemQuarantine hostmem_quarantine[VGPU_HOSTMEM_QUARANTINE_MAX];
+    Gpu3DState* gpu3d;
 
     uint32_t console_handle;
     uint32_t log_event;
     uint32_t wake_event;
     uint32_t stop_event;
     uint64_t log_offset;
+    uint64_t fbcon_last_flush_ns;
     uint32_t fbcon_active;
+    uint8_t fbcon_dirty_pending;
     int watch_thread_started;
-    Fbcon fbcon;
+    Fbcon* fbcon;
 } VirtioGpuDevice;
 
 int vgpu_alloc_dma_chunk(VirtioGpuDevice* dev, uint32_t byte_length,
@@ -645,8 +694,11 @@ void vgpu_sync_dma_chunk(GpuDmaChunk* chunk, uint32_t offset, uint32_t len,
 int vgpu_send_ctrl_cmd_ext(VirtioGpuDevice* dev, const void* cmd,
                            uint32_t cmd_len, uint64_t extra_iova,
                            uint32_t extra_len, void* resp, uint32_t resp_len);
+int vgpu_send_ctrl_cmd_batch(VirtioGpuDevice* dev,
+                             const GpuCtrlBatchItem* items, uint32_t count);
 void vgpu_poll_ctrl_completions(VirtioGpuDevice* dev);
-int vgpu_wait_fence(VirtioGpuDevice* dev, uint64_t target_fence);
+int vgpu_wait_fence(VirtioGpuDevice* dev, uint64_t target_fence,
+                    uint32_t ctx_id);
 int vgpu_alloc_async_slot(VirtioGpuDevice* dev);
 int vgpu_submit_ctrl_cmd_async(VirtioGpuDevice* dev, uint32_t slot,
                                const void* cmd, uint32_t cmd_len,
