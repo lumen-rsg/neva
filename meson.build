@@ -106,9 +106,30 @@ else
     ]
 endif
 
-kernel_c_args = kernel_base_c_args + [
+kernel_lto_c_args = []
+kernel_lto_link_args = []
+if target_arch != 'mips'
+    kernel_lto_c_args = [
+        '-flto=1',
+        '-flto-partition=one',
+        '-fno-fat-lto-objects',
+        '-frandom-seed=neva',
+    ]
+    kernel_lto_link_args = [
+        '-flto=1',
+        '-flto-partition=one',
+        '-fuse-linker-plugin',
+        '-frandom-seed=neva',
+        '-ffile-prefix-map=' + source_root + '=.',
+        '-fdebug-prefix-map=' + source_root + '=.',
+        '-fdebug-prefix-map=' + build_root + '=build',
+    ]
+endif
+
+kernel_c_args = kernel_base_c_args + kernel_lto_c_args + [
     '-DLOG_LEVEL=' + get_option('kernel_log_level').to_string(),
 ]
+kernel_link_args += kernel_lto_link_args
 
 if boot_profile == 'auto'
     boot_profile = get_option('platform') == 'qemu-virt' ? 'kernel' : 'diagnostic'
@@ -511,7 +532,7 @@ debug_kernel = executable(
     name_prefix: '',
     name_suffix: 'elf',
     include_directories: kernel_include_dirs,
-    c_args: kernel_base_c_args + kernel_platform_c_args + ['-DLOG_LEVEL=0'],
+    c_args: kernel_base_c_args + kernel_lto_c_args + kernel_platform_c_args + ['-DLOG_LEVEL=0'],
     link_args: kernel_link_args,
     link_depends: files('linker.ld'),
     build_by_default: false,
@@ -832,6 +853,7 @@ endif
 summary(
     {
         'Cross compiler': meson.get_compiler('c').get_id(),
+        'Kernel LTO': target_arch != 'mips' ? 'deterministic (-flto=1 -flto-partition=one)' : 'disabled',
         'Kernel': kernel.full_path(),
         'Boot bundle': external_boot_bundle != '' ? external_boot_bundle : 'minimal-fixture',
         'Userspace applications': app_names.length(),

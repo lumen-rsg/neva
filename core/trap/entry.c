@@ -8,7 +8,7 @@
 
 extern volatile int g_scheduler_active;
 
-[[noreturn]] void handle_unhandled_trap(TrapFrame* frame) {
+[[noreturn]] __attribute__((used)) void handle_unhandled_trap(TrapFrame* frame) {
     uint64_t syndrome = arch_trap_read_syndrome();
     uintptr_t fault_address = arch_trap_read_fault_address();
     panic_from_trap("unhandled-exception", frame, syndrome, fault_address);
@@ -83,7 +83,7 @@ static inline uint64_t dispatch_el0_syscall(TrapFrame* frame, CpuLocal* cpu) {
 
 // Dedicated EL0 synchronous trap entry (invoked directly by the Lower-EL AArch64
 // vector in boot/vectors.S). Statically eliminates kernel-abort and EL checks.
-uint64_t handle_el0_sync_trap(TrapFrame* frame) {
+__attribute__((used)) uint64_t handle_el0_sync_trap(TrapFrame* frame) {
     uint64_t syndrome = arch_trap_read_syndrome();
     CpuLocal* cpu = cpulocal_get();
     if (__builtin_expect(arch_trap_is_syscall(syndrome), 1)) {
@@ -95,7 +95,7 @@ uint64_t handle_el0_sync_trap(TrapFrame* frame) {
     return (uint64_t)frame;
 }
 
-uint64_t handle_sync_trap(TrapFrame* frame) {
+__attribute__((used)) uint64_t handle_sync_trap(TrapFrame* frame) {
     uint64_t syndrome = arch_trap_read_syndrome();
 
     // A data abort raised by an explicitly armed boundary access is an EFAULT,

@@ -160,7 +160,7 @@ static void boot_finish_smp_and_schedule(const DeviceInfo* info) {
     scheduler_start();
 }
 
-void kmain(uintptr_t boot_arg) {
+__attribute__((used)) void kmain(uintptr_t boot_arg) {
     boot_init_early_core();
 
     static DeviceInfo info;

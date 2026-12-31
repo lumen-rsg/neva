@@ -275,7 +275,7 @@ static int release_thread_resources(NevaThread* thread) {
 // Fast lockless-of-g_sched_lock handoff completion invoked from the assembly
 // trap epilogue right after installing the incoming thread's kernel stack.
 // Heavy teardown is offloaded to kreaper (NV-C11).
-void scheduler_complete_handoff(void) {
+__attribute__((used)) void scheduler_complete_handoff(void) {
     if (!__atomic_load_n(&g_scheduler_active, __ATOMIC_ACQUIRE)) return;
     CpuLocal* cpu = cpulocal_get();
     if (!cpu || cpu->retired_thread == NULL) return;

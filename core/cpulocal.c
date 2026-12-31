@@ -1,7 +1,7 @@
 #include "cpulocal.h"
 #include "arch_cpu.h"
 
-CpuLocal g_cpu_locals[MAX_CPUS];
+__attribute__((used)) CpuLocal g_cpu_locals[MAX_CPUS];
 uint32_t g_cpu_count = 1;  // Default to 1 CPU until DTB is parsed
 
 // boot.S and vectors.S rely on these exact layout offsets before/outside C.

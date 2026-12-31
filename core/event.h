@@ -95,7 +95,7 @@ NevaStatus waitset_wait_epoch(NevaWaitSet* set, NevaThread* thread,
                               NevaWaitSetReadyItem* out_items,
                               uint32_t max_items, uint32_t* out_count,
                               int* blocked_out);
-void waitset_syscall_wait_resume(TrapFrame* frame, NevaThread* thread);
+[[gnu::noinline]] void waitset_syscall_wait_resume(TrapFrame* frame, NevaThread* thread);
 
 // Capability removal is distinct from object death: revoking one process's
 // handle must terminate only that process's pending wait.

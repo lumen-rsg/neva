@@ -8,7 +8,7 @@
 typedef uint64_t __attribute__((__may_alias__)) U64Alias;
 
 // The compiler implicitly calls this for array initializations like {0}
-void* memset(void* s, int c, size_t n) {
+__attribute__((used)) void* memset(void* s, int c, size_t n) {
     uint8_t* p = (uint8_t*)s;
     uint8_t byte = (uint8_t)c;
     if (n >= 16U) {
@@ -39,7 +39,7 @@ void* memset(void* s, int c, size_t n) {
 }
 
 // The compiler often calls this for struct assignments
-void* memcpy(void* dest, const void* src, size_t n) {
+__attribute__((used)) void* memcpy(void* dest, const void* src, size_t n) {
     uint8_t* d = (uint8_t*)dest;
     const uint8_t* s = (const uint8_t*)src;
     if (n >= 16U && ((((uintptr_t)d ^ (uintptr_t)s) & 7U) == 0U)) {
@@ -72,7 +72,7 @@ void* memcpy(void* dest, const void* src, size_t n) {
 }
 
 // Useful for our upcoming shell and string parsing
-int memcmp(const void* s1, const void* s2, size_t n) {
+__attribute__((used)) int memcmp(const void* s1, const void* s2, size_t n) {
     const uint8_t* p1 = (const uint8_t*)s1;
     const uint8_t* p2 = (const uint8_t*)s2;
     if (n >= 8U && ((((uintptr_t)p1 ^ (uintptr_t)p2) & 7U) == 0U)) {

@@ -50,6 +50,12 @@ def find_compiler() -> Path:
     if candidates:
         return candidates[-1].resolve()
 
+    xpack_candidates = sorted(toolchain_base.glob(
+        "xpack-aarch64-none-elf-gcc-*/bin/aarch64-none-elf-gcc"
+    ))
+    if xpack_candidates:
+        return xpack_candidates[-1].resolve()
+
     raise FileNotFoundError(
         "aarch64-none-elf-gcc was not found. Set ARM_GNU_ROOT or CROSS_COMPILE."
     )
@@ -61,10 +67,11 @@ def meson_quote(path: Path | str) -> str:
 
 def write_cross_file(build_dir: Path, compiler: Path) -> Path:
     bin_dir = compiler.parent
+    gcc_ar = bin_dir / (TOOL_PREFIX + "gcc-ar")
     tools = {
         "c": compiler,
         "asm": compiler,
-        "ar": bin_dir / (TOOL_PREFIX + "ar"),
+        "ar": gcc_ar if gcc_ar.is_file() else (bin_dir / (TOOL_PREFIX + "ar")),
         "strip": bin_dir / (TOOL_PREFIX + "strip"),
         "objcopy": bin_dir / (TOOL_PREFIX + "objcopy"),
         "ld": bin_dir / (TOOL_PREFIX + "ld"),

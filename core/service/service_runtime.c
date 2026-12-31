@@ -16,7 +16,7 @@ uint8_t g_runtime_ready;
 // Cacheline-isolated hot synchronization globals (NV-H02). Placing each lock
 // and atomic counter on its own 64-byte line with g_ports[64] (512B, exact
 // multiple of 64) trailing prevents adjacent TU .bss symbols from colliding.
-_Alignas(64) SpinLock g_port_registry_lock;
+__attribute__((section(".bss.port_registry_lock"))) _Alignas(64) SpinLock g_port_registry_lock;
 _Alignas(64) uint32_t g_service_payload_bytes;
 _Alignas(64) SpinLock g_bootstrap_catalog_lock;
 _Alignas(64) NevaObject* g_bootstrap_catalog;
@@ -24,7 +24,8 @@ uint32_t g_bootstrap_catalog_rights;
 uint32_t g_bootstrap_catalog_owner;
 _Alignas(64) NevaServicePort* g_ports[64];
 
-void service_runtime_init(void) {
+// Retain symbols checked by tools/check_kernel_service_boundary.py under LTO.
+__attribute__((used)) void service_runtime_init(void) {
     if (g_runtime_ready) return;
     object_init_typed(&g_root_factory.base, &g_factory_vtable,
                       NEVA_OBJECT_PROCESS_FACTORY);
@@ -56,7 +57,7 @@ int service_runtime_is_bootstrap_init(const NevaThread* thread) {
     return thread && thread->service_process == g_bootstrap_init_process;
 }
 
-NevaStatus service_bootstrap_catalog_publish(NevaThread* thread,
+__attribute__((used)) NevaStatus service_bootstrap_catalog_publish(NevaThread* thread,
                                              NevaObject* object,
                                              uint32_t rights) {
     const uint32_t ceiling = HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC;
@@ -82,7 +83,7 @@ NevaStatus service_bootstrap_catalog_publish(NevaThread* thread,
     return NEVA_STATUS_OK;
 }
 
-NevaObject* service_bootstrap_catalog_lookup(uint32_t* rights) {
+__attribute__((used)) NevaObject* service_bootstrap_catalog_lookup(uint32_t* rights) {
     uint64_t flags = spinlock_acquire_irqsave(&g_bootstrap_catalog_lock);
     NevaObject* object = g_bootstrap_catalog
         ? object_acquire(g_bootstrap_catalog) : NULL;

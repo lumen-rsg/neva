@@ -254,19 +254,24 @@ static inline int proc_state_live(uint32_t state) {
         && state != NEVA_PROCESS_EXITED;
 }
 
-extern uint32_t g_job_orphan_dirty_count;
+typedef struct {
+    _Alignas(64) uint32_t value;
+    uint8_t pad[64 - sizeof(uint32_t)];
+} NevaCachelineU32;
+
+extern NevaCachelineU32 g_job_orphan_dirty_count;
 
 static inline void proc_job_mark_orphan_dirty(NevaJobControl* job) {
     if (!job) return;
     if (__atomic_exchange_n(&job->orphan_dirty, 1U, __ATOMIC_ACQ_REL) == 0U) {
-        __atomic_fetch_add(&g_job_orphan_dirty_count, 1U, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&g_job_orphan_dirty_count.value, 1U, __ATOMIC_RELEASE);
     }
 }
 
 static inline void proc_job_clear_orphan_dirty(NevaJobControl* job) {
     if (!job) return;
     if (__atomic_exchange_n(&job->orphan_dirty, 0U, __ATOMIC_ACQ_REL) != 0U) {
-        __atomic_fetch_sub(&g_job_orphan_dirty_count, 1U, __ATOMIC_RELEASE);
+        __atomic_fetch_sub(&g_job_orphan_dirty_count.value, 1U, __ATOMIC_RELEASE);
     }
 }
 

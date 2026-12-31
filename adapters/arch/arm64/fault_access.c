@@ -525,7 +525,7 @@ static int arm64_user_copy_cstr_masked(char* destination, uintptr_t user_src,
     return result;
 }
 
-int fault_access_load_u8(const uint8_t* source, uint8_t* value) {
+[[gnu::noinline]] int fault_access_load_u8(const uint8_t* source, uint8_t* value) {
     CpuLocal* cpu = cpulocal_get();
     if (!cpu || !source || !value) return -1;
 
@@ -562,7 +562,7 @@ int fault_access_load_u8(const uint8_t* source, uint8_t* value) {
     return result;
 }
 
-int fault_access_store_u8(uint8_t* destination, uint8_t value) {
+[[gnu::noinline]] int fault_access_store_u8(uint8_t* destination, uint8_t value) {
     CpuLocal* cpu = cpulocal_get();
     if (!cpu || !destination) return -1;
 
@@ -596,7 +596,7 @@ int fault_access_store_u8(uint8_t* destination, uint8_t value) {
     return result;
 }
 
-int fault_access_copy(void* destination, const void* source, size_t size) {
+[[gnu::noinline]] int fault_access_copy(void* destination, const void* source, size_t size) {
     if (size == 0) return 0;
     CpuLocal* cpu = cpulocal_get();
     if (!cpu || !destination || !source) return -1;
@@ -607,8 +607,8 @@ int fault_access_copy(void* destination, const void* source, size_t size) {
     return rc;
 }
 
-int arch_fault_copy_cstr(char* kernel_dst, const uint8_t* kernel_src,
-                         size_t max_len, size_t* out_len) {
+[[gnu::noinline]] int arch_fault_copy_cstr(char* kernel_dst, const uint8_t* kernel_src,
+                                           size_t max_len, size_t* out_len) {
     if (max_len == 0) {
         if (out_len) *out_len = 0;
         return 0;
@@ -631,7 +631,7 @@ int arch_user_range_accessible(uintptr_t user_addr, size_t size,
     return arm64_probe_user_range_normal(user_addr, size, write_access);
 }
 
-int arch_user_copy_from(void* kernel_dst, uintptr_t user_src, size_t size) {
+[[gnu::noinline]] int arch_user_copy_from(void* kernel_dst, uintptr_t user_src, size_t size) {
     if (size == 0) return 0;
     CpuLocal* cpu = cpulocal_get();
     if (!cpu || !kernel_dst || user_src >= USER_STACK_TOP
@@ -656,7 +656,7 @@ int arch_user_copy_from(void* kernel_dst, uintptr_t user_src, size_t size) {
     return 0;
 }
 
-int arch_user_copy_to(uintptr_t user_dst, const void* kernel_src, size_t size) {
+[[gnu::noinline]] int arch_user_copy_to(uintptr_t user_dst, const void* kernel_src, size_t size) {
     if (size == 0) return 0;
     CpuLocal* cpu = cpulocal_get();
     if (!cpu || !kernel_src || user_dst >= USER_STACK_TOP
@@ -697,8 +697,8 @@ int arch_user_copy_to(uintptr_t user_dst, const void* kernel_src, size_t size) {
     return 0;
 }
 
-int arch_user_copy_string(char* kernel_dst, size_t dst_size,
-                          uintptr_t user_src) {
+[[gnu::noinline]] int arch_user_copy_string(char* kernel_dst, size_t dst_size,
+                                            uintptr_t user_src) {
     if (!kernel_dst || dst_size == 0) return -2;
     CpuLocal* cpu = cpulocal_get();
     if (!cpu || user_src >= USER_STACK_TOP) return -2;
