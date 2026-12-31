@@ -71,9 +71,11 @@ static int report_kind_requested(uint32_t options, uint32_t kind) {
 static int find_child_report_locked(NevaThread* parent,
                                     const ChildWaitQuery* query,
                                     SelectedChildReport* selected,
-                                    int* matching_children) {
+                                    int* matching_children,
+                                    int* has_unreleased_zombie) {
     if (selected) *selected = (SelectedChildReport){ 0 };
     if (matching_children) *matching_children = 0;
+    if (has_unreleased_zombie) *has_unreleased_zombie = 0;
     for (int i = 0; i < g_sched_thread_count; i++) {
         NevaThread* child = g_sched_threads[i];
         if (!child_selected_locked(parent, child, query)) {
@@ -95,15 +97,19 @@ static int find_child_report_locked(NevaThread* parent,
             }
             break;
         }
-        if (child->state == THREAD_ZOMBIE && child->resources_released
-            && report_kind_requested(query->options, WAIT_KIND_EXITED)
-            && (!selected || !selected->child
-                || child->wait_sequence < selected->order)) {
-            *selected = (SelectedChildReport){
-                .child = child,
-                .order = child->wait_sequence,
-                .exit_report = 1,
-            };
+        ThreadState child_st = __atomic_load_n(&child->state, __ATOMIC_ACQUIRE);
+        if (child_st == THREAD_ZOMBIE
+            && report_kind_requested(query->options, WAIT_KIND_EXITED)) {
+            if (!child->resources_released) {
+                if (has_unreleased_zombie) *has_unreleased_zombie = 1;
+            } else if (!selected || !selected->child
+                       || child->wait_sequence < selected->order) {
+                *selected = (SelectedChildReport){
+                    .child = child,
+                    .order = child->wait_sequence,
+                    .exit_report = 1,
+                };
+            }
         }
     }
     return selected && selected->child;
@@ -116,14 +122,6 @@ static void consume_nonterminal_report_locked(NevaThread* parent,
     uint32_t slot = (child->child_report_head + report_index)
         % (NEVA_PROCESS_REPORT_MAX + 1U);
     ChildStateReport report = child->child_reports[slot];
-    TrapFrame* frame = (TrapFrame*)parent->kernel_sp;
-    if (frame) {
-        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_OK;
-        frame->x[1] = child->id;
-        frame->x[2] = (uint64_t)(int64_t)report.status;
-        frame->x[3] = report.kind;
-        frame->x[4] = 0;
-    }
     for (uint32_t index = report_index + 1U;
          index < child->child_report_count; index++) {
         uint32_t from = (child->child_report_head + index)
@@ -133,14 +131,36 @@ static void consume_nonterminal_report_locked(NevaThread* parent,
         child->child_reports[to] = child->child_reports[from];
     }
     child->child_report_count--;
-    sched_deadline_unlink_locked(parent);
-    sched_wait_reset_locked(parent);
-    if (make_runnable) sched_make_runnable_locked(parent);
+
+    int wake_cpu = -1;
+    spinlock_acquire(&parent->state_lock);
+    TrapFrame* frame = (TrapFrame*)parent->kernel_sp;
+    if (frame) {
+        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_OK;
+        frame->x[1] = child->id;
+        frame->x[2] = (uint64_t)(int64_t)report.status;
+        frame->x[3] = report.kind;
+        frame->x[4] = 0;
+    }
+    sched_deadline_unlink_state_locked(parent);
+    sched_wait_reset_state_locked(parent);
+    if (make_runnable) {
+        uint64_t now_ns = (parent->priority == THREAD_PRIORITY_LOW)
+            ? timekeeping_monotonic_ns() : 0ULL;
+        sched_make_runnable_state_locked(parent, now_ns);
+        if (parent->state == THREAD_READY) {
+            wake_cpu = sched_pick_idle_cpu_for_thread(parent);
+        }
+    }
+    spinlock_release(&parent->state_lock);
+    sched_wake_idle_cpu_if_needed(wake_cpu);
 }
 
 static void consume_child_report_locked(NevaThread* parent,
                                         NevaThread* child,
                                         int make_runnable) {
+    int wake_cpu = -1;
+    spinlock_acquire(&parent->state_lock);
     TrapFrame* frame = (TrapFrame*)parent->kernel_sp;
     if (frame) {
         frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_OK;
@@ -149,40 +169,59 @@ static void consume_child_report_locked(NevaThread* parent,
         frame->x[3] = WAIT_KIND_EXITED;
         frame->x[4] = child->exit_signal;
     }
-    sched_deadline_unlink_locked(parent);
-    sched_wait_reset_locked(parent);
-    if (make_runnable) sched_make_runnable_locked(parent);
+    sched_deadline_unlink_state_locked(parent);
+    sched_wait_reset_state_locked(parent);
+    if (make_runnable) {
+        uint64_t now_ns = (parent->priority == THREAD_PRIORITY_LOW)
+            ? timekeeping_monotonic_ns() : 0ULL;
+        sched_make_runnable_state_locked(parent, now_ns);
+        if (parent->state == THREAD_READY) {
+            wake_cpu = sched_pick_idle_cpu_for_thread(parent);
+        }
+    }
+    spinlock_release(&parent->state_lock);
+    sched_wake_idle_cpu_if_needed(wake_cpu);
+
+    spinlock_acquire(&child->state_lock);
     child->parent_pid = 0;
-    child->state = THREAD_REAPABLE;
+    __atomic_store_n(&child->state, THREAD_REAPABLE, __ATOMIC_RELEASE);
     child->reap_requested = 1;
+    spinlock_release(&child->state_lock);
 }
 
 void sched_complete_parent_wait_locked(NevaThread* child,
                                        DeferredWaitCompletion* completion) {
     if (!child || !completion || completion->parent
         || !child->resources_released || child->parent_pid == 0
-        || child->state != THREAD_ZOMBIE) {
+        || __atomic_load_n(&child->state, __ATOMIC_ACQUIRE) != THREAD_ZOMBIE) {
         return;
     }
     for (int i = 0; i < g_sched_thread_count; i++) {
         NevaThread* parent = g_sched_threads[i];
-        if (!parent || thread_process_id_locked(parent) != child->parent_pid
-            || parent->state != THREAD_BLOCKED
-            || parent->wait.reason != BLOCK_REASON_CHILD) {
+        if (!parent || thread_process_id_locked(parent) != child->parent_pid) {
             continue;
         }
+        spinlock_acquire(&parent->state_lock);
+        int waiting_child = (parent->state == THREAD_BLOCKED
+                             && parent->wait.reason == BLOCK_REASON_CHILD);
         ChildWaitQuery query = child_wait_query_from_thread(parent);
+        spinlock_release(&parent->state_lock);
+        if (!waiting_child) continue;
+
         SelectedChildReport selected;
         int matching = 0;
-        if (!find_child_report_locked(parent, &query, &selected, &matching)
-            || !selected.exit_report) continue;
+        if (!find_child_report_locked(parent, &query, &selected, &matching, NULL)
+            || !selected.exit_report) {
+            continue;
+        }
         NevaThread* oldest = selected.child;
-        if (!oldest->resources_released || oldest->lifecycle_refs != 0
-            || sched_thread_handed_off_locked(oldest)
-            || parent->lifecycle_refs == UINT16_MAX) {
+        if (!oldest->resources_released
+            || __atomic_load_n(&oldest->lifecycle_refs, __ATOMIC_ACQUIRE) != 0U
+            || sched_thread_handed_off(oldest)
+            || __atomic_load_n(&parent->lifecycle_refs, __ATOMIC_RELAXED) >= UINT16_MAX) {
             return;
         }
-        parent->lifecycle_refs++;
+        __atomic_fetch_add(&parent->lifecycle_refs, 1U, __ATOMIC_ACQ_REL);
         consume_child_report_locked(parent, oldest, 0);
         completion->parent = parent;
         completion->child = oldest;
@@ -194,16 +233,20 @@ void sched_complete_parent_nonterminal_wait_locked(NevaThread* child) {
     if (!child || child->parent_pid == 0) return;
     for (int i = 0; i < g_sched_thread_count; i++) {
         NevaThread* parent = g_sched_threads[i];
-        if (!parent || thread_process_id_locked(parent) != child->parent_pid
-            || (parent->state != THREAD_BLOCKED
-                && parent->state != THREAD_STOPPED)
-            || parent->wait.reason != BLOCK_REASON_CHILD) {
+        if (!parent || thread_process_id_locked(parent) != child->parent_pid) {
             continue;
         }
+        spinlock_acquire(&parent->state_lock);
+        int waiting_child = ((parent->state == THREAD_BLOCKED
+                              || parent->state == THREAD_STOPPED)
+                             && parent->wait.reason == BLOCK_REASON_CHILD);
         ChildWaitQuery query = child_wait_query_from_thread(parent);
+        spinlock_release(&parent->state_lock);
+        if (!waiting_child) continue;
+
         SelectedChildReport selected;
         int matching = 0;
-        if (find_child_report_locked(parent, &query, &selected, &matching)
+        if (find_child_report_locked(parent, &query, &selected, &matching, NULL)
             && !selected.exit_report) {
             consume_nonterminal_report_locked(
                 parent, selected.child, selected.report_index, 1);
@@ -216,7 +259,9 @@ static ChildWaitOutcome classify_child_wait_locked(
     const NevaThread* parent, const ChildWaitQuery* query,
     const SelectedChildReport* selected, int matching_children,
     uint64_t deadline_ns) {
-    if (parent->state >= THREAD_DYING) return CHILD_WAIT_DYING;
+    if (__atomic_load_n(&parent->state, __ATOMIC_ACQUIRE) >= THREAD_DYING) {
+        return CHILD_WAIT_DYING;
+    }
     if (selected->child && selected->exit_report) return CHILD_WAIT_EXITED;
     if (selected->child) return CHILD_WAIT_NONTERMINAL;
     if (!matching_children) return CHILD_WAIT_NO_CHILD;
@@ -236,15 +281,36 @@ static NevaStatus scheduler_wait_child_selected(
     if (!parent || !query || !frame || !blocked_out) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    sched_reap_deferred();
+
     *blocked_out = 0;
+    int reaped_once = 0;
+
+retry_scan:;
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     SelectedChildReport selected;
     int matching_children = 0;
-    (void)find_child_report_locked(parent, query, &selected, &matching_children);
+    int has_unreleased_zombie = 0;
+    (void)find_child_report_locked(parent, query, &selected,
+                                   &matching_children, &has_unreleased_zombie);
+
+    // If a matching child exited and kreaper hasn't finished releasing its
+    // resources yet, release it synchronously so WNOHANG never spuriously misses
+    // an already-exited child while normal waits remain zero-reap.
+    if (!selected.child && has_unreleased_zombie && !reaped_once) {
+        spinlock_release(&g_sched_lock);
+        spinlock_irq_restore(flags);
+        reaped_once = 1;
+        if (sched_reap_one_sync(parent)) {
+            goto retry_scan;
+        }
+        flags = spinlock_acquire_irqsave(&g_sched_lock);
+        (void)find_child_report_locked(parent, query, &selected,
+                                       &matching_children, &has_unreleased_zombie);
+    }
+
     NevaThread* free_thread = NULL;
+    int need_wake_kreaper = 0;
     NevaStatus status = NEVA_STATUS_OK;
-    int wake_cpu = -1;
 
     switch (classify_child_wait_locked(parent, query, &selected,
                                        matching_children, deadline_ns)) {
@@ -254,15 +320,14 @@ static NevaStatus scheduler_wait_child_selected(
         break;
     case CHILD_WAIT_EXITED:
         consume_child_report_locked(parent, selected.child, 0);
-        if (selected.child->lifecycle_refs == 0
-            && !sched_thread_handed_off_locked(selected.child)) {
-            for (int i = 0; i < g_sched_thread_count; i++) {
-                if (g_sched_threads[i] == selected.child) {
-                    g_sched_threads[i] = NULL;
-                    free_thread = selected.child;
-                    break;
-                }
-            }
+        if (__atomic_load_n(&selected.child->lifecycle_refs, __ATOMIC_ACQUIRE) == 0U
+            && !sched_thread_handed_off(selected.child)) {
+            sched_reap_remove_locked(selected.child);
+            sched_registry_remove_slot_locked(selected.child);
+            free_thread = selected.child;
+        } else {
+            sched_reap_enqueue_locked(selected.child);
+            need_wake_kreaper = 1;
         }
         break;
     case CHILD_WAIT_NONTERMINAL:
@@ -285,26 +350,34 @@ static NevaStatus scheduler_wait_child_selected(
         status = NEVA_STATUS_BUSY;
         break;
     case CHILD_WAIT_BLOCK:
-        parent->wait.reason = BLOCK_REASON_CHILD;
-        parent->wait.deadline_ns = deadline_ns;
-        parent->wait.child_selector = query->selector_type == 0
-            ? (uint32_t)query->selector_id : 0;
-        parent->wait.child_options = query->options;
-        parent->wait.child_selector_type = query->selector_type;
-        parent->wait.child_selector_id = query->selector_id;
-        parent->wait.child_selector_generation = query->selector_generation;
-        sched_deadline_enqueue_locked(parent);
-        if (parent == g_sched_deadline_head) {
-            wake_cpu = sched_timer_wake_target_locked(deadline_ns);
+        spinlock_acquire(&parent->state_lock);
+        if (parent->state >= THREAD_DYING) {
+            status = NEVA_STATUS_CANCELLED;
+            *blocked_out = 1;
+        } else if (sched_deliverable_signal_locked(parent)) {
+            status = NEVA_STATUS_INTERRUPTED;
+        } else if (parent->wait.reason != BLOCK_REASON_NONE) {
+            status = NEVA_STATUS_BUSY;
+        } else {
+            parent->wait.reason = BLOCK_REASON_CHILD;
+            parent->wait.deadline_ns = deadline_ns;
+            parent->wait.child_selector = query->selector_type == 0
+                ? (uint32_t)query->selector_id : 0;
+            parent->wait.child_options = query->options;
+            parent->wait.child_selector_type = query->selector_type;
+            parent->wait.child_selector_id = query->selector_id;
+            parent->wait.child_selector_generation = query->selector_generation;
+            sched_deadline_enqueue_state_locked(parent);
+            sched_mark_blocked_state_locked(parent);
+            *blocked_out = 1;
         }
-        sched_mark_blocked_locked(parent);
-        *blocked_out = 1;
+        spinlock_release(&parent->state_lock);
         break;
     }
 
     spinlock_release(&g_sched_lock);
     spinlock_irq_restore(flags);
-    sched_wake_idle_cpu_if_needed(wake_cpu);
+    if (need_wake_kreaper) sched_wake_kreaper();
     if (free_thread) kfree_thread_owned(free_thread);
     return status;
 }

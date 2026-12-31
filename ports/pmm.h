@@ -25,6 +25,7 @@ typedef enum {
     PMM_FRAME_IPC,
     PMM_FRAME_PAGE_TABLE,
     PMM_FRAME_DEVICE,
+    PMM_FRAME_SLAB,
 } PmmFrameKind;
 
 // Initialize the physical memory manager.

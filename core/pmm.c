@@ -4,7 +4,8 @@
 // allocations. Orders 0..10 allow up to 2^10 = 1024 pages (4 MB) contiguous.
 //
 // Free list nodes are embedded in the free pages themselves (BuddyNode).
-// Per-page state distinguishes allocated blocks from free-list blocks.
+// Per-page packed 64-bit metadata enables single-cacheline atomic refcount,
+// pin, kind, and lockless per-CPU order-0 magazine (PCP) alloc/free paths.
 //
 
 #include "pmm.h"
@@ -12,16 +13,16 @@
 #include "debug.h"
 #include "spinlock.h"
 #ifndef NEVA_HOST_TEST
-#include "arch_cpu.h"
+#include "cpulocal.h"
 #endif
 #include <stdint.h>
 #include <stddef.h>
 
 #define BUDDY_NR_ORDERS  (BUDDY_MAX_ORDER + 1)
-#define ORDER_INVALID    0xFF
+#define ORDER_INVALID    0xFU
 #define PMM_PCP_MAX_CPUS 8U
-#define PMM_PCP_CAPACITY 32U
-#define PMM_PCP_BATCH    16U
+#define PMM_PCP_CAPACITY 64U
+#define PMM_PCP_BATCH    32U
 
 typedef enum {
     PAGE_STATE_RESERVED = 0,
@@ -30,7 +31,74 @@ typedef enum {
     PAGE_STATE_ALLOCATED_HEAD,
     PAGE_STATE_ALLOCATED_TAIL,
     PAGE_STATE_PCP,
+    PAGE_STATE_FREEING,
 } PageState;
+
+// Packed 64-bit per-page metadata layout:
+//   bits  0..15 : refcount   (uint16_t)
+//   bits 16..31 : pincount   (uint16_t)
+//   bits 32..47 : cow_credit (uint16_t)
+//   bits 48..51 : PageState  (4 bits)
+//   bits 52..55 : order      (4 bits: 0..10 or ORDER_INVALID=0xF)
+//   bits 56..59 : frame kind (4 bits: PmmFrameKind)
+//   bit  60     : cow_claim  (1 bit)
+#define PMM_META_REF_SHIFT    0U
+#define PMM_META_PIN_SHIFT    16U
+#define PMM_META_CREDIT_SHIFT 32U
+#define PMM_META_STATE_SHIFT  48U
+#define PMM_META_ORDER_SHIFT  52U
+#define PMM_META_KIND_SHIFT   56U
+#define PMM_META_CLAIM_SHIFT  60U
+
+#define PMM_META_U16_MASK   0xFFFFULL
+#define PMM_META_U4_MASK    0xFULL
+#define PMM_META_U1_MASK    0x1ULL
+#define PMM_META_REF_ONE    (1ULL << PMM_META_REF_SHIFT)
+#define PMM_META_PIN_ONE    (1ULL << PMM_META_PIN_SHIFT)
+#define PMM_META_CREDIT_ONE (1ULL << PMM_META_CREDIT_SHIFT)
+#define PMM_META_CLAIM_BIT  (1ULL << PMM_META_CLAIM_SHIFT)
+#define PMM_META_KIND_MASK  (PMM_META_U4_MASK << PMM_META_KIND_SHIFT)
+
+static inline uint64_t pmm_meta_pack(uint16_t ref, uint16_t pin,
+                                     uint16_t credit, PageState state,
+                                     uint32_t order, PmmFrameKind kind,
+                                     uint32_t claim) {
+    return ((uint64_t)ref << PMM_META_REF_SHIFT)
+        | ((uint64_t)pin << PMM_META_PIN_SHIFT)
+        | ((uint64_t)credit << PMM_META_CREDIT_SHIFT)
+        | (((uint64_t)state & PMM_META_U4_MASK) << PMM_META_STATE_SHIFT)
+        | (((uint64_t)order & PMM_META_U4_MASK) << PMM_META_ORDER_SHIFT)
+        | (((uint64_t)kind & PMM_META_U4_MASK) << PMM_META_KIND_SHIFT)
+        | (((uint64_t)claim & PMM_META_U1_MASK) << PMM_META_CLAIM_SHIFT);
+}
+
+static inline uint16_t pmm_meta_ref(uint64_t w) {
+    return (uint16_t)((w >> PMM_META_REF_SHIFT) & PMM_META_U16_MASK);
+}
+
+static inline uint16_t pmm_meta_pin(uint64_t w) {
+    return (uint16_t)((w >> PMM_META_PIN_SHIFT) & PMM_META_U16_MASK);
+}
+
+static inline uint16_t pmm_meta_credit(uint64_t w) {
+    return (uint16_t)((w >> PMM_META_CREDIT_SHIFT) & PMM_META_U16_MASK);
+}
+
+static inline PageState pmm_meta_state(uint64_t w) {
+    return (PageState)((w >> PMM_META_STATE_SHIFT) & PMM_META_U4_MASK);
+}
+
+static inline uint32_t pmm_meta_order(uint64_t w) {
+    return (uint32_t)((w >> PMM_META_ORDER_SHIFT) & PMM_META_U4_MASK);
+}
+
+static inline PmmFrameKind pmm_meta_kind(uint64_t w) {
+    return (PmmFrameKind)((w >> PMM_META_KIND_SHIFT) & PMM_META_U4_MASK);
+}
+
+static inline uint32_t pmm_meta_claim(uint64_t w) {
+    return (uint32_t)((w >> PMM_META_CLAIM_SHIFT) & PMM_META_U1_MASK);
+}
 
 #define BUDDY_FREE_MAGIC 0x4E45564146524545ULL
 
@@ -41,78 +109,193 @@ typedef struct BuddyNode {
     uint64_t magic;
 } BuddyNode;
 
-// Per-order free list heads
-static BuddyNode* free_lists[BUDDY_NR_ORDERS];
-
-// Per-page order tracking: order of a free or allocated block head, or
-// ORDER_INVALID for reserved and interior pages.
-static uint8_t* page_order_map;
-static uint8_t* page_state_map;
-static uint16_t* page_ref_map;
-static uint16_t* page_pin_map;
-static uint16_t* page_cow_credit_map;
-static uint8_t* page_cow_claim_map;
-static uint8_t* page_kind_map;
-
 // Packed indices preserve physical PFN alignment; merge checks enforce bank boundaries.
-typedef struct { uintptr_t base; size_t pages, first; } PmmBank;
-static PmmBank g_banks[BOOT_RAM_BANKS];
-static size_t g_bank_count, g_physical_pages;
-static size_t total_pages = 0;
-static size_t free_pages = 0;
-static size_t reserved_pages = 0;
-static size_t rejected_frees = 0;
-static size_t committed_pages = 0;
-static size_t system_reserve_pages = 0;
-static int commit_pool_ready = 0;
+typedef struct {
+    uintptr_t base;
+    size_t pages;
+    size_t first;
+} PmmBank;
 
-// SMP-safe locking
-static SpinLock g_pmm_lock;
-static int pmm_smp_ready = 0;
+// Read-mostly configuration isolated on its own cache lines so hot lock and
+// counter mutations never invalidate physical-bank translation metadata.
+typedef struct {
+    _Alignas(64) uint64_t* page_meta;
+    uintptr_t bank0_base;
+    size_t bank0_pages;
+    size_t bank0_first;
+    size_t bank_count;
+    size_t physical_pages;
+    size_t total_pages;
+    size_t reserved_pages;
+    size_t system_reserve_pages;
+    int smp_ready;
+    int commit_pool_ready;
+    PmmBank banks[BOOT_RAM_BANKS];
+} PmmReadMostly;
+
+typedef struct {
+    _Alignas(64) SpinLock lock;
+} PmmAlignedLock;
+
+typedef struct {
+    _Alignas(64) BuddyNode* free_lists[BUDDY_NR_ORDERS];
+    size_t free_pages;
+    size_t committed_pages;
+} PmmBuddyState;
+
+typedef struct {
+    _Alignas(64) uint32_t low_headroom;
+} PmmHeadroomFlag;
+
+typedef struct {
+    _Alignas(64) size_t rejected_frees;
+} PmmRejectedStats;
 
 // Per-CPU order-0 page magazines (PCP) to eliminate g_pmm_lock contention on
-// hot single-page allocation/free paths. Lock hierarchy: g_pmm_lock -> pcp.lock.
+// hot single-page allocation and free paths. Lock hierarchy: g_pmm_lock -> pcp.lock.
 typedef struct {
     _Alignas(64) SpinLock lock;
     uint32_t count;
     uintptr_t pages[PMM_PCP_CAPACITY];
 } PmmPcpCache;
 
+_Static_assert((sizeof(PmmReadMostly) % 64U) == 0U, "PmmReadMostly must be cacheline-sized");
+_Static_assert(sizeof(PmmAlignedLock) == 64U, "PmmAlignedLock must occupy a full cacheline");
+_Static_assert((sizeof(PmmBuddyState) % 64U) == 0U, "PmmBuddyState must be cacheline-sized");
+_Static_assert(sizeof(PmmHeadroomFlag) == 64U, "PmmHeadroomFlag must occupy a full cacheline");
+_Static_assert(sizeof(PmmRejectedStats) == 64U, "PmmRejectedStats must occupy a full cacheline");
+_Static_assert((sizeof(PmmPcpCache) % 64U) == 0U, "PmmPcpCache must be cacheline-sized");
+
+static PmmReadMostly g_pmm_ro;
+static PmmAlignedLock g_pmm_lock_line;
+static PmmBuddyState g_pmm_buddy;
+static PmmHeadroomFlag g_pmm_headroom;
+static PmmRejectedStats g_pmm_rejected;
 static PmmPcpCache g_pcp[PMM_PCP_MAX_CPUS];
-static size_t g_pcp_cached_pages = 0;
+
+#define g_pmm_lock (g_pmm_lock_line.lock)
 
 static inline uint32_t pmm_current_cpu_index(void) {
 #ifdef NEVA_HOST_TEST
     return 0U;
 #else
-    uint64_t id = arch_cpu_read_id();
-    return (uint32_t)(id < PMM_PCP_MAX_CPUS ? id : (id % PMM_PCP_MAX_CPUS));
+    CpuLocal* cl = cpulocal_get();
+    if (!cl) return 0U;
+    uint32_t id = cl->cpu_id;
+    return id < PMM_PCP_MAX_CPUS ? id : (id % PMM_PCP_MAX_CPUS);
 #endif
+}
+
+static inline uint64_t pmm_meta_load(size_t idx) {
+    return __atomic_load_n(&g_pmm_ro.page_meta[idx], __ATOMIC_ACQUIRE);
+}
+
+static inline void pmm_meta_store(size_t idx, uint64_t val) {
+    __atomic_store_n(&g_pmm_ro.page_meta[idx], val, __ATOMIC_RELEASE);
+}
+
+static inline int pmm_meta_cas(size_t idx, uint64_t* expected, uint64_t desired) {
+#if defined(NEVA_ARCH_MIPS32) || (defined(UINTPTR_MAX) && UINTPTR_MAX == 0xFFFFFFFFUL)
+    int need_lock = g_pmm_ro.smp_ready;
+    uint64_t flags = 0;
+    if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
+    uint64_t cur = g_pmm_ro.page_meta[idx];
+    int ok = (cur == *expected);
+    if (ok) {
+        g_pmm_ro.page_meta[idx] = desired;
+    } else {
+        *expected = cur;
+    }
+    if (need_lock) {
+        spinlock_release(&g_pmm_lock);
+        spinlock_irq_restore(flags);
+    }
+    return ok;
+#else
+    return __atomic_compare_exchange_n(&g_pmm_ro.page_meta[idx], expected, desired,
+                                       0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static inline int pmm_meta_cas_under_pmm_lock(size_t idx, uint64_t* expected,
+                                              uint64_t desired) {
+#if defined(NEVA_ARCH_MIPS32) || (defined(UINTPTR_MAX) && UINTPTR_MAX == 0xFFFFFFFFUL)
+    uint64_t cur = g_pmm_ro.page_meta[idx];
+    if (cur == *expected) {
+        g_pmm_ro.page_meta[idx] = desired;
+        return 1;
+    }
+    *expected = cur;
+    return 0;
+#else
+    return __atomic_compare_exchange_n(&g_pmm_ro.page_meta[idx], expected, desired,
+                                       0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static inline size_t pmm_pcp_cached_total(void) {
+    size_t total = 0;
+    for (uint32_t c = 0; c < PMM_PCP_MAX_CPUS; c++) {
+        total += __atomic_load_n(&g_pcp[c].count, __ATOMIC_RELAXED);
+    }
+    return total;
+}
+
+static inline void pmm_record_rejected_free(void) {
+    __atomic_fetch_add(&g_pmm_rejected.rejected_frees, 1U, __ATOMIC_RELAXED);
 }
 
 static void pmm_pcp_drain_all_locked(void);
 
 static inline int pmm_below_user_headroom_locked(size_t extra_requested) {
-    if (!commit_pool_ready) return 0;
-    if (committed_pages > SIZE_MAX - system_reserve_pages) return 1;
-    size_t floor_pages = committed_pages + system_reserve_pages;
-    if (free_pages < extra_requested) return 1;
-    return (free_pages - extra_requested) < floor_pages;
+    if (!g_pmm_ro.commit_pool_ready) return 0;
+    if (g_pmm_buddy.committed_pages > SIZE_MAX - g_pmm_ro.system_reserve_pages) {
+        return 1;
+    }
+    size_t floor_pages = g_pmm_buddy.committed_pages + g_pmm_ro.system_reserve_pages;
+    if (g_pmm_buddy.free_pages < extra_requested) return 1;
+    return (g_pmm_buddy.free_pages - extra_requested) < floor_pages;
+}
+
+static void pmm_pcp_drain_all_locked(void);
+
+static inline uint32_t pmm_compute_low_headroom_locked(void) {
+    if (!g_pmm_ro.commit_pool_ready) return 0U;
+    if (g_pmm_buddy.committed_pages > SIZE_MAX - g_pmm_ro.system_reserve_pages) {
+        return 1U;
+    }
+    size_t floor_pages = g_pmm_buddy.committed_pages + g_pmm_ro.system_reserve_pages;
+    return (g_pmm_buddy.free_pages <= floor_pages) ? 1U : 0U;
+}
+
+static inline void pmm_refresh_low_headroom_locked(void) {
+    uint32_t low = pmm_compute_low_headroom_locked();
+    uint32_t prev = __atomic_load_n(&g_pmm_headroom.low_headroom, __ATOMIC_RELAXED);
+    if (__builtin_expect(low != 0U && prev == 0U, 0)) {
+        // On every 0 -> 1 transition, synchronously disable PCP push and drain
+        // every CPU magazine under pcp->lock so no concurrent pcp_free_order0()
+        // can remain mid-push once low_headroom == 1.
+        pmm_pcp_drain_all_locked();
+        low = pmm_compute_low_headroom_locked();
+    }
+    __atomic_store_n(&g_pmm_headroom.low_headroom, low, __ATOMIC_RELEASE);
 }
 
 void pmm_enable_smp(void) {
-    pmm_smp_ready = 1;
+    __atomic_store_n(&g_pmm_ro.smp_ready, 1, __ATOMIC_RELEASE);
 }
 
 int pmm_commit_pool_init(size_t reserve_pages) {
-    int need_lock = pmm_smp_ready;
+    int need_lock = g_pmm_ro.smp_ready;
     uint64_t flags = 0;
     if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
     int result = -1;
-    if (!commit_pool_ready && reserve_pages > 0 && reserve_pages < free_pages) {
-        system_reserve_pages = reserve_pages;
-        committed_pages = 0;
-        commit_pool_ready = 1;
+    if (!g_pmm_ro.commit_pool_ready && reserve_pages > 0
+        && reserve_pages < g_pmm_buddy.free_pages) {
+        g_pmm_ro.system_reserve_pages = reserve_pages;
+        g_pmm_buddy.committed_pages = 0;
+        g_pmm_ro.commit_pool_ready = 1;
+        pmm_refresh_low_headroom_locked();
         result = 0;
     }
     if (need_lock) {
@@ -124,23 +307,33 @@ int pmm_commit_pool_init(size_t reserve_pages) {
 
 int pmm_commit_reserve(size_t page_count) {
     if (page_count == 0) return 0;
-    int need_lock = pmm_smp_ready;
+    int need_lock = g_pmm_ro.smp_ready;
     uint64_t flags = 0;
     if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
     int result = -1;
-    if (commit_pool_ready && page_count <= SIZE_MAX - committed_pages) {
-        if (system_reserve_pages > free_pages
-            || committed_pages > free_pages - system_reserve_pages
-            || page_count > free_pages - system_reserve_pages - committed_pages) {
-            if (__atomic_load_n(&g_pcp_cached_pages, __ATOMIC_RELAXED) > 0) {
-                pmm_pcp_drain_all_locked();
-            }
+    if (g_pmm_ro.commit_pool_ready
+        && page_count <= SIZE_MAX - g_pmm_buddy.committed_pages) {
+        int drained = 0;
+        if (g_pmm_ro.system_reserve_pages > g_pmm_buddy.free_pages
+            || g_pmm_buddy.committed_pages
+                > g_pmm_buddy.free_pages - g_pmm_ro.system_reserve_pages
+            || page_count
+                > g_pmm_buddy.free_pages - g_pmm_ro.system_reserve_pages
+                      - g_pmm_buddy.committed_pages) {
+            pmm_pcp_drain_all_locked();
+            drained = 1;
         }
-        if (system_reserve_pages <= free_pages
-            && committed_pages <= free_pages - system_reserve_pages
-            && page_count <= free_pages - system_reserve_pages - committed_pages) {
-            committed_pages += page_count;
+        if (g_pmm_ro.system_reserve_pages <= g_pmm_buddy.free_pages
+            && g_pmm_buddy.committed_pages
+                <= g_pmm_buddy.free_pages - g_pmm_ro.system_reserve_pages
+            && page_count
+                <= g_pmm_buddy.free_pages - g_pmm_ro.system_reserve_pages
+                       - g_pmm_buddy.committed_pages) {
+            g_pmm_buddy.committed_pages += page_count;
+            pmm_refresh_low_headroom_locked();
             result = 0;
+        } else if (drained) {
+            pmm_refresh_low_headroom_locked();
         }
     }
     if (need_lock) {
@@ -152,13 +345,14 @@ int pmm_commit_reserve(size_t page_count) {
 
 void pmm_commit_release(size_t page_count) {
     if (page_count == 0) return;
-    int need_lock = pmm_smp_ready;
+    int need_lock = g_pmm_ro.smp_ready;
     uint64_t flags = 0;
     if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    if (commit_pool_ready && page_count <= committed_pages) {
-        committed_pages -= page_count;
+    if (g_pmm_ro.commit_pool_ready && page_count <= g_pmm_buddy.committed_pages) {
+        g_pmm_buddy.committed_pages -= page_count;
+        pmm_refresh_low_headroom_locked();
     } else {
-        rejected_frees++;
+        pmm_record_rejected_free();
     }
     if (need_lock) {
         spinlock_release(&g_pmm_lock);
@@ -168,19 +362,17 @@ void pmm_commit_release(size_t page_count) {
 
 void pmm_commit_restore(size_t page_count) {
     if (page_count == 0) return;
-    int need_lock = pmm_smp_ready;
+    int need_lock = g_pmm_ro.smp_ready;
     uint64_t flags = 0;
     if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    if (commit_pool_ready && page_count <= SIZE_MAX - committed_pages) {
+    if (g_pmm_ro.commit_pool_ready
+        && page_count <= SIZE_MAX - g_pmm_buddy.committed_pages) {
         // The caller still owns the resident frame. Restoring its promise
         // before releasing that frame therefore cannot overcommit memory.
-        committed_pages += page_count;
-        if (pmm_below_user_headroom_locked(0)
-            && __atomic_load_n(&g_pcp_cached_pages, __ATOMIC_RELAXED) > 0) {
-            pmm_pcp_drain_all_locked();
-        }
+        g_pmm_buddy.committed_pages += page_count;
+        pmm_refresh_low_headroom_locked();
     } else {
-        rejected_frees++;
+        pmm_record_rejected_free();
     }
     if (need_lock) {
         spinlock_release(&g_pmm_lock);
@@ -193,10 +385,10 @@ void pmm_commit_materialize(size_t page_count) {
 }
 
 size_t pmm_commit_reserved_count(void) {
-    int need_lock = pmm_smp_ready;
+    int need_lock = g_pmm_ro.smp_ready;
     uint64_t flags = 0;
     if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    size_t count = committed_pages;
+    size_t count = g_pmm_buddy.committed_pages;
     if (need_lock) {
         spinlock_release(&g_pmm_lock);
         spinlock_irq_restore(flags);
@@ -205,45 +397,63 @@ size_t pmm_commit_reserved_count(void) {
 }
 
 size_t pmm_system_reserve_count(void) {
-    int need_lock = pmm_smp_ready;
-    uint64_t flags = 0;
-    if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    size_t count = system_reserve_pages;
-    if (need_lock) {
-        spinlock_release(&g_pmm_lock);
-        spinlock_irq_restore(flags);
-    }
-    return count;
+    return g_pmm_ro.system_reserve_pages;
 }
 
 // ============================================================================
 // Helpers
 // ============================================================================
 
-static size_t paddr_to_idx(uintptr_t paddr) {
-    if (paddr & (PAGE_SIZE - 1)) return SIZE_MAX;
-    for (size_t i = 0; i < g_bank_count; i++) {
-        PmmBank bank = g_banks[i];
-        if (paddr >= bank.base && (paddr - bank.base) / PAGE_SIZE < bank.pages)
-            return bank.first + (paddr - bank.base) / PAGE_SIZE;
+static inline size_t paddr_to_idx(uintptr_t paddr) {
+    if (__builtin_expect((paddr & (PAGE_SIZE - 1U)) != 0U, 0)) return SIZE_MAX;
+    if (__builtin_expect(g_pmm_ro.bank_count == 1U, 1)) {
+        if (__builtin_expect(paddr >= g_pmm_ro.bank0_base, 1)) {
+            size_t rel = (size_t)((paddr - g_pmm_ro.bank0_base) >> PAGE_SHIFT);
+            if (__builtin_expect(rel < g_pmm_ro.bank0_pages, 1)) {
+                return g_pmm_ro.bank0_first + rel;
+            }
+        }
+        return SIZE_MAX;
+    }
+    for (size_t i = 0; i < g_pmm_ro.bank_count; i++) {
+        PmmBank bank = g_pmm_ro.banks[i];
+        if (paddr >= bank.base
+            && ((size_t)((paddr - bank.base) >> PAGE_SHIFT)) < bank.pages) {
+            return bank.first + (size_t)((paddr - bank.base) >> PAGE_SHIFT);
+        }
     }
     return SIZE_MAX;
 }
 
-static uintptr_t idx_to_paddr(size_t idx) {
-    for (size_t i = 0; i < g_bank_count; i++) {
-        PmmBank bank = g_banks[i];
-        if (idx >= bank.first && idx - bank.first < bank.pages)
-            return bank.base + (idx - bank.first) * PAGE_SIZE;
+static inline uintptr_t idx_to_paddr(size_t idx) {
+    if (__builtin_expect(g_pmm_ro.bank_count == 1U, 1)) {
+        if (__builtin_expect(idx >= g_pmm_ro.bank0_first
+                             && idx - g_pmm_ro.bank0_first < g_pmm_ro.bank0_pages, 1)) {
+            return g_pmm_ro.bank0_base
+                + ((uintptr_t)(idx - g_pmm_ro.bank0_first) << PAGE_SHIFT);
+        }
+        return 0;
+    }
+    for (size_t i = 0; i < g_pmm_ro.bank_count; i++) {
+        PmmBank bank = g_pmm_ro.banks[i];
+        if (idx >= bank.first && idx - bank.first < bank.pages) {
+            return bank.base + ((uintptr_t)(idx - bank.first) << PAGE_SHIFT);
+        }
     }
     return 0;
 }
 
-static int block_in_bank(size_t idx, size_t pages) {
-    for (size_t i = 0; i < g_bank_count; i++) {
-        PmmBank bank = g_banks[i];
-        if (idx >= bank.first && idx - bank.first < bank.pages)
+static inline int block_in_bank(size_t idx, size_t pages) {
+    if (__builtin_expect(g_pmm_ro.bank_count == 1U, 1)) {
+        return idx >= g_pmm_ro.bank0_first
+            && idx - g_pmm_ro.bank0_first < g_pmm_ro.bank0_pages
+            && pages <= g_pmm_ro.bank0_pages - (idx - g_pmm_ro.bank0_first);
+    }
+    for (size_t i = 0; i < g_pmm_ro.bank_count; i++) {
+        PmmBank bank = g_pmm_ro.banks[i];
+        if (idx >= bank.first && idx - bank.first < bank.pages) {
             return pages <= bank.pages - (idx - bank.first);
+        }
     }
     return 0;
 }
@@ -252,31 +462,52 @@ static inline size_t block_size(int order) {
     return (size_t)1 << order;
 }
 
-static void mark_block(size_t idx, int order, PageState head, PageState tail) {
-    page_order_map[idx] = (uint8_t)order;
-    page_state_map[idx] = (uint8_t)head;
-    for (size_t i = 1; i < block_size(order); i++) {
-        page_order_map[idx + i] = ORDER_INVALID;
-        page_state_map[idx + i] = (uint8_t)tail;
+static void mark_block_free_full(size_t idx, int order) {
+    uint64_t head_val = pmm_meta_pack(0, 0, 0, PAGE_STATE_FREE_HEAD,
+                                      (uint32_t)order, PMM_FRAME_FREE, 0);
+    uint64_t tail_val = pmm_meta_pack(0, 0, 0, PAGE_STATE_FREE_TAIL,
+                                      ORDER_INVALID, PMM_FRAME_FREE, 0);
+    pmm_meta_store(idx, head_val);
+    size_t pages = block_size(order);
+    for (size_t i = 1; i < pages; i++) {
+        pmm_meta_store(idx + i, tail_val);
     }
 }
 
-static int block_metadata_matches(size_t idx, int order,
-                                  PageState head, PageState tail) {
+static int block_metadata_matches_full(size_t idx, int order,
+                                       PageState head, PageState tail) {
     size_t pages = block_size(order);
-    if (idx >= total_pages || pages > total_pages - idx || !block_in_bank(idx, pages)
-        || (idx & (pages - 1)) != 0
-        || page_order_map[idx] != (uint8_t)order
-        || page_state_map[idx] != (uint8_t)head) {
+    if (idx >= g_pmm_ro.total_pages || pages > g_pmm_ro.total_pages - idx
+        || !block_in_bank(idx, pages) || (idx & (pages - 1U)) != 0U) {
+        return 0;
+    }
+    uint64_t hw = pmm_meta_load(idx);
+    if (pmm_meta_order(hw) != (uint32_t)order || pmm_meta_state(hw) != head) {
         return 0;
     }
     for (size_t i = 1; i < pages; i++) {
-        if (page_order_map[idx + i] != ORDER_INVALID
-            || page_state_map[idx + i] != (uint8_t)tail) {
+        uint64_t tw = pmm_meta_load(idx + i);
+        if (pmm_meta_order(tw) != ORDER_INVALID || pmm_meta_state(tw) != tail) {
             return 0;
         }
     }
     return 1;
+}
+
+static inline int block_metadata_matches(size_t idx, int order,
+                                         PageState head, PageState tail) {
+#ifdef NEVA_PMM_DEBUG
+    return block_metadata_matches_full(idx, order, head, tail);
+#else
+    (void)tail;
+    size_t pages = block_size(order);
+    if (idx >= g_pmm_ro.total_pages || pages > g_pmm_ro.total_pages - idx
+        || !block_in_bank(idx, pages) || (idx & (pages - 1U)) != 0U) {
+        return 0;
+    }
+    uint64_t hw = pmm_meta_load(idx);
+    return pmm_meta_order(hw) == (uint32_t)order && pmm_meta_state(hw) == head;
+#endif
 }
 
 // ============================================================================
@@ -285,20 +516,20 @@ static int block_metadata_matches(size_t idx, int order,
 
 static inline void free_list_push(int order, size_t idx) {
     BuddyNode* node = physical_to_kernel(idx_to_paddr(idx));
-    BuddyNode* head = free_lists[order];
+    BuddyNode* head = g_pmm_buddy.free_lists[order];
     node->prev = NULL;
     node->next = head;
     node->magic = BUDDY_FREE_MAGIC;
     if (head) head->prev = node;
-    free_lists[order] = node;
+    g_pmm_buddy.free_lists[order] = node;
 }
 
 static inline size_t free_list_pop(int order) {
-    BuddyNode* node = free_lists[order];
-    if (!node) return (size_t)-1;
+    BuddyNode* node = g_pmm_buddy.free_lists[order];
+    if (!node) return SIZE_MAX;
     BuddyNode* next = node->next;
     if (next) next->prev = NULL;
-    free_lists[order] = next;
+    g_pmm_buddy.free_lists[order] = next;
     node->prev = NULL;
     node->next = NULL;
     node->magic = 0;
@@ -313,8 +544,8 @@ static int free_list_remove(int order, size_t target_idx) {
         if (target->prev->next != target) return -1;
         target->prev->next = target->next;
     } else {
-        if (free_lists[order] != target) return -1;
-        free_lists[order] = target->next;
+        if (g_pmm_buddy.free_lists[order] != target) return -1;
+        g_pmm_buddy.free_lists[order] = target->next;
     }
     if (target->next) {
         if (target->next->prev != target) return -1;
@@ -330,7 +561,7 @@ static int free_list_contains(int order, size_t target_idx) {
     BuddyNode* target = physical_to_kernel(idx_to_paddr(target_idx));
     if (target->magic != BUDDY_FREE_MAGIC) return 0;
     if (target->prev == NULL) {
-        if (free_lists[order] != target) return 0;
+        if (g_pmm_buddy.free_lists[order] != target) return 0;
     } else if (target->prev->next != target) {
         return 0;
     }
@@ -339,7 +570,7 @@ static int free_list_contains(int order, size_t target_idx) {
 }
 
 // ============================================================================
-// Core allocation
+// Core allocation & free
 // ============================================================================
 
 typedef enum {
@@ -353,86 +584,101 @@ static uintptr_t buddy_alloc_locked(int order,
     size_t requested_pages = block_size(order);
     for (int attempt = 0; attempt < 2; attempt++) {
         int headroom_ok = 1;
-        if (commit_pool_ready) {
-            size_t protected_pages = committed_pages;
+        if (g_pmm_ro.commit_pool_ready) {
+            size_t protected_pages = g_pmm_buddy.committed_pages;
             if (allocation_class == PMM_ALLOC_USER) {
-                if (protected_pages > SIZE_MAX - system_reserve_pages) {
+                if (protected_pages > SIZE_MAX - g_pmm_ro.system_reserve_pages) {
                     return 0;
                 }
-                protected_pages += system_reserve_pages;
+                protected_pages += g_pmm_ro.system_reserve_pages;
             } else if (allocation_class == PMM_ALLOC_COMMITTED) {
-                if (committed_pages < requested_pages) return 0;
-                protected_pages = committed_pages - requested_pages;
+                if (g_pmm_buddy.committed_pages < requested_pages) return 0;
+                protected_pages = g_pmm_buddy.committed_pages - requested_pages;
             }
-            if (free_pages < requested_pages
-                || free_pages - requested_pages < protected_pages) {
+            if (g_pmm_buddy.free_pages < requested_pages
+                || g_pmm_buddy.free_pages - requested_pages < protected_pages) {
                 headroom_ok = 0;
             }
         }
 
         int avail = order;
         if (headroom_ok) {
-            while (avail < BUDDY_NR_ORDERS && free_lists[avail] == NULL) {
+            while (avail < BUDDY_NR_ORDERS && g_pmm_buddy.free_lists[avail] == NULL) {
                 avail++;
             }
         }
         if (!headroom_ok || avail >= BUDDY_NR_ORDERS) {
-            if (attempt == 0
-                && __atomic_load_n(&g_pcp_cached_pages, __ATOMIC_RELAXED) > 0) {
+            if (attempt == 0 && pmm_pcp_cached_total() > 0) {
                 pmm_pcp_drain_all_locked();
                 continue;
             }
+            pmm_refresh_low_headroom_locked();
             return 0;
         }
 
-        // Preserve the invariant: whenever free_pages drops below
-        // committed_pages + system_reserve_pages, all PCP magazines must be
-        // empty so lockless PMM_ALLOC_USER pops cannot steal reserve/commit.
-        if (commit_pool_ready && allocation_class != PMM_ALLOC_USER
-            && pmm_below_user_headroom_locked(requested_pages)
-            && __atomic_load_n(&g_pcp_cached_pages, __ATOMIC_RELAXED) > 0) {
-            pmm_pcp_drain_all_locked();
-            avail = order;
-            while (avail < BUDDY_NR_ORDERS && free_lists[avail] == NULL) {
-                avail++;
+        // Preserve the Wave-2 no-overcommit invariant: whenever buddy
+        // free_pages would drop to or below committed_pages + system_reserve,
+        // disable PCP push and drain all magazines so lockless user pops can
+        // never consume reserved or committed frames.
+        if (g_pmm_ro.commit_pool_ready && allocation_class != PMM_ALLOC_USER) {
+            size_t floor_pages = (g_pmm_buddy.committed_pages
+                                  > SIZE_MAX - g_pmm_ro.system_reserve_pages)
+                ? SIZE_MAX
+                : (g_pmm_buddy.committed_pages + g_pmm_ro.system_reserve_pages);
+            if ((g_pmm_buddy.free_pages < requested_pages
+                 || g_pmm_buddy.free_pages - requested_pages <= floor_pages)
+                && (__atomic_load_n(&g_pmm_headroom.low_headroom, __ATOMIC_RELAXED) == 0U
+                    || pmm_pcp_cached_total() > 0)) {
+                pmm_pcp_drain_all_locked();
+                avail = order;
+                while (avail < BUDDY_NR_ORDERS
+                       && g_pmm_buddy.free_lists[avail] == NULL) {
+                    avail++;
+                }
+                if (avail >= BUDDY_NR_ORDERS) {
+                    pmm_refresh_low_headroom_locked();
+                    return 0;
+                }
             }
-            if (avail >= BUDDY_NR_ORDERS) return 0;
         }
 
-        size_t block = paddr_to_idx(kernel_to_physical(free_lists[avail]));
+        size_t block = paddr_to_idx(kernel_to_physical(g_pmm_buddy.free_lists[avail]));
         if (!block_metadata_matches(block, avail, PAGE_STATE_FREE_HEAD,
                                     PAGE_STATE_FREE_TAIL)
-            || free_pages < requested_pages) {
+            || g_pmm_buddy.free_pages < requested_pages) {
             return 0;
         }
         (void)free_list_pop(avail);
 
-        // Split down to requested order: keep one half as the working block,
-        // and publish the buddy half as a lower-order free block.
+        // Split down to requested order in O(avail - order): interior pages of
+        // a free block already carry (ORDER_INVALID, PAGE_STATE_FREE_TAIL), so
+        // only the newly created buddy head needs updating at each split level.
         while (avail > order) {
             avail--;
             size_t buddy = block ^ block_size(avail);
-            mark_block(buddy, avail, PAGE_STATE_FREE_HEAD, PAGE_STATE_FREE_TAIL);
+            pmm_meta_store(buddy, pmm_meta_pack(0, 0, 0, PAGE_STATE_FREE_HEAD,
+                                                (uint32_t)avail, PMM_FRAME_FREE, 0));
             free_list_push(avail, buddy);
         }
 
-        mark_block(block, order, PAGE_STATE_ALLOCATED_HEAD,
-                   PAGE_STATE_ALLOCATED_TAIL);
-        for (size_t i = 0; i < requested_pages; i++) {
-            page_ref_map[block + i] = 1;
-            page_pin_map[block + i] = 0;
-            page_cow_credit_map[block + i] = 0;
-            page_cow_claim_map[block + i] = 0;
-            page_kind_map[block + i] = PMM_FRAME_PRIVATE;
+        pmm_meta_store(block, pmm_meta_pack(1, 0, 0, PAGE_STATE_ALLOCATED_HEAD,
+                                            (uint32_t)order, PMM_FRAME_PRIVATE, 0));
+        if (order > 0) {
+            uint64_t tail_val = pmm_meta_pack(1, 0, 0, PAGE_STATE_ALLOCATED_TAIL,
+                                              ORDER_INVALID, PMM_FRAME_PRIVATE, 0);
+            for (size_t i = 1; i < requested_pages; i++) {
+                pmm_meta_store(block + i, tail_val);
+            }
         }
-        free_pages -= requested_pages;
+        g_pmm_buddy.free_pages -= requested_pages;
+        pmm_refresh_low_headroom_locked();
         return idx_to_paddr(block);
     }
     return 0;
 }
 
 static uintptr_t buddy_alloc(int order, PmmAllocationClass allocation_class) {
-    int need_lock = pmm_smp_ready;
+    int need_lock = g_pmm_ro.smp_ready;
     uint64_t flags = 0;
     if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
     uintptr_t paddr = buddy_alloc_locked(order, allocation_class);
@@ -443,83 +689,62 @@ static uintptr_t buddy_alloc(int order, PmmAllocationClass allocation_class) {
     return paddr;
 }
 
-static int buddy_free_locked(uintptr_t paddr, int order) {
-    int valid = order >= 0 && order <= BUDDY_MAX_ORDER
-        && paddr_to_idx(paddr) != SIZE_MAX
-        && (paddr & (PAGE_SIZE - 1)) == 0;
-    if (!valid) {
-        rejected_frees++;
-        return -1;
-    }
-
-    size_t idx = paddr_to_idx(paddr);
-    if (!block_metadata_matches(idx, order, PAGE_STATE_ALLOCATED_HEAD,
-                                PAGE_STATE_ALLOCATED_TAIL)) {
-        rejected_frees++;
-        return -1;
-    }
-    for (size_t i = 0; i < block_size(order); i++) {
-        if (page_ref_map[idx + i] != 0 || page_pin_map[idx + i] != 0
-            || page_cow_credit_map[idx + i] != 0
-            || page_cow_claim_map[idx + i] != 0) {
-            rejected_frees++;
-            return -1;
-        }
-    }
-
-    // Preflight the full merge chain. A free head not present in its list is
-    // corruption; reject without changing either block's metadata.
+// Merge and release a pre-validated block whose pages are exclusively owned
+// by the caller (ref/pin/credit/claim == 0). Runs in O(order) for order-0.
+static int buddy_free_verified_locked(size_t idx, int order) {
     size_t merged_idx = idx;
     int merged_order = order;
     while (merged_order < BUDDY_MAX_ORDER) {
         size_t buddy = merged_idx ^ block_size(merged_order);
-        if (!block_in_bank(merged_idx < buddy ? merged_idx : buddy, block_size(merged_order + 1))
-            || buddy >= total_pages
-            || page_state_map[buddy] != PAGE_STATE_FREE_HEAD
-            || page_order_map[buddy] != (uint8_t)merged_order) {
+        size_t pair_lo = merged_idx < buddy ? merged_idx : buddy;
+        if (!block_in_bank(pair_lo, block_size(merged_order + 1))
+            || buddy >= g_pmm_ro.total_pages) {
+            break;
+        }
+        uint64_t bw = pmm_meta_load(buddy);
+        if (pmm_meta_state(bw) != PAGE_STATE_FREE_HEAD
+            || pmm_meta_order(bw) != (uint32_t)merged_order) {
             break;
         }
         if (!block_metadata_matches(buddy, merged_order, PAGE_STATE_FREE_HEAD,
                                     PAGE_STATE_FREE_TAIL)
             || !free_list_contains(merged_order, buddy)) {
-            rejected_frees++;
+            pmm_record_rejected_free();
             return -1;
         }
         merged_idx &= ~block_size(merged_order);
         merged_order++;
     }
 
+    uint64_t free_tail = pmm_meta_pack(0, 0, 0, PAGE_STATE_FREE_TAIL,
+                                       ORDER_INVALID, PMM_FRAME_FREE, 0);
     size_t current_idx = idx;
     for (int current_order = order; current_order < merged_order; current_order++) {
         size_t buddy = current_idx ^ block_size(current_order);
         (void)free_list_remove(current_order, buddy);
+        // Demote the absorbed buddy head to tail; its interior pages are
+        // already PAGE_STATE_FREE_TAIL.
+        pmm_meta_store(buddy, free_tail);
         current_idx &= ~block_size(current_order);
     }
 
-    mark_block(merged_idx, merged_order, PAGE_STATE_FREE_HEAD, PAGE_STATE_FREE_TAIL);
-    // Merged buddies already carry cleared ref/pin/cow/free-kind metadata.
-    for (size_t i = 0; i < block_size(order); i++) {
-        page_ref_map[idx + i] = 0;
-        page_pin_map[idx + i] = 0;
-        page_cow_credit_map[idx + i] = 0;
-        page_cow_claim_map[idx + i] = 0;
-        page_kind_map[idx + i] = PMM_FRAME_FREE;
+    // Clear the newly freed block's metadata to FREE_TAIL, then stamp the final
+    // merged head as FREE_HEAD.
+    size_t freed_pages = block_size(order);
+    for (size_t i = 0; i < freed_pages; i++) {
+        pmm_meta_store(idx + i, free_tail);
     }
+    pmm_meta_store(merged_idx, pmm_meta_pack(0, 0, 0, PAGE_STATE_FREE_HEAD,
+                                             (uint32_t)merged_order,
+                                             PMM_FRAME_FREE, 0));
     free_list_push(merged_order, merged_idx);
-    free_pages += block_size(order);
+    g_pmm_buddy.free_pages += freed_pages;
     return 0;
 }
 
-static int buddy_free_internal(uintptr_t paddr, int order) {
-    int need_lock = pmm_smp_ready;
-    uint64_t flags = 0;
-    if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    int result = buddy_free_locked(paddr, order);
-    if (need_lock) { spinlock_release(&g_pmm_lock); spinlock_irq_restore(flags); }
-    return result;
-}
-
 static void pmm_pcp_drain_all_locked(void) {
+    // Prevent concurrent lockless PCP pushes while draining every CPU magazine.
+    __atomic_store_n(&g_pmm_headroom.low_headroom, 1U, __ATOMIC_RELEASE);
     for (uint32_t cpu = 0; cpu < PMM_PCP_MAX_CPUS; cpu++) {
         PmmPcpCache* pcp = &g_pcp[cpu];
         uintptr_t drained[PMM_PCP_CAPACITY];
@@ -529,109 +754,145 @@ static void pmm_pcp_drain_all_locked(void) {
         for (uint32_t i = 0; i < count; i++) {
             drained[i] = pcp->pages[i];
         }
-        pcp->count = 0;
-        if (count > 0) {
-            __atomic_fetch_sub(&g_pcp_cached_pages, count, __ATOMIC_RELAXED);
-        }
+        __atomic_store_n(&pcp->count, 0U, __ATOMIC_RELEASE);
         spinlock_release(&pcp->lock);
 
         for (uint32_t i = 0; i < count; i++) {
             size_t idx = paddr_to_idx(drained[i]);
             if (idx != SIZE_MAX) {
-                page_order_map[idx] = 0;
-                page_state_map[idx] = PAGE_STATE_ALLOCATED_HEAD;
-                page_ref_map[idx] = 0;
-                page_pin_map[idx] = 0;
-                page_cow_credit_map[idx] = 0;
-                page_cow_claim_map[idx] = 0;
-                (void)buddy_free_locked(drained[i], 0);
+                (void)buddy_free_verified_locked(idx, 0);
             }
         }
     }
 }
 
-static int pcp_or_buddy_free_locked(uintptr_t paddr) {
-    if (!pmm_smp_ready || pmm_below_user_headroom_locked(0)) {
-        return buddy_free_locked(paddr, 0);
-    }
-    size_t idx = paddr_to_idx(paddr);
-    if (idx == SIZE_MAX || (paddr & (PAGE_SIZE - 1)) != 0
-        || !block_metadata_matches(idx, 0, PAGE_STATE_ALLOCATED_HEAD,
-                                   PAGE_STATE_ALLOCATED_TAIL)
-        || page_ref_map[idx] != 0 || page_pin_map[idx] != 0
-        || page_cow_credit_map[idx] != 0 || page_cow_claim_map[idx] != 0) {
-        rejected_frees++;
-        return -1;
+// Cold PCP overflow / low-headroom free helper outlined so the hot release
+// path stays tiny and stack-canary-free.
+static __attribute__((noinline)) int pcp_free_slow_locked_or_buddy(uintptr_t paddr,
+                                                                   size_t idx) {
+    int need_lock = g_pmm_ro.smp_ready;
+    uint64_t flags = 0;
+    if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
+
+    if (!g_pmm_ro.smp_ready
+        || __atomic_load_n(&g_pmm_headroom.low_headroom, __ATOMIC_ACQUIRE) != 0U) {
+        int res = buddy_free_verified_locked(idx, 0);
+        pmm_refresh_low_headroom_locked();
+        if (need_lock) {
+            spinlock_release(&g_pmm_lock);
+            spinlock_irq_restore(flags);
+        }
+        return res;
     }
 
-    PmmPcpCache* pcp = &g_pcp[pmm_current_cpu_index()];
+    uint32_t cpu = pmm_current_cpu_index();
+    PmmPcpCache* pcp = &g_pcp[cpu];
     uintptr_t drained[PMM_PCP_BATCH];
     uint32_t drain_count = 0;
 
     spinlock_acquire(&pcp->lock);
-    if (pcp->count >= PMM_PCP_CAPACITY) {
+    uint32_t cnt = pcp->count;
+    if (cnt >= PMM_PCP_CAPACITY) {
         for (uint32_t i = 0; i < PMM_PCP_BATCH; i++) {
-            drained[i] = pcp->pages[--pcp->count];
+            drained[i] = pcp->pages[--cnt];
         }
         drain_count = PMM_PCP_BATCH;
-        __atomic_fetch_sub(&g_pcp_cached_pages, drain_count, __ATOMIC_RELAXED);
     }
-    page_order_map[idx] = 0;
-    page_state_map[idx] = PAGE_STATE_PCP;
-    page_kind_map[idx] = PMM_FRAME_FREE;
-    pcp->pages[pcp->count++] = paddr;
-    __atomic_fetch_add(&g_pcp_cached_pages, 1U, __ATOMIC_RELAXED);
+    pmm_meta_store(idx, pmm_meta_pack(0, 0, 0, PAGE_STATE_PCP, 0, PMM_FRAME_FREE, 0));
+    pcp->pages[cnt++] = paddr;
+    __atomic_store_n(&pcp->count, cnt, __ATOMIC_RELEASE);
     spinlock_release(&pcp->lock);
 
     for (uint32_t i = 0; i < drain_count; i++) {
         size_t d_idx = paddr_to_idx(drained[i]);
         if (d_idx != SIZE_MAX) {
-            page_order_map[d_idx] = 0;
-            page_state_map[d_idx] = PAGE_STATE_ALLOCATED_HEAD;
-            page_ref_map[d_idx] = 0;
-            page_pin_map[d_idx] = 0;
-            page_cow_credit_map[d_idx] = 0;
-            page_cow_claim_map[d_idx] = 0;
-            (void)buddy_free_locked(drained[i], 0);
+            (void)buddy_free_verified_locked(d_idx, 0);
         }
+    }
+    pmm_refresh_low_headroom_locked();
+
+    if (need_lock) {
+        spinlock_release(&g_pmm_lock);
+        spinlock_irq_restore(flags);
     }
     return 0;
 }
 
-static uintptr_t pcp_alloc_order0(PmmAllocationClass allocation_class) {
-    if (!pmm_smp_ready) {
-        return buddy_alloc(0, allocation_class);
+// Fast-path order-0 free for a frame already exclusively transitioned to
+// PAGE_STATE_FREEING (ref=0, pin=0, credit=0, claim=0). Avoids g_pmm_lock
+// whenever SMP is active, headroom allows PCP caching, and local PCP has space.
+static inline int pcp_free_order0(uintptr_t paddr, size_t idx) {
+    if (__builtin_expect(
+            g_pmm_ro.smp_ready
+            && __atomic_load_n(&g_pmm_headroom.low_headroom, __ATOMIC_ACQUIRE) == 0U,
+            1)) {
+        uint32_t cpu = pmm_current_cpu_index();
+        PmmPcpCache* pcp = &g_pcp[cpu];
+        uint64_t pcp_flags = spinlock_acquire_irqsave(&pcp->lock);
+        uint32_t cnt = pcp->count;
+        if (__builtin_expect(
+                __atomic_load_n(&g_pmm_headroom.low_headroom, __ATOMIC_ACQUIRE) == 0U
+                && cnt < PMM_PCP_CAPACITY,
+                1)) {
+            pmm_meta_store(idx, pmm_meta_pack(0, 0, 0, PAGE_STATE_PCP, 0,
+                                              PMM_FRAME_FREE, 0));
+            pcp->pages[cnt++] = paddr;
+            __atomic_store_n(&pcp->count, cnt, __ATOMIC_RELEASE);
+            spinlock_release(&pcp->lock);
+            spinlock_irq_restore(pcp_flags);
+            return 0;
+        }
+        spinlock_release(&pcp->lock);
+        spinlock_irq_restore(pcp_flags);
     }
-    if (commit_pool_ready && allocation_class == PMM_ALLOC_COMMITTED
-        && __atomic_load_n(&committed_pages, __ATOMIC_ACQUIRE) == 0) {
-        return buddy_alloc(0, allocation_class);
+    return pcp_free_slow_locked_or_buddy(paddr, idx);
+}
+
+// Free a frame while caller already holds g_pmm_lock (COW / mapping slow paths).
+static int pcp_or_buddy_free_under_pmm_lock(uintptr_t paddr, size_t idx) {
+    if (!g_pmm_ro.smp_ready
+        || __atomic_load_n(&g_pmm_headroom.low_headroom, __ATOMIC_ACQUIRE) != 0U) {
+        int res = buddy_free_verified_locked(idx, 0);
+        pmm_refresh_low_headroom_locked();
+        return res;
     }
 
     uint32_t cpu = pmm_current_cpu_index();
     PmmPcpCache* pcp = &g_pcp[cpu];
-    uint64_t pcp_flags = spinlock_acquire_irqsave(&pcp->lock);
-    if (pcp->count > 0) {
-        uintptr_t paddr = pcp->pages[--pcp->count];
-        __atomic_fetch_sub(&g_pcp_cached_pages, 1U, __ATOMIC_RELAXED);
-        size_t idx = paddr_to_idx(paddr);
-        page_order_map[idx] = 0;
-        page_state_map[idx] = PAGE_STATE_ALLOCATED_HEAD;
-        page_ref_map[idx] = 1;
-        page_pin_map[idx] = 0;
-        page_cow_credit_map[idx] = 0;
-        page_cow_claim_map[idx] = 0;
-        page_kind_map[idx] = PMM_FRAME_PRIVATE;
-        spinlock_release(&pcp->lock);
-        spinlock_irq_restore(pcp_flags);
-        return paddr;
-    }
-    spinlock_release(&pcp->lock);
-    spinlock_irq_restore(pcp_flags);
+    uintptr_t drained[PMM_PCP_BATCH];
+    uint32_t drain_count = 0;
 
+    spinlock_acquire(&pcp->lock);
+    uint32_t cnt = pcp->count;
+    if (cnt >= PMM_PCP_CAPACITY) {
+        for (uint32_t i = 0; i < PMM_PCP_BATCH; i++) {
+            drained[i] = pcp->pages[--cnt];
+        }
+        drain_count = PMM_PCP_BATCH;
+    }
+    pmm_meta_store(idx, pmm_meta_pack(0, 0, 0, PAGE_STATE_PCP, 0, PMM_FRAME_FREE, 0));
+    pcp->pages[cnt++] = paddr;
+    __atomic_store_n(&pcp->count, cnt, __ATOMIC_RELEASE);
+    spinlock_release(&pcp->lock);
+
+    for (uint32_t i = 0; i < drain_count; i++) {
+        size_t d_idx = paddr_to_idx(drained[i]);
+        if (d_idx != SIZE_MAX) {
+            (void)buddy_free_verified_locked(d_idx, 0);
+        }
+    }
+    pmm_refresh_low_headroom_locked();
+    return 0;
+}
+
+// Outlined cold PCP refill path so pcp_alloc_order0() has no local array and
+// avoids stack-canary / 208B frame overhead on the hot PCP pop path.
+static __attribute__((noinline)) uintptr_t pcp_refill_slow(
+    PmmAllocationClass allocation_class) {
     uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
     uintptr_t result = buddy_alloc_locked(0, allocation_class);
-    if (result != 0) {
-        // Batch-refill PCP magazine with surplus pages above commit+reserve.
+    if (result != 0
+        && __atomic_load_n(&g_pmm_headroom.low_headroom, __ATOMIC_RELAXED) == 0U) {
         uintptr_t refill[PMM_PCP_BATCH - 1U];
         uint32_t refilled = 0;
         for (uint32_t i = 0; i < PMM_PCP_BATCH - 1U; i++) {
@@ -641,32 +902,61 @@ static uintptr_t pcp_alloc_order0(PmmAllocationClass allocation_class) {
             refill[refilled++] = extra;
         }
         if (refilled > 0) {
+            // Re-read logical CPU index with IRQs disabled under g_pmm_lock.
+            PmmPcpCache* pcp = &g_pcp[pmm_current_cpu_index()];
             uint32_t pushed = 0;
             spinlock_acquire(&pcp->lock);
-            while (pushed < refilled && pcp->count < PMM_PCP_CAPACITY) {
+            uint32_t cnt = pcp->count;
+            while (pushed < refilled && cnt < PMM_PCP_CAPACITY) {
                 uintptr_t p = refill[pushed++];
                 size_t idx = paddr_to_idx(p);
-                page_order_map[idx] = 0;
-                page_state_map[idx] = PAGE_STATE_PCP;
-                page_ref_map[idx] = 0;
-                page_kind_map[idx] = PMM_FRAME_FREE;
-                pcp->pages[pcp->count++] = p;
+                pmm_meta_store(idx, pmm_meta_pack(0, 0, 0, PAGE_STATE_PCP, 0,
+                                                  PMM_FRAME_FREE, 0));
+                pcp->pages[cnt++] = p;
             }
-            if (pushed > 0) {
-                __atomic_fetch_add(&g_pcp_cached_pages, pushed,
-                                   __ATOMIC_RELAXED);
-            }
+            __atomic_store_n(&pcp->count, cnt, __ATOMIC_RELEASE);
             spinlock_release(&pcp->lock);
             for (uint32_t i = pushed; i < refilled; i++) {
                 size_t idx = paddr_to_idx(refill[i]);
-                page_ref_map[idx] = 0;
-                (void)buddy_free_locked(refill[i], 0);
+                if (idx != SIZE_MAX) {
+                    (void)buddy_free_verified_locked(idx, 0);
+                }
             }
+            pmm_refresh_low_headroom_locked();
         }
     }
     spinlock_release(&g_pmm_lock);
     spinlock_irq_restore(flags);
     return result;
+}
+
+static uintptr_t pcp_alloc_order0(PmmAllocationClass allocation_class) {
+    if (__builtin_expect(!g_pmm_ro.smp_ready, 0)) {
+        return buddy_alloc(0, allocation_class);
+    }
+    if (g_pmm_ro.commit_pool_ready && allocation_class == PMM_ALLOC_COMMITTED
+        && __atomic_load_n(&g_pmm_buddy.committed_pages, __ATOMIC_ACQUIRE) == 0) {
+        return buddy_alloc(0, allocation_class);
+    }
+
+    uint32_t cpu = pmm_current_cpu_index();
+    PmmPcpCache* pcp = &g_pcp[cpu];
+    uint64_t pcp_flags = spinlock_acquire_irqsave(&pcp->lock);
+    uint32_t cnt = pcp->count;
+    if (__builtin_expect(cnt > 0U, 1)) {
+        uintptr_t paddr = pcp->pages[--cnt];
+        __atomic_store_n(&pcp->count, cnt, __ATOMIC_RELEASE);
+        size_t idx = paddr_to_idx(paddr);
+        pmm_meta_store(idx, pmm_meta_pack(1, 0, 0, PAGE_STATE_ALLOCATED_HEAD, 0,
+                                          PMM_FRAME_PRIVATE, 0));
+        spinlock_release(&pcp->lock);
+        spinlock_irq_restore(pcp_flags);
+        return paddr;
+    }
+    spinlock_release(&pcp->lock);
+    spinlock_irq_restore(pcp_flags);
+
+    return pcp_refill_slow(allocation_class);
 }
 
 // ============================================================================
@@ -677,17 +967,15 @@ static uintptr_t pcp_alloc_order0(PmmAllocationClass allocation_class) {
 static void buddy_free_range(size_t first, size_t last) {
     size_t pos = first;
     while (pos < last) {
-        // Find the largest order that fits: aligned and within range
         int max_order = 0;
         for (int o = BUDDY_MAX_ORDER; o >= 0; o--) {
             size_t sz = block_size(o);
-            if ((pos & (sz - 1)) == 0 && pos + sz <= last) {
+            if ((pos & (sz - 1U)) == 0U && pos + sz <= last) {
                 max_order = o;
                 break;
             }
         }
-
-        mark_block(pos, max_order, PAGE_STATE_FREE_HEAD, PAGE_STATE_FREE_TAIL);
+        mark_block_free_full(pos, max_order);
         free_list_push(max_order, pos);
         pos += block_size(max_order);
     }
@@ -703,15 +991,15 @@ static size_t map_slots(const BootMemoryMap* map) {
     size_t slots = 0;
     for (size_t i = 0; i < map->bank_count; i++) {
         BootRamRange r = map->banks[i];
-        if (!r.size || (r.base & (PAGE_SIZE - 1)) || (r.size & (PAGE_SIZE - 1))
+        if (!r.size || (r.base & (PAGE_SIZE - 1U)) || (r.size & (PAGE_SIZE - 1U))
             || r.size > UINTPTR_MAX - r.base) return 0;
         for (size_t j = 0; j < i; j++) {
             BootRamRange other = map->banks[j];
             if (r.base < other.base + other.size && other.base < r.base + r.size) return 0;
         }
-        if (slots > SIZE_MAX - 1023) return 0;
+        if (slots > SIZE_MAX - 1023U) return 0;
         size_t offset = (r.base / PAGE_SIZE) & 1023U;
-        slots = ((slots + 1023 - offset) & ~1023UL) + offset;
+        slots = ((slots + 1023U - offset) & ~1023UL) + offset;
         if (r.size / PAGE_SIZE > SIZE_MAX - slots) return 0;
         slots += r.size / PAGE_SIZE;
     }
@@ -724,20 +1012,25 @@ static size_t map_slots(const BootMemoryMap* map) {
 
 size_t pmm_metadata_size(const BootMemoryMap* map) {
     size_t slots = map_slots(map);
-    if (!slots || slots > (SIZE_MAX - PAGE_SIZE + 1) / 10) return 0;
-    return (slots * 10 + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
+    if (!slots || slots > (SIZE_MAX - PAGE_SIZE + 1U) / sizeof(uint64_t)) return 0;
+    return (slots * sizeof(uint64_t) + PAGE_SIZE - 1U) & ~(size_t)(PAGE_SIZE - 1U);
 }
 
 static void reserve_range(uintptr_t base, size_t size) {
-    for (size_t i = 0; i < g_bank_count; i++) {
-        PmmBank bank = g_banks[i];
-        uintptr_t end = base + size, top = bank.base + bank.pages * PAGE_SIZE;
+    uint64_t reserved_val = pmm_meta_pack(0, 0, 0, PAGE_STATE_RESERVED,
+                                          ORDER_INVALID, PMM_FRAME_FREE, 0);
+    for (size_t i = 0; i < g_pmm_ro.bank_count; i++) {
+        PmmBank bank = g_pmm_ro.banks[i];
+        uintptr_t end = base + size;
+        uintptr_t top = bank.base + bank.pages * PAGE_SIZE;
         uintptr_t lo = base > bank.base ? base : bank.base;
         uintptr_t hi = end < top ? end : top;
         if (hi <= lo) continue;
         size_t first = bank.first + (lo - bank.base) / PAGE_SIZE;
-        size_t last = bank.first + (hi - bank.base + PAGE_SIZE - 1) / PAGE_SIZE;
-        for (size_t idx = first; idx < last; idx++) page_state_map[idx] = PAGE_STATE_RESERVED;
+        size_t last = bank.first + (hi - bank.base + PAGE_SIZE - 1U) / PAGE_SIZE;
+        for (size_t idx = first; idx < last; idx++) {
+            g_pmm_ro.page_meta[idx] = reserved_val;
+        }
     }
 }
 
@@ -747,85 +1040,105 @@ int pmm_init_map(const BootMemoryMap* map, uintptr_t metadata, size_t metadata_b
 
 int pmm_init_mapped(const BootMemoryMap* map, uintptr_t metadata, void* metadata_pointer,
                     size_t metadata_bytes) {
-    total_pages = free_pages = g_bank_count = g_physical_pages = reserved_pages = 0;
-    page_order_map = page_state_map = NULL;
-    pmm_smp_ready = 0;
+    g_pmm_ro = (PmmReadMostly){ 0 };
     spinlock_init(&g_pmm_lock);
-    g_pcp_cached_pages = 0;
+    g_pmm_buddy = (PmmBuddyState){ 0 };
+    g_pmm_headroom.low_headroom = 0;
+    g_pmm_rejected.rejected_frees = 0;
     for (uint32_t c = 0; c < PMM_PCP_MAX_CPUS; c++) {
         spinlock_init(&g_pcp[c].lock);
         g_pcp[c].count = 0;
     }
-    rejected_frees = committed_pages = system_reserve_pages = 0;
-    commit_pool_ready = 0;
-    for (size_t i = 0; i < BUDDY_NR_ORDERS; i++) free_lists[i] = NULL;
+
     size_t needed = pmm_metadata_size(map);
     if (!needed || !metadata || !metadata_pointer
-        || ((uintptr_t)metadata_pointer & (PAGE_SIZE - 1))
-        || (metadata & (PAGE_SIZE - 1)) || metadata_bytes < needed
+        || ((uintptr_t)metadata_pointer & (PAGE_SIZE - 1U))
+        || (metadata & (PAGE_SIZE - 1U)) || metadata_bytes < needed
         || metadata_bytes > UINTPTR_MAX - metadata
-        || metadata_bytes > UINTPTR_MAX - (uintptr_t)metadata_pointer) return -1;
+        || metadata_bytes > UINTPTR_MAX - (uintptr_t)metadata_pointer) {
+        return -1;
+    }
     int contained = 0;
     for (size_t i = 0; i < map->bank_count; i++) {
         BootRamRange r = map->banks[i];
         if (metadata >= r.base && metadata - r.base < r.size
-            && metadata_bytes <= r.size - (metadata - r.base)) contained = 1;
+            && metadata_bytes <= r.size - (metadata - r.base)) {
+            contained = 1;
+        }
     }
     if (!contained) return -1;
     for (size_t i = 0; i < map->reserved_count; i++) {
         BootRamRange r = map->reserved[i];
-        if (metadata < r.base + r.size && r.base < metadata + metadata_bytes) return -1;
+        if (metadata < r.base + r.size && r.base < metadata + metadata_bytes) {
+            return -1;
+        }
     }
-    total_pages = map_slots(map);
+
+    g_pmm_ro.total_pages = map_slots(map);
     size_t first = 0;
     for (size_t i = 0; i < map->bank_count; i++) {
         size_t offset = (map->banks[i].base / PAGE_SIZE) & 1023U;
-        first = ((first + 1023 - offset) & ~1023UL) + offset;
+        first = ((first + 1023U - offset) & ~1023UL) + offset;
         size_t pages = map->banks[i].size / PAGE_SIZE;
-        g_banks[g_bank_count++] = (PmmBank){map->banks[i].base, pages, first};
+        g_pmm_ro.banks[g_pmm_ro.bank_count++] = (PmmBank){
+            map->banks[i].base, pages, first,
+        };
         first += pages;
-        g_physical_pages += pages;
+        g_pmm_ro.physical_pages += pages;
     }
-    uintptr_t meta = (uintptr_t)metadata_pointer;
-    page_order_map = (uint8_t*)meta; meta += total_pages;
-    page_state_map = (uint8_t*)meta; meta += total_pages;
-    page_ref_map = (uint16_t*)meta; meta += total_pages * 2;
-    page_pin_map = (uint16_t*)meta; meta += total_pages * 2;
-    page_cow_credit_map = (uint16_t*)meta; meta += total_pages * 2;
-    page_cow_claim_map = (uint8_t*)meta; meta += total_pages;
-    page_kind_map = (uint8_t*)meta;
-    for (size_t i = 0; i < needed; i++) ((uint8_t*)metadata_pointer)[i] = 0;
-    for (size_t i = 0; i < total_pages; i++) page_order_map[i] = ORDER_INVALID;
-    // A temporary tail state identifies available slots until lists are built.
-    for (size_t i = 0; i < g_bank_count; i++) {
-        PmmBank bank = g_banks[i];
-        for (size_t j = 0; j < bank.pages; j++) page_state_map[bank.first + j] = PAGE_STATE_FREE_TAIL;
+    g_pmm_ro.bank0_base = g_pmm_ro.banks[0].base;
+    g_pmm_ro.bank0_pages = g_pmm_ro.banks[0].pages;
+    g_pmm_ro.bank0_first = g_pmm_ro.banks[0].first;
+    g_pmm_ro.page_meta = (uint64_t*)metadata_pointer;
+
+    uint64_t reserved_val = pmm_meta_pack(0, 0, 0, PAGE_STATE_RESERVED,
+                                          ORDER_INVALID, PMM_FRAME_FREE, 0);
+    uint64_t free_tail_val = pmm_meta_pack(0, 0, 0, PAGE_STATE_FREE_TAIL,
+                                           ORDER_INVALID, PMM_FRAME_FREE, 0);
+    for (size_t i = 0; i < g_pmm_ro.total_pages; i++) {
+        g_pmm_ro.page_meta[i] = reserved_val;
     }
-    reserve_range(0, PAGE_SIZE);
-    reserve_range(metadata, metadata_bytes);
-    for (size_t i = 0; i < map->reserved_count; i++)
-        reserve_range(map->reserved[i].base, map->reserved[i].size);
-    for (size_t i = 0; i < g_bank_count; i++) {
-        PmmBank bank = g_banks[i];
-        size_t idx = bank.first, end = idx + bank.pages;
-        while (idx < end) {
-            if (page_state_map[idx] == PAGE_STATE_RESERVED) { idx++; continue; }
-            size_t begin = idx;
-            while (idx < end && page_state_map[idx] != PAGE_STATE_RESERVED) idx++;
-            buddy_free_range(begin, idx);
-            free_pages += idx - begin;
+    for (size_t i = 0; i < g_pmm_ro.bank_count; i++) {
+        PmmBank bank = g_pmm_ro.banks[i];
+        for (size_t j = 0; j < bank.pages; j++) {
+            g_pmm_ro.page_meta[bank.first + j] = free_tail_val;
         }
     }
-    reserved_pages = total_pages - free_pages;
+
+    reserve_range(0, PAGE_SIZE);
+    reserve_range(metadata, metadata_bytes);
+    for (size_t i = 0; i < map->reserved_count; i++) {
+        reserve_range(map->reserved[i].base, map->reserved[i].size);
+    }
+
+    for (size_t i = 0; i < g_pmm_ro.bank_count; i++) {
+        PmmBank bank = g_pmm_ro.banks[i];
+        size_t idx = bank.first;
+        size_t end = idx + bank.pages;
+        while (idx < end) {
+            if (pmm_meta_state(g_pmm_ro.page_meta[idx]) == PAGE_STATE_RESERVED) {
+                idx++;
+                continue;
+            }
+            size_t begin = idx;
+            while (idx < end
+                   && pmm_meta_state(g_pmm_ro.page_meta[idx]) != PAGE_STATE_RESERVED) {
+                idx++;
+            }
+            buddy_free_range(begin, idx);
+            g_pmm_buddy.free_pages += idx - begin;
+        }
+    }
+    g_pmm_ro.reserved_pages = g_pmm_ro.total_pages - g_pmm_buddy.free_pages;
     LOG_INFO0("PMM: Buddy allocator online.\n");
-    LOG_INFO_U("  Total pages: ", g_physical_pages);
-    LOG_INFO_U("  Free pages:  ", free_pages);
+    LOG_INFO_U("  Total pages: ", g_pmm_ro.physical_pages);
+    LOG_INFO_U("  Free pages:  ", g_pmm_buddy.free_pages);
     return 0;
 }
 
 void pmm_init(uintptr_t ram_base, size_t ram_size, uintptr_t kernel_end) {
     BootMemoryMap map = {.banks = {{ram_base, ram_size}}, .bank_count = 1};
-    if (kernel_end < ram_base || kernel_end > UINTPTR_MAX - PAGE_SIZE + 1) {
+    if (kernel_end < ram_base || kernel_end > UINTPTR_MAX - PAGE_SIZE + 1U) {
         (void)pmm_init_map(NULL, 0, 0);
         return;
     }
@@ -833,7 +1146,7 @@ void pmm_init(uintptr_t ram_base, size_t ram_size, uintptr_t kernel_end) {
         map.reserved[0] = (BootRamRange){ram_base, kernel_end - ram_base};
         map.reserved_count = 1;
     }
-    uintptr_t meta = (kernel_end + PAGE_SIZE - 1) & ~(uintptr_t)(PAGE_SIZE - 1);
+    uintptr_t meta = (kernel_end + PAGE_SIZE - 1U) & ~(uintptr_t)(PAGE_SIZE - 1U);
     (void)pmm_init_map(&map, meta, pmm_metadata_size(&map));
 }
 
@@ -857,6 +1170,7 @@ void pmm_free_page(uintptr_t paddr) {
 
 uintptr_t pmm_alloc_pages(int order) {
     if (order < 0 || order > BUDDY_MAX_ORDER) return 0;
+    if (order == 0) return pcp_alloc_order0(PMM_ALLOC_KERNEL);
     return buddy_alloc(order, PMM_ALLOC_KERNEL);
 }
 
@@ -866,191 +1180,283 @@ void pmm_free_pages(uintptr_t paddr, int order) {
         return;
     }
 
-    int need_lock = pmm_smp_ready;
+    int need_lock = g_pmm_ro.smp_ready;
     uint64_t flags = 0;
     if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    int valid = order > 0 && order <= BUDDY_MAX_ORDER
-        && paddr_to_idx(paddr) != SIZE_MAX
-        && (paddr & (PAGE_SIZE - 1)) == 0;
-    size_t idx = valid ? paddr_to_idx(paddr) : 0;
-    if (valid) {
-        valid = block_metadata_matches(idx, order, PAGE_STATE_ALLOCATED_HEAD,
-                                       PAGE_STATE_ALLOCATED_TAIL);
-    }
-    if (valid) {
-        for (size_t i = 0; i < block_size(order); i++) {
-            if (page_ref_map[idx + i] != 1 || page_pin_map[idx + i] != 0
-                || page_cow_credit_map[idx + i] != 0
-                || page_cow_claim_map[idx + i] != 0) {
-                valid = 0;
-                break;
+
+    int ok = 0;
+    size_t idx = (order > 0 && order <= BUDDY_MAX_ORDER) ? paddr_to_idx(paddr) : SIZE_MAX;
+    if (idx != SIZE_MAX
+        && block_metadata_matches(idx, order, PAGE_STATE_ALLOCATED_HEAD,
+                                  PAGE_STATE_ALLOCATED_TAIL)) {
+        uint64_t hw = pmm_meta_load(idx);
+        int meta_ok = (pmm_meta_ref(hw) == 1U && pmm_meta_pin(hw) == 0U
+                       && pmm_meta_credit(hw) == 0U && pmm_meta_claim(hw) == 0U);
+#ifdef NEVA_PMM_DEBUG
+        if (meta_ok) {
+            size_t pages = block_size(order);
+            for (size_t i = 1; i < pages; i++) {
+                uint64_t tw = pmm_meta_load(idx + i);
+                if (pmm_meta_ref(tw) != 1U || pmm_meta_pin(tw) != 0U
+                    || pmm_meta_credit(tw) != 0U || pmm_meta_claim(tw) != 0U) {
+                    meta_ok = 0;
+                    break;
+                }
             }
         }
-    }
-    if (valid) {
-        for (size_t i = 0; i < block_size(order); i++) page_ref_map[idx + i] = 0;
+#endif
+        if (meta_ok && buddy_free_verified_locked(idx, order) == 0) {
+            pmm_refresh_low_headroom_locked();
+            ok = 1;
+        } else if (!meta_ok) {
+            pmm_record_rejected_free();
+        }
     } else {
-        rejected_frees++;
+        pmm_record_rejected_free();
     }
-    if (need_lock) { spinlock_release(&g_pmm_lock); spinlock_irq_restore(flags); }
 
-    if (!valid) {
-        LOG_WARN0("PMM: rejected invalid block free\n");
-        return;
+    if (need_lock) {
+        spinlock_release(&g_pmm_lock);
+        spinlock_irq_restore(flags);
     }
-    if (buddy_free_internal(paddr, order) < 0) {
+    if (!ok) {
         LOG_WARN0("PMM: rejected invalid block free\n");
     }
 }
 
-static int frame_index_locked(uintptr_t paddr, size_t* out_idx) {
-    if (paddr_to_idx(paddr) == SIZE_MAX
-        || (paddr & (PAGE_SIZE - 1)) != 0) {
-        return -1;
-    }
-    size_t idx = paddr_to_idx(paddr);
-    if (page_state_map[idx] != PAGE_STATE_ALLOCATED_HEAD
-        || page_order_map[idx] != 0) {
-        return -1;
-    }
-    *out_idx = idx;
-    return 0;
-}
+// ============================================================================
+// Lock-free atomic order-0 frame ownership & pinning
+// ============================================================================
 
 int pmm_frame_acquire(uintptr_t paddr) {
-    uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    size_t idx;
-    int result = frame_index_locked(paddr, &idx);
-    if (result == 0) {
-        if (page_ref_map[idx] == 0 || page_ref_map[idx] == UINT16_MAX) result = -1;
-        else page_ref_map[idx]++;
+    size_t idx = paddr_to_idx(paddr);
+    if (__builtin_expect(idx == SIZE_MAX, 0)) return -1;
+
+    uint64_t old = pmm_meta_load(idx);
+    for (;;) {
+        uint16_t ref = pmm_meta_ref(old);
+        if (pmm_meta_state(old) != PAGE_STATE_ALLOCATED_HEAD
+            || pmm_meta_order(old) != 0U || ref == 0U || ref == UINT16_MAX) {
+            return -1;
+        }
+        uint64_t next = old + PMM_META_REF_ONE;
+        if (pmm_meta_cas(idx, &old, next)) return 0;
     }
-    spinlock_release(&g_pmm_lock);
-    spinlock_irq_restore(flags);
-    return result;
 }
 
 int pmm_frame_release(uintptr_t paddr) {
-    uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    size_t idx;
-    int result = frame_index_locked(paddr, &idx);
-    if (result == 0) {
-        if (page_ref_map[idx] == 0 || page_cow_credit_map[idx] != 0
-            || page_cow_claim_map[idx] != 0) {
-            result = -1;
-        } else {
-            page_ref_map[idx]--;
-            if (page_ref_map[idx] == 0 && page_pin_map[idx] == 0) {
-                result = pcp_or_buddy_free_locked(paddr);
-                spinlock_release(&g_pmm_lock);
-                spinlock_irq_restore(flags);
-                return result;
-            }
+    size_t idx = paddr_to_idx(paddr);
+    if (__builtin_expect(idx == SIZE_MAX, 0)) {
+        pmm_record_rejected_free();
+        return -1;
+    }
+
+    uint64_t old = pmm_meta_load(idx);
+    for (;;) {
+        uint16_t ref = pmm_meta_ref(old);
+        if (pmm_meta_state(old) != PAGE_STATE_ALLOCATED_HEAD
+            || pmm_meta_order(old) != 0U || ref == 0U
+            || pmm_meta_credit(old) != 0U || pmm_meta_claim(old) != 0U) {
+            pmm_record_rejected_free();
+            return -1;
+        }
+        if (ref > 1U || pmm_meta_pin(old) != 0U) {
+            uint64_t next = old - PMM_META_REF_ONE;
+            if (pmm_meta_cas(idx, &old, next)) return 0;
+            continue;
+        }
+        uint64_t freeing = pmm_meta_pack(0, 0, 0, PAGE_STATE_FREEING, 0,
+                                         PMM_FRAME_FREE, 0);
+        if (pmm_meta_cas(idx, &old, freeing)) {
+            return pcp_free_order0(paddr, idx);
         }
     }
-    if (result < 0) rejected_frees++;
-    spinlock_release(&g_pmm_lock);
-    spinlock_irq_restore(flags);
-    return result;
 }
 
 int pmm_frame_share(uintptr_t paddr, int committed_private) {
-    uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    size_t idx;
-    int result = frame_index_locked(paddr, &idx);
-    if (result == 0) {
-        if (page_ref_map[idx] == 0 || page_ref_map[idx] == UINT16_MAX
-            || (committed_private
-                && page_cow_credit_map[idx] == UINT16_MAX)) {
-            result = -1;
-        } else {
-            page_ref_map[idx]++;
-            if (committed_private) page_cow_credit_map[idx]++;
+    size_t idx = paddr_to_idx(paddr);
+    if (__builtin_expect(idx == SIZE_MAX, 0)) return -1;
+
+    uint64_t old = pmm_meta_load(idx);
+    for (;;) {
+        uint16_t ref = pmm_meta_ref(old);
+        uint16_t credit = pmm_meta_credit(old);
+        if (pmm_meta_state(old) != PAGE_STATE_ALLOCATED_HEAD
+            || pmm_meta_order(old) != 0U || ref == 0U || ref == UINT16_MAX
+            || (committed_private && credit == UINT16_MAX)) {
+            return -1;
         }
+        uint64_t next = old + PMM_META_REF_ONE
+            + (committed_private ? PMM_META_CREDIT_ONE : 0ULL);
+        if (pmm_meta_cas(idx, &old, next)) return 0;
     }
-    spinlock_release(&g_pmm_lock);
-    spinlock_irq_restore(flags);
-    return result;
 }
 
 void pmm_frame_share_rollback(uintptr_t paddr, int committed_private) {
+    size_t idx = paddr_to_idx(paddr);
+    if (idx == SIZE_MAX) {
+        pmm_record_rejected_free();
+        return;
+    }
     uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    size_t idx;
-    int valid = frame_index_locked(paddr, &idx) == 0;
-    uint16_t claims = valid && page_cow_claim_map[idx] != 0 ? 1U : 0U;
-    if (valid && page_ref_map[idx] > claims) {
-        uint16_t mappings_after = page_ref_map[idx] - claims - 1U;
-        uint16_t desired_credits = mappings_after > 0
-            ? (uint16_t)(mappings_after - 1U) : 0U;
-        if (committed_private
-            && page_cow_credit_map[idx] > desired_credits) {
-            page_cow_credit_map[idx]--;
-        } else if (committed_private) {
-            committed_pages++;
+    uint64_t old = pmm_meta_load(idx);
+    for (;;) {
+        if (pmm_meta_state(old) != PAGE_STATE_ALLOCATED_HEAD
+            || pmm_meta_order(old) != 0U) {
+            pmm_record_rejected_free();
+            break;
         }
-        page_ref_map[idx]--;
-    } else {
-        rejected_frees++;
+        uint16_t ref = pmm_meta_ref(old);
+        uint16_t claims = pmm_meta_claim(old) != 0U ? 1U : 0U;
+        if (ref <= claims) {
+            pmm_record_rejected_free();
+            break;
+        }
+        uint16_t mappings_after = (uint16_t)(ref - claims - 1U);
+        uint16_t desired_credits = mappings_after > 0U
+            ? (uint16_t)(mappings_after - 1U) : 0U;
+        uint16_t credit = pmm_meta_credit(old);
+        uint64_t next = old - PMM_META_REF_ONE;
+        int add_committed = 0;
+        if (committed_private && credit > desired_credits) {
+            next -= PMM_META_CREDIT_ONE;
+        } else if (committed_private) {
+            add_committed = 1;
+        }
+        if (pmm_meta_cas_under_pmm_lock(idx, &old, next)) {
+            if (add_committed) {
+                g_pmm_buddy.committed_pages++;
+                pmm_refresh_low_headroom_locked();
+            }
+            break;
+        }
     }
     spinlock_release(&g_pmm_lock);
     spinlock_irq_restore(flags);
 }
 
-int pmm_frame_mapping_release(uintptr_t paddr) {
+static __attribute__((noinline)) int pmm_frame_mapping_release_cow_slow(
+    uintptr_t paddr, size_t idx) {
     uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    size_t idx;
-    int result = frame_index_locked(paddr, &idx);
+    int result = 0;
     int free_now = 0;
-    if (result == 0) {
-        uint16_t claims = page_cow_claim_map[idx] != 0 ? 1U : 0U;
-        if (page_ref_map[idx] <= claims) {
+    uint64_t old = pmm_meta_load(idx);
+    for (;;) {
+        if (pmm_meta_state(old) != PAGE_STATE_ALLOCATED_HEAD
+            || pmm_meta_order(old) != 0U) {
             result = -1;
+            break;
+        }
+        uint16_t ref = pmm_meta_ref(old);
+        uint16_t claims = pmm_meta_claim(old) != 0U ? 1U : 0U;
+        if (ref <= claims) {
+            result = -1;
+            break;
+        }
+        uint16_t mappings_after = (uint16_t)(ref - claims - 1U);
+        uint16_t desired_credits = mappings_after > 0U
+            ? (uint16_t)(mappings_after - 1U) : 0U;
+        uint16_t credit = pmm_meta_credit(old);
+        uint16_t released = credit > desired_credits
+            ? (uint16_t)(credit - desired_credits) : 0U;
+        if (released > g_pmm_buddy.committed_pages) {
+            result = -1;
+            break;
+        }
+        uint16_t new_ref = (uint16_t)(ref - 1U);
+        uint16_t pin = pmm_meta_pin(old);
+        uint64_t next;
+        if (new_ref == 0U && pin == 0U) {
+            next = pmm_meta_pack(0, 0, 0, PAGE_STATE_FREEING, 0,
+                                 PMM_FRAME_FREE, 0);
+            free_now = 1;
         } else {
-            uint16_t mappings_after = page_ref_map[idx] - claims - 1U;
-            // The claim's extra reference is already excluded above. Its
-            // mapping may be the one being removed by COW publication; do not
-            // subtract it again and steal a remaining mapper's credit. Keep
-            // conservative credit until the outstanding claim finishes.
-            uint16_t desired_credits = mappings_after > 0
-                ? (uint16_t)(mappings_after - 1U) : 0U;
-            uint16_t released = page_cow_credit_map[idx] > desired_credits
-                ? (uint16_t)(page_cow_credit_map[idx] - desired_credits) : 0U;
-            if (released > committed_pages) {
-                result = -1;
-            } else {
-                page_ref_map[idx]--;
-                page_cow_credit_map[idx] -= released;
-                committed_pages -= released;
-                free_now = page_ref_map[idx] == 0
-                    && page_pin_map[idx] == 0;
+            next = old - PMM_META_REF_ONE
+                - ((uint64_t)released << PMM_META_CREDIT_SHIFT);
+            free_now = 0;
+        }
+        if (pmm_meta_cas_under_pmm_lock(idx, &old, next)) {
+            if (released > 0U) {
+                g_pmm_buddy.committed_pages -= released;
+                pmm_refresh_low_headroom_locked();
             }
+            break;
         }
     }
     if (result == 0 && free_now) {
-        result = pcp_or_buddy_free_locked(paddr);
+        result = pcp_or_buddy_free_under_pmm_lock(paddr, idx);
     } else if (result < 0) {
-        rejected_frees++;
+        pmm_record_rejected_free();
     }
     spinlock_release(&g_pmm_lock);
     spinlock_irq_restore(flags);
     return result;
 }
 
+int pmm_frame_mapping_release(uintptr_t paddr) {
+    size_t idx = paddr_to_idx(paddr);
+    if (__builtin_expect(idx == SIZE_MAX, 0)) {
+        pmm_record_rejected_free();
+        return -1;
+    }
+
+    uint64_t old = pmm_meta_load(idx);
+    for (;;) {
+        if (pmm_meta_state(old) != PAGE_STATE_ALLOCATED_HEAD
+            || pmm_meta_order(old) != 0U) {
+            pmm_record_rejected_free();
+            return -1;
+        }
+        if (__builtin_expect(pmm_meta_credit(old) != 0U
+                             || pmm_meta_claim(old) != 0U, 0)) {
+            return pmm_frame_mapping_release_cow_slow(paddr, idx);
+        }
+        uint16_t ref = pmm_meta_ref(old);
+        if (ref == 0U) {
+            pmm_record_rejected_free();
+            return -1;
+        }
+        if (ref > 1U || pmm_meta_pin(old) != 0U) {
+            uint64_t next = old - PMM_META_REF_ONE;
+            if (pmm_meta_cas(idx, &old, next)) return 0;
+            continue;
+        }
+        uint64_t freeing = pmm_meta_pack(0, 0, 0, PAGE_STATE_FREEING, 0,
+                                         PMM_FRAME_FREE, 0);
+        if (pmm_meta_cas(idx, &old, freeing)) {
+            return pcp_free_order0(paddr, idx);
+        }
+    }
+}
+
 int pmm_cow_claim(uintptr_t paddr) {
+    size_t idx = paddr_to_idx(paddr);
+    if (idx == SIZE_MAX) return -1;
+
     uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    size_t idx;
-    int result = frame_index_locked(paddr, &idx);
-    if (result == 0) {
-        if (page_cow_claim_map[idx] != 0) {
-            result = 1;
-        } else if (page_kind_map[idx] != PMM_FRAME_PRIVATE
-            || page_cow_credit_map[idx] == 0
-            || page_ref_map[idx] == UINT16_MAX) {
+    int result = 0;
+    uint64_t old = pmm_meta_load(idx);
+    for (;;) {
+        if (pmm_meta_state(old) != PAGE_STATE_ALLOCATED_HEAD
+            || pmm_meta_order(old) != 0U) {
             result = -1;
-        } else {
-            page_cow_credit_map[idx]--;
-            page_cow_claim_map[idx] = 1;
-            page_ref_map[idx]++;
+            break;
+        }
+        if (pmm_meta_claim(old) != 0U) {
+            result = 1;
+            break;
+        }
+        if (pmm_meta_kind(old) != PMM_FRAME_PRIVATE
+            || pmm_meta_credit(old) == 0U
+            || pmm_meta_ref(old) == UINT16_MAX) {
+            result = -1;
+            break;
+        }
+        uint64_t next = (old - PMM_META_CREDIT_ONE + PMM_META_REF_ONE)
+            | PMM_META_CLAIM_BIT;
+        if (pmm_meta_cas_under_pmm_lock(idx, &old, next)) {
+            result = 0;
+            break;
         }
     }
     spinlock_release(&g_pmm_lock);
@@ -1059,136 +1465,218 @@ int pmm_cow_claim(uintptr_t paddr) {
 }
 
 void pmm_cow_claim_commit(uintptr_t paddr) {
+    size_t idx = paddr_to_idx(paddr);
+    if (idx == SIZE_MAX) {
+        pmm_record_rejected_free();
+        return;
+    }
+
     uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    size_t idx;
-    int valid = frame_index_locked(paddr, &idx) == 0
-        && page_cow_claim_map[idx] != 0 && page_ref_map[idx] > 0
-        && committed_pages > 0;
+    int valid = 0;
     int free_now = 0;
-    if (valid) {
-        page_cow_claim_map[idx] = 0;
-        page_ref_map[idx]--;
-        committed_pages--;
-        free_now = page_ref_map[idx] == 0 && page_pin_map[idx] == 0;
-        if (free_now) (void)pcp_or_buddy_free_locked(paddr);
-    } else {
-        rejected_frees++;
+    uint64_t old = pmm_meta_load(idx);
+    for (;;) {
+        if (pmm_meta_state(old) != PAGE_STATE_ALLOCATED_HEAD
+            || pmm_meta_order(old) != 0U
+            || pmm_meta_claim(old) == 0U || pmm_meta_ref(old) == 0U
+            || g_pmm_buddy.committed_pages == 0U) {
+            break;
+        }
+        uint16_t new_ref = (uint16_t)(pmm_meta_ref(old) - 1U);
+        uint16_t pin = pmm_meta_pin(old);
+        uint64_t next;
+        if (new_ref == 0U && pin == 0U) {
+            next = pmm_meta_pack(0, 0, 0, PAGE_STATE_FREEING, 0,
+                                 PMM_FRAME_FREE, 0);
+            free_now = 1;
+        } else {
+            next = (old & ~PMM_META_CLAIM_BIT) - PMM_META_REF_ONE;
+            free_now = 0;
+        }
+        if (pmm_meta_cas_under_pmm_lock(idx, &old, next)) {
+            g_pmm_buddy.committed_pages--;
+            pmm_refresh_low_headroom_locked();
+            valid = 1;
+            break;
+        }
+    }
+    if (valid && free_now) {
+        (void)pcp_or_buddy_free_under_pmm_lock(paddr, idx);
+    } else if (!valid) {
+        pmm_record_rejected_free();
     }
     spinlock_release(&g_pmm_lock);
     spinlock_irq_restore(flags);
 }
 
 void pmm_cow_claim_abort(uintptr_t paddr) {
+    size_t idx = paddr_to_idx(paddr);
+    if (idx == SIZE_MAX) {
+        pmm_record_rejected_free();
+        return;
+    }
+
     uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    size_t idx;
-    int valid = frame_index_locked(paddr, &idx) == 0
-        && page_cow_claim_map[idx] != 0 && page_ref_map[idx] > 0;
-    if (valid) {
-        page_cow_claim_map[idx] = 0;
-        page_ref_map[idx]--;
-        uint16_t desired_credits = page_ref_map[idx] > 0
-            ? (uint16_t)(page_ref_map[idx] - 1U) : 0U;
-        if (page_cow_credit_map[idx] < desired_credits) {
-            page_cow_credit_map[idx]++;
-        } else if (committed_pages > 0) {
-            committed_pages--;
+    int valid = 0;
+    int free_now = 0;
+    uint64_t old = pmm_meta_load(idx);
+    for (;;) {
+        if (pmm_meta_state(old) != PAGE_STATE_ALLOCATED_HEAD
+            || pmm_meta_order(old) != 0U
+            || pmm_meta_claim(old) == 0U || pmm_meta_ref(old) == 0U) {
+            break;
+        }
+        uint16_t new_ref = (uint16_t)(pmm_meta_ref(old) - 1U);
+        uint16_t pin = pmm_meta_pin(old);
+        uint16_t credit = pmm_meta_credit(old);
+        uint16_t desired_credits = new_ref > 0U
+            ? (uint16_t)(new_ref - 1U) : 0U;
+        int return_credit_to_frame = (credit < desired_credits);
+        int release_committed = (!return_credit_to_frame
+                                 && g_pmm_buddy.committed_pages > 0U);
+        int reject_credit = (!return_credit_to_frame && !release_committed);
+        uint64_t next;
+        if (new_ref == 0U && pin == 0U) {
+            next = pmm_meta_pack(0, 0, 0, PAGE_STATE_FREEING, 0,
+                                 PMM_FRAME_FREE, 0);
+            free_now = 1;
         } else {
-            rejected_frees++;
+            next = (old & ~PMM_META_CLAIM_BIT) - PMM_META_REF_ONE;
+            if (return_credit_to_frame) next += PMM_META_CREDIT_ONE;
+            free_now = 0;
         }
-        if (page_ref_map[idx] == 0 && page_pin_map[idx] == 0) {
-            (void)pcp_or_buddy_free_locked(paddr);
+        if (pmm_meta_cas_under_pmm_lock(idx, &old, next)) {
+            if (release_committed) {
+                g_pmm_buddy.committed_pages--;
+                pmm_refresh_low_headroom_locked();
+            } else if (reject_credit) {
+                pmm_record_rejected_free();
+            }
+            valid = 1;
+            break;
         }
-    } else {
-        rejected_frees++;
+    }
+    if (valid && free_now) {
+        (void)pcp_or_buddy_free_under_pmm_lock(paddr, idx);
+    } else if (!valid) {
+        pmm_record_rejected_free();
     }
     spinlock_release(&g_pmm_lock);
     spinlock_irq_restore(flags);
 }
 
 int pmm_frame_pin(uintptr_t paddr) {
-    uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    size_t idx;
-    int result = frame_index_locked(paddr, &idx);
-    if (result == 0) {
-        if (page_ref_map[idx] == 0 || page_pin_map[idx] == UINT16_MAX) result = -1;
-        else page_pin_map[idx]++;
+    size_t idx = paddr_to_idx(paddr);
+    if (__builtin_expect(idx == SIZE_MAX, 0)) return -1;
+
+    uint64_t old = pmm_meta_load(idx);
+    for (;;) {
+        uint16_t pin = pmm_meta_pin(old);
+        if (pmm_meta_state(old) != PAGE_STATE_ALLOCATED_HEAD
+            || pmm_meta_order(old) != 0U || pmm_meta_ref(old) == 0U
+            || pin == UINT16_MAX) {
+            return -1;
+        }
+        uint64_t next = old + PMM_META_PIN_ONE;
+        if (pmm_meta_cas(idx, &old, next)) return 0;
     }
-    spinlock_release(&g_pmm_lock);
-    spinlock_irq_restore(flags);
-    return result;
 }
 
 int pmm_frame_unpin(uintptr_t paddr) {
-    uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    size_t idx;
-    int result = frame_index_locked(paddr, &idx);
-    if (result == 0) {
-        if (page_pin_map[idx] == 0) result = -1;
-        else {
-            page_pin_map[idx]--;
-            if (page_pin_map[idx] == 0 && page_ref_map[idx] == 0) {
-                result = pcp_or_buddy_free_locked(paddr);
-            }
+    size_t idx = paddr_to_idx(paddr);
+    if (__builtin_expect(idx == SIZE_MAX, 0)) return -1;
+
+    uint64_t old = pmm_meta_load(idx);
+    for (;;) {
+        uint16_t pin = pmm_meta_pin(old);
+        if (pmm_meta_state(old) != PAGE_STATE_ALLOCATED_HEAD
+            || pmm_meta_order(old) != 0U || pin == 0U) {
+            return -1;
+        }
+        if (pin > 1U || pmm_meta_ref(old) != 0U) {
+            uint64_t next = old - PMM_META_PIN_ONE;
+            if (pmm_meta_cas(idx, &old, next)) return 0;
+            continue;
+        }
+        uint64_t freeing = pmm_meta_pack(0, 0, 0, PAGE_STATE_FREEING, 0,
+                                         PMM_FRAME_FREE, 0);
+        if (pmm_meta_cas(idx, &old, freeing)) {
+            return pcp_free_order0(paddr, idx);
         }
     }
-    spinlock_release(&g_pmm_lock);
-    spinlock_irq_restore(flags);
-    return result;
 }
 
 int pmm_frame_set_kind(uintptr_t paddr, PmmFrameKind kind) {
-    uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    size_t idx;
-    int result = frame_index_locked(paddr, &idx);
-    if (result == 0) page_kind_map[idx] = (uint8_t)kind;
-    spinlock_release(&g_pmm_lock);
-    spinlock_irq_restore(flags);
-    return result;
-}
+    size_t idx = paddr_to_idx(paddr);
+    if (__builtin_expect(idx == SIZE_MAX, 0)) return -1;
 
-static uint32_t frame_counter(uintptr_t paddr, int pin) {
-    uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    size_t idx;
-    uint32_t result = frame_index_locked(paddr, &idx) == 0
-        ? (pin ? page_pin_map[idx] : page_ref_map[idx]) : 0;
-    spinlock_release(&g_pmm_lock);
-    spinlock_irq_restore(flags);
-    return result;
+    uint64_t kind_bits = ((uint64_t)kind & PMM_META_U4_MASK) << PMM_META_KIND_SHIFT;
+    uint64_t old = pmm_meta_load(idx);
+    for (;;) {
+        if (pmm_meta_state(old) != PAGE_STATE_ALLOCATED_HEAD
+            || pmm_meta_order(old) != 0U) {
+            return -1;
+        }
+        uint64_t next = (old & ~PMM_META_KIND_MASK) | kind_bits;
+        if (next == old) return 0;
+        if (pmm_meta_cas(idx, &old, next)) return 0;
+    }
 }
 
 uint32_t pmm_frame_refcount(uintptr_t paddr) {
-    return frame_counter(paddr, 0);
+    size_t idx = paddr_to_idx(paddr);
+    if (idx == SIZE_MAX) return 0;
+    uint64_t w = pmm_meta_load(idx);
+    if (pmm_meta_state(w) != PAGE_STATE_ALLOCATED_HEAD || pmm_meta_order(w) != 0U) {
+        return 0;
+    }
+    return pmm_meta_ref(w);
 }
 
 uint32_t pmm_frame_pincount(uintptr_t paddr) {
-    return frame_counter(paddr, 1);
+    size_t idx = paddr_to_idx(paddr);
+    if (idx == SIZE_MAX) return 0;
+    uint64_t w = pmm_meta_load(idx);
+    if (pmm_meta_state(w) != PAGE_STATE_ALLOCATED_HEAD || pmm_meta_order(w) != 0U) {
+        return 0;
+    }
+    return pmm_meta_pin(w);
 }
 
 PmmFrameKind pmm_frame_kind(uintptr_t paddr) {
-    uint64_t flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    size_t idx;
-    PmmFrameKind result = frame_index_locked(paddr, &idx) == 0
-        ? (PmmFrameKind)page_kind_map[idx] : PMM_FRAME_FREE;
-    spinlock_release(&g_pmm_lock);
-    spinlock_irq_restore(flags);
-    return result;
+    size_t idx = paddr_to_idx(paddr);
+    if (idx == SIZE_MAX) return PMM_FRAME_FREE;
+    uint64_t w = pmm_meta_load(idx);
+    if (pmm_meta_state(w) != PAGE_STATE_ALLOCATED_HEAD || pmm_meta_order(w) != 0U) {
+        return PMM_FRAME_FREE;
+    }
+    return pmm_meta_kind(w);
 }
 
+// ============================================================================
+// Invariant checks & queries
+// ============================================================================
+
 static int pmm_check_invariants_locked(void) {
-    if (__atomic_load_n(&g_pcp_cached_pages, __ATOMIC_RELAXED) > 0) {
-        pmm_pcp_drain_all_locked();
-    }
-    if (!page_order_map || !page_state_map || reserved_pages > total_pages
-        || free_pages > total_pages - reserved_pages) {
+    pmm_pcp_drain_all_locked();
+    if (!g_pmm_ro.page_meta || g_pmm_ro.reserved_pages > g_pmm_ro.total_pages
+        || g_pmm_buddy.free_pages > g_pmm_ro.total_pages - g_pmm_ro.reserved_pages) {
+        pmm_refresh_low_headroom_locked();
         return -1;
     }
 
-    size_t idx = 0, scanned_free = 0, scanned_reserved = 0;
-    while (idx < total_pages) {
-        PageState state = (PageState)page_state_map[idx];
+    size_t idx = 0;
+    size_t scanned_free = 0;
+    size_t scanned_reserved = 0;
+    while (idx < g_pmm_ro.total_pages) {
+        uint64_t w = pmm_meta_load(idx);
+        PageState state = pmm_meta_state(w);
         if (state == PAGE_STATE_RESERVED) {
-            if (page_order_map[idx] != ORDER_INVALID || page_ref_map[idx] || page_pin_map[idx]
-                || page_cow_credit_map[idx] || page_cow_claim_map[idx] || page_kind_map[idx]) return -1;
+            if (pmm_meta_order(w) != ORDER_INVALID || pmm_meta_ref(w)
+                || pmm_meta_pin(w) || pmm_meta_credit(w) || pmm_meta_claim(w)
+                || pmm_meta_kind(w) != PMM_FRAME_FREE) {
+                return -1;
+            }
             scanned_reserved++;
             idx++;
             continue;
@@ -1196,103 +1684,103 @@ static int pmm_check_invariants_locked(void) {
         if (state != PAGE_STATE_FREE_HEAD && state != PAGE_STATE_ALLOCATED_HEAD) {
             return -1;
         }
-        int order = page_order_map[idx];
+        int order = (int)pmm_meta_order(w);
         if (order < 0 || order > BUDDY_MAX_ORDER) return -1;
         PageState tail = state == PAGE_STATE_FREE_HEAD
             ? PAGE_STATE_FREE_TAIL : PAGE_STATE_ALLOCATED_TAIL;
-        if (!block_metadata_matches(idx, order, state, tail)) return -1;
+        if (!block_metadata_matches_full(idx, order, state, tail)) return -1;
 
-        for (size_t i = 0; i < block_size(order); i++) {
+        size_t pages = block_size(order);
+        for (size_t i = 0; i < pages; i++) {
+            uint64_t pw = pmm_meta_load(idx + i);
             if (state == PAGE_STATE_FREE_HEAD) {
-                if (page_ref_map[idx + i] != 0 || page_pin_map[idx + i] != 0
-                    || page_cow_credit_map[idx + i] != 0
-                    || page_cow_claim_map[idx + i] != 0
-                    || page_kind_map[idx + i] != PMM_FRAME_FREE) {
+                if (pmm_meta_ref(pw) != 0 || pmm_meta_pin(pw) != 0
+                    || pmm_meta_credit(pw) != 0 || pmm_meta_claim(pw) != 0
+                    || pmm_meta_kind(pw) != PMM_FRAME_FREE) {
                     return -1;
                 }
-            } else if ((page_ref_map[idx + i] == 0
-                        && page_pin_map[idx + i] == 0)
-                       || page_cow_claim_map[idx + i] > 1
-                       || page_cow_credit_map[idx + i]
-                            > page_ref_map[idx + i]) {
-                // A zero-reference allocated frame may exist only while the
-                // final-release path is transitioning it back to the buddy.
+            } else if ((pmm_meta_ref(pw) == 0 && pmm_meta_pin(pw) == 0)
+                       || pmm_meta_claim(pw) > 1U
+                       || pmm_meta_credit(pw) > pmm_meta_ref(pw)) {
                 return -1;
             }
         }
 
-        if (state == PAGE_STATE_FREE_HEAD) scanned_free += block_size(order);
+        if (state == PAGE_STATE_FREE_HEAD) scanned_free += pages;
         if (state == PAGE_STATE_FREE_HEAD && order < BUDDY_MAX_ORDER) {
-            size_t buddy = idx ^ block_size(order);
-            if (block_in_bank(idx < buddy ? idx : buddy, block_size(order + 1))
-                && buddy < total_pages
-                && page_state_map[buddy] == PAGE_STATE_FREE_HEAD
-                && page_order_map[buddy] == (uint8_t)order) {
-                return -1;
+            size_t buddy = idx ^ pages;
+            size_t pair_lo = idx < buddy ? idx : buddy;
+            if (block_in_bank(pair_lo, block_size(order + 1))
+                && buddy < g_pmm_ro.total_pages) {
+                uint64_t bw = pmm_meta_load(buddy);
+                if (pmm_meta_state(bw) == PAGE_STATE_FREE_HEAD
+                    && pmm_meta_order(bw) == (uint32_t)order) {
+                    return -1;
+                }
             }
         }
-        idx += block_size(order);
+        idx += pages;
     }
 
     size_t listed_free_pages = 0;
     for (int order = 0; order < BUDDY_NR_ORDERS; order++) {
-        BuddyNode* node = free_lists[order];
+        BuddyNode* node = g_pmm_buddy.free_lists[order];
         BuddyNode* prev = NULL;
         size_t visited = 0;
         while (node) {
-            if (visited++ >= total_pages) return -1;
+            if (visited++ >= g_pmm_ro.total_pages) return -1;
             if (node->magic != BUDDY_FREE_MAGIC || node->prev != prev) return -1;
             uintptr_t paddr = kernel_to_physical(node);
-            if (paddr_to_idx(paddr) == SIZE_MAX
-                || (paddr & (PAGE_SIZE - 1)) != 0) {
-                return -1;
-            }
             size_t node_idx = paddr_to_idx(paddr);
-            if (!block_metadata_matches(node_idx, order, PAGE_STATE_FREE_HEAD,
-                                        PAGE_STATE_FREE_TAIL)) {
+            if (node_idx == SIZE_MAX) return -1;
+            if (!block_metadata_matches_full(node_idx, order, PAGE_STATE_FREE_HEAD,
+                                             PAGE_STATE_FREE_TAIL)) {
                 return -1;
             }
-            if (listed_free_pages > free_pages
-                || block_size(order) > free_pages - listed_free_pages) {
+            size_t pages = block_size(order);
+            if (listed_free_pages > g_pmm_buddy.free_pages
+                || pages > g_pmm_buddy.free_pages - listed_free_pages) {
                 return -1;
             }
-            listed_free_pages += block_size(order);
+            listed_free_pages += pages;
             prev = node;
             node = node->next;
         }
     }
-    return listed_free_pages == free_pages && scanned_free == free_pages
-        && scanned_reserved == reserved_pages ? 0 : -1;
+    return listed_free_pages == g_pmm_buddy.free_pages
+        && scanned_free == g_pmm_buddy.free_pages
+        && scanned_reserved == g_pmm_ro.reserved_pages ? 0 : -1;
 }
 
 int pmm_check_invariants(void) {
-    int need_lock = pmm_smp_ready;
+    int need_lock = g_pmm_ro.smp_ready;
     uint64_t flags = 0;
     if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
     int result = pmm_check_invariants_locked();
-    if (need_lock) { spinlock_release(&g_pmm_lock); spinlock_irq_restore(flags); }
+    pmm_refresh_low_headroom_locked();
+    if (need_lock) {
+        spinlock_release(&g_pmm_lock);
+        spinlock_irq_restore(flags);
+    }
     return result;
 }
 
 size_t pmm_free_count(void) {
-    int need_lock = pmm_smp_ready;
+    int need_lock = g_pmm_ro.smp_ready;
     uint64_t flags = 0;
     if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    size_t result = free_pages
-        + __atomic_load_n(&g_pcp_cached_pages, __ATOMIC_RELAXED);
-    if (need_lock) { spinlock_release(&g_pmm_lock); spinlock_irq_restore(flags); }
+    size_t result = g_pmm_buddy.free_pages + pmm_pcp_cached_total();
+    if (need_lock) {
+        spinlock_release(&g_pmm_lock);
+        spinlock_irq_restore(flags);
+    }
     return result;
 }
 
 size_t pmm_total_count(void) {
-    return g_physical_pages;
+    return g_pmm_ro.physical_pages;
 }
 
 size_t pmm_rejected_free_count(void) {
-    int need_lock = pmm_smp_ready;
-    uint64_t flags = 0;
-    if (need_lock) flags = spinlock_acquire_irqsave(&g_pmm_lock);
-    size_t result = rejected_frees;
-    if (need_lock) { spinlock_release(&g_pmm_lock); spinlock_irq_restore(flags); }
-    return result;
+    return __atomic_load_n(&g_pmm_rejected.rejected_frees, __ATOMIC_ACQUIRE);
 }

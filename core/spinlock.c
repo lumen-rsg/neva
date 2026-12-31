@@ -1,7 +1,12 @@
 #include "spinlock.h"
 
 void spinlock_acquire(SpinLock* l) {
-    while (__atomic_exchange_n(&l->lock, 1U, __ATOMIC_ACQUIRE) != 0) {
+    for (;;) {
+        if (__atomic_exchange_n(&l->lock, 1U, __ATOMIC_ACQUIRE) == 0U) {
+            return;
+        }
+        while (__atomic_load_n(&l->lock, __ATOMIC_RELAXED) != 0U) {
+        }
     }
 }
 

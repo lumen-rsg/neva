@@ -190,24 +190,21 @@ static int bind_boot_process_handles(NevaThread* t, BootProcessRole role,
 // Load the fixed init, devd, or sealed rescue artifact selected from the
 // verified boot bundle. No normal-runtime path reaches this boundary.
 static uint64_t task_spawn_boot_image(const char* argv_buf, size_t argv_len,
-                                      void* code_mem, uint32_t file_size,
+                                      const void* code_mem, uint32_t file_size,
                                       BootProcessRole role,
                                       NevaObject* devmgr_obj,
                                       const char* artifact_name) {
     if (!code_mem || file_size == 0) {
-        kfree(code_mem);
         return (uint64_t)-1;
     }
 
     AddressSpace* as = mmu_create_address_space();
     if (!as) {
-        kfree(code_mem);
         return (uint64_t)-1;
     }
 
     ElfLoadResult elf_result;
     int loaded = elf_load(as, code_mem, file_size, 0, &elf_result);
-    kfree(code_mem);
     if (loaded < 0) {
         process_destroy_unpublished(NULL);
         if (mmu_destroy_address_space(as) == NEVA_STATUS_OK) kfree(as);
@@ -265,10 +262,7 @@ static uint64_t task_spawn_boot_artifact(const char* artifact_name,
         || image_size == 0 || image_size > UINT32_MAX) {
         return (uint64_t)-1;
     }
-    void* copy = kmalloc(image_size);
-    if (!copy) return (uint64_t)-1;
-    memcpy(copy, image, image_size);
-    return task_spawn_boot_image(NULL, 0, copy, (uint32_t)image_size,
+    return task_spawn_boot_image(NULL, 0, image, (uint32_t)image_size,
                                  role, devmgr_obj, artifact_name);
 }
 

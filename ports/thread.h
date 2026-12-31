@@ -6,6 +6,7 @@
 #include "job_control.h"
 #include "signal.h"
 #include "shm.h"
+#include "spinlock.h"
 #include "arch/trap_frame.h"
 #include <stdint.h>
 
@@ -102,6 +103,8 @@ typedef struct {
     struct NevaThread* deadline_previous;
     struct NevaThread* deadline_next;
     uint64_t deadline_ns;
+    uint32_t deadline_heap_slot;   // 0 = not queued, else 1-based min-heap index
+    uint32_t deadline_cpu;         // Owning CPU timer heap when deadline_heap_slot != 0
     uint32_t child_selector;
     uint32_t child_options;
     uint32_t child_selector_type;
@@ -123,16 +126,44 @@ typedef struct {
 // A Thread is a NevaObject!
 typedef struct NevaThread {
     NevaObject base;
+
+    // Hot trap / context-switch / runqueue fields packed into leading cache lines.
     uint64_t kernel_sp;          // Saved SP when thread is suspended
     AddressSpace* address_space; // NULL = kernel thread, non-NULL = user process
+    uint64_t tls_base;           // Per-thread TLS base (TPIDR_EL0 on AArch64)
     uint32_t id;
+    uint32_t tgid;
     uint32_t parent_pid;         // 0 = kernel-spawned
     ThreadState state;
-    int32_t exit_code;            // Exit code (set by sys_exit, read by sys_wait)
-    uint32_t exit_signal;         // Zero for ordinary exit, otherwise the fatal signal.
     ThreadPriority priority;
+    SpinLock state_lock;         // Per-thread lock for state/wait/runqueue transitions
+    uint8_t  on_cpu;
+    uint8_t  rq_queued;
+    uint8_t  rq_prio;
+    uint8_t  reap_queued;
+    uint32_t running_cpu;
+    uint32_t last_cpu;
+    uint32_t rq_cpu;
+    uint32_t cpu_affinity_mask;
+    int32_t  sched_index;
+    uint32_t lifecycle_refs;
+    neva_handle_t service_recv_resume_handle;
+    uint8_t  ipc_reply_staged;   // Wave 2 staged reply register delivery flag
+    uint64_t ipc_reply_x[3];     // Wave 2 staged reply registers (x0..x2)
+
+    struct NevaThread* rq_prev;
+    struct NevaThread* rq_next;
+    uint64_t rq_enqueued_ns;
+    uint64_t last_migrated_ns;
+    uint64_t cpu_time_ns;
+    struct NevaThread* thread_group_leader;
     HandleEntry* handles;        // Per-process handle table (NULL = use global)
     uint32_t handle_count;       // Next free slot in handles[]
+    int32_t exit_code;            // Exit code (set by sys_exit, read by sys_wait)
+    uint32_t exit_signal;         // Zero for ordinary exit, otherwise the fatal signal.
+    struct NevaThread* pid_hash_next; // Intrusive chain for O(1) PID lookup
+    struct NevaThread* reap_next;     // Intrusive chain for deferred kreaper queue
+
     uintptr_t brk_floor;         // Immutable initial process break
     uintptr_t brk_base;          // Current process break (legacy field name)
     uintptr_t brk_limit;         // Maximum brk address (resource limit)
@@ -181,9 +212,6 @@ typedef struct NevaThread {
     // Eagerly switched FP/Advanced SIMD registers plus FPCR and FPSR.
     NevaFpState fp_state;
 
-    // Per-thread TLS base (TPIDR_EL0 on AArch64).
-    uint64_t tls_base;
-
     // Shared memory mapping tracking
     ShmMapping shm_mappings[SHM_MAX_MAPPINGS]; // Active SHM mappings
 
@@ -207,20 +235,7 @@ typedef struct NevaThread {
     } device_mappings[NEVA_THREAD_DEVICE_MAPPING_MAX];
     uint8_t device_mapping_count;
 
-    // Scheduler-owned lifecycle metadata. Access only through scheduler APIs
-    // or while holding the scheduler lock.
-    uint32_t running_cpu;
-    uint32_t last_cpu;
-    uint32_t rq_cpu;
-    uint32_t cpu_affinity_mask;
-    struct NevaThread* rq_prev;
-    struct NevaThread* rq_next;
-    uint64_t rq_enqueued_ns;
-    int32_t  sched_index;
-    uint16_t lifecycle_refs;
-    uint8_t  on_cpu;
-    uint8_t  rq_queued;
-    uint8_t  rq_prio;
+    // Scheduler-owned lifecycle metadata.
     uint8_t  resources_released;
     uint8_t  reap_requested;
     uint64_t wait_sequence;
@@ -249,12 +264,9 @@ typedef struct NevaThread {
 #define NEVA_THREAD_ASYNC_SERVICE_SLOTS 4U
     void* service_async_ports[NEVA_THREAD_ASYNC_SERVICE_SLOTS];
     uint64_t service_async_invocations[NEVA_THREAD_ASYNC_SERVICE_SLOTS];
-    neva_handle_t service_recv_resume_handle;
 
     // Thread-group sharing (POSIX threads). Standalone/leader threads have
     // thread_group_leader == NULL and tgid == id.
-    struct NevaThread* thread_group_leader;
-    uint32_t tgid;
     uint32_t tg_live_threads;
     uint32_t tg_unreaped_siblings;
     uint8_t  tg_exiting;
@@ -263,7 +275,6 @@ typedef struct NevaThread {
 
     // Lightweight per-thread telemetry for /proc and system monitors.
     char     comm[16];
-    uint64_t cpu_time_ns;
     uint64_t start_time_ns;
 } NevaThread;
 
@@ -288,6 +299,7 @@ int scheduler_reserve_thread(void);
 int scheduler_add_reserved_thread(NevaThread* thread, int start_suspended);
 void scheduler_cancel_thread_reservation(void);
 uint64_t scheduler_switch(uint64_t current_sp);
+void scheduler_init_reaper(void);
 [[noreturn]] void scheduler_start(void);
 [[noreturn]] void scheduler_kill_current(int exit_code);
 [[noreturn]] void scheduler_exit_current_thread(int exit_code);
