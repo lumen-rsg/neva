@@ -888,6 +888,12 @@ finish:
         }
     }
 
+    // Restore commit credits before releasing resident frames back to PMM
+    // so another CPU cannot allocate freed frames ahead of commit restoration.
+    if (is_user_as && demat_total != 0) {
+        vm_quota_dematerialize_batch(&as->vm, demat_total);
+    }
+
     for (uint32_t i = 0; i < batch_count; i++) {
         if (batch[i].pages > 1U) {
             release_block_2m_frames(batch[i].paddr, batch[i].flags);
@@ -964,11 +970,8 @@ finish:
     }
 
 done_quota:
-    if (is_user_as) {
-        if (demat_total != 0) vm_quota_dematerialize_batch(&as->vm, demat_total);
-        if (resident_total != 0) {
-            vm_quota_resident_release_batch(&as->vm, resident_total);
-        }
+    if (is_user_as && resident_total != 0) {
+        vm_quota_resident_release_batch(&as->vm, resident_total);
     }
 }
 
@@ -1844,7 +1847,6 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
     if (pgd_limit > MMU_PTE_PER_TABLE) pgd_limit = MMU_PTE_PER_TABLE;
 
     const VmArea* area_cursor = as->vm.areas.head;
-    uint64_t demat_total = 0;
     uint64_t resident_total = 0;
 
     for (unsigned int pgd_i = 0; pgd_i < pgd_limit; pgd_i++) {
@@ -1878,6 +1880,32 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
                     | ((uintptr_t)pud_i << MMU_PUD_SHIFT)
                     | ((uintptr_t)pmd_i << MMU_PMD_SHIFT);
 
+                // Tally committed private pages in this L3 slice and restore
+                // commit credits BEFORE releasing any of its frames to PMM.
+                uint64_t l3_demat = 0;
+                for (unsigned int pte_i = 0; pte_i < MMU_PTE_PER_TABLE;
+                     pte_i++) {
+                    uint64_t pte = pte_table[pte_i];
+                    if ((pte & (PTE_VALID | PTE_USER))
+                            != (PTE_VALID | PTE_USER)
+                        || (pte & PTE_BACKING_MASK) != PTE_BACKING_PRIVATE) {
+                        continue;
+                    }
+                    uintptr_t vaddr = pmd_va
+                        | ((uintptr_t)pte_i << MMU_PTE_SHIFT);
+                    while (area_cursor && area_cursor->end <= vaddr) {
+                        area_cursor = area_cursor->next;
+                    }
+                    if (area_cursor && vaddr >= area_cursor->start
+                        && vaddr < area_cursor->end
+                        && vm_area_counts_commit(area_cursor)) {
+                        l3_demat++;
+                    }
+                }
+                if (l3_demat != 0) {
+                    vm_quota_dematerialize_batch(&as->vm, l3_demat);
+                }
+
                 for (unsigned int pte_i = 0; pte_i < MMU_PTE_PER_TABLE;
                      pte_i++) {
                     uint64_t pte = pte_table[pte_i];
@@ -1886,21 +1914,8 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
                         continue;
                     }
                     uintptr_t paddr = pte_to_paddr(pte);
-                    uint64_t backing = pte & PTE_BACKING_MASK;
-                    if (backing != PTE_BACKING_DEVICE) {
+                    if ((pte & PTE_BACKING_MASK) != PTE_BACKING_DEVICE) {
                         resident_total++;
-                        if (backing == PTE_BACKING_PRIVATE) {
-                            uintptr_t vaddr = pmd_va
-                                | ((uintptr_t)pte_i << MMU_PTE_SHIFT);
-                            while (area_cursor && area_cursor->end <= vaddr) {
-                                area_cursor = area_cursor->next;
-                            }
-                            if (area_cursor && vaddr >= area_cursor->start
-                                && vaddr < area_cursor->end
-                                && vm_area_counts_commit(area_cursor)) {
-                                demat_total++;
-                            }
-                        }
                     }
                     pte_table[pte_i] = 0;
                     mapping_frame_release(paddr, pte);
@@ -1913,6 +1928,19 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
         as->pgd[pgd_i] = 0;
     }
 
+    uint64_t retained_demat = 0;
+    for (const VmRetainedPage* page = as->vm.retained_pages;
+         page; page = page->next) {
+        if (page->state == VM_PAGE_RETAINED && page->physical_address != 0) {
+            const VmArea* area = vm_area_find(&as->vm.areas,
+                                              page->virtual_address);
+            if (area && vm_area_counts_commit(area)) retained_demat++;
+        }
+    }
+    if (retained_demat != 0) {
+        vm_quota_dematerialize_batch(&as->vm, retained_demat);
+    }
+
     while (as->vm.retained_pages) {
         if (as->vm.retained_pages->state == VM_PAGE_FAULTING) {
             (void)vm_fault_page_cancel_range(
@@ -1923,14 +1951,11 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
         uintptr_t virtual_address = as->vm.retained_pages->virtual_address;
         uintptr_t physical = vm_retained_take(&as->vm, virtual_address);
         if (physical != 0) {
-            const VmArea* area = vm_area_find(&as->vm.areas, virtual_address);
-            if (area && vm_area_counts_commit(area)) demat_total++;
             resident_total++;
             (void)pmm_frame_mapping_release(physical);
         }
     }
 
-    if (demat_total != 0) vm_quota_dematerialize_batch(&as->vm, demat_total);
     if (resident_total != 0) {
         vm_quota_resident_release_batch(&as->vm, resident_total);
     }

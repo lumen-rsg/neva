@@ -18,6 +18,22 @@ static void drain_retained_range_locked(AddressSpace* as, uintptr_t start,
     uint64_t demat_pages = 0;
     uint64_t resident_pages = 0;
     const VmArea* area_cursor = vm_area_lower_bound(&as->vm.areas, start);
+    // Tally committed pages and restore commit credits BEFORE releasing any
+    // resident frame back to PMM.
+    for (const VmRetainedPage* page = as->vm.retained_pages;
+         page; page = page->next) {
+        if (page->state == VM_PAGE_RETAINED && page->physical_address != 0
+            && page->virtual_address >= start
+            && page->virtual_address < end) {
+            uintptr_t va = page->virtual_address;
+            const VmArea* area = (area_cursor && va >= area_cursor->start
+                                  && va < area_cursor->end)
+                ? area_cursor : vm_area_find(&as->vm.areas, va);
+            if (area && vm_area_counts_commit(area)) demat_pages++;
+        }
+    }
+    if (demat_pages != 0) vm_quota_dematerialize_batch(&as->vm, demat_pages);
+
     VmRetainedPage* page = as->vm.retained_pages;
     while (page) {
         VmRetainedPage* next = page->next;
@@ -27,17 +43,12 @@ static void drain_retained_range_locked(AddressSpace* as, uintptr_t start,
             uintptr_t va = page->virtual_address;
             uintptr_t physical = vm_retained_take(&as->vm, va);
             if (physical != 0) {
-                const VmArea* area = (area_cursor && va >= area_cursor->start
-                                      && va < area_cursor->end)
-                    ? area_cursor : vm_area_find(&as->vm.areas, va);
-                if (area && vm_area_counts_commit(area)) demat_pages++;
                 resident_pages++;
                 (void)pmm_frame_mapping_release(physical);
             }
         }
         page = next;
     }
-    if (demat_pages != 0) vm_quota_dematerialize_batch(&as->vm, demat_pages);
     if (resident_pages != 0) {
         vm_quota_resident_release_batch(&as->vm, resident_pages);
     }

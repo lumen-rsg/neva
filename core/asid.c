@@ -375,6 +375,9 @@ NevaStatus asid_retire(AddressSpace* as) {
 
 static NevaStatus asid_invalidate(AddressSpace* as, uintptr_t address,
                                   int whole_space) {
+    // Order prior plain PTE clear/downgrade stores globally before observing
+    // the current ASID generation and cookie (Dekker pair with rollover).
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (as && as != g_asid_ctrl.kernel_space) {
         uint64_t cookie = __atomic_load_n(&as->asid_cookie, __ATOMIC_ACQUIRE);
         uint64_t gen = __atomic_load_n(&g_asid_gen.generation,

@@ -48,6 +48,7 @@ static int elf_vmo_publish(AddressSpace* as, VmObject* object,
                            uintptr_t load_bias, uintptr_t brk_base) {
     // Share one VmAreaBacking across all direct read-only VMO segments.
     VmAreaBacking* shared_backing = NULL;
+    int shared_backing_attached = 0;
     uint64_t irq_state = vm_address_lock(&as->vm);
     for (uint16_t i = 0; i < hdr->e_phnum; i++) {
         ElfNative_Phdr ph;
@@ -92,6 +93,7 @@ static int elf_vmo_publish(AddressSpace* as, VmObject* object,
         if (vm_area_insert(&as->vm.areas, &spec) != NEVA_STATUS_OK) {
             goto fail;
         }
+        if (backing) shared_backing_attached = 1;
     }
 
     uintptr_t guard_start = brk_base + USER_DEFAULT_BRK_RESERVE;
@@ -113,7 +115,9 @@ fail:
     elf_vmo_unpublish_locked(as, metadata, metadata_size, image_size, hdr,
                              load_bias, brk_base);
     vm_address_unlock(&as->vm, irq_state);
-    vm_area_backing_discard(shared_backing);
+    if (shared_backing && !shared_backing_attached) {
+        vm_area_backing_discard(shared_backing);
+    }
     vm_area_backing_reap_deferred();
     return -1;
 }
