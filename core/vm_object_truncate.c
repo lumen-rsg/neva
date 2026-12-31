@@ -91,16 +91,33 @@ NevaStatus vm_object_space_set_collect(VmObject* object,
         if (status != NEVA_STATUS_OK) set->spaces = NULL;
         return status;
     }
+    uint32_t cap = __atomic_load_n(&object->rmap_vma_count, __ATOMIC_ACQUIRE);
+    if (cap <= VM_OBJECT_STACK_SPACES) cap = VM_OBJECT_STACK_SPACES + 16U;
+    if (cap > NEVA_MAX_THREADS) cap = NEVA_MAX_THREADS;
     AddressSpace** heap_spaces = (AddressSpace**)kmalloc(
-        sizeof(AddressSpace*) * NEVA_MAX_THREADS);
+        sizeof(AddressSpace*) * cap);
     if (!heap_spaces) {
         set->spaces = NULL;
         return NEVA_STATUS_NO_MEMORY;
     }
     set->spaces = heap_spaces;
     status = vm_object_collect_into(
-        object, heap_spaces, NEVA_MAX_THREADS,
+        object, heap_spaces, cap,
         &set->count, &set->rmap_generation);
+    if (status == NEVA_STATUS_LIMIT_REACHED && cap < NEVA_MAX_THREADS) {
+        kfree(heap_spaces);
+        heap_spaces = (AddressSpace**)kmalloc(
+            sizeof(AddressSpace*) * NEVA_MAX_THREADS);
+        if (!heap_spaces) {
+            set->spaces = NULL;
+            set->count = 0;
+            return NEVA_STATUS_NO_MEMORY;
+        }
+        set->spaces = heap_spaces;
+        status = vm_object_collect_into(
+            object, heap_spaces, NEVA_MAX_THREADS,
+            &set->count, &set->rmap_generation);
+    }
     if (status != NEVA_STATUS_OK) {
         kfree(heap_spaces);
         set->spaces = NULL;
@@ -152,7 +169,7 @@ static NevaStatus truncate_space_suffix(
         }
         for (uintptr_t virtual_page = first;
              virtual_page < area->end; virtual_page += USER_PAGE_SIZE) {
-            uintptr_t physical = mmu_get_physical(
+            uintptr_t physical = mmu_get_vmo_physical(
                 address_space, virtual_page);
             if (physical == 0) continue;
             uint64_t page_index = (area->backing_offset

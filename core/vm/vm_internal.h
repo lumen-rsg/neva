@@ -21,12 +21,17 @@ VmAreaSpec vm_area_spec_from_area(const VmArea* area);
 int vm_area_merges_before(const VmArea* area, const VmAreaSpec* spec);
 int vm_area_merges_after(const VmAreaSpec* spec, const VmArea* area);
 
-void vm_area_map_rebuild_index(VmAreaMap* map);
+void vm_area_rb_insert(VmAreaMap* map, VmArea* node);
+void vm_area_rb_erase(VmAreaMap* map, VmArea* node);
+void vm_area_rb_recompute_gap(VmArea* node);
+VmArea* vm_area_lower_bound_mut(VmAreaMap* map, uintptr_t address);
 
 VmArea* vm_area_node_acquire(void);
 void vm_area_node_release(VmArea* node);
 VmRetainedPage* vm_retained_node_acquire(void);
+int vm_retained_nodes_acquire_batch(size_t count, VmRetainedPage** head_out);
 VmRetainedPage* vm_fault_claim_node_acquire(void);
 void vm_retained_node_release(VmRetainedPage* node);
+void vm_retained_nodes_release_list(VmRetainedPage* head);
 VmRetainedPage** vm_retained_table_acquire(void);
 void vm_retained_table_release(VmRetainedPage** table);

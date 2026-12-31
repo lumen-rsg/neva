@@ -12,12 +12,46 @@
 #define VM_AREA_POOL_PRIVILEGED_RESERVE       (VM_GLOBAL_AREA_NODES / 4U)
 #define VM_RETAINED_POOL_PRIVILEGED_RESERVE   16384U
 
-static uint32_t count_uncommitted_areas_locked(const VmAreaMap* map) {
-    uint32_t count = 0;
-    for (const VmArea* a = map->head; a; a = a->next) {
-        if ((a->attributes & VM_AREA_UNCOMMITTED) != 0) count++;
+static void drain_retained_range_locked(AddressSpace* as, uintptr_t start,
+                                        uintptr_t end) {
+    if (!vm_retained_has_in_range(&as->vm, start, end)) return;
+    uint64_t demat_pages = 0;
+    uint64_t resident_pages = 0;
+    const VmArea* area_cursor = vm_area_lower_bound(&as->vm.areas, start);
+    // Tally committed pages and restore commit credits BEFORE releasing any
+    // resident frame back to PMM.
+    for (const VmRetainedPage* page = as->vm.retained_pages;
+         page; page = page->next) {
+        if (page->state == VM_PAGE_RETAINED && page->physical_address != 0
+            && page->virtual_address >= start
+            && page->virtual_address < end) {
+            uintptr_t va = page->virtual_address;
+            const VmArea* area = (area_cursor && va >= area_cursor->start
+                                  && va < area_cursor->end)
+                ? area_cursor : vm_area_find(&as->vm.areas, va);
+            if (area && vm_area_counts_commit(area)) demat_pages++;
+        }
     }
-    return count;
+    if (demat_pages != 0) vm_quota_dematerialize_batch(&as->vm, demat_pages);
+
+    VmRetainedPage* page = as->vm.retained_pages;
+    while (page) {
+        VmRetainedPage* next = page->next;
+        if (page->state == VM_PAGE_RETAINED
+            && page->virtual_address >= start
+            && page->virtual_address < end) {
+            uintptr_t va = page->virtual_address;
+            uintptr_t physical = vm_retained_take(&as->vm, va);
+            if (physical != 0) {
+                resident_pages++;
+                (void)pmm_frame_mapping_release(physical);
+            }
+        }
+        page = next;
+    }
+    if (resident_pages != 0) {
+        vm_quota_resident_release_batch(&as->vm, resident_pages);
+    }
 }
 
 int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
@@ -71,6 +105,18 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
             object_release(base);
             return (prot & VM_PROT_EXEC) != 0
                 ? NEVA_STATUS_ACCESS_DENIED : NEVA_STATUS_NOT_SUPPORTED;
+        }
+        // NV-H11: Allow private copy-on-write writable mappings of readable
+        // non-device VMOs (including read-only pager/executable VMOs for ldso
+        // .data segments), while strictly preserving W^X (never R|W|X).
+        if ((map_flags & VM_MAP_PRIVATE) != 0
+            && (object_flags & VM_OBJECT_FLAG_DEVICE_APERTURE) == 0
+            && (maximum_protection & VM_PROT_READ) != 0) {
+            if ((prot & VM_PROT_WRITE) != 0) {
+                maximum_protection = (VmProt)(VM_PROT_READ | VM_PROT_WRITE);
+            } else if ((maximum_protection & VM_PROT_EXEC) == 0) {
+                maximum_protection = (VmProt)(maximum_protection | VM_PROT_WRITE);
+            }
         }
         if ((object_seals & VM_OBJECT_SEAL_WRITE) != 0
             && (map_flags & VM_MAP_SHARED) != 0) {
@@ -140,7 +186,7 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
             goto out;
         }
         if ((area_attributes & VM_AREA_UNCOMMITTED) != 0
-            && count_uncommitted_areas_locked(&as->vm.areas)
+            && as->vm.areas.uncommitted_count
                    >= VM_UNPRIVILEGED_MAX_UNCOMMITTED_AREAS) {
             status = NEVA_STATUS_QUOTA_EXCEEDED;
             goto out;
@@ -191,27 +237,13 @@ static void unmap_vm_range_locked(AddressSpace* as, uintptr_t address,
     (void)vm_fault_page_cancel_range(&as->vm, address, end);
 
     // Preparation makes both the following PTE release and metadata commit
-    // non-failing. Iterate only published areas so large holes remain cheap.
-    for (const VmArea* area = as->vm.areas.head;
+    // non-failing. Start at lower_bound so large holes remain cheap.
+    for (const VmArea* area = vm_area_lower_bound(&as->vm.areas, address);
          area && area->start < end; area = area->next) {
-        if (area->end <= address) continue;
         uintptr_t unmap_start = area->start > address ? area->start : address;
         uintptr_t unmap_end = area->end < end ? area->end : end;
-        if (!vm_retained_has_in_range(&as->vm, unmap_start, unmap_end)) {
-            mmu_unmap_range(as, unmap_start, unmap_end);
-        } else {
-            for (uintptr_t va = unmap_start; va < unmap_end;
-                 va += USER_PAGE_SIZE) {
-                uintptr_t physical = vm_retained_take(&as->vm, va);
-                if (physical != 0) {
-                    vm_quota_dematerialize(&as->vm, va);
-                    vm_quota_resident_release(&as->vm);
-                    (void)pmm_frame_mapping_release(physical);
-                } else {
-                    (void)mmu_unmap_page(as, va);
-                }
-            }
-        }
+        drain_retained_range_locked(as, unmap_start, unmap_end);
+        mmu_unmap_range(as, unmap_start, unmap_end);
     }
 }
 
@@ -229,6 +261,11 @@ NevaStatus sys_vm_munmap(NevaThread* current, uintptr_t address, size_t length) 
     VmAreaRemoval removal = { 0 };
     status = vm_area_remove_prepare(&as->vm.areas, address, end, &removal);
     if (status != NEVA_STATUS_OK) goto out;
+    if (mmu_prepare_split_range(as, address, end) < 0) {
+        vm_area_remove_cancel(&removal);
+        status = NEVA_STATUS_NO_MEMORY;
+        goto out;
+    }
 
     unmap_vm_range_locked(as, address, end);
     vm_area_remove_commit(&removal);
@@ -239,6 +276,13 @@ out:
     vm_address_unpin(&as->vm);
     vm_area_backing_reap_deferred();
     return status;
+}
+
+static int area_has_private_pages(const VmArea* area) {
+    if (area->kind != VM_AREA_VM_OBJECT) return 1;
+    if ((area->map_flags & VM_MAP_PRIVATE) == 0) return 0;
+    const VmObject* obj = (const VmObject*)area->object;
+    return !obj || (obj->flags & VM_OBJECT_FLAG_DEVICE_APERTURE) == 0;
 }
 
 NevaStatus sys_vm_mprotect(NevaThread* current, uintptr_t address,
@@ -273,9 +317,8 @@ NevaStatus sys_vm_mprotect(NevaThread* current, uintptr_t address,
     if (status != NEVA_STATUS_OK) goto out;
 
     int has_vm_object = 0;
-    for (const VmArea* area = as->vm.areas.head; area && area->start < end;
-         area = area->next) {
-        if (area->end <= address) continue;
+    for (const VmArea* area = vm_area_lower_bound(&as->vm.areas, address);
+         area && area->start < end; area = area->next) {
         if (area->kind == VM_AREA_VM_OBJECT) {
             has_vm_object = 1;
             const VmObject* obj = (const VmObject*)area->object;
@@ -301,7 +344,25 @@ NevaStatus sys_vm_mprotect(NevaThread* current, uintptr_t address,
         }
     }
 
-    if (as->vm.retained_count == 0U && prot != VM_PROT_NONE && !has_vm_object) {
+    if (has_vm_object && mmu_prepare_split_range(as, address, end) < 0) {
+        status = NEVA_STATUS_NO_MEMORY;
+        goto cancel_protection;
+    }
+
+    int has_retained_in_range = vm_retained_has_in_range(&as->vm, address, end);
+    if (!has_retained_in_range && prot != VM_PROT_NONE) {
+        if (has_vm_object) {
+            (void)vm_fault_page_cancel_range(&as->vm, address, end);
+            for (const VmArea* area = vm_area_lower_bound(&as->vm.areas,
+                                                          address);
+                 area && area->start < end; area = area->next) {
+                if (area->kind != VM_AREA_VM_OBJECT) continue;
+                uintptr_t slice_start = area->start > address
+                    ? area->start : address;
+                uintptr_t slice_end = area->end < end ? area->end : end;
+                mmu_unmap_vmo_only_range(as, slice_start, slice_end);
+            }
+        }
         vm_area_protect_commit(&protection);
         mmu_remap_private_range(as, address, end, prot);
         goto out;
@@ -309,23 +370,48 @@ NevaStatus sys_vm_mprotect(NevaThread* current, uintptr_t address,
 
     size_t retain_count = 0;
     uintptr_t prepared_end = address;
-    for (const VmArea* area = as->vm.areas.head; area && area->start < end;
-         area = area->next) {
-        if (area->end <= address || area->kind == VM_AREA_VM_OBJECT) continue;
+    for (const VmArea* area = vm_area_lower_bound(&as->vm.areas, address);
+         area && area->start < end; area = area->next) {
+        if (!area_has_private_pages(area)) continue;
         uintptr_t slice_start = area->start > address ? area->start : address;
         uintptr_t slice_end = area->end < end ? area->end : end;
-        for (uintptr_t va = slice_start; va < slice_end; va += USER_PAGE_SIZE) {
-            uintptr_t hidden = vm_retained_find(&as->vm, va);
-            uintptr_t visible = mmu_get_physical(as, va);
-            if (hidden != 0 && visible != 0) {
+        if (prot == VM_PROT_NONE) {
+#if !defined(NEVA_HOST_TEST) && (MMU_VA_BITS == 48)
+            size_t slice_count = 0;
+            if (mmu_count_private_pages_range(as, slice_start, slice_end,
+                                              &slice_count) < 0) {
                 status = NEVA_STATUS_FAULT;
                 goto cancel_protection;
             }
-            if (prot == VM_PROT_NONE && hidden == 0 && visible != 0) {
-                retain_count++;
-            } else if (prot != VM_PROT_NONE && hidden != 0) {
-                // Ensure the L3 page table exists before committing protection
-                // changes so mmu_restore_private_page() cannot fail after commit.
+            retain_count += slice_count;
+#else
+            for (uintptr_t va = slice_start; va < slice_end;
+                 va += USER_PAGE_SIZE) {
+                uintptr_t hidden = vm_retained_find(&as->vm, va);
+                uintptr_t visible = mmu_get_physical(as, va);
+                if (hidden != 0 && visible != 0) {
+                    status = NEVA_STATUS_FAULT;
+                    goto cancel_protection;
+                }
+                if (hidden == 0 && visible != 0) retain_count++;
+            }
+#endif
+        } else if (has_retained_in_range) {
+            for (const VmRetainedPage* page = as->vm.retained_pages; page;
+                 page = page->next) {
+                if (page->state != VM_PAGE_RETAINED
+                    || page->virtual_address < slice_start
+                    || page->virtual_address >= slice_end) {
+                    continue;
+                }
+                uintptr_t va = page->virtual_address;
+                if (mmu_get_physical(as, va) != 0) {
+                    if (prepared_end > address) {
+                        mmu_prune_empty_user_tables(as, address, prepared_end);
+                    }
+                    status = NEVA_STATUS_FAULT;
+                    goto cancel_protection;
+                }
                 if (mmu_prepare_user_tables(as, va, va + USER_PAGE_SIZE) < 0) {
                     if (prepared_end > address) {
                         mmu_prune_empty_user_tables(as, address, prepared_end);
@@ -357,47 +443,54 @@ NevaStatus sys_vm_mprotect(NevaThread* current, uintptr_t address,
 
     if (has_vm_object) {
         (void)vm_fault_page_cancel_range(&as->vm, address, end);
-        for (const VmArea* area = as->vm.areas.head; area && area->start < end;
-             area = area->next) {
-            if (area->end <= address || area->kind != VM_AREA_VM_OBJECT) {
-                continue;
-            }
-            uintptr_t slice_start = area->start > address ? area->start : address;
+        for (const VmArea* area = vm_area_lower_bound(&as->vm.areas, address);
+             area && area->start < end; area = area->next) {
+            if (area->kind != VM_AREA_VM_OBJECT) continue;
+            uintptr_t slice_start = area->start > address
+                ? area->start : address;
             uintptr_t slice_end = area->end < end ? area->end : end;
-            mmu_unmap_range(as, slice_start, slice_end);
+            mmu_unmap_vmo_only_range(as, slice_start, slice_end);
         }
     }
 
     vm_area_protect_commit(&protection);
-    for (const VmArea* area = as->vm.areas.head; area && area->start < end;
-         area = area->next) {
-        if (area->end <= address || area->kind == VM_AREA_VM_OBJECT) continue;
+    for (const VmArea* area = vm_area_lower_bound(&as->vm.areas, address);
+         area && area->start < end; area = area->next) {
+        if (!area_has_private_pages(area)) continue;
         uintptr_t slice_start = area->start > address ? area->start : address;
         uintptr_t slice_end = area->end < end ? area->end : end;
-        for (uintptr_t va = slice_start; va < slice_end; va += USER_PAGE_SIZE) {
-            uintptr_t hidden = vm_retained_find(&as->vm, va);
-            uintptr_t visible = mmu_get_physical(as, va);
-            if (prot == VM_PROT_NONE) {
-                if (hidden != 0) continue;
-                if (visible == 0) continue;
+        if (prot == VM_PROT_NONE) {
+#if !defined(NEVA_HOST_TEST) && (MMU_VA_BITS == 48)
+            mmu_hide_private_range(as, slice_start, slice_end, &retained);
+#else
+            for (uintptr_t va = slice_start; va < slice_end;
+                 va += USER_PAGE_SIZE) {
+                if (vm_retained_find(&as->vm, va) != 0) continue;
+                if (mmu_get_physical(as, va) == 0) continue;
                 uintptr_t physical = mmu_hide_private_page(as, va);
                 (void)vm_retained_publish(&as->vm, &retained, va, physical);
-            } else if (hidden != 0) {
-                if ((prot & VM_PROT_EXEC) != 0) {
-                    mmu_sync_instruction_page(hidden);
+            }
+#endif
+        } else {
+            mmu_remap_private_range(as, slice_start, slice_end, prot);
+            if (vm_retained_has_in_range(&as->vm, slice_start, slice_end)) {
+#if !defined(NEVA_HOST_TEST) && (MMU_VA_BITS == 48)
+                mmu_restore_private_range(as, slice_start, slice_end, prot);
+#else
+                for (uintptr_t va = slice_start; va < slice_end;
+                     va += USER_PAGE_SIZE) {
+                    uintptr_t hidden = vm_retained_find(&as->vm, va);
+                    if (hidden == 0) continue;
+                    if ((prot & VM_PROT_EXEC) != 0) {
+                        mmu_sync_instruction_page(hidden);
+                    }
+                    if (mmu_restore_private_page(
+                            as, va, hidden,
+                            mmu_private_page_flags(hidden, prot)) == 0) {
+                        (void)vm_retained_take(&as->vm, va);
+                    }
                 }
-                if (mmu_restore_private_page(as, va, hidden,
-                                             mmu_private_page_flags(hidden,
-                                                                    prot))
-                    == 0) {
-                    (void)vm_retained_take(&as->vm, va);
-                }
-            } else if (visible != 0) {
-                if ((prot & VM_PROT_EXEC) != 0) {
-                    mmu_sync_instruction_page(visible);
-                }
-                (void)mmu_remap_page(as, va,
-                                     mmu_private_page_flags(visible, prot));
+#endif
             }
         }
     }
@@ -412,6 +505,64 @@ out:
     vm_address_unlock(&as->vm, irq_state);
     vm_address_unpin(&as->vm);
     vm_area_backing_reap_deferred();
+    return status;
+}
+
+NevaStatus sys_vm_madvise(NevaThread* current, uintptr_t address,
+                          size_t length, uint32_t advice) {
+    uintptr_t end = 0;
+    NevaStatus status = vm_mprotect_range(address, length, &end);
+    if (status != NEVA_STATUS_OK) return status;
+    if (!current || !current->address_space) return NEVA_STATUS_ACCESS_DENIED;
+    if (advice == VM_MADV_NORMAL) return NEVA_STATUS_OK;
+    if (advice != VM_MADV_DONTNEED) return NEVA_STATUS_NOT_SUPPORTED;
+
+    AddressSpace* as = current->address_space;
+    status = vm_address_pin(&as->vm);
+    if (status != NEVA_STATUS_OK) return status;
+
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    uintptr_t covered = address;
+    for (const VmArea* area = vm_area_lower_bound(&as->vm.areas, address);
+         area && covered < end; area = area->next) {
+        if (area->start > covered) {
+            status = NEVA_STATUS_NOT_FOUND;
+            goto out;
+        }
+        if ((area->attributes & VM_AREA_LOCKED) != 0
+            || area->kind == VM_AREA_GUARD || area->kind == VM_AREA_SHM
+            || area->kind == VM_AREA_IPC_WINDOW || area->kind == VM_AREA_DEVICE
+            || area->kind == VM_AREA_PAGER
+            || area->kind == VM_AREA_TRAMPOLINE) {
+            status = NEVA_STATUS_ACCESS_DENIED;
+            goto out;
+        }
+        covered = area->end < end ? area->end : end;
+    }
+    if (covered != end) {
+        status = NEVA_STATUS_NOT_FOUND;
+        goto out;
+    }
+
+    for (const VmArea* area = vm_area_lower_bound(&as->vm.areas, address);
+         area && area->start < end; area = area->next) {
+        // Discard resident private anonymous/heap frames back to PMM.
+        // Shared and object/image mappings remain untouched (safe advisory no-op).
+        if ((area->kind != VM_AREA_ANONYMOUS && area->kind != VM_AREA_HEAP)
+            || (area->map_flags & VM_MAP_PRIVATE) == 0) {
+            continue;
+        }
+        uintptr_t slice_start = area->start > address ? area->start : address;
+        uintptr_t slice_end = area->end < end ? area->end : end;
+        (void)vm_fault_page_cancel_range(&as->vm, slice_start, slice_end);
+        drain_retained_range_locked(as, slice_start, slice_end);
+        mmu_unmap_range(as, slice_start, slice_end);
+        mmu_prune_empty_user_tables(as, slice_start, slice_end);
+    }
+
+out:
+    vm_address_unlock(&as->vm, irq_state);
+    vm_address_unpin(&as->vm);
     return status;
 }
 
@@ -588,6 +739,12 @@ int64_t sys_vm_mremap(NevaThread* current, uintptr_t old_address,
             &as->vm.areas, new_address, new_address + rounded_new_len,
             &fixed_target_removal);
         if (status != NEVA_STATUS_OK) goto out_object;
+        if (mmu_prepare_split_range(as, new_address,
+                                    new_address + rounded_new_len) < 0) {
+            vm_area_remove_cancel(&fixed_target_removal);
+            status = NEVA_STATUS_NO_MEMORY;
+            goto out_object;
+        }
         unmap_vm_range_locked(as, new_address, new_address + rounded_new_len);
         vm_area_remove_commit(&fixed_target_removal);
         mmu_prune_empty_user_tables(
@@ -626,6 +783,13 @@ int64_t sys_vm_mremap(NevaThread* current, uintptr_t old_address,
     if (status != NEVA_STATUS_OK) {
         (void)vm_area_remove(
             &as->vm.areas, new_start, new_start + rounded_new_len);
+        goto out_object;
+    }
+    if (mmu_prepare_split_range(as, old_address, old_end) < 0) {
+        vm_area_remove_cancel(&removal);
+        (void)vm_area_remove(
+            &as->vm.areas, new_start, new_start + rounded_new_len);
+        status = NEVA_STATUS_NO_MEMORY;
         goto out_object;
     }
 
@@ -686,21 +850,8 @@ uint64_t sys_vm_sbrk(NevaThread* current, int64_t increment) {
         }
         (void)vm_fault_page_cancel_range(&as->vm, new_page_end,
                                          old_page_end);
-        if (as->vm.retained_count == 0U) {
-            mmu_unmap_range(as, new_page_end, old_page_end);
-        } else {
-            for (uintptr_t va = new_page_end; va < old_page_end;
-                 va += USER_PAGE_SIZE) {
-                uintptr_t physical = vm_retained_take(&as->vm, va);
-                if (physical != 0) {
-                    vm_quota_dematerialize(&as->vm, va);
-                    vm_quota_resident_release(&as->vm);
-                    (void)pmm_frame_mapping_release(physical);
-                } else {
-                    (void)mmu_unmap_page(as, va);
-                }
-            }
-        }
+        drain_retained_range_locked(as, new_page_end, old_page_end);
+        mmu_unmap_range(as, new_page_end, old_page_end);
         mmu_prune_empty_user_tables(as, new_page_end, old_page_end);
         vm_area_remove_commit(&removal);
         owner->brk_base = new_brk;

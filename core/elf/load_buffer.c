@@ -125,8 +125,18 @@ int elf_load(AddressSpace* as, const void* image, size_t image_size,
         }
         uint64_t pte_flags = elf_flags_to_pte(ph.p_flags);
         const uint8_t* seg_data = img + (size_t)ph.p_offset;
+        uintptr_t seg_data_start = range.segment_start;
+        uintptr_t seg_data_end = range.segment_start + (uintptr_t)ph.p_filesz;
+        // Writable pure .bss tail pages are left demand-zero (VM_AREA_IMAGE
+        // with PF_W is lazy-private in vm_fault), matching elf_load_vmo.
+        uintptr_t map_end = range.page_end;
+        if ((ph.p_flags & PF_W) != 0) {
+            uintptr_t data_page_end = (seg_data_end + MMU_PAGE_SIZE - 1U)
+                & ~((uintptr_t)MMU_PAGE_SIZE - 1U);
+            if (data_page_end < map_end) map_end = data_page_end;
+        }
 
-        for (uintptr_t va = range.page_start; va < range.page_end;
+        for (uintptr_t va = range.page_start; va < map_end;
              va += MMU_PAGE_SIZE) {
             uintptr_t phys = pmm_alloc_user_page();
             if (phys == 0) {
@@ -137,11 +147,6 @@ int elf_load(AddressSpace* as, const void* image, size_t image_size,
             }
 
             uint8_t* dst = physical_to_kernel(phys);
-            for (size_t j = 0; j < MMU_PAGE_SIZE; j++) dst[j] = 0;
-
-            uintptr_t seg_data_start = range.segment_start;
-            uintptr_t seg_data_end = range.segment_start
-                + (uintptr_t)ph.p_filesz;
             uintptr_t page_end_addr = va + MMU_PAGE_SIZE;
 
             uintptr_t copy_start = (va > seg_data_start) ? va : seg_data_start;
@@ -152,9 +157,14 @@ int elf_load(AddressSpace* as, const void* image, size_t image_size,
                 size_t dst_off = (size_t)(copy_start - va);
                 size_t src_off = (size_t)(copy_start - range.segment_start);
                 size_t copy_len = (size_t)(copy_end - copy_start);
-                for (size_t j = 0; j < copy_len; j++) {
-                    dst[dst_off + j] = seg_data[src_off + j];
+                if (dst_off > 0) elf_zero_bytes(dst, dst_off);
+                elf_copy_bytes(dst + dst_off, seg_data + src_off, copy_len);
+                size_t tail_off = dst_off + copy_len;
+                if (tail_off < MMU_PAGE_SIZE) {
+                    elf_zero_bytes(dst + tail_off, MMU_PAGE_SIZE - tail_off);
                 }
+            } else {
+                elf_zero_bytes(dst, MMU_PAGE_SIZE);
             }
 
 #ifndef NEVA_HOST_TEST

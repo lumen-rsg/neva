@@ -1,5 +1,288 @@
 #include "vm_internal.h"
 
+#define VM_RB_BLACK 0U
+#define VM_RB_RED   1U
+
+static inline int rb_is_red(const VmArea* node) {
+    return node != NULL && node->rb_color == VM_RB_RED;
+}
+
+static inline uintptr_t area_own_gap(const VmArea* area) {
+    uintptr_t prev_end = area->prev ? area->prev->end : 0U;
+    return area->start >= prev_end ? area->start - prev_end : 0U;
+}
+
+static inline void rb_recompute_one(VmArea* node) {
+    uintptr_t gap = area_own_gap(node);
+    if (node->rb_left && node->rb_left->rb_subtree_gap > gap) {
+        gap = node->rb_left->rb_subtree_gap;
+    }
+    if (node->rb_right && node->rb_right->rb_subtree_gap > gap) {
+        gap = node->rb_right->rb_subtree_gap;
+    }
+    node->rb_subtree_gap = gap;
+}
+
+void vm_area_rb_recompute_gap(VmArea* node) {
+    while (node) {
+        rb_recompute_one(node);
+        node = node->rb_parent;
+    }
+}
+
+static void rb_rotate_left(VmAreaMap* map, VmArea* x) {
+    VmArea* y = x->rb_right;
+    x->rb_right = y->rb_left;
+    if (y->rb_left) y->rb_left->rb_parent = x;
+    y->rb_parent = x->rb_parent;
+    if (!x->rb_parent) map->rb_root = y;
+    else if (x == x->rb_parent->rb_left) x->rb_parent->rb_left = y;
+    else x->rb_parent->rb_right = y;
+    y->rb_left = x;
+    x->rb_parent = y;
+    rb_recompute_one(x);
+    rb_recompute_one(y);
+}
+
+static void rb_rotate_right(VmAreaMap* map, VmArea* y) {
+    VmArea* x = y->rb_left;
+    y->rb_left = x->rb_right;
+    if (x->rb_right) x->rb_right->rb_parent = y;
+    x->rb_parent = y->rb_parent;
+    if (!y->rb_parent) map->rb_root = x;
+    else if (y == y->rb_parent->rb_left) y->rb_parent->rb_left = x;
+    else y->rb_parent->rb_right = x;
+    x->rb_right = y;
+    y->rb_parent = x;
+    rb_recompute_one(y);
+    rb_recompute_one(x);
+}
+
+static void rb_insert_fixup(VmAreaMap* map, VmArea* z) {
+    while (z->rb_parent && z->rb_parent->rb_color == VM_RB_RED) {
+        VmArea* parent = z->rb_parent;
+        VmArea* grand = parent->rb_parent;
+        if (parent == grand->rb_left) {
+            VmArea* uncle = grand->rb_right;
+            if (rb_is_red(uncle)) {
+                parent->rb_color = VM_RB_BLACK;
+                uncle->rb_color = VM_RB_BLACK;
+                grand->rb_color = VM_RB_RED;
+                z = grand;
+            } else {
+                if (z == parent->rb_right) {
+                    z = parent;
+                    rb_rotate_left(map, z);
+                    parent = z->rb_parent;
+                    grand = parent->rb_parent;
+                }
+                parent->rb_color = VM_RB_BLACK;
+                grand->rb_color = VM_RB_RED;
+                rb_rotate_right(map, grand);
+            }
+        } else {
+            VmArea* uncle = grand->rb_left;
+            if (rb_is_red(uncle)) {
+                parent->rb_color = VM_RB_BLACK;
+                uncle->rb_color = VM_RB_BLACK;
+                grand->rb_color = VM_RB_RED;
+                z = grand;
+            } else {
+                if (z == parent->rb_left) {
+                    z = parent;
+                    rb_rotate_right(map, z);
+                    parent = z->rb_parent;
+                    grand = parent->rb_parent;
+                }
+                parent->rb_color = VM_RB_BLACK;
+                grand->rb_color = VM_RB_RED;
+                rb_rotate_left(map, grand);
+            }
+        }
+    }
+    if (map->rb_root) map->rb_root->rb_color = VM_RB_BLACK;
+}
+
+void vm_area_rb_insert(VmAreaMap* map, VmArea* node) {
+    VmArea* parent = NULL;
+    VmArea* cur = map->rb_root;
+    while (cur) {
+        parent = cur;
+        if (node->start < cur->start) cur = cur->rb_left;
+        else cur = cur->rb_right;
+    }
+    node->rb_parent = parent;
+    node->rb_left = NULL;
+    node->rb_right = NULL;
+    node->rb_color = VM_RB_RED;
+    if (!parent) map->rb_root = node;
+    else if (node->start < parent->start) parent->rb_left = node;
+    else parent->rb_right = node;
+
+    vm_area_rb_recompute_gap(node);
+    rb_insert_fixup(map, node);
+    if (node->next) vm_area_rb_recompute_gap(node->next);
+}
+
+static void rb_transplant(VmAreaMap* map, VmArea* u, VmArea* v) {
+    if (!u->rb_parent) map->rb_root = v;
+    else if (u == u->rb_parent->rb_left) u->rb_parent->rb_left = v;
+    else u->rb_parent->rb_right = v;
+    if (v) v->rb_parent = u->rb_parent;
+}
+
+static void rb_erase_fixup(VmAreaMap* map, VmArea* x, VmArea* x_parent) {
+    while (x != map->rb_root && !rb_is_red(x)) {
+        if (x == x_parent->rb_left) {
+            VmArea* w = x_parent->rb_right;
+            if (rb_is_red(w)) {
+                w->rb_color = VM_RB_BLACK;
+                x_parent->rb_color = VM_RB_RED;
+                rb_rotate_left(map, x_parent);
+                w = x_parent->rb_right;
+            }
+            if (!rb_is_red(w->rb_left) && !rb_is_red(w->rb_right)) {
+                w->rb_color = VM_RB_RED;
+                x = x_parent;
+                x_parent = x->rb_parent;
+            } else {
+                if (!rb_is_red(w->rb_right)) {
+                    if (w->rb_left) w->rb_left->rb_color = VM_RB_BLACK;
+                    w->rb_color = VM_RB_RED;
+                    rb_rotate_right(map, w);
+                    w = x_parent->rb_right;
+                }
+                w->rb_color = x_parent->rb_color;
+                x_parent->rb_color = VM_RB_BLACK;
+                if (w->rb_right) w->rb_right->rb_color = VM_RB_BLACK;
+                rb_rotate_left(map, x_parent);
+                x = map->rb_root;
+                x_parent = NULL;
+            }
+        } else {
+            VmArea* w = x_parent->rb_left;
+            if (rb_is_red(w)) {
+                w->rb_color = VM_RB_BLACK;
+                x_parent->rb_color = VM_RB_RED;
+                rb_rotate_right(map, x_parent);
+                w = x_parent->rb_left;
+            }
+            if (!rb_is_red(w->rb_right) && !rb_is_red(w->rb_left)) {
+                w->rb_color = VM_RB_RED;
+                x = x_parent;
+                x_parent = x->rb_parent;
+            } else {
+                if (!rb_is_red(w->rb_left)) {
+                    if (w->rb_right) w->rb_right->rb_color = VM_RB_BLACK;
+                    w->rb_color = VM_RB_RED;
+                    rb_rotate_left(map, w);
+                    w = x_parent->rb_left;
+                }
+                w->rb_color = x_parent->rb_color;
+                x_parent->rb_color = VM_RB_BLACK;
+                if (w->rb_left) w->rb_left->rb_color = VM_RB_BLACK;
+                rb_rotate_right(map, x_parent);
+                x = map->rb_root;
+                x_parent = NULL;
+            }
+        }
+    }
+    if (x) x->rb_color = VM_RB_BLACK;
+}
+
+void vm_area_rb_erase(VmAreaMap* map, VmArea* z) {
+    VmArea* y = z;
+    uint8_t y_orig_color = y->rb_color;
+    VmArea* x = NULL;
+    VmArea* x_parent = NULL;
+
+    if (!z->rb_left) {
+        x = z->rb_right;
+        x_parent = z->rb_parent;
+        rb_transplant(map, z, z->rb_right);
+    } else if (!z->rb_right) {
+        x = z->rb_left;
+        x_parent = z->rb_parent;
+        rb_transplant(map, z, z->rb_left);
+    } else {
+        y = z->rb_right;
+        while (y->rb_left) y = y->rb_left;
+        y_orig_color = y->rb_color;
+        x = y->rb_right;
+        if (y->rb_parent == z) {
+            x_parent = y;
+        } else {
+            x_parent = y->rb_parent;
+            rb_transplant(map, y, y->rb_right);
+            y->rb_right = z->rb_right;
+            y->rb_right->rb_parent = y;
+        }
+        rb_transplant(map, z, y);
+        y->rb_left = z->rb_left;
+        y->rb_left->rb_parent = y;
+        y->rb_color = z->rb_color;
+    }
+
+    z->rb_parent = NULL;
+    z->rb_left = NULL;
+    z->rb_right = NULL;
+    z->rb_subtree_gap = 0;
+
+    vm_area_rb_recompute_gap(x_parent);
+    if (y != z) vm_area_rb_recompute_gap(y);
+
+    if (y_orig_color == VM_RB_BLACK) {
+        rb_erase_fixup(map, x, x_parent);
+    }
+}
+
+static void list_unlink(VmAreaMap* map, VmArea* node) {
+    if (node->prev) node->prev->next = node->next;
+    else map->head = node->next;
+    if (node->next) node->next->prev = node->prev;
+    else map->tail = node->prev;
+    if (map->stack_area == node) map->stack_area = NULL;
+    if ((node->attributes & VM_AREA_UNCOMMITTED) != 0
+        && map->uncommitted_count > 0U) {
+        map->uncommitted_count--;
+    }
+}
+
+static void remove_node_from_map(VmAreaMap* map, VmArea* node) {
+    VmArea* succ = node->next;
+    list_unlink(map, node);
+    vm_area_rb_erase(map, node);
+    if (succ) vm_area_rb_recompute_gap(succ);
+    node->prev = NULL;
+    node->next = NULL;
+    map->area_count--;
+    map->find_index_count = map->area_count;
+}
+
+static VmArea* rb_build_sorted(VmArea** cursor, uint32_t count,
+                               uint32_t depth, uint32_t red_depth,
+                               VmArea* parent) {
+    if (count == 0U) return NULL;
+    uint32_t left_count = count / 2U;
+    uint32_t right_count = count - 1U - left_count;
+
+    VmArea* left = rb_build_sorted(cursor, left_count, depth + 1U,
+                                   red_depth, NULL);
+    VmArea* node = *cursor;
+    *cursor = node->next;
+    VmArea* right = rb_build_sorted(cursor, right_count, depth + 1U,
+                                    red_depth, node);
+
+    node->rb_parent = parent;
+    node->rb_left = left;
+    node->rb_right = right;
+    if (left) left->rb_parent = node;
+    if (right) right->rb_parent = node;
+    node->rb_color = (depth == red_depth) ? VM_RB_RED : VM_RB_BLACK;
+    rb_recompute_one(node);
+    return node;
+}
+
 void vm_area_copy_spec(VmArea* area, const VmAreaSpec* spec) {
     area->start = spec->start;
     area->end = spec->end;
@@ -77,31 +360,15 @@ int vm_area_merges_after(const VmAreaSpec* spec, const VmArea* area) {
                                      area->backing_offset, area->object);
 }
 
-void vm_area_map_rebuild_index(VmAreaMap* map) {
-    if (!map) return;
-    if (map->area_count <= 8U || !map->head) {
-        map->find_index_count = 0;
-        return;
-    }
-    uint32_t stride = (map->area_count + VM_AREA_INDEX_SLOTS - 1U)
-        / VM_AREA_INDEX_SLOTS;
-    if (stride == 0U) stride = 1U;
-    uint32_t index = 0;
-    uint32_t count = 0;
-    for (const VmArea* area = map->head;
-         area && count < VM_AREA_INDEX_SLOTS; area = area->next, index++) {
-        if ((index % stride) == 0U) {
-            map->find_index[count++] = area;
-        }
-    }
-    map->find_index_count = count;
-}
-
 void vm_area_map_init(VmAreaMap* map) {
     if (!map) return;
     map->head = NULL;
+    map->tail = NULL;
+    map->rb_root = NULL;
+    map->stack_area = NULL;
     map->find_index_count = 0;
     map->area_count = 0;
+    map->uncommitted_count = 0;
     map->quota = NULL;
     map->owner_state = NULL;
 }
@@ -120,19 +387,49 @@ void vm_area_map_destroy(VmAreaMap* map) {
         area = next;
     }
     map->head = NULL;
+    map->tail = NULL;
+    map->rb_root = NULL;
+    map->stack_area = NULL;
     map->find_index_count = 0;
     map->area_count = 0;
+    map->uncommitted_count = 0;
+}
+
+const VmArea* vm_area_lower_bound(const VmAreaMap* map, uintptr_t address) {
+    if (!map) return NULL;
+    const VmArea* node = map->rb_root;
+    const VmArea* result = NULL;
+    while (node) {
+        if (node->end > address) {
+            result = node;
+            node = node->rb_left;
+        } else {
+            node = node->rb_right;
+        }
+    }
+    return result;
+}
+
+VmArea* vm_area_lower_bound_mut(VmAreaMap* map, uintptr_t address) {
+    return (VmArea*)vm_area_lower_bound(map, address);
 }
 
 NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec) {
     if (!map || !vm_area_spec_valid(spec)) return NEVA_STATUS_INVALID_ARGUMENT;
 
-    VmArea* previous = NULL;
-    VmArea* next = map->head;
-    while (next && next->start < spec->start) {
-        previous = next;
-        next = next->next;
+    // O(log V) lookup of the first VMA with start >= spec->start.
+    VmArea* cur = map->rb_root;
+    VmArea* next = NULL;
+    while (cur) {
+        if (cur->start >= spec->start) {
+            next = cur;
+            cur = cur->rb_left;
+        } else {
+            cur = cur->rb_right;
+        }
     }
+    VmArea* previous = next ? next->prev : map->tail;
+
     if ((previous && previous->end > spec->start)
         || (next && next->start < spec->end)) {
         return NEVA_STATUS_ALREADY_EXISTS;
@@ -173,28 +470,40 @@ NevaStatus vm_area_insert(VmAreaMap* map, const VmAreaSpec* spec) {
         previous->end = spec->end;
         if (merge_next) {
             previous->end = next->end;
-            previous->next = next->next;
-            map->area_count--;
+            remove_node_from_map(map, next);
             vm_area_rmap_unlink(next);
             vm_area_release_backing(next);
             vm_area_node_release(next);
-            vm_area_map_rebuild_index(map);
+        } else if (previous->next) {
+            vm_area_rb_recompute_gap(previous->next);
         }
         return NEVA_STATUS_OK;
     }
     if (merge_next) {
         next->start = spec->start;
         next->backing_offset = spec->backing_offset;
+        vm_area_rb_recompute_gap(next);
         return NEVA_STATUS_OK;
     }
 
     vm_area_copy_spec(inserted, spec);
+    inserted->prev = previous;
     inserted->next = next;
     if (previous) previous->next = inserted;
     else map->head = inserted;
+    if (next) next->prev = inserted;
+    else map->tail = inserted;
+    if (inserted->kind == VM_AREA_STACK
+        && (inserted->attributes & VM_AREA_GROW_DOWN) != 0) {
+        map->stack_area = inserted;
+    }
+    if ((inserted->attributes & VM_AREA_UNCOMMITTED) != 0) {
+        map->uncommitted_count++;
+    }
     map->area_count++;
+    map->find_index_count = map->area_count;
+    vm_area_rb_insert(map, inserted);
     vm_area_rmap_link(map, inserted);
-    vm_area_map_rebuild_index(map);
     return NEVA_STATUS_OK;
 }
 
@@ -210,36 +519,34 @@ NevaStatus vm_area_grow_stack_down(VmAreaMap* map, uintptr_t target_page,
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
 
-    VmArea* prev_before_guard = NULL;
-    VmArea* guard = NULL;
-    VmArea* stack = NULL;
-    VmArea* prev = NULL;
-    for (VmArea* area = map->head; area; prev = area, area = area->next) {
-        if (area->kind == VM_AREA_STACK
-            && (area->attributes & VM_AREA_GROW_DOWN) != 0
-            && target_page < area->start && target_page < area->end) {
-            stack = area;
-            if (prev && prev->kind == VM_AREA_GUARD
-                && prev->owner_id == VM_OWNER_STACK_GUARD
-                && prev->end == area->start) {
-                guard = prev;
-            } else {
-                prev_before_guard = prev;
+    VmArea* stack = map->stack_area;
+    if (!stack || stack->kind != VM_AREA_STACK
+        || (stack->attributes & VM_AREA_GROW_DOWN) == 0
+        || target_page >= stack->start || target_page >= stack->end) {
+        stack = NULL;
+        for (VmArea* area = vm_area_lower_bound_mut(map, target_page);
+             area; area = area->next) {
+            if (area->kind == VM_AREA_STACK
+                && (area->attributes & VM_AREA_GROW_DOWN) != 0
+                && target_page < area->start && target_page < area->end) {
+                stack = area;
+                map->stack_area = area;
+                break;
             }
-            break;
         }
-        prev_before_guard = prev;
     }
     if (!stack) return NEVA_STATUS_NOT_FOUND;
 
-    uintptr_t new_guard_start = target_page - USER_PAGE_SIZE;
-    if (guard) {
-        // Find the VMA immediately preceding `guard` to verify no overlap.
-        prev_before_guard = NULL;
-        for (VmArea* area = map->head; area && area != guard; area = area->next) {
-            prev_before_guard = area;
-        }
+    VmArea* guard = NULL;
+    VmArea* prev_before_guard = stack->prev;
+    if (prev_before_guard && prev_before_guard->kind == VM_AREA_GUARD
+        && prev_before_guard->owner_id == VM_OWNER_STACK_GUARD
+        && prev_before_guard->end == stack->start) {
+        guard = prev_before_guard;
+        prev_before_guard = guard->prev;
     }
+
+    uintptr_t new_guard_start = target_page - USER_PAGE_SIZE;
     if (prev_before_guard && prev_before_guard->end > new_guard_start) {
         return NEVA_STATUS_ALREADY_EXISTS;
     }
@@ -257,9 +564,10 @@ NevaStatus vm_area_grow_stack_down(VmAreaMap* map, uintptr_t target_page,
     if (guard) {
         guard->start = new_guard_start;
         guard->end = target_page;
+        vm_area_rb_recompute_gap(guard);
     }
     stack->start = target_page;
-    vm_area_map_rebuild_index(map);
+    vm_area_rb_recompute_gap(stack);
     if (grown_area_out) *grown_area_out = stack;
     return NEVA_STATUS_OK;
 }
@@ -273,34 +581,27 @@ static NevaStatus vm_area_remove_prepare_internal(
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
 
-    int split_required = 0;
-    for (VmArea* area = map->head; area && area->start < end;
-         area = area->next) {
-        if (area->end <= start) continue;
+    VmArea* split_target = NULL;
+    for (VmArea* area = vm_area_lower_bound_mut(map, start);
+         area && area->start < end; area = area->next) {
         if (!allow_reserved && (area->attributes & VM_AREA_RESERVED) != 0) {
             return NEVA_STATUS_ACCESS_DENIED;
         }
-        if (start > area->start && end < area->end) split_required = 1;
+        if (start > area->start && end < area->end) split_target = area;
     }
 
     VmArea* split_node = NULL;
-    if (split_required) {
+    if (split_target) {
         if (map->area_count >= VM_MAX_AREAS_PER_PROCESS) {
             return NEVA_STATUS_NO_MEMORY;
         }
         split_node = vm_area_node_acquire();
         if (!split_node) return NEVA_STATUS_NO_MEMORY;
-        for (VmArea* area = map->head; area && area->start < end;
-             area = area->next) {
-            if (start <= area->start || end >= area->end) continue;
-            vm_area_copy(split_node, area);
-            VmAreaBacking* backing = vm_area_backing(area);
-            if (backing
-                && vm_area_backing_acquire(backing) != NEVA_STATUS_OK) {
-                vm_area_node_release(split_node);
-                return NEVA_STATUS_LIMIT_REACHED;
-            }
-            break;
+        vm_area_copy(split_node, split_target);
+        VmAreaBacking* backing = vm_area_backing(split_target);
+        if (backing && vm_area_backing_acquire(backing) != NEVA_STATUS_OK) {
+            vm_area_node_release(split_node);
+            return NEVA_STATUS_LIMIT_REACHED;
         }
     }
 
@@ -327,9 +628,8 @@ NevaStatus vm_area_remove_owned_prepare(VmAreaMap* map, uintptr_t start,
     }
 
     uintptr_t covered_end = start;
-    for (const VmArea* area = map->head; area && covered_end < end;
-         area = area->next) {
-        if (area->end <= covered_end) continue;
+    for (const VmArea* area = vm_area_lower_bound(map, start);
+         area && covered_end < end; area = area->next) {
         if (area->start > covered_end) return NEVA_STATUS_NOT_FOUND;
         if (area->kind != kind || area->owner_id != owner_id) {
             return NEVA_STATUS_ACCESS_DENIED;
@@ -348,15 +648,8 @@ void vm_area_remove_commit(VmAreaRemoval* removal) {
     uintptr_t end = removal->end;
     VmArea* split_node = removal->split_node;
 
-    VmArea* previous = NULL;
-    VmArea* area = map->head;
+    VmArea* area = vm_area_lower_bound_mut(map, start);
     while (area && area->start < end) {
-        if (area->end <= start) {
-            previous = area;
-            area = area->next;
-            continue;
-        }
-
         uintptr_t release_start = area->start > start ? area->start : start;
         uintptr_t release_end = area->end < end ? area->end : end;
         if (map->quota) {
@@ -367,9 +660,7 @@ void vm_area_remove_commit(VmAreaRemoval* removal) {
         if (start <= area->start && end >= area->end) {
             VmArea* removed = area;
             area = area->next;
-            if (previous) previous->next = area;
-            else map->head = area;
-            map->area_count--;
+            remove_node_from_map(map, removed);
             vm_area_rmap_unlink(removed);
             vm_area_release_backing(removed);
             vm_area_node_release(removed);
@@ -379,21 +670,30 @@ void vm_area_remove_commit(VmAreaRemoval* removal) {
             uintptr_t removed = end - area->start;
             area->start = end;
             area->backing_offset += removed;
+            vm_area_rb_recompute_gap(area);
             break;
         }
         if (end >= area->end) {
             area->end = start;
-            previous = area;
+            if (area->next) vm_area_rb_recompute_gap(area->next);
             area = area->next;
             continue;
         }
 
         split_node->start = end;
         split_node->backing_offset += end - area->start;
+        split_node->prev = area;
         split_node->next = area->next;
+        if (area->next) area->next->prev = split_node;
+        else map->tail = split_node;
         area->end = start;
         area->next = split_node;
+        if ((split_node->attributes & VM_AREA_UNCOMMITTED) != 0) {
+            map->uncommitted_count++;
+        }
         map->area_count++;
+        map->find_index_count = map->area_count;
+        vm_area_rb_insert(map, split_node);
         vm_area_rmap_link(map, split_node);
         split_node = NULL;
         break;
@@ -401,7 +701,6 @@ void vm_area_remove_commit(VmAreaRemoval* removal) {
 
     vm_area_release_backing(split_node);
     vm_area_node_release(split_node);
-    vm_area_map_rebuild_index(map);
     removal->map = NULL;
     removal->split_node = NULL;
 }
@@ -437,63 +736,180 @@ NevaStatus vm_area_clone_inheritable(VmAreaMap* destination,
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
 
+    // O(V) single-pass clone: accumulate quota delta, append sorted list via
+    // tail pointer, charge quota once, and build balanced RB-tree bottom-up.
+    VmQuota total_delta = { 0 };
+    VmArea* head = NULL;
+    VmArea* tail = NULL;
+    VmArea* stack_area = NULL;
+    uint32_t count = 0;
+    uint32_t uncommitted = 0;
+    NevaStatus status = NEVA_STATUS_OK;
+
     for (const VmArea* area = source->head; area; area = area->next) {
         if ((area->map_flags & VM_MAP_DONTFORK) != 0) continue;
         VmAreaSpec spec = vm_area_spec_from_area(area);
-        NevaStatus status = vm_area_insert(destination, &spec);
-        if (status != NEVA_STATUS_OK) {
-            vm_area_map_destroy(destination);
-            return status;
+        if (!vm_area_spec_valid(&spec)) {
+            status = NEVA_STATUS_INVALID_ARGUMENT;
+            break;
+        }
+        if (tail && vm_area_merges_before(tail, &spec)) {
+            tail->end = spec.end;
+            if (destination->quota) vm_quota_area_delta(&spec, &total_delta);
+            continue;
+        }
+        if (count >= VM_MAX_AREAS_PER_PROCESS) {
+            status = NEVA_STATUS_NO_MEMORY;
+            break;
+        }
+        VmArea* node = vm_area_node_acquire();
+        if (!node) {
+            status = NEVA_STATUS_NO_MEMORY;
+            break;
+        }
+        if (spec.kind == VM_AREA_VM_OBJECT) {
+            NevaStatus bstatus = vm_area_backing_acquire(
+                (VmAreaBacking*)spec.accounting);
+            if (bstatus != NEVA_STATUS_OK) {
+                vm_area_node_release(node);
+                status = bstatus;
+                break;
+            }
+        }
+        vm_area_copy_spec(node, &spec);
+        node->prev = tail;
+        node->next = NULL;
+        if (tail) tail->next = node;
+        else head = node;
+        tail = node;
+        count++;
+        if (node->kind == VM_AREA_STACK
+            && (node->attributes & VM_AREA_GROW_DOWN) != 0) {
+            stack_area = node;
+        }
+        if ((node->attributes & VM_AREA_UNCOMMITTED) != 0) {
+            uncommitted++;
+        }
+        if (destination->quota) vm_quota_area_delta(&spec, &total_delta);
+    }
+
+    if (status == NEVA_STATUS_OK && destination->quota && count > 0U) {
+        status = vm_quota_area_charge_batch(destination->quota, &total_delta);
+    }
+
+    if (status != NEVA_STATUS_OK) {
+        while (head) {
+            VmArea* next = head->next;
+            vm_area_release_backing(head);
+            vm_area_node_release(head);
+            head = next;
+        }
+        return status;
+    }
+
+    destination->head = head;
+    destination->tail = tail;
+    destination->stack_area = stack_area;
+    destination->area_count = count;
+    destination->find_index_count = count;
+    destination->uncommitted_count = uncommitted;
+
+    if (count > 0U) {
+        uint32_t h = 0U;
+        uint32_t cap = 1U;
+        while (cap - 1U < count) {
+            cap <<= 1;
+            h++;
+        }
+        uint32_t red_depth = (cap - 1U == count) ? UINT32_MAX : (h - 1U);
+        VmArea* cursor = head;
+        destination->rb_root = rb_build_sorted(&cursor, count, 0U,
+                                               red_depth, NULL);
+        for (VmArea* node = head; node; node = node->next) {
+            vm_area_rmap_link(destination, node);
         }
     }
     return NEVA_STATUS_OK;
 }
 
 const VmArea* vm_area_find(const VmAreaMap* map, uintptr_t address) {
-    if (!map || !map->head) return NULL;
-    const VmArea* start = map->head;
-    if (map->find_index_count > 0U) {
-        if (address < map->find_index[0]->start) return NULL;
-        uint32_t lo = 0U;
-        uint32_t hi = map->find_index_count;
-        while (lo + 1U < hi) {
-            uint32_t mid = lo + (hi - lo) / 2U;
-            if (map->find_index[mid]->start <= address) lo = mid;
-            else hi = mid;
+    if (!map) return NULL;
+    const VmArea* node = map->rb_root;
+    while (node) {
+        if (address < node->start) {
+            node = node->rb_left;
+        } else if (address >= node->end) {
+            node = node->rb_right;
+        } else {
+            return node;
         }
-        start = map->find_index[lo];
-    }
-    for (const VmArea* area = start; area; area = area->next) {
-        if (address < area->start) return NULL;
-        if (address < area->end) return area;
     }
     return NULL;
 }
 
-int vm_area_check_invariants(const VmAreaMap* map) {
-    if (!map || map->area_count > VM_MAX_AREAS_PER_PROCESS
-        || map->find_index_count > VM_AREA_INDEX_SLOTS) {
+static int rb_verify_subtree(const VmArea* node, const VmArea* expected_parent,
+                             uint32_t* visited_count) {
+    if (!node) return 1;
+    if (node->rb_parent != expected_parent) return -1;
+    if (node->rb_color != VM_RB_BLACK && node->rb_color != VM_RB_RED) {
         return -1;
     }
-    if (map->find_index_count > 0U) {
-        if (!map->head || map->find_index[0] != map->head) return -1;
-        for (uint32_t i = 1U; i < map->find_index_count; i++) {
-            if (!map->find_index[i]
-                || map->find_index[i]->start <= map->find_index[i - 1U]->start) {
-                return -1;
-            }
-        }
+    if (node->rb_color == VM_RB_RED
+        && (rb_is_red(node->rb_left) || rb_is_red(node->rb_right))) {
+        return -1;
+    }
+    if (node->rb_left && node->rb_left->start >= node->start) return -1;
+    if (node->rb_right && node->rb_right->start <= node->start) return -1;
+
+    int left_bh = rb_verify_subtree(node->rb_left, node, visited_count);
+    if (left_bh < 0) return -1;
+    int right_bh = rb_verify_subtree(node->rb_right, node, visited_count);
+    if (right_bh < 0 || left_bh != right_bh) return -1;
+
+    uintptr_t expected_gap = area_own_gap(node);
+    if (node->rb_left && node->rb_left->rb_subtree_gap > expected_gap) {
+        expected_gap = node->rb_left->rb_subtree_gap;
+    }
+    if (node->rb_right && node->rb_right->rb_subtree_gap > expected_gap) {
+        expected_gap = node->rb_right->rb_subtree_gap;
+    }
+    if (node->rb_subtree_gap != expected_gap) return -1;
+
+    (*visited_count)++;
+    return left_bh + (node->rb_color == VM_RB_BLACK ? 1 : 0);
+}
+
+int vm_area_check_invariants(const VmAreaMap* map) {
+    if (!map || map->area_count > VM_MAX_AREAS_PER_PROCESS) {
+        return -1;
+    }
+    if (map->rb_root && map->rb_root->rb_color != VM_RB_BLACK) {
+        return -1;
     }
     uint32_t count = 0;
+    uint32_t uncommitted = 0;
     uintptr_t previous_end = 0;
+    const VmArea* prev = NULL;
     for (const VmArea* area = map->head; area; area = area->next) {
+        if (area->prev != prev) return -1;
         VmAreaSpec spec = vm_area_spec_from_area(area);
         if (!vm_area_spec_valid(&spec)
             || (count != 0 && area->start < previous_end)) {
             return -1;
         }
+        if ((area->attributes & VM_AREA_UNCOMMITTED) != 0) uncommitted++;
         previous_end = area->end;
+        prev = area;
         count++;
     }
-    return count == map->area_count ? 0 : -1;
+    if (prev != map->tail || count != map->area_count
+        || uncommitted != map->uncommitted_count) {
+        return -1;
+    }
+    uint32_t tree_count = 0;
+    if (rb_verify_subtree(map->rb_root, NULL, &tree_count) < 0
+        || tree_count != count) {
+        return -1;
+    }
+    return 0;
 }

@@ -5,7 +5,30 @@
 void elf_copy_bytes(void* destination, const void* source, size_t size) {
     uint8_t* dst = (uint8_t*)destination;
     const uint8_t* src = (const uint8_t*)source;
+    if (size >= sizeof(uint64_t)
+        && (((uintptr_t)dst | (uintptr_t)src) & (sizeof(uint64_t) - 1U)) == 0U) {
+        uint64_t* dst64 = (uint64_t*)destination;
+        const uint64_t* src64 = (const uint64_t*)source;
+        size_t words = size / sizeof(uint64_t);
+        for (size_t i = 0; i < words; i++) dst64[i] = src64[i];
+        size_t done = words * sizeof(uint64_t);
+        for (size_t i = done; i < size; i++) dst[i] = src[i];
+        return;
+    }
     for (size_t i = 0; i < size; i++) dst[i] = src[i];
+}
+
+void elf_zero_bytes(void* destination, size_t size) {
+    uint8_t* dst = (uint8_t*)destination;
+    size_t i = 0;
+    while (i < size && (((uintptr_t)(dst + i)) & (sizeof(uint64_t) - 1U)) != 0U) {
+        dst[i++] = 0;
+    }
+    uint64_t* dst64 = (uint64_t*)(void*)(dst + i);
+    size_t words = (size - i) / sizeof(uint64_t);
+    for (size_t w = 0; w < words; w++) dst64[w] = 0;
+    i += words * sizeof(uint64_t);
+    while (i < size) dst[i++] = 0;
 }
 
 int elf_read_program_header(const uint8_t* image, size_t image_size,
@@ -158,6 +181,9 @@ int elf_validate_image(const void* image, size_t accessible_size,
     uintptr_t brk_base = 0;
     int load_segments = 0;
     int executable_entry = 0;
+    uintptr_t seen_start[ELF_MAX_PROGRAM_HEADERS];
+    uintptr_t seen_end[ELF_MAX_PROGRAM_HEADERS];
+    uint16_t seen_count = 0;
 
     for (uint16_t i = 0; i < hdr->e_phnum; i++) {
         ElfNative_Phdr ph;
@@ -174,24 +200,16 @@ int elf_validate_image(const void* image, size_t accessible_size,
         if (ph.p_memsz == 0) continue;
         load_segments++;
 
-        for (uint16_t j = 0; j < i; j++) {
-            ElfNative_Phdr prior;
-            if (elf_read_program_header(bytes, accessible_size,
-                                        hdr, j, &prior) < 0) {
-                return -1;
-            }
-            if (prior.p_type != PT_LOAD || prior.p_memsz == 0) continue;
-            ElfSegmentRange prior_range;
-            if (elf_segment_range(&prior, image_size, effective_bias,
-                                  &prior_range) < 0) {
-                return -1;
-            }
-            if (range.page_start < prior_range.page_end
-                && prior_range.page_start < range.page_end) {
+        for (uint16_t j = 0; j < seen_count; j++) {
+            if (range.page_start < seen_end[j]
+                && seen_start[j] < range.page_end) {
                 LOG_ERROR0("ELF: overlapping load segments\n");
                 return -1;
             }
         }
+        seen_start[seen_count] = range.page_start;
+        seen_end[seen_count] = range.page_end;
+        seen_count++;
 
         if ((ph.p_flags & PF_X) != 0
             && entry >= range.segment_start && entry < range.segment_end) {

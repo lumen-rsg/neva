@@ -18,15 +18,90 @@
 extern void* kmalloc(size_t size);
 extern void kfree(void* pointer);
 
-static SpinLock g_vm_object_identity_lock = { 0 };
-static uint64_t g_next_vm_object_id = 1;
+static struct {
+    _Alignas(64) uint64_t next_id;
+#if __GCC_ATOMIC_LLONG_LOCK_FREE < 2
+    SpinLock lock;
+#endif
+} g_vm_object_identity = { .next_id = 1 };
+
+static uint64_t allocate_vm_object_id(void) {
+#if __GCC_ATOMIC_LLONG_LOCK_FREE >= 2
+    uint64_t id = __atomic_load_n(&g_vm_object_identity.next_id, __ATOMIC_RELAXED);
+    while (id != 0) {
+        if (__atomic_compare_exchange_n(&g_vm_object_identity.next_id, &id, id + 1U,
+                                        1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            return id;
+        }
+    }
+    return 0;
+#else
+    uint64_t irq = spinlock_acquire_irqsave(&g_vm_object_identity.lock);
+    uint64_t id = g_vm_object_identity.next_id;
+    if (g_vm_object_identity.next_id != 0) g_vm_object_identity.next_id++;
+    spinlock_release(&g_vm_object_identity.lock);
+    spinlock_irq_restore(irq);
+    return id;
+#endif
+}
+
 #ifndef NEVA_HOST_TEST
-static uint64_t g_anon_vmo_resident_pages = 0;
+static struct {
+    _Alignas(64) uint64_t resident_pages;
+#if __GCC_ATOMIC_LLONG_LOCK_FREE < 2
+    SpinLock lock;
+#endif
+} g_anon_vmo_quota = { 0 };
 
 static uint64_t anon_vmo_global_limit_pages(void) {
     uint64_t total = (uint64_t)pmm_total_count();
     uint64_t half = total / 2ULL;
     return half < 1024ULL ? 1024ULL : half;
+}
+
+static int anon_vmo_resident_try_reserve(void) {
+    uint64_t limit = anon_vmo_global_limit_pages();
+#if __GCC_ATOMIC_LLONG_LOCK_FREE >= 2
+    uint64_t cur = __atomic_load_n(&g_anon_vmo_quota.resident_pages, __ATOMIC_RELAXED);
+    while (cur < limit) {
+        if (__atomic_compare_exchange_n(&g_anon_vmo_quota.resident_pages, &cur,
+                                        cur + 1U, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            return 1;
+        }
+    }
+    return 0;
+#else
+    uint64_t irq = spinlock_acquire_irqsave(&g_anon_vmo_quota.lock);
+    int ok = 0;
+    if (g_anon_vmo_quota.resident_pages < limit) {
+        g_anon_vmo_quota.resident_pages++;
+        ok = 1;
+    }
+    spinlock_release(&g_anon_vmo_quota.lock);
+    spinlock_irq_restore(irq);
+    return ok;
+#endif
+}
+
+static void anon_vmo_resident_release(uint64_t pages) {
+    if (pages == 0) return;
+#if __GCC_ATOMIC_LLONG_LOCK_FREE >= 2
+    uint64_t cur = __atomic_load_n(&g_anon_vmo_quota.resident_pages, __ATOMIC_RELAXED);
+    for (;;) {
+        uint64_t next = cur >= pages ? cur - pages : 0U;
+        if (__atomic_compare_exchange_n(&g_anon_vmo_quota.resident_pages, &cur,
+                                        next, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
+#else
+    uint64_t irq = spinlock_acquire_irqsave(&g_anon_vmo_quota.lock);
+    g_anon_vmo_quota.resident_pages =
+        g_anon_vmo_quota.resident_pages >= pages
+            ? g_anon_vmo_quota.resident_pages - pages : 0U;
+    spinlock_release(&g_anon_vmo_quota.lock);
+    spinlock_irq_restore(irq);
+#endif
 }
 #endif
 
@@ -203,14 +278,7 @@ static void vm_object_destroy(NevaObject* base) {
 #ifndef NEVA_HOST_TEST
     if ((object->flags & VM_OBJECT_FLAG_ANONYMOUS) != 0
         && object->resident_pages != 0) {
-        uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_object_identity_lock);
-        if (g_anon_vmo_resident_pages >= object->resident_pages) {
-            g_anon_vmo_resident_pages -= object->resident_pages;
-        } else {
-            g_anon_vmo_resident_pages = 0;
-        }
-        spinlock_release(&g_vm_object_identity_lock);
-        spinlock_irq_restore(irq_state);
+        anon_vmo_resident_release(object->resident_pages);
     }
 #endif
     VmObjectResidentPage* page = object->resident;
@@ -728,6 +796,7 @@ void vm_object_rmap_link(void* object_ptr, VmArea* area, void* owner_state) {
         if (object->rmap_head) object->rmap_head->rmap_prev = area;
         object->rmap_head = area;
         area->rmap_linked = 1U;
+        object->rmap_vma_count++;
         __atomic_store_n(&object->rmap_generation,
                          object->rmap_generation + 1U, __ATOMIC_RELEASE);
     }
@@ -748,6 +817,7 @@ void vm_object_rmap_unlink(void* object_ptr, VmArea* area, void* owner_state) {
         area->rmap_next = NULL;
         area->rmap_owner = NULL;
         area->rmap_linked = 0U;
+        if (object->rmap_vma_count > 0U) object->rmap_vma_count--;
     }
     spinlock_release(&object->rmap_lock);
     spinlock_irq_restore(irq_state);
@@ -863,7 +933,6 @@ NevaStatus vm_object_revoke(VmObject* object) {
         for (uint32_t i = 0; i < space_set.count; i++) {
             AddressSpace* as = space_set.spaces[i];
             uint64_t vm_irq = vm_address_lock(&as->vm);
-            int zapped_any = 0;
             for (const VmArea* area = as->vm.areas.head; area;
                  area = area->next) {
                 if (area->kind != VM_AREA_VM_OBJECT || area->object != object) {
@@ -873,10 +942,6 @@ NevaStatus vm_object_revoke(VmObject* object) {
                                                  area->end);
                 mmu_unmap_range(as, area->start, area->end);
                 mmu_prune_empty_user_tables(as, area->start, area->end);
-                zapped_any = 1;
-            }
-            if (zapped_any) {
-                mmu_tlb_invalidate_address_space(as);
             }
             vm_address_unlock(&as->vm, vm_irq);
         }
@@ -995,12 +1060,7 @@ NevaStatus vm_object_anonymous_resident_get_or_alloc(
     spinlock_irq_restore(irq_state);
 
     // Charge global anonymous VMO quota before allocating user memory.
-    uint64_t quota_irq = spinlock_acquire_irqsave(&g_vm_object_identity_lock);
-    int quota_ok = g_anon_vmo_resident_pages < anon_vmo_global_limit_pages();
-    if (quota_ok) g_anon_vmo_resident_pages++;
-    spinlock_release(&g_vm_object_identity_lock);
-    spinlock_irq_restore(quota_irq);
-    if (!quota_ok) {
+    if (!anon_vmo_resident_try_reserve()) {
         audit_metric_add(AUDIT_METRIC_QUOTA_REJECT, 1);
         return NEVA_STATUS_QUOTA_EXCEEDED;
     }
@@ -1010,10 +1070,7 @@ NevaStatus vm_object_anonymous_resident_get_or_alloc(
     // Allocate from user pool so anonymous VMOs never consume system_reserve_pages.
     uintptr_t physical = pmm_alloc_user_page();
     if (physical == 0) {
-        quota_irq = spinlock_acquire_irqsave(&g_vm_object_identity_lock);
-        if (g_anon_vmo_resident_pages > 0) g_anon_vmo_resident_pages--;
-        spinlock_release(&g_vm_object_identity_lock);
-        spinlock_irq_restore(quota_irq);
+        anon_vmo_resident_release(1U);
         return NEVA_STATUS_NO_MEMORY;
     }
 #ifndef NEVA_HOST_TEST
@@ -1026,10 +1083,7 @@ NevaStatus vm_object_anonymous_resident_get_or_alloc(
         (VmObjectResidentPage*)kmalloc(sizeof(VmObjectResidentPage));
     if (!node) {
         (void)pmm_frame_release(physical);
-        quota_irq = spinlock_acquire_irqsave(&g_vm_object_identity_lock);
-        if (g_anon_vmo_resident_pages > 0) g_anon_vmo_resident_pages--;
-        spinlock_release(&g_vm_object_identity_lock);
-        spinlock_irq_restore(quota_irq);
+        anon_vmo_resident_release(1U);
         return NEVA_STATUS_NO_MEMORY;
     }
 
@@ -1041,10 +1095,7 @@ NevaStatus vm_object_anonymous_resident_get_or_alloc(
         spinlock_irq_restore(irq_state);
         kfree(node);
         (void)pmm_frame_release(physical);
-        quota_irq = spinlock_acquire_irqsave(&g_vm_object_identity_lock);
-        if (g_anon_vmo_resident_pages > 0) g_anon_vmo_resident_pages--;
-        spinlock_release(&g_vm_object_identity_lock);
-        spinlock_irq_restore(quota_irq);
+        anon_vmo_resident_release(1U);
         return err;
     }
     existing = vm_object_resident_find_locked(
@@ -1060,10 +1111,7 @@ NevaStatus vm_object_anonymous_resident_get_or_alloc(
         spinlock_irq_restore(irq_state);
         kfree(node);
         (void)pmm_frame_release(physical);
-        quota_irq = spinlock_acquire_irqsave(&g_vm_object_identity_lock);
-        if (g_anon_vmo_resident_pages > 0) g_anon_vmo_resident_pages--;
-        spinlock_release(&g_vm_object_identity_lock);
-        spinlock_irq_restore(quota_irq);
+        anon_vmo_resident_release(1U);
         return status;
     }
     if (object->resident_pages >= VM_LIMIT_RESIDENT_PAGES) {
@@ -1071,10 +1119,7 @@ NevaStatus vm_object_anonymous_resident_get_or_alloc(
         spinlock_irq_restore(irq_state);
         kfree(node);
         (void)pmm_frame_release(physical);
-        quota_irq = spinlock_acquire_irqsave(&g_vm_object_identity_lock);
-        if (g_anon_vmo_resident_pages > 0) g_anon_vmo_resident_pages--;
-        spinlock_release(&g_vm_object_identity_lock);
-        spinlock_irq_restore(quota_irq);
+        anon_vmo_resident_release(1U);
         audit_metric_add(AUDIT_METRIC_QUOTA_REJECT, 1);
         return NEVA_STATUS_QUOTA_EXCEEDED;
     }
@@ -1083,10 +1128,7 @@ NevaStatus vm_object_anonymous_resident_get_or_alloc(
         spinlock_irq_restore(irq_state);
         kfree(node);
         (void)pmm_frame_release(physical);
-        quota_irq = spinlock_acquire_irqsave(&g_vm_object_identity_lock);
-        if (g_anon_vmo_resident_pages > 0) g_anon_vmo_resident_pages--;
-        spinlock_release(&g_vm_object_identity_lock);
-        spinlock_irq_restore(quota_irq);
+        anon_vmo_resident_release(1U);
         return NEVA_STATUS_BAD_STATE;
     }
     *node = (VmObjectResidentPage){
@@ -1175,14 +1217,7 @@ NevaStatus vm_object_resize_anonymous(VmObject* object, uint64_t new_size) {
 
 #ifndef NEVA_HOST_TEST
     if (dropped_count != 0) {
-        uint64_t quota_irq = spinlock_acquire_irqsave(&g_vm_object_identity_lock);
-        if (g_anon_vmo_resident_pages >= dropped_count) {
-            g_anon_vmo_resident_pages -= dropped_count;
-        } else {
-            g_anon_vmo_resident_pages = 0;
-        }
-        spinlock_release(&g_vm_object_identity_lock);
-        spinlock_irq_restore(quota_irq);
+        anon_vmo_resident_release(dropped_count);
     }
 #endif
 
@@ -1229,11 +1264,7 @@ VmObject* vm_object_create_anonymous(uint64_t size_bytes,
     VmObject* object = (VmObject*)kmalloc(sizeof(VmObject));
     if (!object) return NULL;
 
-    uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_object_identity_lock);
-    uint64_t object_id = g_next_vm_object_id;
-    if (g_next_vm_object_id != 0) g_next_vm_object_id++;
-    spinlock_release(&g_vm_object_identity_lock);
-    spinlock_irq_restore(irq_state);
+    uint64_t object_id = allocate_vm_object_id();
     if (object_id == 0) {
         kfree(object);
         return NULL;
@@ -1270,11 +1301,7 @@ VmObject* vm_object_create_device_aperture(NevaObject* owner,
     VmObject* object = (VmObject*)kmalloc(sizeof(VmObject));
     if (!object) return NULL;
 
-    uint64_t irq_state = spinlock_acquire_irqsave(&g_vm_object_identity_lock);
-    uint64_t object_id = g_next_vm_object_id;
-    if (g_next_vm_object_id != 0) g_next_vm_object_id++;
-    spinlock_release(&g_vm_object_identity_lock);
-    spinlock_irq_restore(irq_state);
+    uint64_t object_id = allocate_vm_object_id();
     if (object_id == 0) {
         kfree(object);
         return NULL;
@@ -1328,12 +1355,7 @@ VmObject* vm_object_create_pager(
         return NULL;
     }
 
-    uint64_t identity_irq_state = spinlock_acquire_irqsave(
-        &g_vm_object_identity_lock);
-    uint64_t object_id = g_next_vm_object_id;
-    if (g_next_vm_object_id != 0) g_next_vm_object_id++;
-    spinlock_release(&g_vm_object_identity_lock);
-    spinlock_irq_restore(identity_irq_state);
+    uint64_t object_id = allocate_vm_object_id();
     if (object_id == 0) {
         object_release(&retained->base);
         kfree(object);

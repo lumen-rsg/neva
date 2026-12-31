@@ -14,6 +14,7 @@ typedef struct {
 } ElfSegmentRange;
 
 void elf_copy_bytes(void* destination, const void* source, size_t size);
+void elf_zero_bytes(void* destination, size_t size);
 int elf_read_program_header(const uint8_t* image, size_t image_size,
                             const ElfNative_Ehdr* hdr, uint16_t index,
                             ElfNative_Phdr* ph);

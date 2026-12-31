@@ -64,6 +64,7 @@ typedef struct VmObject {
     SpinLock rmap_lock;
     struct VmArea* rmap_head;
     uint64_t rmap_generation;
+    uint32_t rmap_vma_count;
 } VmObject;
 
 #define VM_OBJECT_STACK_SPACES 16U

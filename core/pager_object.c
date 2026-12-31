@@ -11,8 +11,32 @@
 extern void* kmalloc(size_t size);
 extern void kfree(void* pointer);
 
-static SpinLock g_pager_identity_lock = { 0 };
-static uint64_t g_next_pager_id = 1;
+static struct {
+    _Alignas(64) uint64_t next_id;
+#if __GCC_ATOMIC_LLONG_LOCK_FREE < 2
+    SpinLock lock;
+#endif
+} g_pager_identity = { .next_id = 1 };
+
+static uint64_t allocate_pager_id(void) {
+#if __GCC_ATOMIC_LLONG_LOCK_FREE >= 2
+    uint64_t id = __atomic_load_n(&g_pager_identity.next_id, __ATOMIC_RELAXED);
+    while (id != 0) {
+        if (__atomic_compare_exchange_n(&g_pager_identity.next_id, &id, id + 1U,
+                                        1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            return id;
+        }
+    }
+    return 0;
+#else
+    uint64_t irq = spinlock_acquire_irqsave(&g_pager_identity.lock);
+    uint64_t id = g_pager_identity.next_id;
+    if (g_pager_identity.next_id != 0) g_pager_identity.next_id++;
+    spinlock_release(&g_pager_identity.lock);
+    spinlock_irq_restore(irq);
+    return id;
+#endif
+}
 
 static void pager_object_destroy(NevaObject* base) {
     PagerObject* pager = (PagerObject*)base;
@@ -47,8 +71,8 @@ void pager_object_get_stats(PagerObject* pager, NevaPagerStatsV1* stats) {
         .size = sizeof(*stats),
         .pager_id = pager->pager_id,
         .generation = pager->generation,
-        .cache_hits = pager->cache_hits,
-        .cache_misses = pager->cache_misses,
+        .cache_hits = __atomic_load_n(&pager->cache_hits, __ATOMIC_RELAXED),
+        .cache_misses = __atomic_load_n(&pager->cache_misses, __ATOMIC_RELAXED),
         .cache_evictions = pager->cache_evictions,
         .recursion_rejects = pager->recursion_rejects,
     };
@@ -58,10 +82,18 @@ void pager_object_get_stats(PagerObject* pager, NevaPagerStatsV1* stats) {
 
 void pager_object_record_cache_hit(PagerObject* pager) {
     if (!pager) return;
+#if __GCC_ATOMIC_LLONG_LOCK_FREE >= 2
+    uint64_t cur = __atomic_load_n(&pager->cache_hits, __ATOMIC_RELAXED);
+    while (cur != UINT64_MAX
+           && !__atomic_compare_exchange_n(&pager->cache_hits, &cur, cur + 1U,
+                                           1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+#else
     uint64_t irq_state = spinlock_acquire_irqsave(&pager->lock);
     if (pager->cache_hits != UINT64_MAX) pager->cache_hits++;
     spinlock_release(&pager->lock);
     spinlock_irq_restore(irq_state);
+#endif
 #ifndef NEVA_HOST_TEST
     audit_metric_add(AUDIT_METRIC_PAGER_CACHE_HIT, 1);
 #endif
@@ -69,10 +101,18 @@ void pager_object_record_cache_hit(PagerObject* pager) {
 
 void pager_object_record_cache_miss(PagerObject* pager) {
     if (!pager) return;
+#if __GCC_ATOMIC_LLONG_LOCK_FREE >= 2
+    uint64_t cur = __atomic_load_n(&pager->cache_misses, __ATOMIC_RELAXED);
+    while (cur != UINT64_MAX
+           && !__atomic_compare_exchange_n(&pager->cache_misses, &cur, cur + 1U,
+                                           1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+#else
     uint64_t irq_state = spinlock_acquire_irqsave(&pager->lock);
     if (pager->cache_misses != UINT64_MAX) pager->cache_misses++;
     spinlock_release(&pager->lock);
     spinlock_irq_restore(irq_state);
+#endif
 #ifndef NEVA_HOST_TEST
     audit_metric_add(AUDIT_METRIC_PAGER_CACHE_MISS, 1);
 #endif
@@ -140,11 +180,7 @@ PagerObject* pager_object_create(NevaObject* service_port,
     PagerObject* pager = (PagerObject*)kmalloc(sizeof(PagerObject));
     if (!pager) return NULL;
 
-    uint64_t irq_state = spinlock_acquire_irqsave(&g_pager_identity_lock);
-    uint64_t pager_id = g_next_pager_id;
-    if (g_next_pager_id != 0) g_next_pager_id++;
-    spinlock_release(&g_pager_identity_lock);
-    spinlock_irq_restore(irq_state);
+    uint64_t pager_id = allocate_pager_id();
     if (pager_id == 0) {
         kfree(pager);
         return NULL;

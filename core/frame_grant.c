@@ -15,8 +15,32 @@
 extern void* kmalloc(size_t size);
 extern void kfree(void* pointer);
 
-static SpinLock g_frame_grant_identity_lock = { 0 };
-static uint64_t g_next_frame_grant_id = 1;
+static struct {
+    _Alignas(64) uint64_t next_id;
+#if __GCC_ATOMIC_LLONG_LOCK_FREE < 2
+    SpinLock lock;
+#endif
+} g_frame_grant_identity = { .next_id = 1 };
+
+static uint64_t allocate_frame_grant_id(void) {
+#if __GCC_ATOMIC_LLONG_LOCK_FREE >= 2
+    uint64_t id = __atomic_load_n(&g_frame_grant_identity.next_id, __ATOMIC_RELAXED);
+    while (id != 0) {
+        if (__atomic_compare_exchange_n(&g_frame_grant_identity.next_id, &id, id + 1U,
+                                        1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            return id;
+        }
+    }
+    return 0;
+#else
+    uint64_t irq = spinlock_acquire_irqsave(&g_frame_grant_identity.lock);
+    uint64_t id = g_frame_grant_identity.next_id;
+    if (g_frame_grant_identity.next_id != 0) g_frame_grant_identity.next_id++;
+    spinlock_release(&g_frame_grant_identity.lock);
+    spinlock_irq_restore(irq);
+    return id;
+#endif
+}
 
 static void zero_frame(uintptr_t physical_address) {
     uint64_t* words = physical_to_kernel(physical_address);
@@ -150,12 +174,7 @@ FrameGrant* frame_grant_create(PagerObject* pager, VmObject* object,
         return NULL;
     }
 
-    uint64_t identity_irq_state = spinlock_acquire_irqsave(
-        &g_frame_grant_identity_lock);
-    uint64_t frame_id = g_next_frame_grant_id;
-    if (g_next_frame_grant_id != 0) g_next_frame_grant_id++;
-    spinlock_release(&g_frame_grant_identity_lock);
-    spinlock_irq_restore(identity_irq_state);
+    uint64_t frame_id = allocate_frame_grant_id();
     if (frame_id == 0) {
         object_release(&retained_object->base);
         object_release(&retained_pager->base);
@@ -240,12 +259,7 @@ FrameGrant* frame_grant_create_resident(
         return NULL;
     }
 
-    uint64_t identity_irq_state = spinlock_acquire_irqsave(
-        &g_frame_grant_identity_lock);
-    uint64_t frame_id = g_next_frame_grant_id;
-    if (g_next_frame_grant_id != 0) g_next_frame_grant_id++;
-    spinlock_release(&g_frame_grant_identity_lock);
-    spinlock_irq_restore(identity_irq_state);
+    uint64_t frame_id = allocate_frame_grant_id();
     if (frame_id == 0) {
         object_release(&retained_object->base);
         object_release(&retained_pager->base);
@@ -320,18 +334,10 @@ int64_t frame_grant_map(FrameGrant* grant, NevaThread* thread) {
     status = vm_area_insert(&address_space->vm.areas, &area);
     if (status != NEVA_STATUS_OK) goto out;
 
-    VmAreaRemoval rollback = { 0 };
-    status = vm_area_remove_owned_prepare(
-        &address_space->vm.areas, address, address + USER_PAGE_SIZE,
-        VM_AREA_PAGER, grant->frame_id, &rollback);
-    if (status != NEVA_STATUS_OK) {
+    if (pmm_frame_pin(grant->physical_address) < 0) {
         (void)vm_area_remove_owned(
             &address_space->vm.areas, address, address + USER_PAGE_SIZE,
             VM_AREA_PAGER, grant->frame_id);
-        goto out;
-    }
-    if (pmm_frame_pin(grant->physical_address) < 0) {
-        vm_area_remove_commit(&rollback);
         status = NEVA_STATUS_BAD_STATE;
         goto out;
     }
@@ -340,13 +346,14 @@ int64_t frame_grant_map(FrameGrant* grant, NevaThread* thread) {
     if (mmu_map_page(address_space, address, grant->physical_address,
                      pte_flags) < 0) {
         (void)pmm_frame_unpin(grant->physical_address);
-        vm_area_remove_commit(&rollback);
+        (void)vm_area_remove_owned(
+            &address_space->vm.areas, address, address + USER_PAGE_SIZE,
+            VM_AREA_PAGER, grant->frame_id);
         mmu_prune_empty_user_tables(
             address_space, address, address + USER_PAGE_SIZE);
         status = NEVA_STATUS_NO_MEMORY;
         goto out;
     }
-    vm_area_remove_cancel(&rollback);
     grant->mapped_address = address;
     grant->mapped_process_id = thread->id;
     thread->pager_grant_mapping.object = mapping_reference;
