@@ -4,6 +4,35 @@
 #define INITD_CONTROL_READY 1U
 #define DEVD_MAX_RESTARTS 5U
 #define DEVD_SUPERVISE_POLL_MS 250ULL
+#define DEVD_READY_TIMEOUT_NS (5000ULL * 1000000ULL)
+#define DEVD_READY_STEP_NS (50ULL * 1000000ULL)
+
+typedef enum {
+    DEVD_PENDING_EMPTY = 0,
+    DEVD_PENDING_QUEUED = 1,
+    DEVD_PENDING_LAUNCHED = 2,
+    DEVD_PENDING_READY = 3,
+    DEVD_PENDING_FAILED = 4,
+} DevdPendingState;
+
+typedef struct {
+    DevdPendingState state;
+    uint8_t is_hardware;
+    const NevaDriverMatchRule* rule;
+    const char* resource_name;
+    uint32_t exec_handle;
+    uint32_t resource_handle;
+    uint32_t resource_rights;
+    uint32_t port;
+    uint32_t remote;
+    uint32_t gpu_remote;
+    uint32_t proc;
+    uint32_t exit_event;
+    uint32_t drv_domain;
+    uint32_t unit_id;
+    uint32_t expected_pid;
+    uint64_t deadline_ns;
+} DevdPendingLaunch;
 
 typedef struct {
     uint8_t active;
@@ -34,8 +63,17 @@ typedef struct {
     uint32_t control_remote;
     uint32_t control_binding;
     uint32_t next_unit_id;
+    uint32_t wake_event;
+    uint32_t sup_resume_event;
+    uint32_t sup_needed;
+    uint32_t sup_thread_started;
+    uint32_t sup_handle_count;
+    uint32_t sup_handles[NEVA_LOGICAL_DEVICE_MAX];
     DevdManagedDriver drivers[NEVA_LOGICAL_DEVICE_MAX];
 } DevdContext;
+
+static DevdContext g_devd_ctx;
+static uint8_t g_sup_stack[8192] __attribute__((aligned(16)));
 
 static uint32_t startup_handle(const char* name, uint32_t type) {
     NevaStartupHandleV1 record;
@@ -53,7 +91,14 @@ static size_t str_len(const char* s) {
 }
 
 static uint32_t create_port(uint32_t factory, uint64_t interface_id,
-                            uint32_t flags) {
+                            uint32_t flags, uint16_t queue_limit,
+                            uint16_t inflight_limit) {
+    if (queue_limit == 0U || queue_limit > NEVA_SERVICE_QUEUE_MAX) {
+        queue_limit = NEVA_SERVICE_QUEUE_MAX;
+    }
+    if (inflight_limit == 0U || inflight_limit > NEVA_SERVICE_INFLIGHT_MAX) {
+        inflight_limit = NEVA_SERVICE_INFLIGHT_MAX;
+    }
     uint32_t activation_event = NEVA_INVALID_HANDLE;
     if ((flags & NEVA_SERVICE_PORT_FLAG_ACTIVATABLE) != 0) {
         int64_t event = sys_event_create(0, 1);
@@ -66,8 +111,8 @@ static uint32_t create_port(uint32_t factory, uint64_t interface_id,
         .size = sizeof(create),
         .flags = flags,
         .activation_event_handle = activation_event,
-        .queue_limit = 8,
-        .inflight_limit = 8,
+        .queue_limit = queue_limit,
+        .inflight_limit = inflight_limit,
         .interface_id = interface_id,
     };
     int64_t result = (int64_t)sys_rpc(
@@ -129,13 +174,40 @@ static int append_binding(uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES],
     return 0;
 }
 
+static uint64_t devd_now_ns(const DevdContext* ctx) {
+    return sys_rpc(ctx->system, SYSTEM_RPC_UPTIME, 0, 0) * 1000000ULL;
+}
+
+static int proc_has_exited(uint32_t proc, uint32_t exit_event) {
+    if (exit_event != NEVA_INVALID_HANDLE
+        && sys_event_wait(exit_event, 0, EVENT_WAIT_NONBLOCK)
+            == NEVA_STATUS_OK) {
+        return 1;
+    }
+    if (proc == NEVA_INVALID_HANDLE) return 1;
+    NevaProcessInfoV1 info = { 0 };
+    NevaStatus st = (NevaStatus)(int64_t)sys_rpc(
+        proc, PROCESS_RPC_QUERY,
+        (uint64_t)(uintptr_t)&info, sizeof(info));
+    return (st != NEVA_STATUS_OK || info.state == NEVA_PROCESS_EXITED) ? 1 : 0;
+}
+
 static int wait_driver_ready(const DevdContext* ctx, uint32_t unit_id,
-                             uint32_t expected_pid) {
-    uint64_t now = sys_rpc(ctx->system, SYSTEM_RPC_UPTIME, 0, 0);
-    uint64_t deadline = (now + 5000U) * 1000000ULL;
+                             uint32_t expected_pid, uint32_t proc,
+                             uint32_t exit_event) {
+    uint64_t deadline = devd_now_ns(ctx) + DEVD_READY_TIMEOUT_NS;
     while (1) {
+        uint64_t now = devd_now_ns(ctx);
+        if (now >= deadline) return -1;
+        uint64_t step = now + DEVD_READY_STEP_NS;
+        if (step > deadline) step = deadline;
         NevaServiceInvocation call = sys_service_recv(
-            ctx->control_binding, deadline);
+            ctx->control_binding, step);
+        if (call.status == NEVA_STATUS_TIMED_OUT
+            || call.status == NEVA_STATUS_WOULD_BLOCK) {
+            if (proc_has_exited(proc, exit_event)) return -1;
+            continue;
+        }
         if (call.status != NEVA_STATUS_OK) return -1;
         NevaStatus reply = (call.method == INITD_CONTROL_READY
                             && call.arg0 == unit_id
@@ -150,18 +222,19 @@ static int wait_driver_ready(const DevdContext* ctx, uint32_t unit_id,
     }
 }
 
-static int launch_driver_instance(DevdContext* ctx,
-                                  const NevaDriverMatchRule* rule,
-                                  uint32_t executable_handle,
-                                  const char* resource_name,
-                                  uint32_t resource_handle,
-                                  uint32_t resource_rights,
-                                  uint32_t port,
-                                  uint32_t unit_id,
-                                  uint32_t instance_generation,
-                                  uint32_t* proc_out,
-                                  uint32_t* exit_event_out,
-                                  uint32_t* domain_out) {
+static int spawn_driver_process(DevdContext* ctx,
+                                const NevaDriverMatchRule* rule,
+                                uint32_t executable_handle,
+                                const char* resource_name,
+                                uint32_t resource_handle,
+                                uint32_t resource_rights,
+                                uint32_t port,
+                                uint32_t unit_id,
+                                uint32_t instance_generation,
+                                uint32_t* proc_out,
+                                uint32_t* exit_event_out,
+                                uint32_t* domain_out,
+                                uint32_t* expected_pid_out) {
     NevaDomainLimitsV1 limits = {
         .magic = NEVA_DOMAIN_LIMITS_MAGIC,
         .version = NEVA_SERVICE_ABI_VERSION,
@@ -234,66 +307,63 @@ static int launch_driver_instance(DevdContext* ctx,
         == NEVA_STATUS_OK) {
         expected_pid = proc_info.process_id;
     }
-
-    if (wait_driver_ready(ctx, unit_id, expected_pid) < 0) {
-        (void)sys_rpc((uint32_t)proc, PROCESS_RPC_TERMINATE, 0, 0);
-        (void)sys_handle_close((uint32_t)proc);
-        (void)sys_handle_close((uint32_t)drv_domain);
-        return -1;
-    }
-
     int64_t exit_event = (int64_t)sys_rpc(
         (uint32_t)proc, PROCESS_RPC_DUP_EXIT_EVENT, 0, 0);
     *proc_out = (uint32_t)proc;
     *exit_event_out = (exit_event > 0 && exit_event <= UINT32_MAX)
         ? (uint32_t)exit_event : NEVA_INVALID_HANDLE;
     *domain_out = (uint32_t)drv_domain;
+    if (expected_pid_out) *expected_pid_out = expected_pid;
     return 0;
 }
 
-static int spawn_driver(DevdContext* ctx, NevaDevMgr* mgr,
-                        const NevaDriverMatchRule* rule,
-                        uint32_t executable_handle,
-                        const char* resource_name,
-                        uint32_t resource_handle,
-                        uint32_t resource_rights,
-                        uint8_t is_hardware) {
-    uint32_t port = create_port(ctx->factory, rule->interface_id,
-                                NEVA_SERVICE_PORT_FLAG_ACTIVATABLE);
-    uint32_t remote = port ? mint_remote(
-        port, rule->interface_id, 1ULL, rule->method_rights,
-        NEVA_REMOTE_FLAG_ALLOW_ASYNC) : NEVA_INVALID_HANDLE;
-    uint32_t gpu_remote = NEVA_INVALID_HANDLE;
-    if (port && remote && rule->device_class == NEVA_DEVICE_DISPLAY) {
-        gpu_remote = mint_remote(
-            port, NEVA_DISPLAY_DRIVER_INTERFACE_ID, 2ULL,
-            NEVA_GPU_METHODS_MASK, NEVA_REMOTE_FLAG_ALLOW_ASYNC);
-        if (!gpu_remote) {
-            (void)sys_handle_close(remote);
-            (void)sys_handle_close(port);
-            return -1;
-        }
-    }
-    if (!port || !remote) {
-        if (gpu_remote) (void)sys_handle_close(gpu_remote);
-        if (remote) (void)sys_handle_close(remote);
-        if (port) (void)sys_handle_close(port);
-        return -1;
-    }
-
-    uint32_t unit_id = ctx->next_unit_id++;
+static int launch_driver_instance(DevdContext* ctx,
+                                  const NevaDriverMatchRule* rule,
+                                  uint32_t executable_handle,
+                                  const char* resource_name,
+                                  uint32_t resource_handle,
+                                  uint32_t resource_rights,
+                                  uint32_t port,
+                                  uint32_t unit_id,
+                                  uint32_t instance_generation,
+                                  uint32_t* proc_out,
+                                  uint32_t* exit_event_out,
+                                  uint32_t* domain_out) {
     uint32_t proc = NEVA_INVALID_HANDLE;
     uint32_t exit_event = NEVA_INVALID_HANDLE;
     uint32_t drv_domain = NEVA_INVALID_HANDLE;
-    if (launch_driver_instance(ctx, rule, executable_handle, resource_name,
-                               resource_handle, resource_rights, port, unit_id,
-                               1U, &proc, &exit_event, &drv_domain) < 0) {
-        if (gpu_remote) (void)sys_handle_close(gpu_remote);
-        (void)sys_handle_close(remote);
-        (void)sys_handle_close(port);
+    uint32_t expected_pid = 0U;
+    if (spawn_driver_process(ctx, rule, executable_handle, resource_name,
+                             resource_handle, resource_rights, port, unit_id,
+                             instance_generation, &proc, &exit_event,
+                             &drv_domain, &expected_pid) < 0) {
         return -1;
     }
 
+    if (wait_driver_ready(ctx, unit_id, expected_pid, proc, exit_event) < 0) {
+        (void)sys_rpc(proc, PROCESS_RPC_TERMINATE, 0, 0);
+        if (exit_event) (void)sys_handle_close(exit_event);
+        (void)sys_handle_close(proc);
+        (void)sys_handle_close(drv_domain);
+        return -1;
+    }
+
+    *proc_out = proc;
+    *exit_event_out = exit_event;
+    *domain_out = drv_domain;
+    return 0;
+}
+
+static int register_and_track_driver(DevdContext* ctx, NevaDevMgr* mgr,
+                                     const NevaDriverMatchRule* rule,
+                                     const char* resource_name,
+                                     uint32_t resource_handle,
+                                     uint32_t resource_rights,
+                                     uint8_t is_hardware,
+                                     uint32_t port, uint32_t remote,
+                                     uint32_t gpu_remote, uint32_t unit_id,
+                                     uint32_t proc, uint32_t exit_event,
+                                     uint32_t drv_domain) {
     uint64_t logical_id = 0;
     uint64_t aux_logical_id = 0;
     if (neva_devmgr_register(mgr, rule->name_prefix, rule->device_class,
@@ -352,6 +422,56 @@ static int spawn_driver(DevdContext* ctx, NevaDevMgr* mgr,
         (void)sys_handle_close(port);
     }
     return 0;
+}
+
+static int spawn_driver(DevdContext* ctx, NevaDevMgr* mgr,
+                        const NevaDriverMatchRule* rule,
+                        uint32_t executable_handle,
+                        const char* resource_name,
+                        uint32_t resource_handle,
+                        uint32_t resource_rights,
+                        uint8_t is_hardware) {
+    uint32_t port = create_port(ctx->factory, rule->interface_id,
+                                NEVA_SERVICE_PORT_FLAG_ACTIVATABLE,
+                                rule->queue_limit, rule->inflight_limit);
+    uint32_t remote = port ? mint_remote(
+        port, rule->interface_id, 1ULL, rule->method_rights,
+        NEVA_REMOTE_FLAG_ALLOW_ASYNC) : NEVA_INVALID_HANDLE;
+    uint32_t gpu_remote = NEVA_INVALID_HANDLE;
+    if (port && remote && rule->device_class == NEVA_DEVICE_DISPLAY) {
+        gpu_remote = mint_remote(
+            port, NEVA_DISPLAY_DRIVER_INTERFACE_ID, 2ULL,
+            NEVA_GPU_METHODS_MASK, NEVA_REMOTE_FLAG_ALLOW_ASYNC);
+        if (!gpu_remote) {
+            (void)sys_handle_close(remote);
+            (void)sys_handle_close(port);
+            return -1;
+        }
+    }
+    if (!port || !remote) {
+        if (gpu_remote) (void)sys_handle_close(gpu_remote);
+        if (remote) (void)sys_handle_close(remote);
+        if (port) (void)sys_handle_close(port);
+        return -1;
+    }
+
+    uint32_t unit_id = ctx->next_unit_id++;
+    uint32_t proc = NEVA_INVALID_HANDLE;
+    uint32_t exit_event = NEVA_INVALID_HANDLE;
+    uint32_t drv_domain = NEVA_INVALID_HANDLE;
+    if (launch_driver_instance(ctx, rule, executable_handle, resource_name,
+                               resource_handle, resource_rights, port, unit_id,
+                               1U, &proc, &exit_event, &drv_domain) < 0) {
+        if (gpu_remote) (void)sys_handle_close(gpu_remote);
+        (void)sys_handle_close(remote);
+        (void)sys_handle_close(port);
+        return -1;
+    }
+
+    return register_and_track_driver(ctx, mgr, rule, resource_name,
+                                     resource_handle, resource_rights,
+                                     is_hardware, port, remote, gpu_remote,
+                                     unit_id, proc, exit_event, drv_domain);
 }
 
 static void restart_crashed_driver(DevdContext* ctx, NevaDevMgr* mgr,
@@ -455,76 +575,75 @@ static void supervise_drivers(DevdContext* ctx, NevaDevMgr* mgr) {
     for (uint32_t i = 0; i < NEVA_LOGICAL_DEVICE_MAX; i++) {
         DevdManagedDriver* drv = &ctx->drivers[i];
         if (!drv->active || !drv->exit_event) continue;
-        if (sys_event_wait(drv->exit_event, 0, EVENT_WAIT_NONBLOCK)
-            == NEVA_STATUS_OK) {
+        if (proc_has_exited(drv->proc, drv->exit_event)) {
             restart_crashed_driver(ctx, mgr, drv);
         }
     }
 }
 
-static void probe_hardware_devices(DevdContext* ctx, NevaDevMgr* mgr) {
-    NevaDeviceCatalogInfoV1 cat_info;
-    if ((NevaStatus)(int64_t)sys_rpc(
-            ctx->devices, DEVICE_CATALOG_RPC_QUERY,
-            (uint64_t)(uintptr_t)&cat_info, sizeof(cat_info))
-        != NEVA_STATUS_OK) {
-        return;
+static void cleanup_pending_launch(DevdPendingLaunch* item, int terminate) {
+    if (!item) return;
+    if (terminate && item->proc) {
+        (void)sys_rpc(item->proc, PROCESS_RPC_TERMINATE, 0, 0);
     }
-    struct {
-        NevaDeviceCatalogListV1 header;
-        NevaDeviceCatalogEntryV1 entries[NEVA_DEVICE_CATALOG_MAX];
-    } listing = {
-        .header = {
-            .magic = NEVA_DEVICE_CATALOG_LIST_MAGIC,
-            .version = NEVA_DEVICE_ABI_VERSION,
-            .size = sizeof(NevaDeviceCatalogListV1),
-            .expected_generation = cat_info.generation,
-            .entry_capacity = NEVA_DEVICE_CATALOG_MAX,
-        },
-    };
-    if ((NevaStatus)(int64_t)sys_rpc(
-            ctx->devices, DEVICE_CATALOG_RPC_LIST,
-            (uint64_t)(uintptr_t)&listing, sizeof(listing)) != NEVA_STATUS_OK) {
-        return;
-    }
+    if (item->exec_handle) (void)sys_handle_close(item->exec_handle);
+    if (item->exit_event) (void)sys_handle_close(item->exit_event);
+    if (item->proc) (void)sys_handle_close(item->proc);
+    if (item->drv_domain) (void)sys_handle_close(item->drv_domain);
+    if (item->gpu_remote) (void)sys_handle_close(item->gpu_remote);
+    if (item->remote) (void)sys_handle_close(item->remote);
+    if (item->port) (void)sys_handle_close(item->port);
+    if (item->resource_handle) (void)sys_handle_close(item->resource_handle);
+    memset(item, 0, sizeof(*item));
+    item->state = DEVD_PENDING_FAILED;
+}
 
-    for (uint16_t i = 0; i < listing.header.entry_count; i++) {
-        const NevaDeviceCatalogEntryV1* entry = &listing.entries[i];
-        const NevaDriverMatchRule* rule = neva_devd_match_hardware(
-            entry->vendor_id, entry->hardware_id, entry->device_class);
-        if (!rule) continue;
-
-        int64_t exec_handle = (int64_t)sys_rpc(
-            ctx->bundle, BOOT_BUNDLE_RPC_OPEN_EXECUTABLE,
-            (uint64_t)(uintptr_t)rule->driver_artifact,
-            str_len(rule->driver_artifact));
-        if (exec_handle <= 0 || exec_handle > UINT32_MAX) continue;
-
-        NevaDeviceCatalogOpenV1 open_req = {
-            .magic = NEVA_DEVICE_CATALOG_OPEN_MAGIC,
-            .version = NEVA_DEVICE_ABI_VERSION,
-            .size = sizeof(open_req),
-            .expected_device_id = entry->device_id,
-            .expected_generation = cat_info.generation,
-            .entry_index = i,
-            .requested_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
-                | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_ADMIN
-                | HANDLE_RIGHT_TRANSFER,
-        };
-        int64_t dev_handle = (int64_t)sys_rpc(
-            ctx->devices, DEVICE_CATALOG_RPC_OPEN,
-            (uint64_t)(uintptr_t)&open_req, sizeof(open_req));
-        if (dev_handle > 0 && dev_handle <= UINT32_MAX) {
-            (void)spawn_driver(
-                ctx, mgr, rule, (uint32_t)exec_handle, "device",
-                (uint32_t)dev_handle,
-                HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
-                    | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_ADMIN,
-                1U);
-            (void)sys_handle_close((uint32_t)dev_handle);
+static int queue_pending_driver(DevdContext* ctx,
+                                DevdPendingLaunch* out,
+                                const NevaDriverMatchRule* rule,
+                                uint32_t exec_handle,
+                                const char* resource_name,
+                                uint32_t resource_handle,
+                                uint32_t resource_rights,
+                                uint8_t is_hardware) {
+    uint32_t port = create_port(ctx->factory, rule->interface_id,
+                                NEVA_SERVICE_PORT_FLAG_ACTIVATABLE,
+                                rule->queue_limit, rule->inflight_limit);
+    uint32_t remote = port ? mint_remote(
+        port, rule->interface_id, 1ULL, rule->method_rights,
+        NEVA_REMOTE_FLAG_ALLOW_ASYNC) : NEVA_INVALID_HANDLE;
+    uint32_t gpu_remote = NEVA_INVALID_HANDLE;
+    if (port && remote && rule->device_class == NEVA_DEVICE_DISPLAY) {
+        gpu_remote = mint_remote(
+            port, NEVA_DISPLAY_DRIVER_INTERFACE_ID, 2ULL,
+            NEVA_GPU_METHODS_MASK, NEVA_REMOTE_FLAG_ALLOW_ASYNC);
+        if (!gpu_remote) {
+            (void)sys_handle_close(remote);
+            (void)sys_handle_close(port);
+            return -1;
         }
-        (void)sys_handle_close((uint32_t)exec_handle);
     }
+    if (!port || !remote) {
+        if (gpu_remote) (void)sys_handle_close(gpu_remote);
+        if (remote) (void)sys_handle_close(remote);
+        if (port) (void)sys_handle_close(port);
+        return -1;
+    }
+
+    *out = (DevdPendingLaunch){
+        .state = DEVD_PENDING_QUEUED,
+        .is_hardware = is_hardware,
+        .rule = rule,
+        .resource_name = resource_name,
+        .exec_handle = exec_handle,
+        .resource_handle = resource_handle,
+        .resource_rights = resource_rights,
+        .port = port,
+        .remote = remote,
+        .gpu_remote = gpu_remote,
+        .unit_id = ctx->next_unit_id++,
+    };
+    return 0;
 }
 
 static void probe_ram_disk(DevdContext* ctx, NevaDevMgr* mgr) {
@@ -548,8 +667,297 @@ static void probe_ram_disk(DevdContext* ctx, NevaDevMgr* mgr) {
     (void)sys_handle_close((uint32_t)exec_handle);
 }
 
+static void probe_all_drivers(DevdContext* ctx, NevaDevMgr* mgr) {
+    DevdPendingLaunch pending[NEVA_LOGICAL_DEVICE_MAX];
+    memset(pending, 0, sizeof(pending));
+    uint32_t pending_count = 0U;
+    int has_hw_block = 0;
+
+    NevaDeviceCatalogInfoV1 cat_info;
+    if ((NevaStatus)(int64_t)sys_rpc(
+            ctx->devices, DEVICE_CATALOG_RPC_QUERY,
+            (uint64_t)(uintptr_t)&cat_info, sizeof(cat_info))
+        == NEVA_STATUS_OK) {
+        struct {
+            NevaDeviceCatalogListV1 header;
+            NevaDeviceCatalogEntryV1 entries[NEVA_DEVICE_CATALOG_MAX];
+        } listing = {
+            .header = {
+                .magic = NEVA_DEVICE_CATALOG_LIST_MAGIC,
+                .version = NEVA_DEVICE_ABI_VERSION,
+                .size = sizeof(NevaDeviceCatalogListV1),
+                .expected_generation = cat_info.generation,
+                .entry_capacity = NEVA_DEVICE_CATALOG_MAX,
+            },
+        };
+        if ((NevaStatus)(int64_t)sys_rpc(
+                ctx->devices, DEVICE_CATALOG_RPC_LIST,
+                (uint64_t)(uintptr_t)&listing, sizeof(listing))
+            == NEVA_STATUS_OK) {
+            for (uint16_t i = 0;
+                 i < listing.header.entry_count
+                 && pending_count < NEVA_LOGICAL_DEVICE_MAX;
+                 i++) {
+                const NevaDeviceCatalogEntryV1* entry = &listing.entries[i];
+                const NevaDriverMatchRule* rule = neva_devd_match_hardware(
+                    entry->vendor_id, entry->hardware_id, entry->device_class);
+                if (!rule) continue;
+
+                int64_t exec_handle = (int64_t)sys_rpc(
+                    ctx->bundle, BOOT_BUNDLE_RPC_OPEN_EXECUTABLE,
+                    (uint64_t)(uintptr_t)rule->driver_artifact,
+                    str_len(rule->driver_artifact));
+                if (exec_handle <= 0 || exec_handle > UINT32_MAX) continue;
+
+                NevaDeviceCatalogOpenV1 open_req = {
+                    .magic = NEVA_DEVICE_CATALOG_OPEN_MAGIC,
+                    .version = NEVA_DEVICE_ABI_VERSION,
+                    .size = sizeof(open_req),
+                    .expected_device_id = entry->device_id,
+                    .expected_generation = cat_info.generation,
+                    .entry_index = i,
+                    .requested_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
+                        | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT
+                        | HANDLE_RIGHT_ADMIN | HANDLE_RIGHT_TRANSFER,
+                };
+                int64_t dev_handle = (int64_t)sys_rpc(
+                    ctx->devices, DEVICE_CATALOG_RPC_OPEN,
+                    (uint64_t)(uintptr_t)&open_req, sizeof(open_req));
+                if (dev_handle <= 0 || dev_handle > UINT32_MAX) {
+                    (void)sys_handle_close((uint32_t)exec_handle);
+                    continue;
+                }
+                if (queue_pending_driver(
+                        ctx, &pending[pending_count], rule,
+                        (uint32_t)exec_handle, "device", (uint32_t)dev_handle,
+                        HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
+                            | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT
+                            | HANDLE_RIGHT_ADMIN,
+                        1U) == 0) {
+                    if (rule->device_class == NEVA_DEVICE_BLOCK) {
+                        has_hw_block = 1;
+                    }
+                    pending_count++;
+                } else {
+                    (void)sys_handle_close((uint32_t)dev_handle);
+                    (void)sys_handle_close((uint32_t)exec_handle);
+                }
+            }
+        }
+    }
+
+    // Only include drv-ram-blk in the parallel boot batch when no real hardware
+    // block device is present; avoids copying rootfs.img on disk boots.
+    if (!has_hw_block && pending_count < NEVA_LOGICAL_DEVICE_MAX) {
+        const NevaDriverMatchRule* ram_rule = neva_devd_ram_disk_rule();
+        int64_t exec_handle = (int64_t)sys_rpc(
+            ctx->bundle, BOOT_BUNDLE_RPC_OPEN_EXECUTABLE,
+            (uint64_t)(uintptr_t)ram_rule->driver_artifact,
+            str_len(ram_rule->driver_artifact));
+        if (exec_handle > 0 && exec_handle <= UINT32_MAX) {
+            const char img_name[] = "rootfs.img";
+            int64_t img_handle = (int64_t)sys_rpc(
+                ctx->bundle, BOOT_BUNDLE_RPC_OPEN_DATA,
+                (uint64_t)(uintptr_t)img_name, sizeof(img_name) - 1U);
+            if (img_handle > 0 && img_handle <= UINT32_MAX) {
+                if (queue_pending_driver(
+                        ctx, &pending[pending_count], ram_rule,
+                        (uint32_t)exec_handle, "image", (uint32_t)img_handle,
+                        HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC, 0U) == 0) {
+                    pending_count++;
+                } else {
+                    (void)sys_handle_close((uint32_t)img_handle);
+                    (void)sys_handle_close((uint32_t)exec_handle);
+                }
+            } else {
+                (void)sys_handle_close((uint32_t)exec_handle);
+            }
+        }
+    }
+
+    // Launch independent drivers concurrently in a sliding window capped to
+    // NEVA_SERVICE_QUEUE_MAX so control_port never overflows on ready calls.
+    uint32_t next_spawn = 0U;
+    uint32_t inflight = 0U;
+    while (next_spawn < pending_count || inflight > 0U) {
+        while (next_spawn < pending_count
+               && inflight < NEVA_SERVICE_QUEUE_MAX) {
+            DevdPendingLaunch* item = &pending[next_spawn++];
+            if (item->state != DEVD_PENDING_QUEUED) continue;
+            int rc = spawn_driver_process(
+                ctx, item->rule, item->exec_handle, item->resource_name,
+                item->resource_handle, item->resource_rights, item->port,
+                item->unit_id, 1U, &item->proc, &item->exit_event,
+                &item->drv_domain, &item->expected_pid);
+            (void)sys_handle_close(item->exec_handle);
+            item->exec_handle = NEVA_INVALID_HANDLE;
+            if (rc == 0) {
+                item->deadline_ns = devd_now_ns(ctx) + DEVD_READY_TIMEOUT_NS;
+                item->state = DEVD_PENDING_LAUNCHED;
+                inflight++;
+            } else {
+                cleanup_pending_launch(item, 0);
+            }
+        }
+        if (inflight == 0U) break;
+
+        uint64_t now = devd_now_ns(ctx);
+        uint64_t step = now + DEVD_READY_STEP_NS;
+        for (uint32_t i = 0U; i < pending_count; i++) {
+            if (pending[i].state == DEVD_PENDING_LAUNCHED
+                && pending[i].deadline_ns < step) {
+                step = pending[i].deadline_ns;
+            }
+        }
+        NevaServiceInvocation call = sys_service_recv(
+            ctx->control_binding, step);
+        if (call.status == NEVA_STATUS_OK) {
+            DevdPendingLaunch* matched = NULL;
+            if (call.method == INITD_CONTROL_READY) {
+                for (uint32_t i = 0U; i < pending_count; i++) {
+                    DevdPendingLaunch* cand = &pending[i];
+                    if (cand->state == DEVD_PENDING_LAUNCHED
+                        && cand->unit_id == call.arg0
+                        && (cand->expected_pid == 0U
+                            || call.caller_pid == cand->expected_pid)) {
+                        matched = cand;
+                        break;
+                    }
+                }
+            }
+            NevaStatus reply = matched ? NEVA_STATUS_OK
+                                       : NEVA_STATUS_ACCESS_DENIED;
+            (void)sys_service_reply(ctx->control_binding, call.invocation,
+                                    (uint64_t)(int64_t)reply, 0);
+            if (matched) {
+                matched->state = DEVD_PENDING_READY;
+                inflight--;
+            }
+            continue;
+        }
+        if (call.status == NEVA_STATUS_TIMED_OUT
+            || call.status == NEVA_STATUS_WOULD_BLOCK) {
+            uint64_t check_now = devd_now_ns(ctx);
+            for (uint32_t i = 0U; i < pending_count; i++) {
+                DevdPendingLaunch* cand = &pending[i];
+                if (cand->state != DEVD_PENDING_LAUNCHED) continue;
+                if (check_now >= cand->deadline_ns
+                    || proc_has_exited(cand->proc, cand->exit_event)) {
+                    cleanup_pending_launch(cand, 1);
+                    inflight--;
+                }
+            }
+            continue;
+        }
+        for (uint32_t i = 0U; i < pending_count; i++) {
+            if (pending[i].state == DEVD_PENDING_LAUNCHED) {
+                cleanup_pending_launch(&pending[i], 1);
+                inflight--;
+            }
+        }
+        break;
+    }
+
+    // Register ready drivers in exact deterministic catalog order so logical
+    // names (blk0, input0, disp0, ...) remain stable regardless of startup race.
+    int hw_block_ready = 0;
+    for (uint32_t i = 0U; i < pending_count; i++) {
+        DevdPendingLaunch* item = &pending[i];
+        if (item->state != DEVD_PENDING_READY) {
+            if (item->state == DEVD_PENDING_QUEUED) {
+                cleanup_pending_launch(item, 0);
+            }
+            continue;
+        }
+        int reg_ok = register_and_track_driver(
+            ctx, mgr, item->rule, item->resource_name, item->resource_handle,
+            item->resource_rights, item->is_hardware, item->port, item->remote,
+            item->gpu_remote, item->unit_id, item->proc, item->exit_event,
+            item->drv_domain) == 0;
+        (void)sys_handle_close(item->resource_handle);
+        if (reg_ok && item->is_hardware
+            && item->rule->device_class == NEVA_DEVICE_BLOCK) {
+            hw_block_ready = 1;
+        }
+    }
+
+    // Fall back to RAM disk if a hardware block device was discovered but failed
+    // to initialize.
+    if (has_hw_block && !hw_block_ready) {
+        probe_ram_disk(ctx, mgr);
+    }
+}
+
+static void rebuild_sup_handles(DevdContext* ctx) {
+    uint32_t count = 0U;
+    for (uint32_t i = 0U; i < NEVA_LOGICAL_DEVICE_MAX; i++) {
+        if (ctx->drivers[i].active && ctx->drivers[i].exit_event) {
+            ctx->sup_handles[count++] = ctx->drivers[i].exit_event;
+        }
+    }
+    __atomic_store_n(&ctx->sup_handle_count, count, __ATOMIC_RELEASE);
+}
+
+static void devd_supervise_thread(uint64_t arg) {
+    DevdContext* ctx = (DevdContext*)(uintptr_t)arg;
+    for (;;) {
+        uint32_t count = __atomic_load_n(&ctx->sup_handle_count,
+                                         __ATOMIC_ACQUIRE);
+        if (count == 0U) {
+            NevaStatus st = sys_event_wait(
+                ctx->sup_resume_event, NEVA_DEADLINE_INFINITE, 0);
+            if (st != NEVA_STATUS_OK && st != NEVA_STATUS_INTERRUPTED
+                && st != NEVA_STATUS_WOULD_BLOCK) {
+                break;
+            }
+            continue;
+        }
+        NevaStatus st = sys_event_wait_any(
+            ctx->sup_handles, count, NEVA_DEADLINE_INFINITE, 0);
+        if (st == NEVA_STATUS_OK || st == NEVA_STATUS_BAD_HANDLE) {
+            __atomic_store_n(&ctx->sup_needed, 1U, __ATOMIC_RELEASE);
+            (void)sys_event_signal(ctx->wake_event, 1);
+            NevaStatus wst = sys_event_wait(
+                ctx->sup_resume_event, NEVA_DEADLINE_INFINITE, 0);
+            if (wst != NEVA_STATUS_OK && wst != NEVA_STATUS_INTERRUPTED
+                && wst != NEVA_STATUS_WOULD_BLOCK) {
+                break;
+            }
+        } else if (st != NEVA_STATUS_INTERRUPTED
+                   && st != NEVA_STATUS_WOULD_BLOCK) {
+            break;
+        }
+    }
+    sys_thread_exit(0, 0, 0);
+}
+
+static uint32_t bind_activation_with_event(uint32_t domain,
+                                           uint32_t receive_event) {
+    uint32_t port = startup_handle("activation", NEVA_OBJECT_TYPE_SERVICE_PORT);
+    NevaServicePortInfoV1 info;
+    if (!port || !domain
+        || (NevaStatus)(int64_t)sys_rpc(
+               port, SERVICE_PORT_RPC_QUERY,
+               (uint64_t)(uintptr_t)&info, sizeof(info)) != NEVA_STATUS_OK) {
+        return NEVA_INVALID_HANDLE;
+    }
+    NevaServicePortBindV1 bind = {
+        .magic = NEVA_SERVICE_BIND_MAGIC,
+        .version = NEVA_SERVICE_ABI_VERSION,
+        .size = sizeof(bind),
+        .expected_generation = info.generation,
+        .domain_handle = domain,
+        .receive_event_handle = receive_event,
+    };
+    int64_t result = (int64_t)sys_rpc(
+        port, SERVICE_PORT_RPC_BIND, (uint64_t)(uintptr_t)&bind, sizeof(bind));
+    return result > 0 && result <= UINT32_MAX ? (uint32_t)result
+                                              : NEVA_INVALID_HANDLE;
+}
+
 void main(void) {
-    DevdContext ctx = {
+    DevdContext* ctx = &g_devd_ctx;
+    *ctx = (DevdContext){
         .factory = startup_handle("factory", NEVA_OBJECT_TYPE_PROCESS_FACTORY),
         .bundle = startup_handle("bundle", NEVA_OBJECT_TYPE_BOOT_BUNDLE),
         .devices = startup_handle("devices", NEVA_OBJECT_TYPE_DEVICE_CATALOG),
@@ -558,46 +966,86 @@ void main(void) {
         .domain = startup_handle("domain", NEVA_OBJECT_TYPE_SERVICE_DOMAIN),
         .next_unit_id = 100U,
     };
-    if (!ctx.factory || !ctx.bundle || !ctx.devices || !ctx.console
-        || !ctx.system || !ctx.domain) {
+    if (!ctx->factory || !ctx->bundle || !ctx->devices || !ctx->console
+        || !ctx->system || !ctx->domain) {
         sys_exit(1);
     }
-    ctx.control_port = create_port(ctx.factory, INITD_CONTROL_INTERFACE, 0);
-    ctx.control_remote = ctx.control_port ? mint_remote(
-        ctx.control_port, INITD_CONTROL_INTERFACE, 1ULL,
+    ctx->control_port = create_port(
+        ctx->factory, INITD_CONTROL_INTERFACE, 0,
+        NEVA_SERVICE_QUEUE_MAX, NEVA_SERVICE_INFLIGHT_MAX);
+    ctx->control_remote = ctx->control_port ? mint_remote(
+        ctx->control_port, INITD_CONTROL_INTERFACE, 1ULL,
         1U << (INITD_CONTROL_READY - 1U), 0) : NEVA_INVALID_HANDLE;
-    if (!ctx.control_port || !ctx.control_remote) sys_exit(1);
+    if (!ctx->control_port || !ctx->control_remote) sys_exit(1);
 
     NevaServicePortBindV1 bind = {
         .magic = NEVA_SERVICE_BIND_MAGIC,
         .version = NEVA_SERVICE_ABI_VERSION,
         .size = sizeof(bind),
         .expected_generation = 1,
-        .domain_handle = ctx.domain,
+        .domain_handle = ctx->domain,
     };
     int64_t control_binding = (int64_t)sys_rpc(
-        ctx.control_port, SERVICE_PORT_RPC_BIND,
+        ctx->control_port, SERVICE_PORT_RPC_BIND,
         (uint64_t)(uintptr_t)&bind, sizeof(bind));
     if (control_binding <= 0 || control_binding > UINT32_MAX) sys_exit(1);
-    ctx.control_binding = (uint32_t)control_binding;
+    ctx->control_binding = (uint32_t)control_binding;
 
     NevaDevMgr mgr;
     neva_devmgr_init(&mgr, NULL);
-    probe_hardware_devices(&ctx, &mgr);
-    probe_ram_disk(&ctx, &mgr);
+    probe_all_drivers(ctx, &mgr);
 
-    uint32_t binding = neva_activation_bind();
+    int64_t wake_ev = sys_event_create(0, 1);
+    int64_t resume_ev = sys_event_create(0, 1);
+    uint32_t binding = NEVA_INVALID_HANDLE;
+    if (wake_ev > 0 && wake_ev <= UINT32_MAX
+        && resume_ev > 0 && resume_ev <= UINT32_MAX) {
+        ctx->wake_event = (uint32_t)wake_ev;
+        ctx->sup_resume_event = (uint32_t)resume_ev;
+        binding = bind_activation_with_event(ctx->domain, ctx->wake_event);
+        if (binding) {
+            rebuild_sup_handles(ctx);
+            NevaThreadCreateV1 sup_req = {
+                .magic = NEVA_THREAD_CREATE_MAGIC,
+                .version = NEVA_THREAD_CREATE_VERSION,
+                .size = sizeof(sup_req),
+                .entry = (uint64_t)(uintptr_t)devd_supervise_thread,
+                .stack = (uint64_t)(uintptr_t)(g_sup_stack + sizeof(g_sup_stack)),
+                .arg = (uint64_t)(uintptr_t)ctx,
+            };
+            if (sys_thread_create(&sup_req) > 0) {
+                ctx->sup_thread_started = 1U;
+            }
+        }
+    }
+    if (!binding) binding = neva_activation_bind();
     if (!binding) sys_exit(1);
     neva_log_ok("DEVD: logical device manager ready");
 
     while (1) {
-        supervise_drivers(&ctx, &mgr);
-        uint64_t now_ms = sys_rpc(ctx.system, SYSTEM_RPC_UPTIME, 0, 0);
-        uint64_t deadline = (now_ms + DEVD_SUPERVISE_POLL_MS) * 1000000ULL;
-        NevaServiceInvocation call = sys_service_recv(binding, deadline);
-        if (call.status == NEVA_STATUS_WOULD_BLOCK
-            || call.status == NEVA_STATUS_TIMED_OUT) {
-            continue;
+        NevaServiceInvocation call;
+        if (ctx->sup_thread_started) {
+            if (__atomic_load_n(&ctx->sup_needed, __ATOMIC_ACQUIRE) != 0U) {
+                __atomic_store_n(&ctx->sup_needed, 0U, __ATOMIC_RELEASE);
+                supervise_drivers(ctx, &mgr);
+                rebuild_sup_handles(ctx);
+                (void)sys_event_signal(ctx->sup_resume_event, 1);
+            }
+            call = sys_service_recv_or_wake(binding, NEVA_DEADLINE_INFINITE);
+            if (call.status == NEVA_STATUS_WOULD_BLOCK
+                || call.status == NEVA_STATUS_TIMED_OUT
+                || call.status == NEVA_STATUS_CANCELLED) {
+                continue;
+            }
+        } else {
+            supervise_drivers(ctx, &mgr);
+            uint64_t now_ms = sys_rpc(ctx->system, SYSTEM_RPC_UPTIME, 0, 0);
+            uint64_t deadline = (now_ms + DEVD_SUPERVISE_POLL_MS) * 1000000ULL;
+            call = sys_service_recv(binding, deadline);
+            if (call.status == NEVA_STATUS_WOULD_BLOCK
+                || call.status == NEVA_STATUS_TIMED_OUT) {
+                continue;
+            }
         }
         if (call.status != NEVA_STATUS_OK) sys_exit(1);
         uint32_t reply_handle = NEVA_INVALID_HANDLE;

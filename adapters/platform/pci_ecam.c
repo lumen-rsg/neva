@@ -10,9 +10,24 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PCI_VENDOR_VIRTIO        0x1AF4U
-#define PCI_DEVICE_VIRTIO_GPU    0x1050U
-#define PCI_DEVICE_VIRTIO_SND    0x1059U
+#define PCI_VENDOR_VIRTIO           0x1AF4U
+#define PCI_DEVICE_VIRTIO_NET_TRANS 0x1000U
+#define PCI_DEVICE_VIRTIO_BLK_TRANS 0x1001U
+#define PCI_DEVICE_VIRTIO_NET       0x1041U
+#define PCI_DEVICE_VIRTIO_BLK       0x1042U
+#define PCI_DEVICE_VIRTIO_GPU       0x1050U
+#define PCI_DEVICE_VIRTIO_INPUT     0x1052U
+#define PCI_DEVICE_VIRTIO_SND       0x1059U
+
+#ifndef NEVA_HW_ID_VIRTIO_NET_PCI
+#define NEVA_HW_ID_VIRTIO_NET_PCI   NEVA_HARDWARE_ID(NEVA_BUS_PCI, 0x1041U)
+#endif
+#ifndef NEVA_HW_ID_VIRTIO_BLK_PCI
+#define NEVA_HW_ID_VIRTIO_BLK_PCI   NEVA_HARDWARE_ID(NEVA_BUS_PCI, 0x1042U)
+#endif
+#ifndef NEVA_HW_ID_VIRTIO_INPUT_PCI
+#define NEVA_HW_ID_VIRTIO_INPUT_PCI NEVA_HARDWARE_ID(NEVA_BUS_PCI, 0x1052U)
+#endif
 
 #define PCI_CFG_VENDOR_ID        0x00U
 #define PCI_CFG_DEVICE_ID        0x02U
@@ -41,7 +56,69 @@
 #define PCI_MAX_SLOTS            32U
 #define PCI_MAX_FUNCS            8U
 #define PCI_MAX_CAPS             48U
-#define PCI_MAX_DEVICES          8U
+#define PCI_MAX_DEVICES          16U
+
+typedef struct {
+    const char* name;
+    uint32_t hardware_id;
+    uint32_t device_class;
+    uint32_t virtio_id;
+    uint8_t probe_shm;
+} PciVirtioMatch;
+
+static int pci_match_virtio_device(uint16_t device, PciVirtioMatch* out) {
+    switch (device) {
+    case PCI_DEVICE_VIRTIO_NET:
+    case PCI_DEVICE_VIRTIO_NET_TRANS:
+        *out = (PciVirtioMatch){
+            .name = "virtio-net-pci",
+            .hardware_id = NEVA_HW_ID_VIRTIO_NET_PCI,
+            .device_class = NEVA_DEVICE_NETWORK,
+            .virtio_id = 1U,
+            .probe_shm = 0U,
+        };
+        return 1;
+    case PCI_DEVICE_VIRTIO_BLK:
+    case PCI_DEVICE_VIRTIO_BLK_TRANS:
+        *out = (PciVirtioMatch){
+            .name = "virtio-blk-pci",
+            .hardware_id = NEVA_HW_ID_VIRTIO_BLK_PCI,
+            .device_class = NEVA_DEVICE_BLOCK,
+            .virtio_id = 2U,
+            .probe_shm = 0U,
+        };
+        return 1;
+    case PCI_DEVICE_VIRTIO_GPU:
+        *out = (PciVirtioMatch){
+            .name = "virtio-gpu-pci",
+            .hardware_id = NEVA_HW_ID_VIRTIO_GPU_PCI,
+            .device_class = NEVA_DEVICE_DISPLAY,
+            .virtio_id = 16U,
+            .probe_shm = 1U,
+        };
+        return 1;
+    case PCI_DEVICE_VIRTIO_INPUT:
+        *out = (PciVirtioMatch){
+            .name = "virtio-input-pci",
+            .hardware_id = NEVA_HW_ID_VIRTIO_INPUT_PCI,
+            .device_class = NEVA_DEVICE_INPUT,
+            .virtio_id = 18U,
+            .probe_shm = 0U,
+        };
+        return 1;
+    case PCI_DEVICE_VIRTIO_SND:
+        *out = (PciVirtioMatch){
+            .name = "virtio-snd-pci",
+            .hardware_id = NEVA_HW_ID_VIRTIO_SND_PCI,
+            .device_class = NEVA_DEVICE_AUDIO,
+            .virtio_id = 25U,
+            .probe_shm = 0U,
+        };
+        return 1;
+    default:
+        return 0;
+    }
+}
 
 static uint64_t g_pci_common_cfg_pa[PCI_MAX_DEVICES];
 static uint32_t g_pci_device_count;
@@ -160,12 +237,11 @@ int platform_discover_pci_devices(const DtbInfo* hardware) {
             uint16_t vendor = ecam_read16(fn_pa, PCI_CFG_VENDOR_ID);
             if (vendor == 0xFFFFU) continue;
             uint16_t device = ecam_read16(fn_pa, PCI_CFG_DEVICE_ID);
+            PciVirtioMatch match;
             if (vendor != PCI_VENDOR_VIRTIO
-                || (device != PCI_DEVICE_VIRTIO_GPU
-                    && device != PCI_DEVICE_VIRTIO_SND)) {
+                || !pci_match_virtio_device(device, &match)) {
                 continue;
             }
-            int is_snd = (device == PCI_DEVICE_VIRTIO_SND);
             if (g_pci_device_count >= PCI_MAX_DEVICES) break;
 
             uint16_t cmd = ecam_read16(fn_pa, PCI_CFG_COMMAND);
@@ -263,7 +339,7 @@ int platform_discover_pci_devices(const DtbInfo* hardware) {
                         if (cfg_type == VIRTIO_PCI_CAP_COMMON && modern_bar == 0xFFU) {
                             modern_bar = cap_bar;
                             common_off = cap_off;
-                        } else if (!is_snd
+                        } else if (match.probe_shm
                                    && cfg_type == VIRTIO_PCI_CAP_SHM
                                    && shm_id == VIRTIO_GPU_SHM_HOST_VIS
                                    && !has_shm) {
@@ -298,17 +374,15 @@ int platform_discover_pci_devices(const DtbInfo* hardware) {
             uint32_t intid = hardware->pcie_intx_spi[swizzle];
 
             DeviceDescriptor desc = {
-                .name = is_snd ? "virtio-snd-pci" : "virtio-gpu-pci",
+                .name = match.name,
                 .instance_index = pci_slot_idx,
                 .mmio_base = (uintptr_t)bar_phys[modern_bar],
                 .mmio_bytes = (size_t)align_up_u64(bar_size[modern_bar], MMU_PAGE_SIZE),
                 .device_id = 0x5650434900000000ULL
                     | ((uint64_t)slot << 8) | (uint64_t)func,
                 .vendor_id = PCI_VENDOR_VIRTIO,
-                .hardware_id = is_snd ? NEVA_HW_ID_VIRTIO_SND_PCI
-                                      : NEVA_HW_ID_VIRTIO_GPU_PCI,
-                .device_class = is_snd ? NEVA_DEVICE_AUDIO
-                                       : NEVA_DEVICE_DISPLAY,
+                .hardware_id = match.hardware_id,
+                .device_class = match.device_class,
                 .intid = intid,
                 .dma_mode = NEVA_DMA_BOUNCE,
                 .flags = NEVA_DEVICE_FLAG_RESETTABLE | NEVA_DEVICE_FLAG_DMA_CAPABLE,
@@ -346,8 +420,7 @@ int platform_discover_pci_devices(const DtbInfo* hardware) {
                 desc.mmio_count = 3U;
             }
 
-            LOG_INFO_U("device catalog: virtio-pci id=",
-                       is_snd ? 25U : 16U);
+            LOG_INFO_U("device catalog: virtio-pci id=", match.virtio_id);
             LOG_INFO_U("device catalog: slot=", slot);
             if (desc.mmio_count >= 3U) {
                 LOG_INFO_U("device catalog: hostmem_mb=",

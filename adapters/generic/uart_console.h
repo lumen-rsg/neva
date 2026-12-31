@@ -16,13 +16,15 @@ typedef struct {
     IConsole console;
     const UartConsoleOps* ops;
     void* hw;
-    SpinLock tx_lock;
-    SpinLock event_lock;
+    _Alignas(64) SpinLock tx_lock;
+    _Alignas(64) SpinLock event_lock;
     NevaEvent* read_event;
     NevaEvent* registered_read_event;
     NevaEvent* log_event;
     char log_ring[UART_CONSOLE_LOG_RING_SIZE];
     uint64_t log_total_written;
+    uint64_t uart_tx_offset;
+    uint32_t uart_tx_draining;
     uint32_t uart_muted;
 } UartConsole;
 

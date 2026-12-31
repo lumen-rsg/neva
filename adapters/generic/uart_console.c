@@ -4,40 +4,131 @@
 #include <stddef.h>
 #include <stdint.h>
 
-static void uart_console_ring_push(UartConsole* uc, char c) {
-    uc->log_ring[uc->log_total_written % UART_CONSOLE_LOG_RING_SIZE] = c;
-    uc->log_total_written++;
+#define UART_CONSOLE_LOG_MASK (UART_CONSOLE_LOG_RING_SIZE - 1U)
+#define UART_CONSOLE_READ_MAX 1024U
+
+_Static_assert((UART_CONSOLE_LOG_RING_SIZE & UART_CONSOLE_LOG_MASK) == 0U,
+               "UART_CONSOLE_LOG_RING_SIZE must be a power of two");
+
+static void uart_console_ring_write(UartConsole* uc, const char* data,
+                                    size_t len) {
+    if (len == 0U) return;
+    if (len >= UART_CONSOLE_LOG_RING_SIZE) {
+        data += len - UART_CONSOLE_LOG_RING_SIZE;
+        uc->log_total_written += len - UART_CONSOLE_LOG_RING_SIZE;
+        len = UART_CONSOLE_LOG_RING_SIZE;
+    }
+    uint32_t start = (uint32_t)(uc->log_total_written & UART_CONSOLE_LOG_MASK);
+    uint32_t first = UART_CONSOLE_LOG_RING_SIZE - start;
+    if (len <= first) {
+        __builtin_memcpy(uc->log_ring + start, data, len);
+    } else {
+        __builtin_memcpy(uc->log_ring + start, data, first);
+        __builtin_memcpy(uc->log_ring, data + first, len - first);
+    }
+    uc->log_total_written += len;
+}
+
+static void uart_console_ring_read(const UartConsole* uc, uint64_t offset,
+                                   char* dst, size_t len) {
+    if (len == 0U) return;
+    uint32_t start = (uint32_t)(offset & UART_CONSOLE_LOG_MASK);
+    uint32_t first = UART_CONSOLE_LOG_RING_SIZE - start;
+    if (len <= first) {
+        __builtin_memcpy(dst, uc->log_ring + start, len);
+    } else {
+        __builtin_memcpy(dst, uc->log_ring + start, first);
+        __builtin_memcpy(dst + first, uc->log_ring, len - first);
+    }
+}
+
+static void uart_console_drain_tx(UartConsole* uc) {
+    char batch[256];
+    for (;;) {
+        size_t len = 0U;
+        uint64_t flags = spinlock_acquire_irqsave(&uc->tx_lock);
+        if (__atomic_load_n(&uc->uart_muted, __ATOMIC_ACQUIRE) != 0U) {
+            uc->uart_tx_offset = uc->log_total_written;
+            uc->uart_tx_draining = 0U;
+            spinlock_release(&uc->tx_lock);
+            spinlock_irq_restore(flags);
+            break;
+        }
+        uint64_t oldest = uc->log_total_written > UART_CONSOLE_LOG_RING_SIZE
+            ? uc->log_total_written - UART_CONSOLE_LOG_RING_SIZE : 0ULL;
+        if (uc->uart_tx_offset < oldest) {
+            uc->uart_tx_offset = oldest;
+        }
+        if (uc->uart_tx_offset >= uc->log_total_written) {
+            uc->uart_tx_draining = 0U;
+            spinlock_release(&uc->tx_lock);
+            spinlock_irq_restore(flags);
+            break;
+        }
+        uint64_t avail = uc->log_total_written - uc->uart_tx_offset;
+        len = avail < sizeof(batch) ? (size_t)avail : sizeof(batch);
+        uart_console_ring_read(uc, uc->uart_tx_offset, batch, len);
+        uc->uart_tx_offset += len;
+        spinlock_release(&uc->tx_lock);
+        spinlock_irq_restore(flags);
+
+        for (size_t i = 0; i < len; i++) {
+            uc->ops->putc_raw(uc->hw, batch[i]);
+        }
+    }
+}
+
+static void uart_console_write_bytes(UartConsole* uc, const char* data,
+                                     size_t len) {
+    if (len == 0U) return;
+    int become_drainer = 0;
+    int fast_direct = 0;
+    uint64_t flags = spinlock_acquire_irqsave(&uc->tx_lock);
+    uint64_t prev_written = uc->log_total_written;
+    uart_console_ring_write(uc, data, len);
+    if (__atomic_load_n(&uc->uart_muted, __ATOMIC_ACQUIRE) != 0U) {
+        uc->uart_tx_offset = uc->log_total_written;
+    } else if (!uc->uart_tx_draining) {
+        uc->uart_tx_draining = 1U;
+        become_drainer = 1;
+        if (uc->uart_tx_offset == prev_written) {
+            uc->uart_tx_offset = uc->log_total_written;
+            fast_direct = 1;
+        }
+    }
+    spinlock_release(&uc->tx_lock);
+    spinlock_irq_restore(flags);
+
+    if (uc->log_event) (void)event_signal(uc->log_event, 1);
+    if (!become_drainer) return;
+    if (fast_direct) {
+        for (size_t i = 0; i < len; i++) {
+            uc->ops->putc_raw(uc->hw, data[i]);
+        }
+    }
+    uart_console_drain_tx(uc);
 }
 
 static void uart_console_putc(IConsole* self, char c) {
-    UartConsole* uc = (UartConsole*)self;
-    uint64_t flags = spinlock_acquire_irqsave(&uc->tx_lock);
-    uart_console_ring_push(uc, c);
-    if (!__atomic_load_n(&uc->uart_muted, __ATOMIC_RELAXED)) {
-        uc->ops->putc_raw(uc->hw, c);
-    }
-    spinlock_release(&uc->tx_lock);
-    spinlock_irq_restore(flags);
-    if (uc->log_event) (void)event_signal(uc->log_event, 1);
+    uart_console_write_bytes((UartConsole*)self, &c, 1U);
 }
 
 static void uart_console_print(IConsole* self, const char* str) {
-    UartConsole* uc = (UartConsole*)self;
-    uint64_t flags = spinlock_acquire_irqsave(&uc->tx_lock);
-    int muted = __atomic_load_n(&uc->uart_muted, __ATOMIC_RELAXED) != 0U;
-    while (*str) {
-        char c = *str++;
-        uart_console_ring_push(uc, c);
-        if (!muted) uc->ops->putc_raw(uc->hw, c);
-    }
-    spinlock_release(&uc->tx_lock);
-    spinlock_irq_restore(flags);
-    if (uc->log_event) (void)event_signal(uc->log_event, 1);
+    if (!str) return;
+    size_t len = 0U;
+    while (str[len] != '\0') len++;
+    uart_console_write_bytes((UartConsole*)self, str, len);
 }
 
 static void uart_console_set_uart_mute(IConsole* self, int muted) {
     UartConsole* uc = (UartConsole*)self;
+    uint64_t flags = spinlock_acquire_irqsave(&uc->tx_lock);
     __atomic_store_n(&uc->uart_muted, muted ? 1U : 0U, __ATOMIC_RELEASE);
+    if (muted) {
+        uc->uart_tx_offset = uc->log_total_written;
+    }
+    spinlock_release(&uc->tx_lock);
+    spinlock_irq_restore(flags);
 }
 
 static char uart_console_getc(IConsole* self) {
@@ -108,8 +199,8 @@ static uint64_t uart_console_rpc(NevaObject* self, const NevaMessage* msg) {
         }
         uint64_t max_len = msg->arg1;
         if (max_len == 0) return 0;
-        if (max_len > 512U) max_len = 512U;
-        char chunk[512];
+        if (max_len > UART_CONSOLE_READ_MAX) max_len = UART_CONSOLE_READ_MAX;
+        char chunk[UART_CONSOLE_READ_MAX];
         uint64_t flags = spinlock_acquire_irqsave(&uc->tx_lock);
         uint64_t total = uc->log_total_written;
         uint64_t oldest = total > UART_CONSOLE_LOG_RING_SIZE
@@ -120,9 +211,7 @@ static uint64_t uart_console_rpc(NevaObject* self, const NevaMessage* msg) {
         if (offset < total) {
             uint64_t available = total - offset;
             to_copy = available < max_len ? available : max_len;
-            for (uint64_t i = 0; i < to_copy; i++) {
-                chunk[i] = uc->log_ring[(offset + i) % UART_CONSOLE_LOG_RING_SIZE];
-            }
+            uart_console_ring_read(uc, offset, chunk, (size_t)to_copy);
         }
         spinlock_release(&uc->tx_lock);
         spinlock_irq_restore(flags);
@@ -174,6 +263,8 @@ IConsole* uart_console_init(UartConsole* uc, const UartConsoleOps* ops, void* hw
     uc->log_event = event_create(0, 1);
     if (uc->log_event) object_acquire(&uc->log_event->base);
     uc->log_total_written = 0;
+    uc->uart_tx_offset = 0;
+    uc->uart_tx_draining = 0;
     uc->uart_muted = 0;
     return &uc->console;
 }

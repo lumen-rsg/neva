@@ -30,7 +30,7 @@ static struct {
     size_t   console_offset;  // Bytes already drained to g_console
     int      console_draining;
     CpuLogRing cpu[MAX_CPUS];
-    SpinLock lock;
+    _Alignas(64) SpinLock lock;
     int      initialized;
 } g_kmsg;
 
@@ -62,30 +62,58 @@ static uint32_t ticks_to_ms(uint64_t ticks) {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-// Write a single byte into the ring buffer at the current head position.
-// Caller must hold the lock.
-static void ring_putc(char c) {
-    g_kmsg.ring[g_kmsg.head] = c;
-    g_kmsg.head = (g_kmsg.head + 1) % KMSG_RING_SIZE;
-    g_kmsg.total_written++;
+#define KMSG_RING_MASK     (KMSG_RING_SIZE - 1U)
+#define KMSG_CPU_RING_MASK (KMSG_CPU_RING_SIZE - 1U)
+
+_Static_assert((KMSG_RING_SIZE & KMSG_RING_MASK) == 0U,
+               "KMSG_RING_SIZE must be a power of two");
+_Static_assert((KMSG_CPU_RING_SIZE & KMSG_CPU_RING_MASK) == 0U,
+               "KMSG_CPU_RING_SIZE must be a power of two");
+
+static void ring_copy_in(char* ring_buf, uint32_t ring_size, uint32_t* head,
+                         size_t* total_written, const char* s, size_t len) {
+    if (len == 0U) return;
+    if (len >= ring_size) {
+        s += len - ring_size;
+        *total_written += len - ring_size;
+        *head = (uint32_t)((*head + (len - ring_size)) & (ring_size - 1U));
+        len = ring_size;
+    }
+    uint32_t pos = *head;
+    uint32_t first = ring_size - pos;
+    if (len <= first) {
+        __builtin_memcpy(ring_buf + pos, s, len);
+    } else {
+        __builtin_memcpy(ring_buf + pos, s, first);
+        __builtin_memcpy(ring_buf, s + first, len - first);
+    }
+    *head = (uint32_t)((pos + len) & (ring_size - 1U));
+    *total_written += len;
 }
 
-static void cpu_ring_putc(CpuLogRing* ring, char c) {
-    ring->ring[ring->head] = c;
-    ring->head = (ring->head + 1U) % KMSG_CPU_RING_SIZE;
-    ring->total_written++;
+static void ring_copy_out(const char* ring_buf, uint32_t ring_size,
+                          size_t offset, char* dst, size_t len) {
+    if (len == 0U) return;
+    uint32_t start = (uint32_t)(offset & (ring_size - 1U));
+    uint32_t first = ring_size - start;
+    if (len <= first) {
+        __builtin_memcpy(dst, ring_buf + start, len);
+    } else {
+        __builtin_memcpy(dst, ring_buf + start, first);
+        __builtin_memcpy(dst + first, ring_buf, len - first);
+    }
 }
 
 // Write a string into the ring buffer. Returns the number of bytes written.
 static size_t ring_write(const char* s, size_t len) {
-    for (size_t i = 0; i < len; i++) {
-        ring_putc(s[i]);
-    }
+    ring_copy_in(g_kmsg.ring, KMSG_RING_SIZE, &g_kmsg.head,
+                 &g_kmsg.total_written, s, len);
     return len;
 }
 
 static void cpu_ring_write(CpuLogRing* ring, const char* data, size_t length) {
-    for (size_t i = 0; i < length; i++) cpu_ring_putc(ring, data[i]);
+    ring_copy_in(ring->ring, KMSG_CPU_RING_SIZE, &ring->head,
+                 &ring->total_written, data, length);
 }
 
 #ifdef NEVA_HOST_TEST
@@ -147,15 +175,11 @@ void kmsg_init(void) {
     }
 
     // Zero the ring for clean reads
-    for (uint32_t i = 0; i < KMSG_RING_SIZE; i++) {
-        g_kmsg.ring[i] = 0;
-    }
+    __builtin_memset(g_kmsg.ring, 0, sizeof(g_kmsg.ring));
     for (uint32_t cpu = 0; cpu < MAX_CPUS; cpu++) {
         g_kmsg.cpu[cpu].head = 0;
         g_kmsg.cpu[cpu].total_written = 0;
-        for (uint32_t i = 0; i < KMSG_CPU_RING_SIZE; i++) {
-            g_kmsg.cpu[cpu].ring[i] = 0;
-        }
+        __builtin_memset(g_kmsg.cpu[cpu].ring, 0, sizeof(g_kmsg.cpu[cpu].ring));
     }
 }
 
@@ -235,24 +259,54 @@ void kmsg_write(int level, const char* msg) {
     // the spinlock released and IRQs enabled. Single-drainer ownership keeps
     // console output ordered identically to the global ring without blocking
     // interrupts during slow UART TX or deadlocking nested IRQ log writes.
+    char chunk[KMSG_RECORD_MAX];
+    const char* first_print = NULL;
+    IConsole* first_console = NULL;
+    int become_drainer = 0;
+
     uint64_t flags = spinlock_acquire_irqsave(&g_kmsg.lock);
 #ifndef NEVA_HOST_TEST
-    for (uint32_t cpu = 0; cpu < MAX_CPUS; cpu++) {
-        if (g_kmsg.cpu[cpu].head >= KMSG_CPU_RING_SIZE) {
-            panic_now("kmsg-cpu-ring-corrupt");
-        }
+    if (g_kmsg.cpu[cpu_id].head >= KMSG_CPU_RING_SIZE) {
+        panic_now("kmsg-cpu-ring-corrupt");
     }
 #endif
+    size_t prev_written = g_kmsg.total_written;
     ring_write(record, record_len);
     cpu_ring_write(&g_kmsg.cpu[cpu_id], record, record_len);
-    int become_drainer = (g_console != NULL && !g_kmsg.console_draining);
-    if (become_drainer) g_kmsg.console_draining = 1;
+    if (g_console != NULL && !g_kmsg.console_draining) {
+        g_kmsg.console_draining = 1;
+        become_drainer = 1;
+        first_console = g_console;
+        if (g_kmsg.console_offset == prev_written) {
+            // Uncontended fast path: emit the just-formatted record directly
+            // without copying back out of the ring or taking a third lock.
+            g_kmsg.console_offset = g_kmsg.total_written;
+            first_print = record;
+        } else {
+            if (g_kmsg.total_written > KMSG_RING_SIZE) {
+                size_t oldest = g_kmsg.total_written - KMSG_RING_SIZE;
+                if (g_kmsg.console_offset < oldest) {
+                    g_kmsg.console_offset = oldest;
+                }
+            }
+            size_t avail = g_kmsg.total_written - g_kmsg.console_offset;
+            size_t chunk_len = avail < (sizeof(chunk) - 1U)
+                ? avail : (sizeof(chunk) - 1U);
+            ring_copy_out(g_kmsg.ring, KMSG_RING_SIZE,
+                          g_kmsg.console_offset, chunk, chunk_len);
+            chunk[chunk_len] = '\0';
+            g_kmsg.console_offset += chunk_len;
+            first_print = chunk;
+        }
+    }
     spinlock_release(&g_kmsg.lock);
     spinlock_irq_restore(flags);
 
     if (!become_drainer) return;
+    if (first_print && first_console) {
+        console_print(first_console, first_print);
+    }
 
-    char chunk[KMSG_RECORD_MAX];
     for (;;) {
         size_t chunk_len = 0;
         IConsole* console = NULL;
@@ -272,10 +326,8 @@ void kmsg_write(int level, const char* msg) {
         size_t available = g_kmsg.total_written - g_kmsg.console_offset;
         chunk_len = available < (sizeof(chunk) - 1U)
             ? available : (sizeof(chunk) - 1U);
-        uint32_t start = (uint32_t)(g_kmsg.console_offset % KMSG_RING_SIZE);
-        for (size_t i = 0; i < chunk_len; i++) {
-            chunk[i] = g_kmsg.ring[(start + (uint32_t)i) % KMSG_RING_SIZE];
-        }
+        ring_copy_out(g_kmsg.ring, KMSG_RING_SIZE,
+                      g_kmsg.console_offset, chunk, chunk_len);
         chunk[chunk_len] = '\0';
         g_kmsg.console_offset += chunk_len;
         console = g_console;
@@ -311,10 +363,7 @@ size_t kmsg_read(char* buf, size_t bufsize, size_t offset) {
     size_t to_read = (bufsize < available) ? bufsize : available;
 
     // Copy from ring buffer
-    uint32_t start = (uint32_t)(offset % KMSG_RING_SIZE);
-    for (size_t i = 0; i < to_read; i++) {
-        buf[i] = g_kmsg.ring[(start + (uint32_t)i) % KMSG_RING_SIZE];
-    }
+    ring_copy_out(g_kmsg.ring, KMSG_RING_SIZE, offset, buf, to_read);
 
     spinlock_release(&g_kmsg.lock);
     spinlock_irq_restore(flags);
@@ -348,10 +397,7 @@ size_t kmsg_read_cpu(uint32_t cpu_id, char* buf, size_t bufsize, size_t offset) 
 
     size_t available = ring->total_written - offset;
     size_t to_read = bufsize < available ? bufsize : available;
-    uint32_t start = (uint32_t)(offset % KMSG_CPU_RING_SIZE);
-    for (size_t i = 0; i < to_read; i++) {
-        buf[i] = ring->ring[(start + (uint32_t)i) % KMSG_CPU_RING_SIZE];
-    }
+    ring_copy_out(ring->ring, KMSG_CPU_RING_SIZE, offset, buf, to_read);
     spinlock_release(&g_kmsg.lock);
     spinlock_irq_restore(flags);
     return to_read;

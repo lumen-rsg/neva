@@ -158,6 +158,7 @@ int vgpu_alloc_dma_chunk(VirtioGpuDevice* dev, uint32_t byte_length,
         .device_address = info.device_address,
         .byte_length = byte_length,
         .sync_generation = info.sync_generation,
+        .coherent = (info.flags & NEVA_DMA_FLAG_COHERENT) != 0U ? 1U : 0U,
     };
     return 0;
 }
@@ -179,6 +180,10 @@ static void free_dma_chunk(GpuDmaChunk* chunk) {
 void vgpu_sync_dma_chunk(GpuDmaChunk* chunk, uint32_t offset, uint32_t len,
                          int to_cpu) {
     if (!chunk || !chunk->handle || len == 0) return;
+    if (chunk->coherent) {
+        neva_memory_barrier();
+        return;
+    }
     NevaDmaSyncV1 sync = {
         .magic = NEVA_DMA_SYNC_MAGIC,
         .version = NEVA_DEVICE_ABI_VERSION,
@@ -204,8 +209,14 @@ static void sync_dma_chunk(GpuDmaChunk* chunk, uint32_t offset, uint32_t len) {
 static uint64_t virtio_gpu_now_ns(const VirtioGpuDevice* dev) {
     if (!dev || !dev->system_handle) return 0;
     if (dev->counter_freq != 0) {
-        uint64_t ticks = sys_rpc(
-            dev->system_handle, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+        uint64_t ticks = 0;
+#if defined(__aarch64__)
+        uint64_t raw = 0;
+        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(raw));
+        ticks = raw >= dev->counter_epoch ? (raw - dev->counter_epoch) : 0ULL;
+#else
+        ticks = sys_rpc(dev->system_handle, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+#endif
         return (ticks / dev->counter_freq) * 1000000000ULL
             + ((ticks % dev->counter_freq) * 1000000000ULL)
                   / dev->counter_freq;
@@ -238,7 +249,10 @@ static void complete_gpu_irq(VirtioGpuDevice* dev) {
         }
     }
     if ((status & VIRTIO_MMIO_INT_VRING) != 0U && dev->vring_event) {
-        (void)sys_event_signal(dev->vring_event, 1);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&dev->vring_waiters, __ATOMIC_SEQ_CST) != 0U) {
+            (void)sys_event_signal(dev->vring_event, 1);
+        }
     }
 }
 
@@ -268,15 +282,30 @@ static void gpu_irq_thread(uint64_t arg) {
 }
 
 static int wait_for_queue_used(VirtioGpuDevice* dev,
-                               const GpuDmaChunk* dma,
+                               GpuDmaChunk* dma,
                                uint32_t used_offset,
+                               uint32_t used_bytes,
                                const uint16_t* used_seen,
                                uint16_t min_delta) {
-    const volatile VringUsed* used =
-        (const volatile VringUsed*)(dma->cpu + used_offset);
-    for (uint32_t spin = 0; spin < 256U; spin++) {
+    // VringUsed.index is at byte offset 2 regardless of ring size.
+    const volatile uint16_t* used_idx =
+        (const volatile uint16_t*)(dma->cpu + used_offset + sizeof(uint16_t));
+    if (dma->coherent) {
+        for (uint32_t spin = 0; spin < 256U; spin++) {
+            neva_memory_barrier();
+            if ((uint16_t)(*used_idx - *used_seen) >= min_delta) {
+                if (__atomic_load_n(&dev->irq_thread_started, __ATOMIC_ACQUIRE) == 0U
+                    && dev->irq_handle
+                    && (dev->is_pci || reg_read(dev, VIRTIO_MMIO_INTERRUPT_STATUS) != 0)) {
+                    ack_irq_if_pending(dev);
+                }
+                return 0;
+            }
+        }
+    } else {
+        vgpu_sync_dma_chunk(dma, used_offset, used_bytes, 1);
         neva_memory_barrier();
-        if ((uint16_t)(used->index - *used_seen) >= min_delta) {
+        if ((uint16_t)(*used_idx - *used_seen) >= min_delta) {
             if (__atomic_load_n(&dev->irq_thread_started, __ATOMIC_ACQUIRE) == 0U
                 && dev->irq_handle
                 && (dev->is_pci || reg_read(dev, VIRTIO_MMIO_INTERRUPT_STATUS) != 0)) {
@@ -288,20 +317,29 @@ static int wait_for_queue_used(VirtioGpuDevice* dev,
     if (__atomic_load_n(&dev->irq_thread_started, __ATOMIC_ACQUIRE) != 0U
         && dev->vring_event) {
         for (uint32_t rounds = 0; rounds < 64U; rounds++) {
+            __atomic_store_n(&dev->vring_waiters, 1U, __ATOMIC_SEQ_CST);
+            if (!dma->coherent) {
+                vgpu_sync_dma_chunk(dma, used_offset, used_bytes, 1);
+            }
             neva_memory_barrier();
-            if ((uint16_t)(used->index - *used_seen) >= min_delta) {
+            if ((uint16_t)(*used_idx - *used_seen) >= min_delta) {
+                __atomic_store_n(&dev->vring_waiters, 0U, __ATOMIC_RELEASE);
                 return 0;
             }
             uint64_t deadline = dev->system_handle
                 ? (virtio_gpu_now_ns(dev) + 5000000000ULL)
                 : NEVA_DEADLINE_INFINITE;
             NevaStatus st = sys_event_wait(dev->vring_event, deadline, 0);
+            __atomic_store_n(&dev->vring_waiters, 0U, __ATOMIC_RELEASE);
             if (st != NEVA_STATUS_OK && st != NEVA_STATUS_TIMED_OUT
                 && st != NEVA_STATUS_INTERRUPTED) {
                 return -1;
             }
+            if (!dma->coherent) {
+                vgpu_sync_dma_chunk(dma, used_offset, used_bytes, 1);
+            }
             neva_memory_barrier();
-            if ((uint16_t)(used->index - *used_seen) >= min_delta) {
+            if ((uint16_t)(*used_idx - *used_seen) >= min_delta) {
                 return 0;
             }
             if (st == NEVA_STATUS_TIMED_OUT) break;
@@ -320,8 +358,11 @@ static int wait_for_queue_used(VirtioGpuDevice* dev,
             if (st == NEVA_STATUS_OK) {
                 complete_gpu_irq(dev);
             }
+            if (!dma->coherent) {
+                vgpu_sync_dma_chunk(dma, used_offset, used_bytes, 1);
+            }
             neva_memory_barrier();
-            if ((uint16_t)(used->index - *used_seen) >= min_delta) {
+            if ((uint16_t)(*used_idx - *used_seen) >= min_delta) {
                 return 0;
             }
             if (st == NEVA_STATUS_TIMED_OUT) break;
@@ -329,8 +370,11 @@ static int wait_for_queue_used(VirtioGpuDevice* dev,
         return -1;
     }
     for (uint32_t spin = 0; spin < 2000000U; spin++) {
+        if (!dma->coherent && (spin & 63U) == 0U) {
+            vgpu_sync_dma_chunk(dma, used_offset, used_bytes, 1);
+        }
         neva_memory_barrier();
-        if ((uint16_t)(used->index - *used_seen) >= min_delta) {
+        if ((uint16_t)(*used_idx - *used_seen) >= min_delta) {
             return 0;
         }
         if ((spin & 0xFFU) == 0) sys_yield();
@@ -338,15 +382,22 @@ static int wait_for_queue_used(VirtioGpuDevice* dev,
     return -1;
 }
 
-void vgpu_poll_ctrl_completions(VirtioGpuDevice* dev) {
-    if (!dev || !dev->ctrl_dma.cpu || dev->async_inflight == 0U) return;
-    VringUsed* used = (VringUsed*)(dev->ctrl_dma.cpu + VGPU_CTRL_USED_OFFSET);
+static void harvest_ctrl_used(VirtioGpuDevice* dev, uint32_t* sync_done_mask) {
+    if (!dev || !dev->ctrl_dma.cpu) return;
+    VringCtrlUsed* used =
+        (VringCtrlUsed*)(dev->ctrl_dma.cpu + VGPU_CTRL_USED_OFFSET);
     vgpu_sync_dma_chunk(&dev->ctrl_dma, VGPU_CTRL_USED_OFFSET,
-                        sizeof(VringUsed), 1);
+                        sizeof(VringCtrlUsed), 1);
     neva_memory_barrier();
     while (dev->ctrl_used != used->index) {
-        VringUsedElement elem = used->ring[dev->ctrl_used % VGPU_QUEUE_SIZE];
+        VringUsedElement elem = used->ring[dev->ctrl_used % VGPU_CTRL_QUEUE_SIZE];
         dev->ctrl_used++;
+        if (elem.id < VGPU_CTRL_ASYNC_DESC_BASE) {
+            if (sync_done_mask && (elem.id & 1U) == 0U) {
+                *sync_done_mask |= (1U << (elem.id >> 1));
+            }
+            continue;
+        }
         for (uint32_t s = 0U; s < VGPU_CTRL_ASYNC_SLOTS; s++) {
             GpuAsyncFenceSlot* slot = &dev->async_fences[s];
             if (slot->active && slot->desc_head == (uint16_t)elem.id) {
@@ -361,11 +412,17 @@ void vgpu_poll_ctrl_completions(VirtioGpuDevice* dev) {
     }
 }
 
+void vgpu_poll_ctrl_completions(VirtioGpuDevice* dev) {
+    if (!dev || !dev->ctrl_dma.cpu || dev->async_inflight == 0U) return;
+    harvest_ctrl_used(dev, NULL);
+}
+
 static int vgpu_fence_is_pending(const VirtioGpuDevice* dev,
-                                 uint64_t target_fence) {
+                                 uint64_t target_fence, uint32_t ctx_id) {
     if (!dev || dev->async_inflight == 0U) return 0;
     for (uint32_t s = 0U; s < VGPU_CTRL_ASYNC_SLOTS; s++) {
         if (!dev->async_fences[s].active) continue;
+        if (ctx_id != 0U && dev->async_fences[s].ctx_id != ctx_id) continue;
         if (target_fence == UINT64_MAX
             || dev->async_fences[s].fence_id <= target_fence) {
             return 1;
@@ -374,15 +431,16 @@ static int vgpu_fence_is_pending(const VirtioGpuDevice* dev,
     return 0;
 }
 
-int vgpu_wait_fence(VirtioGpuDevice* dev, uint64_t target_fence) {
+int vgpu_wait_fence(VirtioGpuDevice* dev, uint64_t target_fence,
+                    uint32_t ctx_id) {
     if (!dev) return -1;
     vgpu_poll_ctrl_completions(dev);
-    while (vgpu_fence_is_pending(dev, target_fence)) {
+    while (vgpu_fence_is_pending(dev, target_fence, ctx_id)) {
         if (wait_for_queue_used(dev, &dev->ctrl_dma, VGPU_CTRL_USED_OFFSET,
-                                &dev->ctrl_used, 1U) < 0) {
+                                sizeof(VringCtrlUsed), &dev->ctrl_used, 1U) < 0) {
             return -1;
         }
-        vgpu_poll_ctrl_completions(dev);
+        harvest_ctrl_used(dev, NULL);
     }
     return 0;
 }
@@ -401,7 +459,7 @@ int vgpu_alloc_async_slot(VirtioGpuDevice* dev) {
             oldest = dev->async_fences[s].fence_id;
         }
     }
-    if (oldest == UINT64_MAX || vgpu_wait_fence(dev, oldest) < 0) return -1;
+    if (oldest == UINT64_MAX || vgpu_wait_fence(dev, oldest, 0U) < 0) return -1;
     for (uint32_t s = 0U; s < VGPU_CTRL_ASYNC_SLOTS; s++) {
         if (!dev->async_fences[s].active) return (int)s;
     }
@@ -419,7 +477,7 @@ int vgpu_submit_ctrl_cmd_async(VirtioGpuDevice* dev, uint32_t slot,
     }
     uint32_t cmd_off = VGPU_CTRL_ASYNC_CMD_BASE + slot * VGPU_CTRL_ASYNC_STRIDE;
     uint32_t resp_off = VGPU_CTRL_ASYNC_RESP_BASE + slot * VGPU_CTRL_ASYNC_STRIDE;
-    uint16_t head = (uint16_t)(4U + slot * 3U);
+    uint16_t head = (uint16_t)(VGPU_CTRL_ASYNC_DESC_BASE + slot * 3U);
 
     memcpy(dev->ctrl_dma.cpu + cmd_off, cmd, cmd_len);
     memset(dev->ctrl_dma.cpu + resp_off, 0, sizeof(VirtioGpuCtrlHeader));
@@ -427,7 +485,7 @@ int vgpu_submit_ctrl_cmd_async(VirtioGpuDevice* dev, uint32_t slot,
 
     VringDescriptor* desc = (VringDescriptor*)(
         dev->ctrl_dma.cpu + VGPU_CTRL_DESC_OFFSET);
-    VringAvailable* avail = (VringAvailable*)(
+    VringCtrlAvailable* avail = (VringCtrlAvailable*)(
         dev->ctrl_dma.cpu + VGPU_CTRL_AVAIL_OFFSET);
 
     if (extra_len > 0U && extra_iova != 0ULL) {
@@ -472,10 +530,12 @@ int vgpu_submit_ctrl_cmd_async(VirtioGpuDevice* dev, uint32_t slot,
     };
     dev->async_inflight++;
 
-    avail->ring[dev->ctrl_available % VGPU_QUEUE_SIZE] = head;
+    avail->ring[dev->ctrl_available % VGPU_CTRL_QUEUE_SIZE] = head;
     neva_memory_barrier();
     dev->ctrl_available++;
     avail->index = dev->ctrl_available;
+    sync_dma_chunk(&dev->ctrl_dma, VGPU_CTRL_DESC_OFFSET,
+                   VGPU_CTRL_AVAIL_OFFSET + sizeof(VringCtrlAvailable));
     neva_memory_barrier();
     transport_notify_queue(dev, 0U);
     return 0;
@@ -488,9 +548,6 @@ int vgpu_send_ctrl_cmd_ext(VirtioGpuDevice* dev, const void* cmd,
         || cmd_len > 4096U || resp_len > 4096U) {
         return -1;
     }
-    if (dev->async_inflight > 0U && vgpu_wait_fence(dev, UINT64_MAX) < 0) {
-        return -1;
-    }
     uint8_t* dma_cmd = dev->ctrl_dma.cpu + VGPU_CTRL_CMD_OFFSET;
     uint8_t* dma_resp = dev->ctrl_dma.cpu + VGPU_CTRL_RESP_OFFSET;
     memcpy(dma_cmd, cmd, cmd_len);
@@ -499,10 +556,8 @@ int vgpu_send_ctrl_cmd_ext(VirtioGpuDevice* dev, const void* cmd,
 
     VringDescriptor* desc = (VringDescriptor*)(
         dev->ctrl_dma.cpu + VGPU_CTRL_DESC_OFFSET);
-    VringAvailable* avail = (VringAvailable*)(
+    VringCtrlAvailable* avail = (VringCtrlAvailable*)(
         dev->ctrl_dma.cpu + VGPU_CTRL_AVAIL_OFFSET);
-    VringUsed* used = (VringUsed*)(
-        dev->ctrl_dma.cpu + VGPU_CTRL_USED_OFFSET);
 
     if (extra_len > 0U && extra_iova != 0ULL) {
         desc[0] = (VringDescriptor){
@@ -537,21 +592,24 @@ int vgpu_send_ctrl_cmd_ext(VirtioGpuDevice* dev, const void* cmd,
             .next = 0,
         };
     }
-    avail->ring[dev->ctrl_available % VGPU_QUEUE_SIZE] = 0;
+    avail->ring[dev->ctrl_available % VGPU_CTRL_QUEUE_SIZE] = 0;
     neva_memory_barrier();
     dev->ctrl_available++;
     avail->index = dev->ctrl_available;
+    sync_dma_chunk(&dev->ctrl_dma, VGPU_CTRL_DESC_OFFSET,
+                   VGPU_CTRL_AVAIL_OFFSET + sizeof(VringCtrlAvailable));
     neva_memory_barrier();
     transport_notify_queue(dev, 0U);
 
-    if (wait_for_queue_used(dev, &dev->ctrl_dma, VGPU_CTRL_USED_OFFSET,
-                            &dev->ctrl_used, 1U) < 0) {
-        return -1;
+    uint32_t done_mask = 0U;
+    while ((done_mask & 1U) == 0U) {
+        if (wait_for_queue_used(dev, &dev->ctrl_dma, VGPU_CTRL_USED_OFFSET,
+                                sizeof(VringCtrlUsed), &dev->ctrl_used, 1U) < 0) {
+            return -1;
+        }
+        harvest_ctrl_used(dev, &done_mask);
     }
-    dev->ctrl_used = used->index;
-    if (extra_len > 0U || resp_len > sizeof(VirtioGpuCtrlHeader)) {
-        vgpu_sync_dma_chunk(&dev->ctrl_dma, VGPU_CTRL_RESP_OFFSET, resp_len, 1);
-    }
+    vgpu_sync_dma_chunk(&dev->ctrl_dma, VGPU_CTRL_RESP_OFFSET, resp_len, 1);
     memcpy(resp, dma_resp, resp_len);
     return 0;
 }
@@ -561,119 +619,168 @@ static int send_ctrl_cmd(VirtioGpuDevice* dev, const void* cmd,
     return vgpu_send_ctrl_cmd_ext(dev, cmd, cmd_len, 0ULL, 0U, resp, resp_len);
 }
 
-static int send_ctrl_cmd_pair(VirtioGpuDevice* dev,
-                              const void* cmd0, uint32_t cmd0_len,
-                              void* resp0, uint32_t resp0_len,
-                              const void* cmd1, uint32_t cmd1_len,
-                              void* resp1, uint32_t resp1_len) {
-    if (!cmd0 || !resp0 || !cmd1 || !resp1
-        || cmd0_len == 0 || resp0_len == 0 || cmd1_len == 0 || resp1_len == 0
-        || cmd0_len > 2048U || resp0_len > 2048U
-        || cmd1_len > 2048U || resp1_len > 2048U) {
+int vgpu_send_ctrl_cmd_batch(VirtioGpuDevice* dev,
+                             const GpuCtrlBatchItem* items, uint32_t count) {
+    if (!dev || !items || count == 0U || count > VGPU_CTRL_BATCH_MAX) {
         return -1;
     }
-    if (dev->async_inflight > 0U && vgpu_wait_fence(dev, UINT64_MAX) < 0) {
-        return -1;
+    if (count == 1U) {
+        return vgpu_send_ctrl_cmd_ext(dev, items[0].cmd, items[0].cmd_len,
+                                      0ULL, 0U, items[0].resp,
+                                      items[0].resp_len);
     }
-    uint8_t* dma_cmd0 = dev->ctrl_dma.cpu + VGPU_CTRL_CMD_OFFSET;
-    uint8_t* dma_cmd1 = dev->ctrl_dma.cpu + VGPU_CTRL_CMD1_OFFSET;
-    uint8_t* dma_resp0 = dev->ctrl_dma.cpu + VGPU_CTRL_RESP_OFFSET;
-    uint8_t* dma_resp1 = dev->ctrl_dma.cpu + VGPU_CTRL_RESP1_OFFSET;
-    memcpy(dma_cmd0, cmd0, cmd0_len);
-    memcpy(dma_cmd1, cmd1, cmd1_len);
-    memset(dma_resp0, 0, resp0_len);
-    memset(dma_resp1, 0, resp1_len);
-    sync_dma_chunk(&dev->ctrl_dma, VGPU_CTRL_CMD_OFFSET,
-                   (VGPU_CTRL_CMD1_OFFSET - VGPU_CTRL_CMD_OFFSET) + cmd1_len);
+    for (uint32_t i = 0U; i < count; i++) {
+        if (!items[i].cmd || !items[i].resp
+            || items[i].cmd_len == 0U || items[i].resp_len == 0U
+            || items[i].cmd_len > VGPU_CTRL_BATCH_STRIDE
+            || items[i].resp_len > VGPU_CTRL_BATCH_STRIDE) {
+            return -1;
+        }
+    }
 
     VringDescriptor* desc = (VringDescriptor*)(
         dev->ctrl_dma.cpu + VGPU_CTRL_DESC_OFFSET);
-    VringAvailable* avail = (VringAvailable*)(
+    VringCtrlAvailable* avail = (VringCtrlAvailable*)(
         dev->ctrl_dma.cpu + VGPU_CTRL_AVAIL_OFFSET);
-    VringUsed* used = (VringUsed*)(
-        dev->ctrl_dma.cpu + VGPU_CTRL_USED_OFFSET);
 
-    desc[0] = (VringDescriptor){
-        .address = dev->ctrl_dma.device_address + VGPU_CTRL_CMD_OFFSET,
-        .length = cmd0_len,
-        .flags = VRING_DESC_F_NEXT,
-        .next = 1,
-    };
-    desc[1] = (VringDescriptor){
-        .address = dev->ctrl_dma.device_address + VGPU_CTRL_RESP_OFFSET,
-        .length = resp0_len,
-        .flags = VRING_DESC_F_WRITE,
-        .next = 0,
-    };
-    desc[2] = (VringDescriptor){
-        .address = dev->ctrl_dma.device_address + VGPU_CTRL_CMD1_OFFSET,
-        .length = cmd1_len,
-        .flags = VRING_DESC_F_NEXT,
-        .next = 3,
-    };
-    desc[3] = (VringDescriptor){
-        .address = dev->ctrl_dma.device_address + VGPU_CTRL_RESP1_OFFSET,
-        .length = resp1_len,
-        .flags = VRING_DESC_F_WRITE,
-        .next = 0,
-    };
-    avail->ring[dev->ctrl_available % VGPU_QUEUE_SIZE] = 0;
-    avail->ring[(dev->ctrl_available + 1U) % VGPU_QUEUE_SIZE] = 2;
+    uint32_t max_cmd_end = 0U;
+    uint32_t max_resp_end = 0U;
+    for (uint32_t i = 0U; i < count; i++) {
+        uint32_t cmd_off = VGPU_CTRL_CMD_OFFSET + i * VGPU_CTRL_BATCH_STRIDE;
+        uint32_t resp_off = VGPU_CTRL_RESP_OFFSET + i * VGPU_CTRL_BATCH_STRIDE;
+        memcpy(dev->ctrl_dma.cpu + cmd_off, items[i].cmd, items[i].cmd_len);
+        memset(dev->ctrl_dma.cpu + resp_off, 0, items[i].resp_len);
+        uint32_t cmd_end = (i * VGPU_CTRL_BATCH_STRIDE) + items[i].cmd_len;
+        uint32_t resp_end = (i * VGPU_CTRL_BATCH_STRIDE) + items[i].resp_len;
+        if (cmd_end > max_cmd_end) max_cmd_end = cmd_end;
+        if (resp_end > max_resp_end) max_resp_end = resp_end;
+
+        uint16_t head = (uint16_t)(i * 2U);
+        desc[head] = (VringDescriptor){
+            .address = dev->ctrl_dma.device_address + cmd_off,
+            .length = items[i].cmd_len,
+            .flags = VRING_DESC_F_NEXT,
+            .next = (uint16_t)(head + 1U),
+        };
+        desc[head + 1U] = (VringDescriptor){
+            .address = dev->ctrl_dma.device_address + resp_off,
+            .length = items[i].resp_len,
+            .flags = VRING_DESC_F_WRITE,
+            .next = 0,
+        };
+        avail->ring[(dev->ctrl_available + i) % VGPU_CTRL_QUEUE_SIZE] = head;
+    }
+
+    sync_dma_chunk(&dev->ctrl_dma, VGPU_CTRL_CMD_OFFSET, max_cmd_end);
     neva_memory_barrier();
-    dev->ctrl_available += 2U;
+    dev->ctrl_available = (uint16_t)(dev->ctrl_available + count);
     avail->index = dev->ctrl_available;
+    sync_dma_chunk(&dev->ctrl_dma, VGPU_CTRL_DESC_OFFSET,
+                   VGPU_CTRL_AVAIL_OFFSET + sizeof(VringCtrlAvailable));
     neva_memory_barrier();
     transport_notify_queue(dev, 0U);
 
-    if (wait_for_queue_used(dev, &dev->ctrl_dma, VGPU_CTRL_USED_OFFSET,
-                            &dev->ctrl_used, 2U) < 0) {
-        return -1;
+    uint32_t expected_mask = (1U << count) - 1U;
+    uint32_t done_mask = 0U;
+    while ((done_mask & expected_mask) != expected_mask) {
+        if (wait_for_queue_used(dev, &dev->ctrl_dma, VGPU_CTRL_USED_OFFSET,
+                                sizeof(VringCtrlUsed), &dev->ctrl_used, 1U) < 0) {
+            return -1;
+        }
+        harvest_ctrl_used(dev, &done_mask);
     }
-    dev->ctrl_used = used->index;
-    memcpy(resp0, dma_resp0, resp0_len);
-    memcpy(resp1, dma_resp1, resp1_len);
+
+    vgpu_sync_dma_chunk(&dev->ctrl_dma, VGPU_CTRL_RESP_OFFSET, max_resp_end, 1);
+    for (uint32_t i = 0U; i < count; i++) {
+        uint32_t resp_off = VGPU_CTRL_RESP_OFFSET + i * VGPU_CTRL_BATCH_STRIDE;
+        memcpy(items[i].resp, dev->ctrl_dma.cpu + resp_off, items[i].resp_len);
+    }
     return 0;
+}
+
+static void reap_cursor_completions(VirtioGpuDevice* dev) {
+    if (!dev || !dev->cursor_dma.cpu || dev->cursor_inflight == 0U) return;
+    VringCursorUsed* used =
+        (VringCursorUsed*)(dev->cursor_dma.cpu + VGPU_CURSOR_USED_OFFSET);
+    vgpu_sync_dma_chunk(&dev->cursor_dma, VGPU_CURSOR_USED_OFFSET,
+                        sizeof(VringCursorUsed), 1);
+    neva_memory_barrier();
+    while (dev->cursor_used != used->index) {
+        VringUsedElement elem =
+            used->ring[dev->cursor_used % VGPU_CURSOR_QUEUE_SIZE];
+        dev->cursor_used++;
+        uint32_t slot = elem.id >> 1;
+        if (slot < VGPU_CURSOR_ASYNC_SLOTS && dev->cursor_slot_busy[slot]) {
+            dev->cursor_slot_busy[slot] = 0U;
+            if (dev->cursor_inflight > 0U) dev->cursor_inflight--;
+        }
+    }
 }
 
 static int send_cursor_cmd(VirtioGpuDevice* dev, const VirtioGpuUpdateCursor* cmd) {
     if (!dev->cursor_ready || !cmd) return -1;
-    uint8_t* dma_cmd = dev->cursor_dma.cpu + VGPU_CURSOR_CMD_OFFSET;
-    uint8_t* dma_resp = dev->cursor_dma.cpu + VGPU_CURSOR_RESP_OFFSET;
-    memcpy(dma_cmd, cmd, sizeof(*cmd));
-    memset(dma_resp, 0, sizeof(VirtioGpuCtrlHeader));
-    sync_dma_chunk(&dev->cursor_dma, VGPU_CURSOR_CMD_OFFSET, sizeof(*cmd));
+    reap_cursor_completions(dev);
+
+    int free_slot = -1;
+    for (uint32_t s = 0U; s < VGPU_CURSOR_ASYNC_SLOTS; s++) {
+        if (!dev->cursor_slot_busy[s]) {
+            free_slot = (int)s;
+            break;
+        }
+    }
+    if (free_slot < 0) {
+        if (wait_for_queue_used(dev, &dev->cursor_dma, VGPU_CURSOR_USED_OFFSET,
+                                sizeof(VringCursorUsed),
+                                &dev->cursor_used, 1U) < 0) {
+            return -1;
+        }
+        reap_cursor_completions(dev);
+        for (uint32_t s = 0U; s < VGPU_CURSOR_ASYNC_SLOTS; s++) {
+            if (!dev->cursor_slot_busy[s]) {
+                free_slot = (int)s;
+                break;
+            }
+        }
+        if (free_slot < 0) return -1;
+    }
+
+    uint32_t slot = (uint32_t)free_slot;
+    uint32_t cmd_off = VGPU_CURSOR_CMD_OFFSET + slot * VGPU_CURSOR_CMD_STRIDE;
+    uint32_t resp_off = VGPU_CURSOR_RESP_OFFSET + slot * VGPU_CURSOR_RESP_STRIDE;
+    uint16_t head = (uint16_t)(slot * 2U);
+
+    memcpy(dev->cursor_dma.cpu + cmd_off, cmd, sizeof(*cmd));
+    memset(dev->cursor_dma.cpu + resp_off, 0, sizeof(VirtioGpuCtrlHeader));
+    sync_dma_chunk(&dev->cursor_dma, cmd_off, sizeof(*cmd));
 
     VringDescriptor* desc = (VringDescriptor*)(
         dev->cursor_dma.cpu + VGPU_CURSOR_DESC_OFFSET);
-    VringAvailable* avail = (VringAvailable*)(
+    VringCursorAvailable* avail = (VringCursorAvailable*)(
         dev->cursor_dma.cpu + VGPU_CURSOR_AVAIL_OFFSET);
-    VringUsed* used = (VringUsed*)(
-        dev->cursor_dma.cpu + VGPU_CURSOR_USED_OFFSET);
 
-    desc[0] = (VringDescriptor){
-        .address = dev->cursor_dma.device_address + VGPU_CURSOR_CMD_OFFSET,
+    desc[head] = (VringDescriptor){
+        .address = dev->cursor_dma.device_address + cmd_off,
         .length = sizeof(*cmd),
         .flags = VRING_DESC_F_NEXT,
-        .next = 1,
+        .next = (uint16_t)(head + 1U),
     };
-    desc[1] = (VringDescriptor){
-        .address = dev->cursor_dma.device_address + VGPU_CURSOR_RESP_OFFSET,
+    desc[head + 1U] = (VringDescriptor){
+        .address = dev->cursor_dma.device_address + resp_off,
         .length = sizeof(VirtioGpuCtrlHeader),
         .flags = VRING_DESC_F_WRITE,
         .next = 0,
     };
-    avail->ring[dev->cursor_available % VGPU_QUEUE_SIZE] = 0;
+    dev->cursor_slot_busy[slot] = 1U;
+    dev->cursor_inflight++;
+
+    avail->ring[dev->cursor_available % VGPU_CURSOR_QUEUE_SIZE] = head;
     neva_memory_barrier();
     dev->cursor_available++;
     avail->index = dev->cursor_available;
+    sync_dma_chunk(&dev->cursor_dma, VGPU_CURSOR_DESC_OFFSET,
+                   VGPU_CURSOR_AVAIL_OFFSET + sizeof(VringCursorAvailable));
     neva_memory_barrier();
     transport_notify_queue(dev, 1U);
-
-    if (wait_for_queue_used(dev, &dev->cursor_dma, VGPU_CURSOR_USED_OFFSET,
-                            &dev->cursor_used, 1U) < 0) {
-        return -1;
-    }
-    dev->cursor_used = used->index;
     return 0;
 }
 
@@ -744,8 +851,9 @@ static int setup_pci_mmio_views(VirtioGpuDevice* dev, uint32_t mmio_count) {
     if (mmio_count < 2U) return fail_stage("pci-cfg-missing");
     NevaMmioInfoV1 cfg_info = {0};
     int64_t cfg_mapped = 0;
-    uint32_t ro_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT;
-    if (open_and_map_mmio(dev, 1U, ro_rights, NEVA_MMIO_FLAG_READ, 4096U,
+    // MMIO_RPC_MAP requires HANDLE_RIGHT_WRITE on the handle; region flags
+    // (NEVA_MMIO_FLAG_READ | NEVA_MMIO_FLAG_DIRECT) keep PCI config read-only.
+    if (open_and_map_mmio(dev, 1U, rw_rights, NEVA_MMIO_FLAG_READ, 4096U,
                           &dev->pci_cfg_handle, &cfg_info, &cfg_mapped) < 0) {
         return fail_stage("pci-cfg-map");
     }
@@ -849,6 +957,8 @@ static int open_device_resources(VirtioGpuDevice* dev) {
     if (dev->system_handle) {
         dev->counter_freq = sys_rpc(
             dev->system_handle, SYSTEM_RPC_COUNTER_FREQUENCY, 0, 0);
+        dev->counter_epoch = sys_rpc(
+            dev->system_handle, SYSTEM_RPC_COUNTER_EPOCH, 0, 0);
     }
 
     NevaDeviceInfoV1 device_info;
@@ -961,16 +1071,17 @@ static int open_device_resources(VirtioGpuDevice* dev) {
 }
 
 static int setup_queue(VirtioGpuDevice* dev, uint32_t queue_index,
-                       const GpuDmaChunk* dma, uint32_t desc_offset,
-                       uint32_t avail_offset, uint32_t used_offset) {
+                       uint32_t queue_size, const GpuDmaChunk* dma,
+                       uint32_t desc_offset, uint32_t avail_offset,
+                       uint32_t used_offset) {
     uint64_t desc = dma->device_address + desc_offset;
     uint64_t avail = dma->device_address + avail_offset;
     uint64_t used = dma->device_address + used_offset;
     if (dev->is_pci) {
         dev->pci_common->queue_select = (uint16_t)queue_index;
         neva_memory_barrier();
-        if (dev->pci_common->queue_size < VGPU_QUEUE_SIZE) return -1;
-        dev->pci_common->queue_size = VGPU_QUEUE_SIZE;
+        if (dev->pci_common->queue_size < queue_size) return -1;
+        dev->pci_common->queue_size = (uint16_t)queue_size;
         dev->pci_common->queue_msix_vector = 0xFFFFU;
         dev->pci_common->queue_desc_lo = (uint32_t)desc;
         dev->pci_common->queue_desc_hi = (uint32_t)(desc >> 32);
@@ -992,8 +1103,8 @@ static int setup_queue(VirtioGpuDevice* dev, uint32_t queue_index,
     }
 
     reg_write(dev, VIRTIO_MMIO_QUEUE_SEL, queue_index);
-    if (reg_read(dev, VIRTIO_MMIO_QUEUE_NUM_MAX) < VGPU_QUEUE_SIZE) return -1;
-    reg_write(dev, VIRTIO_MMIO_QUEUE_NUM, VGPU_QUEUE_SIZE);
+    if (reg_read(dev, VIRTIO_MMIO_QUEUE_NUM_MAX) < queue_size) return -1;
+    reg_write(dev, VIRTIO_MMIO_QUEUE_NUM, queue_size);
     if (dev->version == 1U) {
         reg_write(dev, VIRTIO_MMIO_GUEST_PAGE_SIZE, 4096U);
         reg_write(dev, VIRTIO_MMIO_QUEUE_ALIGN, 4096U);
@@ -1056,52 +1167,95 @@ static int present_scanout_slot(VirtioGpuDevice* dev, uint32_t slot,
                                 uint32_t w, uint32_t h,
                                 int switch_scanout) {
     if (slot >= VGPU_SCANOUT_SLOTS || !dev->fb[slot].allocated) return -1;
+    GpuScanoutBuffer* buf = &dev->fb[slot];
+    int need_scanout = switch_scanout && dev->active_scanout_slot != slot;
+
     if (x >= dev->width || y >= dev->height || w == 0 || h == 0) {
-        if (!switch_scanout || dev->active_scanout_slot == slot) return 0;
-        if (set_active_scanout(dev, dev->fb[slot].resource_id,
-                               dev->width, dev->height) < 0) {
-            return -1;
-        }
-        dev->active_scanout_slot = slot;
+        if (!need_scanout) return 0;
+        VirtioGpuSetScanout scanout = {
+            .header = { .type = VIRTIO_GPU_CMD_SET_SCANOUT },
+            .rect = { .x = 0, .y = 0, .width = dev->width, .height = dev->height },
+            .scanout_id = 0,
+            .resource_id = buf->resource_id,
+        };
         VirtioGpuResourceFlush flush = {
             .header = { .type = VIRTIO_GPU_CMD_RESOURCE_FLUSH },
             .rect = { .x = 0, .y = 0, .width = dev->width, .height = dev->height },
-            .resource_id = dev->fb[slot].resource_id,
+            .resource_id = buf->resource_id,
         };
-        VirtioGpuCtrlHeader resp = {0};
-        if (send_ctrl_cmd(dev, &flush, sizeof(flush), &resp, sizeof(resp)) < 0
-            || resp.type != VIRTIO_GPU_RESP_OK_NODATA) {
+        VirtioGpuCtrlHeader resp0 = {0};
+        VirtioGpuCtrlHeader resp1 = {0};
+        GpuCtrlBatchItem batch[2] = {
+            { &scanout, sizeof(scanout), &resp0, sizeof(resp0) },
+            { &flush, sizeof(flush), &resp1, sizeof(resp1) },
+        };
+        if (vgpu_send_ctrl_cmd_batch(dev, batch, 2U) < 0
+            || resp0.type != VIRTIO_GPU_RESP_OK_NODATA
+            || resp1.type != VIRTIO_GPU_RESP_OK_NODATA) {
             return -1;
         }
+        dev->active_scanout_slot = slot;
         dev->flush_count++;
         return 0;
     }
     if (w > dev->width - x) w = dev->width - x;
     if (h > dev->height - y) h = dev->height - y;
 
-    GpuScanoutBuffer* buf = &dev->fb[slot];
-    uint32_t dirty_min[VGPU_MAX_FB_CHUNKS];
-    uint32_t dirty_max[VGPU_MAX_FB_CHUNKS];
-    for (uint32_t i = 0; i < VGPU_MAX_FB_CHUNKS; i++) {
-        dirty_min[i] = UINT32_MAX;
-        dirty_max[i] = 0U;
-    }
-
-    if (x == 0 && w == dev->width) {
-        uint64_t fb_off = (uint64_t)y * dev->stride;
-        copy_fb_span(buf, fb_off, h * dev->stride, dirty_min, dirty_max);
-    } else {
-        uint32_t row_bytes = w * 4U;
-        for (uint32_t row = 0; row < h; row++) {
-            uint64_t fb_off = (uint64_t)(y + row) * dev->stride
-                + (uint64_t)x * 4U;
-            copy_fb_span(buf, fb_off, row_bytes, dirty_min, dirty_max);
+    if (buf->zero_copy) {
+        // Direct DMA-backed scanout (zero staging copy).
+        uint32_t start_off = (uint32_t)((uint64_t)y * dev->stride + (uint64_t)x * 4U);
+        uint32_t end_off = (uint32_t)((uint64_t)(y + h - 1U) * dev->stride
+                                      + (uint64_t)(x + w) * 4U);
+        if (end_off > start_off) {
+            sync_dma_chunk(&buf->chunks[0], start_off, end_off - start_off);
         }
-    }
-    for (uint32_t i = 0; i < buf->chunk_count; i++) {
-        if (dirty_max[i] > dirty_min[i]) {
-            sync_dma_chunk(&buf->chunks[i], dirty_min[i],
-                           dirty_max[i] - dirty_min[i]);
+    } else if (buf->chunk_count == 1U) {
+        uint8_t* dst_base = buf->chunks[0].cpu;
+        const uint8_t* src_base = buf->cpu;
+        uint32_t start_off = (uint32_t)((uint64_t)y * dev->stride + (uint64_t)x * 4U);
+        uint32_t end_off = start_off;
+        if (x == 0 && w == dev->width) {
+            uint32_t span = h * dev->stride;
+            memcpy(dst_base + start_off, src_base + start_off, span);
+            end_off = start_off + span;
+        } else {
+            uint32_t row_bytes = w * 4U;
+            uint8_t* d = dst_base + start_off;
+            const uint8_t* s = src_base + start_off;
+            for (uint32_t row = 0; row < h; row++) {
+                memcpy(d, s, row_bytes);
+                d += dev->stride;
+                s += dev->stride;
+            }
+            end_off = (uint32_t)((uint64_t)(y + h - 1U) * dev->stride
+                                 + (uint64_t)(x + w) * 4U);
+        }
+        if (end_off > start_off) {
+            sync_dma_chunk(&buf->chunks[0], start_off, end_off - start_off);
+        }
+    } else {
+        uint32_t dirty_min[VGPU_MAX_FB_CHUNKS];
+        uint32_t dirty_max[VGPU_MAX_FB_CHUNKS];
+        for (uint32_t i = 0; i < buf->chunk_count; i++) {
+            dirty_min[i] = UINT32_MAX;
+            dirty_max[i] = 0U;
+        }
+        if (x == 0 && w == dev->width) {
+            uint64_t fb_off = (uint64_t)y * dev->stride;
+            copy_fb_span(buf, fb_off, h * dev->stride, dirty_min, dirty_max);
+        } else {
+            uint32_t row_bytes = w * 4U;
+            for (uint32_t row = 0; row < h; row++) {
+                uint64_t fb_off = (uint64_t)(y + row) * dev->stride
+                    + (uint64_t)x * 4U;
+                copy_fb_span(buf, fb_off, row_bytes, dirty_min, dirty_max);
+            }
+        }
+        for (uint32_t i = 0; i < buf->chunk_count; i++) {
+            if (dirty_max[i] > dirty_min[i]) {
+                sync_dma_chunk(&buf->chunks[i], dirty_min[i],
+                               dirty_max[i] - dirty_min[i]);
+            }
         }
     }
 
@@ -1117,27 +1271,36 @@ static int present_scanout_slot(VirtioGpuDevice* dev, uint32_t slot,
         .resource_id = buf->resource_id,
     };
 
-    if (switch_scanout && dev->active_scanout_slot != slot) {
-        VirtioGpuCtrlHeader resp = {0};
-        if (send_ctrl_cmd(dev, &xfer, sizeof(xfer), &resp, sizeof(resp)) < 0
-            || resp.type != VIRTIO_GPU_RESP_OK_NODATA) {
-            return -1;
-        }
-        if (set_active_scanout(dev, buf->resource_id,
-                               dev->width, dev->height) < 0) {
+    if (need_scanout) {
+        VirtioGpuSetScanout scanout = {
+            .header = { .type = VIRTIO_GPU_CMD_SET_SCANOUT },
+            .rect = { .x = 0, .y = 0, .width = dev->width, .height = dev->height },
+            .scanout_id = 0,
+            .resource_id = buf->resource_id,
+        };
+        VirtioGpuCtrlHeader resp0 = {0};
+        VirtioGpuCtrlHeader resp1 = {0};
+        VirtioGpuCtrlHeader resp2 = {0};
+        GpuCtrlBatchItem batch[3] = {
+            { &xfer, sizeof(xfer), &resp0, sizeof(resp0) },
+            { &scanout, sizeof(scanout), &resp1, sizeof(resp1) },
+            { &flush, sizeof(flush), &resp2, sizeof(resp2) },
+        };
+        if (vgpu_send_ctrl_cmd_batch(dev, batch, 3U) < 0
+            || resp0.type != VIRTIO_GPU_RESP_OK_NODATA
+            || resp1.type != VIRTIO_GPU_RESP_OK_NODATA
+            || resp2.type != VIRTIO_GPU_RESP_OK_NODATA) {
             return -1;
         }
         dev->active_scanout_slot = slot;
-        memset(&resp, 0, sizeof(resp));
-        if (send_ctrl_cmd(dev, &flush, sizeof(flush), &resp, sizeof(resp)) < 0
-            || resp.type != VIRTIO_GPU_RESP_OK_NODATA) {
-            return -1;
-        }
     } else {
         VirtioGpuCtrlHeader resp0 = {0};
         VirtioGpuCtrlHeader resp1 = {0};
-        if (send_ctrl_cmd_pair(dev, &xfer, sizeof(xfer), &resp0, sizeof(resp0),
-                               &flush, sizeof(flush), &resp1, sizeof(resp1)) < 0
+        GpuCtrlBatchItem batch[2] = {
+            { &xfer, sizeof(xfer), &resp0, sizeof(resp0) },
+            { &flush, sizeof(flush), &resp1, sizeof(resp1) },
+        };
+        if (vgpu_send_ctrl_cmd_batch(dev, batch, 2U) < 0
             || resp0.type != VIRTIO_GPU_RESP_OK_NODATA
             || resp1.type != VIRTIO_GPU_RESP_OK_NODATA) {
             return -1;
@@ -1150,28 +1313,30 @@ static int present_scanout_slot(VirtioGpuDevice* dev, uint32_t slot,
 static void release_scanout_slot(VirtioGpuDevice* dev, uint32_t slot) {
     GpuScanoutBuffer* buf = &dev->fb[slot];
     if (buf->resource_id != 0U) {
-        VirtioGpuCtrlHeader resp = {0};
+        VirtioGpuCtrlHeader resp0 = {0};
+        VirtioGpuCtrlHeader resp1 = {0};
         VirtioGpuResourceDetachBacking detach = {
             .header = { .type = VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING },
             .resource_id = buf->resource_id,
         };
-        (void)send_ctrl_cmd(dev, &detach, sizeof(detach), &resp, sizeof(resp));
-
         VirtioGpuResourceUnref unref = {
             .header = { .type = VIRTIO_GPU_CMD_RESOURCE_UNREF },
             .resource_id = buf->resource_id,
         };
-        memset(&resp, 0, sizeof(resp));
-        (void)send_ctrl_cmd(dev, &unref, sizeof(unref), &resp, sizeof(resp));
+        GpuCtrlBatchItem batch[2] = {
+            { &detach, sizeof(detach), &resp0, sizeof(resp0) },
+            { &unref, sizeof(unref), &resp1, sizeof(resp1) },
+        };
+        (void)vgpu_send_ctrl_cmd_batch(dev, batch, 2U);
+    }
+    if (buf->vmo != NEVA_INVALID_HANDLE && buf->cpu && dev->fb_bytes > 0U) {
+        (void)sys_munmap(buf->cpu, dev->fb_bytes);
+    }
+    if (buf->vmo != NEVA_INVALID_HANDLE) {
+        (void)sys_handle_close(buf->vmo);
     }
     for (uint32_t i = 0; i < buf->chunk_count; i++) {
         free_dma_chunk(&buf->chunks[i]);
-    }
-    if (buf->cpu && dev->fb_bytes > 0U) {
-        (void)sys_munmap(buf->cpu, dev->fb_bytes);
-    }
-    if (buf->vmo) {
-        (void)sys_handle_close(buf->vmo);
     }
     memset(buf, 0, sizeof(*buf));
 }
@@ -1192,13 +1357,56 @@ static void teardown_scanout_slots(VirtioGpuDevice* dev) {
             release_scanout_slot(dev, s);
         }
     }
-    dev->active_scanout_slot = 0U;
+    dev->active_scanout_slot = VGPU_SCANOUT_SLOTS;
 }
 
-static int alloc_scanout_slot(VirtioGpuDevice* dev, uint32_t slot) {
+static void fill_bg_pixels(uint8_t* dst, uint64_t pixel_count) {
+    const uint32_t bg32 = 0xFF10141AU;
+    uint32_t bg8[8] = { bg32, bg32, bg32, bg32, bg32, bg32, bg32, bg32 };
+    uint64_t i = 0;
+    for (; i + 8ULL <= pixel_count; i += 8ULL) {
+        memcpy(dst + i * 4ULL, bg8, sizeof(bg8));
+    }
+    for (; i < pixel_count; i++) {
+        memcpy(dst + i * 4ULL, &bg32, sizeof(bg32));
+    }
+}
+
+static int ensure_scanout_vmo(VirtioGpuDevice* dev, uint32_t slot) {
+    GpuScanoutBuffer* buf = &dev->fb[slot];
+    if (buf->vmo != NEVA_INVALID_HANDLE) return 0;
+
+    int64_t vmo = sys_vmo_create_anonymous(
+        dev->fb_bytes, VM_PROT_READ | VM_PROT_WRITE, 0);
+    if (vmo <= 0 || vmo > UINT32_MAX) return -1;
+    void* mapped = sys_mmap(0, dev->fb_bytes, VM_PROT_READ | VM_PROT_WRITE,
+                            VM_MAP_SHARED | VM_MAP_DONTFORK, (uint32_t)vmo, 0);
+    if (!mapped || mapped == NEVA_MAP_FAILED) {
+        (void)sys_handle_close((uint32_t)vmo);
+        return -1;
+    }
+    if (buf->zero_copy && buf->chunk_count == 1U && buf->chunks[0].cpu) {
+        memcpy(mapped, buf->chunks[0].cpu, buf->chunks[0].byte_length);
+    } else {
+        fill_bg_pixels((uint8_t*)mapped, (uint64_t)dev->width * dev->height);
+    }
+    buf->vmo = (uint32_t)vmo;
+    buf->cpu = (uint8_t*)mapped;
+    buf->zero_copy = 0U;
+    if (slot == 0U && dev->fbcon
+        && __atomic_load_n(&dev->fbcon_active, __ATOMIC_ACQUIRE) != 0U) {
+        dev->fbcon->pixels = (uint32_t*)buf->cpu;
+    }
+    return 0;
+}
+
+static int alloc_scanout_slot(VirtioGpuDevice* dev, uint32_t slot,
+                              int need_client_vmo) {
     if (slot >= VGPU_SCANOUT_SLOTS) return -1;
     GpuScanoutBuffer* buf = &dev->fb[slot];
-    if (buf->allocated) return 0;
+    if (buf->allocated) {
+        return need_client_vmo ? ensure_scanout_vmo(dev, slot) : 0;
+    }
 
     memset(buf, 0, sizeof(*buf));
     buf->resource_id = (slot == 0U)
@@ -1221,25 +1429,16 @@ static int alloc_scanout_slot(VirtioGpuDevice* dev, uint32_t slot) {
         remaining -= chunk_len;
     }
 
-    int64_t vmo = sys_vmo_create_anonymous(
-        dev->fb_bytes, VM_PROT_READ | VM_PROT_WRITE, 0);
-    if (vmo <= 0 || vmo > UINT32_MAX) {
-        release_scanout_slot(dev, slot);
-        return -1;
-    }
-    buf->vmo = (uint32_t)vmo;
-    void* mapped = sys_mmap(0, dev->fb_bytes, VM_PROT_READ | VM_PROT_WRITE,
-                            VM_MAP_SHARED | VM_MAP_DONTFORK, buf->vmo, 0);
-    if (!mapped || mapped == (void*)(intptr_t)-1) {
-        release_scanout_slot(dev, slot);
-        return -1;
-    }
-    buf->cpu = (uint8_t*)mapped;
-
-    uint32_t* pixels = (uint32_t*)buf->cpu;
     uint64_t px_count = (uint64_t)dev->width * dev->height;
-    for (uint64_t i = 0; i < px_count; i++) {
-        pixels[i] = 0xFF10141AU;
+    if (!need_client_vmo && buf->chunk_count == 1U) {
+        // Boot / fbcon zero-copy mode: render directly into the DMA backing buffer
+        // without allocating a duplicate anonymous framebuffer VMO.
+        buf->zero_copy = 1U;
+        buf->cpu = buf->chunks[0].cpu;
+        fill_bg_pixels(buf->cpu, px_count);
+    } else if (ensure_scanout_vmo(dev, slot) < 0) {
+        release_scanout_slot(dev, slot);
+        return -1;
     }
 
     VirtioGpuResourceCreate2D create2d = {
@@ -1249,15 +1448,6 @@ static int alloc_scanout_slot(VirtioGpuDevice* dev, uint32_t slot) {
         .width = dev->width,
         .height = dev->height,
     };
-    VirtioGpuCtrlHeader resp = {0};
-    if (send_ctrl_cmd(dev, &create2d, sizeof(create2d),
-                      &resp, sizeof(resp)) < 0
-        || resp.type != VIRTIO_GPU_RESP_OK_NODATA) {
-        buf->resource_id = 0U;
-        release_scanout_slot(dev, slot);
-        return -1;
-    }
-
     struct {
         VirtioGpuResourceAttachBacking hdr;
         VirtioGpuMemEntry entries[VGPU_MAX_FB_CHUNKS];
@@ -1276,9 +1466,18 @@ static int alloc_scanout_slot(VirtioGpuDevice* dev, uint32_t slot) {
     }
     uint32_t attach_len = (uint32_t)(
         sizeof(attach.hdr) + buf->chunk_count * sizeof(VirtioGpuMemEntry));
-    memset(&resp, 0, sizeof(resp));
-    if (send_ctrl_cmd(dev, &attach, attach_len, &resp, sizeof(resp)) < 0
-        || resp.type != VIRTIO_GPU_RESP_OK_NODATA) {
+    VirtioGpuCtrlHeader resp0 = {0};
+    VirtioGpuCtrlHeader resp1 = {0};
+    GpuCtrlBatchItem batch[2] = {
+        { &create2d, sizeof(create2d), &resp0, sizeof(resp0) },
+        { &attach, attach_len, &resp1, sizeof(resp1) },
+    };
+    if (vgpu_send_ctrl_cmd_batch(dev, batch, 2U) < 0
+        || resp0.type != VIRTIO_GPU_RESP_OK_NODATA
+        || resp1.type != VIRTIO_GPU_RESP_OK_NODATA) {
+        if (resp0.type != VIRTIO_GPU_RESP_OK_NODATA) {
+            buf->resource_id = 0U;
+        }
         release_scanout_slot(dev, slot);
         return -1;
     }
@@ -1338,42 +1537,40 @@ static int configure_scanout_mode(VirtioGpuDevice* dev,
     if (dev->generation == 0U) dev->generation = 1U;
     __atomic_store_n(&dev->config_changed, 0U, __ATOMIC_RELEASE);
 
-    if (alloc_scanout_slot(dev, 0U) < 0) {
+    if (alloc_scanout_slot(dev, 0U, 0) < 0) {
         return -1;
     }
-    dev->active_scanout_slot = 0U;
-    if (set_active_scanout(dev, dev->fb[0].resource_id,
-                           dev->width, dev->height) < 0) {
-        return -1;
-    }
-    if (present_scanout_slot(dev, 0U, 0U, 0U, dev->width, dev->height, 0) < 0) {
+    dev->active_scanout_slot = VGPU_SCANOUT_SLOTS;
+    if (present_scanout_slot(dev, 0U, 0U, 0U, dev->width, dev->height, 1) < 0) {
         return -1;
     }
     return 0;
 }
 
+static int ensure_cursor_vmo(VirtioGpuDevice* dev) {
+    if (dev->cursor_vmo != NEVA_INVALID_HANDLE && dev->cursor_cpu) return 0;
+    int64_t vmo = sys_vmo_create_anonymous(
+        VGPU_CURSOR_BYTES, VM_PROT_READ | VM_PROT_WRITE, 0);
+    if (vmo <= 0 || vmo > UINT32_MAX) return -1;
+    void* mapped = sys_mmap(0, VGPU_CURSOR_BYTES, VM_PROT_READ | VM_PROT_WRITE,
+                            VM_MAP_SHARED | VM_MAP_DONTFORK,
+                            (uint32_t)vmo, 0);
+    if (!mapped || mapped == NEVA_MAP_FAILED) {
+        (void)sys_handle_close((uint32_t)vmo);
+        return -1;
+    }
+    dev->cursor_vmo = (uint32_t)vmo;
+    dev->cursor_cpu = (uint8_t*)mapped;
+    return 0;
+}
+
 static void setup_cursor_resource(VirtioGpuDevice* dev) {
-    if (setup_queue(dev, 1U, &dev->cursor_dma,
+    if (setup_queue(dev, 1U, VGPU_CURSOR_QUEUE_SIZE, &dev->cursor_dma,
                     VGPU_CURSOR_DESC_OFFSET,
                     VGPU_CURSOR_AVAIL_OFFSET,
                     VGPU_CURSOR_USED_OFFSET) < 0) {
         return;
     }
-
-    int64_t vmo = sys_vmo_create_anonymous(
-        VGPU_CURSOR_BYTES, VM_PROT_READ | VM_PROT_WRITE, 0);
-    if (vmo <= 0 || vmo > UINT32_MAX) return;
-    dev->cursor_vmo = (uint32_t)vmo;
-
-    void* mapped = sys_mmap(0, VGPU_CURSOR_BYTES, VM_PROT_READ | VM_PROT_WRITE,
-                            VM_MAP_SHARED | VM_MAP_DONTFORK,
-                            dev->cursor_vmo, 0);
-    if (!mapped || mapped == (void*)(intptr_t)-1) {
-        (void)sys_handle_close(dev->cursor_vmo);
-        dev->cursor_vmo = NEVA_INVALID_HANDLE;
-        return;
-    }
-    dev->cursor_cpu = (uint8_t*)mapped;
 
     VirtioGpuResourceCreate2D create2d = {
         .header = { .type = VIRTIO_GPU_CMD_RESOURCE_CREATE_2D },
@@ -1382,13 +1579,6 @@ static void setup_cursor_resource(VirtioGpuDevice* dev) {
         .width = NEVA_DISPLAY_CURSOR_WIDTH,
         .height = NEVA_DISPLAY_CURSOR_HEIGHT,
     };
-    VirtioGpuCtrlHeader resp = {0};
-    if (send_ctrl_cmd(dev, &create2d, sizeof(create2d),
-                      &resp, sizeof(resp)) < 0
-        || resp.type != VIRTIO_GPU_RESP_OK_NODATA) {
-        return;
-    }
-
     struct {
         VirtioGpuResourceAttachBacking hdr;
         VirtioGpuMemEntry entry;
@@ -1403,9 +1593,15 @@ static void setup_cursor_resource(VirtioGpuDevice* dev) {
             .length = VGPU_CURSOR_BYTES,
         },
     };
-    memset(&resp, 0, sizeof(resp));
-    if (send_ctrl_cmd(dev, &attach, sizeof(attach), &resp, sizeof(resp)) < 0
-        || resp.type != VIRTIO_GPU_RESP_OK_NODATA) {
+    VirtioGpuCtrlHeader resp0 = {0};
+    VirtioGpuCtrlHeader resp1 = {0};
+    GpuCtrlBatchItem batch[2] = {
+        { &create2d, sizeof(create2d), &resp0, sizeof(resp0) },
+        { &attach, sizeof(attach), &resp1, sizeof(resp1) },
+    };
+    if (vgpu_send_ctrl_cmd_batch(dev, batch, 2U) < 0
+        || resp0.type != VIRTIO_GPU_RESP_OK_NODATA
+        || resp1.type != VIRTIO_GPU_RESP_OK_NODATA) {
         return;
     }
 
@@ -1469,7 +1665,7 @@ static int setup_device(VirtioGpuDevice* dev) {
         }
     }
 
-    if (setup_queue(dev, 0U, &dev->ctrl_dma,
+    if (setup_queue(dev, 0U, VGPU_CTRL_QUEUE_SIZE, &dev->ctrl_dma,
                     VGPU_CTRL_DESC_OFFSET,
                     VGPU_CTRL_AVAIL_OFFSET,
                     VGPU_CTRL_USED_OFFSET) < 0) {
@@ -1554,10 +1750,18 @@ static void fill_display_info(const VirtioGpuDevice* dev,
     };
 }
 
+#define VGPU_FBCON_MMAP_BYTES \
+    ((sizeof(Fbcon) + 4095U) & ~4095U)
+
 static void stop_fbcon(VirtioGpuDevice* dev) {
     if (__atomic_load_n(&dev->fbcon_active, __ATOMIC_ACQUIRE) != 0U) {
         __atomic_store_n(&dev->fbcon_active, 0U, __ATOMIC_RELEASE);
         if (dev->stop_event) (void)sys_event_signal(dev->stop_event, 1);
+    }
+    dev->fbcon_dirty_pending = 0U;
+    if (dev->fbcon) {
+        (void)sys_munmap(dev->fbcon, VGPU_FBCON_MMAP_BYTES);
+        dev->fbcon = NULL;
     }
 }
 
@@ -1600,7 +1804,7 @@ static NevaStatus serve_call(VirtioGpuDevice* dev,
         }
         uint32_t slot = (uint32_t)call->arg1;
         if (slot >= VGPU_SCANOUT_SLOTS) return NEVA_STATUS_INVALID_ARGUMENT;
-        if (!dev->fb[slot].allocated && alloc_scanout_slot(dev, slot) < 0) {
+        if (alloc_scanout_slot(dev, slot, 1) < 0) {
             return NEVA_STATUS_NO_MEMORY;
         }
         uint32_t dup = sys_handle_dup(
@@ -1694,8 +1898,11 @@ static NevaStatus serve_call(VirtioGpuDevice* dev,
     }
     if (call->method == DISPLAY_DRIVER_RPC_OPEN_CURSOR) {
         if (call->payload_length != 0U) return NEVA_STATUS_INVALID_ARGUMENT;
-        if (!dev->cursor_ready || !dev->cursor_vmo) {
+        if (!dev->cursor_ready) {
             return NEVA_STATUS_NOT_SUPPORTED;
+        }
+        if (ensure_cursor_vmo(dev) < 0) {
+            return NEVA_STATUS_NO_MEMORY;
         }
         uint32_t dup = sys_handle_dup(
             dev->cursor_vmo,
@@ -1739,6 +1946,9 @@ static NevaStatus serve_call(VirtioGpuDevice* dev,
         }
 
         if ((req->flags & NEVA_DISPLAY_CURSOR_FLAG_UPDATE_IMAGE) != 0U) {
+            if (!dev->cursor_cpu && ensure_cursor_vmo(dev) < 0) {
+                return NEVA_STATUS_NO_MEMORY;
+            }
             memcpy(dev->cursor_dma.cpu + VGPU_CURSOR_PIXELS_OFFSET,
                    dev->cursor_cpu, VGPU_CURSOR_BYTES);
             sync_dma_chunk(&dev->cursor_dma, VGPU_CURSOR_PIXELS_OFFSET,
@@ -1829,35 +2039,56 @@ static uint32_t bind_port_with_event(uint32_t receive_event) {
                                                   : NEVA_INVALID_HANDLE;
 }
 
-static void drain_console_and_flush(VirtioGpuDevice* dev) {
+static void drain_console_and_flush(VirtioGpuDevice* dev, int force_flush) {
     if (__atomic_load_n(&dev->fbcon_active, __ATOMIC_ACQUIRE) == 0U
-        || !dev->console_handle || !dev->fb[0].allocated) {
+        || !dev->console_handle || !dev->fbcon || !dev->fb[0].allocated) {
         return;
     }
-    char buf[512];
-    for (uint32_t pass = 0; pass < 128U; pass++) {
+    char buf[1024];
+    for (uint32_t pass = 0; pass < 64U; pass++) {
         int64_t n = (int64_t)sys_rpc5(
             dev->console_handle, CONSOLE_RPC_READ_OUTPUT,
             (uint64_t)(uintptr_t)buf, sizeof(buf), dev->log_offset);
         if (n <= 0) break;
         dev->log_offset += (uint64_t)n;
-        fbcon_write(&dev->fbcon, buf, (size_t)n);
-        if ((size_t)n < sizeof(buf)) break;
+        fbcon_write(dev->fbcon, buf, (size_t)n);
+        if ((size_t)n < 512U) break;
     }
+    if (dev->fbcon->dirty_min_row < dev->fbcon->dirty_max_row) {
+        dev->fbcon_dirty_pending = 1U;
+    }
+    if (!dev->fbcon_dirty_pending) return;
+
+    uint64_t now = virtio_gpu_now_ns(dev);
+    if (!force_flush && dev->fbcon_last_flush_ns != 0ULL
+        && now >= dev->fbcon_last_flush_ns
+        && (now - dev->fbcon_last_flush_ns) < 16000000ULL) {
+        return;
+    }
+
     uint32_t dirty_y = 0;
     uint32_t dirty_h = 0;
-    fbcon_render_dirty(&dev->fbcon, &dirty_y, &dirty_h);
+    fbcon_render_dirty(dev->fbcon, &dirty_y, &dirty_h);
+    dev->fbcon_dirty_pending = 0U;
     if (dirty_h > 0
         && __atomic_load_n(&dev->fbcon_active, __ATOMIC_ACQUIRE) != 0U) {
         (void)present_scanout_slot(
             dev, 0U, 0U, dirty_y, dev->width, dirty_h, 0);
+        dev->fbcon_last_flush_ns = virtio_gpu_now_ns(dev);
     }
 }
 
 static void fbcon_start(VirtioGpuDevice* dev) {
     dev->console_handle = startup_handle("console", 0);
     if (!dev->console_handle || !dev->fb[0].allocated) return;
-    fbcon_init(&dev->fbcon, (uint32_t*)dev->fb[0].cpu,
+    void* fbcon_mem = sys_mmap(NULL, VGPU_FBCON_MMAP_BYTES,
+                               VM_PROT_READ | VM_PROT_WRITE,
+                               VM_MAP_PRIVATE | VM_MAP_ANONYMOUS
+                                   | VM_MAP_DONTFORK,
+                               0, 0ULL);
+    if (!fbcon_mem || fbcon_mem == NEVA_MAP_FAILED) return;
+    dev->fbcon = (Fbcon*)fbcon_mem;
+    fbcon_init(dev->fbcon, (uint32_t*)dev->fb[0].cpu,
                dev->width, dev->height, dev->stride);
 
     int64_t log_ev = (int64_t)sys_rpc(
@@ -1870,6 +2101,8 @@ static void fbcon_start(VirtioGpuDevice* dev) {
         if (log_ev > 0 && log_ev <= UINT32_MAX) (void)sys_handle_close((uint32_t)log_ev);
         if (wake_ev > 0 && wake_ev <= UINT32_MAX) (void)sys_handle_close((uint32_t)wake_ev);
         if (stop_ev > 0 && stop_ev <= UINT32_MAX) (void)sys_handle_close((uint32_t)stop_ev);
+        (void)sys_munmap(dev->fbcon, VGPU_FBCON_MMAP_BYTES);
+        dev->fbcon = NULL;
         return;
     }
     dev->log_event = (uint32_t)log_ev;
@@ -1877,7 +2110,7 @@ static void fbcon_start(VirtioGpuDevice* dev) {
     dev->stop_event = (uint32_t)stop_ev;
     __atomic_store_n(&dev->fbcon_active, 1U, __ATOMIC_RELEASE);
 
-    drain_console_and_flush(dev);
+    drain_console_and_flush(dev, 1);
 
     NevaThreadCreateV1 watch_req = {
         .magic = NEVA_THREAD_CREATE_MAGIC,
@@ -1941,12 +2174,19 @@ void main(void) {
     if (g_gpu.virgl_3d) {
         neva_log_info("DRV_VIRTIO_GPU: virgl 3d enabled");
     }
-    drain_console_and_flush(&g_gpu);
+    drain_console_and_flush(&g_gpu, 1);
 
     while (1) {
-        drain_console_and_flush(&g_gpu);
+        drain_console_and_flush(&g_gpu, 0);
+        uint64_t deadline = NEVA_DEADLINE_INFINITE;
+        if (__atomic_load_n(&g_gpu.fbcon_active, __ATOMIC_ACQUIRE) != 0U
+            && g_gpu.fbcon_dirty_pending && g_gpu.system_handle) {
+            uint64_t now = virtio_gpu_now_ns(&g_gpu);
+            uint64_t target = g_gpu.fbcon_last_flush_ns + 16000000ULL;
+            deadline = target > now ? target : now;
+        }
         NevaServiceInvocation call = sys_service_recv_or_wake(
-            binding, NEVA_DEADLINE_INFINITE);
+            binding, deadline);
         if (call.status == NEVA_STATUS_WOULD_BLOCK
             || call.status == NEVA_STATUS_TIMED_OUT
             || call.status == NEVA_STATUS_CANCELLED) {

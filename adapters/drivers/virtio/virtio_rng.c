@@ -45,7 +45,7 @@
 #define VRNG_DESC_F_WRITE         2U
 #define VRNG_QUEUE_DESIRED        8U
 #define VRNG_DMA_BUF_OFFSET       5120U
-#define VRNG_DMA_BUF_MAX          64U
+#define VRNG_DMA_BUF_MAX          1024U
 
 typedef struct {
     uint64_t addr;
@@ -72,7 +72,7 @@ typedef struct {
     VrngUsedElem ring[VRNG_QUEUE_DESIRED];
 } VrngUsed;
 
-static SpinLock g_vrng_lock;
+_Alignas(64) static SpinLock g_vrng_lock;
 static int g_vrng_lock_init = 0;
 static uintptr_t g_vrng_mmio_phys = 0;
 static uintptr_t g_vrng_ring_phys = 0;
@@ -86,8 +86,16 @@ static uint32_t g_vrng_in_flight_len = 0;
 static uint64_t g_vrng_seq = 0;
 
 static void vrng_zero(volatile void* ptr, size_t len) {
+    uintptr_t addr = (uintptr_t)ptr;
+    size_t i = 0;
+    if ((addr & 7U) == 0U) {
+        volatile uint64_t* p64 = (volatile uint64_t*)ptr;
+        size_t words = len / sizeof(uint64_t);
+        for (size_t w = 0; w < words; w++) p64[w] = 0ULL;
+        i = words * sizeof(uint64_t);
+    }
     volatile uint8_t* p = (volatile uint8_t*)ptr;
-    for (size_t i = 0; i < len; i++) p[i] = 0;
+    for (; i < len; i++) p[i] = 0;
 }
 
 static inline uint32_t vrng_read32(uintptr_t phys, uint32_t offset) {
@@ -123,13 +131,16 @@ static int vrng_collect_locked(uint8_t* dst, uint32_t req_len, size_t* out_got) 
     g_vrng_used_idx++;
     uint32_t ack = vrng_read32(g_vrng_mmio_phys, VRNG_MMIO_INT_STATUS);
     if (ack) vrng_write32(g_vrng_mmio_phys, VRNG_MMIO_INT_ACK, ack);
-    if (u_len > g_vrng_in_flight_len) u_len = g_vrng_in_flight_len;
+    uint32_t wipe_len = g_vrng_in_flight_len;
+    if (u_len > wipe_len) u_len = wipe_len;
     if (u_len > req_len) u_len = req_len;
     if (kernel_platform()->dma_noncoherent && u_len > 0U) {
         arch_dma_invalidate_range((uintptr_t)dma_va, u_len);
     }
-    for (uint32_t j = 0; j < u_len; j++) dst[j] = dma_va[j];
-    vrng_zero(dma_va, VRNG_DMA_BUF_MAX);
+    if (u_len > 0U) {
+        __builtin_memcpy(dst, dma_va, u_len);
+    }
+    vrng_zero(dma_va, wipe_len > 0U ? wipe_len : VRNG_DMA_BUF_MAX);
     *out_got = u_len;
     return 1;
 }
@@ -196,8 +207,22 @@ static size_t vrng_read_safe(uint8_t* dst, uint32_t req_len) {
     spinlock_irq_restore(flags);
 
     // Slow path for asynchronous devices: poll with lock released and IRQs
-    // enabled, taking the lock only briefly to inspect/complete the ring.
+    // enabled, taking the lock only when used->idx advances or state changes.
+    volatile VrngUsed* used = (volatile VrngUsed*)(g_vrng_ring_va + 4096U);
+    int noncoherent = kernel_platform()->dma_noncoherent;
     for (int round = 0; round < 10000; round++) {
+        if (!__atomic_load_n(&g_vrng_in_flight, __ATOMIC_ACQUIRE)
+            || __atomic_load_n(&g_vrng_seq, __ATOMIC_ACQUIRE) != my_seq) {
+            return 0;
+        }
+        if (noncoherent) {
+            arch_dma_invalidate_range((uintptr_t)(g_vrng_ring_va + 4096U),
+                                      sizeof(VrngUsed));
+        }
+        arch_memory_barrier_system();
+        if (used->idx == __atomic_load_n(&g_vrng_used_idx, __ATOMIC_RELAXED)) {
+            continue;
+        }
         flags = spinlock_acquire_irqsave(&g_vrng_lock);
         if (!g_vrng_in_flight || g_vrng_seq != my_seq) {
             spinlock_release(&g_vrng_lock);

@@ -8,6 +8,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef NEVA_DMA_FLAG_COHERENT
+#define NEVA_DMA_FLAG_COHERENT (1U << 4)
+#endif
+
 #define INITD_CONTROL_READY 1U
 
 #define VIRTIO_MAGIC              0x74726976U
@@ -260,6 +264,7 @@ typedef struct {
     uint64_t device_address;
     uint32_t byte_length;
     uint32_t sync_generation;
+    uint8_t coherent;
 } VsndDmaChunk;
 
 typedef struct {
@@ -295,6 +300,8 @@ typedef struct {
 typedef struct {
     uint32_t device_handle;
     uint32_t system_handle;
+    uint64_t counter_freq;
+    uint64_t counter_epoch;
     uint32_t irq_handle;
     uint32_t irq_event;
     uint32_t irq_generation;
@@ -499,6 +506,7 @@ static int alloc_dma_chunk(VirtioSndDevice* dev, uint32_t byte_length,
         .device_address = info.device_address,
         .byte_length = byte_length,
         .sync_generation = info.sync_generation,
+        .coherent = (info.flags & NEVA_DMA_FLAG_COHERENT) != 0U ? 1U : 0U,
     };
     return 0;
 }
@@ -506,6 +514,10 @@ static int alloc_dma_chunk(VirtioSndDevice* dev, uint32_t byte_length,
 static void sync_dma_chunk(VsndDmaChunk* chunk, uint32_t offset, uint32_t len,
                            int to_cpu) {
     if (!chunk || !chunk->handle || len == 0U) return;
+    if (chunk->coherent) {
+        neva_memory_barrier();
+        return;
+    }
     NevaDmaSyncV1 sync = {
         .magic = NEVA_DMA_SYNC_MAGIC,
         .version = NEVA_DEVICE_ABI_VERSION,
@@ -522,6 +534,24 @@ static void sync_dma_chunk(VsndDmaChunk* chunk, uint32_t offset, uint32_t len,
             (uint64_t)(uintptr_t)&sync, sizeof(sync)) == NEVA_STATUS_OK) {
         chunk->sync_generation++;
     }
+}
+
+static uint64_t virtio_snd_now_ns(const VirtioSndDevice* dev) {
+    if (!dev || !dev->system_handle) return 0ULL;
+    if (dev->counter_freq != 0ULL) {
+        uint64_t ticks = 0ULL;
+#if defined(__aarch64__)
+        uint64_t raw = 0ULL;
+        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(raw));
+        ticks = raw >= dev->counter_epoch ? (raw - dev->counter_epoch) : 0ULL;
+#else
+        ticks = sys_rpc(dev->system_handle, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+#endif
+        return (ticks / dev->counter_freq) * 1000000000ULL
+            + ((ticks % dev->counter_freq) * 1000000000ULL)
+                  / dev->counter_freq;
+    }
+    return sys_rpc(dev->system_handle, SYSTEM_RPC_UPTIME, 0, 0) * 1000000ULL;
 }
 
 static int open_and_map_mmio(VirtioSndDevice* dev, uint32_t index,
@@ -587,9 +617,9 @@ static int setup_pci_mmio_views(VirtioSndDevice* dev, uint32_t mmio_count) {
     if (mmio_count < 2U) return fail_stage("pci-cfg-missing");
     NevaMmioInfoV1 cfg_info = {0};
     int64_t cfg_mapped = 0;
-    uint32_t ro_rights =
-        HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT;
-    if (open_and_map_mmio(dev, 1U, ro_rights, NEVA_MMIO_FLAG_READ, 4096U,
+    // MMIO_RPC_MAP requires HANDLE_RIGHT_WRITE on the handle; region flags
+    // (NEVA_MMIO_FLAG_READ | NEVA_MMIO_FLAG_DIRECT) keep PCI config read-only.
+    if (open_and_map_mmio(dev, 1U, rw_rights, NEVA_MMIO_FLAG_READ, 4096U,
                           &dev->pci_cfg_handle, &cfg_info, &cfg_mapped) < 0) {
         return fail_stage("pci-cfg-map");
     }
@@ -719,6 +749,12 @@ static int open_device_resources(VirtioSndDevice* dev) {
     dev->device_handle = startup_handle("device", NEVA_OBJECT_TYPE_DEVICE);
     dev->system_handle = startup_handle("system", 0);
     if (!dev->device_handle) return fail_stage("device-handle");
+    if (dev->system_handle) {
+        dev->counter_freq = sys_rpc(
+            dev->system_handle, SYSTEM_RPC_COUNTER_FREQUENCY, 0, 0);
+        dev->counter_epoch = sys_rpc(
+            dev->system_handle, SYSTEM_RPC_COUNTER_EPOCH, 0, 0);
+    }
 
     NevaDeviceInfoV1 device_info;
     if ((NevaStatus)(int64_t)sys_rpc(
@@ -962,9 +998,8 @@ static int send_ctrl_cmd(VirtioSndDevice* dev, const void* req,
         uint32_t wait_ev = dev->irq_thread_started ? dev->wake_event
                                                    : dev->irq_event;
         if (wait_ev && dev->system_handle) {
-            uint64_t now_ms = sys_rpc(dev->system_handle, SYSTEM_RPC_UPTIME,
-                                      0, 0);
-            (void)sys_event_wait(wait_ev, (now_ms + 4U) * 1000000ULL, 0);
+            uint64_t deadline = virtio_snd_now_ns(dev) + 4000000ULL;
+            (void)sys_event_wait(wait_ev, deadline, 0);
             ack_pending_irq(dev);
         } else {
             (void)sys_sleep(1);
@@ -1122,36 +1157,69 @@ static void apply_volume_scale(const VsndStream* s, uint8_t* buf,
     if (s->format == NEVA_AUDIO_FMT_S16_LE) {
         int16_t* samples = (int16_t*)(void*)buf;
         uint32_t n = bytes / 2U;
-        for (uint32_t i = 0U; i < n; i++) {
-            uint32_t c = i % ch;
-            uint32_t g = (c == 1U) ? gr : gl;
-            int32_t v = ((int32_t)samples[i] * (int32_t)g) >> 15;
-            if (v > 32767) v = 32767;
-            if (v < -32768) v = -32768;
-            samples[i] = (int16_t)v;
+        if (ch == 2U) {
+            uint32_t i = 0U;
+            for (; i + 1U < n; i += 2U) {
+                int32_t l = ((int32_t)samples[i] * (int32_t)gl) >> 15;
+                int32_t r = ((int32_t)samples[i + 1U] * (int32_t)gr) >> 15;
+                if (l > 32767) l = 32767;
+                else if (l < -32768) l = -32768;
+                if (r > 32767) r = 32767;
+                else if (r < -32768) r = -32768;
+                samples[i] = (int16_t)l;
+                samples[i + 1U] = (int16_t)r;
+            }
+            if (i < n) {
+                int32_t l = ((int32_t)samples[i] * (int32_t)gl) >> 15;
+                if (l > 32767) l = 32767;
+                else if (l < -32768) l = -32768;
+                samples[i] = (int16_t)l;
+            }
+        } else if (ch == 1U) {
+            for (uint32_t i = 0U; i < n; i++) {
+                int32_t v = ((int32_t)samples[i] * (int32_t)gl) >> 15;
+                if (v > 32767) v = 32767;
+                else if (v < -32768) v = -32768;
+                samples[i] = (int16_t)v;
+            }
+        } else {
+            uint32_t c = 0U;
+            for (uint32_t i = 0U; i < n; i++) {
+                uint32_t g = (c == 1U) ? gr : gl;
+                int32_t v = ((int32_t)samples[i] * (int32_t)g) >> 15;
+                if (v > 32767) v = 32767;
+                else if (v < -32768) v = -32768;
+                samples[i] = (int16_t)v;
+                c++;
+                if (c == ch) c = 0U;
+            }
         }
     } else if (s->format == NEVA_AUDIO_FMT_U8) {
         uint32_t n = bytes;
+        uint32_t c = 0U;
         for (uint32_t i = 0U; i < n; i++) {
-            uint32_t c = i % ch;
             uint32_t g = (c == 1U) ? gr : gl;
             int32_t centered = (int32_t)buf[i] - 128;
             int32_t scaled = (centered * (int32_t)g) >> 15;
             int32_t out = scaled + 128;
             if (out > 255) out = 255;
-            if (out < 0) out = 0;
+            else if (out < 0) out = 0;
             buf[i] = (uint8_t)out;
+            c++;
+            if (c == ch) c = 0U;
         }
     } else if (s->format == NEVA_AUDIO_FMT_S32_LE) {
         int32_t* samples = (int32_t*)(void*)buf;
         uint32_t n = bytes / 4U;
+        uint32_t c = 0U;
         for (uint32_t i = 0U; i < n; i++) {
-            uint32_t c = i % ch;
             uint32_t g = (c == 1U) ? gr : gl;
             int64_t v = ((int64_t)samples[i] * (int64_t)g) >> 15;
             if (v > INT32_MAX) v = INT32_MAX;
-            if (v < INT32_MIN) v = INT32_MIN;
+            else if (v < INT32_MIN) v = INT32_MIN;
             samples[i] = (int32_t)v;
+            c++;
+            if (c == ch) c = 0U;
         }
     }
 }
@@ -1180,23 +1248,94 @@ static void ring_copy_in(uint8_t* ring, uint64_t offset_bytes,
     }
 }
 
+static void init_stream_descriptors(VirtioSndDevice* dev, VsndStream* s) {
+    if (!dev || !s || !s->active || s->period_bytes == 0U) return;
+    if (s->direction == NEVA_AUDIO_DIR_PLAYBACK) {
+        VringDescriptor* desc =
+            (VringDescriptor*)(dev->tx_dma.cpu + VSND_IO_DESC_OFF);
+        uint32_t xfer_len = sizeof(VirtioSndPcmXfer) + s->period_bytes;
+        uint32_t st_delta = (xfer_len + 63U) & ~63U;
+        for (uint32_t slot = 0U; slot < VSND_IO_SLOTS; slot++) {
+            uint32_t slot_off = VSND_IO_DATA_OFF + slot * VSND_IO_SLOT_STRIDE;
+            uint32_t st_off = slot_off + st_delta;
+            VirtioSndPcmXfer* xfer =
+                (VirtioSndPcmXfer*)(dev->tx_dma.cpu + slot_off);
+            xfer->stream_id = s->stream_id;
+            uint16_t d0 = (uint16_t)(slot * 2U);
+            uint16_t d1 = (uint16_t)(d0 + 1U);
+            desc[d0] = (VringDescriptor){
+                .address = dev->tx_dma.device_address + slot_off,
+                .length = xfer_len,
+                .flags = VRING_DESC_F_NEXT,
+                .next = d1,
+            };
+            desc[d1] = (VringDescriptor){
+                .address = dev->tx_dma.device_address + st_off,
+                .length = sizeof(VirtioSndPcmStatus),
+                .flags = VRING_DESC_F_WRITE,
+                .next = 0U,
+            };
+        }
+        sync_dma_chunk(&dev->tx_dma, VSND_IO_DESC_OFF,
+                       VSND_IO_SLOTS * 2U * sizeof(VringDescriptor), 0);
+    } else {
+        VringDescriptor* desc =
+            (VringDescriptor*)(dev->rx_dma.cpu + VSND_IO_DESC_OFF);
+        uint32_t pcm_len = s->period_bytes;
+        uint32_t st_delta = 64U + ((pcm_len + 63U) & ~63U);
+        for (uint32_t slot = 0U; slot < VSND_IO_SLOTS; slot++) {
+            uint32_t slot_off = VSND_IO_DATA_OFF + slot * VSND_IO_SLOT_STRIDE;
+            uint32_t pcm_off = slot_off + 64U;
+            uint32_t st_off = slot_off + st_delta;
+            VirtioSndPcmXfer* xfer =
+                (VirtioSndPcmXfer*)(dev->rx_dma.cpu + slot_off);
+            xfer->stream_id = s->stream_id;
+            sync_dma_chunk(&dev->rx_dma, slot_off, 64U, 0);
+            uint16_t d0 = (uint16_t)(slot * 3U);
+            uint16_t d1 = (uint16_t)(d0 + 1U);
+            uint16_t d2 = (uint16_t)(d0 + 2U);
+            desc[d0] = (VringDescriptor){
+                .address = dev->rx_dma.device_address + slot_off,
+                .length = sizeof(VirtioSndPcmXfer),
+                .flags = VRING_DESC_F_NEXT,
+                .next = d1,
+            };
+            desc[d1] = (VringDescriptor){
+                .address = dev->rx_dma.device_address + pcm_off,
+                .length = pcm_len,
+                .flags = VRING_DESC_F_WRITE | VRING_DESC_F_NEXT,
+                .next = d2,
+            };
+            desc[d2] = (VringDescriptor){
+                .address = dev->rx_dma.device_address + st_off,
+                .length = sizeof(VirtioSndPcmStatus),
+                .flags = VRING_DESC_F_WRITE,
+                .next = 0U,
+            };
+        }
+        sync_dma_chunk(&dev->rx_dma, VSND_IO_DESC_OFF,
+                       VSND_IO_SLOTS * 3U * sizeof(VringDescriptor), 0);
+    }
+}
+
 static void reap_tx_used(VirtioSndDevice* dev) {
     VsndStream* tx = &dev->tx;
-    if (!tx->active) return;
+    if (!tx->active || tx->inflight == 0U) return;
 
     sync_dma_chunk(&dev->tx_dma, VSND_IO_USED_OFF, sizeof(VringIoUsed), 1);
     VringIoUsed* used = (VringIoUsed*)(dev->tx_dma.cpu + VSND_IO_USED_OFF);
     neva_memory_barrier();
 
     int any = 0;
+    uint32_t xfer_len = sizeof(VirtioSndPcmXfer) + tx->period_bytes;
+    uint32_t st_delta = (xfer_len + 63U) & ~63U;
     while (tx->used_idx != used->index) {
         VringUsedElement elem = used->ring[tx->used_idx % VSND_IO_QUEUE_SIZE];
         tx->used_idx++;
         uint32_t slot = elem.id / 2U;
         if (slot < VSND_IO_SLOTS && tx->slot_busy[slot]) {
             uint32_t slot_off = VSND_IO_DATA_OFF + slot * VSND_IO_SLOT_STRIDE;
-            uint32_t xfer_len = sizeof(VirtioSndPcmXfer) + tx->slot_bytes[slot];
-            uint32_t st_off = slot_off + ((xfer_len + 63U) & ~63U);
+            uint32_t st_off = slot_off + st_delta;
             sync_dma_chunk(&dev->tx_dma, st_off, sizeof(VirtioSndPcmStatus), 1);
             const VirtioSndPcmStatus* st =
                 (const VirtioSndPcmStatus*)(dev->tx_dma.cpu + st_off);
@@ -1222,7 +1361,7 @@ static void reap_tx_used(VirtioSndDevice* dev) {
 
 static void reap_rx_used(VirtioSndDevice* dev) {
     VsndStream* rx = &dev->rx;
-    if (!rx->active) return;
+    if (!rx->active || rx->inflight == 0U) return;
 
     sync_dma_chunk(&dev->rx_dma, VSND_IO_USED_OFF, sizeof(VringIoUsed), 1);
     VringIoUsed* used = (VringIoUsed*)(dev->rx_dma.cpu + VSND_IO_USED_OFF);
@@ -1238,8 +1377,8 @@ static void reap_rx_used(VirtioSndDevice* dev) {
             uint32_t pcm_off = slot_off + 64U;
             uint32_t pcm_len = rx->slot_bytes[slot];
             uint32_t st_off = pcm_off + ((pcm_len + 63U) & ~63U);
-            sync_dma_chunk(&dev->rx_dma, pcm_off, pcm_len, 1);
-            sync_dma_chunk(&dev->rx_dma, st_off, sizeof(VirtioSndPcmStatus), 1);
+            sync_dma_chunk(&dev->rx_dma, pcm_off,
+                           (st_off - pcm_off) + sizeof(VirtioSndPcmStatus), 1);
             const VirtioSndPcmStatus* st =
                 (const VirtioSndPcmStatus*)(dev->rx_dma.cpu + st_off);
             if (rx->hdr && rx->pcm && st->status == VIRTIO_SND_S_OK) {
@@ -1285,12 +1424,14 @@ static void pump_tx(VirtioSndDevice* dev, int allow_partial) {
     if (max_inflight < 2U) max_inflight = 2U;
     if (max_inflight > VSND_IO_SLOTS) max_inflight = VSND_IO_SLOTS;
 
-    VringDescriptor* desc =
-        (VringDescriptor*)(dev->tx_dma.cpu + VSND_IO_DESC_OFF);
     VringIoAvail* avail =
         (VringIoAvail*)(dev->tx_dma.cpu + VSND_IO_AVAIL_OFF);
 
     int pushed = 0;
+    uint32_t send_bytes = tx->period_bytes;
+    uint32_t xfer_len = sizeof(VirtioSndPcmXfer) + send_bytes;
+    uint32_t st_delta = (xfer_len + 63U) & ~63U;
+
     while (tx->inflight < max_inflight) {
         uint64_t prod = __atomic_load_n(&tx->hdr->producer_bytes,
                                         __ATOMIC_ACQUIRE);
@@ -1312,7 +1453,6 @@ static void pump_tx(VirtioSndDevice* dev, int allow_partial) {
         if (slot >= VSND_IO_SLOTS) break;
 
         uint32_t slot_off = VSND_IO_DATA_OFF + slot * VSND_IO_SLOT_STRIDE;
-        uint32_t send_bytes = tx->period_bytes;
         VirtioSndPcmXfer* xfer =
             (VirtioSndPcmXfer*)(dev->tx_dma.cpu + slot_off);
         xfer->stream_id = tx->stream_id;
@@ -1324,32 +1464,14 @@ static void pump_tx(VirtioSndDevice* dev, int allow_partial) {
         }
         apply_volume_scale(tx, dst, take);
 
-        uint32_t xfer_len = sizeof(VirtioSndPcmXfer) + send_bytes;
-        uint32_t st_off = slot_off + ((xfer_len + 63U) & ~63U);
+        uint32_t st_off = slot_off + st_delta;
         memset(dev->tx_dma.cpu + st_off, 0, sizeof(VirtioSndPcmStatus));
+        // Coalesced sync covering [xfer + pcm + zeroed status].
+        sync_dma_chunk(&dev->tx_dma, slot_off, st_delta + 64U, 0);
 
         uint16_t d0 = (uint16_t)(slot * 2U);
-        uint16_t d1 = (uint16_t)(d0 + 1U);
-        desc[d0] = (VringDescriptor){
-            .address = dev->tx_dma.device_address + slot_off,
-            .length = xfer_len,
-            .flags = VRING_DESC_F_NEXT,
-            .next = d1,
-        };
-        desc[d1] = (VringDescriptor){
-            .address = dev->tx_dma.device_address + st_off,
-            .length = sizeof(VirtioSndPcmStatus),
-            .flags = VRING_DESC_F_WRITE,
-            .next = 0U,
-        };
-        sync_dma_chunk(&dev->tx_dma, slot_off, xfer_len, 0);
-        sync_dma_chunk(&dev->tx_dma, st_off, 64U, 0);
-        sync_dma_chunk(&dev->tx_dma,
-                       VSND_IO_DESC_OFF + (uint32_t)d0 * sizeof(VringDescriptor),
-                       2U * sizeof(VringDescriptor), 0);
         avail->ring[tx->avail_idx % VSND_IO_QUEUE_SIZE] = d0;
         tx->avail_idx++;
-        avail->index = tx->avail_idx;
 
         tx->slot_busy[slot] = 1U;
         tx->slot_bytes[slot] = take;
@@ -1360,6 +1482,8 @@ static void pump_tx(VirtioSndDevice* dev, int allow_partial) {
     }
 
     if (pushed) {
+        neva_memory_barrier();
+        avail->index = tx->avail_idx;
         sync_dma_chunk(&dev->tx_dma, VSND_IO_AVAIL_OFF, sizeof(VringIoAvail), 0);
         neva_memory_barrier();
         transport_notify_queue(dev, VIRTIO_SND_VQ_TX);
@@ -1382,13 +1506,13 @@ static void pump_rx(VirtioSndDevice* dev) {
 
     reap_rx_used(dev);
 
-    VringDescriptor* desc =
-        (VringDescriptor*)(dev->rx_dma.cpu + VSND_IO_DESC_OFF);
     VringIoAvail* avail =
         (VringIoAvail*)(dev->rx_dma.cpu + VSND_IO_AVAIL_OFF);
 
     int pushed = 0;
     uint32_t target_inflight = 4U;
+    uint32_t pcm_len = rx->period_bytes;
+    uint32_t st_delta = 64U + ((pcm_len + 63U) & ~63U);
     while (rx->inflight < target_inflight) {
         uint32_t slot = VSND_IO_SLOTS;
         for (uint32_t i = 0U; i < VSND_IO_SLOTS; i++) {
@@ -1400,44 +1524,13 @@ static void pump_rx(VirtioSndDevice* dev) {
         if (slot >= VSND_IO_SLOTS) break;
 
         uint32_t slot_off = VSND_IO_DATA_OFF + slot * VSND_IO_SLOT_STRIDE;
-        VirtioSndPcmXfer* xfer =
-            (VirtioSndPcmXfer*)(dev->rx_dma.cpu + slot_off);
-        xfer->stream_id = rx->stream_id;
-
-        uint32_t pcm_off = slot_off + 64U;
-        uint32_t pcm_len = rx->period_bytes;
-        uint32_t st_off = pcm_off + ((pcm_len + 63U) & ~63U);
+        uint32_t st_off = slot_off + st_delta;
         memset(dev->rx_dma.cpu + st_off, 0, sizeof(VirtioSndPcmStatus));
+        sync_dma_chunk(&dev->rx_dma, st_off, 64U, 0);
 
         uint16_t d0 = (uint16_t)(slot * 3U);
-        uint16_t d1 = (uint16_t)(d0 + 1U);
-        uint16_t d2 = (uint16_t)(d0 + 2U);
-        desc[d0] = (VringDescriptor){
-            .address = dev->rx_dma.device_address + slot_off,
-            .length = sizeof(VirtioSndPcmXfer),
-            .flags = VRING_DESC_F_NEXT,
-            .next = d1,
-        };
-        desc[d1] = (VringDescriptor){
-            .address = dev->rx_dma.device_address + pcm_off,
-            .length = pcm_len,
-            .flags = VRING_DESC_F_WRITE | VRING_DESC_F_NEXT,
-            .next = d2,
-        };
-        desc[d2] = (VringDescriptor){
-            .address = dev->rx_dma.device_address + st_off,
-            .length = sizeof(VirtioSndPcmStatus),
-            .flags = VRING_DESC_F_WRITE,
-            .next = 0U,
-        };
-        sync_dma_chunk(&dev->rx_dma, slot_off, 64U, 0);
-        sync_dma_chunk(&dev->rx_dma, st_off, 64U, 0);
-        sync_dma_chunk(&dev->rx_dma,
-                       VSND_IO_DESC_OFF + (uint32_t)d0 * sizeof(VringDescriptor),
-                       3U * sizeof(VringDescriptor), 0);
         avail->ring[rx->avail_idx % VSND_IO_QUEUE_SIZE] = d0;
         rx->avail_idx++;
-        avail->index = rx->avail_idx;
 
         rx->slot_busy[slot] = 1U;
         rx->slot_bytes[slot] = pcm_len;
@@ -1445,6 +1538,8 @@ static void pump_rx(VirtioSndDevice* dev) {
         pushed = 1;
     }
     if (pushed) {
+        neva_memory_barrier();
+        avail->index = rx->avail_idx;
         sync_dma_chunk(&dev->rx_dma, VSND_IO_AVAIL_OFF, sizeof(VringIoAvail), 0);
         neva_memory_barrier();
         transport_notify_queue(dev, VIRTIO_SND_VQ_RX);
@@ -1458,6 +1553,18 @@ static void drain_device_activity(VirtioSndDevice* dev) {
     pump_rx(dev);
 }
 
+static void wait_io_irq_step(VirtioSndDevice* dev, uint64_t step_ns) {
+    uint32_t wait_ev = dev->irq_thread_started ? dev->wake_event
+                                               : dev->irq_event;
+    if (wait_ev && dev->system_handle) {
+        uint64_t deadline = virtio_snd_now_ns(dev) + step_ns;
+        (void)sys_event_wait(wait_ev, deadline, 0);
+        ack_pending_irq(dev);
+    } else {
+        (void)sys_sleep(1);
+    }
+}
+
 static void stop_and_release_stream(VirtioSndDevice* dev, VsndStream* s) {
     if (!s->active) return;
     if (s->state == VSND_STREAM_RUNNING) {
@@ -1465,18 +1572,20 @@ static void stop_and_release_stream(VirtioSndDevice* dev, VsndStream* s) {
         s->state = VSND_STREAM_PREPARED;
     }
     for (uint32_t i = 0U; i < 40U && s->inflight > 0U; i++) {
+        ack_pending_irq(dev);
         if (s->direction == NEVA_AUDIO_DIR_PLAYBACK) reap_tx_used(dev);
         else reap_rx_used(dev);
-        if (s->inflight > 0U) (void)sys_sleep(1);
+        if (s->inflight > 0U) wait_io_irq_step(dev, 2000000ULL);
     }
     if (s->state == VSND_STREAM_PREPARED) {
         (void)send_pcm_simple(dev, VIRTIO_SND_R_PCM_RELEASE, s->stream_id);
         s->state = VSND_STREAM_IDLE;
     }
     for (uint32_t i = 0U; i < 20U && s->inflight > 0U; i++) {
+        ack_pending_irq(dev);
         if (s->direction == NEVA_AUDIO_DIR_PLAYBACK) reap_tx_used(dev);
         else reap_rx_used(dev);
-        if (s->inflight > 0U) (void)sys_sleep(1);
+        if (s->inflight > 0U) wait_io_irq_step(dev, 2000000ULL);
     }
     if (s->hdr) {
         __atomic_store_n(&s->hdr->producer_bytes, 0ULL, __ATOMIC_RELEASE);
@@ -1558,6 +1667,7 @@ static int configure_stream(VirtioSndDevice* dev, VsndStream* s,
     s->rate_hz = actual_rate;
     s->period_bytes = period_bytes;
     s->buffer_bytes = buffer_bytes;
+    init_stream_descriptors(dev, s);
     sync_ring_header(s);
     return 0;
 }
@@ -1571,6 +1681,7 @@ static int drain_tx_stream(VirtioSndDevice* dev) {
     uint64_t target_prod = __atomic_load_n(&tx->hdr->producer_bytes,
                                            __ATOMIC_ACQUIRE);
     for (uint32_t step = 0U; step < 250U; step++) {
+        ack_pending_irq(dev);
         pump_tx(dev, 1);
         reap_tx_used(dev);
         uint64_t cons = __atomic_load_n(&tx->hdr->consumer_bytes,
@@ -1578,7 +1689,7 @@ static int drain_tx_stream(VirtioSndDevice* dev) {
         if (cons >= target_prod && tx->inflight == 0U) {
             break;
         }
-        (void)sys_sleep(2);
+        wait_io_irq_step(dev, 4000000ULL);
     }
     return 0;
 }
@@ -1724,7 +1835,8 @@ static int setup_device(VirtioSndDevice* dev) {
         ev_avail->ring[i] = i;
     }
     ev_avail->index = VSND_EVENT_QUEUE_SIZE;
-    sync_dma_chunk(&dev->event_dma, 0U, VSND_EVENT_DMA_BYTES, 0);
+    sync_dma_chunk(&dev->event_dma, VSND_EVENT_DESC_OFF,
+                   VSND_EVENT_AVAIL_OFF + sizeof(VringCtrlAvail), 0);
 
     status |= VIRTIO_STATUS_DRIVER_OK;
     transport_set_status(dev, status);
@@ -2021,18 +2133,22 @@ void main(void) {
     if (!binding || !notify_ready()) sys_exit(1);
     neva_log_ok("DRV_VIRTIO_SND: ready");
 
+    int need_drain = 1;
     while (1) {
-        drain_device_activity(&g_snd);
+        if (need_drain || !g_snd.irq_thread_started
+            || __atomic_load_n(&g_snd.irq_pending, __ATOMIC_ACQUIRE) != 0U) {
+            drain_device_activity(&g_snd);
+            need_drain = 0;
+        }
         uint64_t deadline = NEVA_DEADLINE_INFINITE;
         if (!g_snd.irq_thread_started) {
-            uint64_t now = g_snd.system_handle
-                ? sys_rpc(g_snd.system_handle, SYSTEM_RPC_UPTIME, 0, 0) : 0ULL;
-            deadline = (now + 8U) * 1000000ULL;
+            deadline = virtio_snd_now_ns(&g_snd) + 8000000ULL;
         }
         NevaServiceInvocation call = sys_service_recv_or_wake(binding, deadline);
         if (call.status == NEVA_STATUS_WOULD_BLOCK
             || call.status == NEVA_STATUS_TIMED_OUT
             || call.status == NEVA_STATUS_CANCELLED) {
+            need_drain = 1;
             continue;
         }
         if (call.status != NEVA_STATUS_OK) sys_exit(1);

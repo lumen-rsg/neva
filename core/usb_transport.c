@@ -61,11 +61,29 @@ NevaStatus usb_transport_open(UsbTransport* t, uint64_t owner, uint64_t* generat
     return NEVA_STATUS_OK;
 }
 
+static int bytes_all_zero(const uint8_t* data, size_t offset, size_t total) {
+    size_t i = offset;
+    while (i < total && (i & 7U) != 0U) {
+        if (data[i++] != 0U) return 0;
+    }
+    uint64_t acc = 0ULL;
+    for (; i + sizeof(uint64_t) <= total; i += sizeof(uint64_t)) {
+        uint64_t word = 0ULL;
+        __builtin_memcpy(&word, data + i, sizeof(word));
+        acc |= word;
+    }
+    if (acc != 0ULL) return 0;
+    while (i < total) {
+        if (data[i++] != 0U) return 0;
+    }
+    return 1;
+}
+
 static int request_valid(const UsbTransportRequest* r) {
     if (r->reserved || r->length > USB_TRANSPORT_DATA_MAX) return 0;
     if (r->operation == USB_TRANSPORT_INTERRUPT_CONFIGURE || r->operation == USB_TRANSPORT_INTERRUPT_POLL) {
         if (r->root_port || r->request_type || r->request) return 0;
-        for (size_t i = 0; i < sizeof(r->data); i++) if (r->data[i]) return 0;
+        if (!bytes_all_zero(r->data, 0U, sizeof(r->data))) return 0;
         if (r->operation == USB_TRANSPORT_INTERRUPT_CONFIGURE)
             return r->index >= 0x81 && r->index <= 0x8f && r->packet_size >= 1
                 && r->packet_size <= 64 && r->value >= 1 && r->value <= 255 && !r->length;
@@ -73,7 +91,7 @@ static int request_valid(const UsbTransportRequest* r) {
     }
     if (r->operation != USB_TRANSPORT_CONTROL) {
         if (r->request_type || r->request || r->value || r->index || r->length) return 0;
-        for (size_t i = 0; i < sizeof(r->data); i++) if (r->data[i]) return 0;
+        if (!bytes_all_zero(r->data, 0U, sizeof(r->data))) return 0;
         if (r->operation == USB_TRANSPORT_NOOP) return !r->root_port && !r->packet_size;
         if (r->operation == USB_TRANSPORT_ATTACH) return r->root_port == 1 && !r->packet_size;
         if (r->operation == USB_TRANSPORT_EP0_PACKET)
@@ -85,8 +103,7 @@ static int request_valid(const UsbTransportRequest* r) {
     // xHCI owns the address via Address Device, not a client SET_ADDRESS packet.
     if (r->request_type == 0 && r->request == 5) return 0;
     size_t unused = (r->request_type & 0x80) ? 0 : r->length;
-    for (size_t i = unused; i < sizeof(r->data); i++) if (r->data[i]) return 0;
-    return 1;
+    return bytes_all_zero(r->data, unused, sizeof(r->data));
 }
 
 NevaStatus usb_transport_execute(UsbTransport* t, uint64_t owner, uint64_t generation,
@@ -132,9 +149,11 @@ NevaStatus usb_transport_execute(UsbTransport* t, uint64_t owner, uint64_t gener
     // Publish only after completion and cancellation validation; never publish
     // unused DMA bytes or caller OUT data as device input.
     *result = (UsbTransportResult){.actual_length = output.actual_length, .speed = output.speed};
-    if ((snapshot.operation == USB_TRANSPORT_CONTROL && (snapshot.request_type & 0x80))
-        || snapshot.operation == USB_TRANSPORT_INTERRUPT_POLL)
-        for (size_t i = 0; i < output.actual_length; i++) result->data[i] = output.data[i];
+    if (((snapshot.operation == USB_TRANSPORT_CONTROL && (snapshot.request_type & 0x80))
+         || snapshot.operation == USB_TRANSPORT_INTERRUPT_POLL)
+        && output.actual_length > 0U) {
+        __builtin_memcpy(result->data, output.data, output.actual_length);
+    }
     unlock(t, flags);
     return NEVA_STATUS_OK;
 }

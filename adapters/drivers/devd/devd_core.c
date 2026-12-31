@@ -6,6 +6,13 @@
 #include <string.h>
 #endif
 
+#ifndef NEVA_HW_ID_VIRTIO_NET_PCI
+#define NEVA_HW_ID_VIRTIO_NET_PCI NEVA_HARDWARE_ID(NEVA_BUS_PCI, 0x1041U)
+#endif
+#ifndef NEVA_HW_ID_VIRTIO_INPUT_PCI
+#define NEVA_HW_ID_VIRTIO_INPUT_PCI NEVA_HARDWARE_ID(NEVA_BUS_PCI, 0x1052U)
+#endif
+
 #define NET_METHODS_MASK \
     ((1U << (NET_DRIVER_RPC_QUERY - 1U)) \
      | (1U << (NET_DRIVER_RPC_OPEN_RING - 1U)) \
@@ -34,6 +41,20 @@ static const NevaDriverMatchRule g_hw_rules[] = {
         .interface_id = NEVA_NET_DRIVER_INTERFACE_ID,
         .capabilities = NEVA_NET_CAPS_MASK,
         .method_rights = NET_METHODS_MASK,
+        .queue_limit = NEVA_SERVICE_QUEUE_MAX,
+        .inflight_limit = NEVA_SERVICE_INFLIGHT_MAX,
+        .driver_artifact = "drv-virtio-net",
+        .name_prefix = "net",
+    },
+    {
+        .vendor_id = NEVA_MATCH_ANY_VENDOR,
+        .hardware_id = NEVA_HW_ID_VIRTIO_NET_PCI,
+        .device_class = NEVA_DEVICE_NETWORK,
+        .interface_id = NEVA_NET_DRIVER_INTERFACE_ID,
+        .capabilities = NEVA_NET_CAPS_MASK,
+        .method_rights = NET_METHODS_MASK,
+        .queue_limit = NEVA_SERVICE_QUEUE_MAX,
+        .inflight_limit = NEVA_SERVICE_INFLIGHT_MAX,
         .driver_artifact = "drv-virtio-net",
         .name_prefix = "net",
     },
@@ -45,6 +66,8 @@ static const NevaDriverMatchRule g_hw_rules[] = {
         .capabilities = NEVA_BLOCK_CAP_READ | NEVA_BLOCK_CAP_WRITE
             | NEVA_BLOCK_CAP_FLUSH | NEVA_BLOCK_CAP_QUEUE_RING,
         .method_rights = BLOCK_METHODS_MASK,
+        .queue_limit = NEVA_SERVICE_QUEUE_MAX,
+        .inflight_limit = NEVA_SERVICE_INFLIGHT_MAX,
         .driver_artifact = "drv-virtio-blk",
         .name_prefix = "blk",
     },
@@ -55,6 +78,8 @@ static const NevaDriverMatchRule g_hw_rules[] = {
         .interface_id = NEVA_DISPLAY_DRIVER_INTERFACE_ID,
         .capabilities = NEVA_DISPLAY_CAPS_MASK,
         .method_rights = DISPLAY_METHODS_MASK,
+        .queue_limit = NEVA_SERVICE_QUEUE_MAX,
+        .inflight_limit = NEVA_SERVICE_INFLIGHT_MAX,
         .driver_artifact = "drv-virtio-gpu",
         .name_prefix = "disp",
     },
@@ -65,6 +90,8 @@ static const NevaDriverMatchRule g_hw_rules[] = {
         .interface_id = NEVA_DISPLAY_DRIVER_INTERFACE_ID,
         .capabilities = NEVA_DISPLAY_CAPS_MASK,
         .method_rights = DISPLAY_METHODS_MASK,
+        .queue_limit = NEVA_SERVICE_QUEUE_MAX,
+        .inflight_limit = NEVA_SERVICE_INFLIGHT_MAX,
         .driver_artifact = "drv-virtio-gpu",
         .name_prefix = "disp",
     },
@@ -75,6 +102,20 @@ static const NevaDriverMatchRule g_hw_rules[] = {
         .interface_id = NEVA_INPUT_DRIVER_INTERFACE_ID,
         .capabilities = NEVA_INPUT_CAPS_MASK,
         .method_rights = INPUT_METHODS_MASK,
+        .queue_limit = NEVA_SERVICE_QUEUE_MAX,
+        .inflight_limit = 16U,
+        .driver_artifact = "drv-virtio-input",
+        .name_prefix = "input",
+    },
+    {
+        .vendor_id = NEVA_MATCH_ANY_VENDOR,
+        .hardware_id = NEVA_HW_ID_VIRTIO_INPUT_PCI,
+        .device_class = NEVA_DEVICE_INPUT,
+        .interface_id = NEVA_INPUT_DRIVER_INTERFACE_ID,
+        .capabilities = NEVA_INPUT_CAPS_MASK,
+        .method_rights = INPUT_METHODS_MASK,
+        .queue_limit = NEVA_SERVICE_QUEUE_MAX,
+        .inflight_limit = 16U,
         .driver_artifact = "drv-virtio-input",
         .name_prefix = "input",
     },
@@ -85,6 +126,8 @@ static const NevaDriverMatchRule g_hw_rules[] = {
         .interface_id = NEVA_AUDIO_DRIVER_INTERFACE_ID,
         .capabilities = NEVA_AUDIO_CAPS_MASK,
         .method_rights = NEVA_AUDIO_METHODS_MASK,
+        .queue_limit = NEVA_SERVICE_QUEUE_MAX,
+        .inflight_limit = 16U,
         .driver_artifact = "drv-virtio-snd",
         .name_prefix = "audio",
     },
@@ -95,6 +138,8 @@ static const NevaDriverMatchRule g_hw_rules[] = {
         .interface_id = NEVA_AUDIO_DRIVER_INTERFACE_ID,
         .capabilities = NEVA_AUDIO_CAPS_MASK,
         .method_rights = NEVA_AUDIO_METHODS_MASK,
+        .queue_limit = NEVA_SERVICE_QUEUE_MAX,
+        .inflight_limit = 16U,
         .driver_artifact = "drv-virtio-snd",
         .name_prefix = "audio",
     },
@@ -106,6 +151,8 @@ static const NevaDriverMatchRule g_hw_rules[] = {
         .capabilities = NEVA_BLOCK_CAP_READ | NEVA_BLOCK_CAP_WRITE
             | NEVA_BLOCK_CAP_QUEUE_RING,
         .method_rights = BLOCK_METHODS_MASK,
+        .queue_limit = NEVA_SERVICE_QUEUE_MAX,
+        .inflight_limit = NEVA_SERVICE_INFLIGHT_MAX,
         .driver_artifact = "drv-dw-sd",
         .name_prefix = "blk",
     },
@@ -116,6 +163,8 @@ static const NevaDriverMatchRule g_hw_rules[] = {
         .interface_id = NEVA_INPUT_DRIVER_INTERFACE_ID,
         .capabilities = NEVA_INPUT_CAPS_MASK,
         .method_rights = INPUT_METHODS_MASK,
+        .queue_limit = NEVA_SERVICE_QUEUE_MAX,
+        .inflight_limit = 16U,
         .driver_artifact = "drv-rk3588-usb",
         .name_prefix = "usb",
     },
@@ -129,6 +178,8 @@ static const NevaDriverMatchRule g_ram_disk_rule = {
     .capabilities = NEVA_BLOCK_CAP_READ | NEVA_BLOCK_CAP_WRITE
         | NEVA_BLOCK_CAP_FLUSH | NEVA_BLOCK_CAP_QUEUE_RING,
     .method_rights = BLOCK_METHODS_MASK,
+    .queue_limit = NEVA_SERVICE_QUEUE_MAX,
+    .inflight_limit = NEVA_SERVICE_INFLIGHT_MAX,
     .driver_artifact = "drv-ram-blk",
     .name_prefix = "blk",
 };

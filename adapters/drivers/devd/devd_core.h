@@ -70,6 +70,8 @@ typedef struct {
     uint64_t interface_id;
     uint64_t capabilities;
     uint32_t method_rights;
+    uint16_t queue_limit;
+    uint16_t inflight_limit;
     const char* driver_artifact;
     const char* name_prefix;
 } NevaDriverMatchRule;
