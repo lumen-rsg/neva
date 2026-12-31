@@ -4,6 +4,7 @@
 #include "device_resource.h"
 #include "device_abi.h"
 #include "event.h"
+#include "iommu.h"
 #include "pmm.h"
 #include "spinlock.h"
 #include "vm.h"
@@ -14,6 +15,8 @@
 #define DEVICE_MAPPING_MAX NEVA_THREAD_DEVICE_MAPPING_MAX
 #define DEVICE_CATALOG_LIMIT NEVA_DEVICE_CATALOG_MAX
 #define DEVICE_DMA_BUFFER_LIMIT 64U
+#define DEVICE_DMA_IOMMU_IOVA_BASE 0x10000000ULL
+#define DEVICE_DMA_IOMMU_IOVA_LIMIT (1ULL << 48)
 #define DEVICE_OWNER_DOMAIN_MAX 16U
 #define DEVICE_MMIO_MAPPER_MAX 16U
 #define DEVICE_NAME_MAX 32U
@@ -65,6 +68,9 @@ struct NevaDeviceObject {
     uint8_t mmio_map_overflow;
     uint8_t aperture_vmo_created;
     uint8_t pending_mapping_retire;
+    uint8_t quarantined;
+    uint8_t has_iommu_stream;
+    uint32_t iommu_stream_id;
 };
 
 struct NevaIrqObject {
@@ -83,6 +89,7 @@ struct NevaIrqObject {
     uint8_t registered;
     uint8_t bound;
     uint8_t masked;
+    uint8_t quarantined;
 };
 
 struct NevaIrqHandleObject {
@@ -110,12 +117,17 @@ struct NevaDmaDomainObject {
     SpinLock lock;
     NevaDeviceObject* device;
     NevaObject* owner_domain;
+    IIommu* iommu;
     uint64_t domain_id;
     uint64_t maximum_bytes;
     uint64_t charged_bytes;
+    uint64_t next_iova;
+    uint32_t iommu_domain_id;
+    uint32_t dma_mode;
     uint32_t maximum_buffers;
     uint32_t buffer_count;
     uint32_t reset_generation;
+    uint8_t iommu_attached;
 };
 
 typedef struct {
@@ -124,12 +136,14 @@ typedef struct {
     NevaDmaDomainObject* domain;
     NevaObject* owner_domain;
     uintptr_t physical_base;
+    uint64_t device_address;
     uint64_t buffer_id;
     uint64_t byte_length;
     uint64_t allocated_bytes;
     uint32_t flags;
     uint32_t sync_generation;
     int allocation_order;
+    uint8_t iommu_mapped;
 } NevaDmaBufferObject;
 
 typedef struct DetachedIrqRefs {
@@ -186,11 +200,25 @@ uintptr_t device_map_resource(NevaThread* thread, NevaObject* object,
                               VmProt protection, NevaStatus* status_out);
 NevaStatus device_unmap_resource(NevaThread* thread, NevaObject* object);
 
+static inline int device_is_quarantined(const NevaDeviceObject* device) {
+    return device
+        && __atomic_load_n(&device->quarantined, __ATOMIC_ACQUIRE) != 0U;
+}
+
+static inline int device_irq_is_quarantined(const NevaIrqObject* irq) {
+    return !irq
+        || __atomic_load_n(&irq->quarantined, __ATOMIC_ACQUIRE) != 0U
+        || device_is_quarantined(irq->device);
+}
+
 // irq.c
 void device_irq_handler(uint32_t intid, void* context);
 void device_irq_handle_destroy(NevaObject* object);
 void device_irq_detach_locked(NevaIrqObject* irq, uint32_t new_reset_gen,
                               int defer_release, DetachedIrqRefs* out);
+void device_irq_quarantine_locked(NevaIrqObject* irq, uint32_t new_reset_gen,
+                                  int detach_active, int defer_release,
+                                  DetachedIrqRefs* out);
 void device_irq_release_detached(const DetachedIrqRefs* refs);
 
 // mmio.c

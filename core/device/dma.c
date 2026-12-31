@@ -1,15 +1,76 @@
 #include "device_internal.h"
 #include "arch_cpu.h"
 #include "arch_mmu.h"
+#include "debug.h"
 #include "handle.h"
+#include "iommu.h"
 #include "kernel_platform.h"
 #include "mmu.h"
 #include "physical_access.h"
 #include "pmm.h"
 #include "vm_failure.h"
 
+static inline uint64_t dma_cpu_mapping_flags(VmProt prot) {
+    // Use architecture-neutral user mapping templates (Normal Write-Back
+    // matching the direct map) tagged with external device backing ownership.
+    return ((prot & VM_PROT_WRITE) != 0 ? PTE_USER_RW : PTE_USER_RO)
+        | PTE_BACKING_DEVICE;
+}
+
+static uint32_t dma_flags_to_iommu_prot(uint32_t dma_flags) {
+    uint32_t prot = 0U;
+    if ((dma_flags & NEVA_DMA_FLAG_DEVICE_READ) != 0U) {
+        prot |= IOMMU_PROT_READ;
+    }
+    if ((dma_flags & NEVA_DMA_FLAG_DEVICE_WRITE) != 0U) {
+        prot |= IOMMU_PROT_WRITE;
+    }
+    return prot;
+}
+
+static int dma_domain_alloc_iova(NevaDmaDomainObject* domain,
+                                 uint64_t allocated_bytes,
+                                 uint32_t alignment,
+                                 uint64_t* iova_out) {
+    uint64_t align = alignment > PAGE_SIZE ? (uint64_t)alignment : PAGE_SIZE;
+    uint64_t irq_state = spinlock_acquire_irqsave(&domain->lock);
+    uint64_t cur = domain->next_iova;
+    if (cur < DEVICE_DMA_IOMMU_IOVA_BASE) cur = DEVICE_DMA_IOMMU_IOVA_BASE;
+    uint64_t rem = cur & (align - 1ULL);
+    if (rem != 0ULL) {
+        if (cur > DEVICE_DMA_IOMMU_IOVA_LIMIT - (align - rem)) {
+            spinlock_release(&domain->lock);
+            spinlock_irq_restore(irq_state);
+            return -1;
+        }
+        cur += (align - rem);
+    }
+    // Leave one unmapped guard page after each DMA allocation to catch overruns.
+    if (allocated_bytes > DEVICE_DMA_IOMMU_IOVA_LIMIT - PAGE_SIZE
+        || cur > DEVICE_DMA_IOMMU_IOVA_LIMIT - PAGE_SIZE - allocated_bytes) {
+        spinlock_release(&domain->lock);
+        spinlock_irq_restore(irq_state);
+        return -1;
+    }
+    domain->next_iova = cur + allocated_bytes + PAGE_SIZE;
+    spinlock_release(&domain->lock);
+    spinlock_irq_restore(irq_state);
+    *iova_out = cur;
+    return 0;
+}
+
 void device_dma_domain_destroy(NevaObject* object) {
     NevaDmaDomainObject* domain = (NevaDmaDomainObject*)object;
+    if (domain->iommu && domain->iommu_domain_id != 0U) {
+        const IIommuVTable* vt = iommu_vtable(domain->iommu);
+        if (domain->iommu_attached && vt && vt->detach_device) {
+            (void)vt->detach_device(domain->iommu, domain->iommu_domain_id,
+                                    domain->device->iommu_stream_id);
+        }
+        if (vt && vt->destroy_domain) {
+            (void)vt->destroy_domain(domain->iommu, domain->iommu_domain_id);
+        }
+    }
     device_untrack_owner_domain(domain->device, domain->owner_domain);
     object_release(domain->owner_domain);
     object_release(&domain->device->base);
@@ -19,6 +80,15 @@ void device_dma_domain_destroy(NevaObject* object) {
 static void dma_buffer_destroy(NevaObject* object) {
     NevaDmaBufferObject* buffer = (NevaDmaBufferObject*)object;
     NevaDmaDomainObject* domain = buffer->domain;
+    NevaStatus unmap_status = NEVA_STATUS_NOT_SUPPORTED;
+    if (buffer->iommu_mapped && domain->iommu && domain->iommu_domain_id != 0U) {
+        const IIommuVTable* vt = iommu_vtable(domain->iommu);
+        if (vt && vt->unmap) {
+            unmap_status = vt->unmap(domain->iommu, domain->iommu_domain_id,
+                                     buffer->device_address,
+                                     (size_t)buffer->allocated_bytes);
+        }
+    }
     uint64_t irq_state = spinlock_acquire_irqsave(&domain->lock);
     if (domain->buffer_count > 0) domain->buffer_count--;
     if (buffer->allocated_bytes <= domain->charged_bytes) {
@@ -27,7 +97,17 @@ static void dma_buffer_destroy(NevaObject* object) {
     spinlock_release(&domain->lock);
     spinlock_irq_restore(irq_state);
     device_untrack_owner_domain(domain->device, buffer->owner_domain);
-    pmm_free_pages(buffer->physical_base, buffer->allocation_order);
+    // If the owning device failed to quiesce and hardware IOMMU isolation did
+    // not revoke access, quarantine the physical pages rather than returning
+    // them to PMM where an unquiesced device could corrupt reused RAM.
+    int hw_isolated_unmap = domain->iommu_attached && buffer->iommu_mapped
+        && unmap_status == NEVA_STATUS_OK;
+    if (!device_is_quarantined(domain->device) || hw_isolated_unmap) {
+        pmm_free_pages(buffer->physical_base, buffer->allocation_order);
+    } else {
+        LOG_WARN_U("security: quarantined unquiesced DMA buffer pages=",
+                   buffer->allocated_bytes / PAGE_SIZE);
+    }
     object_release(buffer->owner_domain);
     object_release(&domain->base);
     kfree(buffer);
@@ -49,7 +129,7 @@ static uint64_t dma_buffer_rpc_query(NevaDmaBufferObject* buffer,
         .size = sizeof(info),
         .buffer_id = buffer->buffer_id,
         .byte_length = buffer->byte_length,
-        .device_address = buffer->physical_base,
+        .device_address = buffer->device_address,
         .flags = flags,
         .sync_generation = sync_generation,
     };
@@ -63,19 +143,13 @@ static uint64_t dma_buffer_rpc_map_cpu(NevaObject* object,
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     uint32_t page_count = (uint32_t)(buffer->allocated_bytes / PAGE_SIZE);
-    // Keep CPU mappings Normal Write-Back Inner-Shareable to match TTBR1's
-    // direct map and avoid Normal-NC performance penalties and attribute aliases.
-    uint64_t flags = PTE_VALID | PTE_AF | PTE_NG | PTE_USER
-        | PTE_INNER_SH | PTE_ATTR_NORMAL | PTE_PXN | PTE_UXN
-        | PTE_BACKING_DEVICE;
-    if ((buffer->flags & NEVA_DMA_FLAG_CPU_WRITE) == 0) flags |= PTE_RO;
+    VmProt prot = (buffer->flags & NEVA_DMA_FLAG_CPU_WRITE)
+        ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ;
+    uint64_t flags = dma_cpu_mapping_flags(prot);
     NevaStatus map_status = NEVA_STATUS_NO_MEMORY;
     uintptr_t mapped = device_map_resource(
         message->caller, object, buffer->buffer_id,
-        buffer->physical_base, page_count, flags,
-        (buffer->flags & NEVA_DMA_FLAG_CPU_WRITE)
-            ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ,
-        &map_status);
+        buffer->physical_base, page_count, flags, prot, &map_status);
     return mapped ? mapped : (uint64_t)(int64_t)map_status;
 }
 
@@ -141,6 +215,9 @@ static uint64_t dma_buffer_rpc(NevaObject* object,
                                const NevaMessage* message) {
     NevaDmaBufferObject* buffer = (NevaDmaBufferObject*)object;
     if (!message || !message->caller) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (device_is_quarantined(buffer->domain->device)) {
+        return NEVA_STATUS_BAD_STATE;
+    }
     if (!device_generation_current(buffer->domain->device,
                                    buffer->domain->reset_generation)) {
         return NEVA_STATUS_STALE;
@@ -179,7 +256,7 @@ static uint64_t dma_domain_rpc_query(NevaDmaDomainObject* domain,
         .version = NEVA_DEVICE_ABI_VERSION,
         .size = sizeof(info),
         .domain_id = domain->domain_id,
-        .mode = NEVA_DMA_BOUNCE,
+        .mode = domain->dma_mode,
         .flags = domain_flags,
         .buffer_count = domain->buffer_count,
         .maximum_buffers = domain->maximum_buffers,
@@ -226,8 +303,9 @@ static NevaDmaBufferObject* dma_buffer_create(NevaDmaDomainObject* domain,
         return NULL;
     }
     uint64_t dev_state = spinlock_acquire_irqsave(&domain->device->lock);
-    int tracked = device_generation_current(domain->device,
-                                            domain->reset_generation)
+    int tracked = !device_is_quarantined(domain->device)
+        && device_generation_current(domain->device,
+                                     domain->reset_generation)
         && device_track_owner_domain_locked(domain->device, owner_domain) == 0;
     spinlock_release(&domain->device->lock);
     spinlock_irq_restore(dev_state);
@@ -243,18 +321,53 @@ static NevaDmaBufferObject* dma_buffer_create(NevaDmaDomainObject* domain,
     if (kernel_platform()->dma_noncoherent) {
         arch_dma_clean_range((uintptr_t)words, (size_t)allocated_bytes);
     }
+
+    uint64_t device_address = (uint64_t)physical;
+    uint8_t iommu_mapped = 0U;
+    if (domain->iommu && domain->iommu_domain_id != 0U) {
+        const IIommuVTable* vt = iommu_vtable(domain->iommu);
+        uint32_t iommu_prot = dma_flags_to_iommu_prot(request->flags);
+        if (iommu_prot != 0U) {
+            if (domain->iommu_attached) {
+                if (dma_domain_alloc_iova(domain, allocated_bytes,
+                                          request->alignment,
+                                          &device_address) < 0) {
+                    device_untrack_owner_domain(domain->device, owner_domain);
+                    pmm_free_pages(physical, order);
+                    kfree(buffer);
+                    return NULL;
+                }
+            }
+            if (!vt || !vt->map
+                || vt->map(domain->iommu, domain->iommu_domain_id,
+                           device_address, physical, (size_t)allocated_bytes,
+                           iommu_prot) != NEVA_STATUS_OK) {
+                device_untrack_owner_domain(domain->device, owner_domain);
+                pmm_free_pages(physical, order);
+                kfree(buffer);
+                return NULL;
+            }
+            iommu_mapped = 1U;
+        } else if (domain->iommu_attached) {
+            // Buffer grants no device access; keep unmapped in the IOMMU.
+            device_address = 0ULL;
+        }
+    }
+
     object_init_typed(&buffer->base, &dma_buffer_vtable,
                       NEVA_OBJECT_DMA_BUFFER);
     spinlock_init(&buffer->lock);
     buffer->domain = (NevaDmaDomainObject*)object_acquire(&domain->base);
     buffer->owner_domain = owner_domain ? object_acquire(owner_domain) : NULL;
     buffer->physical_base = physical;
+    buffer->device_address = device_address;
     buffer->buffer_id = device_allocate_identity(&g_device_next_buffer_id);
     buffer->byte_length = request->byte_length;
     buffer->allocated_bytes = allocated_bytes;
     buffer->flags = request->flags;
     buffer->sync_generation = 1;
     buffer->allocation_order = order;
+    buffer->iommu_mapped = iommu_mapped;
     return buffer;
 }
 
@@ -313,6 +426,9 @@ static uint64_t dma_domain_rpc(NevaObject* object,
                                const NevaMessage* message) {
     NevaDmaDomainObject* domain = (NevaDmaDomainObject*)object;
     if (!message || !message->caller) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (device_is_quarantined(domain->device)) {
+        return NEVA_STATUS_BAD_STATE;
+    }
     if (!device_generation_current(domain->device,
                                    domain->reset_generation)) {
         return NEVA_STATUS_STALE;

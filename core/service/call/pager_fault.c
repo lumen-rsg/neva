@@ -44,7 +44,7 @@ NevaStatus service_port_enqueue_pager_fault(
     *(NevaPagerFaultV1*)physical_to_kernel(payload) = *fault;
 
     NevaServicePort* port = (NevaServicePort*)object;
-    if (service_global_payload_reserve((uint32_t)sizeof(*fault)) < 0) {
+    if (service_pager_payload_reserve((uint32_t)sizeof(*fault)) < 0) {
         ipc_bounce_release(payload);
         return NEVA_STATUS_LIMIT_REACHED;
     }
@@ -115,7 +115,7 @@ NevaStatus service_port_enqueue_pager_fault(
     spinlock_irq_restore(flags);
     if (status != NEVA_STATUS_OK) {
         ipc_bounce_release(payload);
-        service_global_payload_release((uint32_t)sizeof(*fault));
+        service_pager_payload_release((uint32_t)sizeof(*fault));
         return status;
     }
     if (receive_event) {

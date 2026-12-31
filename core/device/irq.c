@@ -2,9 +2,9 @@
 #if NEVA_USB_SERVICE
 #include "usb_service.h"
 #endif
+#include "debug.h"
 #include "handle.h"
 #include "irq_controller.h"
-#include "panic.h"
 
 void device_irq_detach_locked(NevaIrqObject* irq, uint32_t new_reset_gen,
                               int defer_release, DetachedIrqRefs* out) {
@@ -35,6 +35,23 @@ void device_irq_detach_locked(NevaIrqObject* irq, uint32_t new_reset_gen,
     irq_controller_disable_line(irq->intid);
 }
 
+void device_irq_quarantine_locked(NevaIrqObject* irq, uint32_t new_reset_gen,
+                                  int detach_active, int defer_release,
+                                  DetachedIrqRefs* out) {
+    if (!irq) return;
+    __atomic_store_n(&irq->quarantined, 1U, __ATOMIC_RELEASE);
+    if (detach_active || !defer_release) {
+        device_irq_detach_locked(irq, new_reset_gen, defer_release, out);
+        return;
+    }
+    if (out) *out = (DetachedIrqRefs){ 0 };
+    irq->masked = 1;
+    irq->generation++;
+    if (irq->generation == 0) irq->generation++;
+    irq->reset_generation = new_reset_gen;
+    irq_controller_disable_line(irq->intid);
+}
+
 void device_irq_release_detached(const DetachedIrqRefs* refs) {
     if (!refs) return;
     if (refs->event) object_release(&refs->event->base);
@@ -49,8 +66,12 @@ void device_irq_handler(uint32_t intid, void* context) {
     NevaEvent* event = NULL;
     int mask = 0;
     uint64_t irq_state = spinlock_acquire_irqsave(&irq->lock);
-    if (irq->bound
-        && device_generation_current(irq->device, irq->reset_generation)) {
+    if (device_irq_is_quarantined(irq)) {
+        irq->masked = 1;
+        mask = 1;
+    } else if (irq->bound
+               && device_generation_current(irq->device,
+                                            irq->reset_generation)) {
         irq->observed_count++;
         if (irq->observed_count == 0) irq->observed_count++;
         if ((irq->flags & NEVA_IRQ_FLAG_MASK_ON_DELIVERY) != 0) {
@@ -90,17 +111,20 @@ void device_resource_domain_stopped(NevaObject* domain) {
         int owns_irq = irq && irq->owner_domain == domain
             && !irq->retired_event && !irq->retired_domain;
         int owns_resource = device_owner_domain_active_locked(device, domain);
+        int quarantined_now = 0;
+        uint64_t quarantined_device_id = 0;
+        uint32_t quarantined_intid = 0;
+        int quarantined_has_irq = 0;
+        char quarantined_name[DEVICE_NAME_MAX] = { 0 };
         if (owns_irq || owns_resource) {
             // Driver death is a DMA ownership boundary. Quiesce the transport
             // before the reaper can release the domain's buffers or mappings,
             // even when the driver never bound (or already unbound) an IRQ.
-            // Readback is the device-visible reset completion fence.
-            if (device->quiesce && device_reset_transport(device) < 0) {
-                if (irq) spinlock_release(&irq->lock);
-                spinlock_release(&device->lock);
-                spinlock_irq_restore(device_state);
-                panic_now("device-reset-timeout");
-            }
+            // If quiesce fails or times out, NEVER panic EL1: fail closed by
+            // quarantining the device/IRQ slot and masking the interrupt line
+            // so a wedged or compromised EL0 driver cannot crash the kernel.
+            int quiesce_failed =
+                device->quiesce && device_reset_transport(device) < 0;
             uint32_t next_generation = device->reset_generation + 1U;
             if (next_generation == 0) next_generation = 1U;
             __atomic_store_n(&device->reset_generation, next_generation,
@@ -110,13 +134,37 @@ void device_resource_domain_stopped(NevaObject* domain) {
             if (owns_resource) {
                 device_owner_domain_mark_retired_locked(device, domain);
             }
-            if (owns_irq) {
+            if (quiesce_failed) {
+                __atomic_store_n(&device->quarantined, 1U, __ATOMIC_RELEASE);
+                if (irq) {
+                    device_irq_quarantine_locked(irq, device->reset_generation,
+                                                 owns_irq, 1, NULL);
+                    quarantined_intid = irq->intid;
+                    quarantined_has_irq = 1;
+                }
+                quarantined_now = 1;
+                quarantined_device_id = device->device_id;
+                for (uint32_t c = 0; c < DEVICE_NAME_MAX - 1U; c++) {
+                    quarantined_name[c] = device->name[c];
+                }
+                quarantined_name[DEVICE_NAME_MAX - 1U] = '\0';
+            } else if (owns_irq) {
                 device_irq_detach_locked(irq, device->reset_generation, 1, NULL);
             }
         }
         if (irq) spinlock_release(&irq->lock);
         spinlock_release(&device->lock);
         spinlock_irq_restore(device_state);
+        if (quarantined_now) {
+            LOG_WARN_S("security: device quiesce timeout; quarantined device=",
+                       quarantined_name);
+            LOG_WARN_U("security: quarantined device_id=",
+                       quarantined_device_id);
+            if (quarantined_has_irq) {
+                LOG_WARN_U("security: disabled & quarantined irq intid=",
+                           quarantined_intid);
+            }
+        }
     }
 }
 
@@ -201,6 +249,15 @@ static uint64_t irq_rpc_bind_event(NevaIrqObject* irq,
     };
     irq->retired_event = NULL;
     __atomic_store_n(&irq->retired_domain, NULL, __ATOMIC_RELEASE);
+    if (device_irq_is_quarantined(irq)) {
+        irq->masked = 1;
+        irq_controller_disable_line(irq->intid);
+        spinlock_release(&irq->lock);
+        spinlock_irq_restore(irq_state);
+        device_irq_release_detached(&detached);
+        object_release(event_object);
+        return NEVA_STATUS_BAD_STATE;
+    }
     if (irq->bound && irq->owner_domain != domain) {
         spinlock_release(&irq->lock);
         spinlock_irq_restore(irq_state);
@@ -244,6 +301,13 @@ static uint64_t irq_rpc_control(NevaIrqObject* irq,
     }
     DetachedIrqRefs detached = { 0 };
     uint64_t irq_state = spinlock_acquire_irqsave(&irq->lock);
+    if (device_irq_is_quarantined(irq)) {
+        irq->masked = 1;
+        irq_controller_disable_line(irq->intid);
+        spinlock_release(&irq->lock);
+        spinlock_irq_restore(irq_state);
+        return NEVA_STATUS_BAD_STATE;
+    }
     if (irq->owner_domain != (NevaObject*)message->caller->service_domain) {
         spinlock_release(&irq->lock);
         spinlock_irq_restore(irq_state);
@@ -280,6 +344,13 @@ static uint64_t irq_rpc_complete(NevaIrqObject* irq,
     NevaStatus status = device_copy_request(message, &request, sizeof(request));
     if (status != NEVA_STATUS_OK) return status;
     uint64_t irq_state = spinlock_acquire_irqsave(&irq->lock);
+    if (device_irq_is_quarantined(irq)) {
+        irq->masked = 1;
+        irq_controller_disable_line(irq->intid);
+        spinlock_release(&irq->lock);
+        spinlock_irq_restore(irq_state);
+        return NEVA_STATUS_BAD_STATE;
+    }
     int valid = request.magic == NEVA_IRQ_COMPLETE_MAGIC
         && request.version == NEVA_DEVICE_ABI_VERSION
         && request.size == sizeof(request) && request.reserved0 == 0
@@ -301,6 +372,9 @@ static uint64_t irq_rpc(NevaObject* object, const NevaMessage* message) {
     NevaIrqHandleObject* handle = (NevaIrqHandleObject*)object;
     NevaIrqObject* irq = handle->source;
     if (!message || !message->caller) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (device_irq_is_quarantined(irq) && message->method != IRQ_RPC_QUERY) {
+        return NEVA_STATUS_BAD_STATE;
+    }
     if (!device_generation_current(irq->device, handle->reset_generation)) {
         return NEVA_STATUS_STALE;
     }

@@ -42,6 +42,9 @@ typedef struct NevaJobControl NevaJobControl;
 typedef struct NevaProcessGroup NevaProcessGroup;
 
 #define PROCESS_EXIT_WAITER_MAX 32U
+// Dedicated global payload ceiling for kernel-originated pager fault upcalls
+// so unprivileged userspace IPC flooding cannot starve page-fault delivery.
+#define NEVA_SERVICE_PAGER_GLOBAL_PAYLOAD_MAX (64U * 1024U)
 
 typedef enum {
     SERVICE_CALL_FREE = 0,
@@ -310,6 +313,7 @@ extern uint8_t g_runtime_ready;
 extern SpinLock g_port_registry_lock;
 extern NevaServicePort* g_ports[64];
 extern uint32_t g_service_payload_bytes;
+extern uint32_t g_service_pager_payload_bytes;
 extern SpinLock g_bootstrap_catalog_lock;
 extern NevaObject* g_bootstrap_catalog;
 extern uint32_t g_bootstrap_catalog_rights;
@@ -511,6 +515,34 @@ static inline void service_global_payload_release(uint32_t length) {
         uint32_t next = length <= cur ? cur - length : 0U;
         if (__atomic_compare_exchange_n(&g_service_payload_bytes, &cur, next,
                                         0, __ATOMIC_RELEASE,
+                                        __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
+}
+
+static inline int service_pager_payload_reserve(uint32_t length) {
+    if (length == 0U) return 0;
+    uint32_t cur = __atomic_load_n(&g_service_pager_payload_bytes,
+                                   __ATOMIC_RELAXED);
+    for (;;) {
+        if (length > NEVA_SERVICE_PAGER_GLOBAL_PAYLOAD_MAX - cur) return -1;
+        if (__atomic_compare_exchange_n(&g_service_pager_payload_bytes, &cur,
+                                        cur + length, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED)) {
+            return 0;
+        }
+    }
+}
+
+static inline void service_pager_payload_release(uint32_t length) {
+    if (length == 0U) return;
+    uint32_t cur = __atomic_load_n(&g_service_pager_payload_bytes,
+                                   __ATOMIC_RELAXED);
+    for (;;) {
+        uint32_t next = length <= cur ? cur - length : 0U;
+        if (__atomic_compare_exchange_n(&g_service_pager_payload_bytes, &cur,
+                                        next, 0, __ATOMIC_RELEASE,
                                         __ATOMIC_RELAXED)) {
             return;
         }

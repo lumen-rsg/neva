@@ -2,7 +2,9 @@
 #if NEVA_USB_SERVICE
 #include "usb_service.h"
 #endif
+#include "debug.h"
 #include "handle.h"
+#include "iommu.h"
 #include "irq.h"
 #include "mmu.h"
 #include "vm_failure.h"
@@ -18,14 +20,44 @@ static NevaStatus retire_device(NevaDeviceObject* device,
         spinlock_irq_restore(irq_state);
         return NEVA_STATUS_PEER_CLOSED;
     }
+    if (!remove && device_is_quarantined(device)) {
+        spinlock_release(&device->lock);
+        spinlock_irq_restore(irq_state);
+        return NEVA_STATUS_BAD_STATE;
+    }
     if (expected_generation != device->reset_generation) {
         spinlock_release(&device->lock);
         spinlock_irq_restore(irq_state);
         return NEVA_STATUS_STALE;
     }
     if (device_reset_transport(device) < 0) {
+        // Transport failed to quiesce: fail closed by quarantining the device
+        // and its IRQ line instead of leaving an unquiesced device reusable.
+        uint32_t next_generation = device->reset_generation + 1U;
+        if (next_generation == 0) next_generation = 1U;
+        __atomic_store_n(&device->quarantined, 1U, __ATOMIC_RELEASE);
+        __atomic_store_n(&device->reset_generation, next_generation,
+                         __ATOMIC_RELEASE);
+        uint64_t device_id = device->device_id;
+        char name_copy[DEVICE_NAME_MAX] = { 0 };
+        for (uint32_t c = 0; c < DEVICE_NAME_MAX - 1U; c++) {
+            name_copy[c] = device->name[c];
+        }
         spinlock_release(&device->lock);
         spinlock_irq_restore(irq_state);
+
+        NevaIrqObject* irq = device->irq;
+        DetachedIrqRefs detached = { 0 };
+        if (irq) {
+            irq_state = spinlock_acquire_irqsave(&irq->lock);
+            device_irq_quarantine_locked(irq, next_generation, 1, 0, &detached);
+            spinlock_release(&irq->lock);
+            spinlock_irq_restore(irq_state);
+        }
+        device_irq_release_detached(&detached);
+        LOG_WARN_S("security: device reset quiesce timeout; quarantined device=",
+                   name_copy);
+        LOG_WARN_U("security: quarantined device_id=", device_id);
         return NEVA_STATUS_IO;
     }
     uint32_t next_generation = device->reset_generation + 1U;
@@ -104,6 +136,12 @@ static uint64_t device_rpc_open_mmio(NevaDeviceObject* device,
         kfree(region);
         return NEVA_STATUS_PEER_CLOSED;
     }
+    if (device_is_quarantined(device)) {
+        spinlock_release(&device->lock);
+        spinlock_irq_restore(irq_state);
+        kfree(region);
+        return NEVA_STATUS_BAD_STATE;
+    }
     if (request.expected_reset_generation != device->reset_generation) {
         spinlock_release(&device->lock);
         spinlock_irq_restore(irq_state);
@@ -163,6 +201,7 @@ static uint64_t device_rpc_open_dma_domain(NevaDeviceObject* device,
         || request.version != NEVA_DEVICE_ABI_VERSION
         || request.size != sizeof(request)
         || request.mode_ceiling < NEVA_DMA_BOUNCE
+        || request.mode_ceiling > NEVA_DMA_IOMMU
         || request.maximum_buffers == 0
         || request.maximum_buffers > DEVICE_DMA_BUFFER_LIMIT
         || request.maximum_bytes == 0
@@ -176,12 +215,20 @@ static uint64_t device_rpc_open_dma_domain(NevaDeviceObject* device,
     if (!domain) return NEVA_STATUS_NO_MEMORY;
     NevaObject* owner_domain = (NevaObject*)message->caller->service_domain;
     uint32_t generation = 0;
+    uint8_t has_iommu_stream = 0;
+    uint32_t iommu_stream_id = 0;
     uint64_t irq_state = spinlock_acquire_irqsave(&device->lock);
     if (!device->present) {
         spinlock_release(&device->lock);
         spinlock_irq_restore(irq_state);
         kfree(domain);
         return NEVA_STATUS_PEER_CLOSED;
+    }
+    if (device_is_quarantined(device)) {
+        spinlock_release(&device->lock);
+        spinlock_irq_restore(irq_state);
+        kfree(domain);
+        return NEVA_STATUS_BAD_STATE;
     }
     if (device_track_owner_domain_locked(device, owner_domain) < 0) {
         spinlock_release(&device->lock);
@@ -190,14 +237,68 @@ static uint64_t device_rpc_open_dma_domain(NevaDeviceObject* device,
         return NEVA_STATUS_LIMIT_REACHED;
     }
     generation = device->reset_generation;
+    has_iommu_stream = device->has_iommu_stream;
+    iommu_stream_id = device->iommu_stream_id;
     spinlock_release(&device->lock);
     spinlock_irq_restore(irq_state);
+
+    // Wire the DmaDomain lifecycle to the platform IIommu backend when
+    // hardware translation (IOMMU_MODE_TRANSLATE) is genuinely active.
+    IIommu* iommu = iommu_default();
+    const IIommuVTable* iommu_vt = iommu_vtable(iommu);
+    IIommu* bound_iommu = NULL;
+    uint32_t iommu_domain_id = 0U;
+    uint8_t iommu_attached = 0U;
+    uint32_t dma_mode = NEVA_DMA_BOUNCE;
+    if (iommu && iommu_vt && iommu_vt->get_status
+        && iommu_vt->create_domain && iommu_vt->destroy_domain) {
+        IommuStatus iommu_status = { 0 };
+        if (iommu_vt->get_status(iommu, &iommu_status) == NEVA_STATUS_OK
+            && iommu_status.present
+            && iommu_status.mode == IOMMU_MODE_TRANSLATE) {
+            NevaStatus iommu_st =
+                iommu_vt->create_domain(iommu, &iommu_domain_id);
+            if (iommu_st != NEVA_STATUS_OK) {
+                if (has_iommu_stream) {
+                    device_untrack_owner_domain(device, owner_domain);
+                    kfree(domain);
+                    return (uint64_t)(int64_t)iommu_st;
+                }
+            } else if (has_iommu_stream) {
+                NevaStatus attach_st = iommu_vt->attach_device
+                    ? iommu_vt->attach_device(iommu, iommu_domain_id,
+                                              iommu_stream_id)
+                    : NEVA_STATUS_NOT_SUPPORTED;
+                if (attach_st != NEVA_STATUS_OK) {
+                    (void)iommu_vt->destroy_domain(iommu, iommu_domain_id);
+                    device_untrack_owner_domain(device, owner_domain);
+                    kfree(domain);
+                    return (uint64_t)(int64_t)attach_st;
+                }
+                bound_iommu = iommu;
+                iommu_attached = 1U;
+                dma_mode = NEVA_DMA_IOMMU;
+            } else {
+                // Hardware IOMMU is translating, but this device has no
+                // StreamID binding yet: track mappings in an IOMMU domain
+                // while honestly reporting NEVA_DMA_BOUNCE.
+                bound_iommu = iommu;
+                iommu_attached = 0U;
+                dma_mode = NEVA_DMA_BOUNCE;
+            }
+        }
+    }
 
     object_init_typed(&domain->base, &g_device_dma_domain_vtable,
                       NEVA_OBJECT_DMA_DOMAIN);
     spinlock_init(&domain->lock);
     domain->device = (NevaDeviceObject*)object_acquire(&device->base);
     domain->owner_domain = owner_domain ? object_acquire(owner_domain) : NULL;
+    domain->iommu = bound_iommu;
+    domain->iommu_domain_id = iommu_domain_id;
+    domain->dma_mode = dma_mode;
+    domain->next_iova = DEVICE_DMA_IOMMU_IOVA_BASE;
+    domain->iommu_attached = iommu_attached;
     domain->domain_id = device_allocate_identity(&g_device_next_domain_id);
     domain->maximum_bytes = request.maximum_bytes;
     domain->charged_bytes = 0;
@@ -231,7 +332,8 @@ static uint64_t device_rpc_reset(NevaDeviceObject* device,
     uint32_t generation = 0;
     status = retire_device(device, request.expected_reset_generation,
                            0, &generation);
-    if (status == NEVA_STATUS_OK) {
+    if (status == NEVA_STATUS_OK
+        || (status == NEVA_STATUS_IO && device_is_quarantined(device))) {
         device_retire_mappings(device);
     }
     return status == NEVA_STATUS_OK ? generation : (uint64_t)(int64_t)status;
@@ -265,7 +367,8 @@ static uint64_t device_rpc_remove(NevaDeviceObject* device,
     uint32_t catalog_generation = g_device_catalog.generation;
     spinlock_release(&g_device_catalog.lock);
     spinlock_irq_restore(catalog_state);
-    if (status == NEVA_STATUS_OK) {
+    if (status == NEVA_STATUS_OK
+        || (status == NEVA_STATUS_IO && device_is_quarantined(device))) {
         device_retire_mappings(device);
     }
     return status == NEVA_STATUS_OK
@@ -295,6 +398,11 @@ static uint64_t device_rpc_open_irq(NevaDeviceObject* device,
         spinlock_irq_restore(dev_state);
         return NEVA_STATUS_PEER_CLOSED;
     }
+    if (device_is_quarantined(device)) {
+        spinlock_release(&device->lock);
+        spinlock_irq_restore(dev_state);
+        return NEVA_STATUS_BAD_STATE;
+    }
     if (request.expected_reset_generation != device->reset_generation) {
         spinlock_release(&device->lock);
         spinlock_irq_restore(dev_state);
@@ -306,6 +414,11 @@ static uint64_t device_rpc_open_irq(NevaDeviceObject* device,
 
     NevaIrqObject* irq = device->irq;
     uint64_t irq_state = spinlock_acquire_irqsave(&irq->lock);
+    if (device_irq_is_quarantined(irq)) {
+        spinlock_release(&irq->lock);
+        spinlock_irq_restore(irq_state);
+        return NEVA_STATUS_BAD_STATE;
+    }
     if (!irq->registered) {
         if (irq_register(irq->intid, device_irq_handler, irq) < 0) {
             spinlock_release(&irq->lock);
@@ -321,7 +434,8 @@ static uint64_t device_rpc_open_irq(NevaDeviceObject* device,
         ? NULL : (NevaIrqHandleObject*)kmalloc(sizeof(*capability));
     if (!capability) return NEVA_STATUS_NO_MEMORY;
     dev_state = spinlock_acquire_irqsave(&device->lock);
-    int still_current = device->present && device->reset_generation == generation;
+    int still_current = device->present && !device_is_quarantined(device)
+        && device->reset_generation == generation;
     spinlock_release(&device->lock);
     spinlock_irq_restore(dev_state);
     if (!still_current) {

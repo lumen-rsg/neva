@@ -1,5 +1,9 @@
 #include "service/service_internal.h"
 
+// Cacheline-isolated global payload counter for kernel pager-fault upcalls,
+// decoupled from unprivileged userspace g_service_payload_bytes.
+_Alignas(64) uint32_t g_service_pager_payload_bytes;
+
 int service_pair_payload_valid(uintptr_t payload, uint32_t length,
                                neva_handle_t first,
                                neva_handle_t second) {
@@ -27,7 +31,20 @@ void service_release_payload(NevaServicePort* port, uintptr_t paddr,
 void service_release_call_resources(NevaServicePort* port,
                                     const ServiceCall* call) {
     if (!call) return;
-    service_release_payload(port, call->payload_paddr, call->payload_length);
+    if (call->payload_paddr) ipc_bounce_release(call->payload_paddr);
+    if (call->payload_length > 0U) {
+        if (call->pager_delivery) {
+            service_pager_payload_release(call->payload_length);
+        } else {
+            service_global_payload_release(call->payload_length);
+        }
+        uint64_t flags = spinlock_acquire_irqsave(&port->lock);
+        if (call->payload_length <= port->payload_bytes) {
+            port->payload_bytes -= call->payload_length;
+        }
+        spinlock_release(&port->lock);
+        spinlock_irq_restore(flags);
+    }
     for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
         object_release(call->transfer_objects[i]);
     }
@@ -37,7 +54,11 @@ void service_release_call_resources_no_port_lock(const ServiceCall* call) {
     if (!call) return;
     if (call->payload_paddr) ipc_bounce_release(call->payload_paddr);
     if (call->payload_length > 0U) {
-        service_global_payload_release(call->payload_length);
+        if (call->pager_delivery) {
+            service_pager_payload_release(call->payload_length);
+        } else {
+            service_global_payload_release(call->payload_length);
+        }
     }
     for (uint32_t i = 0; i < NEVA_SERVICE_TRANSFER_MAX; i++) {
         object_release(call->transfer_objects[i]);
