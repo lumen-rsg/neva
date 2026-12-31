@@ -61,11 +61,13 @@ static void timer_heap_sift_up_locked(CpuTimerHeap* h, uint32_t idx) {
         uint32_t parent = (idx - 1U) >> 1;
         if (h->entries[parent].deadline_ns <= item.deadline_ns) break;
         h->entries[idx] = h->entries[parent];
-        h->entries[idx].thread->wait.deadline_heap_slot = idx + 1U;
+        __atomic_store_n(&h->entries[idx].thread->wait.deadline_heap_slot,
+                         idx + 1U, __ATOMIC_RELEASE);
         idx = parent;
     }
     h->entries[idx] = item;
-    item.thread->wait.deadline_heap_slot = idx + 1U;
+    __atomic_store_n(&item.thread->wait.deadline_heap_slot,
+                     idx + 1U, __ATOMIC_RELEASE);
 }
 
 static void timer_heap_sift_down_locked(CpuTimerHeap* h, uint32_t idx) {
@@ -80,27 +82,39 @@ static void timer_heap_sift_down_locked(CpuTimerHeap* h, uint32_t idx) {
             ? right : left;
         if (item.deadline_ns <= h->entries[smallest].deadline_ns) break;
         h->entries[idx] = h->entries[smallest];
-        h->entries[idx].thread->wait.deadline_heap_slot = idx + 1U;
+        __atomic_store_n(&h->entries[idx].thread->wait.deadline_heap_slot,
+                         idx + 1U, __ATOMIC_RELEASE);
         idx = smallest;
     }
     h->entries[idx] = item;
-    item.thread->wait.deadline_heap_slot = idx + 1U;
+    __atomic_store_n(&item.thread->wait.deadline_heap_slot,
+                     idx + 1U, __ATOMIC_RELEASE);
 }
 
 void sched_wait_reset_state_locked(NevaThread* thread) {
-    thread->wait = (SchedulerWaitRecord){
-        .reason = BLOCK_REASON_NONE,
-        .deadline_ns = NEVA_DEADLINE_INFINITE,
-        .deadline_heap_slot = 0U,
-        .deadline_cpu = 0U,
-    };
+    thread->wait.reason = BLOCK_REASON_NONE;
+    thread->wait.source = NULL;
+    thread->wait.queue_previous = NULL;
+    thread->wait.queue_next = NULL;
+    thread->wait.deadline_previous = NULL;
+    thread->wait.deadline_next = NULL;
+    thread->wait.deadline_ns = NEVA_DEADLINE_INFINITE;
+    __atomic_store_n(&thread->wait.deadline_heap_slot, 0U, __ATOMIC_RELEASE);
+    thread->wait.deadline_cpu = 0U;
+    thread->wait.child_selector = 0U;
+    thread->wait.child_options = 0U;
+    thread->wait.child_selector_type = 0U;
+    thread->wait.child_selector_generation = 0U;
+    thread->wait.child_selector_id = 0ULL;
+    thread->wait.futex_key_space = NULL;
+    thread->wait.futex_key_addr = 0U;
 }
 
 // Enqueue thread onto the current CPU's binary min-heap (Level 5 leaf lock).
 // Caller holds thread->state_lock (Level 3) with IRQs masked.
 void sched_deadline_enqueue_state_locked(NevaThread* thread) {
     if (!thread || thread->wait.deadline_ns == NEVA_DEADLINE_INFINITE) return;
-    if (thread->wait.deadline_heap_slot != 0U) return;
+    if (__atomic_load_n(&thread->wait.deadline_heap_slot, __ATOMIC_ACQUIRE) != 0U) return;
 
     uint32_t cpu_id = timer_current_cpu();
     CpuTimerHeap* h = &g_cpu_timers[cpu_id];
@@ -113,7 +127,8 @@ void sched_deadline_enqueue_state_locked(NevaThread* thread) {
         h->entries[idx].deadline_ns = dl;
         h->entries[idx].thread = thread;
         thread->wait.deadline_cpu = cpu_id;
-        thread->wait.deadline_heap_slot = idx + 1U;
+        __atomic_store_n(&thread->wait.deadline_heap_slot,
+                         idx + 1U, __ATOMIC_RELEASE);
         timer_heap_sift_up_locked(h, idx);
         timer_heap_publish_min_locked(h);
         if (h->entries[0].thread == thread) {
@@ -143,25 +158,26 @@ void sched_deadline_enqueue_state_locked(NevaThread* thread) {
 // Caller holds thread->state_lock (Level 3).
 void sched_deadline_unlink_state_locked(NevaThread* thread) {
     if (!thread) return;
-    uint32_t slot = thread->wait.deadline_heap_slot;
+    uint32_t slot = __atomic_load_n(&thread->wait.deadline_heap_slot, __ATOMIC_ACQUIRE);
     if (slot == 0U) return;
 
     uint32_t cpu_id = thread->wait.deadline_cpu;
     if (cpu_id >= MAX_CPUS) {
-        thread->wait.deadline_heap_slot = 0U;
+        __atomic_store_n(&thread->wait.deadline_heap_slot, 0U, __ATOMIC_RELEASE);
         return;
     }
 
     CpuTimerHeap* h = &g_cpu_timers[cpu_id];
     spinlock_acquire(&h->lock);
-    slot = thread->wait.deadline_heap_slot;
+    slot = __atomic_load_n(&thread->wait.deadline_heap_slot, __ATOMIC_ACQUIRE);
     if (slot != 0U) {
         uint32_t idx = slot - 1U;
         if (idx < h->count && h->entries[idx].thread == thread) {
             uint32_t last = --h->count;
             if (idx != last) {
                 h->entries[idx] = h->entries[last];
-                h->entries[idx].thread->wait.deadline_heap_slot = idx + 1U;
+                __atomic_store_n(&h->entries[idx].thread->wait.deadline_heap_slot,
+                                 idx + 1U, __ATOMIC_RELEASE);
                 if (idx > 0U
                     && h->entries[idx].deadline_ns < h->entries[(idx - 1U) >> 1].deadline_ns) {
                     timer_heap_sift_up_locked(h, idx);
@@ -171,7 +187,7 @@ void sched_deadline_unlink_state_locked(NevaThread* thread) {
             }
             timer_heap_publish_min_locked(h);
         }
-        thread->wait.deadline_heap_slot = 0U;
+        __atomic_store_n(&thread->wait.deadline_heap_slot, 0U, __ATOMIC_RELEASE);
     }
     spinlock_release(&h->lock);
 }
@@ -563,12 +579,13 @@ static __attribute__((noinline)) void scheduler_tick_expire_slow(uint32_t cpu_id
             }
             // Pin lifecycle_refs BEFORE removing from heap and dropping h->lock.
             __atomic_fetch_add(&t->lifecycle_refs, 1U, __ATOMIC_ACQ_REL);
-            t->wait.deadline_heap_slot = 0U;
+            __atomic_store_n(&t->wait.deadline_heap_slot, 0U, __ATOMIC_RELEASE);
 
             uint32_t last = --h->count;
             if (last > 0U) {
                 h->entries[0] = h->entries[last];
-                h->entries[0].thread->wait.deadline_heap_slot = 1U;
+                __atomic_store_n(&h->entries[0].thread->wait.deadline_heap_slot,
+                                 1U, __ATOMIC_RELEASE);
                 timer_heap_sift_down_locked(h, 0U);
             }
             expired.threads[expired.count] = t;
@@ -592,7 +609,7 @@ static __attribute__((noinline)) void scheduler_tick_expire_slow(uint32_t cpu_id
             BlockReason reason = t->wait.reason;
             uint64_t cur_dl = t->wait.deadline_ns;
             if (reason == BLOCK_REASON_NONE || cur_dl != dl
-                || t->wait.deadline_heap_slot != 0U) {
+                || __atomic_load_n(&t->wait.deadline_heap_slot, __ATOMIC_ACQUIRE) != 0U) {
                 // Already woken or re-armed with a newer deadline.
                 spinlock_release(&t->state_lock);
                 spinlock_irq_restore(flags);

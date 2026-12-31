@@ -97,7 +97,8 @@ int sched_futex_cancel_waiter(NevaThread* thread, NevaStatus status,
         if (thread->wait.reason != BLOCK_REASON_FUTEX
             || (expected_deadline_ns != NEVA_DEADLINE_INFINITE
                 && (thread->wait.deadline_ns != expected_deadline_ns
-                    || thread->wait.deadline_heap_slot != 0U))) {
+                    || __atomic_load_n(&thread->wait.deadline_heap_slot,
+                                       __ATOMIC_ACQUIRE) != 0U))) {
             spinlock_release(&thread->state_lock);
             spinlock_irq_restore(flags);
             return 0;
@@ -112,7 +113,8 @@ int sched_futex_cancel_waiter(NevaThread* thread, NevaStatus status,
         if (thread->wait.reason != BLOCK_REASON_FUTEX
             || (expected_deadline_ns != NEVA_DEADLINE_INFINITE
                 && (thread->wait.deadline_ns != expected_deadline_ns
-                    || thread->wait.deadline_heap_slot != 0U))) {
+                    || __atomic_load_n(&thread->wait.deadline_heap_slot,
+                                       __ATOMIC_ACQUIRE) != 0U))) {
             spinlock_release(&thread->state_lock);
             spinlock_release(&bucket->lock);
             spinlock_irq_restore(flags);

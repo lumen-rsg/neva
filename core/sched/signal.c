@@ -273,7 +273,10 @@ NevaStatus sched_apply_job_signal_locked(NevaThread* thread,
 
 static int scheduler_signal_thread_mode(NevaThread* thread, int signal_number,
                                         int mandatory) {
-    if (!thread || signal_number <= 0 || signal_number >= NSIG) return -1;
+    if (!thread || thread->address_space == NULL
+        || signal_number <= 0 || signal_number >= NSIG) {
+        return -1;
+    }
     if (signal_number == SIGKILL) {
         return scheduler_request_signal_kill(thread->id, signal_number);
     }
@@ -363,6 +366,9 @@ NevaStatus scheduler_signal_process_group(NevaThread* const* members,
     }
     if (signal_number == SIGKILL) {
         for (uint32_t i = 0; i < member_count; i++) {
+            if (!members[i] || members[i]->address_space == NULL) {
+                return NEVA_STATUS_ACCESS_DENIED;
+            }
             if (scheduler_request_signal_kill(members[i]->id, SIGKILL) < 0) {
                 return NEVA_STATUS_STALE;
             }
@@ -391,8 +397,10 @@ NevaStatus scheduler_signal_process_group(NevaThread* const* members,
     }
     for (uint32_t i = 0; i < member_count; i++) {
         NevaThread* thread = members[i];
-        if (!thread || __atomic_load_n(&thread->state, __ATOMIC_ACQUIRE) >= THREAD_DYING) {
-            status = NEVA_STATUS_STALE;
+        if (!thread || thread->address_space == NULL
+            || __atomic_load_n(&thread->state, __ATOMIC_ACQUIRE) >= THREAD_DYING) {
+            status = (thread && thread->address_space == NULL)
+                ? NEVA_STATUS_ACCESS_DENIED : NEVA_STATUS_STALE;
             break;
         }
         ThreadState st = __atomic_load_n(&thread->state, __ATOMIC_ACQUIRE);

@@ -394,7 +394,9 @@ static NevaThread* sched_try_activate_candidate(NevaThread* cand, uint32_t cpu_i
                                                 int migrated, uint64_t now_ns,
                                                 CpuLocal* cl) {
     spinlock_acquire(&cand->state_lock);
-    if (cand->state == THREAD_READY) {
+    if (cand->state == THREAD_READY
+        && __atomic_load_n(&cand->on_cpu, __ATOMIC_ACQUIRE) == 0U
+        && __atomic_load_n(&cand->rq_queued, __ATOMIC_ACQUIRE) == 0U) {
         __atomic_store_n(&cl->current_thread, cand, __ATOMIC_RELEASE);
         cand->state = THREAD_RUNNING;
         __atomic_store_n(&cand->running_cpu, cpu_id, __ATOMIC_RELEASE);

@@ -95,7 +95,8 @@ int sched_event_cancel_waiter_event_locked(NevaThread* thread,
     if ((reason == BLOCK_REASON_EVENT || reason == BLOCK_REASON_EVENT_ANY)
         && (expected_deadline_ns == NEVA_DEADLINE_INFINITE
             || (thread->wait.deadline_ns == expected_deadline_ns
-                && thread->wait.deadline_heap_slot == 0U))) {
+                && __atomic_load_n(&thread->wait.deadline_heap_slot,
+                                   __ATOMIC_ACQUIRE) == 0U))) {
         if (reason == BLOCK_REASON_EVENT) {
             event_state_unlink((NevaEvent*)thread->wait.source, thread);
         } else {

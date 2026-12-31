@@ -257,16 +257,26 @@ static inline int pmm_below_user_headroom_locked(size_t extra_requested) {
     return (g_pmm_buddy.free_pages - extra_requested) < floor_pages;
 }
 
+static void pmm_pcp_drain_all_locked(void);
+
+static inline uint32_t pmm_compute_low_headroom_locked(void) {
+    if (!g_pmm_ro.commit_pool_ready) return 0U;
+    if (g_pmm_buddy.committed_pages > SIZE_MAX - g_pmm_ro.system_reserve_pages) {
+        return 1U;
+    }
+    size_t floor_pages = g_pmm_buddy.committed_pages + g_pmm_ro.system_reserve_pages;
+    return (g_pmm_buddy.free_pages <= floor_pages) ? 1U : 0U;
+}
+
 static inline void pmm_refresh_low_headroom_locked(void) {
-    uint32_t low = 0U;
-    if (g_pmm_ro.commit_pool_ready) {
-        if (g_pmm_buddy.committed_pages > SIZE_MAX - g_pmm_ro.system_reserve_pages) {
-            low = 1U;
-        } else {
-            size_t floor_pages = g_pmm_buddy.committed_pages
-                + g_pmm_ro.system_reserve_pages;
-            low = (g_pmm_buddy.free_pages <= floor_pages) ? 1U : 0U;
-        }
+    uint32_t low = pmm_compute_low_headroom_locked();
+    uint32_t prev = __atomic_load_n(&g_pmm_headroom.low_headroom, __ATOMIC_RELAXED);
+    if (__builtin_expect(low != 0U && prev == 0U, 0)) {
+        // On every 0 -> 1 transition, synchronously disable PCP push and drain
+        // every CPU magazine under pcp->lock so no concurrent pcp_free_order0()
+        // can remain mid-push once low_headroom == 1.
+        pmm_pcp_drain_all_locked();
+        low = pmm_compute_low_headroom_locked();
     }
     __atomic_store_n(&g_pmm_headroom.low_headroom, low, __ATOMIC_RELEASE);
 }
@@ -286,10 +296,6 @@ int pmm_commit_pool_init(size_t reserve_pages) {
         g_pmm_buddy.committed_pages = 0;
         g_pmm_ro.commit_pool_ready = 1;
         pmm_refresh_low_headroom_locked();
-        if (__atomic_load_n(&g_pmm_headroom.low_headroom, __ATOMIC_RELAXED)) {
-            pmm_pcp_drain_all_locked();
-            pmm_refresh_low_headroom_locked();
-        }
         result = 0;
     }
     if (need_lock) {
@@ -325,11 +331,6 @@ int pmm_commit_reserve(size_t page_count) {
                        - g_pmm_buddy.committed_pages) {
             g_pmm_buddy.committed_pages += page_count;
             pmm_refresh_low_headroom_locked();
-            if (__atomic_load_n(&g_pmm_headroom.low_headroom, __ATOMIC_RELAXED)
-                && !drained) {
-                pmm_pcp_drain_all_locked();
-                pmm_refresh_low_headroom_locked();
-            }
             result = 0;
         } else if (drained) {
             pmm_refresh_low_headroom_locked();
@@ -370,10 +371,6 @@ void pmm_commit_restore(size_t page_count) {
         // before releasing that frame therefore cannot overcommit memory.
         g_pmm_buddy.committed_pages += page_count;
         pmm_refresh_low_headroom_locked();
-        if (__atomic_load_n(&g_pmm_headroom.low_headroom, __ATOMIC_RELAXED)) {
-            pmm_pcp_drain_all_locked();
-            pmm_refresh_low_headroom_locked();
-        }
     } else {
         pmm_record_rejected_free();
     }
@@ -1330,10 +1327,6 @@ void pmm_frame_share_rollback(uintptr_t paddr, int committed_private) {
             if (add_committed) {
                 g_pmm_buddy.committed_pages++;
                 pmm_refresh_low_headroom_locked();
-                if (__atomic_load_n(&g_pmm_headroom.low_headroom, __ATOMIC_RELAXED)) {
-                    pmm_pcp_drain_all_locked();
-                    pmm_refresh_low_headroom_locked();
-                }
             }
             break;
         }

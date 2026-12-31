@@ -531,7 +531,9 @@ static int scheduler_request_kill_cause(uint32_t pid, int exit_code,
     uint32_t waiter_count = 0;
 
     NevaThread* target = sched_lookup_pid_locked(pid);
-    if (target && __atomic_load_n(&target->state, __ATOMIC_ACQUIRE) >= THREAD_DYING) {
+    if (target
+        && (target == g_kreaper || target->address_space == NULL
+            || __atomic_load_n(&target->state, __ATOMIC_ACQUIRE) >= THREAD_DYING)) {
         target = NULL;
     }
 
