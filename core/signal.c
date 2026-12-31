@@ -127,66 +127,94 @@ int signal_prepare_user_frame(TrapFrame* frame, NevaThread* thread) {
     return 0;
 }
 
+[[noreturn]] extern void restore_context_and_eret(uint64_t sp);
+
 [[gnu::noinline, gnu::cold]] static uint64_t signal_prepare_user_return_slow(
-    TrapFrame* frame) {
+    TrapFrame* frame, int* switched_out) {
+    *switched_out = 0;
     uint64_t flags = scheduler_signal_state_lock();
     NevaThread* current = scheduler_current_thread();
     if (current && arch_trap_frame_is_user(frame)
         && current->state == THREAD_STOPPED) {
         scheduler_signal_state_unlock(flags);
         scheduler_complete_handoff();
-        return scheduler_switch((uint64_t)frame);
+        *switched_out = 1;
+        return scheduler_switch((uint64_t)(uintptr_t)frame);
     }
     int fatal_signal = signal_prepare_user_frame(frame, current);
     scheduler_signal_state_unlock(flags);
     if (fatal_signal < 0) {
         // A mask change (including sigsuspend) can expose a pending stop.
         // Stop it through the scheduler; it is never a default-fatal signal.
-        (void)scheduler_signal_thread(current, -fatal_signal);
+        int stop_res = scheduler_signal_thread(current, -fatal_signal);
         if (current->signals.suspended_mask) {
             (void)scheduler_signal_suspend(current, current->signals.blocked, frame);
         }
         scheduler_complete_handoff();
-        return scheduler_switch((uint64_t)frame);
+        uint64_t next_sp = scheduler_switch((uint64_t)(uintptr_t)frame);
+        if (stop_res == 0 || next_sp != (uint64_t)(uintptr_t)frame
+            || scheduler_current_thread() != current) {
+            *switched_out = 1;
+        }
+        return next_sp;
     }
     if (fatal_signal > 0) {
         scheduler_current_thread()->exit_signal = (uint32_t)fatal_signal;
         scheduler_return_safe_point();
         scheduler_kill_current(128 + fatal_signal);
     }
-    return (uint64_t)frame;
+    return (uint64_t)(uintptr_t)frame;
 }
 
 uint64_t signal_prepare_user_return(TrapFrame* frame) {
-    if (!frame || !arch_trap_frame_is_user(frame)) {
-        return (uint64_t)frame;
-    }
-    NevaThread* current = scheduler_current_thread();
-    if (!current) return (uint64_t)frame;
-    uint8_t staged = __atomic_load_n(&current->ipc_reply_staged, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(staged != 0U, 0)) {
-        __atomic_store_n(&current->ipc_reply_staged, 0U, __ATOMIC_RELAXED);
-        if (staged > NEVA_IPC_REPLY_STAGED_MAX) {
-            staged = NEVA_IPC_REPLY_STAGED_MAX;
+    int on_retired_stack = 0;
+    for (;;) {
+        if (!frame || !arch_trap_frame_is_user(frame)) {
+            return (uint64_t)(uintptr_t)frame;
         }
-        for (uint8_t i = 0; i < staged; i++) {
-            frame->x[i] = current->ipc_reply_x[i];
+        NevaThread* current = scheduler_current_thread();
+        if (!current) return (uint64_t)(uintptr_t)frame;
+        uint8_t staged = __atomic_load_n(&current->ipc_reply_staged, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(staged != 0U, 0)) {
+            __atomic_store_n(&current->ipc_reply_staged, 0U, __ATOMIC_RELAXED);
+            if (staged > NEVA_IPC_REPLY_STAGED_MAX) {
+                staged = NEVA_IPC_REPLY_STAGED_MAX;
+            }
+            for (uint8_t i = 0; i < staged; i++) {
+                frame->x[i] = current->ipc_reply_x[i];
+            }
         }
+        if (__builtin_expect(
+                current->service_recv_resume_handle != NEVA_INVALID_HANDLE, 0)) {
+            service_syscall_recv_resume(frame, current);
+        }
+        if (__builtin_expect(
+                current->waitset_resume_handle != NEVA_INVALID_HANDLE, 0)) {
+            waitset_syscall_wait_resume(frame, current);
+        }
+        service_process_refresh_job_control(current);
+        if (__builtin_expect(
+                __atomic_load_n(&current->signals.pending, __ATOMIC_ACQUIRE) == 0U
+                && __atomic_load_n(&current->state, __ATOMIC_ACQUIRE) != THREAD_STOPPED,
+                1)) {
+            return (uint64_t)(uintptr_t)frame;
+        }
+        if (on_retired_stack) {
+            // A prior stop-switch already retired the previous thread while
+            // this CPU's stack pointer is still on its kernel stack. Pivot
+            // onto the incoming thread's kernel stack before running the slow
+            // path (which may release the retired thread's on_cpu pin).
+            restore_context_and_eret((uint64_t)(uintptr_t)frame);
+        }
+        int switched = 0;
+        uint64_t next_sp = signal_prepare_user_return_slow(frame, &switched);
+        if (!switched) {
+            return next_sp;
+        }
+        if (next_sp != (uint64_t)(uintptr_t)frame
+            || scheduler_current_thread() != current) {
+            on_retired_stack = 1;
+        }
+        frame = (TrapFrame*)(uintptr_t)next_sp;
     }
-    if (__builtin_expect(
-            current->service_recv_resume_handle != NEVA_INVALID_HANDLE, 0)) {
-        service_syscall_recv_resume(frame, current);
-    }
-    if (__builtin_expect(
-            current->waitset_resume_handle != NEVA_INVALID_HANDLE, 0)) {
-        waitset_syscall_wait_resume(frame, current);
-    }
-    service_process_refresh_job_control(current);
-    if (__builtin_expect(
-            __atomic_load_n(&current->signals.pending, __ATOMIC_ACQUIRE) == 0U
-            && __atomic_load_n(&current->state, __ATOMIC_ACQUIRE) != THREAD_STOPPED,
-            1)) {
-        return (uint64_t)frame;
-    }
-    return signal_prepare_user_return_slow(frame);
 }

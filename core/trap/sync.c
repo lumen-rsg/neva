@@ -291,6 +291,11 @@ void waitset_syscall_wait_resume(TrapFrame* frame, NevaThread* thread) {
 
 TrapSyscallResult trap_sys_waitset_wait(TrapFrame* frame) {
     NevaThread* current = scheduler_current_thread();
+    if (current) {
+        current->waitset_resume_handle = NEVA_INVALID_HANDLE;
+        current->waitset_resume_out_va = 0;
+        current->waitset_resume_max_items = 0;
+    }
     uint64_t ws_handle = frame->x[0];
     uint64_t out_items_va = frame->x[1];
     uint64_t max_items = frame->x[2];

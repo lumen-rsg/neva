@@ -207,6 +207,9 @@ void service_syscall_recv_resume(TrapFrame* frame, NevaThread* server) {
 }
 
 int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
+    if (server) {
+        server->service_recv_resume_handle = NEVA_INVALID_HANDLE;
+    }
     if (!frame || !server || frame->x[0] > UINT32_MAX
         || service_deadline_expired(frame->x[1])) {
         frame->x[0] = (uint64_t)(int64_t)(service_deadline_expired(frame->x[1])

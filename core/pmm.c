@@ -462,18 +462,6 @@ static inline size_t block_size(int order) {
     return (size_t)1 << order;
 }
 
-static void mark_block_free_full(size_t idx, int order) {
-    uint64_t head_val = pmm_meta_pack(0, 0, 0, PAGE_STATE_FREE_HEAD,
-                                      (uint32_t)order, PMM_FRAME_FREE, 0);
-    uint64_t tail_val = pmm_meta_pack(0, 0, 0, PAGE_STATE_FREE_TAIL,
-                                      ORDER_INVALID, PMM_FRAME_FREE, 0);
-    pmm_meta_store(idx, head_val);
-    size_t pages = block_size(order);
-    for (size_t i = 1; i < pages; i++) {
-        pmm_meta_store(idx + i, tail_val);
-    }
-}
-
 static int block_metadata_matches_full(size_t idx, int order,
                                        PageState head, PageState tail) {
     size_t pages = block_size(order);
@@ -963,7 +951,10 @@ static uintptr_t pcp_alloc_order0(PmmAllocationClass allocation_class) {
 // Initialization helpers
 // ============================================================================
 
-// Free a contiguous range of pages by splitting into largest aligned blocks
+// Free a contiguous range of pages by splitting into largest aligned blocks.
+// Init-only: pmm_init_mapped() already initialized every unreserved bank page
+// to PAGE_STATE_FREE_TAIL while caches are off, so only the single block head
+// entry needs a non-atomic write here.
 static void buddy_free_range(size_t first, size_t last) {
     size_t pos = first;
     while (pos < last) {
@@ -975,7 +966,9 @@ static void buddy_free_range(size_t first, size_t last) {
                 break;
             }
         }
-        mark_block_free_full(pos, max_order);
+        g_pmm_ro.page_meta[pos] = pmm_meta_pack(0, 0, 0, PAGE_STATE_FREE_HEAD,
+                                                (uint32_t)max_order,
+                                                PMM_FRAME_FREE, 0);
         free_list_push(max_order, pos);
         pos += block_size(max_order);
     }
