@@ -377,8 +377,9 @@ int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
         call->caller_sched_index = caller->sched_index;
         call->caller_exec_generation = exec_gen;
         call->caller_address_space = caller->address_space;
-        call->caller_euid = caller->euid;
-        call->caller_egid = caller->egid;
+        NevaCredSnapshot caller_cred = thread_cred_snapshot(caller_leader);
+        call->caller_euid = caller_cred.euid;
+        call->caller_egid = caller_cred.egid;
         call->binding_generation = 0;
         call->method = (uint32_t)frame->x[1];
         call->remote_object_type = remote->base.type;

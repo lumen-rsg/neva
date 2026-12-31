@@ -202,7 +202,13 @@ typedef struct NevaThread {
     // Per-thread memory ownership tracking
     void* owned_allocs;          // Validated intrusive list head (BlockHeader*, opaque here)
 
-    // User identity (POSIX-like credentials)
+    // User identity (POSIX-like credentials).
+    // The thread-group leader's cred_lock serializes all credential mutations,
+    // sibling publication (SYS_THREAD_CREATE), and sibling synchronization.
+    // cred_seq is incremented odd->even around leader updates so lock-free
+    // readers can snapshot consistent credentials across lock hierarchies.
+    SpinLock cred_lock;         // Leader-owned IRQ-safe credential lock
+    uint32_t cred_seq;          // Seqlock counter on leader (even = stable)
     uint16_t uid;               // Real UID (0 = root)
     uint16_t gid;               // Real GID (0 = root group)
     uint16_t euid;              // Effective UID (used for permission checks)
@@ -294,6 +300,100 @@ static inline NevaThread* thread_process_leader(NevaThread* thread) {
     return (thread && thread->thread_group_leader)
         ? thread->thread_group_leader : thread;
 }
+
+static inline const NevaThread* thread_process_leader_const(
+    const NevaThread* thread) {
+    return (thread && thread->thread_group_leader)
+        ? thread->thread_group_leader : thread;
+}
+
+typedef struct {
+    uint16_t uid;
+    uint16_t gid;
+    uint16_t euid;
+    uint16_t egid;
+    uint16_t suid;
+    uint16_t sgid;
+} NevaCredSnapshot;
+
+static inline uint64_t thread_cred_lock(NevaThread* owner) {
+    if (!owner) return 0;
+#if !defined(NEVA_HOST_TEST) && defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
+    return spinlock_acquire_irqsave(&owner->cred_lock);
+#else
+    for (;;) {
+        if (__atomic_exchange_n(&owner->cred_lock.lock, 1U,
+                                __ATOMIC_ACQUIRE) == 0U) {
+            return 0;
+        }
+        while (__atomic_load_n(&owner->cred_lock.lock,
+                               __ATOMIC_RELAXED) != 0U) {
+        }
+    }
+#endif
+}
+
+static inline void thread_cred_unlock(NevaThread* owner, uint64_t irq_state) {
+    if (!owner) return;
+#if !defined(NEVA_HOST_TEST) && defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
+    spinlock_release_irqrestore(&owner->cred_lock, irq_state);
+#else
+    (void)irq_state;
+    __atomic_store_n(&owner->cred_lock.lock, 0U, __ATOMIC_RELEASE);
+#endif
+}
+
+static inline void thread_cred_write_begin_locked(NevaThread* owner) {
+    uint32_t seq = __atomic_load_n(&owner->cred_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&owner->cred_seq, seq + 1U, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+static inline void thread_cred_write_end_locked(NevaThread* owner) {
+    uint32_t seq = __atomic_load_n(&owner->cred_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&owner->cred_seq, seq + 1U, __ATOMIC_RELEASE);
+}
+
+static inline void thread_cred_copy_locked(NevaThread* dst,
+                                           const NevaThread* owner) {
+    if (!dst || !owner) return;
+    uint8_t ngroups = owner->ngroups;
+    if (ngroups > 16U) ngroups = 16U;
+    __atomic_store_n(&dst->uid, owner->uid, __ATOMIC_RELEASE);
+    __atomic_store_n(&dst->gid, owner->gid, __ATOMIC_RELEASE);
+    __atomic_store_n(&dst->euid, owner->euid, __ATOMIC_RELEASE);
+    __atomic_store_n(&dst->egid, owner->egid, __ATOMIC_RELEASE);
+    __atomic_store_n(&dst->suid, owner->suid, __ATOMIC_RELEASE);
+    __atomic_store_n(&dst->sgid, owner->sgid, __ATOMIC_RELEASE);
+    for (uint8_t i = 0; i < 16U; i++) {
+        __atomic_store_n(&dst->groups[i],
+                         i < ngroups ? owner->groups[i] : 0U,
+                         __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&dst->ngroups, ngroups, __ATOMIC_RELEASE);
+}
+
+static inline NevaCredSnapshot thread_cred_snapshot(const NevaThread* thread) {
+    NevaCredSnapshot snap = { 0 };
+    const NevaThread* owner = thread_process_leader_const(thread);
+    if (!owner) return snap;
+    for (;;) {
+        uint32_t seq1 = __atomic_load_n(&owner->cred_seq, __ATOMIC_ACQUIRE);
+        if ((seq1 & 1U) != 0U) continue;
+        snap.uid = __atomic_load_n(&owner->uid, __ATOMIC_RELAXED);
+        snap.gid = __atomic_load_n(&owner->gid, __ATOMIC_RELAXED);
+        snap.euid = __atomic_load_n(&owner->euid, __ATOMIC_RELAXED);
+        snap.egid = __atomic_load_n(&owner->egid, __ATOMIC_RELAXED);
+        snap.suid = __atomic_load_n(&owner->suid, __ATOMIC_RELAXED);
+        snap.sgid = __atomic_load_n(&owner->sgid, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t seq2 = __atomic_load_n(&owner->cred_seq, __ATOMIC_RELAXED);
+        if (seq1 == seq2) return snap;
+    }
+}
+
+void service_process_sync_credentials(NevaThread* thread);
+void service_process_sync_credentials_locked(NevaThread* owner);
 
 // Scheduler Contract
 // Publishes a constructed thread, or returns -1 without taking ownership.

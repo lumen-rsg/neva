@@ -191,11 +191,11 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame, NevaThread* current) {
         break;
 
     case SYS_GETUID:
-        frame->x[0] = (uint64_t)current->uid;
+        frame->x[0] = (uint64_t)thread_cred_snapshot(current).uid;
         break;
 
     case SYS_GETGID:
-        frame->x[0] = (uint64_t)current->gid;
+        frame->x[0] = (uint64_t)thread_cred_snapshot(current).gid;
         break;
 
     case SYS_SETUID:
@@ -207,11 +207,11 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame, NevaThread* current) {
         break;
 
     case SYS_GETEUID:
-        frame->x[0] = (uint64_t)current->euid;
+        frame->x[0] = (uint64_t)thread_cred_snapshot(current).euid;
         break;
 
     case SYS_GETEGID:
-        frame->x[0] = (uint64_t)current->egid;
+        frame->x[0] = (uint64_t)thread_cred_snapshot(current).egid;
         break;
 
     case SYS_SETEUID:
@@ -243,7 +243,7 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame, NevaThread* current) {
         break;
 
     case SYS_CREATE_IPC_CONSOLE:
-        trap_sys_create_ipc_console(frame);
+        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
         break;
 
     case SYS_HANDLE_CLOSE:

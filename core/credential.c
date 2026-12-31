@@ -106,12 +106,25 @@ int credential_apply(NevaThread* caller, NevaObject* obj) {
         return -1;
     }
 
-    owner->uid = token->uid;
-    owner->euid = token->uid;
-    owner->suid = token->uid;
-    owner->gid = token->gid;
-    owner->egid = token->gid;
-    owner->sgid = token->gid;
-    owner->ngroups = 0;
+    uint64_t cred_irq = thread_cred_lock(owner);
+    thread_cred_write_begin_locked(owner);
+    __atomic_store_n(&owner->uid, token->uid, __ATOMIC_RELAXED);
+    __atomic_store_n(&owner->euid, token->uid, __ATOMIC_RELAXED);
+    __atomic_store_n(&owner->suid, token->uid, __ATOMIC_RELAXED);
+    __atomic_store_n(&owner->gid, token->gid, __ATOMIC_RELAXED);
+    __atomic_store_n(&owner->egid, token->gid, __ATOMIC_RELAXED);
+    __atomic_store_n(&owner->sgid, token->gid, __ATOMIC_RELAXED);
+    for (uint8_t i = 0; i < 16U; i++) {
+        __atomic_store_n(&owner->groups[i], 0U, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&owner->ngroups, 0U, __ATOMIC_RELAXED);
+    thread_cred_write_end_locked(owner);
+    if (caller != owner) {
+        thread_cred_copy_locked(caller, owner);
+    }
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
+    service_process_sync_credentials_locked(owner);
+#endif
+    thread_cred_unlock(owner, cred_irq);
     return 0;
 }

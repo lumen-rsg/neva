@@ -41,10 +41,11 @@ NevaProcessObject* proc_object_create(NevaThread* thread,
     process->last_transition = initial_state == NEVA_PROCESS_RUNNING
         ? NEVA_PROCESS_TRANSITION_RUNNING : NEVA_PROCESS_TRANSITION_CREATED;
     process->state_sequence = 1;
-    process->uid = thread->uid;
-    process->gid = thread->gid;
-    process->euid = thread->euid;
-    process->egid = thread->egid;
+    NevaCredSnapshot cred = thread_cred_snapshot(thread);
+    process->uid = cred.uid;
+    process->gid = cred.gid;
+    process->euid = cred.euid;
+    process->egid = cred.egid;
     return process;
 }
 
@@ -172,8 +173,7 @@ void service_process_exec_committed(NevaThread* thread) {
     service_cancel_calls(thread->id);
 }
 
-void service_process_sync_credentials(NevaThread* thread) {
-    NevaThread* owner = thread_process_leader(thread);
+void service_process_sync_credentials_locked(NevaThread* owner) {
     if (!owner) return;
     if (owner->service_process) {
         NevaProcessObject* process = owner->service_process;
@@ -185,26 +185,30 @@ void service_process_sync_credentials(NevaThread* thread) {
         spinlock_release(&process->lock);
         spinlock_irq_restore(flags);
     }
-    if (__atomic_load_n(&owner->tg_live_threads, __ATOMIC_ACQUIRE) <= 1U) {
+    // Caller holds owner->cred_lock, serializing against SYS_THREAD_CREATE.
+    // Never skip if any sibling is live or unreaped, or if leader exited early.
+    if (!__atomic_load_n(&owner->tg_leader_exited_early, __ATOMIC_ACQUIRE)
+        && __atomic_load_n(&owner->tg_live_threads, __ATOMIC_ACQUIRE) <= 1U
+        && __atomic_load_n(&owner->tg_unreaped_siblings, __ATOMIC_ACQUIRE)
+               == 0U) {
         return;
     }
     for (int i = 0; i < NEVA_MAX_THREADS; i++) {
         NevaThread* sibling = scheduler_get_thread(i);
         if (!sibling) continue;
         if (sibling != owner && sibling->thread_group_leader == owner) {
-            sibling->uid = owner->uid;
-            sibling->gid = owner->gid;
-            sibling->euid = owner->euid;
-            sibling->egid = owner->egid;
-            sibling->suid = owner->suid;
-            sibling->sgid = owner->sgid;
-            sibling->ngroups = owner->ngroups;
-            for (uint8_t g = 0; g < owner->ngroups && g < 16U; g++) {
-                sibling->groups[g] = owner->groups[g];
-            }
+            thread_cred_copy_locked(sibling, owner);
         }
         scheduler_thread_release(sibling);
     }
+}
+
+void service_process_sync_credentials(NevaThread* thread) {
+    NevaThread* owner = thread_process_leader(thread);
+    if (!owner) return;
+    uint64_t cred_irq = thread_cred_lock(owner);
+    service_process_sync_credentials_locked(owner);
+    thread_cred_unlock(owner, cred_irq);
 }
 
 void service_process_stopped(NevaThread* thread, int exit_status) {

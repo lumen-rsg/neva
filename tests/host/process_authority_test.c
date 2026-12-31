@@ -46,6 +46,47 @@ int main(void) {
     failed += expect(!process_may_register_name(&alice, "system"),
                      "system namespace denied");
 
+    // Multithreaded sibling threads must consult the leader's synchronized
+    // credentials rather than a stale per-thread euid=0 copy.
+    NevaThread alice_sibling = { 0 };
+    alice_sibling.id = 6;
+    alice_sibling.tgid = alice.id;
+    alice_sibling.thread_group_leader = &alice;
+    alice_sibling.address_space = &user_space;
+    alice_sibling.uid = alice_sibling.euid = alice_sibling.suid = 0;
+
+    NevaThread root_sibling = { 0 };
+    root_sibling.id = 7;
+    root_sibling.tgid = root.id;
+    root_sibling.thread_group_leader = &root;
+    root_sibling.address_space = &user_space;
+    root_sibling.uid = root_sibling.euid = root_sibling.suid = 1000;
+
+    failed += expect(!process_may_signal(&alice_sibling, &root),
+                     "sibling with stale euid=0 cannot signal root");
+    failed += expect(!process_may_signal(&alice_sibling, &bob),
+                     "sibling with stale euid=0 cannot signal cross-uid");
+    failed += expect(process_may_signal(&alice_sibling, &alice),
+                     "sibling can signal its own leader");
+    failed += expect(process_may_signal(&alice, &alice_sibling),
+                     "leader can signal its own sibling");
+    failed += expect(process_may_signal(&alice_sibling, &alice_peer),
+                     "sibling can signal same-uid peer");
+    failed += expect(!process_may_inspect(&alice_sibling, &root),
+                     "sibling with stale euid=0 cannot inspect root");
+    failed += expect(!process_may_inspect(&alice_sibling, &bob),
+                     "sibling with stale euid=0 cannot inspect cross-uid");
+    failed += expect(process_may_inspect(&alice_sibling, &alice_peer),
+                     "sibling can inspect same-uid peer");
+    failed += expect(!process_may_register_name(&alice_sibling, "system.service"),
+                     "sibling with stale euid=0 cannot register system name");
+    failed += expect(process_may_register_name(&alice_sibling, "user.1000.service"),
+                     "sibling can register leader uid namespace");
+    failed += expect(process_may_signal(&root_sibling, &bob),
+                     "root sibling inherits leader root signal authority");
+    failed += expect(process_may_inspect(&root_sibling, &bob),
+                     "root sibling inherits leader root inspect authority");
+
     if (failed == 0) puts("process_authority_test: PASS");
     return failed == 0 ? 0 : 1;
 }

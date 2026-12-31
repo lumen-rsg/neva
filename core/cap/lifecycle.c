@@ -415,6 +415,15 @@ void process_handle_release_all(NevaThread* t) {
     cap_table_release(table);
 }
 
+static int cap_caller_may_revoke_holder(const NevaThread* caller,
+                                        const NevaThread* holder) {
+    if (!caller || !holder) return 0;
+    NevaCredSnapshot caller_cred = thread_cred_snapshot(caller);
+    if (caller_cred.euid == 0U) return 1;
+    NevaCredSnapshot holder_cred = thread_cred_snapshot(holder);
+    return holder_cred.euid != 0U && holder_cred.euid == caller_cred.euid;
+}
+
 int process_handle_revoke(NevaThread* caller, neva_handle_t handle,
                           uint32_t target_pid) {
     caller = cap_owner(caller);
@@ -441,12 +450,20 @@ int process_handle_revoke(NevaThread* caller, neva_handle_t handle,
         RevokeCandidate candidates[HANDLE_CLOSE_BATCH_CAP];
         uint32_t cand_count = 0;
         int more = 0;
+        int access_denied = 0;
 
         irq_state = spinlock_acquire_irqsave(stripe);
         for (CapRef* cur = obj->cap_refs; cur; cur = cur->next) {
             NevaThread* holder = cur->holder;
             if (!holder || holder == caller) continue;
             if (target_pid != 0U && holder->id != target_pid) continue;
+            if (!cap_caller_may_revoke_holder(caller, holder)) {
+                if (target_pid != 0U) {
+                    access_denied = 1;
+                    break;
+                }
+                continue;
+            }
             if (cand_count >= HANDLE_CLOSE_BATCH_CAP) {
                 more = 1;
                 break;
@@ -471,6 +488,13 @@ int process_handle_revoke(NevaThread* caller, neva_handle_t handle,
         spinlock_release(stripe);
         spinlock_irq_restore(irq_state);
 
+        if (access_denied) {
+            for (uint32_t i = 0; i < cand_count; i++) {
+                cap_table_release(candidates[i].table);
+            }
+            object_release(obj);
+            return NEVA_STATUS_ACCESS_DENIED;
+        }
         if (cand_count == 0U) break;
 
         NevaObject* domains[HANDLE_CLOSE_BATCH_CAP] = { 0 };
@@ -488,24 +512,28 @@ int process_handle_revoke(NevaThread* caller, neva_handle_t handle,
                 HandleEntry* holder_entry = &target_table->entries[slot];
                 if (holder_entry->obj == obj) {
                     NevaThread* holder = target_table->owner;
-                    if (cap_table_attached_locked(holder, target_table)) {
-                        if (is_event) {
-                            record_revoked_event_pid(revoked_holder_pids,
-                                                     &revoked_count,
-                                                     holder->id);
+                    if (!cap_caller_may_revoke_holder(caller, holder)) {
+                        if (target_pid != 0U) access_denied = 1;
+                    } else {
+                        if (cap_table_attached_locked(holder, target_table)) {
+                            if (is_event) {
+                                record_revoked_event_pid(revoked_holder_pids,
+                                                         &revoked_count,
+                                                         holder->id);
+                            }
+                            if (holder_entry->domain_accounted
+                                && holder->service_domain) {
+                                NevaObject* dom =
+                                    (NevaObject*)(void*)holder->service_domain;
+                                cap_object_inc_ref(dom);
+                                domains[domain_count++] = dom;
+                            }
                         }
-                        if (holder_entry->domain_accounted
-                            && holder->service_domain) {
-                            NevaObject* dom =
-                                (NevaObject*)(void*)holder->service_domain;
-                            cap_object_inc_ref(dom);
-                            domains[domain_count++] = dom;
-                        }
+                        detached = capref_unlink_locked(obj, holder_entry);
+                        cap_clear_entry_locked(target_table, slot);
+                        // Caller holds an explicit pin on obj so ref_count stays > 0.
+                        (void)cap_object_drop_atomic(obj);
                     }
-                    detached = capref_unlink_locked(obj, holder_entry);
-                    cap_clear_entry_locked(target_table, slot);
-                    // Caller holds an explicit pin on obj so ref_count stays > 0.
-                    (void)cap_object_drop_atomic(obj);
                 }
             }
             cap_table_unlock(target_table, irq_state);
@@ -527,6 +555,10 @@ int process_handle_revoke(NevaThread* caller, neva_handle_t handle,
                 event_capability_removed((NevaEvent*)obj,
                                          revoked_holder_pids[i]);
             }
+        }
+        if (access_denied) {
+            object_release(obj);
+            return NEVA_STATUS_ACCESS_DENIED;
         }
         if (!more) break;
     }

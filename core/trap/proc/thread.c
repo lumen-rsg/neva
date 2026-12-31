@@ -43,6 +43,14 @@ void trap_sys_thread_create(TrapFrame* frame) {
         return;
     }
 
+    if (req.parent_tid_va != 0
+        && !user_range_accessible(leader->address_space,
+                                  (uintptr_t)req.parent_tid_va,
+                                  sizeof(uint32_t), 1)) {
+        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+        return;
+    }
+
     NevaThread* sibling = (NevaThread*)kmalloc(sizeof(NevaThread));
     uint8_t* kstack = (uint8_t*)kmalloc(16384);
     if (!sibling || !kstack) {
@@ -53,7 +61,6 @@ void trap_sys_thread_create(TrapFrame* frame) {
     }
 
     object_init(&sibling->base, NULL);
-    sibling->id = scheduler_alloc_pid();
     sibling->tgid = leader->id;
     sibling->thread_group_leader = leader;
     sibling->address_space = leader->address_space;
@@ -67,18 +74,6 @@ void trap_sys_thread_create(TrapFrame* frame) {
     sibling->start_time_ns = timekeeping_monotonic_ns();
     for (size_t i = 0; i < sizeof(sibling->comm); i++) {
         sibling->comm[i] = leader->comm[i];
-    }
-
-    sibling->uid = leader->uid;
-    sibling->gid = leader->gid;
-    sibling->euid = leader->euid;
-    sibling->egid = leader->egid;
-    sibling->suid = leader->suid;
-    sibling->sgid = leader->sgid;
-    sibling->ngroups = leader->ngroups;
-    sibling->capability_sandboxed = leader->capability_sandboxed;
-    for (int i = 0; i < leader->ngroups && i < 16; i++) {
-        sibling->groups[i] = leader->groups[i];
     }
     sibling->service_domain = leader->service_domain;
 
@@ -97,24 +92,43 @@ void trap_sys_thread_create(TrapFrame* frame) {
     kmalloc_track(sibling, sibling);
     kmalloc_track(kstack, sibling);
 
-    if (req.parent_tid_va != 0) {
-        uint32_t tid = sibling->id;
-        if (copy_to_user(leader->address_space, (uintptr_t)req.parent_tid_va,
-                         &tid, sizeof(tid)) < 0) {
-            kfree_thread_owned(sibling);
-            frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_FAULT;
-            return;
+    // Serialize credential snapshot + thread-group publication against
+    // concurrent set*id/setgroups/credential_apply so a newly published
+    // sibling can never retain stale pre-drop credentials.
+    uint32_t tid = 0;
+    NevaStatus add_status = NEVA_STATUS_OK;
+    uint64_t cred_irq = thread_cred_lock(leader);
+    if (leader->tg_exiting) {
+        add_status = NEVA_STATUS_BAD_STATE;
+    } else if (__atomic_load_n(&leader->tg_live_threads, __ATOMIC_ACQUIRE)
+               >= 64U) {
+        add_status = NEVA_STATUS_LIMIT_REACHED;
+    } else {
+        thread_cred_copy_locked(sibling, leader);
+        sibling->capability_sandboxed = leader->capability_sandboxed;
+        tid = scheduler_alloc_pid();
+        sibling->id = tid;
+        if (scheduler_add_group_thread(leader, sibling) < 0) {
+            add_status = NEVA_STATUS_LIMIT_REACHED;
         }
     }
+    thread_cred_unlock(leader, cred_irq);
 
-    if (scheduler_add_group_thread(leader, sibling) < 0) {
+    if (add_status != NEVA_STATUS_OK) {
         kfree_thread_owned(sibling);
-        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_LIMIT_REACHED;
+        frame->x[0] = (uint64_t)(int64_t)add_status;
         return;
     }
 
+    // Write *parent_tid_va only after publication succeeds so LIMIT_REACHED
+    // never dirties user memory with an uncommitted TID.
+    if (req.parent_tid_va != 0) {
+        (void)copy_to_user(leader->address_space, (uintptr_t)req.parent_tid_va,
+                           &tid, sizeof(tid));
+    }
+
     arch_cpu_send_event();
-    frame->x[0] = sibling->id;
+    frame->x[0] = tid;
 }
 
 void trap_sys_set_tid_address(TrapFrame* frame) {

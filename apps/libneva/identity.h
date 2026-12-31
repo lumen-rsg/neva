@@ -19,11 +19,11 @@ static inline uint16_t neva_getgid(void) {
     return (uint16_t)neva_arch_syscall0(SYS_GETGID);
 }
 
-static inline int neva_setuid(uint16_t uid) {
+static inline int neva_setuid(uint32_t uid) {
     return (int)neva_arch_syscall1(SYS_SETUID, (uint64_t)uid);
 }
 
-static inline int neva_setgid(uint16_t gid) {
+static inline int neva_setgid(uint32_t gid) {
     return (int)neva_arch_syscall1(SYS_SETGID, (uint64_t)gid);
 }
 
@@ -35,11 +35,11 @@ static inline uint16_t neva_getegid(void) {
     return (uint16_t)neva_arch_syscall0(SYS_GETEGID);
 }
 
-static inline int neva_seteuid(uint16_t euid) {
+static inline int neva_seteuid(uint32_t euid) {
     return (int)neva_arch_syscall1(SYS_SETEUID, (uint64_t)euid);
 }
 
-static inline int neva_setegid(uint16_t egid) {
+static inline int neva_setegid(uint32_t egid) {
     return (int)neva_arch_syscall1(SYS_SETEGID, (uint64_t)egid);
 }
 

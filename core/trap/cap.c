@@ -1,6 +1,7 @@
 #include "trap_internal.h"
 #include "handle.h"
 #include "neva_abi.h"
+#include "process_authority.h"
 #include "service_runtime.h"
 #include "user_access.h"
 
@@ -90,7 +91,23 @@ void trap_sys_revoke(TrapFrame* frame) {
     NevaThread* current = scheduler_current_thread();
     neva_handle_t handle = (neva_handle_t)frame->x[0];
     uint32_t target_pid = (uint32_t)frame->x[1];
-    frame->x[0] = (uint64_t)process_handle_revoke(current, handle, target_pid);
+    if (target_pid != 0U) {
+        NevaThread* target = scheduler_find_by_pid(target_pid);
+        if (target) {
+            NevaThread* target_owner = thread_process_leader(target);
+            int allowed = target_owner && target_owner->address_space != NULL
+                && process_may_inspect(current, target_owner);
+            uint32_t normalized_pid = target_owner ? target_owner->id : target_pid;
+            scheduler_thread_release(target);
+            if (!allowed) {
+                frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED;
+                return;
+            }
+            target_pid = normalized_pid;
+        }
+    }
+    frame->x[0] = (uint64_t)(int64_t)process_handle_revoke(
+        current, handle, target_pid);
 }
 
 void trap_sys_handle_close(TrapFrame* frame) {

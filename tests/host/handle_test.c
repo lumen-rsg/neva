@@ -624,11 +624,13 @@ int main(void) {
     failed += expect(
         cap_rpc_method_rights(NEVA_OBJECT_SYSTEM, SYSTEM_RPC_UPTIME)
             == HANDLE_RIGHT_READ
+        && cap_rpc_method_rights(NEVA_OBJECT_SYSTEM, SYSTEM_RPC_SET_COMM)
+            == HANDLE_RIGHT_WRITE
         && cap_rpc_method_rights(NEVA_OBJECT_SYSTEM, SYSTEM_RPC_POWEROFF)
             == HANDLE_RIGHT_ADMIN
         && cap_rpc_method_rights(NEVA_OBJECT_SYSTEM, SYSTEM_RPC_REBOOT)
             == HANDLE_RIGHT_ADMIN,
-        "system poweroff/reboot RPCs require ADMIN while queries require READ");
+        "system RPCs enforce READ/WRITE/ADMIN rights by method");
 
     {
         NevaThread scaled = { .id = 30 };
@@ -707,6 +709,129 @@ int main(void) {
                          "non-query SHM RPC still requires HANDLE_RIGHT_RPC");
         if (denied_unknown) object_release(denied_unknown);
         process_handle_release_all(&shm_proc);
+    }
+
+    {
+        NevaObject shared_obj;
+        object_init(&shared_obj, &test_vtable);
+
+        NevaThread root_proc = { .id = 50, .uid = 0, .euid = 0, .suid = 0 };
+        NevaThread alice = { .id = 51, .uid = 1000, .euid = 1000, .suid = 1000 };
+        NevaThread alice_peer = { .id = 52, .uid = 1000, .euid = 1000, .suid = 1000 };
+        NevaThread bob = { .id = 53, .uid = 1001, .euid = 1001, .suid = 1001 };
+        NevaThread alice_sibling = {
+            .id = 54,
+            .tgid = 51,
+            .thread_group_leader = &alice,
+            .euid = 0, // Stale sibling copy must never bypass leader euid=1000.
+        };
+
+        failed += expect(handle_table_init(&root_proc) == 0
+                         && handle_table_init(&alice) == 0
+                         && handle_table_init(&alice_peer) == 0
+                         && handle_table_init(&bob) == 0,
+                         "revoke authorization process tables initialized");
+
+        neva_handle_t root_h = process_handle_register(
+            &root_proc, &shared_obj, HANDLE_RIGHT_ALL);
+        neva_handle_t alice_h = process_handle_register(
+            &alice, &shared_obj, HANDLE_RIGHT_ALL);
+        neva_handle_t alice_no_xfer = process_handle_register(
+            &alice, &shared_obj, HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC);
+        neva_handle_t alice_peer_h = process_handle_register(
+            &alice_peer, &shared_obj, HANDLE_RIGHT_ALL);
+        neva_handle_t bob_h = process_handle_register(
+            &bob, &shared_obj, HANDLE_RIGHT_ALL);
+
+        failed += expect(
+            process_handle_revoke(&alice, alice_no_xfer, alice_peer.id) < 0,
+            "revoke without TRANSFER right fails");
+        failed += expect_process_object(
+            &alice_peer, alice_peer_h, HANDLE_RIGHT_RPC, &shared_obj,
+            "peer handle survives failed no-transfer revoke");
+
+        failed += expect(
+            process_handle_revoke(&alice, alice_h, root_proc.id)
+                == NEVA_STATUS_ACCESS_DENIED,
+            "unprivileged process cannot targeted-revoke root handle");
+        failed += expect_process_object(
+            &root_proc, root_h, HANDLE_RIGHT_RPC, &shared_obj,
+            "root handle remains live after unauthorized targeted revoke");
+
+        failed += expect(
+            process_handle_revoke(&alice, alice_h, bob.id)
+                == NEVA_STATUS_ACCESS_DENIED,
+            "unprivileged process cannot targeted-revoke cross-UID handle");
+        failed += expect_process_object(
+            &bob, bob_h, HANDLE_RIGHT_RPC, &shared_obj,
+            "cross-UID handle remains live after unauthorized targeted revoke");
+
+        failed += expect(
+            process_handle_revoke(&alice_sibling, alice_h, root_proc.id)
+                == NEVA_STATUS_ACCESS_DENIED,
+            "sibling with stale euid=0 cannot revoke root handle");
+        failed += expect_process_object(
+            &root_proc, root_h, HANDLE_RIGHT_RPC, &shared_obj,
+            "root handle remains live after sibling revoke attempt");
+
+        failed += expect(
+            process_handle_revoke(&alice, alice_h, 0U) == 0,
+            "unprivileged revoke-all succeeds for authorized peers only");
+        failed += expect_process_object(
+            &alice_peer, alice_peer_h, HANDLE_RIGHT_RPC, NULL,
+            "unprivileged revoke-all revokes same-UID peer handle");
+        failed += expect_process_object(
+            &root_proc, root_h, HANDLE_RIGHT_RPC, &shared_obj,
+            "unprivileged revoke-all never strips root handle");
+        failed += expect_process_object(
+            &bob, bob_h, HANDLE_RIGHT_RPC, &shared_obj,
+            "unprivileged revoke-all never strips cross-UID handle");
+        failed += expect_process_object(
+            &alice, alice_h, HANDLE_RIGHT_RPC, &shared_obj,
+            "caller retains own handle after revoke-all");
+
+        failed += expect(
+            process_handle_revoke(&alice, alice_h, 0U) == 0,
+            "unprivileged revoke-all with only foreign holders leaves them intact");
+        failed += expect_process_object(
+            &root_proc, root_h, HANDLE_RIGHT_RPC, &shared_obj,
+            "root handle remains intact on second unprivileged revoke-all");
+        failed += expect_process_object(
+            &bob, bob_h, HANDLE_RIGHT_RPC, &shared_obj,
+            "cross-UID handle remains intact on second unprivileged revoke-all");
+
+        alice_peer_h = process_handle_register(
+            &alice_peer, &shared_obj, HANDLE_RIGHT_ALL);
+        failed += expect(
+            process_handle_revoke(&alice, alice_h, alice_peer.id) == 0,
+            "unprivileged process can targeted-revoke same-UID peer");
+        failed += expect_process_object(
+            &alice_peer, alice_peer_h, HANDLE_RIGHT_RPC, NULL,
+            "same-UID peer handle is revoked by targeted revoke");
+
+        failed += expect(
+            process_handle_revoke(&root_proc, root_h, 0U) == 0,
+            "root revoke-all succeeds across all user processes");
+        failed += expect_process_object(
+            &alice, alice_h, HANDLE_RIGHT_RPC, NULL,
+            "root revoke-all revokes alice handle");
+        failed += expect_process_object(
+            &alice, alice_no_xfer, HANDLE_RIGHT_RPC, NULL,
+            "root revoke-all revokes alice secondary handle");
+        failed += expect_process_object(
+            &bob, bob_h, HANDLE_RIGHT_RPC, NULL,
+            "root revoke-all revokes bob handle");
+        failed += expect_process_object(
+            &root_proc, root_h, HANDLE_RIGHT_RPC, &shared_obj,
+            "root retains own handle after revoke-all");
+
+        process_handle_release_all(&bob);
+        process_handle_release_all(&alice_peer);
+        process_handle_release_all(&alice);
+        process_handle_release_all(&root_proc);
+        failed += expect(shared_obj.ref_count == 0
+                         && shared_obj.cap_refs == NULL,
+                         "revoke authorization fixture frees all refs cleanly");
     }
 
     if (failed != 0) return 1;
