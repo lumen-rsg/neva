@@ -281,6 +281,47 @@ static uint64_t system_rpc(NevaObject* self, const NevaMessage* msg) {
         return (uint64_t)total_count;
     }
 
+    if (msg->method == SYSTEM_RPC_PROC_INFO_SINGLE) {
+        NevaThread* caller = msg->caller;
+        if (!caller || msg->arg1 != sizeof(NevaProcInfoSingleV1)
+            || msg->arg2 > UINT32_MAX) {
+            return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        NevaThread* target = NULL;
+        int release_target = 0;
+        if (msg->arg2 == 0U || (uint32_t)msg->arg2 == caller->id) {
+            target = caller;
+        } else {
+            target = scheduler_find_by_pid((uint32_t)msg->arg2);
+            if (!target) {
+                return (uint64_t)(int64_t)NEVA_STATUS_NOT_FOUND;
+            }
+            release_target = 1;
+        }
+        if (!process_may_inspect(caller, target)) {
+            if (release_target) scheduler_thread_release(target);
+            return (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED;
+        }
+        NevaProcInfoSingleV1 info = {
+            .magic = NEVA_PROC_INFO_SINGLE_MAGIC,
+            .version = NEVA_PROC_INFO_SINGLE_VERSION,
+            .size = sizeof(info),
+            .pid = target->id,
+            .tgid = target->tgid,
+            .parent_pid = target->parent_pid,
+            .state = (uint32_t)target->state,
+            .uid = (uint32_t)target->uid,
+            .gid = (uint32_t)target->gid,
+            .euid = (uint32_t)target->euid,
+            .egid = (uint32_t)target->egid,
+            .start_time_ns = target->start_time_ns,
+        };
+        if (release_target) scheduler_thread_release(target);
+        return system_copy_to_caller(msg, (uintptr_t)msg->arg0,
+                                     &info, sizeof(info)) == 0
+            ? NEVA_STATUS_OK : (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+    }
+
     if (msg->method == SYSTEM_RPC_SET_COMM) {
         NevaThread* caller = msg->caller;
         if (!caller || msg->arg1 == 0 || msg->arg1 > 15U || msg->arg2 != 0) {

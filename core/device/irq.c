@@ -10,7 +10,8 @@ void device_irq_detach_locked(NevaIrqObject* irq, uint32_t new_reset_gen,
                               int defer_release, DetachedIrqRefs* out) {
     if (defer_release) {
         irq->retired_event = irq->event;
-        irq->retired_domain = irq->owner_domain;
+        __atomic_store_n(&irq->retired_domain, irq->owner_domain,
+                         __ATOMIC_RELEASE);
         if (out) *out = (DetachedIrqRefs){ 0 };
     } else {
         if (out) {
@@ -22,11 +23,11 @@ void device_irq_detach_locked(NevaIrqObject* irq, uint32_t new_reset_gen,
             };
         }
         irq->retired_event = NULL;
-        irq->retired_domain = NULL;
+        __atomic_store_n(&irq->retired_domain, NULL, __ATOMIC_RELEASE);
     }
     irq->event = NULL;
-    irq->owner_domain = NULL;
-    irq->bound = 0;
+    __atomic_store_n(&irq->owner_domain, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&irq->bound, 0U, __ATOMIC_RELEASE);
     irq->masked = 1;
     irq->generation++;
     if (irq->generation == 0) irq->generation++;
@@ -77,6 +78,11 @@ void device_resource_domain_stopped(NevaObject* domain) {
         NevaDeviceObject* device = g_device_catalog.devices[i];
         if (!device) continue;
         NevaIrqObject* irq = device->irq;
+        int maybe_irq = irq
+            && __atomic_load_n(&irq->owner_domain, __ATOMIC_ACQUIRE) == domain;
+        int maybe_res = __atomic_load_n(&device->active_owner_count,
+                                        __ATOMIC_ACQUIRE) != 0U;
+        if (!maybe_irq && !maybe_res) continue;
         uint64_t device_state = spinlock_acquire_irqsave(&device->lock);
         if (irq) spinlock_acquire(&irq->lock);
         // A replacement bind drains the prior deferred pair before it can own
@@ -99,7 +105,8 @@ void device_resource_domain_stopped(NevaObject* domain) {
             if (next_generation == 0) next_generation = 1U;
             __atomic_store_n(&device->reset_generation, next_generation,
                              __ATOMIC_RELEASE);
-            device->pending_mapping_retire = 1U;
+            __atomic_store_n(&device->pending_mapping_retire, 1U,
+                             __ATOMIC_RELEASE);
             if (owns_resource) {
                 device_owner_domain_mark_retired_locked(device, domain);
             }
@@ -119,29 +126,35 @@ void device_resource_domain_released(NevaObject* domain) {
         NevaDeviceObject* device = g_device_catalog.devices[i];
         if (!device) continue;
         NevaIrqObject* irq = device->irq;
-        if (irq) {
+        if (irq
+            && __atomic_load_n(&irq->retired_domain, __ATOMIC_ACQUIRE)
+                   == domain) {
             DetachedIrqRefs detached = { 0 };
             uint64_t irq_state = spinlock_acquire_irqsave(&irq->lock);
             if (irq->retired_domain == domain) {
                 detached.retired_event = irq->retired_event;
                 detached.retired_domain = irq->retired_domain;
                 irq->retired_event = NULL;
-                irq->retired_domain = NULL;
+                __atomic_store_n(&irq->retired_domain, NULL, __ATOMIC_RELEASE);
             }
             spinlock_release(&irq->lock);
             spinlock_irq_restore(irq_state);
             device_irq_release_detached(&detached);
         }
-        int retire_maps = 0;
-        uint64_t dev_state = spinlock_acquire_irqsave(&device->lock);
-        if (device->pending_mapping_retire) {
-            device->pending_mapping_retire = 0;
-            retire_maps = 1;
-        }
-        spinlock_release(&device->lock);
-        spinlock_irq_restore(dev_state);
-        if (retire_maps) {
-            device_retire_mappings(device);
+        if (__atomic_load_n(&device->pending_mapping_retire,
+                            __ATOMIC_ACQUIRE) != 0U) {
+            int retire_maps = 0;
+            uint64_t dev_state = spinlock_acquire_irqsave(&device->lock);
+            if (device->pending_mapping_retire) {
+                __atomic_store_n(&device->pending_mapping_retire, 0U,
+                                 __ATOMIC_RELEASE);
+                retire_maps = 1;
+            }
+            spinlock_release(&device->lock);
+            spinlock_irq_restore(dev_state);
+            if (retire_maps) {
+                device_retire_mappings(device);
+            }
         }
     }
 }
@@ -187,7 +200,7 @@ static uint64_t irq_rpc_bind_event(NevaIrqObject* irq,
         .retired_domain = irq->retired_domain,
     };
     irq->retired_event = NULL;
-    irq->retired_domain = NULL;
+    __atomic_store_n(&irq->retired_domain, NULL, __ATOMIC_RELEASE);
     if (irq->bound && irq->owner_domain != domain) {
         spinlock_release(&irq->lock);
         spinlock_irq_restore(irq_state);
@@ -197,10 +210,11 @@ static uint64_t irq_rpc_bind_event(NevaIrqObject* irq,
     }
     detached.event = irq->event;
     detached.domain = irq->owner_domain;
-    irq->owner_domain = object_acquire(domain);
+    __atomic_store_n(&irq->owner_domain, object_acquire(domain),
+                     __ATOMIC_RELEASE);
     irq->event = (NevaEvent*)event_object;
     irq->flags = request.flags;
-    irq->bound = 1;
+    __atomic_store_n(&irq->bound, 1U, __ATOMIC_RELEASE);
     irq->masked = 0;
     irq->observed_count = 0;
     irq->generation++;
@@ -239,8 +253,8 @@ static uint64_t irq_rpc_control(NevaIrqObject* irq,
         detached.event = irq->event;
         detached.domain = irq->owner_domain;
         irq->event = NULL;
-        irq->owner_domain = NULL;
-        irq->bound = 0;
+        __atomic_store_n(&irq->owner_domain, NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&irq->bound, 0U, __ATOMIC_RELEASE);
         irq->masked = 1;
         irq->generation++;
         if (irq->generation == 0) irq->generation++;

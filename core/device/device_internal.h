@@ -15,6 +15,7 @@
 #define DEVICE_CATALOG_LIMIT NEVA_DEVICE_CATALOG_MAX
 #define DEVICE_DMA_BUFFER_LIMIT 64U
 #define DEVICE_OWNER_DOMAIN_MAX 16U
+#define DEVICE_MMIO_MAPPER_MAX 16U
 #define DEVICE_NAME_MAX 32U
 
 typedef struct NevaDeviceObject NevaDeviceObject;
@@ -58,6 +59,11 @@ struct NevaDeviceObject {
     NevaObject* owner_domains[DEVICE_OWNER_DOMAIN_MAX];
     uint32_t owner_domain_refs[DEVICE_OWNER_DOMAIN_MAX];
     uint8_t owner_domain_retired[DEVICE_OWNER_DOMAIN_MAX];
+    uint32_t active_owner_count;
+    uint32_t mmio_map_pids[DEVICE_MMIO_MAPPER_MAX];
+    uint32_t mmio_map_refs[DEVICE_MMIO_MAPPER_MAX];
+    uint8_t mmio_map_overflow;
+    uint8_t aperture_vmo_created;
     uint8_t pending_mapping_retire;
 };
 
@@ -169,11 +175,15 @@ int device_owner_domain_active_locked(const NevaDeviceObject* device,
 void device_owner_domain_mark_retired_locked(NevaDeviceObject* device,
                                              const NevaObject* domain);
 void device_retire_mappings(NevaDeviceObject* device);
-int device_reserve_mapping_slot(NevaThread* thread);
+int device_track_mmio_mapper(NevaDeviceObject* device,
+                             uint32_t expected_generation, uint32_t pid);
+void device_untrack_mmio_mapper(NevaDeviceObject* device, uint32_t pid);
+int device_mark_aperture_vmo(NevaDeviceObject* device,
+                             uint32_t expected_generation);
 uintptr_t device_map_resource(NevaThread* thread, NevaObject* object,
                               uint64_t owner_id, uintptr_t physical_base,
                               uint32_t page_count, uint64_t pte_flags,
-                              VmProt protection);
+                              VmProt protection, NevaStatus* status_out);
 NevaStatus device_unmap_resource(NevaThread* thread, NevaObject* object);
 
 // irq.c

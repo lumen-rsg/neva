@@ -14,9 +14,11 @@ typedef struct {
 } DwSd;
 
 // Firmware must enable the SD clock (at most 200 MHz), power and pinmux.
-// SDHC/SDXC only, SDR, four data lines, PIO; no voltage switch or DMA.
+// SDHC/SDXC only, SDR, four data lines, PIO; supports 25/50 MHz and multi-block.
 int dw_sd_init(DwSd* sd);
 int dw_sd_sector(DwSd* sd, uint64_t sector, void* bytes, int write);
+int dw_sd_sectors(DwSd* sd, uint64_t sector, uint32_t count, void* bytes,
+                  int write);
 int dw_sd_flush(DwSd* sd);
 int silt_sd_partition(const uint8_t mbr[512], uint64_t card_sectors,
                       uint64_t* start, uint64_t* count);

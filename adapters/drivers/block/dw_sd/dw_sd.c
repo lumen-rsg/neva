@@ -1,22 +1,38 @@
 #include "dw_sd.h"
+#include <stddef.h>
 
 #define SD_CTRL 0x00U
 #define SD_CLKDIV 0x08U
 #define SD_CLKENA 0x10U
+#define SD_CTYPE 0x18U
+#define SD_BLKSIZ 0x1cU
+#define SD_BYTCNT 0x20U
+#define SD_CMDARG 0x28U
 #define SD_CMD 0x2cU
 #define SD_RESP 0x30U
 #define SD_INT 0x44U
 #define SD_STATUS 0x48U
+#define SD_WRTPRT 0x54U
 #define SD_FIFO 0x200U
+
 #define CMD_START (1U << 31)
 #define CMD_HOLD (1U << 29)
+#define CMD_STOP_ABORT (1U << 14)
 #define CMD_WAIT (1U << 13)
-#define CMD_RESPONSE (1U << 6)
+#define CMD_AUTO_STOP (1U << 12)
+#define CMD_WRITE (1U << 10)
+#define CMD_DATA (1U << 9)
 #define CMD_CRC (1U << 8)
 #define CMD_LONG (1U << 7)
-#define CMD_DATA (1U << 9)
+#define CMD_RESPONSE (1U << 6)
+
+#define INT_CD (1U << 2)
+#define INT_DTO (1U << 3)
+#define INT_ACD (1U << 14)
 #define IRQ_ERRORS 0xbfc2U
 #define R1_ERRORS 0xfdffe008U
+
+#define DW_SD_MULTI_MAX_SECTORS 128U
 
 static uint32_t read_reg(DwSd* sd, uint32_t reg) { return sd->read(sd->context, reg); }
 static void write_reg(DwSd* sd, uint32_t reg, uint32_t value) {
@@ -56,13 +72,13 @@ static int command(DwSd* sd, uint32_t index, uint32_t argument, uint32_t flags) 
     sd->command = index;
     if (sd->failed || wait_clear(sd, SD_STATUS, 1U << 9) < 0) return -1;
     write_reg(sd, SD_INT, 0xffffffffU);
-    write_reg(sd, 0x28, argument);
+    write_reg(sd, SD_CMDARG, argument);
     write_reg(sd, SD_CMD, CMD_START | CMD_HOLD | CMD_WAIT | flags | index);
     uint64_t deadline = now(sd) + 1000;
     do {
         sd->status = read_reg(sd, SD_INT);
         if (sd->status & IRQ_ERRORS) return error(sd);
-        if (sd->status & (1U << 2)) return 0;
+        if (sd->status & INT_CD) return 0;
         sd->relax(sd->context);
     } while (now(sd) < deadline);
     return error(sd);
@@ -72,6 +88,47 @@ static int r1_command(DwSd* sd, uint32_t index, uint32_t arg, uint32_t extra) {
     if (command(sd, index, arg, CMD_RESPONSE | CMD_CRC | extra) < 0) return -1;
     sd->status = read_reg(sd, SD_RESP);
     return (sd->status & R1_ERRORS) ? error(sd) : 0;
+}
+
+static int reset_fifo(DwSd* sd) {
+    write_reg(sd, SD_CTRL, 2U);
+    return wait_clear(sd, SD_CTRL, 2U);
+}
+
+static int transfer_pio(DwSd* sd, uint32_t total_words, uint8_t* data,
+                        int write, uint32_t done_mask) {
+    uint32_t words = 0;
+    uint64_t deadline = now(sd) + 2000;
+    for (;;) {
+        sd->status = read_reg(sd, SD_INT);
+        if (sd->status & IRQ_ERRORS) return error(sd);
+        uint32_t fifo = (read_reg(sd, SD_STATUS) >> 17) & 0x1fffU;
+        if (fifo > 256U) return error(sd);
+        uint32_t available = write ? (256U - fifo) : fifo;
+        if (available > total_words - words) available = total_words - words;
+        for (uint32_t i = 0; i < available; i++, words++) {
+            uint8_t* p = data + (size_t)words * 4U;
+            if (write) {
+                uint32_t value = (uint32_t)p[0] | ((uint32_t)p[1] << 8)
+                    | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+                write_reg(sd, SD_FIFO, value);
+            } else {
+                uint32_t value = read_reg(sd, SD_FIFO);
+                p[0] = (uint8_t)value;
+                p[1] = (uint8_t)(value >> 8);
+                p[2] = (uint8_t)(value >> 16);
+                p[3] = (uint8_t)(value >> 24);
+            }
+        }
+        if ((sd->status & done_mask) == done_mask && words == total_words) {
+            write_reg(sd, SD_INT, 0xffffffffU);
+            return 0;
+        }
+        if (!available) {
+            sd->relax(sd->context);
+            if (now(sd) >= deadline) return error(sd);
+        }
+    }
 }
 
 int dw_sd_flush(DwSd* sd) {
@@ -85,6 +142,28 @@ int dw_sd_flush(DwSd* sd) {
     return error(sd);
 }
 
+// Optional SD v1.10+ CMD6 High-Speed switch (25 MHz -> 50 MHz). Non-fatal if
+// unsupported: caller stays at 25 MHz Default Speed.
+static void dw_sd_try_high_speed(DwSd* sd) {
+    uint8_t switch_status[64];
+    if (reset_fifo(sd) < 0) {
+        sd->failed = 0;
+        return;
+    }
+    write_reg(sd, SD_BLKSIZ, 64U);
+    write_reg(sd, SD_BYTCNT, 64U);
+    if (r1_command(sd, 6, 0x80fffff1U, CMD_DATA) == 0
+        && transfer_pio(sd, 16U, switch_status, 0, INT_DTO) == 0
+        && (switch_status[16] & 0x0fU) == 1U) {
+        // Card accepted High-Speed mode: step clock to 50 MHz (200 / (2 * 2)).
+        if (set_clock(sd, 2U) == 0) return;
+    }
+    // Restore clean 25 MHz Default Speed state on unsupported cards.
+    sd->failed = 0;
+    (void)reset_fifo(sd);
+    (void)set_clock(sd, 4U);
+}
+
 int dw_sd_init(DwSd* sd) {
     if (!sd || !sd->read || !sd->write || !sd->milliseconds || !sd->relax) return -1;
     sd->sectors = 0;
@@ -95,7 +174,7 @@ int dw_sd_init(DwSd* sd) {
     if (wait_clear(sd, SD_CTRL, 7) < 0) return -1;
     // Keep firmware's I/O voltage and electrical setup. Request no UHS switch.
     if (read_reg(sd, 0x74) & 0x10001U) return error(sd);
-    write_reg(sd, 0x18, 0);
+    write_reg(sd, SD_CTYPE, 0);
     write_reg(sd, 0x14, 0xffffffffU);
     write_reg(sd, 0x4c, (127U << 16) | 128U);
     if (set_clock(sd, 255) < 0
@@ -118,56 +197,80 @@ int dw_sd_init(DwSd* sd) {
     sd->rca = r6 & 0xffff0000U;
     if (!sd->rca || (r6 & 0xe000U)) return error(sd);
     if (command(sd, 9, sd->rca, CMD_RESPONSE | CMD_CRC | CMD_LONG) < 0) return -1;
-    if ((read_reg(sd, SD_RESP + 12) >> 30) != 1U) return error(sd);
+    uint32_t csd3 = read_reg(sd, SD_RESP + 12);
+    if ((csd3 >> 30) != 1U) return error(sd);
+    uint32_t tran_speed = csd3 & 0xffU;
     uint32_t size = ((read_reg(sd, SD_RESP + 8) & 0x3fU) << 16)
         | (read_reg(sd, SD_RESP + 4) >> 16);
     sd->sectors = ((uint64_t)size + 1U) * 1024U;
     if (r1_command(sd, 7, sd->rca, 0) < 0
         || r1_command(sd, 55, sd->rca, 0) < 0 || !(sd->status & (1U << 5))
         || r1_command(sd, 6, 2, 0) < 0) return error(sd);
-    write_reg(sd, 0x18, 1);
-    // Conservative SDR clock, at most 12.5 MHz for the firmware clock contract.
-    if (set_clock(sd, 8) < 0) return -1;
-    return dw_sd_flush(sd);
+    write_reg(sd, SD_CTYPE, 1); // 4-bit SDR data bus.
+    // SD v2.00+ SDHC/SDXC mandates 25 MHz Default Speed (200 MHz / (2 * 4)).
+    if (set_clock(sd, 4U) < 0) return -1;
+    if (dw_sd_flush(sd) < 0) return -1;
+    // Attempt 50 MHz High-Speed upgrade when CSD advertises SD v2.0 TRAN_SPEED.
+    if (tran_speed == 0x32U || tran_speed == 0x5aU) {
+        dw_sd_try_high_speed(sd);
+        return dw_sd_flush(sd);
+    }
+    return 0;
 }
 
 int dw_sd_sector(DwSd* sd, uint64_t sector, void* bytes, int write) {
     if (!sd || sd->failed || !bytes || sector >= sd->sectors || sector > UINT32_MAX) return -1;
-    if (write && (read_reg(sd, 0x54) & 1U)) return -1;
-    write_reg(sd, SD_CTRL, 2);
-    if (wait_clear(sd, SD_CTRL, 2) < 0) return -1;
-    write_reg(sd, 0x1c, 512);
-    write_reg(sd, 0x20, 512);
-    if (r1_command(sd, write ? 24 : 17, (uint32_t)sector,
-                   CMD_DATA | (write ? (1U << 10) : 0)) < 0) return -1;
-    uint8_t* data = bytes;
-    unsigned words = 0;
-    uint64_t deadline = now(sd) + 2000;
-    do {
-        sd->status = read_reg(sd, SD_INT);
-        if (sd->status & IRQ_ERRORS) return error(sd);
-        uint32_t fifo = (read_reg(sd, SD_STATUS) >> 17) & 0x1fffU;
-        if (fifo > 256) return error(sd);
-        unsigned available = write ? 256 - fifo : fifo;
-        if (available > 128 - words) available = 128 - words;
-        for (unsigned i = 0; i < available; i++, words++) {
-            uint8_t* p = data + words * 4;
-            if (write) {
-                uint32_t value = (uint32_t)p[0] | ((uint32_t)p[1] << 8)
-                    | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-                write_reg(sd, SD_FIFO, value);
-            } else {
-                uint32_t value = read_reg(sd, SD_FIFO);
-                for (unsigned b = 0; b < 4; b++) p[b] = (uint8_t)(value >> (b * 8));
-            }
+    if (write && (read_reg(sd, SD_WRTPRT) & 1U)) return -1;
+    if (reset_fifo(sd) < 0) return -1;
+    write_reg(sd, SD_BLKSIZ, 512U);
+    write_reg(sd, SD_BYTCNT, 512U);
+    if (r1_command(sd, write ? 24U : 17U, (uint32_t)sector,
+                   CMD_DATA | (write ? CMD_WRITE : 0U)) < 0) return -1;
+    if (transfer_pio(sd, 128U, (uint8_t*)bytes, write, INT_DTO) < 0) return -1;
+    return write ? dw_sd_flush(sd) : 0;
+}
+
+int dw_sd_sectors(DwSd* sd, uint64_t sector, uint32_t count, void* bytes,
+                  int write) {
+    if (!sd || sd->failed || !bytes || count == 0U
+        || sector >= sd->sectors || count > sd->sectors - sector
+        || sector + (uint64_t)(count - 1U) > UINT32_MAX) {
+        return -1;
+    }
+    if (count == 1U) {
+        return dw_sd_sector(sd, sector, bytes, write);
+    }
+    if (write && (read_reg(sd, SD_WRTPRT) & 1U)) return -1;
+
+    uint8_t* ptr = (uint8_t*)bytes;
+    uint64_t cur_sector = sector;
+    uint32_t remaining = count;
+    while (remaining > 0U) {
+        uint32_t chunk = remaining > DW_SD_MULTI_MAX_SECTORS
+            ? DW_SD_MULTI_MAX_SECTORS : remaining;
+        if (chunk == 1U) {
+            return dw_sd_sector(sd, cur_sector, ptr, write);
         }
-        if ((sd->status & (1U << 3)) && words == 128) {
-            write_reg(sd, SD_INT, 0xffffffffU);
-            return write ? dw_sd_flush(sd) : 0;
+        if (reset_fifo(sd) < 0) return -1;
+        write_reg(sd, SD_BLKSIZ, 512U);
+        write_reg(sd, SD_BYTCNT, chunk * 512U);
+        if (r1_command(sd, write ? 25U : 18U, (uint32_t)cur_sector,
+                       CMD_DATA | CMD_AUTO_STOP | (write ? CMD_WRITE : 0U)) < 0) {
+            return -1;
         }
-        if (!available) sd->relax(sd->context);
-    } while (now(sd) < deadline);
-    return error(sd);
+        if (transfer_pio(sd, chunk * 128U, ptr, write, INT_DTO | INT_ACD) < 0) {
+            // Best-effort abort so the card does not remain stuck in DATA/RCV.
+            sd->failed = 0;
+            (void)command(sd, 12U, 0U, CMD_RESPONSE | CMD_CRC | CMD_STOP_ABORT);
+            sd->failed = 1;
+            return -1;
+        }
+        if (write && dw_sd_flush(sd) < 0) return -1;
+        cur_sector += chunk;
+        ptr += (size_t)chunk * 512U;
+        remaining -= chunk;
+    }
+    return 0;
 }
 
 static uint32_t le32(const uint8_t* p) {

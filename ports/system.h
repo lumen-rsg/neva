@@ -29,6 +29,7 @@ typedef enum {
     SYSTEM_RPC_COUNTER_EPOCH = 17, // returns architectural counter boot epoch ticks
     SYSTEM_RPC_POWEROFF = 18,   // arg0=0 -> PSCI SYSTEM_OFF (requires HANDLE_RIGHT_ADMIN)
     SYSTEM_RPC_REBOOT = 19,     // arg0=0 -> PSCI SYSTEM_RESET (requires HANDLE_RIGHT_ADMIN)
+    SYSTEM_RPC_PROC_INFO_SINGLE = 20, // arg0=NevaProcInfoSingleV1*, arg1=size, arg2=pid (0=self)
 } SystemRpc;
 
 #define NEVA_CPU_STATS_MAGIC 0x3153434EU // "NCS1"
@@ -67,6 +68,27 @@ typedef struct {
 } NevaProcInfoExV1;
 
 _Static_assert(sizeof(NevaProcInfoExV1) == 72, "NevaProcInfoExV1 layout changed");
+
+#define NEVA_PROC_INFO_SINGLE_MAGIC 0x3150534EU // "NSP1"
+#define NEVA_PROC_INFO_SINGLE_VERSION 1U
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t pid;
+    uint32_t tgid;
+    uint32_t parent_pid;
+    uint32_t state;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t euid;
+    uint32_t egid;
+    uint64_t start_time_ns;
+} NevaProcInfoSingleV1;
+
+_Static_assert(sizeof(NevaProcInfoSingleV1) == 48,
+               "NevaProcInfoSingleV1 layout changed");
 
 void scheduler_get_cpu_stats(NevaCpuStatsV1* out);
 
