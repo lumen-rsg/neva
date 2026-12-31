@@ -1,5 +1,7 @@
 #include "boot_pmm.h"
 
+typedef uint64_t __attribute__((__may_alias__)) BootPmmU64;
+
 int boot_memory_reserve(BootMemoryMap* map, uint64_t base, uint64_t size) {
     if (!map || !size || size > UINT64_MAX - base || map->reserved_count >= BOOT_RAM_RESERVATIONS) return -1;
     map->reserved[map->reserved_count++] = (BootRamRange){base, size};
@@ -50,7 +52,31 @@ int boot_pmm_init(BootPmm* pmm, const BootMemoryMap* map, uint8_t* bitmap, size_
         }
     }
     if (!pmm->pages || (pmm->pages - 1) / 8 >= bytes) goto fail;
-    for (size_t i = 0; i < (pmm->pages + 7) / 8; i++) bitmap[i] = 0;
+    // Zero bitmap with alignment-safe 64-bit word stores for pre-MMU/strict-align boots.
+    size_t zero_bytes = (pmm->pages + 7U) / 8U;
+    uint8_t* p = bitmap;
+    while (zero_bytes > 0U && (((uintptr_t)p & 7U) != 0U)) {
+        *p++ = 0;
+        zero_bytes--;
+    }
+    BootPmmU64* w = (BootPmmU64*)(uintptr_t)p;
+    while (zero_bytes >= 32U) {
+        w[0] = 0;
+        w[1] = 0;
+        w[2] = 0;
+        w[3] = 0;
+        w += 4;
+        zero_bytes -= 32U;
+    }
+    while (zero_bytes >= 8U) {
+        *w++ = 0;
+        zero_bytes -= 8U;
+    }
+    p = (uint8_t*)w;
+    while (zero_bytes > 0U) {
+        *p++ = 0;
+        zero_bytes--;
+    }
     pmm->bitmap = bitmap;
     pmm->free_pages = pmm->pages;
     return 0;
@@ -84,7 +110,7 @@ uintptr_t boot_pmm_alloc(BootPmm* pmm) {
         while (pos < end) {
             if ((pos & 63U) == 0U && pos + 64U <= end
                 && (((uintptr_t)(pmm->bitmap + (pos >> 3))) & 7U) == 0U) {
-                uint64_t word = *(const uint64_t*)(pmm->bitmap + (pos >> 3));
+                uint64_t word = *(const BootPmmU64*)(uintptr_t)(pmm->bitmap + (pos >> 3));
                 if (word == UINT64_MAX) {
                     pos += 64U;
                     continue;
