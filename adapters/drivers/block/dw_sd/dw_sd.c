@@ -70,10 +70,15 @@ static int set_clock(DwSd* sd, uint32_t divider) {
 
 static int command(DwSd* sd, uint32_t index, uint32_t argument, uint32_t flags) {
     sd->command = index;
-    if (sd->failed || wait_clear(sd, SD_STATUS, 1U << 9) < 0) return -1;
+    if (sd->failed) return -1;
+    if ((flags & CMD_STOP_ABORT) == 0U
+        && wait_clear(sd, SD_STATUS, 1U << 9) < 0) {
+        return -1;
+    }
     write_reg(sd, SD_INT, 0xffffffffU);
     write_reg(sd, SD_CMDARG, argument);
-    write_reg(sd, SD_CMD, CMD_START | CMD_HOLD | CMD_WAIT | flags | index);
+    uint32_t wait_flag = (flags & CMD_STOP_ABORT) ? 0U : CMD_WAIT;
+    write_reg(sd, SD_CMD, CMD_START | CMD_HOLD | wait_flag | flags | index);
     uint64_t deadline = now(sd) + 1000;
     do {
         sd->status = read_reg(sd, SD_INT);

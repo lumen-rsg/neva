@@ -95,6 +95,8 @@ typedef struct {
     uint32_t completion_producer;
     uint32_t maximum_request_sectors;
     uint32_t data_bytes;
+    size_t mapped_ring_bytes;
+    size_t mapped_data_bytes;
     uint64_t object_id;
     uint64_t volume_id;
     uint32_t owner_pid;

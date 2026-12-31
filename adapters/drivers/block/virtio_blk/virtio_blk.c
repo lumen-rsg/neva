@@ -1116,6 +1116,9 @@ static int virtio_blk_submit_batch(void* ctx, NevaBlockBatchItem* items,
             || finish_blk_irq(dev, irq_consumed, err_sector) < 0
             || retire_completed_slots(dev, items, slots, &free_mask,
                                       &inflight) < 0) {
+            if (fua_needed) {
+                fail_pending_fua_epoch(items, fua_epoch_start, pos);
+            }
             for (uint32_t s = 0U; s < depth; s++) {
                 if (slots[s].item_idx >= 0) {
                     items[slots[s].item_idx].status = NEVA_BLOCK_STATUS_IO;

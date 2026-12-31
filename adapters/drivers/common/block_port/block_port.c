@@ -551,8 +551,11 @@ static int mapping_overlaps_active_queues(const NevaBlockPort* port,
     for (uint32_t i = 0; i < NEVA_BLOCK_PORT_QUEUE_MAX; i++) {
         const NevaBlockClientQueue* q = &port->queues[i];
         if (!q->active) continue;
-        if (ranges_overlap(start, len, (uintptr_t)q->ring, 4096U)
-            || ranges_overlap(start, len, (uintptr_t)q->data, q->data_bytes)) {
+        size_t q_ring_bytes = q->mapped_ring_bytes ? q->mapped_ring_bytes : 4096U;
+        size_t q_data_bytes = q->mapped_data_bytes ? q->mapped_data_bytes
+                                                   : (size_t)q->data_bytes;
+        if (ranges_overlap(start, len, (uintptr_t)q->ring, q_ring_bytes)
+            || ranges_overlap(start, len, (uintptr_t)q->data, q_data_bytes)) {
             return 1;
         }
     }
@@ -609,6 +612,7 @@ static NevaStatus serve_volume_open_queue(NevaBlockPort* port,
     if (!has_slot) return NEVA_STATUS_LIMIT_REACHED;
 
     uint32_t data_bytes = min_data_bytes;
+    size_t mapped_ring_bytes = 4096U;
     size_t mapped_data_bytes = min_data_bytes;
     if (port->runtime.shm_validate) {
         size_t actual_ring_bytes = 0;
@@ -621,11 +625,16 @@ static NevaStatus serve_volume_open_queue(NevaBlockPort* port,
                                           &actual_data_bytes) < 0) {
             return NEVA_STATUS_INVALID_ARGUMENT;
         }
-        mapped_data_bytes = actual_data_bytes;
-        if (actual_data_bytes > NEVA_BLOCK_PORT_DATA_BYTES_MAX) {
-            data_bytes = NEVA_BLOCK_PORT_DATA_BYTES_MAX;
-        } else {
-            data_bytes = (uint32_t)actual_data_bytes;
+        if (actual_ring_bytes >= 4096U) {
+            mapped_ring_bytes = actual_ring_bytes;
+        }
+        if (actual_data_bytes >= min_data_bytes) {
+            mapped_data_bytes = actual_data_bytes;
+            if (actual_data_bytes > NEVA_BLOCK_PORT_DATA_BYTES_MAX) {
+                data_bytes = NEVA_BLOCK_PORT_DATA_BYTES_MAX;
+            } else {
+                data_bytes = (uint32_t)actual_data_bytes;
+            }
         }
     }
 
@@ -662,9 +671,9 @@ static NevaStatus serve_volume_open_queue(NevaBlockPort* port,
         }
         return NEVA_STATUS_BAD_HANDLE;
     }
-    int shm_bad = ranges_overlap((uintptr_t)ring_mapping, 4096U,
+    int shm_bad = ranges_overlap((uintptr_t)ring_mapping, mapped_ring_bytes,
                                  (uintptr_t)data_mapping, mapped_data_bytes)
-        || mapping_overlaps_active_queues(port, ring_mapping, 4096U)
+        || mapping_overlaps_active_queues(port, ring_mapping, mapped_ring_bytes)
         || mapping_overlaps_active_queues(port, data_mapping, mapped_data_bytes);
     if (shm_bad) {
         if (port->runtime.shm_unmap) {
@@ -721,6 +730,8 @@ static NevaStatus serve_volume_open_queue(NevaBlockPort* port,
         .completion_producer = 0,
         .maximum_request_sectors = open->maximum_request_sectors,
         .data_bytes = data_bytes,
+        .mapped_ring_bytes = mapped_ring_bytes,
+        .mapped_data_bytes = mapped_data_bytes,
         .object_id = object_id,
         .volume_id = hw_info->volume_id,
         .owner_pid = call->caller_pid,
