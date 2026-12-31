@@ -1,4 +1,5 @@
 #include "boot_bundle_format.h"
+#include "arch_sha256.h"
 
 typedef struct {
     uint32_t state[8];
@@ -84,8 +85,26 @@ static inline uint32_t rotate_right(uint32_t value, uint32_t amount) {
                     (w_dst), (k_val));                                    \
     } while (0)
 
+#if defined(NEVA_HOST_TEST) || (defined(__STDC_HOSTED__) && __STDC_HOSTED__ != 0)
+[[gnu::weak]] size_t arch_sha256_transform_blocks(uint32_t state[8],
+                                                   const uint8_t* blocks,
+                                                   size_t block_count) {
+    (void)state;
+    (void)blocks;
+    (void)block_count;
+    return 0U;
+}
+#endif
+
 static void sha256_transform_blocks(BootSha256* context, const uint8_t* data,
                                     size_t block_count) {
+    if (block_count == 0U) return;
+    size_t handled = arch_sha256_transform_blocks(context->state, data,
+                                                  block_count);
+    if (handled >= block_count) return;
+    data += handled * 64U;
+    block_count -= handled;
+
     uint32_t s0 = context->state[0];
     uint32_t s1 = context->state[1];
     uint32_t s2 = context->state[2];

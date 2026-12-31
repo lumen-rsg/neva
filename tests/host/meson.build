@@ -227,7 +227,11 @@ test('service-queue', service_queue_test, suite: 'host')
 
 boot_bundle_test = executable(
     'boot_bundle_test',
-    files('../../core/boot_bundle_format.c', 'boot_bundle_test.c'),
+    files(
+        '../../core/boot_bundle_format.c',
+        '../../adapters/arch/mips32/sha256_stub.c',
+        'boot_bundle_test.c',
+    ),
     native: true,
     c_args: host_test_args + ['-DNEVA_USB_SERVICE=' + (usb_service ? '1' : '0')],
     include_directories: host_include_dirs,
@@ -239,6 +243,16 @@ test(
     args: [boot_bundle_fixture, boot_bundle_external_fixture],
     suite: 'host',
 )
+
+sha256_dispatch_test = executable(
+    'sha256_dispatch_test',
+    files('../../core/boot_bundle_format.c', 'sha256_dispatch_test.c'),
+    native: true,
+    c_args: host_test_args + ['-UNDEBUG'],
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('sha256-dispatch', sha256_dispatch_test, suite: 'host')
 
 event_state_test = executable(
     'event_state_test',

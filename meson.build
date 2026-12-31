@@ -25,6 +25,9 @@ if target_arch == 'mips'
     if get_option('platform') != 'bcm7231-sml482'
         error('MIPS32 target currently requires -Dplatform=bcm7231-sml482')
     endif
+    if get_option('cpu_profile') != 'auto'
+        error('cpu_profile is only supported on ARM64 targets')
+    endif
     if boot_profile == 'auto'
         boot_profile = 'diagnostic'
     elif boot_profile not in ['diagnostic', 'silt-ram', 'kernel-probe']
@@ -79,9 +82,44 @@ else
     cross_nm = find_program('aarch64-none-elf-nm')
     qemu = find_program('qemu-system-aarch64', required: false)
 
-    kernel_base_c_args = [
-        '-mcpu=cortex-a72',
-        '-mno-outline-atomics',
+    cpu_profile = get_option('cpu_profile')
+    if cpu_profile == 'auto'
+        cpu_profile = get_option('platform') == 'orangepi-5-ultra' ? 'rk3588' : 'cortex-a72'
+    endif
+    if cpu_profile == 'cortex-a72'
+        kernel_cpu_c_args = [
+            '-mcpu=cortex-a72',
+            '-mno-outline-atomics',
+            '-DNEVA_ARM64_SHA2_CE=0',
+        ]
+        kernel_arm64_sha256_sources = files('adapters/arch/arm64/sha256_ce.c')
+    elif cpu_profile == 'armv8.2-lse'
+        kernel_cpu_c_args = [
+            '-march=armv8.2-a+lse+crypto',
+            '-mtune=neoverse-n1',
+            '-mno-outline-atomics',
+            '-DNEVA_ARM64_SHA2_CE=1',
+        ]
+        kernel_arm64_sha256_sources = files(
+            'adapters/arch/arm64/sha256_ce.c',
+            'adapters/arch/arm64/sha256_ce.S',
+        )
+    elif cpu_profile == 'rk3588'
+        kernel_cpu_c_args = [
+            '-march=armv8.2-a+lse+crypto+dotprod',
+            '-mtune=cortex-a76',
+            '-mno-outline-atomics',
+            '-DNEVA_ARM64_SHA2_CE=1',
+        ]
+        kernel_arm64_sha256_sources = files(
+            'adapters/arch/arm64/sha256_ce.c',
+            'adapters/arch/arm64/sha256_ce.S',
+        )
+    else
+        error('Unsupported cpu_profile: ' + cpu_profile)
+    endif
+
+    kernel_base_c_args = kernel_cpu_c_args + [
         '-ffreestanding',
         '-nostdlib',
         '-mgeneral-regs-only',
@@ -301,6 +339,7 @@ if target_arch == 'mips'
         'adapters/arch/mips32/mmio_decode.c',
         'adapters/arch/mips32/mmu.c',
         'adapters/arch/mips32/rt_div64.c',
+        'adapters/arch/mips32/sha256_stub.c',
         'adapters/arch/mips32/spinlock.c',
         'adapters/arch/mips32/tls_context.c',
         'adapters/arch/mips32/trap_frame.c',
@@ -333,7 +372,7 @@ else
         'adapters/arch/arm64/address_space.c',
         'adapters/drivers/virtio/virtio_mmio.c',
         'adapters/drivers/fdt/dtb.c',
-    )
+    ) + kernel_arm64_sha256_sources
 endif
 
 if get_option('platform') == 'orangepi-5-ultra'
@@ -462,6 +501,7 @@ core_platformless_sources = files(
     'core/boot/kmain.c',
     'core/boot/smp.c',
     'core/boot/init_spawn.c',
+    'core/boot_bundle_format.c',
     'core/init_manifest_format.c',
     'core/proc/image.c',
     'core/proc/construct.c',
@@ -832,6 +872,7 @@ endif
 summary(
     {
         'Cross compiler': meson.get_compiler('c').get_id(),
+        'CPU profile': target_arch == 'mips' ? 'mips32' : cpu_profile,
         'Kernel': kernel.full_path(),
         'Boot bundle': external_boot_bundle != '' ? external_boot_bundle : 'minimal-fixture',
         'Userspace applications': app_names.length(),
