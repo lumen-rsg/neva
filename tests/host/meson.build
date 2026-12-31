@@ -609,3 +609,18 @@ smmuv3_test = executable(
     install: false,
 )
 test('smmuv3', smmuv3_test, suite: 'host')
+
+waitset_test = executable(
+    'waitset_test',
+    files(
+        'waitset_test.c',
+        '../../core/event.c',
+        '../../core/event_state.c',
+        '../../core/spinlock.c',
+    ),
+    native: true,
+    c_args: host_test_args + ['-DNEVA_HOST_TEST', '-UNDEBUG'],
+    include_directories: host_include_dirs,
+    install: false,
+)
+test('waitset', waitset_test, suite: 'host')

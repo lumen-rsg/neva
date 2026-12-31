@@ -93,6 +93,8 @@ typedef struct EventAnyWaiter {
     struct NevaThread* thread;
     struct EventAnyWaiter* prev;
     struct EventAnyWaiter* next;
+    uint64_t orig_mask;
+    uint32_t orig_index;
 } EventAnyWaiter;
 
 typedef struct {
@@ -148,6 +150,7 @@ typedef struct NevaThread {
     int32_t  sched_index;
     uint32_t lifecycle_refs;
     neva_handle_t service_recv_resume_handle;
+    neva_handle_t waitset_resume_handle;
     uint8_t  ipc_reply_staged;   // Wave 2 staged reply register delivery flag
     uint64_t ipc_reply_x[3];     // Wave 2 staged reply registers (x0..x2)
 
@@ -191,6 +194,9 @@ typedef struct NevaThread {
     SchedulerWaitRecord wait;
     EventAnyWaiter event_any_waiters[NEVA_EVENT_WAIT_ANY_MAX];
     uint32_t event_any_count;
+    uint8_t  event_any_want_ext;
+    uintptr_t waitset_resume_out_va;
+    uint32_t  waitset_resume_max_items;
 
     // Per-thread memory ownership tracking
     void* owned_allocs;          // Validated intrusive list head (BlockHeader*, opaque here)
@@ -322,6 +328,9 @@ NevaStatus scheduler_pager_wait_complete(struct PagerRequestWaiter* waiter,
 
 // IPC helpers (used by trap handler)
 void scheduler_unblock(NevaThread* t);
+int scheduler_unblock_ipc_reply(NevaThread* thread, BlockReason expected_reason,
+                                uint64_t x0, uint64_t x1, uint64_t x2,
+                                uint8_t count);
 void scheduler_block_thread(NevaThread* t, BlockReason reason);
 void scheduler_block_thread_until(NevaThread* t, BlockReason reason,
                                   uint64_t deadline_ns);

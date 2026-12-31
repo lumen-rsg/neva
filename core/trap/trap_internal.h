@@ -86,12 +86,17 @@ void trap_sys_event_create(TrapFrame* frame);
 void trap_sys_event_signal(TrapFrame* frame);
 TrapSyscallResult trap_sys_event_wait(TrapFrame* frame);
 TrapSyscallResult trap_sys_event_wait_any(TrapFrame* frame);
+TrapSyscallResult trap_sys_event_wait_any_ex(TrapFrame* frame);
+void trap_sys_waitset_create(TrapFrame* frame);
+void trap_sys_waitset_ctl(TrapFrame* frame);
+TrapSyscallResult trap_sys_waitset_wait(TrapFrame* frame);
 
 // VM / SHM / Pager
 void trap_sys_sbrk(TrapFrame* frame);
 void trap_sys_mmap(TrapFrame* frame);
 void trap_sys_munmap(TrapFrame* frame);
 void trap_sys_mprotect(TrapFrame* frame);
+void trap_sys_madvise(TrapFrame* frame);
 void trap_sys_mremap(TrapFrame* frame);
 TrapSyscallResult trap_sys_msync(TrapFrame* frame);
 void trap_sys_shm_create(TrapFrame* frame);

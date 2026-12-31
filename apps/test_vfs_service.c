@@ -489,6 +489,10 @@ static int test_pager(uint32_t namespace_handle) {
         NULL, USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
         VM_MAP_PRIVATE | VM_MAP_INHERIT, vmo.handle, 0)
         : NEVA_STATUS_BAD_HANDLE;
+    int64_t vmo_shared_write = vmo.handle ? sys_mmap_raw(
+        NULL, USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+        VM_MAP_SHARED | VM_MAP_INHERIT, vmo.handle, 0)
+        : NEVA_STATUS_BAD_HANDLE;
     int64_t vmo_past_end = vmo.handle && vmo_query == NEVA_STATUS_OK
         ? sys_mmap_raw(
               NULL, USER_PAGE_SIZE, VM_PROT_READ,
@@ -527,6 +531,14 @@ static int test_pager(uint32_t namespace_handle) {
         (void)*(const volatile uint8_t*)(uintptr_t)vmo_tail_map;
         tail_fault_supplied = 1;
     }
+    int cow_write_ok = 0;
+    if (vmo_write >= (int64_t)USER_MMAP_BASE && vmo_map >= 0) {
+        volatile uint8_t* cow_ptr = (volatile uint8_t*)(uintptr_t)vmo_write;
+        uint8_t orig0 = cow_ptr[0];
+        cow_ptr[0] = 0x5AU;
+        cow_write_ok = (orig0 == 0x7FU && cow_ptr[0] == 0x5AU
+                        && *(const volatile uint8_t*)(uintptr_t)vmo_map == 0x7FU);
+    }
     int pager_fault_supplied = g_pager_sigbus_count == 0
         && supplied_bytes[0] == 0x7FU && supplied_bytes[1] == 'E'
         && supplied_bytes[2] == 'L' && supplied_bytes[3] == 'F'
@@ -562,6 +574,9 @@ static int test_pager(uint32_t namespace_handle) {
         : NEVA_STATUS_BAD_HANDLE;
     NevaStatus vmo_tail_unmap = vmo_tail_map >= 0
         ? sys_munmap((void*)(uintptr_t)vmo_tail_map, USER_PAGE_SIZE)
+        : NEVA_STATUS_BAD_HANDLE;
+    NevaStatus vmo_write_unmap = vmo_write >= (int64_t)USER_MMAP_BASE
+        ? sys_munmap((void*)(uintptr_t)vmo_write, USER_PAGE_SIZE)
         : NEVA_STATUS_BAD_HANDLE;
     NevaStatus stale_invalidate = vmo_admin ? sys_vmo_invalidate(
         vmo_admin, 0, USER_PAGE_SIZE, 0, vmo_info.generation,
@@ -671,7 +686,10 @@ static int test_pager(uint32_t namespace_handle) {
             && exec_map >= (int64_t)USER_MMAP_BASE
             && exec_vmo_close == NEVA_STATUS_OK && exec_child_status == 0
             && exec_unmap == NEVA_STATUS_OK
-            && vmo_write == NEVA_STATUS_ACCESS_DENIED
+            && vmo_write >= (int64_t)USER_MMAP_BASE
+            && cow_write_ok
+            && vmo_write_unmap == NEVA_STATUS_OK
+            && vmo_shared_write == NEVA_STATUS_ACCESS_DENIED
             && vmo_past_end == NEVA_STATUS_INVALID_ARGUMENT
             && vmo_map >= (int64_t)USER_MMAP_BASE
             && vmo_map < (int64_t)USER_MMAP_TOP

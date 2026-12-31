@@ -9,9 +9,6 @@
 struct NevaWaitSet;
 struct NevaWaitSetEntry;
 
-#define NEVA_EVENT_INDEX_NONE    UINT32_MAX
-#define NEVA_WAITSET_MAX_ENTRIES 128U
-
 typedef struct NevaEvent {
     NevaObject base;
     uint64_t counter;
@@ -26,12 +23,6 @@ typedef struct NevaEvent {
     uint8_t destroyed;
     uint8_t completed;
 } NevaEvent;
-
-typedef struct NevaWaitSetReadyItem {
-    uint64_t key;
-    uint32_t flags;
-    NevaStatus status;
-} NevaWaitSetReadyItem;
 
 typedef struct NevaWaitSetEntry {
     struct NevaWaitSet* set;
@@ -68,6 +59,10 @@ NevaStatus event_complete(NevaEvent* event, NevaStatus status);
 NevaStatus event_wait(NevaEvent* event, NevaThread* thread,
                       uint64_t deadline_ns, uint32_t flags,
                       TrapFrame* frame, int* blocked_out);
+NevaStatus event_wait_epoch(NevaEvent* event, NevaThread* thread,
+                            uint64_t deadline_ns, uint32_t flags,
+                            uint64_t signal_epoch, TrapFrame* frame,
+                            int* blocked_out);
 NevaStatus event_wait_any(NevaEvent* const* events, uint32_t count,
                           NevaThread* thread, uint64_t deadline_ns,
                           uint32_t flags, TrapFrame* frame, int* blocked_out);
@@ -77,17 +72,30 @@ NevaStatus event_wait_any_ex(NevaEvent* const* events, uint32_t count,
                              int* blocked_out, uint32_t* ready_index_out,
                              uint64_t* ready_mask_out);
 
-// Internal WaitSet management API (NV-H17).
+// WaitSet management API (NV-H17).
 NevaWaitSet* waitset_create(uint32_t capacity);
 NevaStatus waitset_add(NevaWaitSet* set, NevaEvent* event, uint64_t key,
                        uint32_t flags);
 NevaStatus waitset_mod(NevaWaitSet* set, NevaEvent* event, uint64_t key,
                        uint32_t flags);
 NevaStatus waitset_del(NevaWaitSet* set, NevaEvent* event);
+uint32_t waitset_drain_ready(NevaWaitSet* set, NevaWaitSetReadyItem* out_items,
+                             uint32_t max_items);
+NevaStatus waitset_wait_wakeup_epoch(NevaWaitSet* set, NevaThread* thread,
+                                     uint64_t deadline_ns, uint32_t flags,
+                                     uint64_t signal_epoch, TrapFrame* frame,
+                                     int* blocked_out);
 NevaStatus waitset_wait(NevaWaitSet* set, NevaThread* thread,
                         uint64_t deadline_ns, uint32_t flags, TrapFrame* frame,
                         NevaWaitSetReadyItem* out_items, uint32_t max_items,
                         uint32_t* out_count, int* blocked_out);
+NevaStatus waitset_wait_epoch(NevaWaitSet* set, NevaThread* thread,
+                              uint64_t deadline_ns, uint32_t flags,
+                              uint64_t signal_epoch, TrapFrame* frame,
+                              NevaWaitSetReadyItem* out_items,
+                              uint32_t max_items, uint32_t* out_count,
+                              int* blocked_out);
+void waitset_syscall_wait_resume(TrapFrame* frame, NevaThread* thread);
 
 // Capability removal is distinct from object death: revoking one process's
 // handle must terminate only that process's pending wait.
@@ -111,10 +119,20 @@ NevaStatus scheduler_event_complete(NevaEvent* event, NevaStatus status);
 NevaStatus scheduler_event_wait(NevaEvent* event, NevaThread* thread,
                                 uint64_t deadline_ns, uint32_t flags,
                                 TrapFrame* frame, int* blocked_out);
+NevaStatus scheduler_event_wait_epoch(NevaEvent* event, NevaThread* thread,
+                                      uint64_t deadline_ns, uint32_t flags,
+                                      uint64_t signal_epoch, TrapFrame* frame,
+                                      int* blocked_out);
 NevaStatus scheduler_event_wait_any(NevaEvent* const* events, uint32_t count,
                                     NevaThread* thread, uint64_t deadline_ns,
                                     uint32_t flags, TrapFrame* frame,
                                     int* blocked_out);
+NevaStatus scheduler_event_wait_any_ex(NevaEvent* const* events, uint32_t count,
+                                       NevaThread* thread, uint64_t deadline_ns,
+                                       uint32_t flags, TrapFrame* frame,
+                                       int* blocked_out,
+                                       uint32_t* ready_index_out,
+                                       uint64_t* ready_mask_out);
 void sched_event_any_unlink_locked(NevaThread* thread);
 void scheduler_event_destroy(NevaEvent* event);
 void scheduler_event_capability_removed(NevaEvent* event,

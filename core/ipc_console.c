@@ -169,6 +169,7 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
     // 4. Block the caller
     caller->ipc_state = IPC_CALLING;
     caller->kernel_sp = (uint64_t)frame;
+    __atomic_store_n(&caller->ipc_reply_staged, 0U, __ATOMIC_RELEASE);
     scheduler_block_thread(caller, BLOCK_REASON_IPC_CALL);
 
     // 5. Try to deliver immediately if server is waiting for IPC

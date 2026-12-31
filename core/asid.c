@@ -143,7 +143,9 @@ void asid_pool_init(AddressSpace* kernel) {
 
 NevaStatus asid_pool_set_hardware_limit(uint16_t max_asid) {
     if (max_asid < ASID_USER_LIMIT) return NEVA_STATUS_INVALID_ARGUMENT;
-    if (max_asid == ASID_USER_LIMIT) return NEVA_STATUS_OK;
+    if (max_asid <= __atomic_load_n(&g_asid_ctrl.hw_limit, __ATOMIC_ACQUIRE)) {
+        return NEVA_STATUS_OK;
+    }
 #ifdef NEVA_HOST_TEST
     return NEVA_STATUS_NOT_SUPPORTED;
 #else

@@ -75,6 +75,7 @@ int service_syscall_wait(TrapFrame* frame, NevaThread* caller) {
         caller->kernel_sp = (uint64_t)frame;
         caller->ipc_state = IPC_ASYNC_WAITING;
         caller->ipc_wait_slot = requested;
+        __atomic_store_n(&caller->ipc_reply_staged, 0U, __ATOMIC_RELEASE);
         scheduler_block_thread_until(caller, BLOCK_REASON_IPC_ASYNC, deadline);
     }
     ipc_rendezvous_unlock(ipc_flags);

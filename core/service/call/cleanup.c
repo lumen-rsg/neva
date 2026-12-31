@@ -90,15 +90,10 @@ int service_wake_sync_caller_thread(NevaThread* caller, uint64_t result,
     if (!caller) return 0;
     int woke = 0;
     uint64_t ipc_flags = ipc_rendezvous_lock();
-    if ((caller->state == THREAD_BLOCKED || caller->state == THREAD_STOPPED)
-        && caller->wait.reason == BLOCK_REASON_IPC_CALL
-        && caller->ipc_state == IPC_CALLING
-        && caller->kernel_sp != 0) {
-        TrapFrame* frame = (TrapFrame*)caller->kernel_sp;
-        frame->x[0] = result;
-        frame->x[1] = reply_handle;
+    if (caller->ipc_state == IPC_CALLING
+        && scheduler_unblock_ipc_reply(caller, BLOCK_REASON_IPC_CALL,
+                                       result, reply_handle, 0, 2U)) {
         caller->ipc_state = IPC_NONE;
-        scheduler_unblock(caller);
         woke = 1;
     }
     ipc_rendezvous_unlock(ipc_flags);
@@ -122,29 +117,28 @@ void service_try_wake_async_waiter(NevaServicePort* port, NevaThread* caller,
     if (!port || !caller) return;
     ServiceCall ready = { 0 };
     NevaServicePort* slot_port = NULL;
+    int freed = 0;
     uint64_t ipc_flags = ipc_rendezvous_lock();
-    if ((caller->state == THREAD_BLOCKED || caller->state == THREAD_STOPPED)
-        && caller->wait.reason == BLOCK_REASON_IPC_ASYNC
-        && caller->ipc_state == IPC_ASYNC_WAITING
-        && caller->kernel_sp != 0
+    if (caller->ipc_state == IPC_ASYNC_WAITING
         && (caller->ipc_wait_slot == 0xFF
             || caller->ipc_wait_slot == async_slot)) {
-        uint64_t flags = spinlock_acquire_irqsave(&port->lock);
         uint32_t idx = service_invocation_slot(invocation);
+        uint64_t flags = spinlock_acquire_irqsave(&port->lock);
         if (idx < port->inflight_limit) {
             ServiceCall* call = &port->calls[idx];
             if (call->state == SERVICE_CALL_COMPLETED
                 && call->invocation_id == invocation) {
                 ready = *call;
-                if (ready.payload_length <= port->payload_bytes) {
-                    port->payload_bytes -= ready.payload_length;
-                }
-                service_port_free_slot_locked(port, idx);
             }
         }
         spinlock_release(&port->lock);
         spinlock_irq_restore(flags);
-        if (ready.invocation_id != 0) {
+        if (ready.invocation_id != 0
+            && scheduler_unblock_ipc_reply(
+                caller, BLOCK_REASON_IPC_ASYNC,
+                ready.async_slot, ready.result, ready.reply_handle, 3U)) {
+            caller->ipc_state = IPC_NONE;
+            caller->ipc_wait_slot = 0xFF;
             if (ready.async_slot < NEVA_SERVICE_CALLS_PER_PROCESS_MAX
                 && caller->service_async_ports[ready.async_slot] == port) {
                 slot_port =
@@ -152,19 +146,26 @@ void service_try_wake_async_waiter(NevaServicePort* port, NevaThread* caller,
                 caller->service_async_ports[ready.async_slot] = NULL;
                 caller->service_async_invocations[ready.async_slot] = 0;
             }
-            TrapFrame* caller_frame = (TrapFrame*)caller->kernel_sp;
-            caller_frame->x[0] = ready.async_slot;
-            caller_frame->x[1] = ready.result;
-            caller_frame->x[2] = ready.reply_handle;
-            caller->ipc_state = IPC_NONE;
-            caller->ipc_wait_slot = 0xFF;
-            scheduler_unblock(caller);
+            flags = spinlock_acquire_irqsave(&port->lock);
+            if (idx < port->inflight_limit) {
+                ServiceCall* call = &port->calls[idx];
+                if (call->state == SERVICE_CALL_COMPLETED
+                    && call->invocation_id == invocation) {
+                    if (ready.payload_length <= port->payload_bytes) {
+                        port->payload_bytes -= ready.payload_length;
+                    }
+                    service_port_free_slot_locked(port, idx);
+                    freed = 1;
+                }
+            }
+            spinlock_release(&port->lock);
+            spinlock_irq_restore(flags);
         }
     }
     ipc_rendezvous_unlock(ipc_flags);
-    if (ready.invocation_id != 0) {
+    if (freed) {
         service_release_call_resources_no_port_lock(&ready);
         object_release(&port->base);
-        if (slot_port) object_release(&slot_port->base);
     }
+    if (slot_port) object_release(&slot_port->base);
 }

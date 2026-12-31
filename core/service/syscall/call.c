@@ -191,6 +191,7 @@ __attribute__((noinline))
 static void service_call_abort_sync_block(NevaThread* caller) {
     uint64_t ipc_flags = ipc_rendezvous_lock();
     caller->ipc_state = IPC_NONE;
+    __atomic_store_n(&caller->ipc_reply_staged, 0U, __ATOMIC_RELEASE);
     scheduler_cancel_current_block(caller);
     ipc_rendezvous_unlock(ipc_flags);
 }
@@ -306,6 +307,7 @@ int service_syscall_call(TrapFrame* frame, NevaThread* caller, int asynchronous,
         caller->kernel_sp = (uint64_t)frame;
         caller->ipc_peer = 0;
         caller->ipc_state = IPC_CALLING;
+        __atomic_store_n(&caller->ipc_reply_staged, 0U, __ATOMIC_RELEASE);
         scheduler_block_thread_until(caller, BLOCK_REASON_IPC_CALL,
                                      frame->x[6]);
         ipc_rendezvous_unlock(ipc_flags);

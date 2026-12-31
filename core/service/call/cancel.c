@@ -10,6 +10,8 @@ void service_release_thread_async_slots(NevaThread* thread) {
         thread->service_async_invocations[s] = 0;
     }
     thread->service_recv_resume_handle = NEVA_INVALID_HANDLE;
+    thread->waitset_resume_handle = NEVA_INVALID_HANDLE;
+    __atomic_store_n(&thread->ipc_reply_staged, 0U, __ATOMIC_RELEASE);
     ipc_rendezvous_unlock(ipc_flags);
     for (uint32_t s = 0; s < NEVA_SERVICE_CALLS_PER_PROCESS_MAX; s++) {
         if (released[s]) object_release(&released[s]->base);

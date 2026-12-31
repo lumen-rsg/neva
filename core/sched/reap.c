@@ -114,9 +114,8 @@ static void ipc_notify_peer_death_locked(uint32_t dead_pid) {
             peer->ipc_transfer_handle = 0;
             peer->ipc_peer = 0;
             peer->ipc_state = IPC_NONE;
-            if (peer->kernel_sp) {
-                ((TrapFrame*)peer->kernel_sp)->x[0] = (uint64_t)-1;
-            }
+            peer->ipc_reply_x[0] = (uint64_t)-1;
+            __atomic_store_n(&peer->ipc_reply_staged, 1U, __ATOMIC_RELEASE);
             sched_deadline_unlink_state_locked(peer);
             sched_wait_reset_state_locked(peer);
             if (now_ns == 0ULL && peer->priority == THREAD_PRIORITY_LOW) {
@@ -149,9 +148,8 @@ static void ipc_notify_peer_death_locked(uint32_t dead_pid) {
                 && peer->ipc_state == IPC_ASYNC_WAITING
                 && (peer->ipc_wait_slot == 0xFF
                     || peer->ipc_wait_slot == (uint8_t)slot_index)) {
-                if (peer->kernel_sp) {
-                    ((TrapFrame*)peer->kernel_sp)->x[0] = (uint64_t)-1;
-                }
+                peer->ipc_reply_x[0] = (uint64_t)-1;
+                __atomic_store_n(&peer->ipc_reply_staged, 1U, __ATOMIC_RELEASE);
                 slot->target_pid = 0;
                 slot->completed = 0;
                 if (peer->async_count > 0) peer->async_count--;

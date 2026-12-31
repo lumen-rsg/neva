@@ -108,6 +108,10 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame, NevaThread* current) {
         trap_sys_mprotect(frame);
         break;
 
+    case SYS_MADVISE:
+        trap_sys_madvise(frame);
+        break;
+
     case SYS_MREMAP:
         trap_sys_mremap(frame);
         break;
@@ -287,6 +291,20 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame, NevaThread* current) {
 
     case SYS_EVENT_WAIT_ANY:
         return trap_sys_event_wait_any(frame);
+
+    case SYS_EVENT_WAIT_ANY_EX:
+        return trap_sys_event_wait_any_ex(frame);
+
+    case SYS_WAITSET_CREATE:
+        trap_sys_waitset_create(frame);
+        break;
+
+    case SYS_WAITSET_CTL:
+        trap_sys_waitset_ctl(frame);
+        break;
+
+    case SYS_WAITSET_WAIT:
+        return trap_sys_waitset_wait(frame);
 
     case SYS_VMO_CREATE_ANONYMOUS:
         trap_sys_vmo_create_anonymous(frame);

@@ -7,6 +7,7 @@
 #include "signal.h"
 #include "signal_runtime.h"
 #include "arch_trap.h"
+#include "event.h"
 #include "service_runtime.h"
 #include "thread.h"
 #include "mmu.h"
@@ -162,9 +163,21 @@ uint64_t signal_prepare_user_return(TrapFrame* frame) {
     }
     NevaThread* current = scheduler_current_thread();
     if (!current) return (uint64_t)frame;
+    uint8_t staged = __atomic_load_n(&current->ipc_reply_staged, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(staged != 0U, 0)) {
+        __atomic_store_n(&current->ipc_reply_staged, 0U, __ATOMIC_RELAXED);
+        if (staged > 3U) staged = 3U;
+        for (uint8_t i = 0; i < staged; i++) {
+            frame->x[i] = current->ipc_reply_x[i];
+        }
+    }
     if (__builtin_expect(
             current->service_recv_resume_handle != NEVA_INVALID_HANDLE, 0)) {
         service_syscall_recv_resume(frame, current);
+    }
+    if (__builtin_expect(
+            current->waitset_resume_handle != NEVA_INVALID_HANDLE, 0)) {
+        waitset_syscall_wait_resume(frame, current);
     }
     service_process_refresh_job_control(current);
     if (__builtin_expect(

@@ -16,6 +16,10 @@ void service_syscall_recv_resume(TrapFrame* frame, NevaThread* server) {
     (void)frame;
     (void)server;
 }
+void waitset_syscall_wait_resume(TrapFrame* frame, NevaThread* thread) {
+    (void)frame;
+    (void)thread;
+}
 
 uint64_t scheduler_signal_state_lock(void) { return 0; }
 void scheduler_signal_state_unlock(uint64_t flags) { (void)flags; }
@@ -252,6 +256,21 @@ int main(void) {
                      && fault_info.is_write == 0
                      && fault_info.is_execute == 1,
                      "instruction abort classifies as execute fault");
+
+    // Verify NV-C02 staged IPC reply registers commit cleanly on return to EL0.
+    reset_signal(&thread, &frame, 0, SIG_DFL);
+    thread.signals.pending = 0;
+    thread.ipc_reply_x[0] = 0x11223344ULL;
+    thread.ipc_reply_x[1] = 0x55667788ULL;
+    thread.ipc_reply_x[2] = 0x99AABBCCULL;
+    thread.ipc_reply_staged = 3U;
+    g_current_thread = &thread;
+    (void)signal_prepare_user_return(&frame);
+    failed += expect(thread.ipc_reply_staged == 0U
+                     && frame.x[0] == 0x11223344ULL
+                     && frame.x[1] == 0x55667788ULL
+                     && frame.x[2] == 0x99AABBCCULL,
+                     "staged IPC reply values commit to TrapFrame on user return");
 
     if (failed) return 1;
     puts("signal_return_test: PASS");

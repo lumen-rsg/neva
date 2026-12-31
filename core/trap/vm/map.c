@@ -42,6 +42,16 @@ void trap_sys_mprotect(TrapFrame* frame) {
         (size_t)frame->x[1], (VmProt)frame->x[2]);
 }
 
+void trap_sys_madvise(TrapFrame* frame) {
+    if (frame->x[2] > UINT32_MAX) {
+        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        return;
+    }
+    frame->x[0] = (uint64_t)(int64_t)sys_vm_madvise(
+        scheduler_current_thread(), (uintptr_t)frame->x[0],
+        (size_t)frame->x[1], (uint32_t)frame->x[2]);
+}
+
 void trap_sys_mremap(TrapFrame* frame) {
     if (frame->x[3] > UINT32_MAX) {
         frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;

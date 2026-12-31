@@ -314,11 +314,13 @@ PagerRequestWaiter* sched_wait_cancel_sched_locked(NevaThread* thread,
 
         // SLEEP, CHILD, SIGNAL, IPC_CALL, IPC_RECEIVE, IPC_ASYNC
         sched_deadline_unlink_state_locked(thread);
-        if (thread->kernel_sp && (reason == BLOCK_REASON_SIGNAL
-                                  || reason == BLOCK_REASON_CHILD
-                                  || (status != NEVA_STATUS_OK
-                                      && (reason == BLOCK_REASON_IPC_CALL
-                                          || reason == BLOCK_REASON_IPC_ASYNC)))) {
+        if (status != NEVA_STATUS_OK
+            && (reason == BLOCK_REASON_IPC_CALL
+                || reason == BLOCK_REASON_IPC_ASYNC)) {
+            thread->ipc_reply_x[0] = (uint64_t)(int64_t)status;
+            __atomic_store_n(&thread->ipc_reply_staged, 1U, __ATOMIC_RELEASE);
+        } else if (thread->kernel_sp && (reason == BLOCK_REASON_SIGNAL
+                                         || reason == BLOCK_REASON_CHILD)) {
             ((TrapFrame*)thread->kernel_sp)->x[0] = (uint64_t)(int64_t)status;
         }
         sched_wait_reset_state_locked(thread);
@@ -422,6 +424,7 @@ void scheduler_cancel_current_block(NevaThread* thread) {
         && reason != BLOCK_REASON_EVENT_ANY && reason != BLOCK_REASON_FUTEX) {
         if (reason != BLOCK_REASON_NONE) {
             sched_deadline_unlink_state_locked(thread);
+            __atomic_store_n(&thread->ipc_reply_staged, 0U, __ATOMIC_RELEASE);
             if (thread->kernel_sp && (reason == BLOCK_REASON_IPC_CALL
                                       || reason == BLOCK_REASON_IPC_ASYNC
                                       || reason == BLOCK_REASON_SIGNAL
@@ -508,6 +511,37 @@ void scheduler_unblock(NevaThread* t) {
     sched_wake_idle_cpu_if_needed(wake_cpu);
 }
 
+// Atomically stage an IPC reply and wake a blocked caller under state_lock,
+// guaranteeing mutual exclusion with signal cancellation and timeout expiry
+// without touching another CPU's live TrapFrame (NV-C02).
+int scheduler_unblock_ipc_reply(NevaThread* thread, BlockReason expected_reason,
+                                uint64_t x0, uint64_t x1, uint64_t x2,
+                                uint8_t count) {
+    if (!thread || count == 0U || count > 3U) return 0;
+    uint64_t flags = spinlock_acquire_irqsave(&thread->state_lock);
+    if ((thread->state != THREAD_BLOCKED && thread->state != THREAD_STOPPED)
+        || thread->wait.reason != expected_reason) {
+        spinlock_release(&thread->state_lock);
+        spinlock_irq_restore(flags);
+        return 0;
+    }
+    thread->ipc_reply_x[0] = x0;
+    if (count >= 2U) thread->ipc_reply_x[1] = x1;
+    if (count >= 3U) thread->ipc_reply_x[2] = x2;
+    __atomic_store_n(&thread->ipc_reply_staged, count, __ATOMIC_RELEASE);
+    sched_deadline_unlink_state_locked(thread);
+    sched_wait_reset_state_locked(thread);
+    uint64_t now_ns = (thread->priority == THREAD_PRIORITY_LOW)
+        ? timekeeping_monotonic_ns() : 0ULL;
+    sched_make_runnable_state_locked(thread, now_ns);
+    int wake_cpu = (thread->state == THREAD_READY)
+        ? sched_pick_idle_cpu_for_thread(thread) : -1;
+    spinlock_release(&thread->state_lock);
+    spinlock_irq_restore(flags);
+    sched_wake_idle_cpu_if_needed(wake_cpu);
+    return 1;
+}
+
 // ============================================================================
 // Per-CPU Min-Heap Timer Tick & Sleep Wakeup
 // ============================================================================
@@ -540,10 +574,8 @@ static void tick_process_service_timeouts(const ServiceTimeoutBatch* batch,
             if ((thread->state == THREAD_BLOCKED || thread->state == THREAD_STOPPED)
                 && thread->wait.reason == reason) {
                 sched_deadline_unlink_state_locked(thread);
-                if (thread->kernel_sp) {
-                    ((TrapFrame*)thread->kernel_sp)->x[0] =
-                        (uint64_t)(int64_t)NEVA_STATUS_TIMED_OUT;
-                }
+                thread->ipc_reply_x[0] = (uint64_t)(int64_t)NEVA_STATUS_TIMED_OUT;
+                __atomic_store_n(&thread->ipc_reply_staged, 1U, __ATOMIC_RELEASE);
                 sched_wait_reset_state_locked(thread);
                 sched_make_runnable_state_locked(thread, now_ns);
                 if (thread->state == THREAD_READY) woke++;

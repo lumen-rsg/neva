@@ -543,6 +543,10 @@ NevaStatus sys_vm_madvise(NevaThread* current, uintptr_t address,
         status = NEVA_STATUS_NOT_FOUND;
         goto out;
     }
+    if (mmu_prepare_split_range(as, address, end) < 0) {
+        status = NEVA_STATUS_NO_MEMORY;
+        goto out;
+    }
 
     for (const VmArea* area = vm_area_lower_bound(&as->vm.areas, address);
          area && area->start < end; area = area->next) {

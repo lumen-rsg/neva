@@ -11,7 +11,7 @@
 #define SCHED_PAGER_WAITERS_MAX 64U
 
 // Strict lock hierarchy (outer -> inner):
-//   0: g_ipc_rendezvous_lock (external; held across switch until Wave 2)
+//   0: g_ipc_rendezvous_lock (external; IPC rendezvous & death teardown only)
 //   1: g_sched_lock          (thread registry, child_wait, signal, kill, reap)
 //   2: g_event_lock / FutexBucket.lock (ascending bucket index if 2 buckets)
 //   3: thread->state_lock    (per-thread state, wait record, rq membership)

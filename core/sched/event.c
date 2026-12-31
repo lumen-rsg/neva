@@ -62,16 +62,26 @@ static void event_complete_event_locked(NevaThread* thread, NevaStatus status,
 }
 
 // Caller holds g_event_lock (Level 2).
-static void event_complete_any_event_locked(NevaThread* thread,
+static void event_complete_any_event_locked(EventAnyWaiter* node,
                                             NevaStatus status,
                                             uint64_t* now_ns_cache) {
-    if (!thread) return;
+    if (!node || !node->thread) return;
+    NevaThread* thread = node->thread;
+    uint32_t wake_idx = node->orig_index;
+    uint64_t wake_mask = node->orig_mask;
     spinlock_acquire(&thread->state_lock);
     if (thread->wait.reason == BLOCK_REASON_EVENT_ANY) {
+        uint8_t want_ext = thread->event_any_want_ext;
+        thread->event_any_want_ext = 0U;
         sched_event_any_unlink_locked(thread);
         sched_deadline_unlink_state_locked(thread);
         if (thread->kernel_sp) {
-            ((TrapFrame*)thread->kernel_sp)->x[0] = (uint64_t)(int64_t)status;
+            TrapFrame* tf = (TrapFrame*)thread->kernel_sp;
+            tf->x[0] = (uint64_t)(int64_t)status;
+            if (want_ext) {
+                tf->x[1] = wake_idx;
+                tf->x[2] = wake_mask;
+            }
         }
         sched_wait_reset_state_locked(thread);
         if (*now_ns_cache == 0ULL && thread->priority == THREAD_PRIORITY_LOW) {
@@ -97,14 +107,22 @@ int sched_event_cancel_waiter_event_locked(NevaThread* thread,
             || (thread->wait.deadline_ns == expected_deadline_ns
                 && __atomic_load_n(&thread->wait.deadline_heap_slot,
                                    __ATOMIC_ACQUIRE) == 0U))) {
+        uint8_t want_ext = 0U;
         if (reason == BLOCK_REASON_EVENT) {
             event_state_unlink((NevaEvent*)thread->wait.source, thread);
         } else {
+            want_ext = thread->event_any_want_ext;
+            thread->event_any_want_ext = 0U;
             sched_event_any_unlink_locked(thread);
         }
         sched_deadline_unlink_state_locked(thread);
         if (thread->kernel_sp) {
-            ((TrapFrame*)thread->kernel_sp)->x[0] = (uint64_t)(int64_t)status;
+            TrapFrame* tf = (TrapFrame*)thread->kernel_sp;
+            tf->x[0] = (uint64_t)(int64_t)status;
+            if (want_ext) {
+                tf->x[1] = NEVA_EVENT_INDEX_NONE;
+                tf->x[2] = 0U;
+            }
         }
         sched_wait_reset_state_locked(thread);
         if (make_runnable) {
@@ -142,7 +160,7 @@ NevaStatus scheduler_event_signal(NevaEvent* event, uint64_t count) {
     }
     uint64_t any_woke = 0;
     while (event->any_head) {
-        event_complete_any_event_locked(event->any_head->thread, NEVA_STATUS_OK, &now_ns);
+        event_complete_any_event_locked(event->any_head, NEVA_STATUS_OK, &now_ns);
         if (event->counter > 0) event->counter--;
         any_woke++;
     }
@@ -176,7 +194,7 @@ NevaStatus scheduler_event_complete(NevaEvent* event, NevaStatus status) {
         woke++;
     }
     while (result == NEVA_STATUS_OK && event->any_head) {
-        event_complete_any_event_locked(event->any_head->thread, status, &now_ns);
+        event_complete_any_event_locked(event->any_head, status, &now_ns);
         woke++;
     }
     spinlock_release(&g_event_lock);
@@ -191,9 +209,10 @@ NevaStatus scheduler_event_complete(NevaEvent* event, NevaStatus status) {
     return result;
 }
 
-NevaStatus scheduler_event_wait(NevaEvent* event, NevaThread* thread,
-                                uint64_t deadline_ns, uint32_t flags,
-                                TrapFrame* frame, int* blocked_out) {
+NevaStatus scheduler_event_wait_epoch(NevaEvent* event, NevaThread* thread,
+                                      uint64_t deadline_ns, uint32_t flags,
+                                      uint64_t signal_epoch, TrapFrame* frame,
+                                      int* blocked_out) {
     if (!event || !thread || !frame || !blocked_out
         || (flags & ~EVENT_WAIT_FLAGS_MASK) != 0
         || ((flags & EVENT_WAIT_PEEK) && !(flags & EVENT_WAIT_NONBLOCK))) {
@@ -208,7 +227,7 @@ NevaStatus scheduler_event_wait(NevaEvent* event, NevaThread* thread,
         status = NEVA_STATUS_CANCELLED;
         *blocked_out = 1;
     } else if ((flags & EVENT_WAIT_SIGNAL_EPOCH)
-               && frame->x[3] != thread->signals.delivery_epoch) {
+               && signal_epoch != thread->signals.delivery_epoch) {
         status = NEVA_STATUS_INTERRUPTED;
     } else {
         status = (flags & EVENT_WAIT_PEEK)
@@ -229,6 +248,7 @@ NevaStatus scheduler_event_wait(NevaEvent* event, NevaThread* thread,
                && thread->wait.reason != BLOCK_REASON_NONE) {
         status = NEVA_STATUS_BUSY;
     } else if (status == NEVA_STATUS_WOULD_BLOCK) {
+        thread->kernel_sp = (uint64_t)frame;
         thread->wait.reason = BLOCK_REASON_EVENT;
         thread->wait.deadline_ns = deadline_ns;
         event_enqueue_locked(event, thread);
@@ -242,10 +262,22 @@ NevaStatus scheduler_event_wait(NevaEvent* event, NevaThread* thread,
     return status;
 }
 
-NevaStatus scheduler_event_wait_any(NevaEvent* const* events, uint32_t count,
-                                    NevaThread* thread, uint64_t deadline_ns,
-                                    uint32_t flags, TrapFrame* frame,
-                                    int* blocked_out) {
+NevaStatus scheduler_event_wait(NevaEvent* event, NevaThread* thread,
+                                uint64_t deadline_ns, uint32_t flags,
+                                TrapFrame* frame, int* blocked_out) {
+    if (!frame) return NEVA_STATUS_INVALID_ARGUMENT;
+    return scheduler_event_wait_epoch(event, thread, deadline_ns, flags,
+                                      frame->x[3], frame, blocked_out);
+}
+
+NevaStatus scheduler_event_wait_any_ex(NevaEvent* const* events, uint32_t count,
+                                       NevaThread* thread, uint64_t deadline_ns,
+                                       uint32_t flags, TrapFrame* frame,
+                                       int* blocked_out,
+                                       uint32_t* ready_index_out,
+                                       uint64_t* ready_mask_out) {
+    if (ready_index_out) *ready_index_out = NEVA_EVENT_INDEX_NONE;
+    if (ready_mask_out) *ready_mask_out = 0U;
     if (!events || count == 0 || count > NEVA_EVENT_WAIT_ANY_MAX
         || !thread || !frame || !blocked_out
         || (flags & ~EVENT_WAIT_FLAGS_MASK) != 0
@@ -253,20 +285,32 @@ NevaStatus scheduler_event_wait_any(NevaEvent* const* events, uint32_t count,
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
 
-    // Deduplicate and validate event pointers outside g_event_lock.
+    int want_ext = (ready_index_out != NULL || ready_mask_out != NULL);
+
+    // Deduplicate and validate event pointers outside g_event_lock while
+    // preserving original index and duplicate bitmask for each unique event.
     NevaEvent* unique[NEVA_EVENT_WAIT_ANY_MAX];
+    uint32_t orig_index[NEVA_EVENT_WAIT_ANY_MAX];
+    uint64_t orig_mask[NEVA_EVENT_WAIT_ANY_MAX];
     uint32_t ucount = 0;
     for (uint32_t i = 0; i < count; i++) {
         NevaEvent* ev = events[i];
         if (!ev) return NEVA_STATUS_INVALID_ARGUMENT;
-        int dup = 0;
+        int found = -1;
         for (uint32_t j = 0; j < ucount; j++) {
             if (unique[j] == ev) {
-                dup = 1;
+                found = (int)j;
                 break;
             }
         }
-        if (!dup) unique[ucount++] = ev;
+        if (found >= 0) {
+            orig_mask[found] |= (1ULL << i);
+        } else {
+            unique[ucount] = ev;
+            orig_index[ucount] = i;
+            orig_mask[ucount] = (1ULL << i);
+            ucount++;
+        }
     }
 
     *blocked_out = 0;
@@ -286,6 +330,20 @@ NevaStatus scheduler_event_wait_any(NevaEvent* const* events, uint32_t count,
                 : event_state_consume(unique[i]);
             if (st != NEVA_STATUS_WOULD_BLOCK) {
                 status = st;
+                if (want_ext) {
+                    uint32_t ridx = orig_index[i];
+                    uint64_t rmask = orig_mask[i];
+                    for (uint32_t k = i + 1U; k < ucount; k++) {
+                        if (event_state_peek(unique[k])
+                            != NEVA_STATUS_WOULD_BLOCK) {
+                            rmask |= orig_mask[k];
+                        }
+                    }
+                    frame->x[1] = ridx;
+                    frame->x[2] = rmask;
+                    if (ready_index_out) *ready_index_out = ridx;
+                    if (ready_mask_out) *ready_mask_out = rmask;
+                }
                 break;
             }
         }
@@ -305,10 +363,14 @@ NevaStatus scheduler_event_wait_any(NevaEvent* const* events, uint32_t count,
                        || thread->event_any_count != 0)) {
             status = NEVA_STATUS_BUSY;
         } else if (status == NEVA_STATUS_WOULD_BLOCK) {
+            thread->kernel_sp = (uint64_t)frame;
             thread->wait.reason = BLOCK_REASON_EVENT_ANY;
             thread->wait.deadline_ns = deadline_ns;
             thread->event_any_count = ucount;
+            thread->event_any_want_ext = (uint8_t)(want_ext ? 1U : 0U);
             for (uint32_t i = 0; i < ucount; i++) {
+                thread->event_any_waiters[i].orig_index = orig_index[i];
+                thread->event_any_waiters[i].orig_mask = orig_mask[i];
                 event_any_enqueue_locked(
                     unique[i], &thread->event_any_waiters[i], thread);
             }
@@ -317,10 +379,28 @@ NevaStatus scheduler_event_wait_any(NevaEvent* const* events, uint32_t count,
             *blocked_out = 1;
         }
     }
+    if (want_ext && !*blocked_out
+        && (status == NEVA_STATUS_WOULD_BLOCK
+            || status == NEVA_STATUS_INTERRUPTED
+            || status == NEVA_STATUS_TIMED_OUT
+            || status == NEVA_STATUS_BUSY
+            || status == NEVA_STATUS_INVALID_ARGUMENT)) {
+        frame->x[1] = NEVA_EVENT_INDEX_NONE;
+        frame->x[2] = 0U;
+    }
     spinlock_release(&thread->state_lock);
     spinlock_release(&g_event_lock);
     spinlock_irq_restore(irq_state);
     return status;
+}
+
+NevaStatus scheduler_event_wait_any(NevaEvent* const* events, uint32_t count,
+                                    NevaThread* thread, uint64_t deadline_ns,
+                                    uint32_t flags, TrapFrame* frame,
+                                    int* blocked_out) {
+    return scheduler_event_wait_any_ex(
+        events, count, thread, deadline_ns, flags, frame, blocked_out,
+        NULL, NULL);
 }
 
 void scheduler_event_destroy(NevaEvent* event) {
@@ -334,7 +414,7 @@ void scheduler_event_destroy(NevaEvent* event) {
         woke++;
     }
     while (event->any_head) {
-        event_complete_any_event_locked(event->any_head->thread,
+        event_complete_any_event_locked(event->any_head,
                                         NEVA_STATUS_PEER_CLOSED, &now_ns);
         woke++;
     }
@@ -369,7 +449,7 @@ void scheduler_event_capability_removed(NevaEvent* event,
         EventAnyWaiter* next = any_waiter->next;
         NevaThread* thread = any_waiter->thread;
         if (thread && (thread->tgid == holder_pid || thread->id == holder_pid)) {
-            event_complete_any_event_locked(thread, NEVA_STATUS_PEER_CLOSED, &now_ns);
+            event_complete_any_event_locked(any_waiter, NEVA_STATUS_PEER_CLOSED, &now_ns);
             woke++;
         }
         any_waiter = next;

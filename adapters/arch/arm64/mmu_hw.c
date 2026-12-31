@@ -1,4 +1,5 @@
 #include "arch_mmu.h"
+#include "asid.h"
 
 // Attribute encoding for MAIR_EL1 (each attribute is 8 bits):
 //   attr[0] = 0x00 -> Device-nGnRnE
@@ -26,6 +27,11 @@
      (0ULL << 14)     | /* TG0: 4KB */   \
      (2ULL << 30)     | /* TG1: 4KB */   \
      (5ULL << 32))      /* IPS: 48-bit PA */
+
+#define ID_AA64MMFR0_ASIDBITS_SHIFT 4U
+#define ID_AA64MMFR0_ASIDBITS_MASK  0xFULL
+#define ID_AA64MMFR0_ASIDBITS_16    2ULL
+#define TCR_EL1_AS_16BIT            (1ULL << 36)
 
 #define ID_AA64MMFR1_PAN_SHIFT 20U
 #define ID_AA64MMFR1_PAN_MASK  0xFULL
@@ -134,7 +140,11 @@ int arch_mmu_enable(uint16_t lower_asid, uintptr_t lower_root_physical,
     __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(features));
     uint64_t ips = features & 15U;
     if (ips > 5) ips = 5;
-    uint64_t tcr = (TCR_EL1_VALUE & ~(7UL << 32)) | (ips << 32);
+    uint64_t asid_bits = (features >> ID_AA64MMFR0_ASIDBITS_SHIFT)
+        & ID_AA64MMFR0_ASIDBITS_MASK;
+    int asid_16bit = (asid_bits == ID_AA64MMFR0_ASIDBITS_16);
+    uint64_t tcr = (TCR_EL1_VALUE & ~(7UL << 32)) | (ips << 32)
+        | (asid_16bit ? TCR_EL1_AS_16BIT : 0ULL);
     uint64_t ttbr0 = ((uint64_t)lower_asid << 48) | lower_root_physical;
     uint64_t ttbr1 = upper_root_physical;
 
@@ -168,6 +178,7 @@ int arch_mmu_enable(uint16_t lower_asid, uintptr_t lower_root_physical,
         : "memory"
     );
     cache_ctr_info();
+    (void)asid_pool_set_hardware_limit(asid_16bit ? 65535U : 255U);
     return enable_pan_if_supported();
 }
 

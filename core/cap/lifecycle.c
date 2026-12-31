@@ -78,9 +78,10 @@ static int detach_cloexec_locked(NevaThread* t, ProcessHandleTable* table,
 #endif
             cap_clear_entry_locked(table, slot);
 
-            if (obj->type == NEVA_OBJECT_EVENT) {
+            if (obj->type == NEVA_OBJECT_EVENT
+                || obj->type == NEVA_OBJECT_WAITSET) {
                 // Transfer the handle's reference directly to batch->notify so
-                // the event stays pinned across scheduler notification.
+                // the event/waitset stays pinned across scheduler notification.
                 batch->notify[batch->notify_count++] = (NevaEvent*)obj;
             } else {
                 NevaObject* dead = cap_object_drop_atomic(obj);
@@ -130,7 +131,8 @@ int process_handle_release(NevaThread* t, neva_handle_t handle) {
     CapRef* detached = capref_unlink_locked(obj, entry);
     cap_clear_entry_locked(table, slot);
 
-    int notify_event = obj->type == NEVA_OBJECT_EVENT;
+    int notify_event = obj->type == NEVA_OBJECT_EVENT
+        || obj->type == NEVA_OBJECT_WAITSET;
     NevaObject* destroy = notify_event ? NULL : cap_object_drop_atomic(obj);
     cap_table_unlock(table, irq_state);
     cap_table_release(table);
@@ -428,7 +430,8 @@ int process_handle_revoke(NevaThread* caller, neva_handle_t handle,
     }
     NevaObject* obj = caller_entry->obj;
     cap_object_inc_ref(obj); // Pin object across all revoke batches.
-    int is_event = obj->type == NEVA_OBJECT_EVENT;
+    int is_event = obj->type == NEVA_OBJECT_EVENT
+        || obj->type == NEVA_OBJECT_WAITSET;
     cap_table_unlock(caller_table, irq_state);
     cap_table_release(caller_table);
 

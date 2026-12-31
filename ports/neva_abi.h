@@ -111,12 +111,28 @@ typedef enum {
 #define SYS_EVENT_WAIT_ANY        78
 #define SYS_MREMAP                79
 #define SYS_SET_TLS_BASE          80
+#define SYS_MADVISE               81
+#define SYS_EVENT_WAIT_ANY_EX     82
+#define SYS_WAITSET_CREATE        83
+#define SYS_WAITSET_CTL           84
+#define SYS_WAITSET_WAIT          85
 
 #define NEVA_MREMAP_MAYMOVE       (1U << 0)
 #define NEVA_MREMAP_FIXED         (1U << 1)
 #define NEVA_MREMAP_FLAGS_MASK    (NEVA_MREMAP_MAYMOVE | NEVA_MREMAP_FIXED)
 
 #define NEVA_EVENT_WAIT_ANY_MAX   32U
+#define NEVA_EVENT_INDEX_NONE     UINT32_MAX
+#define NEVA_WAITSET_MAX_ENTRIES  128U
+#define NEVA_WAITSET_CTL_ADD      1U
+#define NEVA_WAITSET_CTL_MOD      2U
+#define NEVA_WAITSET_CTL_DEL      3U
+
+typedef struct {
+    uint64_t key;
+    uint32_t flags;
+    int32_t  status; // NevaStatus
+} NevaWaitSetReadyItem;
 
 #define NEVA_THREAD_CREATE_MAGIC   0x4E544852U // "NTHR"
 #define NEVA_THREAD_CREATE_VERSION 1U
@@ -214,6 +230,7 @@ typedef struct {
 #define NEVA_OBJECT_TYPE_BYTE_STREAM_READER 43U
 #define NEVA_OBJECT_TYPE_BYTE_STREAM_WRITER 44U
 #define NEVA_OBJECT_TYPE_USB_HOST 45U
+#define NEVA_OBJECT_TYPE_WAITSET  46U
 
 #define USER_PAGE_SIZE           0x00001000ULL
 #define USER_CODE_BASE           0x00010000ULL
@@ -261,6 +278,9 @@ typedef enum {
 
 #define VM_MAP_FLAGS_MASK (VM_MAP_PRIVATE | VM_MAP_SHARED | VM_MAP_ANONYMOUS | \
                            VM_MAP_FIXED_NOREPLACE | VM_MAP_INHERIT | VM_MAP_DONTFORK)
+
+#define VM_MADV_NORMAL            0U
+#define VM_MADV_DONTNEED          4U
 
 #define VM_MAX_AREAS_PER_PROCESS 8192U
 #define VM_GLOBAL_AREA_NODES     32768U
@@ -335,3 +355,9 @@ _Static_assert(NEVA_OBJECT_TYPE_TTY_CONTROLLER == 40U
                && NEVA_OBJECT_TYPE_PTY_MASTER == 41U
                && NEVA_OBJECT_TYPE_PTY_SLAVE == 42U,
                "terminal object type allocation changed");
+_Static_assert(SYS_MADVISE == 81 && SYS_WAITSET_WAIT == 85,
+               "Perf Wave 2 syscall allocation changed");
+_Static_assert(NEVA_OBJECT_TYPE_WAITSET == 46U,
+               "waitset object type allocation changed");
+_Static_assert(sizeof(NevaWaitSetReadyItem) == 16U,
+               "NevaWaitSetReadyItem ABI layout changed");

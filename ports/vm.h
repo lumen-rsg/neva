@@ -336,8 +336,6 @@ NevaStatus vm_area_remove_owned(VmAreaMap* map, uintptr_t start, uintptr_t end,
                                 VmAreaKind kind, uint64_t owner_id);
 NevaStatus vm_area_clone_inheritable(VmAreaMap* destination,
                                      const VmAreaMap* source);
-#define VM_MADV_NORMAL   0U
-#define VM_MADV_DONTNEED 4U
 
 const VmArea* vm_area_find(const VmAreaMap* map, uintptr_t address);
 const VmArea* vm_area_lower_bound(const VmAreaMap* map, uintptr_t address);

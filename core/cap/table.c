@@ -442,7 +442,8 @@ neva_handle_t process_handle_move(NevaThread* source,
             __atomic_store_n(&dst_entry->obj, obj, __ATOMIC_RELEASE);
             handle = cap_handle_encode(dst_slot, dst_entry->generation);
 
-            if (obj->type == NEVA_OBJECT_EVENT) {
+            if (obj->type == NEVA_OBJECT_EVENT
+                || obj->type == NEVA_OBJECT_WAITSET) {
                 cap_object_inc_ref(obj);
                 removed_event = (NevaEvent*)obj;
             }

@@ -41,6 +41,12 @@ static inline NevaStatus sys_mprotect(void* address, size_t length,
         SYS_MPROTECT, (uint64_t)(uintptr_t)address, length, (uint32_t)prot);
 }
 
+static inline NevaStatus sys_madvise(void* address, size_t length,
+                                     uint32_t advice) {
+    return (NevaStatus)(int64_t)neva_arch_syscall3(
+        SYS_MADVISE, (uint64_t)(uintptr_t)address, length, advice);
+}
+
 static inline int64_t sys_mremap_raw(void* old_address, size_t old_length,
                                      size_t new_length, uint32_t flags,
                                      void* new_address) {

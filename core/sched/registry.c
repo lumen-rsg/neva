@@ -691,6 +691,11 @@ static int scheduler_add_thread_locked(NevaThread* thread,
     thread->reap_queued = 0;
     thread->reap_next = NULL;
     thread->pid_hash_next = NULL;
+    thread->service_recv_resume_handle = NEVA_INVALID_HANDLE;
+    thread->waitset_resume_handle = NEVA_INVALID_HANDLE;
+    thread->waitset_resume_out_va = 0;
+    thread->waitset_resume_max_items = 0;
+    thread->event_any_want_ext = 0;
     thread->ipc_reply_staged = 0;
     thread->ipc_reply_x[0] = 0;
     thread->ipc_reply_x[1] = 0;

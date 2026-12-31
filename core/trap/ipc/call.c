@@ -86,6 +86,7 @@ TrapSyscallResult trap_sys_ipc_call(TrapFrame* frame) {
     caller->ipc_transfer_handle = transfer_h;
     caller->ipc_state = IPC_CALLING;
     caller->kernel_sp = (uint64_t)frame;
+    __atomic_store_n(&caller->ipc_reply_staged, 0U, __ATOMIC_RELEASE);
     scheduler_block_thread(caller, BLOCK_REASON_IPC_CALL);
 
     if ((target->state == THREAD_BLOCKED || target->state == THREAD_STOPPED)

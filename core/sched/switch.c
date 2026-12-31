@@ -62,21 +62,18 @@ static void switch_ttbr0(AddressSpace* as) {
     mmu_activate_address_space(as);
 }
 
-// Called by the Trap Handler and IRQ Handler with IRQs masked.
-// Hot path uses ZERO g_sched_lock: only per-thread state_lock and per-CPU rq->lock.
-// Note (#NV-C02): ipc_rendezvous_lock remains across the switch decision in Wave 1
-// until Wave 2 migrates core/service/call/cleanup.c to staged ipc_reply_x[].
+// Called by the Trap Handler and IRQ Handler; masks IRQs before switching.
+// Hot path takes ZERO global locks (no g_ipc_rendezvous_lock, no g_sched_lock):
+// only per-thread state_lock and per-CPU rq->lock (NV-C02).
 uint64_t scheduler_switch(uint64_t current_sp) {
-    uint64_t ipc_flags = ipc_rendezvous_lock();
+    if (__atomic_load_n(&g_sched_thread_count, __ATOMIC_ACQUIRE) == 0) {
+        return current_sp;
+    }
+    arch_irq_disable();
     CpuLocal* cl = cpulocal_get();
     if (cl) {
         cl->syscall_depth = 0U;
         cl->preempt_requested = 0;
-    }
-
-    if (__atomic_load_n(&g_sched_thread_count, __ATOMIC_ACQUIRE) == 0) {
-        ipc_rendezvous_unlock(ipc_flags);
-        return current_sp;
     }
 
     uint64_t now_ns = timekeeping_monotonic_ns();
@@ -115,9 +112,11 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         spinlock_release(&previous->state_lock);
 
         if (previous_dying) {
+            (void)ipc_rendezvous_lock();
             spinlock_acquire(&g_sched_lock);
             pager_waiter = sched_stop_thread_locked(previous, previous->exit_code);
             spinlock_release(&g_sched_lock);
+            ipc_rendezvous_release();
             need_reap = 1;
         }
     }
@@ -141,9 +140,11 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         } else if (st == THREAD_DYING) {
             spinlock_release(&previous->state_lock);
             previous_dying = 1;
+            (void)ipc_rendezvous_lock();
             spinlock_acquire(&g_sched_lock);
             pager_waiter = sched_stop_thread_locked(previous, previous->exit_code);
             spinlock_release(&g_sched_lock);
+            ipc_rendezvous_release();
             need_reap = 1;
         } else {
             spinlock_release(&previous->state_lock);
@@ -157,7 +158,6 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         uint64_t idle_sp = cl->idle_sp;
         __atomic_store_n(&cl->current_thread, NULL, __ATOMIC_RELEASE);
         int save_prev_fp = previous && prev_as != NULL && !previous_dying;
-        ipc_rendezvous_release();
 
         // Save outgoing user FP/TLS while IRQs stay masked and previous->on_cpu == 1.
         if (save_prev_fp) {
@@ -191,8 +191,6 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     int save_prev_fp = previous && switched && prev_as != NULL && !previous_dying;
     int restore_next_fp = switched && next_as != NULL;
 
-    ipc_rendezvous_release();
-
     // Perform FP/TLS save & restore, TTBR0 switch, and timer arming outside
     // all locks while IRQs remain masked. Kernel threads and same-thread
     // continuations skip FP/TLS completely (NV-H04).
@@ -215,7 +213,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
 }
 
 [[noreturn]] static void scheduler_exit_common(int exit_code, int whole_group) {
-    (void)ipc_rendezvous_lock();
+    arch_irq_disable();
     CpuLocal* cl = cpulocal_get();
     if (cl) {
         cl->syscall_depth = 0U;
@@ -234,6 +232,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     uint32_t waiter_count = 0;
 
     if (dead) {
+        (void)ipc_rendezvous_lock();
         spinlock_acquire(&g_sched_lock);
         dead->exit_code = exit_code;
         spinlock_acquire(&dead->state_lock);
@@ -313,6 +312,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         // a different thread or its durable idle stack.
         cl->retired_thread = dead;
         spinlock_release(&g_sched_lock);
+        ipc_rendezvous_release();
     }
 
     NevaThread* incoming = sched_dequeue_and_activate(cl->cpu_id, 0, now_ns, cl);
@@ -330,8 +330,6 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     } else {
         __atomic_store_n(&cl->current_thread, NULL, __ATOMIC_RELEASE);
     }
-
-    ipc_rendezvous_release();
 
     if (incoming) {
         if (next_as != dead_as) {

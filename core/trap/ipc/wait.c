@@ -31,6 +31,7 @@ TrapSyscallResult trap_sys_ipc_wait(TrapFrame* frame) {
         waiter->ipc_state = IPC_ASYNC_WAITING;
         waiter->ipc_wait_slot = 0xFF;
         waiter->kernel_sp = (uint64_t)frame;
+        __atomic_store_n(&waiter->ipc_reply_staged, 0U, __ATOMIC_RELEASE);
         scheduler_block_thread(waiter, BLOCK_REASON_IPC_ASYNC);
         ipc_rendezvous_unlock(ipc_irq_state);
         if (scheduler_commit_current_block(waiter)) {
@@ -66,6 +67,7 @@ TrapSyscallResult trap_sys_ipc_wait(TrapFrame* frame) {
     waiter->ipc_state = IPC_ASYNC_WAITING;
     waiter->ipc_wait_slot = (uint8_t)s;
     waiter->kernel_sp = (uint64_t)frame;
+    __atomic_store_n(&waiter->ipc_reply_staged, 0U, __ATOMIC_RELEASE);
     scheduler_block_thread(waiter, BLOCK_REASON_IPC_ASYNC);
     ipc_rendezvous_unlock(ipc_irq_state);
     if (scheduler_commit_current_block(waiter)) {
