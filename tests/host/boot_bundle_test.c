@@ -520,6 +520,39 @@ static int test_external_ed25519_bundle(void) {
                          == NEVA_STATUS_ACCESS_DENIED,
                      "reject bundle signed by inactive key");
 
+    // Duplicate key_id with mixed ACTIVE + REVOKED or ACTIVE + INACTIVE or ACTIVE + ACTIVE
+    NevaBootTrustedKey dup_active_revoked[2] = { keys[0], revoked_key };
+    NevaBootKeyStore dup_ar_store = { .keys = dup_active_revoked, .key_count = 2U };
+    failed += expect(boot_bundle_validate(
+                         bundle42, len42, NEVA_BOOT_TRUST_EXTERNAL, 42,
+                         boot_bundle_verify_ed25519, &dup_ar_store, &view)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "reject key store containing both ACTIVE and REVOKED entries for key_id");
+
+    NevaBootTrustedKey dup_revoked_active[2] = { revoked_key, keys[0] };
+    NevaBootKeyStore dup_ra_store = { .keys = dup_revoked_active, .key_count = 2U };
+    failed += expect(boot_bundle_validate(
+                         bundle42, len42, NEVA_BOOT_TRUST_EXTERNAL, 42,
+                         boot_bundle_verify_ed25519, &dup_ra_store, &view)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "reject key store containing REVOKED before ACTIVE entry for key_id");
+
+    NevaBootTrustedKey dup_active_inactive[2] = { keys[0], inactive_key };
+    NevaBootKeyStore dup_ai_store = { .keys = dup_active_inactive, .key_count = 2U };
+    failed += expect(boot_bundle_validate(
+                         bundle42, len42, NEVA_BOOT_TRUST_EXTERNAL, 42,
+                         boot_bundle_verify_ed25519, &dup_ai_store, &view)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "reject duplicate key_id across ACTIVE and INACTIVE entries");
+
+    NevaBootTrustedKey dup_active_active[2] = { keys[0], keys[0] };
+    NevaBootKeyStore dup_aa_store = { .keys = dup_active_active, .key_count = 2U };
+    failed += expect(boot_bundle_validate(
+                         bundle42, len42, NEVA_BOOT_TRUST_EXTERNAL, 42,
+                         boot_bundle_verify_ed25519, &dup_aa_store, &view)
+                         == NEVA_STATUS_ACCESS_DENIED,
+                     "reject duplicate ACTIVE key_id entries");
+
     // Mismatched key_id vs SHA-256(public_key) in key store
     NevaBootTrustedKey mismatched_key = keys[0];
     memcpy(mismatched_key.public_key, pk2, 32U);

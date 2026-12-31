@@ -759,7 +759,9 @@ int boot_bundle_verify_ed25519(
     for (size_t i = 0; i < sizeof(matched_pubkey); i++) {
         matched_pubkey[i] = 0U;
     }
-    size_t match_count = 0U;
+    size_t id_match_count = 0U;
+    size_t active_match_count = 0U;
+    uint32_t revoked_seen = 0U;
 
     for (size_t index = 0; index < store->key_count; index++) {
         const NevaBootTrustedKey* entry = &store->keys[index];
@@ -767,15 +769,21 @@ int boot_bundle_verify_ed25519(
             entry->key_id, key_id, NEVA_BOOT_KEY_ID_SIZE);
         uint32_t active_only = ct_is_zero_u32(
             entry->flags ^ NEVA_BOOT_TRUSTED_KEY_ACTIVE);
+        uint32_t is_revoked = 1U - ct_is_zero_u32(
+            entry->flags & NEVA_BOOT_TRUSTED_KEY_REVOKED);
         uint32_t select = id_match & active_only;
         uint8_t byte_mask = (uint8_t)(0U - select);
         for (size_t b = 0; b < sizeof(matched_pubkey); b++) {
             matched_pubkey[b] |= (uint8_t)(entry->public_key[b] & byte_mask);
         }
-        match_count += (size_t)select;
+        id_match_count += (size_t)id_match;
+        active_match_count += (size_t)select;
+        revoked_seen |= id_match & is_revoked;
     }
 
-    if (match_count != 1U) {
+    // Fail closed if key_id is absent, duplicated across any flag state, or
+    // marked revoked by any entry in the key store.
+    if (id_match_count != 1U || active_match_count != 1U || revoked_seen != 0U) {
         return 0;
     }
 
