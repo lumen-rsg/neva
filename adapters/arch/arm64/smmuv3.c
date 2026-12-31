@@ -134,7 +134,8 @@
 #define SMMU_PTE_TABLE           (1ULL << 1)
 #define SMMU_PTE_PAGE            (SMMU_PTE_VALID | SMMU_PTE_TABLE)
 #define SMMU_PTE_ATTR_NORMAL     (1ULL << 2) // MAIR Attr1 (Normal WB)
-#define SMMU_PTE_AP_RO           (1ULL << 7) // AP[2]: Read-Only at EL1
+#define SMMU_PTE_AP_USER         (1ULL << 6) // AP[1]: Unprivileged DMA access
+#define SMMU_PTE_AP_RO           (1ULL << 7) // AP[2]: Read-Only (0b11 RO / 0b01 RW)
 #define SMMU_PTE_SH_IS           (3ULL << 8) // Inner Shareable
 #define SMMU_PTE_AF              (1ULL << 10)
 #define SMMU_PTE_PXN             (1ULL << 53)
@@ -380,9 +381,10 @@ static int smmu_cmdq_push_locked(Smmuv3Device* dev, uint64_t cmd0,
     return 0;
 }
 
-static int smmu_cmdq_sync_locked(Smmuv3Device* dev) {
+static int smmu_cmdq_sync_locked(Smmuv3Device* dev, uint32_t saved_prod) {
     if (!dev->cmdq_enabled) return 0;
     if (smmu_cmdq_push_locked(dev, SMMU_CMD_OP_SYNC, 0ULL) < 0) {
+        dev->cmdq_prod = saved_prod;
         return -1;
     }
     uint32_t ptr_mask = (2U << dev->cmdq_log2size) - 1U;
@@ -402,44 +404,53 @@ static int smmu_cmdq_sync_locked(Smmuv3Device* dev) {
 
 static int smmu_cmd_cfgi_all_locked(Smmuv3Device* dev) {
     if (!dev->cmdq_enabled) return 0;
+    uint32_t saved_prod = dev->cmdq_prod;
     if (smmu_cmdq_push_locked(dev, SMMU_CMD_OP_CFGI_ALL, 31ULL) < 0) {
+        dev->cmdq_prod = saved_prod;
         return -1;
     }
-    return smmu_cmdq_sync_locked(dev);
+    return smmu_cmdq_sync_locked(dev, saved_prod);
 }
 
 static int smmu_cmd_cfgi_ste_locked(Smmuv3Device* dev, uint32_t sid,
                                     int include_cd) {
     if (!dev->cmdq_enabled) return 0;
+    uint32_t saved_prod = dev->cmdq_prod;
     uint64_t ste_cmd0 = SMMU_CMD_OP_CFGI_STE | ((uint64_t)sid << 32);
     if (smmu_cmdq_push_locked(dev, ste_cmd0, 1ULL) < 0) {
+        dev->cmdq_prod = saved_prod;
         return -1;
     }
     if (include_cd) {
         uint64_t cd_cmd0 = SMMU_CMD_OP_CFGI_CD | ((uint64_t)sid << 32);
         if (smmu_cmdq_push_locked(dev, cd_cmd0, 1ULL) < 0) {
+            dev->cmdq_prod = saved_prod;
             return -1;
         }
     }
-    return smmu_cmdq_sync_locked(dev);
+    return smmu_cmdq_sync_locked(dev, saved_prod);
 }
 
 static int smmu_cmd_tlbi_asid_locked(Smmuv3Device* dev, uint32_t asid) {
     if (!dev->cmdq_enabled) return 0;
+    uint32_t saved_prod = dev->cmdq_prod;
     uint64_t cmd0 = SMMU_CMD_OP_TLBI_NH_ASID
         | ((uint64_t)(asid & 0xFFFFU) << 48);
     if (smmu_cmdq_push_locked(dev, cmd0, 0ULL) < 0) {
+        dev->cmdq_prod = saved_prod;
         return -1;
     }
-    return smmu_cmdq_sync_locked(dev);
+    return smmu_cmdq_sync_locked(dev, saved_prod);
 }
 
 static int smmu_cmd_tlbi_all_locked(Smmuv3Device* dev) {
     if (!dev->cmdq_enabled) return 0;
+    uint32_t saved_prod = dev->cmdq_prod;
     if (smmu_cmdq_push_locked(dev, SMMU_CMD_OP_TLBI_NSNH_ALL, 0ULL) < 0) {
+        dev->cmdq_prod = saved_prod;
         return -1;
     }
-    return smmu_cmdq_sync_locked(dev);
+    return smmu_cmdq_sync_locked(dev, saved_prod);
 }
 
 // ============================================================================
@@ -577,9 +588,12 @@ static int smmu_pt_map_page_locked(Smmuv3Device* dev, Smmuv3Domain* dom,
     uint64_t* l3 = smmu_pt_next_level_locked(dev, l2, l2_i, 1);
     if (!l3) return -1;
 
+    // Set AP[1]=1 (SMMU_PTE_AP_USER) because STE[1] uses STRW=0 (NS-EL1&0)
+    // with incoming privilege (PRIVCFG=0), and standard PCIe/VirtIO DMA is
+    // unprivileged: AP[2:1]=0b01 grants RW, 0b11 grants RO.
     uint64_t desc = ((uint64_t)paddr & SMMU_ADDR_MASK_4K)
-        | SMMU_PTE_PAGE | SMMU_PTE_ATTR_NORMAL | SMMU_PTE_SH_IS
-        | SMMU_PTE_AF | SMMU_PTE_PXN | SMMU_PTE_UXN;
+        | SMMU_PTE_PAGE | SMMU_PTE_ATTR_NORMAL | SMMU_PTE_AP_USER
+        | SMMU_PTE_SH_IS | SMMU_PTE_AF | SMMU_PTE_PXN | SMMU_PTE_UXN;
     if ((prot & IOMMU_PROT_WRITE) == 0U) {
         desc |= SMMU_PTE_AP_RO;
     }

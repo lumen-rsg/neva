@@ -81,7 +81,8 @@ static void dma_buffer_destroy(NevaObject* object) {
     NevaDmaBufferObject* buffer = (NevaDmaBufferObject*)object;
     NevaDmaDomainObject* domain = buffer->domain;
     NevaStatus unmap_status = NEVA_STATUS_NOT_SUPPORTED;
-    if (buffer->iommu_mapped && domain->iommu && domain->iommu_domain_id != 0U) {
+    if (buffer->iommu_mapped && domain->iommu && domain->iommu_attached
+        && domain->iommu_domain_id != 0U) {
         const IIommuVTable* vt = iommu_vtable(domain->iommu);
         if (vt && vt->unmap) {
             unmap_status = vt->unmap(domain->iommu, domain->iommu_domain_id,
@@ -324,19 +325,18 @@ static NevaDmaBufferObject* dma_buffer_create(NevaDmaDomainObject* domain,
 
     uint64_t device_address = (uint64_t)physical;
     uint8_t iommu_mapped = 0U;
-    if (domain->iommu && domain->iommu_domain_id != 0U) {
+    if (domain->iommu && domain->iommu_attached
+        && domain->iommu_domain_id != 0U) {
         const IIommuVTable* vt = iommu_vtable(domain->iommu);
         uint32_t iommu_prot = dma_flags_to_iommu_prot(request->flags);
         if (iommu_prot != 0U) {
-            if (domain->iommu_attached) {
-                if (dma_domain_alloc_iova(domain, allocated_bytes,
-                                          request->alignment,
-                                          &device_address) < 0) {
-                    device_untrack_owner_domain(domain->device, owner_domain);
-                    pmm_free_pages(physical, order);
-                    kfree(buffer);
-                    return NULL;
-                }
+            if (dma_domain_alloc_iova(domain, allocated_bytes,
+                                      request->alignment,
+                                      &device_address) < 0) {
+                device_untrack_owner_domain(domain->device, owner_domain);
+                pmm_free_pages(physical, order);
+                kfree(buffer);
+                return NULL;
             }
             if (!vt || !vt->map
                 || vt->map(domain->iommu, domain->iommu_domain_id,
@@ -348,7 +348,7 @@ static NevaDmaBufferObject* dma_buffer_create(NevaDmaDomainObject* domain,
                 return NULL;
             }
             iommu_mapped = 1U;
-        } else if (domain->iommu_attached) {
+        } else {
             // Buffer grants no device access; keep unmapped in the IOMMU.
             device_address = 0ULL;
         }

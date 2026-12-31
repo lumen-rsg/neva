@@ -242,29 +242,29 @@ static uint64_t device_rpc_open_dma_domain(NevaDeviceObject* device,
     spinlock_release(&device->lock);
     spinlock_irq_restore(irq_state);
 
-    // Wire the DmaDomain lifecycle to the platform IIommu backend when
-    // hardware translation (IOMMU_MODE_TRANSLATE) is genuinely active.
-    IIommu* iommu = iommu_default();
-    const IIommuVTable* iommu_vt = iommu_vtable(iommu);
+    // Wire the DmaDomain lifecycle to the platform IIommu backend ONLY when
+    // the device has a StreamID binding, the caller permits NEVA_DMA_IOMMU,
+    // and hardware translation (IOMMU_MODE_TRANSLATE) is genuinely active.
     IIommu* bound_iommu = NULL;
     uint32_t iommu_domain_id = 0U;
     uint8_t iommu_attached = 0U;
     uint32_t dma_mode = NEVA_DMA_BOUNCE;
-    if (iommu && iommu_vt && iommu_vt->get_status
-        && iommu_vt->create_domain && iommu_vt->destroy_domain) {
-        IommuStatus iommu_status = { 0 };
-        if (iommu_vt->get_status(iommu, &iommu_status) == NEVA_STATUS_OK
-            && iommu_status.present
-            && iommu_status.mode == IOMMU_MODE_TRANSLATE) {
-            NevaStatus iommu_st =
-                iommu_vt->create_domain(iommu, &iommu_domain_id);
-            if (iommu_st != NEVA_STATUS_OK) {
-                if (has_iommu_stream) {
+    if (has_iommu_stream != 0U && request.mode_ceiling >= NEVA_DMA_IOMMU) {
+        IIommu* iommu = iommu_default();
+        const IIommuVTable* iommu_vt = iommu_vtable(iommu);
+        if (iommu && iommu_vt && iommu_vt->get_status
+            && iommu_vt->create_domain && iommu_vt->destroy_domain) {
+            IommuStatus iommu_status = { 0 };
+            if (iommu_vt->get_status(iommu, &iommu_status) == NEVA_STATUS_OK
+                && iommu_status.present
+                && iommu_status.mode == IOMMU_MODE_TRANSLATE) {
+                NevaStatus iommu_st =
+                    iommu_vt->create_domain(iommu, &iommu_domain_id);
+                if (iommu_st != NEVA_STATUS_OK) {
                     device_untrack_owner_domain(device, owner_domain);
                     kfree(domain);
                     return (uint64_t)(int64_t)iommu_st;
                 }
-            } else if (has_iommu_stream) {
                 NevaStatus attach_st = iommu_vt->attach_device
                     ? iommu_vt->attach_device(iommu, iommu_domain_id,
                                               iommu_stream_id)
@@ -278,13 +278,6 @@ static uint64_t device_rpc_open_dma_domain(NevaDeviceObject* device,
                 bound_iommu = iommu;
                 iommu_attached = 1U;
                 dma_mode = NEVA_DMA_IOMMU;
-            } else {
-                // Hardware IOMMU is translating, but this device has no
-                // StreamID binding yet: track mappings in an IOMMU domain
-                // while honestly reporting NEVA_DMA_BOUNCE.
-                bound_iommu = iommu;
-                iommu_attached = 0U;
-                dma_mode = NEVA_DMA_BOUNCE;
             }
         }
     }

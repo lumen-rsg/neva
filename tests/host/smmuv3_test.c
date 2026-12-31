@@ -9,9 +9,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Include real core/device/dma.c so we test end-to-end DMA domain/buffer
-// IOMMU wiring, architecture-neutral CPU mapping flags, and quarantine safety.
+// Include real core/device/dma.c and core/device/device.c so we test
+// end-to-end DEVICE_RPC_OPEN_DMA_DOMAIN gating, SMMU wiring, architecture-
+// neutral CPU mapping flags, and quarantine safety.
+#define NEVA_USB_SERVICE 0
 #include "../../core/device/dma.c"
+#include "../../core/device/device.c"
 
 extern IIommu* smmuv3_host_probe(
     uintptr_t mmio_base, size_t mmio_size,
@@ -63,6 +66,8 @@ typedef struct {
     uint32_t eventq_cons;
     uint32_t gbpa_writes;
     int      refuse_smmuen;
+    uint32_t fail_gerror_after_reads;
+    uint32_t gerror_reads;
     uint64_t* cmdq_va;
     uint32_t cmd_cfgi_all_count;
     uint32_t cmd_cfgi_ste_count;
@@ -144,7 +149,13 @@ static uint32_t fake_read32(void* ctx, uint32_t off) {
     case 0x0028U: return r->cr1;
     case 0x002CU: return r->cr2;
     case 0x0044U: return r->gbpa;
-    case 0x0060U: return r->gerror;
+    case 0x0060U:
+        r->gerror_reads++;
+        if (r->fail_gerror_after_reads != 0U
+            && r->gerror_reads == r->fail_gerror_after_reads) {
+            return r->gerror | 1U;
+        }
+        return r->gerror;
     case 0x0064U: return r->gerrorn;
     case 0x0088U: return r->strtab_base_cfg;
     case 0x0098U: return r->cmdq_prod;
@@ -193,31 +204,39 @@ static uint64_t walk_stage1_pte(FakePagePool* pool, uintptr_t pgd_phys,
     if (!l0) return 0ULL;
     uint64_t e0 = l0[(iova >> 39) & 0x1FFU];
     if ((e0 & 3ULL) != 3ULL) return 0ULL;
-    uint64_t* l1 = (uint64_t*)fake_phys_to_va(pool, (uintptr_t)(e0 & 0x000FFFFFFFFFF000ULL));
+    uint64_t* l1 = (uint64_t*)fake_phys_to_va(
+        pool, (uintptr_t)(e0 & 0x000FFFFFFFFFF000ULL));
     if (!l1) return 0ULL;
     uint64_t e1 = l1[(iova >> 30) & 0x1FFU];
     if ((e1 & 3ULL) != 3ULL) return 0ULL;
-    uint64_t* l2 = (uint64_t*)fake_phys_to_va(pool, (uintptr_t)(e1 & 0x000FFFFFFFFFF000ULL));
+    uint64_t* l2 = (uint64_t*)fake_phys_to_va(
+        pool, (uintptr_t)(e1 & 0x000FFFFFFFFFF000ULL));
     if (!l2) return 0ULL;
     uint64_t e2 = l2[(iova >> 21) & 0x1FFU];
     if ((e2 & 3ULL) != 3ULL) return 0ULL;
-    uint64_t* l3 = (uint64_t*)fake_phys_to_va(pool, (uintptr_t)(e2 & 0x000FFFFFFFFFF000ULL));
+    uint64_t* l3 = (uint64_t*)fake_phys_to_va(
+        pool, (uintptr_t)(e2 & 0x000FFFFFFFFFF000ULL));
     if (!l3) return 0ULL;
     return l3[(iova >> 12) & 0x1FFU];
 }
 
 // ============================================================================
-// Minimal Host Stubs for core/device/dma.c Integration Test
+// Minimal Host Stubs for core/device/{dma,device}.c Integration Tests
 // ============================================================================
 
+NevaDeviceCatalogObject g_device_catalog;
+uint64_t g_device_next_domain_id = 1;
 uint64_t g_device_next_buffer_id = 1;
+const INevaObjectVTable g_device_mmio_vtable = { 0 };
+const INevaObjectVTable g_device_irq_vtable = { 0 };
+
 static KernelPlatform g_stub_platform = { 0 };
 static _Alignas(4096) uint8_t g_dma_backing[8][4096];
 static uint8_t g_dma_backing_used[8];
 static uint32_t g_pmm_free_calls;
 static uint64_t g_last_cpu_map_pte_flags;
 static uint32_t g_dma_warn_logs;
-static NevaObject* g_registered_dma_buf;
+static NevaObject* g_registered_object;
 
 const KernelPlatform* kernel_platform(void) { return &g_stub_platform; }
 void* kmalloc(size_t size) { return calloc(1, size); }
@@ -225,7 +244,10 @@ void kfree(void* pointer) { free(pointer); }
 void* physical_to_kernel(uintptr_t paddr) { return (void*)paddr; }
 void arch_memory_barrier_system(void) {}
 void arch_dma_clean_range(uintptr_t va, size_t len) { (void)va; (void)len; }
-void arch_dma_invalidate_range(uintptr_t va, size_t len) { (void)va; (void)len; }
+void arch_dma_invalidate_range(uintptr_t va, size_t len) {
+    (void)va;
+    (void)len;
+}
 void kmsg_write(int level, const char* msg) {
     (void)msg;
     if (level >= LOG_WARN) g_dma_warn_logs++;
@@ -271,6 +293,42 @@ uint64_t device_allocate_identity(uint64_t* next) { return (*next)++; }
 int device_generation_current(const NevaDeviceObject* device,
                               uint32_t generation) {
     return device && device->present && device->reset_generation == generation;
+}
+
+int device_reset_transport(NevaDeviceObject* device) {
+    return (device && device->quiesce)
+        ? device->quiesce(device->transport_context) : -1;
+}
+
+void device_retire_mappings(NevaDeviceObject* device) { (void)device; }
+void device_mmio_destroy(NevaObject* object) { kfree(object); }
+void device_irq_handle_destroy(NevaObject* object) { kfree(object); }
+void device_irq_handler(uint32_t intid, void* context) {
+    (void)intid;
+    (void)context;
+}
+void device_irq_detach_locked(NevaIrqObject* irq, uint32_t new_reset_gen,
+                              int defer_release, DetachedIrqRefs* out) {
+    (void)irq;
+    (void)new_reset_gen;
+    (void)defer_release;
+    if (out) *out = (DetachedIrqRefs){ 0 };
+}
+void device_irq_quarantine_locked(NevaIrqObject* irq, uint32_t new_reset_gen,
+                                  int detach_active, int defer_release,
+                                  DetachedIrqRefs* out) {
+    (void)irq;
+    (void)new_reset_gen;
+    (void)detach_active;
+    (void)defer_release;
+    if (out) *out = (DetachedIrqRefs){ 0 };
+}
+void device_irq_release_detached(const DetachedIrqRefs* refs) { (void)refs; }
+int irq_register(uint32_t intid, irq_handler_fn handler, void* ctx) {
+    (void)intid;
+    (void)handler;
+    (void)ctx;
+    return 0;
 }
 
 int device_track_owner_domain_locked(NevaDeviceObject* device,
@@ -328,7 +386,7 @@ neva_handle_t process_handle_register(NevaThread* thread, NevaObject* object,
                                       uint32_t rights) {
     (void)thread;
     (void)rights;
-    g_registered_dma_buf = object_acquire(object);
+    g_registered_object = object_acquire(object);
     return 42U;
 }
 
@@ -462,7 +520,28 @@ static void test_stage1_hardware_translation_and_dma_wiring(void) {
     uintptr_t pgd_phys = (uintptr_t)(cd[1] & 0x000FFFFFFFFFF000ULL);
     assert(pgd_phys == FAKE_POOL_PHYS_BASE);
 
+    // Verify P2 CMDQ prod rollback when second command push (CFGI_CD) fails
+    // before SMMU_REG_CMDQ_PROD is rung.
+    // attach_device calls:
+    //   (a) break-before-make CFGI_STE + SYNC: 3 gerror reads (push STE, push SYNC, sync poll)
+    //   (b) post-write CFGI_STE + CFGI_CD + SYNC: read 4 = push STE, read 5 = push CD (fail!)
+    uint32_t prod_before_fail = regs.cmdq_prod;
+    regs.gerror_reads = 0U;
+    regs.fail_gerror_after_reads = 5U;
+    assert(vt->attach_device(iommu, dom, 9U) == NEVA_STATUS_IO);
+    regs.fail_gerror_after_reads = 0U;
+    // Break-before-make submitted 2 cmds (CFGI_STE + SYNC), then post-write
+    // CFGI_STE pushed 1 cmd and CFGI_CD failed -> software cmdq_prod rolled
+    // back to regs.cmdq_prod instead of drifting by +1!
+    assert(regs.cmdq_prod == ((prod_before_fail + 2U) & 0x1FFU));
+    assert(regs.cmdq_cons == regs.cmdq_prod);
+
+    // Subsequent attach on stream 7 succeeds and keeps prod/cons in lockstep.
+    uint32_t prod_before_ok = regs.cmdq_prod;
     assert(vt->attach_device(iommu, dom, 7U) == NEVA_STATUS_OK);
+    // 2 cmds (break-before-make CFGI_STE+SYNC) + 3 cmds (CFGI_STE+CFGI_CD+SYNC) = 5.
+    assert(regs.cmdq_prod == ((prod_before_ok + 5U) & 0x1FFU));
+    assert(regs.cmdq_cons == regs.cmdq_prod);
     assert(vt->attach_device(iommu, dom, 7U) == NEVA_STATUS_BUSY);
     uintptr_t expected_cd_phys = 0x41030000UL;
     assert((strtab[7U * 8U] & 0xFULL) == ((5ULL << 1) | 1ULL)); // V | S1_TRANS
@@ -471,7 +550,9 @@ static void test_stage1_hardware_translation_and_dma_wiring(void) {
     assert(regs.cmd_cfgi_cd_count >= 1U);
     assert(vt->destroy_domain(iommu, dom) == NEVA_STATUS_BUSY);
 
-    // 3. Map RW and RO ranges and verify actual 4-level VMSAv8-64 PTEs.
+    // 3. Map RW and RO ranges and verify actual 4-level VMSAv8-64 PTEs,
+    //    explicitly checking AP[1]=1 (unprivileged PCIe/VirtIO DMA access):
+    //    AP[2:1] == 0b01 for RW, 0b11 for RO, plus PXN/UXN/AF/SH_IS/Attr1.
     assert(vt->map(iommu, dom, 0x10000ULL, 0x42000000UL, 0x2000U,
                    IOMMU_PROT_READ | IOMMU_PROT_WRITE) == NEVA_STATUS_OK);
     assert(vt->map(iommu, dom, 0x20000ULL, 0x42010000UL, 0x1000U,
@@ -482,10 +563,17 @@ static void test_stage1_hardware_translation_and_dma_wiring(void) {
     uint64_t pte_ro = walk_stage1_pte(&pool, pgd_phys, 0x20000ULL);
     assert((pte_rw0 & 0x000FFFFFFFFFF000ULL) == 0x42000000ULL);
     assert((pte_rw1 & 0x000FFFFFFFFFF000ULL) == 0x42001000ULL);
-    assert((pte_rw0 & (1ULL << 7)) == 0ULL); // RW (AP[2] == 0)
-    assert((pte_rw0 & (1ULL << 53)) != 0ULL && (pte_rw0 & (1ULL << 54)) != 0ULL); // PXN|UXN
+    assert((pte_rw0 & 3ULL) == 3ULL);                 // VALID | PAGE
+    assert(((pte_rw0 >> 2) & 7ULL) == 1ULL);          // MAIR Attr1 (Normal WB)
+    assert(((pte_rw0 >> 6) & 3ULL) == 1ULL);          // AP[2:1]=0b01 (EL0/1 RW)
+    assert(((pte_rw0 >> 8) & 3ULL) == 3ULL);          // Inner Shareable
+    assert((pte_rw0 & (1ULL << 10)) != 0ULL);         // AF=1
+    assert((pte_rw0 & (1ULL << 53)) != 0ULL);         // PXN=1
+    assert((pte_rw0 & (1ULL << 54)) != 0ULL);         // UXN=1
     assert((pte_ro & 0x000FFFFFFFFFF000ULL) == 0x42010000ULL);
-    assert((pte_ro & (1ULL << 7)) != 0ULL);  // RO (AP[2] == 1)
+    assert(((pte_ro >> 6) & 3ULL) == 3ULL);           // AP[2:1]=0b11 (EL0/1 RO)
+    assert((pte_ro & (1ULL << 53)) != 0ULL);          // PXN=1
+    assert((pte_ro & (1ULL << 54)) != 0ULL);          // UXN=1
 
     // Overlap, alignment, and OOM rollback checks.
     assert(vt->map(iommu, dom, 0x11000ULL, 0x42002000UL, 0x1000U,
@@ -515,47 +603,57 @@ static void test_stage1_hardware_translation_and_dma_wiring(void) {
                    IOMMU_PROT_READ) == NEVA_STATUS_NOT_SUPPORTED);
     regs.cr0ack |= 1U;
 
-    // 6. Wire core/device/dma.c DmaDomain to this live translating SMMUv3!
-    NevaDeviceObject dev = { 0 };
-    object_init_typed(&dev.base, NULL, NEVA_OBJECT_DEVICE);
-    object_acquire(&dev.base);
-    spinlock_init(&dev.lock);
-    dev.present = 1U;
-    dev.reset_generation = 1U;
-    dev.dma_mode = NEVA_DMA_IOMMU;
-    dev.has_iommu_stream = 1U;
-    dev.iommu_stream_id = 7U;
+    // Detach and destroy test domain 1 so active_domains & live_pages reset to 0.
+    assert(vt->detach_device(iommu, dom, 7U) == NEVA_STATUS_OK);
+    assert(strtab[7U * 8U] == 1ULL); // Restored to Valid + ABORT
+    assert(vt->destroy_domain(iommu, dom) == NEVA_STATUS_OK);
+    assert(cd[0] == 0ULL);
+    assert(pool.live_pages == 0U);
+    assert(vt->get_status(iommu, &st) == NEVA_STATUS_OK);
+    assert(st.active_domains == 0U);
+    assert(st.mapped_pages == 0ULL);
 
-    NevaDmaDomainObject* dma_dom =
-        (NevaDmaDomainObject*)kmalloc(sizeof(*dma_dom));
-    assert(dma_dom != NULL);
-    object_init_typed(&dma_dom->base, &g_device_dma_domain_vtable,
-                      NEVA_OBJECT_DMA_DOMAIN);
-    object_acquire(&dma_dom->base);
-    spinlock_init(&dma_dom->lock);
-    dma_dom->device = (NevaDeviceObject*)object_acquire(&dev.base);
-    dma_dom->iommu = iommu;
-    dma_dom->iommu_domain_id = dom;
-    dma_dom->iommu_attached = 1U;
-    dma_dom->dma_mode = NEVA_DMA_IOMMU;
-    dma_dom->next_iova = DEVICE_DMA_IOMMU_IOVA_BASE;
-    dma_dom->domain_id = 1ULL;
-    dma_dom->maximum_buffers = 8U;
-    dma_dom->maximum_bytes = 64U * 4096U;
-    dma_dom->reset_generation = 1U;
-
+    // 6. Test REAL device_rpc_open_dma_domain() gating against live SMMUv3:
     NevaThread caller = { 0 };
-    NevaDmaDomainInfoV1 dom_info = { 0 };
-    NevaMessage qmsg = {
-        .caller = &caller,
-        .method = DMA_DOMAIN_RPC_QUERY,
-        .arg0 = (uint64_t)(uintptr_t)&dom_info,
-        .arg1 = sizeof(dom_info),
+    NevaDmaDomainCreateV1 create_req = {
+        .magic = NEVA_DMA_DOMAIN_CREATE_MAGIC,
+        .version = NEVA_DEVICE_ABI_VERSION,
+        .size = sizeof(create_req),
+        .mode_ceiling = NEVA_DMA_IOMMU,
+        .maximum_buffers = 8U,
+        .maximum_bytes = 64U * 4096U,
     };
-    assert(dma_domain_rpc(&dma_dom->base, &qmsg) == NEVA_STATUS_OK);
-    assert(dom_info.mode == NEVA_DMA_IOMMU);
+    NevaMessage open_msg = {
+        .caller = &caller,
+        .method = DEVICE_RPC_OPEN_DMA_DOMAIN,
+        .arg0 = (uint64_t)(uintptr_t)&create_req,
+        .arg1 = sizeof(create_req),
+    };
 
-    // Allocate a DMA buffer and verify non-identity IOVA + real SMMU L3 PTE!
+    // 6a. Unattached device (has_iommu_stream == 0) MUST NOT consume an SMMU
+    //     domain or allocate unused page tables, even with mode_ceiling=IOMMU.
+    NevaDeviceObject unattached_dev = { 0 };
+    object_init_typed(&unattached_dev.base, &g_device_vtable,
+                      NEVA_OBJECT_DEVICE);
+    object_acquire(&unattached_dev.base);
+    spinlock_init(&unattached_dev.lock);
+    unattached_dev.present = 1U;
+    unattached_dev.reset_generation = 1U;
+    unattached_dev.dma_mode = NEVA_DMA_BOUNCE;
+    unattached_dev.has_iommu_stream = 0U;
+
+    g_registered_object = NULL;
+    assert(device_rpc(&unattached_dev.base, &open_msg) == 42U);
+    NevaDmaDomainObject* unattached_dom =
+        (NevaDmaDomainObject*)g_registered_object;
+    assert(unattached_dom != NULL);
+    assert(unattached_dom->iommu == NULL);
+    assert(unattached_dom->iommu_attached == 0U);
+    assert(unattached_dom->dma_mode == NEVA_DMA_BOUNCE);
+    assert(vt->get_status(iommu, &st) == NEVA_STATUS_OK);
+    assert(st.active_domains == 0U);
+    assert(pool.live_pages == 0U);
+
     NevaDmaAllocateV1 alloc_req = {
         .magic = NEVA_DMA_ALLOC_MAGIC,
         .version = NEVA_DEVICE_ABI_VERSION,
@@ -570,17 +668,76 @@ static void test_stage1_hardware_translation_and_dma_wiring(void) {
         .arg0 = (uint64_t)(uintptr_t)&alloc_req,
         .arg1 = sizeof(alloc_req),
     };
-    g_registered_dma_buf = NULL;
+    g_registered_object = NULL;
+    assert(dma_domain_rpc(&unattached_dom->base, &amsg) == 42U);
+    NevaDmaBufferObject* ubuf = (NevaDmaBufferObject*)g_registered_object;
+    assert(ubuf->iommu_mapped == 0U);
+    assert(ubuf->device_address == (uint64_t)ubuf->physical_base);
+    assert(pool.live_pages == 0U);
+    object_release(&ubuf->base);
+    object_release(&unattached_dom->base);
+
+    // 6b. Attached device (has_iommu_stream == 1) with mode_ceiling ==
+    //     NEVA_DMA_BOUNCE MUST honor the ceiling and NOT allocate SMMU domain.
+    NevaDeviceObject attached_dev = { 0 };
+    object_init_typed(&attached_dev.base, &g_device_vtable, NEVA_OBJECT_DEVICE);
+    object_acquire(&attached_dev.base);
+    spinlock_init(&attached_dev.lock);
+    attached_dev.present = 1U;
+    attached_dev.reset_generation = 1U;
+    attached_dev.dma_mode = NEVA_DMA_IOMMU;
+    attached_dev.has_iommu_stream = 1U;
+    attached_dev.iommu_stream_id = 7U;
+
+    create_req.mode_ceiling = NEVA_DMA_BOUNCE;
+    g_registered_object = NULL;
+    assert(device_rpc(&attached_dev.base, &open_msg) == 42U);
+    NevaDmaDomainObject* bounce_capped_dom =
+        (NevaDmaDomainObject*)g_registered_object;
+    assert(bounce_capped_dom->iommu == NULL);
+    assert(bounce_capped_dom->iommu_attached == 0U);
+    assert(bounce_capped_dom->dma_mode == NEVA_DMA_BOUNCE);
+    assert(vt->get_status(iommu, &st) == NEVA_STATUS_OK);
+    assert(st.active_domains == 0U);
+    assert(pool.live_pages == 0U);
+    object_release(&bounce_capped_dom->base);
+
+    // 6c. Attached device with mode_ceiling == NEVA_DMA_IOMMU creates SMMU
+    //     domain, attaches stream 7, reports NEVA_DMA_IOMMU, and maps IOVA!=PA!
+    create_req.mode_ceiling = NEVA_DMA_IOMMU;
+    g_registered_object = NULL;
+    assert(device_rpc(&attached_dev.base, &open_msg) == 42U);
+    NevaDmaDomainObject* dma_dom = (NevaDmaDomainObject*)g_registered_object;
+    assert(dma_dom->iommu == iommu);
+    assert(dma_dom->iommu_attached == 1U);
+    assert(dma_dom->dma_mode == NEVA_DMA_IOMMU);
+    assert(vt->get_status(iommu, &st) == NEVA_STATUS_OK);
+    assert(st.active_domains == 1U);
+
+    uint64_t* dom_cd = &cd_table[(dma_dom->iommu_domain_id - 1U) * 8U];
+    uintptr_t dom_pgd = (uintptr_t)(dom_cd[1] & 0x000FFFFFFFFFF000ULL);
+
+    NevaDmaDomainInfoV1 dom_info = { 0 };
+    NevaMessage qmsg = {
+        .caller = &caller,
+        .method = DMA_DOMAIN_RPC_QUERY,
+        .arg0 = (uint64_t)(uintptr_t)&dom_info,
+        .arg1 = sizeof(dom_info),
+    };
+    assert(dma_domain_rpc(&dma_dom->base, &qmsg) == NEVA_STATUS_OK);
+    assert(dom_info.mode == NEVA_DMA_IOMMU);
+
+    g_registered_object = NULL;
     assert(dma_domain_rpc(&dma_dom->base, &amsg) == 42U);
-    assert(g_registered_dma_buf != NULL);
-    NevaDmaBufferObject* buf = (NevaDmaBufferObject*)g_registered_dma_buf;
+    NevaDmaBufferObject* buf = (NevaDmaBufferObject*)g_registered_object;
     assert(buf->iommu_mapped == 1U);
     assert(buf->device_address == DEVICE_DMA_IOMMU_IOVA_BASE);
     assert(buf->device_address != (uint64_t)buf->physical_base);
-    uint64_t buf_pte = walk_stage1_pte(&pool, pgd_phys, buf->device_address);
+    uint64_t buf_pte = walk_stage1_pte(&pool, dom_pgd, buf->device_address);
     assert((buf_pte & 0x000FFFFFFFFFF000ULL)
            == ((uint64_t)buf->physical_base & 0x000FFFFFFFFFF000ULL));
-    assert((buf_pte & (1ULL << 7)) != 0ULL); // Device read-only -> AP[2]=1
+    assert(((buf_pte >> 6) & 3ULL) == 3ULL); // AP[2:1]=0b11 (unpriv RO)
+    assert((buf_pte & (1ULL << 53)) != 0ULL && (buf_pte & (1ULL << 54)) != 0ULL);
 
     // Verify DMA_BUFFER_RPC_MAP_CPU uses architecture-neutral RO+DEVICE flags.
     NevaMessage mmsg = {
@@ -596,13 +753,13 @@ static void test_stage1_hardware_translation_and_dma_wiring(void) {
     g_pmm_free_calls = 0U;
     uint64_t mapped_iova = buf->device_address;
     object_release(&buf->base);
-    assert(walk_stage1_pte(&pool, pgd_phys, mapped_iova) == 0ULL);
+    assert(walk_stage1_pte(&pool, dom_pgd, mapped_iova) == 0ULL);
     assert(g_pmm_free_calls == 1U);
 
     // Destroy DMA domain -> detaches stream 7, destroys SMMU domain, frees all PTs!
     object_release(&dma_dom->base);
     assert(strtab[7U * 8U] == 1ULL); // Restored to Valid + ABORT
-    assert(cd[0] == 0ULL);           // CD cleared
+    assert(dom_cd[0] == 0ULL);       // CD cleared
     assert(pool.live_pages == 0U);   // Zero page table leaks
     assert(vt->get_status(iommu, &st) == NEVA_STATUS_OK);
     assert(st.active_domains == 0U);
@@ -610,31 +767,23 @@ static void test_stage1_hardware_translation_and_dma_wiring(void) {
 
     // 7. Verify unisolated bounce buffer on quarantined device is NOT returned to PMM.
     NevaDeviceObject qdev = { 0 };
-    object_init_typed(&qdev.base, NULL, NEVA_OBJECT_DEVICE);
+    object_init_typed(&qdev.base, &g_device_vtable, NEVA_OBJECT_DEVICE);
     object_acquire(&qdev.base);
     spinlock_init(&qdev.lock);
     qdev.present = 1U;
     qdev.reset_generation = 1U;
     qdev.dma_mode = NEVA_DMA_BOUNCE;
 
-    NevaDmaDomainObject* bdom = (NevaDmaDomainObject*)kmalloc(sizeof(*bdom));
-    assert(bdom != NULL);
-    object_init_typed(&bdom->base, &g_device_dma_domain_vtable,
-                      NEVA_OBJECT_DMA_DOMAIN);
-    object_acquire(&bdom->base);
-    spinlock_init(&bdom->lock);
-    bdom->device = (NevaDeviceObject*)object_acquire(&qdev.base);
-    bdom->dma_mode = NEVA_DMA_BOUNCE;
-    bdom->domain_id = 2ULL;
-    bdom->maximum_buffers = 4U;
-    bdom->maximum_bytes = 16U * 4096U;
-    bdom->reset_generation = 1U;
+    create_req.mode_ceiling = NEVA_DMA_BOUNCE;
+    g_registered_object = NULL;
+    assert(device_rpc(&qdev.base, &open_msg) == 42U);
+    NevaDmaDomainObject* bdom = (NevaDmaDomainObject*)g_registered_object;
 
     alloc_req.flags = NEVA_DMA_FLAG_CPU_READ | NEVA_DMA_FLAG_CPU_WRITE
         | NEVA_DMA_FLAG_DEVICE_READ | NEVA_DMA_FLAG_DEVICE_WRITE;
-    g_registered_dma_buf = NULL;
+    g_registered_object = NULL;
     assert(dma_domain_rpc(&bdom->base, &amsg) == 42U);
-    NevaDmaBufferObject* qbuf = (NevaDmaBufferObject*)g_registered_dma_buf;
+    NevaDmaBufferObject* qbuf = (NevaDmaBufferObject*)g_registered_object;
     assert(dma_buffer_rpc(&qbuf->base, &mmsg) == 0x20000000UL);
     assert(g_last_cpu_map_pte_flags == (PTE_USER_RW | PTE_BACKING_DEVICE));
 
@@ -643,7 +792,7 @@ static void test_stage1_hardware_translation_and_dma_wiring(void) {
     g_pmm_free_calls = 0U;
     g_dma_warn_logs = 0U;
     object_release(&qbuf->base);
-    assert(g_pmm_free_calls == 0U);  // Physical pages quarantined, NOT freed!
+    assert(g_pmm_free_calls == 0U); // Physical pages quarantined, NOT freed!
     assert(g_dma_warn_logs >= 1U);
     object_release(&bdom->base);
 }
