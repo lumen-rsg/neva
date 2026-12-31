@@ -34,6 +34,7 @@ void trap_sys_ipc_reply(TrapFrame* frame) {
 
     // Use the flag set during IPC_RECV to determine reply type
     int was_sync = !replier->ipc_recv_async;
+    neva_handle_t rollback_handle = NEVA_INVALID_HANDLE;
 
     if (was_sync) {
         if ((caller->state != THREAD_BLOCKED && caller->state != THREAD_STOPPED)
@@ -79,8 +80,8 @@ void trap_sys_ipc_reply(TrapFrame* frame) {
                                         retval, caller_new_handle, 0, 2U)) {
             caller->ipc_state = IPC_NONE;
             caller->ipc_peer = 0;
-        } else if (caller_new_handle != NEVA_INVALID_HANDLE) {
-            (void)process_handle_release(caller, caller_new_handle);
+        } else {
+            rollback_handle = caller_new_handle;
         }
     } else {
         // Async reply: find the matching delivered slot
@@ -142,5 +143,8 @@ void trap_sys_ipc_reply(TrapFrame* frame) {
     replier->ipc_recv_async = 0;
     frame->x[0] = 0;
     ipc_rendezvous_unlock(ipc_irq_state);
+    if (rollback_handle != NEVA_INVALID_HANDLE) {
+        (void)process_handle_release(caller, rollback_handle);
+    }
     scheduler_thread_release(caller);
 }

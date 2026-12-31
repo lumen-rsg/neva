@@ -89,11 +89,12 @@ TrapSyscallResult trap_sys_ipc_call(TrapFrame* frame) {
     __atomic_store_n(&caller->ipc_reply_staged, 0U, __ATOMIC_RELEASE);
     scheduler_block_thread(caller, BLOCK_REASON_IPC_CALL);
 
+    neva_handle_t rollback_handle = NEVA_INVALID_HANDLE;
     if ((target->state == THREAD_BLOCKED || target->state == THREAD_STOPPED)
         && target->wait.reason == BLOCK_REASON_IPC_RECEIVE
-        && target->ipc_state == IPC_RECEIVING
-        && target->kernel_sp != 0) {
+        && target->ipc_state == IPC_RECEIVING) {
         // Map buffer page FIRST before mutating target state or transferring handles.
+        int mapped_window = 0;
         if (caller->ipc_buf_paddr) {
             uintptr_t window_va = 0;
             if (ipc_window_map_at(target, caller->ipc_buf_paddr,
@@ -107,39 +108,44 @@ TrapSyscallResult trap_sys_ipc_call(TrapFrame* frame) {
                 frame->x[0] = (uint64_t)-1;
                 return trap_syscall_continue();
             }
-        } else {
-            ipc_window_unmap(target);
+            mapped_window = 1;
         }
 
-        // Mark delivered so a concurrent poll/recv cannot replay this message.
-        caller->ipc_msg.caller = target;
-        target->ipc_state = IPC_NONE;
-        target->ipc_recv_async = 0;
-        target->ipc_msg = caller->ipc_msg;
-        target->ipc_peer = caller->id;
-
-        // Transfer handle into target's table
+        // Transfer handle into target's table before atomic staged wakeup.
+        neva_handle_t transferred = 0;
         if (transfer_requested) {
-            target->ipc_transfer_handle =
-                process_handle_transfer(caller, target, transfer_h,
-                                        HANDLE_RIGHT_KNOWN_MASK);
-        } else {
-            target->ipc_transfer_handle = 0;
+            transferred = process_handle_transfer(
+                caller, target, transfer_h, HANDLE_RIGHT_KNOWN_MASK);
         }
 
-        // Deliver results to target's trap frame
-        TrapFrame* target_frame = (TrapFrame*)(target->kernel_sp);
-        target_frame->x[1] = target->ipc_msg.method;
-        target_frame->x[2] = target->ipc_msg.arg0;
-        target_frame->x[3] = target->ipc_msg.arg1;
-        target_frame->x[4] = target->ipc_transfer_handle;
-        target_frame->x[0] = caller->id; // from_pid
-        target_frame->x[5] = caller->ipc_buf_len;
-
-        scheduler_unblock(target);
+        uint64_t regs[6] = {
+            caller->id,
+            caller->ipc_msg.method,
+            caller->ipc_msg.arg0,
+            caller->ipc_msg.arg1,
+            transferred,
+            caller->ipc_buf_len,
+        };
+        if (scheduler_unblock_ipc_regs(target, BLOCK_REASON_IPC_RECEIVE,
+                                       regs, 6U)) {
+            if (!mapped_window) ipc_window_unmap(target);
+            // Mark delivered so a concurrent poll/recv cannot replay this message.
+            caller->ipc_msg.caller = target;
+            target->ipc_state = IPC_NONE;
+            target->ipc_recv_async = 0;
+            target->ipc_msg = caller->ipc_msg;
+            target->ipc_peer = caller->id;
+            target->ipc_transfer_handle = transferred;
+        } else {
+            if (mapped_window) ipc_window_unmap(target);
+            rollback_handle = transferred;
+        }
     }
 
     ipc_rendezvous_unlock(ipc_irq_state);
+    if (rollback_handle != NEVA_INVALID_HANDLE) {
+        (void)process_handle_release(target, rollback_handle);
+    }
     scheduler_thread_release(target);
 
     if (scheduler_commit_current_block(caller)) {
@@ -237,13 +243,14 @@ void trap_sys_ipc_async_call(TrapFrame* frame) {
     slot->completed = 0;
     caller->async_count++;
 
-    // If target is already RECEIVING, deliver immediately
+    // If target is already RECEIVING, deliver atomically via staged regs
+    neva_handle_t rollback_handle = NEVA_INVALID_HANDLE;
     if ((target->state == THREAD_BLOCKED || target->state == THREAD_STOPPED)
         && target->wait.reason == BLOCK_REASON_IPC_RECEIVE
-        && target->ipc_state == IPC_RECEIVING
-        && target->kernel_sp != 0) {
+        && target->ipc_state == IPC_RECEIVING) {
         // Map buffer FIRST before mutating target state or transferring handles.
         uint32_t delivered_len = 0;
+        int mapped_window = 0;
         if (slot->buf_paddr && target->address_space) {
             uintptr_t window_va = 0;
             if (ipc_window_map_at(target, slot->buf_paddr,
@@ -259,36 +266,43 @@ void trap_sys_ipc_async_call(TrapFrame* frame) {
                 return;
             }
             delivered_len = slot->buf_len;
-        } else {
-            ipc_window_unmap(target);
+            mapped_window = 1;
         }
 
-        slot->msg.caller = target;
-        target->ipc_state = IPC_NONE;
-        TrapFrame* target_frame = (TrapFrame*)(target->kernel_sp);
-        target_frame->x[0] = caller->id;
-        target_frame->x[1] = slot->msg.method;
-        target_frame->x[2] = slot->msg.arg0;
-        target_frame->x[3] = slot->msg.arg1;
-
-        // Transfer handle into target's table
+        neva_handle_t transferred = 0;
         if (slot->transfer_handle != 0) {
-            target_frame->x[4] = process_handle_transfer(
+            transferred = process_handle_transfer(
                 caller, target, slot->transfer_handle,
                 HANDLE_RIGHT_KNOWN_MASK);
-        } else {
-            target_frame->x[4] = 0;
         }
-        target_frame->x[5] = delivered_len;
 
-        target->ipc_peer = caller->id;
-        target->ipc_recv_async = 1;  // So REPLY takes the async path
-        scheduler_unblock(target);
+        uint64_t regs[6] = {
+            caller->id,
+            slot->msg.method,
+            slot->msg.arg0,
+            slot->msg.arg1,
+            transferred,
+            delivered_len,
+        };
+        if (scheduler_unblock_ipc_regs(target, BLOCK_REASON_IPC_RECEIVE,
+                                       regs, 6U)) {
+            if (!mapped_window) ipc_window_unmap(target);
+            slot->msg.caller = target;
+            target->ipc_state = IPC_NONE;
+            target->ipc_peer = caller->id;
+            target->ipc_recv_async = 1;  // So REPLY takes the async path
+        } else {
+            if (mapped_window) ipc_window_unmap(target);
+            rollback_handle = transferred;
+        }
     }
 
     // Return slot index — caller continues executing
     frame->x[0] = (uint64_t)slot_idx;
     ipc_rendezvous_unlock(ipc_irq_state);
+    if (rollback_handle != NEVA_INVALID_HANDLE) {
+        (void)process_handle_release(target, rollback_handle);
+    }
     scheduler_thread_release(target);
 }
 

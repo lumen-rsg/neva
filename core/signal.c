@@ -166,7 +166,9 @@ uint64_t signal_prepare_user_return(TrapFrame* frame) {
     uint8_t staged = __atomic_load_n(&current->ipc_reply_staged, __ATOMIC_ACQUIRE);
     if (__builtin_expect(staged != 0U, 0)) {
         __atomic_store_n(&current->ipc_reply_staged, 0U, __ATOMIC_RELAXED);
-        if (staged > 3U) staged = 3U;
+        if (staged > NEVA_IPC_REPLY_STAGED_MAX) {
+            staged = NEVA_IPC_REPLY_STAGED_MAX;
+        }
         for (uint8_t i = 0; i < staged; i++) {
             frame->x[i] = current->ipc_reply_x[i];
         }

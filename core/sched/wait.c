@@ -511,13 +511,15 @@ void scheduler_unblock(NevaThread* t) {
     sched_wake_idle_cpu_if_needed(wake_cpu);
 }
 
-// Atomically stage an IPC reply and wake a blocked caller under state_lock,
-// guaranteeing mutual exclusion with signal cancellation and timeout expiry
-// without touching another CPU's live TrapFrame (NV-C02).
-int scheduler_unblock_ipc_reply(NevaThread* thread, BlockReason expected_reason,
-                                uint64_t x0, uint64_t x1, uint64_t x2,
-                                uint8_t count) {
-    if (!thread || count == 0U || count > 3U) return 0;
+// Atomically stage up to 6 IPC return/delivery registers and wake a blocked
+// thread under state_lock, guaranteeing mutual exclusion with signal
+// cancellation and timeout expiry without touching another CPU's live
+// TrapFrame (NV-C02).
+int scheduler_unblock_ipc_regs(NevaThread* thread, BlockReason expected_reason,
+                               const uint64_t* regs, uint8_t count) {
+    if (!thread || !regs || count == 0U || count > NEVA_IPC_REPLY_STAGED_MAX) {
+        return 0;
+    }
     uint64_t flags = spinlock_acquire_irqsave(&thread->state_lock);
     if ((thread->state != THREAD_BLOCKED && thread->state != THREAD_STOPPED)
         || thread->wait.reason != expected_reason) {
@@ -525,9 +527,9 @@ int scheduler_unblock_ipc_reply(NevaThread* thread, BlockReason expected_reason,
         spinlock_irq_restore(flags);
         return 0;
     }
-    thread->ipc_reply_x[0] = x0;
-    if (count >= 2U) thread->ipc_reply_x[1] = x1;
-    if (count >= 3U) thread->ipc_reply_x[2] = x2;
+    for (uint8_t i = 0; i < count; i++) {
+        thread->ipc_reply_x[i] = regs[i];
+    }
     __atomic_store_n(&thread->ipc_reply_staged, count, __ATOMIC_RELEASE);
     sched_deadline_unlink_state_locked(thread);
     sched_wait_reset_state_locked(thread);
@@ -540,6 +542,14 @@ int scheduler_unblock_ipc_reply(NevaThread* thread, BlockReason expected_reason,
     spinlock_irq_restore(flags);
     sched_wake_idle_cpu_if_needed(wake_cpu);
     return 1;
+}
+
+int scheduler_unblock_ipc_reply(NevaThread* thread, BlockReason expected_reason,
+                                uint64_t x0, uint64_t x1, uint64_t x2,
+                                uint8_t count) {
+    if (count > 3U) return 0;
+    uint64_t regs[3] = { x0, x1, x2 };
+    return scheduler_unblock_ipc_regs(thread, expected_reason, regs, count);
 }
 
 // ============================================================================

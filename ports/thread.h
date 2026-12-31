@@ -151,8 +151,9 @@ typedef struct NevaThread {
     uint32_t lifecycle_refs;
     neva_handle_t service_recv_resume_handle;
     neva_handle_t waitset_resume_handle;
-    uint8_t  ipc_reply_staged;   // Wave 2 staged reply register delivery flag
-    uint64_t ipc_reply_x[3];     // Wave 2 staged reply registers (x0..x2)
+#define NEVA_IPC_REPLY_STAGED_MAX 6U
+    uint8_t  ipc_reply_staged;   // Wave 2 staged reply/recv register delivery count
+    uint64_t ipc_reply_x[NEVA_IPC_REPLY_STAGED_MAX]; // Staged x0..x5 registers
 
     struct NevaThread* rq_prev;
     struct NevaThread* rq_next;
@@ -328,6 +329,8 @@ NevaStatus scheduler_pager_wait_complete(struct PagerRequestWaiter* waiter,
 
 // IPC helpers (used by trap handler)
 void scheduler_unblock(NevaThread* t);
+int scheduler_unblock_ipc_regs(NevaThread* thread, BlockReason expected_reason,
+                               const uint64_t* regs, uint8_t count);
 int scheduler_unblock_ipc_reply(NevaThread* thread, BlockReason expected_reason,
                                 uint64_t x0, uint64_t x1, uint64_t x2,
                                 uint8_t count);

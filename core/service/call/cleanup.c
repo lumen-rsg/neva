@@ -117,26 +117,32 @@ void service_try_wake_async_waiter(NevaServicePort* port, NevaThread* caller,
     if (!port || !caller) return;
     ServiceCall ready = { 0 };
     NevaServicePort* slot_port = NULL;
-    int freed = 0;
     uint64_t ipc_flags = ipc_rendezvous_lock();
     if (caller->ipc_state == IPC_ASYNC_WAITING
         && (caller->ipc_wait_slot == 0xFF
             || caller->ipc_wait_slot == async_slot)) {
         uint32_t idx = service_invocation_slot(invocation);
+        // Hold port->lock across scheduler_unblock_ipc_reply() in one critical
+        // section (lock order: ipc_rendezvous_lock -> port->lock -> state_lock)
+        // so service_cancel_calls() cannot reclaim the slot mid-wakeup.
         uint64_t flags = spinlock_acquire_irqsave(&port->lock);
         if (idx < port->inflight_limit) {
             ServiceCall* call = &port->calls[idx];
             if (call->state == SERVICE_CALL_COMPLETED
-                && call->invocation_id == invocation) {
+                && call->invocation_id == invocation
+                && scheduler_unblock_ipc_reply(
+                    caller, BLOCK_REASON_IPC_ASYNC,
+                    call->async_slot, call->result, call->reply_handle, 3U)) {
                 ready = *call;
+                if (ready.payload_length <= port->payload_bytes) {
+                    port->payload_bytes -= ready.payload_length;
+                }
+                service_port_free_slot_locked(port, idx);
             }
         }
         spinlock_release(&port->lock);
         spinlock_irq_restore(flags);
-        if (ready.invocation_id != 0
-            && scheduler_unblock_ipc_reply(
-                caller, BLOCK_REASON_IPC_ASYNC,
-                ready.async_slot, ready.result, ready.reply_handle, 3U)) {
+        if (ready.invocation_id != 0) {
             caller->ipc_state = IPC_NONE;
             caller->ipc_wait_slot = 0xFF;
             if (ready.async_slot < NEVA_SERVICE_CALLS_PER_PROCESS_MAX
@@ -146,24 +152,10 @@ void service_try_wake_async_waiter(NevaServicePort* port, NevaThread* caller,
                 caller->service_async_ports[ready.async_slot] = NULL;
                 caller->service_async_invocations[ready.async_slot] = 0;
             }
-            flags = spinlock_acquire_irqsave(&port->lock);
-            if (idx < port->inflight_limit) {
-                ServiceCall* call = &port->calls[idx];
-                if (call->state == SERVICE_CALL_COMPLETED
-                    && call->invocation_id == invocation) {
-                    if (ready.payload_length <= port->payload_bytes) {
-                        port->payload_bytes -= ready.payload_length;
-                    }
-                    service_port_free_slot_locked(port, idx);
-                    freed = 1;
-                }
-            }
-            spinlock_release(&port->lock);
-            spinlock_irq_restore(flags);
         }
     }
     ipc_rendezvous_unlock(ipc_flags);
-    if (freed) {
+    if (ready.invocation_id != 0) {
         service_release_call_resources_no_port_lock(&ready);
         object_release(&port->base);
     }

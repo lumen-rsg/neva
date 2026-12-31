@@ -20,7 +20,6 @@
 // Forward declarations for scheduler functions
 extern NevaThread* scheduler_current_thread(void);
 extern NevaThread* scheduler_find_by_pid(uint32_t pid);
-extern void scheduler_unblock(NevaThread* t);
 extern NevaThread* scheduler_get_thread(int idx);
 extern uint64_t scheduler_switch(uint64_t current_sp);
 extern void* kmalloc(size_t size);
@@ -173,11 +172,12 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
     scheduler_block_thread(caller, BLOCK_REASON_IPC_CALL);
 
     // 5. Try to deliver immediately if server is waiting for IPC
+    int delivered = 0;
     if ((server->state == THREAD_BLOCKED || server->state == THREAD_STOPPED)
         && server->wait.reason == BLOCK_REASON_IPC_RECEIVE
-        && server->ipc_state == IPC_RECEIVING
-        && server->kernel_sp != 0) {
+        && server->ipc_state == IPC_RECEIVING) {
         uintptr_t window_va = USER_IPCBUF_BASE;
+        int mapped_window = 0;
         // Map buffer page FIRST before mutating server state.
         if (caller->ipc_buf_paddr && server->address_space) {
             if (ipc_window_map_at(server, caller->ipc_buf_paddr,
@@ -191,29 +191,36 @@ uint64_t ipc_console_forward(NevaObject* obj, void* frame_ptr, NevaThread* calle
                 frame->x[0] = (uint64_t)-1;
                 return (uint64_t)frame;
             }
-            if (caller->ipc_msg.method == CONSOLE_RPC_PRINT) {
-                caller->ipc_msg.arg0 = window_va;
-            }
-        } else {
-            ipc_window_unmap(server);
+            mapped_window = 1;
         }
 
-        // Deliver message to server's saved TrapFrame (same layout as IPC_RECV).
-        TrapFrame* sf = (TrapFrame*)server->kernel_sp;
-        sf->x[0] = caller->id;                        // from_pid
-        sf->x[1] = caller->ipc_msg.method;            // method
-        sf->x[2] = caller->ipc_msg.arg0;              // arg0
-        sf->x[3] = caller->ipc_msg.arg1;              // arg1
-        sf->x[4] = 0;                                 // no handle transfer
-        sf->x[5] = caller->ipc_buf_len;               // buf_len
-
-        caller->ipc_msg.caller = server;              // Mark delivered (prevent replay).
-        server->ipc_peer = caller->id;
-        server->ipc_recv_async = 0;
-        server->ipc_state = IPC_NONE;
-        scheduler_unblock(server);
-    } else {
-        // Server is not waiting yet; register on O(1) pending-sender list.
+        uint64_t arg0_val = (mapped_window
+                             && caller->ipc_msg.method == CONSOLE_RPC_PRINT)
+            ? window_va : caller->ipc_msg.arg0;
+        uint64_t regs[6] = {
+            caller->id,
+            caller->ipc_msg.method,
+            arg0_val,
+            caller->ipc_msg.arg1,
+            0,
+            caller->ipc_buf_len,
+        };
+        if (scheduler_unblock_ipc_regs(server, BLOCK_REASON_IPC_RECEIVE,
+                                       regs, 6U)) {
+            if (!mapped_window) ipc_window_unmap(server);
+            caller->ipc_msg.arg0 = arg0_val;
+            caller->ipc_msg.caller = server;  // Mark delivered (prevent replay).
+            server->ipc_peer = caller->id;
+            server->ipc_recv_async = 0;
+            server->ipc_state = IPC_NONE;
+            delivered = 1;
+        } else if (mapped_window) {
+            ipc_window_unmap(server);
+        }
+    }
+    if (!delivered) {
+        // Server is not waiting yet (or lost wakeup race); register on O(1)
+        // pending-sender list so next IPC_RECV picks up this call.
         ipc_pending_enqueue_sync(server, caller);
     }
 

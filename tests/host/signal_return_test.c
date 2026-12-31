@@ -257,7 +257,8 @@ int main(void) {
                      && fault_info.is_execute == 1,
                      "instruction abort classifies as execute fault");
 
-    // Verify NV-C02 staged IPC reply registers commit cleanly on return to EL0.
+    // Verify NV-C02 staged IPC reply/recv registers (3-reg and 6-reg) commit
+    // cleanly on return to EL0 and are ignored on EL1 frames.
     reset_signal(&thread, &frame, 0, SIG_DFL);
     thread.signals.pending = 0;
     thread.ipc_reply_x[0] = 0x11223344ULL;
@@ -270,7 +271,23 @@ int main(void) {
                      && frame.x[0] == 0x11223344ULL
                      && frame.x[1] == 0x55667788ULL
                      && frame.x[2] == 0x99AABBCCULL,
-                     "staged IPC reply values commit to TrapFrame on user return");
+                     "staged 3-reg IPC reply commits to TrapFrame on user return");
+
+    reset_signal(&thread, &frame, 0, SIG_DFL);
+    thread.signals.pending = 0;
+    for (uint64_t i = 0; i < 6U; i++) thread.ipc_reply_x[i] = 0xA000ULL + i;
+    thread.ipc_reply_staged = 6U;
+    frame.spsr_el1 = 0x345; // EL1 frame must NOT consume staged EL0 regs
+    (void)signal_prepare_user_return(&frame);
+    failed += expect(thread.ipc_reply_staged == 6U && frame.x[0] == 0x1234,
+                     "EL1 return preserves staged EL0 IPC registers");
+    frame.spsr_el1 = 0x340;
+    (void)signal_prepare_user_return(&frame);
+    failed += expect(thread.ipc_reply_staged == 0U
+                     && frame.x[0] == 0xA000ULL && frame.x[1] == 0xA001ULL
+                     && frame.x[2] == 0xA002ULL && frame.x[3] == 0xA003ULL
+                     && frame.x[4] == 0xA004ULL && frame.x[5] == 0xA005ULL,
+                     "staged 6-reg IPC_RECEIVE commits x0..x5 on user return");
 
     if (failed) return 1;
     puts("signal_return_test: PASS");
