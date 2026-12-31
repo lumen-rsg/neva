@@ -12,98 +12,142 @@ extern void scheduler_idle(void);
 [[noreturn]] extern void scheduler_enter_idle_stack(uint64_t sp);
 [[noreturn]] extern void restore_context_and_eret(uint64_t sp);
 
-static void sched_account_cpu_locked(uint32_t cpu_id, NevaThread* prev,
-                                     int was_busy) {
+static void sched_account_cpu(uint32_t cpu_id, NevaThread* prev,
+                              int was_busy, uint64_t now) {
     if (cpu_id >= MAX_CPUS) return;
-    uint64_t now = timekeeping_monotonic_ns();
     CpuSchedStats* st = &g_cpu_sched_stats[cpu_id];
-    if (st->last_state_ns != 0 && now >= st->last_state_ns) {
-        uint64_t delta = now - st->last_state_ns;
+    uint64_t last = st->last_state_ns;
+    if (last != 0ULL && now >= last) {
+        uint64_t delta = now - last;
         if (prev) {
-            st->busy_ns += delta;
+            __atomic_store_n(&st->busy_ns, st->busy_ns + delta, __ATOMIC_RELAXED);
             prev->cpu_time_ns += delta;
         } else if (was_busy) {
-            st->busy_ns += delta;
+            __atomic_store_n(&st->busy_ns, st->busy_ns + delta, __ATOMIC_RELAXED);
         } else {
-            st->idle_ns += delta;
+            __atomic_store_n(&st->idle_ns, st->idle_ns + delta, __ATOMIC_RELAXED);
         }
     }
-    st->last_state_ns = now;
+    __atomic_store_n(&st->last_state_ns, now, __ATOMIC_RELAXED);
 }
 
-static int sched_drain_stale_retired_locked(CpuLocal* cl,
-                                            const NevaThread* active) {
-    if (!cl || !cl->retired_thread) return -1;
+typedef struct {
+    int wake_cpu;
+    int need_reap;
+} RetiredDrainResult;
+
+static RetiredDrainResult sched_drain_stale_retired(CpuLocal* cl,
+                                                    const NevaThread* active,
+                                                    uint64_t now_ns) {
+    RetiredDrainResult res = { -1, 0 };
+    if (!cl || !cl->retired_thread) return res;
     NevaThread* old = cl->retired_thread;
     cl->retired_thread = NULL;
-    if (old == active) return -1;
+    if (old == active) return res;
+
+    spinlock_acquire(&old->state_lock);
     __atomic_store_n(&old->on_cpu, 0U, __ATOMIC_RELEASE);
-    if (old->state == THREAD_READY) {
-        sched_runq_enqueue_locked(old);
-        return sched_pick_idle_cpu_for_thread_locked(old);
+    ThreadState st = old->state;
+    if (st == THREAD_READY) {
+        sched_runq_enqueue_state_locked(old, now_ns);
+        res.wake_cpu = sched_pick_idle_cpu_for_thread(old);
+    } else if (st >= THREAD_ZOMBIE) {
+        res.need_reap = 1;
     }
-    return -1;
+    spinlock_release(&old->state_lock);
+    return res;
 }
 
 static void switch_ttbr0(AddressSpace* as) {
     mmu_activate_address_space(as);
 }
 
-// This is called by the Trap Handler and IRQ Handler!
+// Called by the Trap Handler and IRQ Handler with IRQs masked.
+// Hot path uses ZERO g_sched_lock: only per-thread state_lock and per-CPU rq->lock.
+// Note (#NV-C02): ipc_rendezvous_lock remains across the switch decision in Wave 1
+// until Wave 2 migrates core/service/call/cleanup.c to staged ipc_reply_x[].
 uint64_t scheduler_switch(uint64_t current_sp) {
-    sched_reap_deferred();
-    CpuLocal* cl = cpulocal_get();
-    NevaThread* outgoing = cl ? cl->current_thread : NULL;
-    // Save outgoing FP/SIMD and TLS state outside g_sched_lock while this CPU
-    // still exclusively owns outgoing (cl->current_thread prevents migration).
-    if (outgoing) {
-        fp_context_save(&outgoing->fp_state);
-        tls_context_save(&outgoing->tls_base);
-    }
-
     uint64_t ipc_flags = ipc_rendezvous_lock();
-    (void)spinlock_acquire_irqsave(&g_sched_lock);
+    CpuLocal* cl = cpulocal_get();
     if (cl) {
         cl->syscall_depth = 0U;
         cl->preempt_requested = 0;
     }
 
-    if (g_sched_thread_count == 0) {
-        spinlock_release(&g_sched_lock);
+    if (__atomic_load_n(&g_sched_thread_count, __ATOMIC_ACQUIRE) == 0) {
         ipc_rendezvous_unlock(ipc_flags);
         return current_sp;
     }
 
+    uint64_t now_ns = timekeeping_monotonic_ns();
     NevaThread* previous = cl->current_thread;
-    int stale_wake_cpu = sched_drain_stale_retired_locked(cl, previous);
-    sched_account_cpu_locked(cl->cpu_id, previous, previous != NULL);
+    RetiredDrainResult drained = sched_drain_stale_retired(cl, previous, now_ns);
+    int need_reap = drained.need_reap;
+    int stale_wake_cpu = drained.wake_cpu;
+    sched_account_cpu(cl->cpu_id, previous, previous != NULL, now_ns);
+
     PagerRequestWaiter* pager_waiter = NULL;
     int previous_still_runnable = 0;
-    // Save the current stack pointer into the suspended thread.
+    int previous_dying = 0;
+    AddressSpace* prev_as = previous ? previous->address_space : NULL;
+
     if (previous) {
+        spinlock_acquire(&previous->state_lock);
         previous->kernel_sp = current_sp;
-        // Only demote to READY if still RUNNING (not killed/blocked during this quantum)
-        if (previous->state == THREAD_RUNNING) {
-            previous->state = THREAD_READY;
-            previous->running_cpu = THREAD_CPU_NONE;
+        ThreadState st = previous->state;
+        if (st == THREAD_RUNNING) {
+            __atomic_store_n(&previous->state, THREAD_READY, __ATOMIC_RELEASE);
+            __atomic_store_n(&previous->running_cpu, THREAD_CPU_NONE, __ATOMIC_RELEASE);
             previous_still_runnable = 1;
-        } else if (previous->state == THREAD_STOPPED) {
-            sched_runq_remove_locked(previous);
-            previous->running_cpu = THREAD_CPU_NONE;
-        } else if (previous->state == THREAD_DYING) {
-            sched_runq_remove_locked(previous);
-            pager_waiter = sched_stop_thread_locked(previous, previous->exit_code);
+        } else if (st == THREAD_READY) {
+            // Woken concurrently between setting THREAD_BLOCKED and entering
+            // scheduler_switch() (e.g. kreaper or IPC wakeup while still on_cpu).
+            sched_runq_remove_state_locked(previous);
+            __atomic_store_n(&previous->running_cpu, THREAD_CPU_NONE, __ATOMIC_RELEASE);
+            previous_still_runnable = 1;
+        } else if (st == THREAD_DYING) {
+            sched_runq_remove_state_locked(previous);
+            previous_dying = 1;
         } else {
-            sched_runq_remove_locked(previous);
-            previous->running_cpu = THREAD_CPU_NONE;
+            sched_runq_remove_state_locked(previous);
+            __atomic_store_n(&previous->running_cpu, THREAD_CPU_NONE, __ATOMIC_RELEASE);
+        }
+        spinlock_release(&previous->state_lock);
+
+        if (previous_dying) {
+            spinlock_acquire(&g_sched_lock);
+            pager_waiter = sched_stop_thread_locked(previous, previous->exit_code);
+            spinlock_release(&g_sched_lock);
+            need_reap = 1;
         }
     }
 
-    NevaThread* incoming = sched_dequeue_next_locked(cl->cpu_id);
+    NevaThread* incoming = sched_dequeue_and_activate(
+        cl->cpu_id, previous_still_runnable, now_ns, cl);
+
     if (!incoming && previous_still_runnable) {
-        // No other runnable thread exists on any CPU: keep previous on this
-        // CPU without bouncing through the idle stack.
-        incoming = previous;
+        // No other runnable thread exists: keep previous on this CPU without
+        // bouncing through the idle stack, saving/restoring FP, or switching TTBR0.
+        spinlock_acquire(&previous->state_lock);
+        ThreadState st = previous->state;
+        if (st == THREAD_READY) {
+            __atomic_store_n(&cl->current_thread, previous, __ATOMIC_RELEASE);
+            __atomic_store_n(&previous->state, THREAD_RUNNING, __ATOMIC_RELEASE);
+            __atomic_store_n(&previous->running_cpu, cl->cpu_id, __ATOMIC_RELEASE);
+            previous->last_cpu = cl->cpu_id;
+            __atomic_store_n(&previous->on_cpu, 1U, __ATOMIC_RELEASE);
+            incoming = previous;
+            spinlock_release(&previous->state_lock);
+        } else if (st == THREAD_DYING) {
+            spinlock_release(&previous->state_lock);
+            previous_dying = 1;
+            spinlock_acquire(&g_sched_lock);
+            pager_waiter = sched_stop_thread_locked(previous, previous->exit_code);
+            spinlock_release(&g_sched_lock);
+            need_reap = 1;
+        } else {
+            spinlock_release(&previous->state_lock);
+        }
     }
 
     if (!incoming) {
@@ -111,164 +155,206 @@ uint64_t scheduler_switch(uint64_t current_sp) {
             cl->retired_thread = previous;
         }
         uint64_t idle_sp = cl->idle_sp;
-        cl->current_thread = NULL;
-        switch_ttbr0(NULL);
-        spinlock_release(&g_sched_lock);
+        __atomic_store_n(&cl->current_thread, NULL, __ATOMIC_RELEASE);
+        int save_prev_fp = previous && prev_as != NULL && !previous_dying;
         ipc_rendezvous_release();
-        sched_wake_idle_cpu_if_needed(stale_wake_cpu);
+
+        // Save outgoing user FP/TLS while IRQs stay masked and previous->on_cpu == 1.
+        if (save_prev_fp) {
+            fp_context_save(&previous->fp_state);
+            tls_context_save(&previous->tls_base);
+        }
+        if (prev_as != NULL) {
+            switch_ttbr0(NULL);
+        }
         tls_context_restore(0);
+        sched_wake_idle_cpu_if_needed(stale_wake_cpu);
+        if (need_reap) sched_wake_kreaper();
         sched_finish_pager_wait_cancel(pager_waiter);
-        // Keep IRQs masked until scheduler_enter_idle_stack installs the
-        // durable per-CPU idle stack.
         scheduler_enter_idle_stack(idle_sp);
     }
 
-    if (previous && incoming != previous) {
-        // Protect every outgoing kernel stack, not only dead ones. The old CPU
-        // remains on this stack until the assembly trap epilogue installs the
-        // selected thread's SP and crosses scheduler_complete_handoff().
+    int switched = (incoming != previous);
+    if (previous && switched) {
+        // Protect every outgoing kernel stack until the trap epilogue installs
+        // the selected thread's SP and crosses scheduler_complete_handoff().
         cl->retired_thread = previous;
     }
-
-    cl->current_thread = incoming;
-    incoming->state = THREAD_RUNNING;
-    incoming->running_cpu = cl->cpu_id;
-    incoming->last_cpu = cl->cpu_id;
-    __atomic_store_n(&incoming->on_cpu, 1U, __ATOMIC_RELEASE);
-    if (cl->cpu_id < MAX_CPUS && incoming != previous) {
-        g_cpu_sched_stats[cl->cpu_id].context_switches++;
+    if (cl->cpu_id < MAX_CPUS && switched) {
+        uint64_t csw = g_cpu_sched_stats[cl->cpu_id].context_switches + 1ULL;
+        __atomic_store_n(&g_cpu_sched_stats[cl->cpu_id].context_switches, csw,
+                         __ATOMIC_RELAXED);
     }
 
-    // Switch TTBR0 if the new thread has its own address space
-    if (incoming != previous) {
-        switch_ttbr0(incoming->address_space);
-    }
-    sched_arm_running_timer_locked(cl->cpu_id);
     uint64_t next_sp = incoming->kernel_sp;
+    AddressSpace* next_as = incoming->address_space;
+    int save_prev_fp = previous && switched && prev_as != NULL && !previous_dying;
+    int restore_next_fp = switched && next_as != NULL;
 
-    spinlock_release(&g_sched_lock);
     ipc_rendezvous_release();
-    sched_wake_idle_cpu_if_needed(stale_wake_cpu);
 
-    // Restore incoming FP/SIMD and TLS outside global locks while IRQs stay masked.
-    if (incoming != previous) {
+    // Perform FP/TLS save & restore, TTBR0 switch, and timer arming outside
+    // all locks while IRQs remain masked. Kernel threads and same-thread
+    // continuations skip FP/TLS completely (NV-H04).
+    if (save_prev_fp) {
+        fp_context_save(&previous->fp_state);
+        tls_context_save(&previous->tls_base);
+    }
+    if (switched && next_as != prev_as) {
+        switch_ttbr0(next_as);
+    }
+    sched_arm_running_timer(cl->cpu_id, now_ns, 1);
+    if (restore_next_fp) {
         fp_context_restore(&incoming->fp_state);
         tls_context_restore(incoming->tls_base);
     }
+    sched_wake_idle_cpu_if_needed(stale_wake_cpu);
+    if (need_reap) sched_wake_kreaper();
     sched_finish_pager_wait_cancel(pager_waiter);
-    // Keep IRQs masked until the assembly epilogue installs the selected
-    // kernel stack and eret restores that thread's saved PSTATE.
-
-    // Return the new stack pointer
     return next_sp;
 }
 
 [[noreturn]] static void scheduler_exit_common(int exit_code, int whole_group) {
     (void)ipc_rendezvous_lock();
-    (void)spinlock_acquire_irqsave(&g_sched_lock);
     CpuLocal* cl = cpulocal_get();
     if (cl) {
         cl->syscall_depth = 0U;
         cl->preempt_requested = 0;
     }
+
+    uint64_t now_ns = timekeeping_monotonic_ns();
     NevaThread* dead = cl->current_thread;
-    int stale_wake_cpu = sched_drain_stale_retired_locked(cl, dead);
-    sched_account_cpu_locked(cl->cpu_id, dead, dead != NULL);
+    AddressSpace* dead_as = dead ? dead->address_space : NULL;
+    RetiredDrainResult drained = sched_drain_stale_retired(cl, dead, now_ns);
+    int need_reap = drained.need_reap;
+    int stale_wake_cpu = drained.wake_cpu;
+    sched_account_cpu(cl->cpu_id, dead, dead != NULL, now_ns);
+
     PagerRequestWaiter* pager_waiters[SCHED_PAGER_WAITERS_MAX] = { 0 };
     uint32_t waiter_count = 0;
+
     if (dead) {
+        spinlock_acquire(&g_sched_lock);
         dead->exit_code = exit_code;
-        sched_runq_remove_locked(dead);
+        spinlock_acquire(&dead->state_lock);
+        sched_runq_remove_state_locked(dead);
+        spinlock_release(&dead->state_lock);
+
         if (whole_group) {
             NevaThread* leader = thread_process_leader(dead);
             leader->tg_exiting = 1;
             for (int i = 0; i < g_sched_thread_count; i++) {
                 NevaThread* member = g_sched_threads[i];
-                if (!member || member == dead || member->tgid != leader->id
-                    || member->state >= THREAD_DYING) {
+                if (!member || member == dead || member->tgid != leader->id) {
                     continue;
                 }
-                uint32_t owner_cpu = sched_thread_owner_cpu_locked(member);
+                spinlock_acquire(&member->state_lock);
+                if (member->state >= THREAD_DYING) {
+                    spinlock_release(&member->state_lock);
+                    continue;
+                }
+                uint32_t owner_cpu = sched_thread_owner_cpu(member);
                 if (member->state == THREAD_RUNNING && owner_cpu != THREAD_CPU_NONE) {
-                    member->state = THREAD_DYING;
+                    __atomic_store_n(&member->state, THREAD_DYING, __ATOMIC_RELEASE);
                     member->exit_code = exit_code;
-                    member->running_cpu = owner_cpu;
+                    __atomic_store_n(&member->running_cpu, owner_cpu, __ATOMIC_RELEASE);
+                    spinlock_release(&member->state_lock);
                 } else {
+                    spinlock_release(&member->state_lock);
                     PagerRequestWaiter* pw = sched_stop_thread_locked(member, exit_code);
                     if (pw && waiter_count < SCHED_PAGER_WAITERS_MAX) {
                         pager_waiters[waiter_count++] = pw;
                     }
                 }
             }
-            if (dead->thread_group_leader != NULL && leader->state < THREAD_DYING) {
-                uint32_t owner_cpu = sched_thread_owner_cpu_locked(leader);
-                if (leader->state == THREAD_RUNNING && owner_cpu != THREAD_CPU_NONE) {
-                    leader->state = THREAD_DYING;
-                    leader->exit_code = exit_code;
-                    leader->running_cpu = owner_cpu;
-                } else if (leader->state < THREAD_ZOMBIE) {
-                    PagerRequestWaiter* pw = sched_stop_thread_locked(leader, exit_code);
-                    if (pw && waiter_count < SCHED_PAGER_WAITERS_MAX) {
-                        pager_waiters[waiter_count++] = pw;
+            if (dead->thread_group_leader != NULL) {
+                spinlock_acquire(&leader->state_lock);
+                if (leader->state < THREAD_DYING) {
+                    uint32_t owner_cpu = sched_thread_owner_cpu(leader);
+                    if (leader->state == THREAD_RUNNING && owner_cpu != THREAD_CPU_NONE) {
+                        __atomic_store_n(&leader->state, THREAD_DYING, __ATOMIC_RELEASE);
+                        leader->exit_code = exit_code;
+                        __atomic_store_n(&leader->running_cpu, owner_cpu, __ATOMIC_RELEASE);
+                        spinlock_release(&leader->state_lock);
+                    } else if (leader->state < THREAD_ZOMBIE) {
+                        spinlock_release(&leader->state_lock);
+                        PagerRequestWaiter* pw = sched_stop_thread_locked(leader, exit_code);
+                        if (pw && waiter_count < SCHED_PAGER_WAITERS_MAX) {
+                            pager_waiters[waiter_count++] = pw;
+                        }
+                    } else {
+                        spinlock_release(&leader->state_lock);
                     }
+                } else {
+                    spinlock_release(&leader->state_lock);
                 }
             }
             PagerRequestWaiter* self_pw = sched_stop_thread_locked(dead, exit_code);
             if (self_pw && waiter_count < SCHED_PAGER_WAITERS_MAX) {
                 pager_waiters[waiter_count++] = self_pw;
             }
+            need_reap = 1;
         } else if (dead->thread_group_leader == NULL && dead->tg_live_threads > 1U) {
             // Leader exiting early via SYS_THREAD_EXIT while siblings remain alive.
             dead->tg_live_threads--;
             dead->tg_leader_exited_early = 1;
-            dead->state = THREAD_ZOMBIE;
-            dead->running_cpu = THREAD_CPU_NONE;
+            spinlock_acquire(&dead->state_lock);
+            __atomic_store_n(&dead->state, THREAD_ZOMBIE, __ATOMIC_RELEASE);
+            __atomic_store_n(&dead->running_cpu, THREAD_CPU_NONE, __ATOMIC_RELEASE);
+            spinlock_release(&dead->state_lock);
         } else {
             PagerRequestWaiter* self_pw = sched_stop_thread_locked(dead, exit_code);
             if (self_pw && waiter_count < SCHED_PAGER_WAITERS_MAX) {
                 pager_waiters[waiter_count++] = self_pw;
             }
+            need_reap = 1;
         }
         // The reaper must not release this stack until the CPU has resumed on
         // a different thread or its durable idle stack.
         cl->retired_thread = dead;
+        spinlock_release(&g_sched_lock);
     }
 
-    NevaThread* incoming = sched_dequeue_next_locked(cl->cpu_id);
+    NevaThread* incoming = sched_dequeue_and_activate(cl->cpu_id, 0, now_ns, cl);
     uint64_t target_sp = 0;
     uint64_t idle_sp = cl->idle_sp;
+    AddressSpace* next_as = NULL;
     if (incoming) {
-        cl->current_thread = incoming;
-        incoming->state = THREAD_RUNNING;
-        incoming->running_cpu = cl->cpu_id;
-        incoming->last_cpu = cl->cpu_id;
-        __atomic_store_n(&incoming->on_cpu, 1U, __ATOMIC_RELEASE);
         if (cl->cpu_id < MAX_CPUS) {
-            g_cpu_sched_stats[cl->cpu_id].context_switches++;
+            uint64_t csw = g_cpu_sched_stats[cl->cpu_id].context_switches + 1ULL;
+            __atomic_store_n(&g_cpu_sched_stats[cl->cpu_id].context_switches, csw,
+                             __ATOMIC_RELAXED);
         }
-        switch_ttbr0(incoming->address_space);
-        sched_arm_running_timer_locked(cl->cpu_id);
         target_sp = incoming->kernel_sp;
+        next_as = incoming->address_space;
     } else {
-        cl->current_thread = NULL;
-        switch_ttbr0(NULL);
+        __atomic_store_n(&cl->current_thread, NULL, __ATOMIC_RELEASE);
     }
-    spinlock_release(&g_sched_lock);
+
     ipc_rendezvous_release();
-    sched_wake_idle_cpu_if_needed(stale_wake_cpu);
+
     if (incoming) {
-        fp_context_restore(&incoming->fp_state);
-        tls_context_restore(incoming->tls_base);
+        if (next_as != dead_as) {
+            switch_ttbr0(next_as);
+        }
+        sched_arm_running_timer(cl->cpu_id, now_ns, 0);
+        if (next_as != NULL) {
+            fp_context_restore(&incoming->fp_state);
+            tls_context_restore(incoming->tls_base);
+        }
     } else {
+        if (dead_as != NULL) {
+            switch_ttbr0(NULL);
+        }
         tls_context_restore(0);
     }
+
+    sched_wake_idle_cpu_if_needed(stale_wake_cpu);
+    if (need_reap) sched_wake_kreaper();
     for (uint32_t i = 0; i < waiter_count; i++) {
         sched_finish_pager_wait_cancel(pager_waiters[i]);
     }
     if (whole_group) irq_controller_send_reschedule();
-    // Keep IRQs masked across both stack handoff paths. eret restores the
-    // selected thread's PSTATE; the idle trampoline unmasks after switching
-    // to the durable per-CPU stack.
 
     if (target_sp != 0) {
         restore_context_and_eret(target_sp);
@@ -286,18 +372,17 @@ uint64_t scheduler_switch(uint64_t current_sp) {
 
 void scheduler_start(void) {
     spinlock_init(&g_sched_lock);
-    g_scheduler_active = 1;
+    spinlock_init(&g_event_lock);
+    __atomic_store_n(&g_scheduler_active, 1, __ATOMIC_RELEASE);
     arch_cpu_send_event();
 
-    uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
-
-    if (g_sched_thread_count > 0) {
+    arch_irq_disable();
+    if (__atomic_load_n(&g_sched_thread_count, __ATOMIC_ACQUIRE) > 0) {
         CpuLocal* cl = cpulocal_get();
-        // Start the highest-priority runnable thread
-        NevaThread* first = sched_dequeue_next_locked(cl->cpu_id);
+        uint64_t now_ns = timekeeping_monotonic_ns();
+        NevaThread* first = sched_dequeue_and_activate(cl->cpu_id, 0, now_ns, cl);
         if (!first) {
-            spinlock_release(&g_sched_lock);
-            spinlock_irq_restore(flags);
+            arch_irq_enable();
             LOG_ERROR0("PANIC: No alive threads to start.\n");
             while (1) arch_cpu_wait_event();
         }
@@ -305,99 +390,92 @@ void scheduler_start(void) {
         // Save the idle stack pointer so scheduler_switch() can return here
         // when all threads are blocked/dead (mirrors scheduler_idle()).
         cl->idle_sp = arch_read_stack_pointer();
-
-        cl->current_thread = first;
-        first->state = THREAD_RUNNING;
-        first->running_cpu = cl->cpu_id;
-        first->last_cpu = cl->cpu_id;
-        __atomic_store_n(&first->on_cpu, 1U, __ATOMIC_RELEASE);
         if (cl->cpu_id < MAX_CPUS) {
-            g_cpu_sched_stats[cl->cpu_id].last_state_ns = timekeeping_monotonic_ns();
+            __atomic_store_n(&g_cpu_sched_stats[cl->cpu_id].last_state_ns, now_ns,
+                             __ATOMIC_RELAXED);
         }
 
-        // Switch TTBR0 if the first thread has its own address space
         switch_ttbr0(first->address_space);
-        sched_arm_running_timer_locked(cl->cpu_id);
+        sched_arm_running_timer(cl->cpu_id, now_ns, 0);
         uint64_t target_sp = first->kernel_sp;
 
-        spinlock_release(&g_sched_lock);
-        fp_context_restore(&first->fp_state);
-        tls_context_restore(first->tls_base);
-        // NOTE: do NOT restore IRQs here. Keep DAIF.I set so the timer
-        // can't preempt us between this point and the eret. The eret to
-        // EL0 with SPSR=0x340 will unmask IRQs at EL0.
-
-        // Kick off the very first thread by forging a return from trap!
+        if (first->address_space != NULL) {
+            fp_context_restore(&first->fp_state);
+            tls_context_restore(first->tls_base);
+        }
+        // Keep DAIF.I set until eret restores the first thread's PSTATE.
         restore_context_and_eret(target_sp);
     }
-    spinlock_release(&g_sched_lock);
-    spinlock_irq_restore(flags);
-    while(1);
+    arch_irq_enable();
+    while (1) arch_cpu_wait_event();
 }
 
-// Idle loop entry point for secondary CPUs.
-// Waits for a runnable thread, then context-switches into it.
+// Idle loop entry point for secondary CPUs (and idle re-entry from scheduler_switch).
 void scheduler_idle(void) {
     CpuLocal* cl = cpulocal_get();
 
-    // Wait until the primary CPU has started the scheduler
-    while (!g_scheduler_active) {
+    while (!__atomic_load_n(&g_scheduler_active, __ATOMIC_ACQUIRE)) {
         arch_cpu_wait_event();
     }
 
-    // Keep one stable resume point per CPU. scheduler_enter_idle_stack()
-    // re-enters this function, so replacing idle_sp on every entry would walk
-    // the boot stack downward until timer IRQ frames corrupt adjacent memory.
+    // Keep one stable resume point per CPU across idle re-entries.
     if (cl->idle_sp == 0) {
         cl->idle_sp = arch_read_stack_pointer();
     }
 
     while (1) {
-        sched_reap_deferred();
-        // Check if there's a runnable thread
-        uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
-        if (cl->cpu_id < 32U) {
-            g_sched_idle_cpu_mask &= ~(1U << cl->cpu_id);
+        arch_irq_disable();
+        uint64_t now_ns = timekeeping_monotonic_ns();
+
+        // Drain any thread retired on entry to the idle stack (zero g_sched_lock).
+        RetiredDrainResult drained = sched_drain_stale_retired(cl, NULL, now_ns);
+        if (drained.wake_cpu >= 0) sched_wake_idle_cpu_if_needed(drained.wake_cpu);
+        if (drained.need_reap) sched_wake_kreaper();
+
+        sched_cpu_mark_busy(cl->cpu_id);
+        if (cl->cpu_id < MAX_CPUS && g_cpu_sched_stats[cl->cpu_id].last_state_ns == 0ULL) {
+            __atomic_store_n(&g_cpu_sched_stats[cl->cpu_id].last_state_ns, now_ns,
+                             __ATOMIC_RELAXED);
         }
-        if (cl->cpu_id < MAX_CPUS && g_cpu_sched_stats[cl->cpu_id].last_state_ns == 0) {
-            g_cpu_sched_stats[cl->cpu_id].last_state_ns = timekeeping_monotonic_ns();
-        }
-        if (g_sched_thread_count > 0) {
-            NevaThread* incoming = sched_dequeue_next_locked(cl->cpu_id);
-            if (incoming) {
-                sched_account_cpu_locked(cl->cpu_id, NULL, 0);
-                if (cl->cpu_id < MAX_CPUS) {
-                    g_cpu_sched_stats[cl->cpu_id].context_switches++;
+
+        NevaThread* incoming = sched_dequeue_and_activate(cl->cpu_id, 0, now_ns, cl);
+        if (!incoming) {
+            // Publish idle bit with SEQ_CST, then perform Dekker re-check of
+            // runqueues so a concurrent enqueue + sched_pick_idle_cpu cannot be
+            // missed by both CPUs.
+            sched_cpu_mark_idle(cl->cpu_id);
+            if (sched_any_runq_nonempty()) {
+                incoming = sched_dequeue_and_activate(cl->cpu_id, 0, now_ns, cl);
+                if (incoming) {
+                    sched_cpu_mark_busy(cl->cpu_id);
                 }
-                cl->current_thread = incoming;
-                incoming->state = THREAD_RUNNING;
-                incoming->running_cpu = cl->cpu_id;
-                incoming->last_cpu = cl->cpu_id;
-                __atomic_store_n(&incoming->on_cpu, 1U, __ATOMIC_RELEASE);
-
-                switch_ttbr0(incoming->address_space);
-                sched_arm_running_timer_locked(cl->cpu_id);
-                uint64_t target_sp = incoming->kernel_sp;
-                spinlock_release(&g_sched_lock);
-
-                fp_context_restore(&incoming->fp_state);
-                tls_context_restore(incoming->tls_base);
-
-                // Jump into the thread (doesn't return while thread runs;
-                // scheduler_switch re-enters us on the stable idle stack).
-                // Keep IRQs masked until eret restores the thread's PSTATE.
-                restore_context_and_eret(target_sp);
             }
         }
-        if (cl->cpu_id < 32U) {
-            g_sched_idle_cpu_mask |= (1U << cl->cpu_id);
+
+        if (incoming) {
+            sched_account_cpu(cl->cpu_id, NULL, 0, now_ns);
+            if (cl->cpu_id < MAX_CPUS) {
+                uint64_t csw = g_cpu_sched_stats[cl->cpu_id].context_switches + 1ULL;
+                __atomic_store_n(&g_cpu_sched_stats[cl->cpu_id].context_switches, csw,
+                                 __ATOMIC_RELAXED);
+            }
+            if (incoming->address_space != NULL) {
+                switch_ttbr0(incoming->address_space);
+            }
+            sched_arm_running_timer(cl->cpu_id, now_ns, 0);
+            uint64_t target_sp = incoming->kernel_sp;
+            if (incoming->address_space != NULL) {
+                fp_context_restore(&incoming->fp_state);
+                tls_context_restore(incoming->tls_base);
+            }
+            // Keep IRQs masked until eret restores the thread's PSTATE.
+            restore_context_and_eret(target_sp);
         }
-        sched_arm_idle_timer_locked(cl->cpu_id);
-        spinlock_release(&g_sched_lock);
-        // Execute WFI with IRQs masked so any interrupt arriving after
-        // releasing g_sched_lock still wakes WFI instead of causing a lost
-        // wakeup when the timer is disarmed.
+
+        sched_arm_idle_timer(cl->cpu_id);
+        // Execute WFI with IRQs masked so any interrupt arriving after the
+        // runqueue check still wakes WFI instead of causing a lost wakeup.
         arch_cpu_wait_interrupt();
-        spinlock_irq_restore(flags);
+        arch_irq_enable();
     }
 }

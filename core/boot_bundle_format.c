@@ -39,75 +39,158 @@ static uint64_t read_le64(const uint8_t* bytes) {
         | ((uint64_t)read_le32(bytes + 4) << 32);
 }
 
-static uint32_t rotate_right(uint32_t value, uint32_t amount) {
+static inline uint32_t load_be32(const uint8_t* bytes) {
+    uint32_t word;
+    __builtin_memcpy(&word, bytes, sizeof(word));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return word;
+#else
+    return __builtin_bswap32(word);
+#endif
+}
+
+static inline uint32_t rotate_right(uint32_t value, uint32_t amount) {
     return (value >> amount) | (value << (32U - amount));
 }
 
-#define SHA256_ROUND(r_a, r_b, r_c, r_d, r_e, r_f, r_g, r_h, idx)          \
-    do {                                                                   \
-        uint32_t sum1 = rotate_right((r_e), 6) ^ rotate_right((r_e), 11)   \
-            ^ rotate_right((r_e), 25);                                     \
-        uint32_t choice = ((r_e) & (r_f)) ^ ((~(r_e)) & (r_g));            \
-        uint32_t first = (r_h) + sum1 + choice + g_sha256_constants[(idx)] \
-            + words[(idx)];                                                \
-        uint32_t sum0 = rotate_right((r_a), 2) ^ rotate_right((r_a), 13)   \
-            ^ rotate_right((r_a), 22);                                     \
-        uint32_t majority = ((r_a) & (r_b)) ^ ((r_a) & (r_c))              \
-            ^ ((r_b) & (r_c));                                             \
-        uint32_t second = sum0 + majority;                                 \
-        (r_d) += first;                                                    \
-        (r_h) = first + second;                                            \
+// Pure-C assembly-free SHA-256 block loop using 16 scalar schedule variables
+// (no stack array -> zero stack-canary overhead per block) and simplified
+// Ch/Maj identities (NV-H05).
+#define SHA256_SIGMA0(x) (rotate_right((x), 2U) ^ rotate_right((x), 13U) ^ rotate_right((x), 22U))
+#define SHA256_SIGMA1(x) (rotate_right((x), 6U) ^ rotate_right((x), 11U) ^ rotate_right((x), 25U))
+#define SHA256_s0(x)     (rotate_right((x), 7U) ^ rotate_right((x), 18U) ^ ((x) >> 3U))
+#define SHA256_s1(x)     (rotate_right((x), 17U) ^ rotate_right((x), 19U) ^ ((x) >> 10U))
+#define SHA256_CH(e, f, g)  ((g) ^ ((e) & ((f) ^ (g))))
+#define SHA256_MAJ(a, b, c) (((a) & (b)) | ((c) & ((a) | (b))))
+
+#define SHA256_STEP(r_a, r_b, r_c, r_d, r_e, r_f, r_g, r_h, w_val, k_val) \
+    do {                                                                  \
+        uint32_t t1 = (r_h) + SHA256_SIGMA1((r_e))                        \
+            + SHA256_CH((r_e), (r_f), (r_g)) + (k_val) + (w_val);         \
+        uint32_t t2 = SHA256_SIGMA0((r_a))                                \
+            + SHA256_MAJ((r_a), (r_b), (r_c));                            \
+        (r_d) += t1;                                                      \
+        (r_h) = t1 + t2;                                                  \
     } while (0)
 
-static void sha256_transform(BootSha256* context, const uint8_t block[64]) {
-    uint32_t words[64];
-    for (uint32_t index = 0; index < 16; index++) {
-        const uint8_t* word = block + index * 4U;
-        words[index] = ((uint32_t)word[0] << 24)
-            | ((uint32_t)word[1] << 16) | ((uint32_t)word[2] << 8)
-            | (uint32_t)word[3];
-    }
-    for (uint32_t index = 16; index < 64; index++) {
-        uint32_t left = words[index - 15];
-        uint32_t right = words[index - 2];
-        uint32_t sigma0 = rotate_right(left, 7) ^ rotate_right(left, 18)
-            ^ (left >> 3);
-        uint32_t sigma1 = rotate_right(right, 17) ^ rotate_right(right, 19)
-            ^ (right >> 10);
-        words[index] = words[index - 16] + sigma0 + words[index - 7]
-            + sigma1;
+#define SHA256_W_EXPAND(w_dst, w_p1, w_p9, w_p14)                         \
+    ((w_dst) += SHA256_s0((w_p1)) + (w_p9) + SHA256_s1((w_p14)))
+
+#define SHA256_STEP_EXPAND(r_a, r_b, r_c, r_d, r_e, r_f, r_g, r_h,        \
+                           w_dst, w_p1, w_p9, w_p14, k_val)               \
+    do {                                                                  \
+        SHA256_W_EXPAND((w_dst), (w_p1), (w_p9), (w_p14));                \
+        SHA256_STEP(r_a, r_b, r_c, r_d, r_e, r_f, r_g, r_h,               \
+                    (w_dst), (k_val));                                    \
+    } while (0)
+
+static void sha256_transform_blocks(BootSha256* context, const uint8_t* data,
+                                    size_t block_count) {
+    uint32_t s0 = context->state[0];
+    uint32_t s1 = context->state[1];
+    uint32_t s2 = context->state[2];
+    uint32_t s3 = context->state[3];
+    uint32_t s4 = context->state[4];
+    uint32_t s5 = context->state[5];
+    uint32_t s6 = context->state[6];
+    uint32_t s7 = context->state[7];
+    const uint32_t* k = g_sha256_constants;
+
+    while (block_count-- > 0U) {
+        uint32_t a = s0;
+        uint32_t b = s1;
+        uint32_t c = s2;
+        uint32_t d = s3;
+        uint32_t e = s4;
+        uint32_t f = s5;
+        uint32_t g = s6;
+        uint32_t h = s7;
+
+        uint32_t w0  = load_be32(data + 0U);
+        uint32_t w1  = load_be32(data + 4U);
+        uint32_t w2  = load_be32(data + 8U);
+        uint32_t w3  = load_be32(data + 12U);
+        uint32_t w4  = load_be32(data + 16U);
+        uint32_t w5  = load_be32(data + 20U);
+        uint32_t w6  = load_be32(data + 24U);
+        uint32_t w7  = load_be32(data + 28U);
+        uint32_t w8  = load_be32(data + 32U);
+        uint32_t w9  = load_be32(data + 36U);
+        uint32_t w10 = load_be32(data + 40U);
+        uint32_t w11 = load_be32(data + 44U);
+        uint32_t w12 = load_be32(data + 48U);
+        uint32_t w13 = load_be32(data + 52U);
+        uint32_t w14 = load_be32(data + 56U);
+        uint32_t w15 = load_be32(data + 60U);
+        data += 64U;
+
+        // Rounds 0..15
+        SHA256_STEP(a, b, c, d, e, f, g, h, w0,  k[0]);
+        SHA256_STEP(h, a, b, c, d, e, f, g, w1,  k[1]);
+        SHA256_STEP(g, h, a, b, c, d, e, f, w2,  k[2]);
+        SHA256_STEP(f, g, h, a, b, c, d, e, w3,  k[3]);
+        SHA256_STEP(e, f, g, h, a, b, c, d, w4,  k[4]);
+        SHA256_STEP(d, e, f, g, h, a, b, c, w5,  k[5]);
+        SHA256_STEP(c, d, e, f, g, h, a, b, w6,  k[6]);
+        SHA256_STEP(b, c, d, e, f, g, h, a, w7,  k[7]);
+        SHA256_STEP(a, b, c, d, e, f, g, h, w8,  k[8]);
+        SHA256_STEP(h, a, b, c, d, e, f, g, w9,  k[9]);
+        SHA256_STEP(g, h, a, b, c, d, e, f, w10, k[10]);
+        SHA256_STEP(f, g, h, a, b, c, d, e, w11, k[11]);
+        SHA256_STEP(e, f, g, h, a, b, c, d, w12, k[12]);
+        SHA256_STEP(d, e, f, g, h, a, b, c, w13, k[13]);
+        SHA256_STEP(c, d, e, f, g, h, a, b, w14, k[14]);
+        SHA256_STEP(b, c, d, e, f, g, h, a, w15, k[15]);
+
+        // Rounds 16..63 (three 16-round rolling-schedule passes)
+        for (uint32_t r = 16U; r < 64U; r += 16U) {
+            SHA256_STEP_EXPAND(a, b, c, d, e, f, g, h, w0,  w1,  w9,  w14, k[r + 0U]);
+            SHA256_STEP_EXPAND(h, a, b, c, d, e, f, g, w1,  w2,  w10, w15, k[r + 1U]);
+            SHA256_STEP_EXPAND(g, h, a, b, c, d, e, f, w2,  w3,  w11, w0,  k[r + 2U]);
+            SHA256_STEP_EXPAND(f, g, h, a, b, c, d, e, w3,  w4,  w12, w1,  k[r + 3U]);
+            SHA256_STEP_EXPAND(e, f, g, h, a, b, c, d, w4,  w5,  w13, w2,  k[r + 4U]);
+            SHA256_STEP_EXPAND(d, e, f, g, h, a, b, c, w5,  w6,  w14, w3,  k[r + 5U]);
+            SHA256_STEP_EXPAND(c, d, e, f, g, h, a, b, w6,  w7,  w15, w4,  k[r + 6U]);
+            SHA256_STEP_EXPAND(b, c, d, e, f, g, h, a, w7,  w8,  w0,  w5,  k[r + 7U]);
+            SHA256_STEP_EXPAND(a, b, c, d, e, f, g, h, w8,  w9,  w1,  w6,  k[r + 8U]);
+            SHA256_STEP_EXPAND(h, a, b, c, d, e, f, g, w9,  w10, w2,  w7,  k[r + 9U]);
+            SHA256_STEP_EXPAND(g, h, a, b, c, d, e, f, w10, w11, w3,  w8,  k[r + 10U]);
+            SHA256_STEP_EXPAND(f, g, h, a, b, c, d, e, w11, w12, w4,  w9,  k[r + 11U]);
+            SHA256_STEP_EXPAND(e, f, g, h, a, b, c, d, w12, w13, w5,  w10, k[r + 12U]);
+            SHA256_STEP_EXPAND(d, e, f, g, h, a, b, c, w13, w14, w6,  w11, k[r + 13U]);
+            SHA256_STEP_EXPAND(c, d, e, f, g, h, a, b, w14, w15, w7,  w12, k[r + 14U]);
+            SHA256_STEP_EXPAND(b, c, d, e, f, g, h, a, w15, w0,  w8,  w13, k[r + 15U]);
+        }
+
+        s0 += a;
+        s1 += b;
+        s2 += c;
+        s3 += d;
+        s4 += e;
+        s5 += f;
+        s6 += g;
+        s7 += h;
     }
 
-    uint32_t a = context->state[0];
-    uint32_t b = context->state[1];
-    uint32_t c = context->state[2];
-    uint32_t d = context->state[3];
-    uint32_t e = context->state[4];
-    uint32_t f = context->state[5];
-    uint32_t g = context->state[6];
-    uint32_t h = context->state[7];
-    for (uint32_t index = 0; index < 64; index += 8U) {
-        SHA256_ROUND(a, b, c, d, e, f, g, h, index);
-        SHA256_ROUND(h, a, b, c, d, e, f, g, index + 1U);
-        SHA256_ROUND(g, h, a, b, c, d, e, f, index + 2U);
-        SHA256_ROUND(f, g, h, a, b, c, d, e, index + 3U);
-        SHA256_ROUND(e, f, g, h, a, b, c, d, index + 4U);
-        SHA256_ROUND(d, e, f, g, h, a, b, c, index + 5U);
-        SHA256_ROUND(c, d, e, f, g, h, a, b, index + 6U);
-        SHA256_ROUND(b, c, d, e, f, g, h, a, index + 7U);
-    }
-
-    context->state[0] += a;
-    context->state[1] += b;
-    context->state[2] += c;
-    context->state[3] += d;
-    context->state[4] += e;
-    context->state[5] += f;
-    context->state[6] += g;
-    context->state[7] += h;
+    context->state[0] = s0;
+    context->state[1] = s1;
+    context->state[2] = s2;
+    context->state[3] = s3;
+    context->state[4] = s4;
+    context->state[5] = s5;
+    context->state[6] = s6;
+    context->state[7] = s7;
 }
 
-#undef SHA256_ROUND
+#undef SHA256_STEP_EXPAND
+#undef SHA256_W_EXPAND
+#undef SHA256_STEP
+#undef SHA256_MAJ
+#undef SHA256_CH
+#undef SHA256_s1
+#undef SHA256_s0
+#undef SHA256_SIGMA1
+#undef SHA256_SIGMA0
 
 static void sha256_init(BootSha256* context) {
     context->state[0] = 0x6a09e667U;
@@ -135,13 +218,14 @@ static void sha256_update(BootSha256* context, const uint8_t* bytes,
         bytes += take;
         remaining -= take;
         if (block_offset + take == 64U) {
-            sha256_transform(context, context->block);
+            sha256_transform_blocks(context, context->block, 1U);
         }
     }
-    while (remaining >= 64U) {
-        sha256_transform(context, bytes);
-        bytes += 64U;
-        remaining -= 64U;
+    if (remaining >= 64U) {
+        size_t full_blocks = remaining / 64U;
+        sha256_transform_blocks(context, bytes, full_blocks);
+        bytes += full_blocks * 64U;
+        remaining -= full_blocks * 64U;
     }
     for (size_t i = 0; i < remaining; i++) {
         context->block[i] = bytes[i];
@@ -154,7 +238,7 @@ static void sha256_final(BootSha256* context, uint8_t digest[32]) {
     context->block[block_offset++] = 0x80U;
     if (block_offset > 56U) {
         while (block_offset < 64U) context->block[block_offset++] = 0;
-        sha256_transform(context, context->block);
+        sha256_transform_blocks(context, context->block, 1U);
         block_offset = 0;
     }
     while (block_offset < 56U) context->block[block_offset++] = 0;
@@ -162,7 +246,7 @@ static void sha256_final(BootSha256* context, uint8_t digest[32]) {
         context->block[56U + index]
             = (uint8_t)(bit_count >> ((7U - index) * 8U));
     }
-    sha256_transform(context, context->block);
+    sha256_transform_blocks(context, context->block, 1U);
     for (uint32_t index = 0; index < 8; index++) {
         digest[index * 4U] = (uint8_t)(context->state[index] >> 24);
         digest[index * 4U + 1U] = (uint8_t)(context->state[index] >> 16);
@@ -189,9 +273,19 @@ static int bytes_equal(const uint8_t* left, const uint8_t* right,
 }
 
 static int bytes_are_zero(const uint8_t* bytes, size_t size) {
-    uint8_t value = 0;
-    for (size_t index = 0; index < size; index++) value |= bytes[index];
-    return value == 0;
+    uint64_t acc64 = 0ULL;
+    size_t index = 0;
+    while (index + sizeof(uint64_t) <= size) {
+        uint64_t word;
+        __builtin_memcpy(&word, bytes + index, sizeof(word));
+        acc64 |= word;
+        index += sizeof(uint64_t);
+    }
+    uint8_t acc8 = 0U;
+    while (index < size) {
+        acc8 |= bytes[index++];
+    }
+    return acc64 == 0ULL && acc8 == 0U;
 }
 
 static int is_name_character(uint8_t byte) {

@@ -71,14 +71,44 @@ uintptr_t boot_pmm_address(const BootPmm* pmm, size_t index) {
 
 uintptr_t boot_pmm_alloc(BootPmm* pmm) {
     if (!pmm || !pmm->bitmap || !pmm->free_pages) return 0;
-    for (size_t scanned = 0; scanned < pmm->pages; scanned++) {
-        size_t index = pmm->cursor;
-        pmm->cursor = (index + 1 == pmm->pages) ? 0 : index + 1;
-        uint8_t mask = (uint8_t)(1U << (index & 7));
-        if (!(pmm->bitmap[index / 8] & mask)) {
-            pmm->bitmap[index / 8] |= mask;
-            pmm->free_pages--;
-            return boot_pmm_address(pmm, index);
+    size_t pages = pmm->pages;
+    size_t index = pmm->cursor;
+    if (index >= pages) index = 0;
+
+    // Scan in two passes: [cursor, pages) then [0, cursor), skipping full bytes
+    // and 64-bit all-ones words in O(1) via __builtin_ctz.
+    for (int pass = 0; pass < 2; pass++) {
+        size_t start = (pass == 0) ? index : 0;
+        size_t end = (pass == 0) ? pages : index;
+        size_t pos = start;
+        while (pos < end) {
+            if ((pos & 63U) == 0U && pos + 64U <= end
+                && (((uintptr_t)(pmm->bitmap + (pos >> 3))) & 7U) == 0U) {
+                uint64_t word = *(const uint64_t*)(pmm->bitmap + (pos >> 3));
+                if (word == UINT64_MAX) {
+                    pos += 64U;
+                    continue;
+                }
+                size_t bit = (size_t)__builtin_ctzll(~word);
+                pos += bit;
+                pmm->bitmap[pos >> 3] |= (uint8_t)(1U << (pos & 7U));
+                pmm->free_pages--;
+                pmm->cursor = (pos + 1U == pages) ? 0U : pos + 1U;
+                return boot_pmm_address(pmm, pos);
+            }
+            if ((pos & 7U) == 0U && pos + 8U <= end
+                && pmm->bitmap[pos >> 3] == 0xFFU) {
+                pos += 8U;
+                continue;
+            }
+            uint8_t mask = (uint8_t)(1U << (pos & 7U));
+            if ((pmm->bitmap[pos >> 3] & mask) == 0U) {
+                pmm->bitmap[pos >> 3] |= mask;
+                pmm->free_pages--;
+                pmm->cursor = (pos + 1U == pages) ? 0U : pos + 1U;
+                return boot_pmm_address(pmm, pos);
+            }
+            pos++;
         }
     }
     return 0;

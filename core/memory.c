@@ -1,13 +1,14 @@
 //
 // Created by cv2 on 27.03.2026.
 //
-// Two-phase heap allocator:
-//   Phase 1 (pre-MMU): 128 KB static BSS bootstrap heap
-//   Phase 2 (post-PMM): dynamically allocated regions from PMM buddy allocator
-//
-// Blocks use 32-byte headers with a first-fit scan and bidirectional coalescing.
-// When all regions are full, the heap auto-grows by requesting contiguous pages
-// from the PMM buddy allocator (up to 4 MB per growth step).
+// Two-phase kernel allocator with per-CPU segregated slab caches:
+//   Phase 1 (pre-MMU / host tests): 128 KB static BSS bootstrap heap
+//   Phase 2 (post-PMM):
+//     - Small allocations (<= 2048 B): lock-local per-CPU segregated slab
+//       caches (16, 32, 64, 128, 256, 512, 1024, 2048 B) backed by 4 KiB PMM
+//       pages, returning empty slab pages to PMM.
+//     - Large allocations (> 2048 B): multi-region coalescing heap with O(1)
+//       segregated size-class free bins and empty PMM region reclamation.
 //
 
 #include "physical_access.h"
@@ -18,6 +19,9 @@
 #include "pmm.h"
 #include "spinlock.h"
 #include "thread.h"
+#ifndef NEVA_HOST_TEST
+#include "cpulocal.h"
+#endif
 
 // --- Bootstrap heap (phase 1, pre-PMM) ---
 #define BOOTSTRAP_HEAP_SIZE (128 * 1024)  // 128 KB
@@ -27,7 +31,7 @@
 #define BLOCK_GUARD           0x4E56U
 #define OWNER_REF_OFFSET_MASK ((1U << 25) - 1U)
 
-// Block header: sits immediately before user data.
+// Block header: sits immediately before user data in HeapRegion allocations.
 // Total block = header + user area, size is always aligned to 16 bytes.
 typedef struct BlockHeader {
     uint32_t size;                  // Total block size including header (always 16-aligned)
@@ -54,25 +58,459 @@ _Static_assert(sizeof(BlockHeader) == 32, "BlockHeader must remain 32 bytes");
 _Static_assert(sizeof(FreeLinks) <= ALIGNMENT,
                "FreeLinks must fit inside minimum free block payload");
 
-// --- Multi-region heap ---
-#define MAX_HEAP_REGIONS  64
-#define HEAP_GROW_ORDER   7   // 2^7 = 128 pages = 512 KB default growth step
-#define HEAP_INIT_ORDER   10  // 2^10 = 1024 pages = 4 MB initial dynamic heap
+// --- Segregated free-list bins for HeapRegion ---
+// Bins 0..13 cover exact 16-byte sizes 48..256; bins 14..23 cover power-of-2
+// ranges from (256..512] up to (>128 KiB).
+#define HEAP_EXACT_BINS  14U
+#define HEAP_NUM_BINS    24U
+#define MAX_HEAP_REGIONS 64
+#define HEAP_GROW_ORDER  7   // 2^7 = 128 pages = 512 KB default growth step
+#define HEAP_INIT_ORDER  10  // 2^10 = 1024 pages = 4 MB initial dynamic heap
 
 typedef struct {
     uint8_t*     base;
     size_t       size;            // Total bytes in this region
     size_t       used;            // High-water mark (bytes consumed from start)
-    int          pmm_order;       // PMM buddy order used for this region (-1 = BSS)
+    int          pmm_order;       // PMM buddy order used for this region (-1 = BSS/vacant)
     uint32_t     last_block_size; // Size of tail block ending at used
-    BlockHeader* free_head;       // Doubly-linked free list within this region
+    uint32_t     free_bin_mask;   // Bitmask of non-empty free_bins[]
+    BlockHeader* free_bins[HEAP_NUM_BINS];
 } HeapRegion;
 
-static _Alignas(ALIGNMENT) uint8_t bootstrap_heap[BOOTSTRAP_HEAP_SIZE];
-static HeapRegion heap_regions[MAX_HEAP_REGIONS];
-static int heap_region_count = 0;
-static SpinLock g_heap_lock;
-static size_t rejected_frees = 0;
+typedef struct {
+    _Alignas(64) SpinLock lock;
+} HeapAlignedLock;
+
+typedef struct {
+    _Alignas(64) size_t rejected_frees;
+} HeapRejectedStats;
+
+_Static_assert(sizeof(HeapAlignedLock) == 64U, "HeapAlignedLock must occupy a cacheline");
+_Static_assert(sizeof(HeapRejectedStats) == 64U, "HeapRejectedStats must occupy a cacheline");
+
+static _Alignas(64) uint8_t bootstrap_heap[BOOTSTRAP_HEAP_SIZE];
+static _Alignas(64) HeapRegion heap_regions[MAX_HEAP_REGIONS];
+static _Alignas(64) int heap_region_count = 0;
+static HeapAlignedLock g_heap_lock_line;
+static HeapRejectedStats g_heap_rejected;
+
+#define g_heap_lock (g_heap_lock_line.lock)
+
+static inline void zero_payload_words(void* ptr, size_t payload_bytes) {
+    uint64_t* words = (uint64_t*)ptr;
+    size_t word_count = payload_bytes / sizeof(uint64_t);
+    for (size_t i = 0; i < word_count; i++) {
+        words[i] = 0;
+    }
+}
+
+// ============================================================================
+// Per-CPU Segregated Slab Allocator (Phase 2, <= 2048 B)
+// ============================================================================
+
+#ifndef NEVA_HOST_TEST
+
+#define SLAB_NUM_CLASSES  8U
+#define SLAB_MAX_SIZE     2048U
+#define SLAB_HEADER_SIZE  128U
+#define SLAB_PAGE_MAGIC   0x534C41424E455641ULL
+#define SLAB_MAG_MAX      32U
+
+typedef struct SlabPage {
+    _Alignas(SLAB_HEADER_SIZE) uint64_t magic;
+    struct SlabPage* prev;
+    struct SlabPage* next;
+    void*    freelist;
+    uint32_t alloc_bitmap[8]; // 256 bits: 1 = live allocated object, 0 = free/cached
+    uint16_t class_idx;
+    uint16_t obj_size;
+    uint16_t capacity;
+    uint16_t checked_out;     // Objects not on slab->freelist (live + in CPU magazines)
+    uint8_t  on_partial;
+} SlabPage;
+
+_Static_assert(sizeof(SlabPage) == SLAB_HEADER_SIZE, "SlabPage header must be 128 bytes");
+
+typedef struct {
+    _Alignas(64) SpinLock lock;
+    SlabPage* partial_head;
+    size_t    slab_pages;
+} SlabClass;
+
+typedef struct {
+    void*    objs[SLAB_MAG_MAX];
+    uint16_t count;
+} SlabMagazine;
+
+typedef struct {
+    _Alignas(64) SpinLock lock;
+    int64_t      live_bytes_delta;
+    SlabMagazine cls[SLAB_NUM_CLASSES];
+} CpuSlabCache;
+
+_Static_assert((sizeof(SlabClass) % 64U) == 0U, "SlabClass must be cacheline-sized");
+_Static_assert((sizeof(CpuSlabCache) % 64U) == 0U, "CpuSlabCache must be cacheline-sized");
+
+static _Alignas(64) uint32_t g_slab_enabled = 0U;
+static SlabClass g_slab_classes[SLAB_NUM_CLASSES];
+static CpuSlabCache g_cpu_slabs[MAX_CPUS];
+
+static inline uint32_t slab_current_cpu_index(void) {
+    CpuLocal* cl = cpulocal_get();
+    if (!cl) return 0U;
+    uint32_t id = cl->cpu_id;
+    return id < MAX_CPUS ? id : (id % MAX_CPUS);
+}
+
+static inline uint32_t slab_class_for_size(size_t size) {
+    if (size <= 16U) return 0U;
+    unsigned bits = (unsigned)(sizeof(unsigned long long) * 8U
+                               - (unsigned)__builtin_clzll((unsigned long long)(size - 1U)));
+    return bits - 4U;
+}
+
+static inline uint32_t slab_mag_capacity(uint32_t cls) {
+    if (cls <= 4U) return 32U;
+    if (cls == 5U) return 16U;
+    if (cls == 6U) return 8U;
+    return 4U;
+}
+
+static inline uint32_t slab_refill_batch(uint32_t cls) {
+    if (cls <= 4U) return 16U;
+    if (cls == 5U) return 7U;
+    if (cls == 6U) return 3U;
+    return 1U;
+}
+
+static void slab_partial_insert_locked(SlabClass* sc, SlabPage* slab) {
+    if (slab->on_partial) return;
+    slab->prev = NULL;
+    slab->next = sc->partial_head;
+    if (sc->partial_head) sc->partial_head->prev = slab;
+    sc->partial_head = slab;
+    slab->on_partial = 1U;
+}
+
+static void slab_partial_remove_locked(SlabClass* sc, SlabPage* slab) {
+    if (!slab->on_partial) return;
+    if (slab->prev) slab->prev->next = slab->next;
+    else if (sc->partial_head == slab) sc->partial_head = slab->next;
+    if (slab->next) slab->next->prev = slab->prev;
+    slab->prev = NULL;
+    slab->next = NULL;
+    slab->on_partial = 0U;
+}
+
+static void slab_init_system(void) {
+    for (uint32_t c = 0; c < SLAB_NUM_CLASSES; c++) {
+        spinlock_init(&g_slab_classes[c].lock);
+        g_slab_classes[c].partial_head = NULL;
+        g_slab_classes[c].slab_pages = 0;
+    }
+    for (uint32_t cpu = 0; cpu < MAX_CPUS; cpu++) {
+        spinlock_init(&g_cpu_slabs[cpu].lock);
+        g_cpu_slabs[cpu].live_bytes_delta = 0;
+        for (uint32_t c = 0; c < SLAB_NUM_CLASSES; c++) {
+            g_cpu_slabs[cpu].cls[c].count = 0;
+        }
+    }
+    __atomic_store_n(&g_slab_enabled, 1U, __ATOMIC_RELEASE);
+}
+
+static SlabPage* slab_create_page(uint32_t cls) {
+    uintptr_t paddr = pmm_alloc_page();
+    if (paddr == 0) return NULL;
+    SlabPage* slab = (SlabPage*)physical_to_kernel(paddr);
+    uint16_t obj_size = (uint16_t)(1U << (cls + 4U));
+    uint16_t capacity = (uint16_t)((PAGE_SIZE - SLAB_HEADER_SIZE) / obj_size);
+
+    slab->prev = NULL;
+    slab->next = NULL;
+    slab->class_idx = (uint16_t)cls;
+    slab->obj_size = obj_size;
+    slab->capacity = capacity;
+    slab->checked_out = 0;
+    slab->on_partial = 0;
+    for (uint32_t i = 0; i < 8U; i++) {
+        slab->alloc_bitmap[i] = 0U;
+    }
+
+    uint8_t* cursor = (uint8_t*)slab + SLAB_HEADER_SIZE;
+    void* head = NULL;
+    for (uint16_t i = capacity; i > 0U; i--) {
+        uint8_t* obj = cursor + (size_t)(i - 1U) * obj_size;
+        *(void**)obj = head;
+        head = obj;
+    }
+    slab->freelist = head;
+    __atomic_store_n(&slab->magic, SLAB_PAGE_MAGIC, __ATOMIC_RELEASE);
+    (void)pmm_frame_set_kind(paddr, PMM_FRAME_SLAB);
+    return slab;
+}
+
+static __attribute__((noinline)) void slab_return_batch_to_class(
+    uint32_t cls, void* const* objs, uint32_t count) {
+    if (count == 0U) return;
+    SlabClass* sc = &g_slab_classes[cls];
+    uintptr_t freed_pages[SLAB_MAG_MAX];
+    uint32_t freed_count = 0U;
+
+    uint64_t flags = spinlock_acquire_irqsave(&sc->lock);
+    for (uint32_t i = 0; i < count; i++) {
+        void* obj = objs[i];
+        SlabPage* slab = (SlabPage*)((uintptr_t)obj & ~((uintptr_t)PAGE_SIZE - 1U));
+        *(void**)obj = slab->freelist;
+        slab->freelist = obj;
+        if (slab->checked_out > 0U) slab->checked_out--;
+        if (slab->checked_out == 0U) {
+            slab_partial_remove_locked(sc, slab);
+            if (sc->slab_pages > 0U) sc->slab_pages--;
+            __atomic_store_n(&slab->magic, 0ULL, __ATOMIC_RELEASE);
+            if (freed_count < SLAB_MAG_MAX) {
+                freed_pages[freed_count++] = kernel_to_physical(slab);
+            }
+        } else if (!slab->on_partial) {
+            slab_partial_insert_locked(sc, slab);
+        }
+    }
+    spinlock_release(&sc->lock);
+    spinlock_irq_restore(flags);
+
+    for (uint32_t i = 0; i < freed_count; i++) {
+        if (freed_pages[i] != 0) pmm_free_page(freed_pages[i]);
+    }
+}
+
+static __attribute__((noinline)) void* slab_alloc_refill_slow(uint32_t cls) {
+    SlabClass* sc = &g_slab_classes[cls];
+    uint32_t want = slab_refill_batch(cls);
+    void* batch[SLAB_MAG_MAX];
+    uint32_t got = 0U;
+
+    uint64_t flags = spinlock_acquire_irqsave(&sc->lock);
+    while (got < want) {
+        SlabPage* slab = sc->partial_head;
+        if (!slab) {
+            spinlock_release(&sc->lock);
+            spinlock_irq_restore(flags);
+            SlabPage* fresh = slab_create_page(cls);
+            if (!fresh) break;
+            flags = spinlock_acquire_irqsave(&sc->lock);
+            sc->slab_pages++;
+            slab_partial_insert_locked(sc, fresh);
+            slab = fresh;
+        }
+        while (got < want && slab->freelist != NULL) {
+            void* obj = slab->freelist;
+            slab->freelist = *(void**)obj;
+            slab->checked_out++;
+            batch[got++] = obj;
+        }
+        if (slab->freelist == NULL) {
+            slab_partial_remove_locked(sc, slab);
+        }
+    }
+    spinlock_release(&sc->lock);
+    spinlock_irq_restore(flags);
+
+    if (got == 0U) return NULL;
+
+    void* result = batch[0];
+    size_t obj_size = (size_t)1U << (cls + 4U);
+    SlabPage* res_slab = (SlabPage*)((uintptr_t)result & ~((uintptr_t)PAGE_SIZE - 1U));
+    uint32_t res_slot = (uint32_t)(((uintptr_t)result
+                                    - ((uintptr_t)res_slab + SLAB_HEADER_SIZE))
+                                   >> (cls + 4U));
+    __atomic_fetch_or(&res_slab->alloc_bitmap[res_slot >> 5],
+                      1U << (res_slot & 31U), __ATOMIC_RELEASE);
+
+    uint32_t leftover = 0U;
+    uint32_t cap = slab_mag_capacity(cls);
+    uint32_t cpu = slab_current_cpu_index();
+    CpuSlabCache* cache = &g_cpu_slabs[cpu];
+    flags = spinlock_acquire_irqsave(&cache->lock);
+    cache->live_bytes_delta += (int64_t)obj_size;
+    SlabMagazine* mag = &cache->cls[cls];
+    for (uint32_t i = 1U; i < got; i++) {
+        if (mag->count < cap) {
+            mag->objs[mag->count++] = batch[i];
+        } else {
+            batch[leftover++] = batch[i];
+        }
+    }
+    spinlock_release(&cache->lock);
+    spinlock_irq_restore(flags);
+
+    if (leftover > 0U) {
+        slab_return_batch_to_class(cls, batch, leftover);
+    }
+
+    zero_payload_words(result, obj_size);
+    return result;
+}
+
+static inline void* slab_alloc(size_t size) {
+    uint32_t cls = slab_class_for_size(size);
+    uint32_t cpu = slab_current_cpu_index();
+    CpuSlabCache* cache = &g_cpu_slabs[cpu];
+    uint64_t flags = spinlock_acquire_irqsave(&cache->lock);
+    SlabMagazine* mag = &cache->cls[cls];
+    if (__builtin_expect(mag->count > 0U, 1)) {
+        void* obj = mag->objs[--mag->count];
+        size_t obj_size = (size_t)1U << (cls + 4U);
+        cache->live_bytes_delta += (int64_t)obj_size;
+        spinlock_release(&cache->lock);
+        spinlock_irq_restore(flags);
+
+        SlabPage* slab = (SlabPage*)((uintptr_t)obj & ~((uintptr_t)PAGE_SIZE - 1U));
+        uint32_t slot = (uint32_t)(((uintptr_t)obj
+                                    - ((uintptr_t)slab + SLAB_HEADER_SIZE))
+                                   >> (cls + 4U));
+        __atomic_fetch_or(&slab->alloc_bitmap[slot >> 5],
+                          1U << (slot & 31U), __ATOMIC_RELEASE);
+        zero_payload_words(obj, obj_size);
+        return obj;
+    }
+    spinlock_release(&cache->lock);
+    spinlock_irq_restore(flags);
+    return slab_alloc_refill_slow(cls);
+}
+
+static __attribute__((noinline)) void slab_free_flush_slow(uint32_t cls, void* extra_obj) {
+    void* flush_buf[SLAB_MAG_MAX];
+    uint32_t flush_count = 0U;
+    uint32_t cap = slab_mag_capacity(cls);
+    uint32_t target_keep = cap / 2U;
+    size_t obj_size = (size_t)1U << (cls + 4U);
+
+    uint32_t cpu = slab_current_cpu_index();
+    CpuSlabCache* cache = &g_cpu_slabs[cpu];
+    uint64_t flags = spinlock_acquire_irqsave(&cache->lock);
+    cache->live_bytes_delta -= (int64_t)obj_size;
+    SlabMagazine* mag = &cache->cls[cls];
+    if (mag->count < cap) {
+        mag->objs[mag->count++] = extra_obj;
+        spinlock_release(&cache->lock);
+        spinlock_irq_restore(flags);
+        return;
+    }
+    flush_buf[flush_count++] = extra_obj;
+    while (mag->count > target_keep && flush_count < SLAB_MAG_MAX) {
+        flush_buf[flush_count++] = mag->objs[--mag->count];
+    }
+    spinlock_release(&cache->lock);
+    spinlock_irq_restore(flags);
+
+    slab_return_batch_to_class(cls, flush_buf, flush_count);
+}
+
+// Returns 1 if ptr belonged to a slab page (freed or rejected), 0 if not a slab page.
+static int slab_try_free(void* ptr) {
+    if (__builtin_expect(__atomic_load_n(&g_slab_enabled, __ATOMIC_ACQUIRE) == 0U, 0)) {
+        return 0;
+    }
+    uintptr_t addr = (uintptr_t)ptr;
+    uintptr_t page_va = addr & ~((uintptr_t)PAGE_SIZE - 1U);
+    uintptr_t page_pa = kernel_to_physical((const void*)page_va);
+    if (page_pa == 0 || pmm_frame_kind(page_pa) != PMM_FRAME_SLAB) {
+        return 0;
+    }
+    SlabPage* slab = (SlabPage*)page_va;
+    if (__atomic_load_n(&slab->magic, __ATOMIC_ACQUIRE) != SLAB_PAGE_MAGIC) {
+        return 0;
+    }
+
+    uint32_t cls = slab->class_idx;
+    if (cls >= SLAB_NUM_CLASSES || addr < page_va + SLAB_HEADER_SIZE) {
+        __atomic_fetch_add(&g_heap_rejected.rejected_frees, 1U, __ATOMIC_RELAXED);
+        LOG_WARN0("kfree: rejected malformed slab pointer\n");
+        return 1;
+    }
+    size_t obj_size = (size_t)1U << (cls + 4U);
+    size_t rel = (size_t)(addr - (page_va + SLAB_HEADER_SIZE));
+    if ((rel & (obj_size - 1U)) != 0U) {
+        __atomic_fetch_add(&g_heap_rejected.rejected_frees, 1U, __ATOMIC_RELAXED);
+        LOG_WARN0("kfree: rejected interior slab pointer\n");
+        return 1;
+    }
+    uint32_t slot = (uint32_t)(rel >> (cls + 4U));
+    if (slot >= slab->capacity) {
+        __atomic_fetch_add(&g_heap_rejected.rejected_frees, 1U, __ATOMIC_RELAXED);
+        LOG_WARN0("kfree: rejected out-of-range slab slot\n");
+        return 1;
+    }
+
+    uint32_t bit = 1U << (slot & 31U);
+    uint32_t prev = __atomic_fetch_and(&slab->alloc_bitmap[slot >> 5],
+                                       ~bit, __ATOMIC_ACQ_REL);
+    if ((prev & bit) == 0U) {
+        __atomic_fetch_add(&g_heap_rejected.rejected_frees, 1U, __ATOMIC_RELAXED);
+        LOG_WARN0("kfree: rejected double free of slab object\n");
+        return 1;
+    }
+
+    uint32_t cap = slab_mag_capacity(cls);
+    uint32_t cpu = slab_current_cpu_index();
+    CpuSlabCache* cache = &g_cpu_slabs[cpu];
+    uint64_t flags = spinlock_acquire_irqsave(&cache->lock);
+    SlabMagazine* mag = &cache->cls[cls];
+    if (__builtin_expect(mag->count < cap, 1)) {
+        mag->objs[mag->count++] = ptr;
+        cache->live_bytes_delta -= (int64_t)obj_size;
+        spinlock_release(&cache->lock);
+        spinlock_irq_restore(flags);
+        return 1;
+    }
+    spinlock_release(&cache->lock);
+    spinlock_irq_restore(flags);
+
+    slab_free_flush_slow(cls, ptr);
+    return 1;
+}
+
+static size_t slab_get_used_bytes(void) {
+    if (__atomic_load_n(&g_slab_enabled, __ATOMIC_ACQUIRE) == 0U) return 0;
+    int64_t sum = 0;
+    for (uint32_t cpu = 0; cpu < MAX_CPUS; cpu++) {
+        uint64_t flags = spinlock_acquire_irqsave(&g_cpu_slabs[cpu].lock);
+        sum += g_cpu_slabs[cpu].live_bytes_delta;
+        spinlock_release(&g_cpu_slabs[cpu].lock);
+        spinlock_irq_restore(flags);
+    }
+    return sum > 0 ? (size_t)sum : 0U;
+}
+
+static size_t slab_get_total_bytes(void) {
+    if (__atomic_load_n(&g_slab_enabled, __ATOMIC_ACQUIRE) == 0U) return 0;
+    size_t pages = 0;
+    for (uint32_t c = 0; c < SLAB_NUM_CLASSES; c++) {
+        uint64_t flags = spinlock_acquire_irqsave(&g_slab_classes[c].lock);
+        pages += g_slab_classes[c].slab_pages;
+        spinlock_release(&g_slab_classes[c].lock);
+        spinlock_irq_restore(flags);
+    }
+    return pages * PAGE_SIZE;
+}
+
+#endif // !NEVA_HOST_TEST
+
+// ============================================================================
+// Segregated Free-List HeapRegion Helpers
+// ============================================================================
+
+static inline uint32_t heap_bin_for_size(size_t total) {
+    if (total <= 256U) {
+        size_t idx = (total > MIN_BLOCK) ? ((total - MIN_BLOCK) >> 4) : 0U;
+        return (uint32_t)(idx < HEAP_EXACT_BINS ? idx : (HEAP_EXACT_BINS - 1U));
+    }
+    // Logarithmic bins above 256 B:
+    //   257..512 -> 14, 513..1024 -> 15, ..., >131072 -> 23
+    unsigned bits = (unsigned)(sizeof(unsigned long long) * 8U
+                               - (unsigned)__builtin_clzll((unsigned long long)(total - 1U)));
+    uint32_t bin = (bits >= 9U) ? (HEAP_EXACT_BINS + (bits - 9U)) : HEAP_EXACT_BINS;
+    return bin < HEAP_NUM_BINS ? bin : (HEAP_NUM_BINS - 1U);
+}
 
 static int allocation_size(size_t requested, size_t* total_out) {
     if (requested == 0 || requested > UINT32_MAX - HEADER_SIZE - (ALIGNMENT - 1)) {
@@ -87,6 +525,10 @@ static int allocation_size(size_t requested, size_t* total_out) {
 
 static int block_state_valid(uint32_t state) {
     return state == BLOCK_STATE_ALLOCATED || state == BLOCK_STATE_FREE;
+}
+
+static int region_is_vacant(const HeapRegion* reg) {
+    return reg->base == NULL && reg->size == 0 && reg->used == 0 && reg->pmm_order < 0;
 }
 
 static int region_descriptor_valid(const HeapRegion* reg) {
@@ -119,34 +561,39 @@ static inline FreeLinks* free_links(BlockHeader* hdr) {
 }
 
 static void free_list_insert_locked(HeapRegion* reg, BlockHeader* hdr) {
+    uint32_t bin = heap_bin_for_size(hdr->size);
     FreeLinks* links = free_links(hdr);
     links->prev = NULL;
-    links->next = reg->free_head;
-    if (reg->free_head) {
-        free_links(reg->free_head)->prev = hdr;
+    links->next = reg->free_bins[bin];
+    if (reg->free_bins[bin]) {
+        free_links(reg->free_bins[bin])->prev = hdr;
     }
-    reg->free_head = hdr;
+    reg->free_bins[bin] = hdr;
+    reg->free_bin_mask |= (1U << bin);
 }
 
 static void free_list_remove_locked(HeapRegion* reg, BlockHeader* hdr) {
+    uint32_t bin = heap_bin_for_size(hdr->size);
     FreeLinks* links = free_links(hdr);
     if (links->prev) {
         free_links(links->prev)->next = links->next;
     } else {
-        reg->free_head = links->next;
+        reg->free_bins[bin] = links->next;
     }
     if (links->next) {
         free_links(links->next)->prev = links->prev;
+    }
+    if (!reg->free_bins[bin]) {
+        reg->free_bin_mask &= ~(1U << bin);
     }
     links->prev = NULL;
     links->next = NULL;
 }
 
-static void zero_payload_words(void* ptr, size_t payload_bytes) {
-    uint64_t* words = (uint64_t*)ptr;
-    size_t word_count = payload_bytes / sizeof(uint64_t);
-    for (size_t i = 0; i < word_count; i++) {
-        words[i] = 0;
+static void region_clear_bins_locked(HeapRegion* reg) {
+    reg->free_bin_mask = 0U;
+    for (uint32_t b = 0; b < HEAP_NUM_BINS; b++) {
+        reg->free_bins[b] = NULL;
     }
 }
 
@@ -175,28 +622,34 @@ static int region_layout_valid(const HeapRegion* reg) {
     }
 
     size_t listed_free = 0;
-    BlockHeader* node = reg->free_head;
-    BlockHeader* prev_node = NULL;
     size_t max_nodes = reg->used / MIN_BLOCK + 1U;
-    while (node && listed_free < max_nodes) {
-        uintptr_t addr = (uintptr_t)node;
-        uintptr_t base = (uintptr_t)reg->base;
-        if (addr < base || addr >= base + reg->used
-            || ((addr - base) & (ALIGNMENT - 1)) != 0) {
-            return 0;
+    for (uint32_t b = 0; b < HEAP_NUM_BINS; b++) {
+        BlockHeader* node = reg->free_bins[b];
+        int has_bit = (reg->free_bin_mask & (1U << b)) != 0U;
+        if ((node != NULL) != has_bit) return 0;
+        BlockHeader* prev_node = NULL;
+        while (node && listed_free < max_nodes) {
+            uintptr_t addr = (uintptr_t)node;
+            uintptr_t base = (uintptr_t)reg->base;
+            if (addr < base || addr >= base + reg->used
+                || ((addr - base) & (ALIGNMENT - 1)) != 0) {
+                return 0;
+            }
+            size_t node_offset = (size_t)(addr - base);
+            if (!block_valid(reg, node_offset, node)
+                || node->state != BLOCK_STATE_FREE
+                || heap_bin_for_size(node->size) != b) {
+                return 0;
+            }
+            const FreeLinks* links = (const FreeLinks*)((const uint8_t*)node + HEADER_SIZE);
+            if (links->prev != prev_node) return 0;
+            listed_free++;
+            prev_node = node;
+            node = links->next;
         }
-        size_t node_offset = (size_t)(addr - base);
-        if (!block_valid(reg, node_offset, node)
-            || node->state != BLOCK_STATE_FREE) {
-            return 0;
-        }
-        const FreeLinks* links = (const FreeLinks*)((const uint8_t*)node + HEADER_SIZE);
-        if (links->prev != prev_node) return 0;
-        listed_free++;
-        prev_node = node;
-        node = links->next;
+        if (node != NULL) return 0;
     }
-    return node == NULL && listed_free == free_count;
+    return listed_free == free_count;
 }
 
 // ============================================================================
@@ -205,14 +658,17 @@ static int region_layout_valid(const HeapRegion* reg) {
 
 void kmalloc_early_init(void) {
     spinlock_init(&g_heap_lock);
+#ifndef NEVA_HOST_TEST
+    __atomic_store_n(&g_slab_enabled, 0U, __ATOMIC_RELEASE);
+#endif
     heap_regions[0].base = bootstrap_heap;
     heap_regions[0].size = BOOTSTRAP_HEAP_SIZE;
     heap_regions[0].used = 0;
     heap_regions[0].pmm_order = -1;  // BSS, not from PMM
     heap_regions[0].last_block_size = 0;
-    heap_regions[0].free_head = NULL;
+    region_clear_bins_locked(&heap_regions[0]);
     heap_region_count = 1;
-    rejected_frees = 0;
+    __atomic_store_n(&g_heap_rejected.rejected_frees, 0U, __ATOMIC_RELEASE);
 }
 
 // ============================================================================
@@ -225,7 +681,6 @@ void kmalloc_init_dynamic(void) {
         return;
     }
 
-    // Allocate initial dynamic heap from PMM
     uintptr_t pages = 0;
     int order = HEAP_INIT_ORDER;
 
@@ -245,12 +700,11 @@ void kmalloc_init_dynamic(void) {
     heap_regions[slot].used = 0;
     heap_regions[slot].pmm_order = order;
     heap_regions[slot].last_block_size = 0;
-    heap_regions[slot].free_head = NULL;
+    region_clear_bins_locked(&heap_regions[slot]);
     heap_region_count++;
 
     LOG_INFO_U("kmalloc: dynamic heap bytes=", heap_regions[slot].size);
 
-    // Self-test: verify the PMM pages are writable
     {
         volatile uint8_t* test = (volatile uint8_t*)heap_regions[slot].base;
         test[0] = 0xAA;
@@ -259,19 +713,29 @@ void kmalloc_init_dynamic(void) {
             LOG_ERROR0("kmalloc: dynamic heap self-test FAILED!\n");
         }
     }
+
+#ifndef NEVA_HOST_TEST
+    slab_init_system();
+#endif
 }
 
-// Grow the heap by allocating a new region from PMM.
-// Called while holding g_heap_lock.
-// min_size: minimum bytes needed (including header).
-// Returns 1 on success, 0 on failure.
-static int heap_grow(size_t min_size) {
-    if (heap_region_count >= MAX_HEAP_REGIONS) return 0;
+static int find_vacant_region_slot_locked(void) {
+    for (int r = 1; r < heap_region_count; r++) {
+        if (region_is_vacant(&heap_regions[r])) return r;
+    }
+    if (heap_region_count < MAX_HEAP_REGIONS) return heap_region_count;
+    return -1;
+}
 
-    // Calculate the smallest PMM order that can contain this allocation.
-    if (min_size > SIZE_MAX - (PAGE_SIZE - 1)) return 0;
-    size_t needed_pages = (min_size + PAGE_SIZE - 1) / PAGE_SIZE;
-    if (needed_pages == 0 || needed_pages > ((size_t)1 << BUDDY_MAX_ORDER)) return 0;
+// Grow the heap by allocating a new PMM region outside g_heap_lock to avoid
+// nesting g_pmm_lock under g_heap_lock.
+static __attribute__((noinline)) void* kmalloc_grow_slow(size_t total,
+                                                         size_t requested) {
+    if (total > SIZE_MAX - (PAGE_SIZE - 1U)) return NULL;
+    size_t needed_pages = (total + PAGE_SIZE - 1U) / PAGE_SIZE;
+    if (needed_pages == 0 || needed_pages > ((size_t)1 << BUDDY_MAX_ORDER)) {
+        return NULL;
+    }
 
     int required_order = 0;
     while (((size_t)1 << required_order) < needed_pages) required_order++;
@@ -285,98 +749,155 @@ static int heap_grow(size_t min_size) {
             break;
         }
     }
-    if (!pages) return 0;
-
-    int slot = heap_region_count;
-    heap_regions[slot].base = physical_to_kernel(pages);
-    heap_regions[slot].size = (size_t)(1 << order) * PAGE_SIZE;
-    heap_regions[slot].used = 0;
-    heap_regions[slot].pmm_order = order;
-    heap_regions[slot].last_block_size = 0;
-    heap_regions[slot].free_head = NULL;
-    heap_region_count++;
-
-    return 1;
-}
-
-// ============================================================================
-// kmalloc — allocate zeroed, 16-byte aligned memory
-// ============================================================================
-
-void* kmalloc(size_t size) {
-    if (size == 0) return NULL;
-
-    size_t total = 0;
-    if (allocation_size(size, &total) < 0) {
-        LOG_WARN0("kmalloc: rejected overflowing allocation size\n");
+    if (!pages) {
+        LOG_WARN_U("kmalloc failed, heap exhausted, bytes=", requested);
         return NULL;
     }
 
     uint64_t flags = spinlock_acquire_irqsave(&g_heap_lock);
+    int slot = find_vacant_region_slot_locked();
+    if (slot < 0) {
+        spinlock_release(&g_heap_lock);
+        spinlock_irq_restore(flags);
+#ifndef NEVA_HOST_TEST
+        pmm_free_pages(pages, order);
+#endif
+        LOG_WARN_U("kmalloc failed, heap regions exhausted, bytes=", requested);
+        return NULL;
+    }
 
-    // Pass 1: First-fit search across each region's explicit free list
+    HeapRegion* reg = &heap_regions[slot];
+    reg->base = physical_to_kernel(pages);
+    reg->size = (size_t)(1 << order) * PAGE_SIZE;
+    reg->used = total;
+    reg->pmm_order = order;
+    reg->last_block_size = (uint32_t)total;
+    region_clear_bins_locked(reg);
+    if (slot == heap_region_count) heap_region_count++;
+
+    BlockHeader* hdr = (BlockHeader*)reg->base;
+    hdr->size = (uint32_t)total;
+    hdr->state = BLOCK_STATE_ALLOCATED;
+    hdr->guard = BLOCK_GUARD;
+    hdr->owner_next = NULL;
+    hdr->owner = NULL;
+    hdr->prev_size = 0;
+    hdr->owner_prev_ref = 0;
+
+    void* ptr = (uint8_t*)hdr + HEADER_SIZE;
+    size_t payload_size = total - HEADER_SIZE;
+    spinlock_release(&g_heap_lock);
+    spinlock_irq_restore(flags);
+    zero_payload_words(ptr, payload_size);
+    return ptr;
+}
+
+static __attribute__((noinline)) void* kmalloc_region_alloc(size_t size) {
+    size_t total = 0;
+    if (__builtin_expect(allocation_size(size, &total) < 0, 0)) {
+        LOG_WARN0("kmalloc: rejected overflowing allocation size\n");
+        return NULL;
+    }
+    uint32_t min_bin = heap_bin_for_size(total);
+    uint64_t flags = spinlock_acquire_irqsave(&g_heap_lock);
+
+    // Pass 1: O(1) segregated-bin search across non-vacant regions.
     for (int r = 0; r < heap_region_count; r++) {
         HeapRegion* reg = &heap_regions[r];
+        if (region_is_vacant(reg)) continue;
         if (!region_descriptor_valid(reg)) goto corrupt;
 
+        uint32_t avail_mask = reg->free_bin_mask & (~0U << min_bin);
+        if (avail_mask == 0U) continue;
+
         uintptr_t base = (uintptr_t)reg->base;
-        BlockHeader* hdr = reg->free_head;
-        while (hdr) {
-            uintptr_t addr = (uintptr_t)hdr;
-            if (addr < base || addr >= base + reg->used
-                || ((addr - base) & (ALIGNMENT - 1)) != 0) {
-                goto corrupt;
-            }
-            size_t offset = (size_t)(addr - base);
-            if (!block_valid(reg, offset, hdr)
-                || hdr->state != BLOCK_STATE_FREE) {
-                goto corrupt;
-            }
-            BlockHeader* next_free = free_links(hdr)->next;
-            if (hdr->size >= total) {
-                free_list_remove_locked(reg, hdr);
-                // Split if remainder is large enough
-                if (hdr->size - total >= MIN_BLOCK) {
-                    BlockHeader* rem = (BlockHeader*)(reg->base + offset + total);
-                    rem->size = (uint32_t)(hdr->size - total);
-                    rem->state = BLOCK_STATE_FREE;
-                    rem->guard = BLOCK_GUARD;
-                    rem->owner_next = NULL;
-                    rem->owner = NULL;
-                    rem->prev_size = (uint32_t)total;
-                    rem->owner_prev_ref = 0;
-                    hdr->size = (uint32_t)total;
-
-                    size_t rem_end = offset + total + rem->size;
-                    if (rem_end < reg->used) {
-                        BlockHeader* after = (BlockHeader*)(reg->base + rem_end);
-                        if (!block_valid(reg, rem_end, after)) goto corrupt;
-                        after->prev_size = rem->size;
-                    } else {
-                        reg->last_block_size = rem->size;
-                    }
-                    free_list_insert_locked(reg, rem);
+        BlockHeader* chosen = NULL;
+        if ((avail_mask & (1U << min_bin)) != 0U) {
+            BlockHeader* hdr = reg->free_bins[min_bin];
+            while (hdr) {
+                uintptr_t addr = (uintptr_t)hdr;
+                if (addr < base || addr >= base + reg->used
+                    || ((addr - base) & (ALIGNMENT - 1)) != 0) {
+                    goto corrupt;
                 }
-                hdr->state = BLOCK_STATE_ALLOCATED;
-                hdr->guard = BLOCK_GUARD;
-                hdr->owner_next = NULL;
-                hdr->owner = NULL;
-                hdr->owner_prev_ref = 0;
-
-                void* ptr = (uint8_t*)hdr + HEADER_SIZE;
-                size_t payload_size = hdr->size - HEADER_SIZE;
-                spinlock_release(&g_heap_lock);
-                spinlock_irq_restore(flags);
-                zero_payload_words(ptr, payload_size);
-                return ptr;
+                size_t offset = (size_t)(addr - base);
+                if (!block_valid(reg, offset, hdr)
+                    || hdr->state != BLOCK_STATE_FREE) {
+                    goto corrupt;
+                }
+                if (hdr->size >= total) {
+                    chosen = hdr;
+                    break;
+                }
+                hdr = free_links(hdr)->next;
             }
-            hdr = next_free;
+        }
+        if (!chosen) {
+            uint32_t larger_mask = (min_bin + 1U < HEAP_NUM_BINS)
+                ? (avail_mask & (~0U << (min_bin + 1U))) : 0U;
+            if (larger_mask != 0U) {
+                uint32_t b = (uint32_t)__builtin_ctz(larger_mask);
+                BlockHeader* hdr = reg->free_bins[b];
+                if (hdr) {
+                    uintptr_t addr = (uintptr_t)hdr;
+                    if (addr < base || addr >= base + reg->used
+                        || ((addr - base) & (ALIGNMENT - 1)) != 0) {
+                        goto corrupt;
+                    }
+                    size_t offset = (size_t)(addr - base);
+                    if (!block_valid(reg, offset, hdr)
+                        || hdr->state != BLOCK_STATE_FREE
+                        || hdr->size < total) {
+                        goto corrupt;
+                    }
+                    chosen = hdr;
+                }
+            }
+        }
+
+        if (chosen) {
+            size_t offset = (size_t)((uintptr_t)chosen - base);
+            free_list_remove_locked(reg, chosen);
+            if (chosen->size - total >= MIN_BLOCK) {
+                BlockHeader* rem = (BlockHeader*)(reg->base + offset + total);
+                rem->size = (uint32_t)(chosen->size - total);
+                rem->state = BLOCK_STATE_FREE;
+                rem->guard = BLOCK_GUARD;
+                rem->owner_next = NULL;
+                rem->owner = NULL;
+                rem->prev_size = (uint32_t)total;
+                rem->owner_prev_ref = 0;
+                chosen->size = (uint32_t)total;
+
+                size_t rem_end = offset + total + rem->size;
+                if (rem_end < reg->used) {
+                    BlockHeader* after = (BlockHeader*)(reg->base + rem_end);
+                    if (!block_valid(reg, rem_end, after)) goto corrupt;
+                    after->prev_size = rem->size;
+                } else {
+                    reg->last_block_size = rem->size;
+                }
+                free_list_insert_locked(reg, rem);
+            }
+            chosen->state = BLOCK_STATE_ALLOCATED;
+            chosen->guard = BLOCK_GUARD;
+            chosen->owner_next = NULL;
+            chosen->owner = NULL;
+            chosen->owner_prev_ref = 0;
+
+            void* ptr = (uint8_t*)chosen + HEADER_SIZE;
+            size_t payload_size = chosen->size - HEADER_SIZE;
+            spinlock_release(&g_heap_lock);
+            spinlock_irq_restore(flags);
+            zero_payload_words(ptr, payload_size);
+            return ptr;
         }
     }
 
-    // Pass 2: Bump allocator — find a region with space at the end
+    // Pass 2: Bump allocator — find a region with space at the end.
     for (int r = 0; r < heap_region_count; r++) {
         HeapRegion* reg = &heap_regions[r];
+        if (region_is_vacant(reg)) continue;
         if (total <= reg->size - reg->used) {
             BlockHeader* hdr = (BlockHeader*)(reg->base + reg->used);
             hdr->size = (uint32_t)total;
@@ -398,30 +919,13 @@ void* kmalloc(size_t size) {
         }
     }
 
-    // Pass 3: All regions full — grow from PMM
-    if (heap_grow(total)) {
-        HeapRegion* reg = &heap_regions[heap_region_count - 1];
-        BlockHeader* hdr = (BlockHeader*)(reg->base + reg->used);
-        hdr->size = (uint32_t)total;
-        hdr->state = BLOCK_STATE_ALLOCATED;
-        hdr->guard = BLOCK_GUARD;
-        hdr->owner_next = NULL;
-        hdr->owner = NULL;
-        hdr->prev_size = reg->last_block_size;
-        hdr->owner_prev_ref = 0;
-        reg->used += total;
-        reg->last_block_size = (uint32_t)total;
-
-        void* ptr = (uint8_t*)hdr + HEADER_SIZE;
-        size_t payload_size = total - HEADER_SIZE;
-        spinlock_release(&g_heap_lock);
-        spinlock_irq_restore(flags);
-        zero_payload_words(ptr, payload_size);
-        return ptr;
-    }
-
+    int has_slot = (find_vacant_region_slot_locked() >= 0);
     spinlock_release(&g_heap_lock);
     spinlock_irq_restore(flags);
+
+    if (has_slot) {
+        return kmalloc_grow_slow(total, size);
+    }
     LOG_WARN_U("kmalloc failed, heap exhausted, bytes=", size);
     return NULL;
 
@@ -430,6 +934,26 @@ corrupt:
     spinlock_irq_restore(flags);
     LOG_ERROR0("kmalloc: heap metadata corruption detected\n");
     return NULL;
+}
+
+// ============================================================================
+// kmalloc — allocate zeroed, 16-byte aligned memory
+// ============================================================================
+
+void* kmalloc(size_t size) {
+    if (__builtin_expect(size == 0, 0)) return NULL;
+
+#ifndef NEVA_HOST_TEST
+    if (__builtin_expect(
+            size <= SLAB_MAX_SIZE
+            && __atomic_load_n(&g_slab_enabled, __ATOMIC_ACQUIRE) != 0U,
+            1)) {
+        void* obj = slab_alloc(size);
+        if (__builtin_expect(obj != NULL, 1)) return obj;
+    }
+#endif
+
+    return kmalloc_region_alloc(size);
 }
 
 // ============================================================================
@@ -480,6 +1004,7 @@ static BlockHeader* find_block_locked(void* ptr, HeapRegion** region_out,
 
     for (int r = 0; r < heap_region_count; r++) {
         HeapRegion* reg = &heap_regions[r];
+        if (region_is_vacant(reg)) continue;
         if (!region_descriptor_valid(reg)) return NULL;
 
         uintptr_t base = (uintptr_t)reg->base;
@@ -507,6 +1032,7 @@ static BlockHeader* find_header_locked(BlockHeader* candidate,
 
     for (int r = 0; r < heap_region_count; r++) {
         HeapRegion* reg = &heap_regions[r];
+        if (region_is_vacant(reg)) continue;
         if (!region_descriptor_valid(reg)) return NULL;
 
         uintptr_t base = (uintptr_t)reg->base;
@@ -525,21 +1051,27 @@ static BlockHeader* find_header_locked(BlockHeader* candidate,
     return NULL;
 }
 
+static int owner_header_valid(const BlockHeader* hdr, const NevaThread* owner) {
+    return hdr && hdr->state == BLOCK_STATE_ALLOCATED
+        && hdr->size >= HEADER_SIZE + offsetof(NevaThread, owned_allocs)
+            + sizeof(owner->owned_allocs);
+}
+
 static int owner_allocation_valid_locked(NevaThread* owner) {
     HeapRegion* reg = NULL;
     BlockHeader* previous = NULL;
     BlockHeader* hdr = find_block_locked(owner, &reg, &previous);
     (void)reg;
     (void)previous;
-    return hdr && hdr->state == BLOCK_STATE_ALLOCATED
-        && hdr->size >= HEADER_SIZE + offsetof(NevaThread, owned_allocs)
-            + sizeof(owner->owned_allocs);
+    return owner_header_valid(hdr, owner);
 }
 
 static size_t owned_list_limit_locked(void) {
     size_t limit = 0;
     for (int r = 0; r < heap_region_count; r++) {
-        limit += heap_regions[r].used / MIN_BLOCK + 1;
+        if (!region_is_vacant(&heap_regions[r])) {
+            limit += heap_regions[r].used / MIN_BLOCK + 1;
+        }
     }
     return limit;
 }
@@ -555,7 +1087,7 @@ static BlockHeader* owner_ref_decode_locked(uint32_t ref) {
     uint32_t r1 = ref >> 25;
     if (r1 == 0 || (int)(r1 - 1U) >= heap_region_count) return NULL;
     HeapRegion* reg = &heap_regions[r1 - 1U];
-    if (!region_descriptor_valid(reg)) return NULL;
+    if (region_is_vacant(reg) || !region_descriptor_valid(reg)) return NULL;
     size_t offset = (size_t)(ref & OWNER_REF_OFFSET_MASK) << 4;
     if (offset >= reg->used) return NULL;
     BlockHeader* candidate = (BlockHeader*)(reg->base + offset);
@@ -643,8 +1175,14 @@ static int owner_link_valid_locked(BlockHeader* target) {
     return current == NULL && matches == 1;
 }
 
+typedef struct {
+    uintptr_t paddr;
+    int order;
+} ReclaimedRegion;
+
 static void free_block_locked(HeapRegion* reg, BlockHeader* hdr,
-                              BlockHeader* previous) {
+                              BlockHeader* previous,
+                              ReclaimedRegion* reclaimed_out) {
     size_t offset = (size_t)((uint8_t*)hdr - reg->base);
     hdr->state = BLOCK_STATE_FREE;
     hdr->guard = BLOCK_GUARD;
@@ -673,32 +1211,78 @@ static void free_block_locked(HeapRegion* reg, BlockHeader* hdr,
     if (coalesced_end < reg->used) {
         BlockHeader* after = (BlockHeader*)(reg->base + coalesced_end);
         after->prev_size = coalesced->size;
-    } else {
-        reg->last_block_size = coalesced->size;
+        free_list_insert_locked(reg, coalesced);
+        return;
     }
+
+    // Tail block coalesced up to reg->used: check if entire region is empty.
+    if ((uint8_t*)coalesced == reg->base && coalesced->size == reg->used) {
+        reg->used = 0;
+        reg->last_block_size = 0;
+        region_clear_bins_locked(reg);
+#ifndef NEVA_HOST_TEST
+        int r = (int)(reg - heap_regions);
+        if (r > 1 && reg->pmm_order >= 0 && reclaimed_out && reclaimed_out->paddr == 0) {
+            reclaimed_out->paddr = kernel_to_physical(reg->base);
+            reclaimed_out->order = reg->pmm_order;
+            reg->base = NULL;
+            reg->size = 0;
+            reg->pmm_order = -1;
+            while (heap_region_count > 1
+                   && region_is_vacant(&heap_regions[heap_region_count - 1])) {
+                heap_region_count--;
+            }
+        }
+#else
+        (void)reclaimed_out;
+#endif
+        return;
+    }
+
+    reg->last_block_size = coalesced->size;
     free_list_insert_locked(reg, coalesced);
 }
 
-void kfree(void* ptr) {
-    if (!ptr) return;
-
+static __attribute__((noinline)) void kfree_region_slow(void* ptr) {
+    ReclaimedRegion reclaimed = { 0, -1 };
     uint64_t flags = spinlock_acquire_irqsave(&g_heap_lock);
     HeapRegion* reg = NULL;
     BlockHeader* previous = NULL;
     BlockHeader* hdr = find_block_locked(ptr, &reg, &previous);
     if (!hdr || hdr->state != BLOCK_STATE_ALLOCATED
         || owner_unlink_locked(reg, hdr) < 0) {
-        rejected_frees++;
+        __atomic_fetch_add(&g_heap_rejected.rejected_frees, 1U, __ATOMIC_RELAXED);
         spinlock_release(&g_heap_lock);
         spinlock_irq_restore(flags);
         LOG_WARN0("kfree: rejected invalid pointer or block state\n");
         return;
     }
 
-    free_block_locked(reg, hdr, previous);
+    free_block_locked(reg, hdr, previous, &reclaimed);
 
     spinlock_release(&g_heap_lock);
     spinlock_irq_restore(flags);
+
+#ifndef NEVA_HOST_TEST
+    if (reclaimed.paddr != 0 && reclaimed.order >= 0) {
+        pmm_free_pages(reclaimed.paddr, reclaimed.order);
+    }
+#endif
+}
+
+void kfree(void* ptr) {
+    if (__builtin_expect(!ptr, 0)) return;
+    if (__builtin_expect(((uintptr_t)ptr & (ALIGNMENT - 1U)) != 0U, 0)) {
+        __atomic_fetch_add(&g_heap_rejected.rejected_frees, 1U, __ATOMIC_RELAXED);
+        LOG_WARN0("kfree: rejected unaligned pointer\n");
+        return;
+    }
+
+#ifndef NEVA_HOST_TEST
+    if (__builtin_expect(slab_try_free(ptr) != 0, 1)) return;
+#endif
+
+    kfree_region_slow(ptr);
 }
 
 // ============================================================================
@@ -708,9 +1292,10 @@ void kfree(void* ptr) {
 void kfree_all(void) {
     uint64_t flags = spinlock_acquire_irqsave(&g_heap_lock);
     for (int r = 0; r < heap_region_count; r++) {
+        if (region_is_vacant(&heap_regions[r])) continue;
         heap_regions[r].used = 0;
         heap_regions[r].last_block_size = 0;
-        heap_regions[r].free_head = NULL;
+        region_clear_bins_locked(&heap_regions[r]);
     }
     spinlock_release(&g_heap_lock);
     spinlock_irq_restore(flags);
@@ -720,6 +1305,7 @@ size_t kmalloc_get_used(void) {
     uint64_t flags = spinlock_acquire_irqsave(&g_heap_lock);
     size_t total = 0;
     for (int r = 0; r < heap_region_count; r++) {
+        if (region_is_vacant(&heap_regions[r])) continue;
         size_t offset = 0;
         while (offset < heap_regions[r].used) {
             BlockHeader* hdr = (BlockHeader*)(heap_regions[r].base + offset);
@@ -733,6 +1319,9 @@ size_t kmalloc_get_used(void) {
     }
     spinlock_release(&g_heap_lock);
     spinlock_irq_restore(flags);
+#ifndef NEVA_HOST_TEST
+    total += slab_get_used_bytes();
+#endif
     return total;
 }
 
@@ -740,22 +1329,30 @@ size_t kmalloc_get_size(void) {
     uint64_t flags = spinlock_acquire_irqsave(&g_heap_lock);
     size_t total = 0;
     for (int r = 0; r < heap_region_count; r++) {
-        total += heap_regions[r].size;
+        if (!region_is_vacant(&heap_regions[r])) {
+            total += heap_regions[r].size;
+        }
     }
     spinlock_release(&g_heap_lock);
     spinlock_irq_restore(flags);
+#ifndef NEVA_HOST_TEST
+    total += slab_get_total_bytes();
+#endif
     return total;
 }
 
 int kmalloc_check_invariants(void) {
     uint64_t flags = spinlock_acquire_irqsave(&g_heap_lock);
-    int valid = heap_region_count > 0 && heap_region_count <= MAX_HEAP_REGIONS;
+    int valid = heap_region_count > 0 && heap_region_count <= MAX_HEAP_REGIONS
+        && !region_is_vacant(&heap_regions[0]);
 
     for (int r = 0; valid && r < heap_region_count; r++) {
+        if (region_is_vacant(&heap_regions[r])) continue;
         valid = region_layout_valid(&heap_regions[r]);
         uintptr_t start = (uintptr_t)heap_regions[r].base;
         uintptr_t end = start + heap_regions[r].size;
         for (int other = 0; valid && other < r; other++) {
+            if (region_is_vacant(&heap_regions[other])) continue;
             uintptr_t other_start = (uintptr_t)heap_regions[other].base;
             uintptr_t other_end = other_start + heap_regions[other].size;
             if (start < other_end && other_start < end) valid = 0;
@@ -779,11 +1376,7 @@ int kmalloc_check_invariants(void) {
 }
 
 size_t kmalloc_rejected_free_count(void) {
-    uint64_t flags = spinlock_acquire_irqsave(&g_heap_lock);
-    size_t result = rejected_frees;
-    spinlock_release(&g_heap_lock);
-    spinlock_irq_restore(flags);
-    return result;
+    return __atomic_load_n(&g_heap_rejected.rejected_frees, __ATOMIC_ACQUIRE);
 }
 
 // ============================================================================
@@ -798,27 +1391,38 @@ void kmalloc_track(void* ptr, NevaThread* owner) {
     HeapRegion* reg = NULL;
     BlockHeader* previous = NULL;
     BlockHeader* hdr = find_block_locked(ptr, &reg, &previous);
-    (void)reg;
     (void)previous;
-    if (!hdr || hdr->state != BLOCK_STATE_ALLOCATED
-        || !owner_allocation_valid_locked(owner)) {
+    if (!hdr || hdr->state != BLOCK_STATE_ALLOCATED) {
         spinlock_release(&g_heap_lock);
         spinlock_irq_restore(flags);
         return;
     }
 
-    HeapRegion* owner_reg = NULL;
-    BlockHeader* owner_previous = NULL;
-    BlockHeader* owner_hdr = find_block_locked(owner, &owner_reg, &owner_previous);
-    (void)owner_reg;
-    (void)owner_previous;
-    if (hdr != owner_hdr
-        && (!owner_hdr || owner_hdr->owner != owner
-            || !owner_link_valid_locked(owner_hdr))) {
+    BlockHeader* owner_hdr = hdr;
+    if (ptr != (void*)owner) {
+        HeapRegion* owner_reg = NULL;
+        BlockHeader* owner_previous = NULL;
+        owner_hdr = find_block_locked(owner, &owner_reg, &owner_previous);
+        (void)owner_reg;
+        (void)owner_previous;
+    }
+    if (!owner_header_valid(owner_hdr, owner)) {
         spinlock_release(&g_heap_lock);
         spinlock_irq_restore(flags);
         return;
     }
+    if (hdr != owner_hdr && owner_hdr->owner != owner) {
+        spinlock_release(&g_heap_lock);
+        spinlock_irq_restore(flags);
+        return;
+    }
+#ifdef NEVA_HEAP_PARANOID_AUDIT
+    if (hdr != owner_hdr && !owner_link_valid_locked(owner_hdr)) {
+        spinlock_release(&g_heap_lock);
+        spinlock_irq_restore(flags);
+        return;
+    }
+#endif
 
     // Tracking is idempotent for the same owner and cannot transfer an
     // allocation implicitly between owners.
@@ -858,6 +1462,9 @@ void kmalloc_track(void* ptr, NevaThread* owner) {
 void kfree_thread_owned(NevaThread* owner) {
     if (!owner) return;
 
+    ReclaimedRegion reclaimed[4];
+    uint32_t reclaimed_count = 0U;
+
     uint64_t flags = spinlock_acquire_irqsave(&g_heap_lock);
     if (!owner_allocation_valid_locked(owner)) {
         spinlock_release(&g_heap_lock);
@@ -890,10 +1497,24 @@ void kfree_thread_owned(NevaThread* owner) {
         hdr->owner = NULL;
         hdr->owner_next = NULL;
         hdr->owner_prev_ref = 0;
-        free_block_locked(reg, hdr, previous);
+
+        ReclaimedRegion slot = { 0, -1 };
+        free_block_locked(reg, hdr, previous,
+                          reclaimed_count < 4U ? &slot : NULL);
+        if (slot.paddr != 0 && slot.order >= 0 && reclaimed_count < 4U) {
+            reclaimed[reclaimed_count++] = slot;
+        }
     }
 
     spinlock_release(&g_heap_lock);
     spinlock_irq_restore(flags);
+#ifndef NEVA_HOST_TEST
+    for (uint32_t i = 0; i < reclaimed_count; i++) {
+        pmm_free_pages(reclaimed[i].paddr, reclaimed[i].order);
+    }
+#else
+    (void)reclaimed;
+    (void)reclaimed_count;
+#endif
     if (corrupted) LOG_WARN0("kfree_thread_owned: corrupt ownership list\n");
 }

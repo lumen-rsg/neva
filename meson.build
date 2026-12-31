@@ -80,7 +80,8 @@ else
     qemu = find_program('qemu-system-aarch64', required: false)
 
     kernel_base_c_args = [
-        '-march=armv8-a',
+        '-mcpu=cortex-a72',
+        '-mno-outline-atomics',
         '-ffreestanding',
         '-nostdlib',
         '-mgeneral-regs-only',

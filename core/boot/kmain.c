@@ -118,6 +118,7 @@ static void boot_init_memory(const DeviceInfo* info) {
 #endif
 
     kmalloc_init_dynamic();
+    scheduler_init_reaper();
 }
 
 static void boot_init_platform_services(const DeviceInfo* info) {
