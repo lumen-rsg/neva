@@ -1,10 +1,12 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "debug.h"
 #include "elf.h"
+#include "elf/elf_internal.h"
 #include "mmu.h"
 #include "pmm.h"
 
@@ -204,7 +206,119 @@ static int expect_rejected(const char* name, size_t image_size,
         if (expect_rejected(name, sizeof(g_image), 0) < 0) return 1;        \
     } while (0)
 
-int main(void) {
+static int validate_real_elf_file(const char* path, int expect_two_page_text_only) {
+    FILE* file = fopen(path, "rb");
+    if (!file) {
+        printf("elf_test: unable to open fixture: %s\n", path);
+        return -1;
+    }
+    if (fseek(file, 0, SEEK_END) != 0) {
+        fclose(file);
+        return -1;
+    }
+    long raw_size = ftell(file);
+    if (raw_size <= 0 || fseek(file, 0, SEEK_SET) != 0) {
+        fclose(file);
+        printf("elf_test: invalid fixture size: %s\n", path);
+        return -1;
+    }
+    size_t file_size = (size_t)raw_size;
+    uint8_t* buffer = (uint8_t*)malloc(file_size);
+    if (!buffer) {
+        fclose(file);
+        return -1;
+    }
+    if (fread(buffer, 1, file_size, file) != file_size) {
+        free(buffer);
+        fclose(file);
+        printf("elf_test: short read on fixture: %s\n", path);
+        return -1;
+    }
+    fclose(file);
+
+    ElfNative_Ehdr hdr = { 0 };
+    ElfLoadResult validated = { 0 };
+    if (elf_validate_image(buffer, file_size, file_size, 0, &hdr,
+                           &validated) != 0) {
+        printf("elf_test: elf_validate_image rejected %s\n", path);
+        free(buffer);
+        return -1;
+    }
+
+    int load_count = 0;
+    for (uint16_t i = 0; i < hdr.e_phnum; i++) {
+        ElfNative_Phdr ph;
+        if (elf_read_program_header(buffer, file_size, &hdr, i, &ph) < 0) {
+            free(buffer);
+            return -1;
+        }
+        if (ph.p_type != PT_LOAD) continue;
+        if (ph.p_memsz == 0) {
+            printf("elf_test: empty PT_LOAD in %s (index=%u)\n", path, i);
+            free(buffer);
+            return -1;
+        }
+        if ((ph.p_flags & PF_R) == 0
+            || (ph.p_flags & (PF_W | PF_X)) == (PF_W | PF_X)) {
+            printf("elf_test: W^X violation in %s (flags=0x%x)\n",
+                   path, ph.p_flags);
+            free(buffer);
+            return -1;
+        }
+        if (ph.p_align > 1
+            && ((ph.p_align & (ph.p_align - 1)) != 0
+                || ((ph.p_vaddr - ph.p_offset) & (ph.p_align - 1)) != 0)) {
+            printf("elf_test: misaligned PT_LOAD in %s\n", path);
+            free(buffer);
+            return -1;
+        }
+        if (expect_two_page_text_only) {
+            if (ph.p_flags != (PF_R | PF_X)
+                || ph.p_offset != MMU_PAGE_SIZE
+                || ph.p_vaddr != USER_CODE_BASE) {
+                printf("elf_test: unexpected text-only segment layout in %s\n",
+                       path);
+                free(buffer);
+                return -1;
+            }
+        }
+        load_count++;
+    }
+
+    if (expect_two_page_text_only) {
+        if (load_count != 1
+            || file_size <= MMU_PAGE_SIZE
+            || file_size > 2U * MMU_PAGE_SIZE) {
+            printf("elf_test: fixture %s violated bounded 2-page text-only "
+                   "contract (loads=%d size=%zu)\n",
+                   path, load_count, file_size);
+            free(buffer);
+            return -1;
+        }
+        reset_environment();
+        ElfLoadResult loaded = { 0 };
+        if (elf_load(&g_address_space, buffer, file_size, 0, &loaded) != 0
+            || loaded.entry_point != USER_CODE_BASE
+            || loaded.brk_base != USER_CODE_BASE + MMU_PAGE_SIZE
+            || active_mapping_count() != 1
+            || g_address_space.vm.areas.area_count != 2) {
+            printf("elf_test: elf_load failed for text-only fixture %s\n", path);
+            free(buffer);
+            return -1;
+        }
+        TestMapping* text = find_mapping(USER_CODE_BASE);
+        if (!text || text->flags != PTE_USER_PRIVATE_RX) {
+            printf("elf_test: text-only fixture %s wrong mapping flags\n", path);
+            free(buffer);
+            return -1;
+        }
+    }
+
+    free(buffer);
+    return 0;
+}
+
+int main(int argc, char** argv) {
     reset_environment();
     make_valid_image();
     ElfLoadResult result = { 0 };
@@ -416,6 +530,78 @@ int main(void) {
                         USER_CODE_BASE + 1) < 0) return 1;
     if (expect_rejected("ET_DYN above image limit", sizeof(g_image),
                         USER_IMAGE_LIMIT) < 0) return 1;
+
+    // Single-segment text-only ET_EXEC (zero .data/.bss) loads cleanly with W^X.
+    reset_environment();
+    make_valid_image();
+    {
+        Elf64_Ehdr* hdr = (Elf64_Ehdr*)g_image;
+        hdr->e_phnum = 1;
+        Elf64_Phdr* ph = (Elf64_Phdr*)(g_image + hdr->e_phoff);
+        ph[0].p_filesz = 0x64;
+        ph[0].p_memsz = 0x64;
+        result = (ElfLoadResult){ 0 };
+        if (elf_load(&g_address_space, g_image, 2 * MMU_PAGE_SIZE, 0,
+                     &result) != 0
+            || result.entry_point != USER_CODE_BASE
+            || result.brk_base != USER_CODE_BASE + MMU_PAGE_SIZE
+            || active_mapping_count() != 1
+            || g_address_space.vm.areas.area_count != 2) {
+            puts("elf_test: text-only single-segment ET_EXEC failed");
+            return 1;
+        }
+        TestMapping* text_only = find_mapping(USER_CODE_BASE);
+        if (!text_only || text_only->flags != PTE_USER_PRIVATE_RX) {
+            puts("elf_test: text-only mapping flags failed");
+            return 1;
+        }
+    }
+
+    // EMP-04 regression: misaligned empty PT_LOAD must stay strictly rejected.
+    REJECT_CASE("misaligned empty PT_LOAD",
+                ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[1].p_offset = 0xb0;
+                ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[1].p_vaddr = 0;
+                ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[1].p_filesz = 0;
+                ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[1].p_memsz = 0;
+                ((Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr)))[1].p_align = MMU_PAGE_SIZE);
+
+    // Pure-.bss RW segment (p_filesz == 0, congruent p_offset) stays demand-zero.
+    reset_environment();
+    make_valid_image();
+    {
+        Elf64_Phdr* ph = (Elf64_Phdr*)(g_image + sizeof(Elf64_Ehdr));
+        ph[1].p_offset = 0x1000;
+        ph[1].p_vaddr = USER_CODE_BASE + MMU_PAGE_SIZE;
+        ph[1].p_filesz = 0;
+        ph[1].p_memsz = 0x18;
+        result = (ElfLoadResult){ 0 };
+        if (elf_load(&g_address_space, g_image, sizeof(g_image), 0, &result) != 0
+            || result.brk_base != USER_CODE_BASE + 2 * MMU_PAGE_SIZE
+            || active_mapping_count() != 1
+            || g_address_space.vm.areas.area_count != 3) {
+            puts("elf_test: pure-.bss RW segment failed");
+            return 1;
+        }
+        const VmArea* bss_area = vm_area_find(
+            &g_address_space.vm.areas, USER_CODE_BASE + MMU_PAGE_SIZE);
+        if (!bss_area || bss_area->kind != VM_AREA_IMAGE
+            || bss_area->prot != (VM_PROT_READ | VM_PROT_WRITE)) {
+            puts("elf_test: pure-.bss RW VMA failed");
+            return 1;
+        }
+    }
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--expect-two-page-text-only") == 0) {
+            if (i + 1 >= argc) {
+                puts("elf_test: missing path after --expect-two-page-text-only");
+                return 1;
+            }
+            if (validate_real_elf_file(argv[++i], 1) < 0) return 1;
+        } else {
+            if (validate_real_elf_file(argv[i], 0) < 0) return 1;
+        }
+    }
 
     puts("elf_test: PASS");
     return 0;

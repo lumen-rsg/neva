@@ -1,36 +1,31 @@
 ENTRY(_start)
 
-PHDRS
-{
-    text PT_LOAD FLAGS(5);   /* PF_R | PF_X */
-    data PT_LOAD FLAGS(6);   /* PF_R | PF_W */
-}
-
+/*
+ * Let the linker synthesize PT_LOAD segments from non-empty sections so
+ * text-only images (zero .data/.bss) never emit an empty misaligned RW PT_LOAD.
+ */
 SECTIONS
 {
     .text 0x10000 : {
         *(.text .text.*)
-    } :text
+    }
 
     . = ALIGN(4096);
-    .rodata : {
-        . = ALIGN(8);
+    .rodata : ALIGN(8) {
         *(.rodata .rodata.*)
-    } :text
+    }
 
     . = ALIGN(4096);
-    .data : {
-        . = ALIGN(8);
+    .data : ALIGN(8) {
         *(.data .data.*)
-    } :data
+    }
 
-    .bss (NOLOAD) : {
-        . = ALIGN(16);
+    .bss : ALIGN(16) {
         __bss_start = .;
         *(.bss .bss.*)
         *(COMMON)
         __bss_end = .;
-    } :data
+    }
 
     /DISCARD/ : {
         *(.comment)

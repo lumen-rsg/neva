@@ -387,6 +387,37 @@ handle_test = executable(
 )
 test('handles', handle_test, suite: 'host')
 
+elf_text_only_fixture_object = custom_target(
+    'elf-text-only-fixture-object',
+    input: 'elf_text_only_fixture.c',
+    output: 'elf_text_only_fixture.o',
+    depfile: 'elf_text_only_fixture.o.d',
+    command: [
+        cross_cc,
+    ] + app_c_args + [
+        '-Wextra', '-Wpedantic', '-Werror',
+        '-ffunction-sections', '-fdata-sections',
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+        '-c', '@INPUT@', '-o', '@OUTPUT@',
+    ],
+)
+
+elf_text_only_gc_fixture = custom_target(
+    'elf-text-only-gc-fixture',
+    input: [crt0_object, elf_text_only_fixture_object],
+    depend_files: files('../../apps/user.ld'),
+    output: 'elf_text_only_gc_fixture.elf',
+    command: [cross_ld, '-S', '--gc-sections'] + app_link_args + ['@INPUT@', '-o', '@OUTPUT@'],
+)
+
+elf_text_only_nogc_fixture = custom_target(
+    'elf-text-only-nogc-fixture',
+    input: [crt0_object, elf_text_only_fixture_object],
+    depend_files: files('../../apps/user.ld'),
+    output: 'elf_text_only_nogc_fixture.elf',
+    command: [cross_ld] + app_link_args + ['@INPUT@', '-o', '@OUTPUT@'],
+)
+
 elf_test = executable(
     'elf_test',
     files(
@@ -400,7 +431,16 @@ elf_test = executable(
     link_with: physical_access_native,
     install: false,
 )
-test('elf', elf_test, suite: 'host')
+test(
+    'elf',
+    elf_test,
+    args: [
+        '--expect-two-page-text-only', elf_text_only_gc_fixture,
+        '--expect-two-page-text-only', elf_text_only_nogc_fixture,
+    ],
+    depends: [elf_text_only_gc_fixture, elf_text_only_nogc_fixture],
+    suite: 'host',
+)
 
 pmm_test = executable(
     'pmm_test',
