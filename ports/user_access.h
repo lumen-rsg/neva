@@ -41,3 +41,14 @@ int copy_string_from_rpc(const NevaMessage* msg, char* kernel_dst,
                          size_t dst_size, uintptr_t source);
 int rpc_range_accessible(const NevaMessage* msg, uintptr_t address,
                          size_t size, int write_access);
+
+// Architecture-optional direct EL1 user-memory fast paths for the currently
+// active address space. Implementations must strictly validate EL0 bounds,
+// hardware EL0 permissions, and non-device RAM attributes, and toggle PAN
+// cleanly around exception-fixup-protected accesses.
+int arch_user_copy_from(void* kernel_dst, uintptr_t user_src, size_t size);
+int arch_user_copy_to(uintptr_t user_dst, const void* kernel_src, size_t size);
+int arch_user_copy_string(char* kernel_dst, size_t dst_size, uintptr_t user_src);
+int arch_user_range_accessible(uintptr_t user_addr, size_t size, int write_access);
+int arch_fault_copy_cstr(char* kernel_dst, const uint8_t* kernel_src,
+                         size_t max_len, size_t* out_len);

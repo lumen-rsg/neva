@@ -156,6 +156,9 @@ static int smmu_wait_cr0_ack(const Smmuv3Device* dev, uint32_t expected) {
         if ((smmu_read32(dev, SMMU_REG_CR0ACK) & 0xFU) == (expected & 0xFU)) {
             return 0;
         }
+#ifndef NEVA_HOST_TEST
+        __asm__ volatile("yield");
+#endif
     }
     return -1;
 }
@@ -167,8 +170,17 @@ static int smmu_program_gbpa(const Smmuv3Device* dev, int abort_unmatched) {
         if ((smmu_read32(dev, SMMU_REG_GBPA) & SMMU_GBPA_UPDATE) == 0U) {
             return 0;
         }
+#ifndef NEVA_HOST_TEST
+        __asm__ volatile("yield");
+#endif
     }
     return -1;
+}
+
+static void smmu_publish_stes(void) {
+#ifndef NEVA_HOST_TEST
+    arch_memory_barrier_store();
+#endif
 }
 
 static void smmu_write_ste_locked(Smmuv3Device* dev, uint32_t sid,
@@ -179,9 +191,6 @@ static void smmu_write_ste_locked(Smmuv3Device* dev, uint32_t sid,
         ste[i] = 0ULL;
     }
     ste[0] = SMMU_STE0_VALID | (cfg_bits << SMMU_STE0_CFG_SHIFT);
-#ifndef NEVA_HOST_TEST
-    arch_memory_barrier_store();
-#endif
 }
 
 static uint64_t smmu_default_ste_cfg(IommuMode mode) {
@@ -231,6 +240,7 @@ static NevaStatus smmu_set_default_mode(IIommu* self, IommuMode mode) {
                 smmu_write_ste_locked(dev, sid, ste_cfg);
             }
         }
+        smmu_publish_stes();
     }
     spinlock_release(&dev->lock);
     spinlock_irq_restore(flags);
@@ -322,6 +332,7 @@ static NevaStatus smmu_attach_device(IIommu* self, uint32_t domain_id,
         uint64_t cfg = dev->status.stage1_supported
             ? SMMU_STE0_CFG_S1_TRANS : SMMU_STE0_CFG_BYPASS;
         smmu_write_ste_locked(dev, stream_id, cfg);
+        smmu_publish_stes();
     }
     spinlock_release(&dev->lock);
     spinlock_irq_restore(flags);
@@ -350,6 +361,7 @@ static NevaStatus smmu_detach_device(IIommu* self, uint32_t domain_id,
         if (dom->attached_streams > 0U) dom->attached_streams--;
         smmu_write_ste_locked(dev, stream_id,
                               smmu_default_ste_cfg(dev->status.mode));
+        smmu_publish_stes();
     }
     spinlock_release(&dev->lock);
     spinlock_irq_restore(flags);
@@ -532,6 +544,7 @@ static int smmu_probe_with_ops(Smmuv3Device* dev, uintptr_t mmio_base,
         for (uint32_t sid = 0; sid < dev->stream_count; sid++) {
             smmu_write_ste_locked(dev, sid, SMMU_STE0_CFG_BYPASS);
         }
+        smmu_publish_stes();
         smmu_write64(dev, SMMU_REG_STRTAB_BASE,
                      ((uint64_t)strtab_phys & ~0x3FULL) | SMMU_STRTAB_BASE_RA);
         smmu_write32(dev, SMMU_REG_STRTAB_BASE_CFG,

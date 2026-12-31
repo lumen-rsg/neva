@@ -18,11 +18,60 @@ typedef struct {
     IDriver driver;
     uint64_t frequency;
     uint64_t quantum_ticks;
+    uint64_t max_delta_ns;
+    uint64_t ns_to_ticks_mult;
+    uint32_t ns_to_ticks_shift;
 } TimerDriver;
 
 static TimerDriver timer_drv;
 static int g_timer_armed;
 static uint32_t g_armed_compare;
+
+static void mips32_timer_compute_ns_to_ticks(TimerDriver* td) {
+    uint64_t freq = td->frequency;
+    uint64_t q = ((uint64_t)INT32_MAX) / freq;
+    uint64_t r = ((uint64_t)INT32_MAX) % freq;
+    td->max_delta_ns = q * 1000000000ULL + (r * 1000000000ULL) / freq;
+
+    uint64_t mq = freq / 1000000000ULL;
+    uint64_t mr = freq % 1000000000ULL;
+    uint32_t shift = 0U;
+    while (shift < 63U && mq < (1ULL << 62)) {
+        mq <<= 1;
+        mr <<= 1;
+        if (mr >= 1000000000ULL) {
+            mr -= 1000000000ULL;
+            mq |= 1ULL;
+        }
+        shift++;
+    }
+    if (mr != 0ULL) mq++;
+    td->ns_to_ticks_mult = mq;
+    td->ns_to_ticks_shift = shift;
+}
+
+static inline uint64_t mips32_mul_ceil_shr(uint64_t a, uint64_t b,
+                                           uint32_t shift) {
+    uint64_t a_lo = (uint32_t)a;
+    uint64_t a_hi = a >> 32;
+    uint64_t b_lo = (uint32_t)b;
+    uint64_t b_hi = b >> 32;
+
+    uint64_t p0 = a_lo * b_lo;
+    uint64_t p1 = a_lo * b_hi;
+    uint64_t p2 = a_hi * b_lo;
+    uint64_t p3 = a_hi * b_hi;
+
+    uint64_t mid = (p0 >> 32) + (uint32_t)p1 + (uint32_t)p2;
+    uint64_t lo = (p0 & 0xFFFFFFFFULL) | (mid << 32);
+    uint64_t hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+    if (shift == 0U) return lo;
+    uint64_t mask = (1ULL << shift) - 1ULL;
+    if (lo > UINT64_MAX - mask) hi++;
+    lo += mask;
+    if (hi >= (1ULL << shift)) return UINT64_MAX;
+    return (hi << (64U - shift)) | (lo >> shift);
+}
 
 static inline uint32_t read_cp0_count(void) {
     uint32_t v;
@@ -94,6 +143,7 @@ static int timer_start(IDriver* self) {
         LOG_ERROR_U("timer: invalid quantum ", td->quantum_ticks);
         return -1;
     }
+    mips32_timer_compute_ns_to_ticks(td);
 
     self->intid = TIMER_PPI_ID;
     if (irq_register(TIMER_PPI_ID, timer_irq_handler_cb, self) < 0) return -1;
@@ -143,19 +193,20 @@ void timer_disarm(void) {
 }
 
 void timer_arm_after_ns(uint64_t delta_ns) {
-    uint64_t freq = timer_drv.frequency;
-    if (freq == 0) {
+    if (timer_drv.frequency == 0) {
         timer_rearm();
         return;
     }
     if (delta_ns == 0) delta_ns = 1ULL;
-    uint64_t secs = delta_ns / 1000000000ULL;
-    uint64_t rem = delta_ns % 1000000000ULL;
-    uint64_t ticks = (secs > (uint64_t)INT32_MAX / freq)
-        ? (uint64_t)INT32_MAX
-        : secs * freq + (rem * freq + 999999999ULL) / 1000000000ULL;
-    if (ticks == 0) ticks = 1ULL;
-    if (ticks > (uint64_t)INT32_MAX) ticks = (uint64_t)INT32_MAX;
+    uint64_t ticks;
+    if (delta_ns >= timer_drv.max_delta_ns) {
+        ticks = (uint64_t)INT32_MAX;
+    } else {
+        ticks = mips32_mul_ceil_shr(delta_ns, timer_drv.ns_to_ticks_mult,
+                                    timer_drv.ns_to_ticks_shift);
+        if (ticks == 0) ticks = 1ULL;
+        if (ticks > (uint64_t)INT32_MAX) ticks = (uint64_t)INT32_MAX;
+    }
     timer_arm(ticks);
 }
 

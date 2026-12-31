@@ -57,9 +57,7 @@ void trap_sys_fork(TrapFrame* frame) {
 
     // Copy TrapFrame to child's kernel stack, child returns 0
     TrapFrame* child_frame = (TrapFrame*)(child_kstack + 16384 - sizeof(TrapFrame));
-    uint8_t* dst = (uint8_t*)child_frame;
-    const uint8_t* src = (const uint8_t*)frame;
-    for (size_t i = 0; i < sizeof(TrapFrame); i++) dst[i] = src[i];
+    *child_frame = *frame;
     child_frame->x[0] = 0;  // Child returns 0 from fork()
     child_frame->x[1] = 0;
 

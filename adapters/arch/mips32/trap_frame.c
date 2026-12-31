@@ -148,8 +148,10 @@ void arch_trap_frame_unwind_info(const TrapFrame* frame, uintptr_t* pc,
 }
 
 static void zero_trap_frame(TrapFrame* frame) {
-    uint8_t* fp = (uint8_t*)frame;
-    for (size_t i = 0; i < sizeof(TrapFrame); i++) fp[i] = 0;
+    uint32_t* words = (uint32_t*)frame;
+    for (size_t i = 0; i < sizeof(TrapFrame) / sizeof(uint32_t); i++) {
+        words[i] = 0U;
+    }
 }
 
 void arch_trap_frame_init_user(TrapFrame* frame, uintptr_t entry,
@@ -287,13 +289,8 @@ uint32_t mips32_handle_exception(TrapFrame* frame) {
             goto out;
         }
         frame->cp0_epc += MIPS32_INSN_SIZE_BYTES;
-        for (size_t i = 0; i < 13; i++) frame->x[i] = 0;
-        frame->x[8] = frame->regs[2];
         frame->syscall_ret_buf = frame->regs[4];
         frame->syscall_ret_cnt = (frame->regs[5] <= 13U) ? frame->regs[5] : 13U;
-        if (arch_trap_frame_is_user(frame)) {
-            mips32_dcache_wbinv_all();
-        }
         if (frame->syscall_ret_buf != 0 && arch_trap_frame_is_user(frame)) {
             NevaThread* current = scheduler_current_thread();
             if (!current || !current->address_space
@@ -305,7 +302,11 @@ uint32_t mips32_handle_exception(TrapFrame* frame) {
                 frame->syscall_ret_cnt = 1U;
                 goto out;
             }
+            for (size_t i = 9; i < 13; i++) frame->x[i] = 0;
+        } else {
+            for (size_t i = 0; i < 13; i++) frame->x[i] = 0;
         }
+        frame->x[8] = frame->regs[2];
     }
 
     next_sp = handle_sync_trap(frame);
@@ -329,7 +330,6 @@ void mips32_complete_trap_return(TrapFrame* frame) {
         mips32_evict_if_nx_exec_pc(current_return->address_space,
                                    (uintptr_t)frame->cp0_epc);
     }
-    int flush_dcache = (frame->syscall_ret_cnt != 0U);
     if (frame->syscall_ret_cnt != 0U) {
         uint32_t cnt = frame->syscall_ret_cnt;
         frame->syscall_ret_cnt = 0U;
@@ -347,8 +347,5 @@ void mips32_complete_trap_return(TrapFrame* frame) {
                                    frame->x, cnt * sizeof(uint64_t));
             }
         }
-    }
-    if (flush_dcache) {
-        mips32_dcache_wbinv_all();
     }
 }

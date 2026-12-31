@@ -32,6 +32,26 @@
 #define SCTLR_EL1_SPAN         (1ULL << 23)
 #define SCTLR_EL1_WXN_BIT      (1ULL << 19)
 
+// Read by adapters/arch/arm64/fault_access.c to toggle PSTATE.PAN only on
+// ARMv8.1+ cores where hardware PAN was actually enabled.
+int g_arm64_pan_enabled = 0;
+
+static uintptr_t g_dcache_line_bytes = 0;
+static uintptr_t g_icache_line_bytes = 0;
+static int g_ctr_need_dcache = 1;
+static int g_ctr_need_icache = 1;
+static int g_ctr_cached = 0;
+
+static void cache_ctr_info(void) {
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    g_dcache_line_bytes = 4ULL << ((ctr >> 16) & 0xFULL);
+    g_icache_line_bytes = 4ULL << (ctr & 0xFULL);
+    g_ctr_need_dcache = (ctr & (1ULL << 28)) == 0; // CTR_EL0.IDC
+    g_ctr_need_icache = (ctr & (1ULL << 29)) == 0; // CTR_EL0.DIC
+    __atomic_store_n(&g_ctr_cached, 1, __ATOMIC_RELEASE);
+}
+
 static int enable_pan_if_supported(void) {
     uint64_t mmfr1;
     __asm__ volatile("mrs %0, id_aa64mmfr1_el1" : "=r"(mmfr1));
@@ -51,6 +71,7 @@ static int enable_pan_if_supported(void) {
         ".inst 0xd500419f\n" // msr pan, #1
         "isb\n"
         : : "r"(sctlr) : "memory");
+    __atomic_store_n(&g_arm64_pan_enabled, 1, __ATOMIC_RELEASE);
     return 1;
 }
 
@@ -59,21 +80,20 @@ void arch_mmu_publish_pte(void) {
 }
 
 void arch_mmu_sync_instruction_page(uintptr_t kernel_page_va, size_t page_size) {
-    uint64_t ctr = 0;
-    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    int need_dcache = (ctr & (1ULL << 28)) == 0; // CTR_EL0.IDC
-    int need_icache = (ctr & (1ULL << 29)) == 0; // CTR_EL0.DIC
+    if (__builtin_expect(!__atomic_load_n(&g_ctr_cached, __ATOMIC_ACQUIRE), 0)) {
+        cache_ctr_info();
+    }
     uintptr_t end = kernel_page_va + page_size;
-    if (need_dcache) {
-        uintptr_t data_line_bytes = 4ULL << ((ctr >> 16) & 0xFULL);
+    if (g_ctr_need_dcache) {
+        uintptr_t data_line_bytes = g_dcache_line_bytes;
         uintptr_t line = kernel_page_va & ~(data_line_bytes - 1U);
         for (; line < end; line += data_line_bytes) {
             __asm__ volatile("dc cvau, %0" : : "r"(line) : "memory");
         }
         __asm__ volatile("dsb ish" ::: "memory");
     }
-    if (need_icache) {
-        uintptr_t instruction_line_bytes = 4ULL << (ctr & 0xFULL);
+    if (g_ctr_need_icache) {
+        uintptr_t instruction_line_bytes = g_icache_line_bytes;
         uintptr_t line = kernel_page_va & ~(instruction_line_bytes - 1U);
         for (; line < end; line += instruction_line_bytes) {
             __asm__ volatile("ic ivau, %0" : : "r"(line) : "memory");
@@ -83,10 +103,11 @@ void arch_mmu_sync_instruction_page(uintptr_t kernel_page_va, size_t page_size) 
     __asm__ volatile("isb" ::: "memory");
 }
 
-static uintptr_t dma_dcache_line_bytes(void) {
-    uint64_t ctr = 0;
-    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    return 4ULL << ((ctr >> 16) & 0xFULL);
+static inline uintptr_t dma_dcache_line_bytes(void) {
+    if (__builtin_expect(!__atomic_load_n(&g_ctr_cached, __ATOMIC_ACQUIRE), 0)) {
+        cache_ctr_info();
+    }
+    return g_dcache_line_bytes;
 }
 
 void arch_dma_clean_range(uintptr_t kernel_va, size_t byte_length) {
@@ -97,7 +118,7 @@ void arch_dma_clean_range(uintptr_t kernel_va, size_t byte_length) {
     for (; line < end; line += line_bytes) {
         __asm__ volatile("dc cvac, %0" : : "r"(line) : "memory");
     }
-    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("dsb oshst" ::: "memory");
 }
 
 void arch_dma_invalidate_range(uintptr_t kernel_va, size_t byte_length) {
@@ -108,7 +129,7 @@ void arch_dma_invalidate_range(uintptr_t kernel_va, size_t byte_length) {
     for (; line < end; line += line_bytes) {
         __asm__ volatile("dc civac, %0" : : "r"(line) : "memory");
     }
-    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("dsb osh" ::: "memory");
 }
 
 int arch_mmu_enable(uint16_t lower_asid, uintptr_t lower_root_physical,
@@ -151,6 +172,7 @@ int arch_mmu_enable(uint16_t lower_asid, uintptr_t lower_root_physical,
                                     | (1ULL << 19) | (1ULL << 26)))
         : "memory"
     );
+    cache_ctr_info();
     return enable_pan_if_supported();
 }
 

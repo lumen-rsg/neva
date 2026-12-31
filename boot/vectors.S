@@ -17,16 +17,16 @@ vector_table:
     ventry unhandled_trap  // SError
 
     // 2. Current EL with SPx (Kernel thread using Kernel stack)
-    ventry sync_trap_handler // Synchronous (SVC calls from kernel mode)
-    ventry irq_handler       // IRQ (Timer preemption)
-    ventry unhandled_trap    // FIQ
-    ventry unhandled_trap    // SError
+    ventry el1_sync_trap_handler // Synchronous (kernel data abort / SVC)
+    ventry el1_irq_handler       // IRQ (during kernel execution or unmasked syscall)
+    ventry unhandled_trap        // FIQ
+    ventry unhandled_trap        // SError
 
     // 3. Lower EL using AArch64 (Userspace 64-bit to Kernel)
-    ventry sync_trap_handler // Synchronous (SVC calls from user mode)
-    ventry irq_handler       // IRQ (Timer preemption)
-    ventry unhandled_trap    // FIQ
-    ventry unhandled_trap    // SError
+    ventry sync_trap_handler     // Synchronous (EL0 SVC / EL0 faults)
+    ventry irq_handler           // IRQ (Timer/device preemption of EL0)
+    ventry unhandled_trap        // FIQ
+    ventry unhandled_trap        // SError
 
     // 4. Lower EL using AArch32 (Unused in Neva)
     ventry unhandled_trap
@@ -42,6 +42,7 @@ load_vectors:
 
 .global sync_trap_handler
 .extern handle_sync_trap
+.extern handle_el0_sync_trap
 .extern handle_unhandled_trap
 .extern signal_prepare_user_return
 .extern scheduler_complete_handoff
@@ -103,7 +104,14 @@ load_vectors:
     mov x0, sp
     bl signal_prepare_user_return
     mov sp, x0
+    // Fast inline handoff check: CpuLocal.retired_thread is at offset 16
+    // (compile-time verified by static_assert in core/cpulocal.c).
+    mrs x1, tpidr_el1
+    cbz x1, 1f
+    ldr x2, [x1, #16]
+    cbz x2, 1f
     bl scheduler_complete_handoff
+1:
 .endm
 
 unhandled_trap:
@@ -113,20 +121,26 @@ unhandled_trap:
 1:  wfe
     b 1b
 
-sync_trap_handler:
+// EL1 synchronous trap (kernel data-abort fixup recovery or kernel SVC).
+el1_sync_trap_handler:
     save_context
-
-    // Pass the TrapFrame pointer (sp) to C
+    mov x19, sp
     mov x0, sp
     bl handle_sync_trap
-
-    // Ensure IRQs are masked before switching kernel stacks, preparing
-    // user return/handoff, restoring EL0 registers, and executing eret.
-    msr daifset, #2
-
-    // The C function returns the new Stack Pointer! Context Switch!
+    cmp x0, x19
+    b.eq .L_fast_el1_return
     mov sp, x0
+    prepare_user_return
+    restore_context
+    eret
 
+// EL0 synchronous trap (syscalls and user faults).
+// handle_el0_sync_trap always returns with IRQs masked.
+sync_trap_handler:
+    save_context
+    mov x0, sp
+    bl handle_el0_sync_trap
+    mov sp, x0
     prepare_user_return
     restore_context
     eret
@@ -149,21 +163,32 @@ scheduler_enter_idle_stack:
     b scheduler_idle
 
 // ============================================================================
-// IRQ Handler — Timer-driven preemptive context switching
+// IRQ Handlers — Timer/device interrupts and preemptive context switching
 // ============================================================================
 .global irq_handler
 .extern handle_irq
 
-irq_handler:
+// EL1 IRQ (idle loop or Wave-3 IRQ-unmasked syscall): when no context switch
+// occurred (x0 == saved sp), skip user signal/handoff checks completely.
+el1_irq_handler:
     save_context
-
-    // Pass the TrapFrame pointer (sp) to C
+    mov x19, sp
     mov x0, sp
     bl handle_irq
-
-    // The C function returns the new Stack Pointer (may be different!)
+    cmp x0, x19
+    b.eq .L_fast_el1_return
     mov sp, x0
+    prepare_user_return
+.L_fast_el1_return:
+    restore_context
+    eret
 
+// EL0 IRQ: always runs prepare_user_return before returning to EL0.
+irq_handler:
+    save_context
+    mov x0, sp
+    bl handle_irq
+    mov sp, x0
     prepare_user_return
     restore_context
     eret

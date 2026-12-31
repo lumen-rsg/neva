@@ -10,18 +10,22 @@
 #define MAX_CPUS 8
 
 typedef struct CpuLocal {
+    // Hot per-trap/IRQ fields packed into cache line 0 (bytes 0..55 on 64-bit).
+    // cpu_id MUST stay at offset 0 (boot.S/cpu.c) and retired_thread at offset
+    // 16 on 64-bit (vectors.S fast handoff check).
     _Alignas(64) uint32_t cpu_id;
-    volatile uint32_t online;      // Set to 1 after CPU finishes init
-    NevaThread* current_thread;    // Thread currently running on this CPU
-    uint64_t    idle_sp;           // Saved SP for idle loop (no thread running)
-    int         preempt_requested; // Per-CPU preempt flag
+    int         preempt_requested;      // Per-CPU preempt flag
+    NevaThread* current_thread;         // Thread currently running on this CPU
+    NevaThread* retired_thread;         // Stack handoff pending after stop/switch
+    uint32_t    syscall_depth;          // Nonzero while executing an IRQ-unmasked EL0 syscall
     volatile uintptr_t user_access_fixup; // Armed EL1 data-abort recovery PC
-    volatile uint64_t timer_irq_count; // This CPU's scheduling-timer interrupts
+    uint64_t    idle_sp;                // Saved SP for idle loop (no thread running)
+    volatile uint64_t timer_irq_count;  // This CPU's scheduling-timer interrupts
+    // Cold boot/topology fields.
+    volatile uint32_t online;           // Set to 1 after CPU finishes init
     volatile uint32_t timer_initialized; // Local timer programmed successfully
-    volatile uint32_t timer_verified; // At least one local timer IRQ was handled
-    uint64_t    mpidr;             // Architectural affinity of this CPU
-    NevaThread* retired_thread;    // Stack handoff pending after stop/switch
-    uint32_t    syscall_depth;     // Nonzero while executing an IRQ-unmasked EL0 syscall
+    volatile uint32_t timer_verified;   // At least one local timer IRQ was handled
+    uint64_t    mpidr;                  // Architectural affinity of this CPU
 } CpuLocal;
 
 _Static_assert((sizeof(CpuLocal) % 64U) == 0U, "CpuLocal must be cache-line sized");

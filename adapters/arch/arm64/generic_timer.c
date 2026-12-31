@@ -27,9 +27,42 @@ typedef struct {
     IDriver driver;
     uint64_t frequency;
     uint64_t quantum_ticks;
+    uint64_t max_delta_ns;
+    uint64_t ns_to_ticks_mult;
+    uint32_t ns_to_ticks_shift;
 } TimerDriver;
 
+typedef struct {
+    _Alignas(64) uint8_t enabled;
+} CpuTimerState;
+
 static TimerDriver timer_drv;
+static CpuTimerState g_timer_enabled[MAX_CPUS];
+
+static void timer_compute_ns_to_ticks(TimerDriver* td) {
+    uint64_t freq = td->frequency;
+    // Max delta_ns that fits below INT32_MAX ticks: floor(INT32_MAX * 1e9 / freq).
+    uint64_t q = ((uint64_t)INT32_MAX) / freq;
+    uint64_t r = ((uint64_t)INT32_MAX) % freq;
+    td->max_delta_ns = q * 1000000000ULL + (r * 1000000000ULL) / freq;
+
+    // Precompute ceil(freq * 2^shift / 1e9) so ticks = ceil((delta_ns * mult) >> shift).
+    uint64_t mq = freq / 1000000000ULL;
+    uint64_t mr = freq % 1000000000ULL;
+    uint32_t shift = 0U;
+    while (shift < 63U && mq < (1ULL << 62)) {
+        mq <<= 1;
+        mr <<= 1;
+        if (mr >= 1000000000ULL) {
+            mr -= 1000000000ULL;
+            mq |= 1ULL;
+        }
+        shift++;
+    }
+    if (mr != 0ULL) mq++;
+    td->ns_to_ticks_mult = mq;
+    td->ns_to_ticks_shift = shift;
+}
 
 static uint64_t timer_counter_read(void) {
     uint64_t counter;
@@ -44,8 +77,15 @@ static void timer_enable_el0_counter_access(void) {
     __asm__ volatile("msr cntkctl_el1, %0\nisb" : : "r"(cntkctl) : "memory");
 }
 
-static void timer_arm(uint64_t ticks) {
+static inline void timer_program_ticks(uint64_t ticks) {
+    CpuLocal* cpu = cpulocal_get();
+    uint32_t id = (cpu && cpu->cpu_id < MAX_CPUS) ? cpu->cpu_id : 0U;
     __asm__ volatile("msr CNTP_TVAL_EL0, %0" : : "r"(ticks));
+    if (__builtin_expect(!g_timer_enabled[id].enabled, 0)) {
+        g_timer_enabled[id].enabled = 1U;
+        __asm__ volatile("msr CNTP_CTL_EL0, %0"
+                         : : "r"((uint64_t)TIMER_CTRL_ENABLE));
+    }
     __asm__ volatile("isb" ::: "memory");
 }
 
@@ -89,24 +129,22 @@ static int timer_start(IDriver* self) {
         LOG_ERROR_U("timer: invalid quantum ", td->quantum_ticks);
         return -1;
     }
+    timer_compute_ns_to_ticks(td);
 
     // Disable the timer before configuration
     __asm__ volatile("msr CNTP_CTL_EL0, %0" : : "r"((uint64_t)0));
     __asm__ volatile("isb" ::: "memory");
 
-    timer_arm(td->quantum_ticks);
-
-    // Enable the timer with interrupt unmasked
-    uint64_t ctrl = TIMER_CTRL_ENABLE;
-    __asm__ volatile("msr CNTP_CTL_EL0, %0" : : "r"(ctrl));
-    __asm__ volatile("isb" ::: "memory");
+    CpuLocal* cpu = cpulocal_get();
+    uint32_t cpu_id = (cpu && cpu->cpu_id < MAX_CPUS) ? cpu->cpu_id : 0U;
+    g_timer_enabled[cpu_id].enabled = 0U;
+    timer_program_ticks(td->quantum_ticks);
     timer_enable_el0_counter_access();
 
     // Register IRQ handler
     self->intid = TIMER_PPI_ID;
     if (irq_register(TIMER_PPI_ID, timer_irq_handler_cb, self) < 0) return -1;
 
-    CpuLocal* cpu = cpulocal_get();
     if (cpu) cpu->timer_initialized = 1;
 
     return 0;
@@ -146,48 +184,54 @@ int timer_init_cpu(void) {
     __asm__ volatile("msr CNTP_CTL_EL0, %0" : : "r"((uint64_t)0));
     __asm__ volatile("isb" ::: "memory");
 
-    timer_arm(timer_drv.quantum_ticks);
-
-    // Enable timer with interrupt unmasked
-    __asm__ volatile("msr CNTP_CTL_EL0, %0" : : "r"((uint64_t)TIMER_CTRL_ENABLE));
-    __asm__ volatile("isb" ::: "memory");
+    CpuLocal* cpu = cpulocal_get();
+    uint32_t cpu_id = (cpu && cpu->cpu_id < MAX_CPUS) ? cpu->cpu_id : 0U;
+    g_timer_enabled[cpu_id].enabled = 0U;
+    timer_program_ticks(timer_drv.quantum_ticks);
     timer_enable_el0_counter_access();
 
     // The IRQ dispatch table is system-wide; the GIC enables this PPI separately
     // on each CPU and dispatches through the primary registration.
-    CpuLocal* cpu = cpulocal_get();
     if (cpu) cpu->timer_initialized = 1;
     return 0;
 }
 
 void timer_rearm(void) {
-    timer_arm(timer_drv.quantum_ticks);
-    __asm__ volatile("msr CNTP_CTL_EL0, %0" : : "r"((uint64_t)TIMER_CTRL_ENABLE));
-    __asm__ volatile("isb" ::: "memory");
+    timer_program_ticks(timer_drv.quantum_ticks);
 }
 
 void timer_disarm(void) {
+    CpuLocal* cpu = cpulocal_get();
+    uint32_t cpu_id = (cpu && cpu->cpu_id < MAX_CPUS) ? cpu->cpu_id : 0U;
+    g_timer_enabled[cpu_id].enabled = 0U;
     __asm__ volatile("msr CNTP_CTL_EL0, %0" : : "r"((uint64_t)0));
     __asm__ volatile("isb" ::: "memory");
 }
 
 void timer_arm_after_ns(uint64_t delta_ns) {
-    uint64_t freq = timer_drv.frequency;
-    if (freq == 0) {
+    if (timer_drv.frequency == 0) {
         timer_rearm();
         return;
     }
     if (delta_ns == 0) delta_ns = 1ULL;
-    uint64_t secs = delta_ns / 1000000000ULL;
-    uint64_t rem = delta_ns % 1000000000ULL;
-    uint64_t ticks = (secs > (uint64_t)INT32_MAX / freq)
-        ? (uint64_t)INT32_MAX
-        : secs * freq + (rem * freq + 999999999ULL) / 1000000000ULL;
-    if (ticks == 0) ticks = 1ULL;
-    if (ticks > (uint64_t)INT32_MAX) ticks = (uint64_t)INT32_MAX;
-    timer_arm(ticks);
-    __asm__ volatile("msr CNTP_CTL_EL0, %0" : : "r"((uint64_t)TIMER_CTRL_ENABLE));
-    __asm__ volatile("isb" ::: "memory");
+    uint64_t ticks;
+    if (delta_ns >= timer_drv.max_delta_ns) {
+        ticks = (uint64_t)INT32_MAX;
+    } else {
+        uint32_t shift = timer_drv.ns_to_ticks_shift;
+        __extension__ unsigned __int128 prod =
+            (__extension__ (unsigned __int128)delta_ns)
+            * (__extension__ (unsigned __int128)timer_drv.ns_to_ticks_mult);
+        if (shift > 0U) {
+            prod += ((__extension__ (unsigned __int128)1) << shift) - 1U;
+            ticks = (uint64_t)(prod >> shift);
+        } else {
+            ticks = (uint64_t)prod;
+        }
+        if (ticks == 0) ticks = 1ULL;
+        if (ticks > (uint64_t)INT32_MAX) ticks = (uint64_t)INT32_MAX;
+    }
+    timer_program_ticks(ticks);
 }
 
 uint64_t timer_get_frequency(void) {

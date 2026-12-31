@@ -13,11 +13,15 @@ int irq_controller_init_cpu(void) {
 }
 
 uint32_t irq_controller_acknowledge(void) {
-    return gic_acknowledge();
+    uint64_t intid;
+    __asm__ volatile("mrs %0, ICC_IAR1_EL1" : "=r"(intid));
+    return (uint32_t)intid;
 }
 
 void irq_controller_eoi(uint32_t intid) {
-    gic_end_of_interrupt(intid);
+    if (intid >= 1020U) return;
+    __asm__ volatile("msr ICC_EOIR1_EL1, %0\nisb"
+                     : : "r"((uint64_t)intid) : "memory");
 }
 
 void irq_controller_enable_line(uint32_t intid, uint8_t priority,

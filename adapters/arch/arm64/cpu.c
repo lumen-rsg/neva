@@ -1,4 +1,5 @@
 #include "arch_cpu.h"
+#include "cpulocal.h"
 #include "neva_abi.h"
 
 void arch_cpu_send_event(void) {
@@ -28,13 +29,16 @@ uintptr_t arch_read_stack_pointer(void) {
 }
 
 uint64_t arch_cpu_read_id(void) {
-    uint64_t mpidr;
-    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
-    return mpidr;
+    uintptr_t local = 0;
+    __asm__ volatile("mrs %0, tpidr_el1" : "=r"(local));
+    if (local == 0U) return 0ULL;
+    return (uint64_t)((const CpuLocal*)local)->cpu_id;
 }
 
 uint64_t arch_cpu_affinity_id(void) {
-    return arch_cpu_read_id() & 0x000000FF00FFFFFFULL;
+    uint64_t mpidr;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    return mpidr & 0x000000FF00FFFFFFULL;
 }
 
 void* arch_cpu_get_local(void) {

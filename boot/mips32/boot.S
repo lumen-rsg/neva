@@ -23,9 +23,8 @@ _start:
     beq $t0, $t1, 2f
     nop
     sw $zero, 0($t0)
-    addiu $t0, $t0, 4
     b 1b
-    nop
+    addiu $t0, $t0, 4
 2:
     la $sp, __stack_top
     move $fp, $zero

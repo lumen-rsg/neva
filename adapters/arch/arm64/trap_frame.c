@@ -116,8 +116,10 @@ void arch_trap_frame_unwind_info(const TrapFrame* frame, uintptr_t* pc,
 }
 
 static void zero_trap_frame(TrapFrame* frame) {
-    uint8_t* fp = (uint8_t*)frame;
-    for (size_t i = 0; i < sizeof(TrapFrame); i++) fp[i] = 0;
+    uint64_t* words = (uint64_t*)frame;
+    for (size_t i = 0; i < sizeof(TrapFrame) / sizeof(uint64_t); i++) {
+        words[i] = 0ULL;
+    }
 }
 
 void arch_trap_frame_init_user(TrapFrame* frame, uintptr_t entry,

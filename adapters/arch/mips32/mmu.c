@@ -28,12 +28,27 @@
 static AddressSpace kernel_as = { 0 };
 static AddressSpace* g_active_space = NULL;
 
+// Fast assembly TLB refill state read by boot/mips32/vectors.S.
+uint32_t g_mips32_active_pgd = 0U;
+uint32_t g_mips32_tlb_scratch[4] = { 0 };
+
+// Per-CPU last-verified executable return PC page cache (evicts NX check walk).
+static AddressSpace* g_last_exec_as = NULL;
+static uintptr_t g_last_exec_pc_page = (uintptr_t)-1;
+
+static inline void mips32_reset_exec_pc_cache(void) {
+    g_last_exec_as = NULL;
+    g_last_exec_pc_page = (uintptr_t)-1;
+}
+
 static uint32_t g_cache_probed = 0U;
 static uint32_t g_dcache_line = MIPS32_CACHE_LINE_DEFAULT;
 static uint32_t g_icache_line = MIPS32_CACHE_LINE_DEFAULT;
 static uint32_t g_dcache_ways = MIPS32_DCACHE_WAYS_DEFAULT;
 static uint32_t g_dcache_way_sz = MIPS32_DCACHE_WAY_SZ_DEFAULT;
 static uint32_t g_dcache_size = MIPS32_DCACHE_WAYS_DEFAULT * MIPS32_DCACHE_WAY_SZ_DEFAULT;
+static uint32_t g_icache_ways = 4U;
+static uint32_t g_icache_way_sz = MIPS32_ICACHE_SIZE_DEFAULT / 4U;
 static uint32_t g_icache_size = MIPS32_ICACHE_SIZE_DEFAULT;
 
 static void mips32_probe_cache_geometry(void) {
@@ -62,7 +77,9 @@ static void mips32_probe_cache_geometry(void) {
         uint32_t isets = (is == 7U) ? 32U : (64U << is);
         uint32_t iways = ia + 1U;
         g_icache_line = iline;
-        g_icache_size = isets * iline * iways;
+        g_icache_ways = iways;
+        g_icache_way_sz = isets * iline;
+        g_icache_size = g_icache_way_sz * iways;
     }
     g_cache_probed = 1U;
 }
@@ -88,13 +105,27 @@ static void mips32_dcache_wbinv_color(uint32_t color) {
     uint32_t ways = g_dcache_ways;
     uint32_t way_sz = g_dcache_way_sz;
     uint32_t colors = (way_sz > MMU_PAGE_SIZE) ? (way_sz / MMU_PAGE_SIZE) : 1U;
-    uint32_t c = (color % colors) << 12;
+    uint32_t c = (color & (colors - 1U)) << 12;
     for (uint32_t way = 0; way < ways; way++) {
         uintptr_t base = 0x80000000UL + (way * way_sz) + c;
         for (uint32_t off = 0; off < MMU_PAGE_SIZE; off += line) {
             uintptr_t addr = base + off;
             __asm__ volatile("cache 0x01, 0(%0)" :: "r"(addr) : "memory");
         }
+    }
+    __asm__ volatile("sync" ::: "memory");
+}
+
+void mips32_dcache_wbinv_kseg0_range(uintptr_t kseg0_start, size_t size) {
+    if (size == 0U || (kseg0_start & 0xE0000000UL) != 0x80000000UL) return;
+    mips32_probe_cache_geometry();
+    uint32_t line = g_dcache_line;
+    uintptr_t p = kseg0_start & ~(uintptr_t)(line - 1U);
+    uintptr_t end = kseg0_start + size;
+    if (end < kseg0_start) end = 0x9FFFFFFFUL;
+    while (p < end) {
+        __asm__ volatile("cache 0x15, 0(%0)" :: "r"(p) : "memory");
+        p += line;
     }
     __asm__ volatile("sync" ::: "memory");
 }
@@ -109,6 +140,45 @@ static void mips32_dcache_wbinv_kseg0_page(uintptr_t paddr) {
         __asm__ volatile("cache 0x15, 0(%0)" :: "r"(addr) : "memory");
     }
     __asm__ volatile("sync" ::: "memory");
+}
+
+static void mips32_icache_inv_color(uint32_t color) {
+    uint32_t line = g_icache_line;
+    uint32_t ways = g_icache_ways;
+    uint32_t way_sz = g_icache_way_sz;
+    uint32_t colors = (way_sz > MMU_PAGE_SIZE) ? (way_sz / MMU_PAGE_SIZE) : 1U;
+    uint32_t c = (color & (colors - 1U)) << 12;
+    for (uint32_t way = 0; way < ways; way++) {
+        uintptr_t base = 0x80000000UL + (way * way_sz) + c;
+        for (uint32_t off = 0; off < MMU_PAGE_SIZE; off += line) {
+            uintptr_t addr = base + off;
+            __asm__ volatile("cache 0x00, 0(%0)" :: "r"(addr) : "memory");
+        }
+    }
+}
+
+static void mips32_icache_inv_page(uintptr_t vaddr, uintptr_t paddr) {
+    mips32_probe_cache_geometry();
+    // Ensure written instructions reach PoU before invalidating L1 I-cache.
+    mips32_dcache_wbinv_kseg0_page(paddr);
+    uintptr_t dmask = (g_dcache_way_sz > MMU_PAGE_SIZE)
+        ? (uintptr_t)(g_dcache_way_sz - MMU_PAGE_SIZE) : 0UL;
+    if (((vaddr ^ paddr) & dmask) != 0UL) {
+        mips32_dcache_wbinv_color((uint32_t)(vaddr >> 12));
+    }
+    mips32_icache_inv_color((uint32_t)(vaddr >> 12));
+    uintptr_t imask = (g_icache_way_sz > MMU_PAGE_SIZE)
+        ? (uintptr_t)(g_icache_way_sz - MMU_PAGE_SIZE) : 0UL;
+    if (((vaddr ^ paddr) & imask) != 0UL) {
+        mips32_icache_inv_color((uint32_t)(paddr >> 12));
+    }
+    __asm__ volatile(
+        "sync\n"
+        "sll $zero, $zero, 1\n"
+        "sll $zero, $zero, 1\n"
+        "sll $zero, $zero, 1\n"
+        "sll $zero, $zero, 1\n"
+        ::: "memory");
 }
 
 static void mips32_icache_inv_all(void) {
@@ -129,10 +199,17 @@ static void mips32_icache_inv_all(void) {
 }
 
 static void mips32_sync_user_color(uintptr_t vaddr, uintptr_t paddr) {
-    mips32_dcache_wbinv_kseg0_page(paddr);
-    if (((vaddr ^ paddr) & 0x3000UL) != 0UL) {
-        mips32_dcache_wbinv_color((uint32_t)((vaddr >> 12) & 3U));
+    mips32_probe_cache_geometry();
+    uintptr_t color_mask = (g_dcache_way_sz > MMU_PAGE_SIZE)
+        ? (uintptr_t)(g_dcache_way_sz - MMU_PAGE_SIZE)
+        : 0UL;
+    // Matching VIPT color maps KSEG0 and KUSEG to the identical D-cache set
+    // and physical tag, so zero cache maintenance is required.
+    if (((vaddr ^ paddr) & color_mask) == 0UL) {
+        return;
     }
+    mips32_dcache_wbinv_kseg0_page(paddr);
+    mips32_dcache_wbinv_color((uint32_t)(vaddr >> 12));
 }
 
 static inline void cp0_hazard(void) {
@@ -253,16 +330,20 @@ static void jtlb_invalidate_va_hw(uint16_t tag, uintptr_t vaddr) {
 
 void asid_arch_activate(uint32_t cpu, uint16_t tag, uintptr_t pgd_physical) {
     (void)cpu;
-    (void)pgd_physical;
     if (g_active_space && g_active_space->asid != tag) {
         mips32_dcache_wbinv_all();
     }
+    mips32_reset_exec_pc_cache();
+    g_mips32_active_pgd = (tag != 0U && pgd_physical != 0U)
+        ? (uint32_t)physical_to_kernel(pgd_physical)
+        : 0U;
     uint32_t hi = (uint32_t)tag & MIPS32_ASID_MASK;
     __asm__ volatile("mtc0 %0, $10" :: "r"(hi) : "memory");
     cp0_hazard();
 }
 
 void asid_arch_invalidate(uint16_t tag, uintptr_t address, int whole_space) {
+    mips32_reset_exec_pc_cache();
     if (whole_space) {
         jtlb_invalidate_asid_hw(tag);
     } else {
@@ -271,6 +352,7 @@ void asid_arch_invalidate(uint16_t tag, uintptr_t address, int whole_space) {
 }
 
 void address_space_arch_invalidate_all(void) {
+    mips32_reset_exec_pc_cache();
     jtlb_invalidate_all_hw();
 }
 
@@ -349,9 +431,15 @@ int mips32_try_fast_tlb_refill(uintptr_t badvaddr, int is_write, int is_exec) {
         || badvaddr > MMU_USER_VA_TOP) {
         return 0;
     }
-    uint64_t* pte_ptr = walk_table(as->pgd, badvaddr, 0);
-    if (!pte_ptr) return 0;
-    uint64_t pte = *pte_ptr;
+    // Even and odd 4 KiB pages of an 8 KiB EntryHi VPN2 pair always share
+    // the same L2 page table, so walk the PGD once and index the pair directly.
+    uintptr_t even_va = badvaddr & ~0x1FFFUL;
+    uint64_t* even_ptr = walk_table(as->pgd, even_va, 0);
+    if (!even_ptr) return 0;
+    int is_odd = (badvaddr & MMU_PAGE_SIZE) != 0U;
+    uint64_t even_pte = even_ptr[0];
+    uint64_t odd_pte = even_ptr[1];
+    uint64_t pte = is_odd ? odd_pte : even_pte;
     if ((pte & (PTE_VALID | PTE_USER)) != (PTE_VALID | PTE_USER)) return 0;
     if (is_exec && !pte_allows_exec(pte)) return 0;
     if (is_write && ((pte & (PTE_RO | PTE_SW_COW)) != 0ULL
@@ -359,16 +447,9 @@ int mips32_try_fast_tlb_refill(uintptr_t badvaddr, int is_write, int is_exec) {
         return 0;
     }
 
-    uintptr_t even_va = badvaddr & ~0x1FFFUL;
-    uint64_t* even_ptr = walk_table(as->pgd, even_va, 0);
-    uint64_t* odd_ptr = walk_table(as->pgd, even_va + MMU_PAGE_SIZE, 0);
-    uint64_t even_pte = even_ptr ? *even_ptr : 0ULL;
-    uint64_t odd_pte = odd_ptr ? *odd_ptr : 0ULL;
-
     // Software W^X sibling isolation: on an instruction-fetch refill, never
     // populate a non-executable sibling into the same EntryLo pair; on a data
     // refill of an NX page, do not populate an executable sibling.
-    int is_odd = (badvaddr & MMU_PAGE_SIZE) != 0U;
     uint32_t lo0 = 0U;
     uint32_t lo1 = 0U;
     if (!is_odd) {
@@ -417,13 +498,22 @@ void mips32_evict_if_nx_exec_pc(AddressSpace* as, uintptr_t pc) {
         || pc > MMU_USER_VA_TOP) {
         return;
     }
+    uintptr_t pc_page = pc & ~((uintptr_t)MMU_PAGE_SIZE - 1U);
+    if (g_last_exec_as == as && g_last_exec_pc_page == pc_page) {
+        return;
+    }
     uint64_t* pte_ptr = walk_table(as->pgd, pc, 0);
     if (!pte_ptr) return;
     uint64_t pte = *pte_ptr;
+    if (pte_allows_exec(pte)) {
+        g_last_exec_as = as;
+        g_last_exec_pc_page = pc_page;
+        return;
+    }
     // If the return PC points into a mapped non-executable page, evict any
     // JTLB entry populated by an earlier data access so the instruction fetch
     // traps into TLBL (is_exec=1) and enforces software W^X.
-    if ((pte & PTE_VALID) != 0ULL && !pte_allows_exec(pte)) {
+    if ((pte & PTE_VALID) != 0ULL) {
         jtlb_invalidate_va_hw((uint16_t)as->asid, pc);
     }
 }
@@ -534,9 +624,10 @@ static int map_page_internal(AddressSpace* as, uintptr_t vaddr,
         return -1;
     }
 
-    mips32_sync_user_color(vaddr, paddr);
     if ((flags & PTE_UXN) == 0ULL) {
-        mips32_icache_inv_all();
+        mips32_icache_inv_page(vaddr, paddr);
+    } else {
+        mips32_sync_user_color(vaddr, paddr);
     }
 
     *pte = make_page_entry(paddr, flags);
@@ -584,7 +675,7 @@ int mmu_remap_page(AddressSpace* as, uintptr_t vaddr, uint64_t flags) {
     uint64_t old_flags = *pte & ~PTE_OUTPUT_ADDRESS_MASK;
     if ((old_flags & PTE_BACKING_MASK) != (flags & PTE_BACKING_MASK)) return -1;
     *pte = make_page_entry(paddr, flags);
-    if ((flags & PTE_UXN) == 0ULL) mips32_icache_inv_all();
+    if ((flags & PTE_UXN) == 0ULL) mips32_icache_inv_page(vaddr, paddr);
     mmu_tlb_invalidate_page(as, vaddr);
     return 0;
 }
@@ -712,9 +803,9 @@ uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr) {
 void mmu_unmap_range(AddressSpace* as, uintptr_t start, uintptr_t end) {
     if (!as || !as->pgd || start >= end) return;
     start &= ~((uintptr_t)MMU_PAGE_SIZE - 1U);
-    mips32_dcache_wbinv_all();
     uint32_t* pgd = (uint32_t*)as->pgd;
-    int unmapped = 0;
+    uint32_t unmapped_pages = 0U;
+    int flushed_all = 0;
 
     for (uintptr_t va = start; va < end; ) {
         unsigned int idx0 = pgd_index(va);
@@ -732,6 +823,14 @@ void mmu_unmap_range(AddressSpace* as, uintptr_t start, uintptr_t end) {
             if (*pte & PTE_VALID) {
                 uintptr_t paddr = pte_to_paddr(*pte);
                 uint64_t flags = *pte & ~PTE_OUTPUT_ADDRESS_MASK;
+                if (!flushed_all) {
+                    if (unmapped_pages < 4U) {
+                        mips32_sync_user_color(va, paddr);
+                    } else {
+                        mips32_dcache_wbinv_all();
+                        flushed_all = 1;
+                    }
+                }
                 int account = (flags & PTE_USER) != 0
                     && (flags & PTE_BACKING_MASK) != PTE_BACKING_DEVICE
                     && as != &kernel_as;
@@ -739,7 +838,7 @@ void mmu_unmap_range(AddressSpace* as, uintptr_t start, uintptr_t end) {
                 *pte = 0;
                 mapping_frame_release(paddr, flags);
                 if (account) vm_quota_resident_release(&as->vm);
-                unmapped = 1;
+                unmapped_pages++;
             }
             uintptr_t next = va + MMU_PAGE_SIZE;
             if (next <= va) goto flush;
@@ -747,7 +846,7 @@ void mmu_unmap_range(AddressSpace* as, uintptr_t start, uintptr_t end) {
         }
     }
 flush:
-    if (unmapped) mmu_tlb_invalidate_address_space(as);
+    if (unmapped_pages > 0U) mmu_tlb_invalidate_address_space(as);
 }
 
 int mmu_prepare_user_tables(AddressSpace* as, uintptr_t start, uintptr_t end) {
@@ -784,9 +883,12 @@ int mmu_restore_private_page(AddressSpace* as, uintptr_t vaddr,
     }
     uint64_t* pte = walk_table(as->pgd, vaddr, 0);
     if (!pte || *pte != 0) return -1;
-    mips32_sync_user_color(vaddr, paddr);
+    if ((flags & PTE_UXN) == 0ULL) {
+        mips32_icache_inv_page(vaddr, paddr);
+    } else {
+        mips32_sync_user_color(vaddr, paddr);
+    }
     *pte = make_page_entry(paddr, flags);
-    if ((flags & PTE_UXN) == 0ULL) mips32_icache_inv_all();
     mmu_tlb_invalidate_page(as, vaddr);
     return 0;
 }
@@ -885,9 +987,12 @@ int mmu_promote_vm_object_cow(AddressSpace* as, uintptr_t vaddr,
         || pte_to_paddr(*pte) != expected_vmo_paddr) {
         return -1;
     }
-    mips32_sync_user_color(vaddr, replacement_paddr);
+    if ((new_flags & PTE_UXN) == 0ULL) {
+        mips32_icache_inv_page(vaddr, replacement_paddr);
+    } else {
+        mips32_sync_user_color(vaddr, replacement_paddr);
+    }
     *pte = make_page_entry(replacement_paddr, new_flags);
-    if ((new_flags & PTE_UXN) == 0ULL) mips32_icache_inv_all();
     mmu_tlb_invalidate_page(as, vaddr);
     vm_quota_materialize(&as->vm, vaddr);
     mapping_frame_release(expected_vmo_paddr, PTE_BACKING_VM_OBJECT);
@@ -1116,6 +1221,8 @@ out:
 
 void mmu_destroy_user_mapping(AddressSpace* as) {
     if (!as || as == &kernel_as || !as->pgd) return;
+    if (g_active_space == as) g_mips32_active_pgd = 0U;
+    mips32_reset_exec_pc_cache();
     mmu_tlb_invalidate_address_space(as);
 
     uint32_t* pgd = (uint32_t*)as->pgd;
@@ -1193,6 +1300,9 @@ void mmu_activate_address_space(AddressSpace* as) {
         panic_now("invalid-asid-activation");
     }
     g_active_space = as;
+    g_mips32_active_pgd = (as != &kernel_as && as->pgd && as->asid != 0U)
+        ? (uint32_t)(uintptr_t)as->pgd
+        : 0U;
 }
 
 void mmu_init(uintptr_t ram_base, size_t ram_size) {

@@ -43,6 +43,7 @@ TrapSyscallResult trap_sys_ipc_call(TrapFrame* frame) {
         frame->x[0] = (uint64_t)-1;
         return trap_syscall_continue();
     }
+    uintptr_t caller_writable_va = 0;
     if (buf_len > 0) {
         buf_paddr = ipc_buffer_allocate();
         if (buf_paddr == 0
@@ -52,6 +53,10 @@ TrapSyscallResult trap_sys_ipc_call(TrapFrame* frame) {
             scheduler_thread_release(target);
             frame->x[0] = (uint64_t)-1;
             return trap_syscall_continue();
+        }
+        // Probe write accessibility before acquiring global ipc_rendezvous_lock.
+        if (user_range_accessible(caller->address_space, buf_va, buf_len, 1)) {
+            caller_writable_va = buf_va;
         }
     }
 
@@ -77,10 +82,7 @@ TrapSyscallResult trap_sys_ipc_call(TrapFrame* frame) {
     caller->ipc_buf_len = buf_len;
     // Read-only buffers are input-only. Writable buffers are copied
     // back on reply after another full destination validation.
-    caller->ipc_buf_caller_va =
-        buf_len > 0
-        && user_range_accessible(caller->address_space, buf_va, buf_len, 1)
-            ? buf_va : 0;
+    caller->ipc_buf_caller_va = caller_writable_va;
     caller->ipc_transfer_handle = transfer_h;
     caller->ipc_state = IPC_CALLING;
     caller->kernel_sp = (uint64_t)frame;
@@ -134,6 +136,8 @@ TrapSyscallResult trap_sys_ipc_call(TrapFrame* frame) {
         target_frame->x[5] = caller->ipc_buf_len;
 
         scheduler_unblock(target);
+    } else {
+        trap_ipc_note_queued_sync(target->id, caller->id);
     }
 
     ipc_rendezvous_unlock(ipc_irq_state);
@@ -281,6 +285,8 @@ void trap_sys_ipc_async_call(TrapFrame* frame) {
         target->ipc_peer = caller->id;
         target->ipc_recv_async = 1;  // So REPLY takes the async path
         scheduler_unblock(target);
+    } else {
+        trap_ipc_note_queued_async(target->id, caller->id);
     }
 
     // Return slot index — caller continues executing

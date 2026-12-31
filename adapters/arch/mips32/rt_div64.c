@@ -5,14 +5,33 @@ uint64_t __udivmoddi4(uint64_t num, uint64_t den, uint64_t* rem) {
         if (rem) *rem = 0ULL;
         return 0ULL;
     }
+    if (num < den) {
+        if (rem) *rem = num;
+        return 0ULL;
+    }
+    if (den == 1ULL) {
+        if (rem) *rem = 0ULL;
+        return num;
+    }
+    // Fast-path 32-bit operands via native hardware divu (~10 insns vs 2,112).
+    if ((num | den) <= 0xFFFFFFFFULL) {
+        uint32_t n32 = (uint32_t)num;
+        uint32_t d32 = (uint32_t)den;
+        uint32_t q32 = n32 / d32;
+        if (rem) *rem = (uint64_t)(n32 - q32 * d32);
+        return (uint64_t)q32;
+    }
+    // Skip leading zero quotient bits using hardware clz.
+    int shift = __builtin_clzll(den) - __builtin_clzll(num);
+    uint64_t shifted_den = den << shift;
     uint64_t quot = 0ULL;
-    uint64_t r = 0ULL;
-    for (int i = 63; i >= 0; i--) {
-        r = (r << 1) | ((num >> i) & 1ULL);
-        if (r >= den) {
-            r -= den;
+    uint64_t r = num;
+    for (int i = shift; i >= 0; i--) {
+        if (r >= shifted_den) {
+            r -= shifted_den;
             quot |= (1ULL << i);
         }
+        shifted_den >>= 1;
     }
     if (rem) *rem = r;
     return quot;

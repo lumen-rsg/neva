@@ -11,9 +11,10 @@ void trap_sys_signal_mask(TrapFrame* frame) {
         frame->x[0] = UINT64_MAX;
         return;
     }
-    frame->x[0] = scheduler_signal_mask(scheduler_current_thread(),
+    NevaThread* current = scheduler_current_thread();
+    frame->x[0] = scheduler_signal_mask(current,
         (int)frame->x[0], (uint32_t)frame->x[1]);
-    frame->x[1] = scheduler_current_thread()->signals.delivery_epoch;
+    frame->x[1] = current->signals.delivery_epoch;
 }
 
 void trap_sys_signal_unwind(TrapFrame* frame) {
@@ -78,17 +79,15 @@ void trap_sys_sigreturn(TrapFrame* frame) {
         scheduler_signal_state_unlock(signal_flags);
         return;
     }
-    // Restore saved frame
-    uint8_t* dst = (uint8_t*)frame;
-    const uint8_t* src = (const uint8_t*)&current->signals.saved_frame;
-    for (size_t i = 0; i < sizeof(TrapFrame); i++) {
-        dst[i] = src[i];
-    }
+    // Restore saved frame (word-sized struct copy instead of byte loop).
+    *frame = current->signals.saved_frame;
     current->fp_state = current->signals.saved_fp_state;
-    fp_context_restore(&current->fp_state);
     current->signals.in_signal = 0;
     current->signals.blocked = current->signals.saved_mask;
     scheduler_signal_state_unlock(signal_flags);
+    // Safe outside g_sched_lock: syscall_depth > 0 prevents preemption of
+    // current until trap_dispatch_syscall returns.
+    fp_context_restore(&current->fp_state);
 }
 
 void trap_sys_kill(TrapFrame* frame) {

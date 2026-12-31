@@ -4,34 +4,199 @@
 
 extern NevaThread* scheduler_get_thread(int idx);
 
+// Lightweight pending-sender hints protected by ipc_rendezvous_lock().
+// Eliminates O(NEVA_MAX_THREADS) = 2,048+ global g_sched_lock scans on empty
+// SYS_IPC_RECV / SYS_IPC_POLL calls without modifying NevaThread layout.
+#define LEGACY_IPC_PENDING_CAP 32U
+
+typedef struct {
+    uint32_t target_pid;
+    uint32_t sender_pid;
+} LegacyIpcPendingEntry;
+
+static LegacyIpcPendingEntry g_pending_sync[LEGACY_IPC_PENDING_CAP];
+static uint32_t g_pending_sync_count = 0U;
+static uint32_t g_pending_sync_overflow = 0U;
+
+static LegacyIpcPendingEntry g_pending_async[LEGACY_IPC_PENDING_CAP];
+static uint32_t g_pending_async_count = 0U;
+static uint32_t g_pending_async_overflow = 0U;
+
+static void ipc_compact_sync_pending(void) {
+    for (uint32_t i = 0U; i < g_pending_sync_count; ) {
+        NevaThread* t = scheduler_find_by_pid(g_pending_sync[i].sender_pid);
+        int live = 0;
+        if (t) {
+            live = (t->state == THREAD_BLOCKED || t->state == THREAD_STOPPED)
+                && t->wait.reason == BLOCK_REASON_IPC_CALL
+                && t->ipc_state == IPC_CALLING
+                && t->ipc_peer == g_pending_sync[i].target_pid
+                && t->ipc_msg.caller == NULL;
+            scheduler_thread_release(t);
+        }
+        if (live) {
+            i++;
+        } else {
+            g_pending_sync[i] = g_pending_sync[g_pending_sync_count - 1U];
+            g_pending_sync_count--;
+        }
+    }
+}
+
+static void ipc_compact_async_pending(void) {
+    for (uint32_t i = 0U; i < g_pending_async_count; ) {
+        NevaThread* t = scheduler_find_by_pid(g_pending_async[i].sender_pid);
+        int live = 0;
+        if (t) {
+            for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {
+                if (t->async_slots[s].target_pid == g_pending_async[i].target_pid
+                    && !t->async_slots[s].completed
+                    && t->async_slots[s].msg.caller == NULL) {
+                    live = 1;
+                    break;
+                }
+            }
+            scheduler_thread_release(t);
+        }
+        if (live) {
+            i++;
+        } else {
+            g_pending_async[i] = g_pending_async[g_pending_async_count - 1U];
+            g_pending_async_count--;
+        }
+    }
+}
+
+void trap_ipc_note_queued_sync(uint32_t target_pid, uint32_t sender_pid) {
+    if (g_pending_sync_count == LEGACY_IPC_PENDING_CAP) {
+        ipc_compact_sync_pending();
+    }
+    if (g_pending_sync_count < LEGACY_IPC_PENDING_CAP) {
+        g_pending_sync[g_pending_sync_count].target_pid = target_pid;
+        g_pending_sync[g_pending_sync_count].sender_pid = sender_pid;
+        g_pending_sync_count++;
+    } else {
+        g_pending_sync_overflow++;
+    }
+}
+
+void trap_ipc_note_queued_async(uint32_t target_pid, uint32_t sender_pid) {
+    if (g_pending_async_count == LEGACY_IPC_PENDING_CAP) {
+        ipc_compact_async_pending();
+    }
+    if (g_pending_async_count < LEGACY_IPC_PENDING_CAP) {
+        g_pending_async[g_pending_async_count].target_pid = target_pid;
+        g_pending_async[g_pending_async_count].sender_pid = sender_pid;
+        g_pending_async_count++;
+    } else {
+        g_pending_async_overflow++;
+    }
+}
+
 static NevaThread* ipc_find_sync_sender(uint32_t receiver_id) {
+    if (g_pending_sync_count == 0U && g_pending_sync_overflow == 0U) {
+        return NULL;
+    }
+
+    for (uint32_t idx = 0U; idx < g_pending_sync_count; ) {
+        if (g_pending_sync[idx].target_pid != receiver_id) {
+            idx++;
+            continue;
+        }
+        uint32_t sender_pid = g_pending_sync[idx].sender_pid;
+        g_pending_sync[idx] = g_pending_sync[g_pending_sync_count - 1U];
+        g_pending_sync_count--;
+
+        NevaThread* t = scheduler_find_by_pid(sender_pid);
+        if (t) {
+            if ((t->state == THREAD_BLOCKED || t->state == THREAD_STOPPED)
+                && t->wait.reason == BLOCK_REASON_IPC_CALL
+                && t->ipc_state == IPC_CALLING
+                && t->ipc_peer == receiver_id && t->ipc_msg.caller == NULL) {
+                return t;
+            }
+            scheduler_thread_release(t);
+        }
+    }
+
+    if (g_pending_sync_overflow == 0U) {
+        return NULL;
+    }
+
+    int any_other_queued = 0;
     for (uint32_t i = 0; i < NEVA_MAX_THREADS; i++) {
         NevaThread* t = scheduler_get_thread(i);
         if (!t) continue;
         if ((t->state == THREAD_BLOCKED || t->state == THREAD_STOPPED)
             && t->wait.reason == BLOCK_REASON_IPC_CALL
             && t->ipc_state == IPC_CALLING
-            && t->ipc_peer == receiver_id && t->ipc_msg.caller == NULL) {
-            return t;
+            && t->ipc_msg.caller == NULL) {
+            if (t->ipc_peer == receiver_id) {
+                if (g_pending_sync_overflow > 0U) g_pending_sync_overflow--;
+                return t;
+            }
+            any_other_queued = 1;
         }
         scheduler_thread_release(t);
+    }
+    if (!any_other_queued) {
+        g_pending_sync_overflow = 0U;
     }
     return NULL;
 }
 
 static NevaThread* ipc_find_async_sender(uint32_t receiver_id, int* out_slot) {
+    if (g_pending_async_count == 0U && g_pending_async_overflow == 0U) {
+        return NULL;
+    }
+
+    for (uint32_t idx = 0U; idx < g_pending_async_count; ) {
+        if (g_pending_async[idx].target_pid != receiver_id) {
+            idx++;
+            continue;
+        }
+        uint32_t sender_pid = g_pending_async[idx].sender_pid;
+        g_pending_async[idx] = g_pending_async[g_pending_async_count - 1U];
+        g_pending_async_count--;
+
+        NevaThread* t = scheduler_find_by_pid(sender_pid);
+        if (t) {
+            for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {
+                if (t->async_slots[s].target_pid == receiver_id
+                    && !t->async_slots[s].completed
+                    && t->async_slots[s].msg.caller == NULL) {
+                    *out_slot = s;
+                    return t;
+                }
+            }
+            scheduler_thread_release(t);
+        }
+    }
+
+    if (g_pending_async_overflow == 0U) {
+        return NULL;
+    }
+
+    int any_other_queued = 0;
     for (uint32_t i = 0; i < NEVA_MAX_THREADS; i++) {
         NevaThread* t = scheduler_get_thread(i);
         if (!t) continue;
         for (int s = 0; s < IPC_ASYNC_SLOTS; s++) {
-            if (t->async_slots[s].target_pid == receiver_id
+            if (t->async_slots[s].target_pid != 0U
                 && !t->async_slots[s].completed
                 && t->async_slots[s].msg.caller == NULL) {
-                *out_slot = s;
-                return t;
+                if (t->async_slots[s].target_pid == receiver_id) {
+                    if (g_pending_async_overflow > 0U) g_pending_async_overflow--;
+                    *out_slot = s;
+                    return t;
+                }
+                any_other_queued = 1;
             }
         }
         scheduler_thread_release(t);
+    }
+    if (!any_other_queued) {
+        g_pending_async_overflow = 0U;
     }
     return NULL;
 }
@@ -43,6 +208,8 @@ static void ipc_deliver_sync_sender(TrapFrame* frame, NevaThread* receiver,
         uintptr_t window_va = 0;
         if (ipc_window_map_at(receiver, sender->ipc_buf_paddr,
                               sender->ipc_buf_len, &window_va) < 0) {
+            // Re-record sender since delivery did not consume it.
+            trap_ipc_note_queued_sync(receiver->id, sender->id);
             frame->x[0] = (uint64_t)-1;
             frame->x[4] = 0;
             frame->x[5] = 0;
@@ -80,6 +247,8 @@ static void ipc_deliver_async_sender(TrapFrame* frame, NevaThread* receiver,
         uintptr_t window_va = 0;
         if (ipc_window_map_at(receiver, slot->buf_paddr,
                               slot->buf_len, &window_va) < 0) {
+            // Re-record sender since delivery did not consume this async slot.
+            trap_ipc_note_queued_async(receiver->id, async_sender->id);
             frame->x[0] = (uint64_t)-1;
             frame->x[4] = 0;
             frame->x[5] = 0;

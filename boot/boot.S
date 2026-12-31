@@ -68,14 +68,14 @@ __secondary_phys:
 .L_bss:
     cmp x0, x1
     b.hs .L_tables
-    str xzr, [x0], #8
+    stp xzr, xzr, [x0], #16
     b .L_bss
 .L_tables:
     ldr x0, =__boot_tables_phys
     mov x1, #0x8000
 .L_clear:
-    str xzr, [x0], #8
-    subs x1, x1, #8
+    stp xzr, xzr, [x0], #16
+    subs x1, x1, #16
     b.ne .L_clear
     ldr x0, =__boot_tables_phys
     add x1, x0, #0x1000
@@ -188,6 +188,7 @@ __secondary_phys:
     ldr x1, =g_cpu_locals
     mov x2, #128
     madd x1, x20, x2, x1
+    str w20, [x1]                 // Seed CpuLocal.cpu_id (offset 0) before high C entry
     msr tpidr_el1, x1
     mrs x1, cpacr_el1
     orr x1, x1, #(3 << 20)

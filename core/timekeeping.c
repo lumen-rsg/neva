@@ -11,14 +11,92 @@
 static uint64_t g_frequency_hz;
 static uint64_t g_epoch;
 static TimeCounterReader g_counter_reader;
+// Precomputed fixed-point scale factors for division-free ticks -> ns / ms.
+static uint64_t g_ns_mult;
+static uint32_t g_ns_shift;
+static uint64_t g_ns_max_ticks;
+static uint64_t g_ms_mult;
+static uint32_t g_ms_shift;
+static uint64_t g_ms_max_ticks;
+
+static _Alignas(64) uint32_t g_realtime_seq;
 static uint64_t g_realtime_epoch_sec;
 static uint64_t g_realtime_anchor_ns;
 static int g_realtime_valid;
-static uint32_t g_realtime_seq;
 
 static uint64_t saturating_add(uint64_t left, uint64_t right) {
     if (right > UINT64_MAX - left) return UINT64_MAX;
     return left + right;
+}
+
+static inline void mul_u64_u64(uint64_t a, uint64_t b,
+                               uint64_t* out_hi, uint64_t* out_lo) {
+#if defined(__SIZEOF_INT128__)
+    __extension__ unsigned __int128 prod =
+        (__extension__ (unsigned __int128)a) * (__extension__ (unsigned __int128)b);
+    *out_lo = (uint64_t)prod;
+    *out_hi = (uint64_t)(prod >> 64);
+#else
+    uint64_t a_lo = (uint32_t)a;
+    uint64_t a_hi = a >> 32;
+    uint64_t b_lo = (uint32_t)b;
+    uint64_t b_hi = b >> 32;
+
+    uint64_t p0 = a_lo * b_lo;
+    uint64_t p1 = a_lo * b_hi;
+    uint64_t p2 = a_hi * b_lo;
+    uint64_t p3 = a_hi * b_hi;
+
+    uint64_t mid = (p0 >> 32) + (uint32_t)p1 + (uint32_t)p2;
+    *out_lo = (p0 & 0xFFFFFFFFULL) | (mid << 32);
+    *out_hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+#endif
+}
+
+static void compute_fixed_point_scale(uint64_t num_scale, uint64_t freq,
+                                      uint64_t* out_mult, uint32_t* out_shift,
+                                      uint64_t* out_max_ticks) {
+    if ((num_scale % freq) == 0ULL) {
+        uint64_t exact = num_scale / freq;
+        *out_mult = exact;
+        *out_shift = 0U;
+        *out_max_ticks = UINT64_MAX / exact;
+        return;
+    }
+
+    // Exact binary long-division of (num_scale * 2^shift) / freq maximizing
+    // shift <= 63 while keeping q < 2^62 (so rounding up never overflows).
+    uint64_t q = num_scale / freq;
+    uint64_t r = num_scale % freq;
+    uint32_t shift = 0U;
+    while (shift < 63U && q < (1ULL << 62)) {
+        q <<= 1;
+        r <<= 1;
+        if (r >= freq) {
+            r -= freq;
+            q |= 1ULL;
+        }
+        shift++;
+    }
+    if (r != 0ULL) {
+        q++;
+    }
+    *out_mult = q;
+    *out_shift = shift;
+    *out_max_ticks = 0ULL;
+}
+
+static inline uint64_t scale_ticks_fixed(uint64_t ticks, uint64_t mult,
+                                         uint32_t shift, uint64_t max_ticks) {
+    if (shift == 0U) {
+        if (ticks > max_ticks) return UINT64_MAX;
+        return ticks * mult;
+    }
+    uint64_t hi = 0;
+    uint64_t lo = 0;
+    mul_u64_u64(ticks, mult, &hi, &lo);
+    if (hi >= (1ULL << shift)) return UINT64_MAX;
+    return (hi << (64U - shift)) | (lo >> shift);
 }
 
 int timekeeping_init(uint64_t frequency_hz, uint64_t epoch,
@@ -33,6 +111,10 @@ int timekeeping_init(uint64_t frequency_hz, uint64_t epoch,
     g_frequency_hz = frequency_hz;
     g_epoch = epoch;
     g_counter_reader = reader;
+    compute_fixed_point_scale(NANOSECONDS_PER_SECOND, frequency_hz,
+                              &g_ns_mult, &g_ns_shift, &g_ns_max_ticks);
+    compute_fixed_point_scale(MILLISECONDS_PER_SECOND, frequency_hz,
+                              &g_ms_mult, &g_ms_shift, &g_ms_max_ticks);
     g_realtime_epoch_sec = 0;
     g_realtime_anchor_ns = 0;
     g_realtime_valid = 0;
@@ -89,24 +171,14 @@ uint64_t timekeeping_uptime_ms(void) {
     if (g_frequency_hz == 0) return 0;
 
     uint64_t ticks = timekeeping_uptime_ticks();
-    uint64_t seconds = ticks / g_frequency_hz;
-    uint64_t remainder = ticks % g_frequency_hz;
-    if (seconds > UINT64_MAX / MILLISECONDS_PER_SECOND) return UINT64_MAX;
-
-    return seconds * MILLISECONDS_PER_SECOND
-        + (remainder * MILLISECONDS_PER_SECOND) / g_frequency_hz;
+    return scale_ticks_fixed(ticks, g_ms_mult, g_ms_shift, g_ms_max_ticks);
 }
 
 uint64_t timekeeping_monotonic_ns(void) {
     if (g_frequency_hz == 0) return 0;
 
     uint64_t ticks = timekeeping_uptime_ticks();
-    uint64_t seconds = ticks / g_frequency_hz;
-    uint64_t remainder = ticks % g_frequency_hz;
-    if (seconds > UINT64_MAX / NANOSECONDS_PER_SECOND) return UINT64_MAX;
-
-    return seconds * NANOSECONDS_PER_SECOND
-        + (remainder * NANOSECONDS_PER_SECOND) / g_frequency_hz;
+    return scale_ticks_fixed(ticks, g_ns_mult, g_ns_shift, g_ns_max_ticks);
 }
 
 uint64_t timekeeping_deadline_after_ms_ns(uint64_t milliseconds) {

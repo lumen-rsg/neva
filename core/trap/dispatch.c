@@ -2,7 +2,45 @@
 #include "neva_abi.h"
 #include "service_runtime.h"
 
-TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame) {
+// Outlined so its address-taken `blocked` local does not force a stack canary
+// onto trap_dispatch_syscall() for every unrelated syscall.
+[[gnu::noinline]] static TrapSyscallResult trap_sys_futex(TrapFrame* frame,
+                                                          NevaThread* current) {
+    uintptr_t uaddr = (uintptr_t)frame->x[0];
+    if (frame->x[1] > UINT32_MAX) {
+        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+        return trap_syscall_continue();
+    }
+    uint32_t op = (uint32_t)frame->x[1];
+    if ((op & ~NEVA_FUTEX_FLAGS_MASK) != 0U) {
+        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+        return trap_syscall_continue();
+    }
+    uint32_t cmd = op & NEVA_FUTEX_CMD_MASK;
+    uint32_t val = (uint32_t)frame->x[2];
+    if (cmd == NEVA_FUTEX_WAIT) {
+        int blocked = 0;
+        NevaStatus st = scheduler_futex_wait(
+            current, uaddr, op, val, frame->x[3], frame, &blocked);
+        if (blocked) return trap_syscall_switch(scheduler_switch((uint64_t)frame));
+        frame->x[0] = (uint64_t)(int64_t)st;
+    } else if (cmd == NEVA_FUTEX_WAKE) {
+        frame->x[0] = (uint64_t)scheduler_futex_wake(current, uaddr, op, val);
+    } else if (cmd == NEVA_FUTEX_REQUEUE) {
+        frame->x[0] = (uint64_t)scheduler_futex_requeue(
+            current, uaddr, op, val, (uint32_t)frame->x[3],
+            (uintptr_t)frame->x[4]);
+    } else if (cmd == NEVA_FUTEX_CMP_REQUEUE) {
+        frame->x[0] = (uint64_t)scheduler_futex_cmp_requeue(
+            current, uaddr, op, val, (uint32_t)frame->x[3],
+            (uintptr_t)frame->x[4], (uint32_t)frame->x[5]);
+    } else {
+        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
+    }
+    return trap_syscall_continue();
+}
+
+TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame, NevaThread* current) {
     uint64_t syscall_nr = frame->x[8];
 
     switch (syscall_nr) {
@@ -21,17 +59,13 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame) {
         scheduler_kill_current((int)frame->x[0]);
         break;
 
-    case SYS_GETPID: {
-        NevaThread* current = scheduler_current_thread();
+    case SYS_GETPID:
         frame->x[0] = current ? current->tgid : 0;
         break;
-    }
 
-    case SYS_GETTID: {
-        NevaThread* current = scheduler_current_thread();
+    case SYS_GETTID:
         frame->x[0] = current ? current->id : 0;
         break;
-    }
 
     case SYS_THREAD_CREATE:
         trap_sys_thread_create(frame);
@@ -49,41 +83,8 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame) {
         trap_sys_set_tls_base(frame);
         break;
 
-    case SYS_FUTEX: {
-        NevaThread* current = scheduler_current_thread();
-        uintptr_t uaddr = (uintptr_t)frame->x[0];
-        if (frame->x[1] > UINT32_MAX) {
-            frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
-            break;
-        }
-        uint32_t op = (uint32_t)frame->x[1];
-        if ((op & ~NEVA_FUTEX_FLAGS_MASK) != 0U) {
-            frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
-            break;
-        }
-        uint32_t cmd = op & NEVA_FUTEX_CMD_MASK;
-        uint32_t val = (uint32_t)frame->x[2];
-        if (cmd == NEVA_FUTEX_WAIT) {
-            int blocked = 0;
-            NevaStatus st = scheduler_futex_wait(
-                current, uaddr, op, val, frame->x[3], frame, &blocked);
-            if (blocked) return trap_syscall_switch(scheduler_switch((uint64_t)frame));
-            frame->x[0] = (uint64_t)(int64_t)st;
-        } else if (cmd == NEVA_FUTEX_WAKE) {
-            frame->x[0] = (uint64_t)scheduler_futex_wake(current, uaddr, op, val);
-        } else if (cmd == NEVA_FUTEX_REQUEUE) {
-            frame->x[0] = (uint64_t)scheduler_futex_requeue(
-                current, uaddr, op, val, (uint32_t)frame->x[3],
-                (uintptr_t)frame->x[4]);
-        } else if (cmd == NEVA_FUTEX_CMP_REQUEUE) {
-            frame->x[0] = (uint64_t)scheduler_futex_cmp_requeue(
-                current, uaddr, op, val, (uint32_t)frame->x[3],
-                (uintptr_t)frame->x[4], (uint32_t)frame->x[5]);
-        } else {
-            frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED;
-        }
-        break;
-    }
+    case SYS_FUTEX:
+        return trap_sys_futex(frame, current);
 
     case SYS_WAIT:
         return trap_sys_wait(frame);
@@ -130,7 +131,6 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame) {
         break;
 
     case SYS_SLEEP: {
-        NevaThread* current = scheduler_current_thread();
         uint64_t ms = frame->x[0];
         if (ms == 0) return trap_syscall_switch(scheduler_switch((uint64_t)frame));
         current->ipc_state = IPC_NONE;
@@ -186,17 +186,13 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame) {
         trap_sys_ipc_poll(frame);
         break;
 
-    case SYS_GETUID: {
-        NevaThread* current = scheduler_current_thread();
+    case SYS_GETUID:
         frame->x[0] = (uint64_t)current->uid;
         break;
-    }
 
-    case SYS_GETGID: {
-        NevaThread* current = scheduler_current_thread();
+    case SYS_GETGID:
         frame->x[0] = (uint64_t)current->gid;
         break;
-    }
 
     case SYS_SETUID:
         trap_sys_setuid(frame);
@@ -206,17 +202,13 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame) {
         trap_sys_setgid(frame);
         break;
 
-    case SYS_GETEUID: {
-        NevaThread* current = scheduler_current_thread();
+    case SYS_GETEUID:
         frame->x[0] = (uint64_t)current->euid;
         break;
-    }
 
-    case SYS_GETEGID: {
-        NevaThread* current = scheduler_current_thread();
+    case SYS_GETEGID:
         frame->x[0] = (uint64_t)current->egid;
         break;
-    }
 
     case SYS_SETEUID:
         trap_sys_seteuid(frame);
@@ -328,37 +320,37 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame) {
         break;
 
     case SYS_SERVICE_CALL:
-        if (service_syscall_call(frame, scheduler_current_thread(), 0, 0)) {
+        if (service_syscall_call(frame, current, 0, 0)) {
             return trap_syscall_switch(scheduler_switch((uint64_t)frame));
         }
         break;
 
     case SYS_SERVICE_ASYNC_CALL:
-        (void)service_syscall_call(frame, scheduler_current_thread(), 1, 0);
+        (void)service_syscall_call(frame, current, 1, 0);
         break;
 
     case SYS_SERVICE_CALL_PAIR:
-        if (service_syscall_call(frame, scheduler_current_thread(), 0, 1)) {
+        if (service_syscall_call(frame, current, 0, 1)) {
             return trap_syscall_switch(scheduler_switch((uint64_t)frame));
         }
         break;
 
     case SYS_SERVICE_ASYNC_PAIR:
-        (void)service_syscall_call(frame, scheduler_current_thread(), 1, 1);
+        (void)service_syscall_call(frame, current, 1, 1);
         break;
 
     case SYS_SERVICE_RECV:
-        if (service_syscall_recv(frame, scheduler_current_thread())) {
+        if (service_syscall_recv(frame, current)) {
             return trap_syscall_switch(scheduler_switch((uint64_t)frame));
         }
         break;
 
     case SYS_SERVICE_REPLY:
-        (void)service_syscall_reply(frame, scheduler_current_thread());
+        (void)service_syscall_reply(frame, current);
         break;
 
     case SYS_SERVICE_WAIT:
-        if (service_syscall_wait(frame, scheduler_current_thread())) {
+        if (service_syscall_wait(frame, current)) {
             return trap_syscall_switch(scheduler_switch((uint64_t)frame));
         }
         break;

@@ -30,7 +30,7 @@
 
 // Different SPIs share group/configuration words. All read-modify-write
 // programming must be serialized across independent EL0 device providers.
-static SpinLock g_distributor_lock;
+static _Alignas(64) SpinLock g_distributor_lock;
 
 // Non-secure physical timer PPI
 #define TIMER_PPI_ID    30
@@ -162,8 +162,9 @@ void gic_send_reschedule_cpu(uint32_t cpu_id) {
 
 uint32_t gic_acknowledge(void) {
     uint64_t intid;
+    // IRQs remain masked across handle_irq, so ICC_IAR1_EL1 does not need a
+    // trailing context-synchronizing isb.
     __asm__ volatile("mrs %0, ICC_IAR1_EL1" : "=r"(intid));
-    __asm__ volatile("isb" ::: "memory");
     return (uint32_t)intid;
 }
 

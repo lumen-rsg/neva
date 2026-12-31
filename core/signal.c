@@ -19,6 +19,11 @@ int signal_generation_suppressed(const SignalState* state, int sig) {
         && (state->handlers[sig] == SIG_IGN || (state->blocked & (1U << sig)) != 0);
 }
 
+static inline int lowest_signal(uint32_t pending) {
+    pending &= ~1U; // Signal 0 is invalid; NSIG == 32 covers bits 1..31.
+    return pending ? __builtin_ctz(pending) : 0;
+}
+
 // Check if a signal is pending and not blocked.
 // Returns the lowest pending signal number, or 0 if none.
 int signal_check_pending(NevaThread* t) {
@@ -26,14 +31,7 @@ int signal_check_pending(NevaThread* t) {
     if (t->signals.in_signal) return 0;  // No nested signals
 
     uint32_t deliverable = t->signals.pending & ~t->signals.blocked;
-    if (deliverable == 0) return 0;
-
-    for (int sig = 1; sig < NSIG; sig++) {
-        if (deliverable & (1U << sig)) {
-            return sig;
-        }
-    }
-    return 0;
+    return lowest_signal(deliverable);
 }
 
 // Deliver a signal by modifying the trap frame.
@@ -53,12 +51,8 @@ uint64_t signal_deliver(TrapFrame* frame, int sig, NevaThread* t) {
         return (uint64_t)frame;
     }
 
-    // Save the current trap frame for sigreturn
-    uint8_t* dst = (uint8_t*)&t->signals.saved_frame;
-    const uint8_t* src = (const uint8_t*)frame;
-    for (size_t i = 0; i < sizeof(TrapFrame); i++) {
-        dst[i] = src[i];
-    }
+    // Save the current trap frame for sigreturn (word-sized struct copy)
+    t->signals.saved_frame = *frame;
     fp_context_save(&t->signals.saved_fp_state);
 
     t->signals.in_signal = 1;
@@ -76,13 +70,6 @@ uint64_t signal_deliver(TrapFrame* frame, int sig, NevaThread* t) {
         arch_trap_frame_user_sp(&t->signals.saved_frame));
 
     return (uint64_t)frame;
-}
-
-static int lowest_signal(uint32_t pending) {
-    for (int sig = 1; sig < NSIG; sig++) {
-        if ((pending & (1U << sig)) != 0) return sig;
-    }
-    return 0;
 }
 
 int signal_prepare_user_frame(TrapFrame* frame, NevaThread* thread) {
@@ -139,30 +126,17 @@ int signal_prepare_user_frame(TrapFrame* frame, NevaThread* thread) {
     return 0;
 }
 
-uint64_t signal_prepare_user_return(TrapFrame* frame) {
-    if (!frame || !arch_trap_frame_is_user(frame)) {
-        return (uint64_t)frame;
-    }
-    NevaThread* current = scheduler_current_thread();
-    if (!current) return (uint64_t)frame;
-    if (__builtin_expect(
-            current->service_recv_resume_handle != NEVA_INVALID_HANDLE, 0)) {
-        service_syscall_recv_resume(frame, current);
-    }
-    service_process_refresh_job_control(current);
-    if (__atomic_load_n(&current->signals.pending, __ATOMIC_ACQUIRE) == 0U
-        && __atomic_load_n(&current->state, __ATOMIC_ACQUIRE) != THREAD_STOPPED) {
-        return (uint64_t)frame;
-    }
+[[gnu::noinline, gnu::cold]] static uint64_t signal_prepare_user_return_slow(
+    TrapFrame* frame) {
     uint64_t flags = scheduler_signal_state_lock();
-    current = scheduler_current_thread();
-    if (current && arch_trap_frame_is_user(frame) && current->state == THREAD_STOPPED) {
+    NevaThread* current = scheduler_current_thread();
+    if (current && arch_trap_frame_is_user(frame)
+        && current->state == THREAD_STOPPED) {
         scheduler_signal_state_unlock(flags);
         scheduler_complete_handoff();
         return scheduler_switch((uint64_t)frame);
     }
-    int fatal_signal = signal_prepare_user_frame(
-        frame, current);
+    int fatal_signal = signal_prepare_user_frame(frame, current);
     scheduler_signal_state_unlock(flags);
     if (fatal_signal < 0) {
         // A mask change (including sigsuspend) can expose a pending stop.
@@ -180,4 +154,24 @@ uint64_t signal_prepare_user_return(TrapFrame* frame) {
         scheduler_kill_current(128 + fatal_signal);
     }
     return (uint64_t)frame;
+}
+
+uint64_t signal_prepare_user_return(TrapFrame* frame) {
+    if (!frame || !arch_trap_frame_is_user(frame)) {
+        return (uint64_t)frame;
+    }
+    NevaThread* current = scheduler_current_thread();
+    if (!current) return (uint64_t)frame;
+    if (__builtin_expect(
+            current->service_recv_resume_handle != NEVA_INVALID_HANDLE, 0)) {
+        service_syscall_recv_resume(frame, current);
+    }
+    service_process_refresh_job_control(current);
+    if (__builtin_expect(
+            __atomic_load_n(&current->signals.pending, __ATOMIC_ACQUIRE) == 0U
+            && __atomic_load_n(&current->state, __ATOMIC_ACQUIRE) != THREAD_STOPPED,
+            1)) {
+        return (uint64_t)frame;
+    }
+    return signal_prepare_user_return_slow(frame);
 }

@@ -45,14 +45,16 @@ void spinlock_acquire(SpinLock* l) {
 }
 
 void spinlock_release(SpinLock* l) {
+    // Release semantics only require a leading sync before clearing the lock.
     __asm__ volatile("sync" ::: "memory");
     l->lock = 0U;
-    __asm__ volatile("sync" ::: "memory");
 }
 
 uint64_t spinlock_acquire_irqsave(SpinLock* l) {
     uint32_t status = read_cp0_status();
-    write_cp0_status(status & ~1U);
+    if ((status & 1U) != 0U) {
+        write_cp0_status(status & ~1U);
+    }
     spinlock_acquire(l);
     return (uint64_t)status;
 }
