@@ -24,10 +24,6 @@ TrapSyscallResult trap_handle_user_fault(TrapFrame* frame, NevaThread* current,
                                          uint64_t syndrome);
 uint64_t handle_el0_sync_trap(TrapFrame* frame);
 
-// Legacy IPC pending-sender hint tracking (protected by ipc_rendezvous_lock)
-void trap_ipc_note_queued_sync(uint32_t target_pid, uint32_t sender_pid);
-void trap_ipc_note_queued_async(uint32_t target_pid, uint32_t sender_pid);
-
 // RPC
 TrapSyscallResult trap_sys_rpc(TrapFrame* frame);
 void trap_sys_create_ipc_console(TrapFrame* frame);

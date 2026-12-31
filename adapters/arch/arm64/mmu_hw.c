@@ -32,10 +32,6 @@
 #define SCTLR_EL1_SPAN         (1ULL << 23)
 #define SCTLR_EL1_WXN_BIT      (1ULL << 19)
 
-// Read by adapters/arch/arm64/fault_access.c to toggle PSTATE.PAN only on
-// ARMv8.1+ cores where hardware PAN was actually enabled.
-int g_arm64_pan_enabled = 0;
-
 static uintptr_t g_dcache_line_bytes = 0;
 static uintptr_t g_icache_line_bytes = 0;
 static int g_ctr_need_dcache = 1;
@@ -71,7 +67,6 @@ static int enable_pan_if_supported(void) {
         ".inst 0xd500419f\n" // msr pan, #1
         "isb\n"
         : : "r"(sctlr) : "memory");
-    __atomic_store_n(&g_arm64_pan_enabled, 1, __ATOMIC_RELEASE);
     return 1;
 }
 

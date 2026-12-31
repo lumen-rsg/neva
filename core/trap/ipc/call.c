@@ -136,8 +136,6 @@ TrapSyscallResult trap_sys_ipc_call(TrapFrame* frame) {
         target_frame->x[5] = caller->ipc_buf_len;
 
         scheduler_unblock(target);
-    } else {
-        trap_ipc_note_queued_sync(target->id, caller->id);
     }
 
     ipc_rendezvous_unlock(ipc_irq_state);
@@ -285,8 +283,6 @@ void trap_sys_ipc_async_call(TrapFrame* frame) {
         target->ipc_peer = caller->id;
         target->ipc_recv_async = 1;  // So REPLY takes the async path
         scheduler_unblock(target);
-    } else {
-        trap_ipc_note_queued_async(target->id, caller->id);
     }
 
     // Return slot index — caller continues executing
