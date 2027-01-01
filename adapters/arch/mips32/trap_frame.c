@@ -248,9 +248,10 @@ void arch_panic_capture_current(PanicRecord* record, uintptr_t sp,
 
 static void mips32_queue_sync_signal(NevaThread* thread, int sig) {
     if (!thread || sig <= 0 || sig >= NSIG) return;
+    uint64_t bit = 1ULL << (unsigned int)sig;
     uint64_t flags = scheduler_signal_state_lock();
-    thread->signals.pending |= 1U << sig;
-    thread->signals.synchronous |= 1U << sig;
+    thread->signals.pending |= bit;
+    thread->signals.synchronous |= bit;
     scheduler_signal_state_unlock(flags);
 }
 
@@ -283,12 +284,13 @@ static int mips32_compute_bd_return_epc(TrapFrame* frame, NevaThread* current,
         | ((insn & 0x03FFFFFFU) << 2);
 
     uint32_t next_epc = fallthrough_pc;
+    uint32_t link_reg = 0U;
     switch (op) {
         case 0x00U: // SPECIAL: JR / JALR
             if (funct == 0x08U) {
                 next_epc = rs_val;
             } else if (funct == 0x09U) {
-                if (rd != 0U) frame->regs[rd] = fallthrough_pc;
+                link_reg = rd;
                 next_epc = rs_val;
             } else {
                 return -1;
@@ -306,12 +308,12 @@ static int mips32_compute_bd_return_epc(TrapFrame* frame, NevaThread* current,
                     break;
                 case 0x10U: // BLTZAL
                 case 0x12U: // BLTZALL
-                    frame->regs[31] = fallthrough_pc;
+                    link_reg = 31U;
                     next_epc = ((int32_t)rs_val < 0) ? branch_target : fallthrough_pc;
                     break;
                 case 0x11U: // BGEZAL
                 case 0x13U: // BGEZALL
-                    frame->regs[31] = fallthrough_pc;
+                    link_reg = 31U;
                     next_epc = ((int32_t)rs_val >= 0) ? branch_target : fallthrough_pc;
                     break;
                 default:
@@ -322,7 +324,7 @@ static int mips32_compute_bd_return_epc(TrapFrame* frame, NevaThread* current,
             next_epc = jump_target;
             break;
         case 0x03U: // JAL
-            frame->regs[31] = fallthrough_pc;
+            link_reg = 31U;
             next_epc = jump_target;
             break;
         case 0x04U: // BEQ
@@ -349,6 +351,9 @@ static int mips32_compute_bd_return_epc(TrapFrame* frame, NevaThread* current,
     // the delay-slot SYSCALL itself; caller will deliver synchronous SIGILL.
     if (next_epc == epc || next_epc == delay_pc) {
         return -1;
+    }
+    if (link_reg != 0U) {
+        frame->regs[link_reg] = fallthrough_pc;
     }
     *out_epc = next_epc;
     return 0;
