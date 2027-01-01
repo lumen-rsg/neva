@@ -77,6 +77,8 @@ typedef enum {
     PTY_SLAVE_RPC_FLUSH = 15,
     PTY_SLAVE_RPC_SET_ATTRIBUTES_V2 = 16,
     PTY_SLAVE_RPC_GET_METADATA = 17,
+    // Matches PTY_MASTER_RPC_SET_WINDOW: arg0 = ((uint64_t)rows << 32) | columns.
+    PTY_SLAVE_RPC_SET_WINDOW = 18,
 } NevaPtySlaveRpc;
 
 // QUERY_STATS returns two saturating backpressure counters without exposing

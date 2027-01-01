@@ -714,7 +714,7 @@ run_target(
 endif
 endif
 
-if qemu.found()
+if target_arch != 'mips' and qemu.found()
     qemu_runner = files('tools/run_qemu.py')
     run_target(
         'run',

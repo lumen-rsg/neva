@@ -1,9 +1,15 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "boot_bundle_format.h"
 #include "../../core/boot_bundle_ed25519.c"
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static int expect(int condition, const char* message) {
     if (condition) return 0;
@@ -585,13 +591,296 @@ static int test_external_ed25519_bundle(void) {
     return failed;
 }
 
+static int run_command_quiet(char* const argv[]) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDOUT_FILENO);
+            (void)dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int write_file_bytes(const char* path, const void* data, size_t size) {
+    FILE* file = fopen(path, "wb");
+    if (!file) return -1;
+    int ok = fwrite(data, 1, size, file) == size;
+    if (fclose(file) != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+static int parse_c_byte_array_field(const char* text, const char* field,
+                                    uint8_t* out, size_t count) {
+    const char* pos = strstr(text, field);
+    if (!pos) return -1;
+    pos = strchr(pos, '{');
+    if (!pos) return -1;
+    pos++;
+    for (size_t i = 0; i < count; i++) {
+        const char* hex = strstr(pos, "0x");
+        if (!hex || !hex[2] || !hex[3]) return -1;
+        out[i] = (uint8_t)((parse_hex_nibble(hex[2]) << 4)
+                           | parse_hex_nibble(hex[3]));
+        pos = hex + 4;
+    }
+    return 0;
+}
+
+static int locate_mkbootbundle(char* out, size_t out_size) {
+    static const char suffix[] = "tests/host/boot_bundle_test.c";
+    const char* this_file = __FILE__;
+    const char* found = strstr(this_file, suffix);
+    if (found) {
+        size_t prefix_len = (size_t)(found - this_file);
+        int written = snprintf(out, out_size, "%.*stools/mkbootbundle.py",
+                               (int)prefix_len, this_file);
+        if (written > 0 && (size_t)written < out_size
+            && access(out, R_OK) == 0) {
+            return 0;
+        }
+    }
+    static const char* const fallbacks[] = {
+        "tools/mkbootbundle.py",
+        "../tools/mkbootbundle.py",
+        "../../tools/mkbootbundle.py",
+    };
+    for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {
+        if (access(fallbacks[i], R_OK) == 0) {
+            int written = snprintf(out, out_size, "%s", fallbacks[i]);
+            if (written > 0 && (size_t)written < out_size) return 0;
+        }
+    }
+    return -1;
+}
+
+static int test_mkbootbundle_ed25519_e2e(void) {
+    int failed = 0;
+    char script[1024];
+    failed += expect(locate_mkbootbundle(script, sizeof(script)) == 0,
+                     "locate tools/mkbootbundle.py");
+    if (failed) return failed;
+
+    char tmp_dir[] = "/tmp/neva-mkbb-test-XXXXXX";
+    if (!mkdtemp(tmp_dir)) {
+        return expect(0, "create temporary test directory");
+    }
+
+    char priv_path[1024], pub_path[1024], header_path[1024];
+    char priv2_path[1024], pub2_path[1024];
+    char init_path[1024], manifest_path[1024];
+    char signed_path[1024], bad_rb_path[1024], tampered_path[1024];
+    snprintf(priv_path, sizeof(priv_path), "%s/priv.pem", tmp_dir);
+    snprintf(pub_path, sizeof(pub_path), "%s/pub.txt", tmp_dir);
+    snprintf(header_path, sizeof(header_path), "%s/keystore.h", tmp_dir);
+    snprintf(priv2_path, sizeof(priv2_path), "%s/priv2.pem", tmp_dir);
+    snprintf(pub2_path, sizeof(pub2_path), "%s/pub2.txt", tmp_dir);
+    snprintf(init_path, sizeof(init_path), "%s/init.bin", tmp_dir);
+    snprintf(manifest_path, sizeof(manifest_path), "%s/manifest.bin", tmp_dir);
+    snprintf(signed_path, sizeof(signed_path), "%s/signed.bin", tmp_dir);
+    snprintf(bad_rb_path, sizeof(bad_rb_path), "%s/bad_rb.bin", tmp_dir);
+    snprintf(tampered_path, sizeof(tampered_path), "%s/tampered.bin", tmp_dir);
+
+    char* keygen_args[] = {
+        "python3", script, "--keygen",
+        "--priv", priv_path,
+        "--pub", pub_path,
+        "--emit-header", header_path,
+        NULL,
+    };
+    failed += expect(run_command_quiet(keygen_args) == 0,
+                     "mkbootbundle --keygen generates Ed25519 keypair + header");
+
+    struct stat priv_stat;
+    failed += expect(stat(priv_path, &priv_stat) == 0
+                         && (priv_stat.st_mode & 0777) == 0600,
+                     "generated private key has strict mode 0600");
+
+    failed += expect(run_command_quiet(keygen_args) != 0,
+                     "mkbootbundle --keygen refuses overwrite without --force");
+
+    char* keygen2_args[] = {
+        "python3", script, "keygen",
+        "--priv", priv2_path,
+        "--pub", pub2_path,
+        NULL,
+    };
+    failed += expect(run_command_quiet(keygen2_args) == 0,
+                     "mkbootbundle keygen subcommand generates second keypair");
+
+    char* keygen2_force_args[] = {
+        "python3", script, "keygen",
+        "--priv", priv2_path,
+        "--pub", pub2_path,
+        "--force",
+        NULL,
+    };
+    failed += expect(run_command_quiet(keygen2_force_args) == 0,
+                     "mkbootbundle keygen --force overwrites existing key files");
+
+    size_t header_size = 0;
+    uint8_t* header_bytes = read_file(header_path, &header_size);
+    size_t pub_size = 0;
+    uint8_t* pub_bytes = read_file(pub_path, &pub_size);
+    failed += expect(header_bytes != NULL && pub_bytes != NULL,
+                     "read emitted keystore.h and pub.txt");
+
+    uint8_t header_kid[32] = { 0 };
+    uint8_t header_pub[32] = { 0 };
+    if (header_bytes && pub_bytes) {
+        char* header_text = malloc(header_size + 1U);
+        char* pub_text = malloc(pub_size + 1U);
+        if (header_text && pub_text) {
+            memcpy(header_text, header_bytes, header_size);
+            header_text[header_size] = '\0';
+            memcpy(pub_text, pub_bytes, pub_size);
+            pub_text[pub_size] = '\0';
+
+            failed += expect(strstr(header_text, "NevaBootKeyStore") != NULL
+                                 && strstr(header_text, "NEVA_BOOT_TRUSTED_KEY_ACTIVE") != NULL,
+                             "emitted header defines NevaBootKeyStore");
+            failed += expect(parse_c_byte_array_field(header_text, ".key_id",
+                                                      header_kid, 32U) == 0
+                                 && parse_c_byte_array_field(header_text, ".public_key",
+                                                             header_pub, 32U) == 0,
+                             "parse key_id and public_key from emitted header");
+            uint8_t computed_kid[32];
+            boot_bundle_ed25519_key_id(header_pub, computed_kid);
+            failed += expect(memcmp(header_kid, computed_kid, 32U) == 0,
+                             "emitted header key_id matches C boot_bundle_ed25519_key_id");
+
+            char kid_hex[65];
+            for (size_t i = 0; i < 32U; i++) {
+                snprintf(kid_hex + 2U * i, 3U, "%02x", header_kid[i]);
+            }
+            failed += expect(strstr(pub_text, "ed25519:") != NULL
+                                 && strstr(pub_text, kid_hex) != NULL,
+                             "pub.txt contains ed25519:<b64> and matching hex key_id");
+        } else {
+            failed += expect(0, "allocate text buffers for pub/header");
+        }
+        free(header_text);
+        free(pub_text);
+    }
+    free(header_bytes);
+    free(pub_bytes);
+
+    static const uint8_t init_blob[] = "NEVA_SIGNED_INIT_FIXTURE_V1";
+    static const uint8_t manifest_blob[] = "unit init\n";
+    failed += expect(write_file_bytes(init_path, init_blob, sizeof(init_blob) - 1U) == 0
+                         && write_file_bytes(manifest_path, manifest_blob,
+                                             sizeof(manifest_blob) - 1U) == 0,
+                     "write test artifact fixtures");
+
+    char* bad_rb_args[] = {
+        "python3", script,
+        "--output", bad_rb_path,
+        "--sign-key", priv_path,
+        "--rollback-index", "0",
+        "--artifact", "init", "executable", "required,recovery", init_path,
+        NULL,
+    };
+    failed += expect(run_command_quiet(bad_rb_args) != 0,
+                     "mkbootbundle --sign-key rejects --rollback-index 0");
+
+    char* sign_args[] = {
+        "python3", script,
+        "--output", signed_path,
+        "--sign-key", priv_path,
+        "--rollback-index", "11",
+        "--artifact", "init", "executable", "required,recovery", init_path,
+        "--artifact", "manifest.base", "manifest", "required,recovery", manifest_path,
+        NULL,
+    };
+    failed += expect(run_command_quiet(sign_args) == 0,
+                     "mkbootbundle --sign-key builds signed external bundle");
+
+    char* verify_ok_args[] = {
+        "python3", script, "--verify-pub", pub_path, signed_path, NULL,
+    };
+    failed += expect(run_command_quiet(verify_ok_args) == 0,
+                     "mkbootbundle --verify-pub verifies signed bundle");
+
+    char* verify_wrong_key_args[] = {
+        "python3", script, "--verify-pub", pub2_path, signed_path, NULL,
+    };
+    failed += expect(run_command_quiet(verify_wrong_key_args) != 0,
+                     "mkbootbundle --verify-pub rejects wrong public key");
+
+    size_t signed_size = 0;
+    uint8_t* signed_bytes = read_file(signed_path, &signed_size);
+    failed += expect(signed_bytes != NULL && signed_size > NEVA_BOOT_BUNDLE_HEADER_SIZE,
+                     "read mkbootbundle-signed external bundle");
+    if (signed_bytes) {
+        NevaBootTrustedKey key = { .flags = NEVA_BOOT_TRUSTED_KEY_ACTIVE };
+        memcpy(key.key_id, header_kid, 32U);
+        memcpy(key.public_key, header_pub, 32U);
+        NevaBootKeyStore store = { .keys = &key, .key_count = 1U };
+        NevaBootBundleView view;
+        failed += expect(boot_bundle_validate(
+                             signed_bytes, signed_size, NEVA_BOOT_TRUST_EXTERNAL,
+                             11, boot_bundle_verify_ed25519, &store, &view)
+                             == NEVA_STATUS_OK
+                         && view.rollback_index == 11 && view.artifact_count == 2U,
+                         "C boot_bundle_validate + boot_bundle_verify_ed25519 accepts mkbootbundle bundle");
+
+        NevaBootArtifactView artifact;
+        failed += expect(boot_bundle_find(&view, "init", 4, &artifact) == NEVA_STATUS_OK
+                             && artifact.size == sizeof(init_blob) - 1U
+                             && memcmp(artifact.bytes, init_blob, artifact.size) == 0,
+                         "find verified init artifact in mkbootbundle signed bundle");
+
+        failed += expect(boot_bundle_validate(
+                             signed_bytes, signed_size, NEVA_BOOT_TRUST_EXTERNAL,
+                             12, boot_bundle_verify_ed25519, &store, &view)
+                             == NEVA_STATUS_ACCESS_DENIED,
+                         "C boot_bundle_validate enforces rollback floor on mkbootbundle bundle");
+
+        signed_bytes[signed_size - 1U] ^= 0x01U;
+        failed += expect(boot_bundle_validate(
+                             signed_bytes, signed_size, NEVA_BOOT_TRUST_EXTERNAL,
+                             11, boot_bundle_verify_ed25519, &store, &view)
+                             == NEVA_STATUS_ACCESS_DENIED,
+                         "C boot_bundle_validate rejects tampered mkbootbundle signature");
+        if (write_file_bytes(tampered_path, signed_bytes, signed_size) == 0) {
+            char* verify_tampered_args[] = {
+                "python3", script, "--verify-pub", pub_path, tampered_path, NULL,
+            };
+            failed += expect(run_command_quiet(verify_tampered_args) != 0,
+                             "mkbootbundle --verify-pub rejects tampered signature");
+        }
+        free(signed_bytes);
+    }
+
+    unlink(priv_path);
+    unlink(pub_path);
+    unlink(header_path);
+    unlink(priv2_path);
+    unlink(pub2_path);
+    unlink(init_path);
+    unlink(manifest_path);
+    unlink(signed_path);
+    unlink(bad_rb_path);
+    unlink(tampered_path);
+    rmdir(tmp_dir);
+    return failed;
+}
+
 int main(int argc, char** argv) {
     if (argc != 3) {
         fprintf(stderr, "usage: %s <embedded> <external>\n", argv[0]);
         return 2;
     }
     int failed = test_embedded(argv[1]) + test_external(argv[2])
-        + test_ed25519_rfc8032() + test_external_ed25519_bundle();
+        + test_ed25519_rfc8032() + test_external_ed25519_bundle()
+        + test_mkbootbundle_ed25519_e2e();
     if (failed) return 1;
     puts("boot_bundle_test: PASS");
     return 0;

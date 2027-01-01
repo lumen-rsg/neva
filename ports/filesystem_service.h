@@ -46,6 +46,7 @@
 #define NEVA_FILE_IO_MAGIC 0x314F494EU // "NIO1"
 #define NEVA_FILE_RESIZE_MAGIC 0x315A464EU // "NFZ1"
 #define NEVA_FILE_METADATA_MAGIC 0x314D464EU // "NFM1"
+#define NEVA_FILE_LOCK_MAGIC 0x314B4C46U // "FLK1"
 #define NEVA_MOUNT_PROVIDER_MAGIC 0x31504D4EU // "NMP1"
 #define NEVA_MOUNT_HEALTH_MAGIC 0x31484D4EU // "NMH1"
 #define NEVA_PAGER_FILE_MAGIC 0x3146504EU // "NPF1"
@@ -82,6 +83,11 @@ typedef enum {
     DIRECTORY_RPC_SET_METADATA = 6,
     DIRECTORY_RPC_RENAME = 7,
     DIRECTORY_RPC_LINK = 8,
+    // Payload: NevaFsMutationV1 with kind = NEVA_FS_KIND_SYMLINK,
+    // name_offset/name_length for link name, reserved[0] = target_offset,
+    // reserved[1] = target_length.
+    DIRECTORY_RPC_SYMLINK = 9,
+    DIRECTORY_RPC_SYNC = 10,
 } DirectoryRpc;
 
 typedef enum {
@@ -93,6 +99,10 @@ typedef enum {
     REMOTE_FILE_RPC_SYNC = 6,
     REMOTE_FILE_RPC_SET_METADATA = 7,
     REMOTE_FILE_RPC_OPEN_PAGER = 8,
+    // Advisory file locking using NevaFileLockV1 (magic NEVA_FILE_LOCK_MAGIC).
+    REMOTE_FILE_RPC_LOCK = 9,
+    // Read symlink target bytes into the call reply payload.
+    REMOTE_FILE_RPC_READLINK = 10,
 } RemoteFileRpc;
 
 typedef enum {
@@ -152,7 +162,20 @@ typedef enum {
 
 #define NEVA_FILE_FLAG_IMMUTABLE (1U << 0)
 #define NEVA_FILE_FLAG_APPEND_ONLY (1U << 1)
-#define NEVA_FILE_FLAGS_MASK (NEVA_FILE_FLAG_IMMUTABLE | NEVA_FILE_FLAG_APPEND_ONLY)
+#define NEVA_FILE_FLAG_SYMLINK (1U << 2)
+#define NEVA_FILE_FLAGS_MASK \
+    (NEVA_FILE_FLAG_IMMUTABLE | NEVA_FILE_FLAG_APPEND_ONLY \
+     | NEVA_FILE_FLAG_SYMLINK)
+
+typedef enum {
+    NEVA_FILE_LOCK_SHARED = 1,
+    NEVA_FILE_LOCK_EXCLUSIVE = 2,
+    NEVA_FILE_LOCK_UNLOCK = 3,
+    NEVA_FILE_LOCK_GETLK = 4,
+} NevaFileLockOp;
+
+#define NEVA_FILE_LOCK_FLAG_NONBLOCK (1U << 0)
+#define NEVA_FILE_LOCK_FLAGS_MASK NEVA_FILE_LOCK_FLAG_NONBLOCK
 
 #define NEVA_MOUNT_FLAG_READ_ONLY (1U << 0)
 #define NEVA_MOUNT_FLAG_EXECUTABLE (1U << 1)
@@ -302,6 +325,8 @@ typedef struct {
     uint32_t rights;
     uint64_t byte_size;
     uint64_t change_generation;
+    // May carry POSIX S_IFMT type bits (S_IFREG/S_IFDIR/S_IFLNK/S_IFIFO)
+    // alongside permission bits.
     uint32_t mode;
     uint16_t uid;
     uint16_t gid;
@@ -345,6 +370,18 @@ typedef struct {
     uint32_t owner_uid;
     uint32_t owner_gid;
 } NevaFileMetadataV1;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t op;
+    uint32_t flags;
+    uint64_t start;
+    uint64_t length;
+    uint32_t holder_pid;
+    uint32_t holder_op;
+} NevaFileLockV1;
 
 typedef struct {
     uint32_t magic;
@@ -429,6 +466,8 @@ _Static_assert(sizeof(NevaFileResizeV1) == 32,
                "NevaFileResizeV1 layout changed");
 _Static_assert(sizeof(NevaFileMetadataV1) == 40,
                "NevaFileMetadataV1 layout changed");
+_Static_assert(sizeof(NevaFileLockV1) == 40,
+               "NevaFileLockV1 layout changed");
 _Static_assert(sizeof(NevaMountProviderInfoV1) == 64,
                "NevaMountProviderInfoV1 layout changed");
 _Static_assert(sizeof(NevaMountHealthV1) == 48,

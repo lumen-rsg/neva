@@ -116,6 +116,22 @@ void mmu_prune_empty_user_tables(AddressSpace* as, uintptr_t start,
 // Get the physical address mapped at a virtual address (0 if not mapped)
 uintptr_t mmu_get_physical(AddressSpace* as, uintptr_t vaddr);
 
+#if !defined(NEVA_HOST_TEST)
+// VMO-only range unmap and lookup preserve private COW pages inside MAP_PRIVATE
+// VMO areas on all architectures (both 48-bit ARM64 and 31-bit MIPS32).
+void mmu_unmap_vmo_only_range(AddressSpace* as, uintptr_t start, uintptr_t end);
+uintptr_t mmu_get_vmo_physical(AddressSpace* as, uintptr_t vaddr);
+#else
+static inline void mmu_unmap_vmo_only_range(AddressSpace* as, uintptr_t start,
+                                            uintptr_t end) {
+    mmu_unmap_range(as, start, end);
+}
+static inline uintptr_t mmu_get_vmo_physical(AddressSpace* as,
+                                             uintptr_t vaddr) {
+    return mmu_get_physical(as, vaddr);
+}
+#endif
+
 #if !defined(NEVA_HOST_TEST) && (MMU_VA_BITS == 48)
 // Single-walk fast-path helpers for 4-level page tables (caller holds as->vm.lock).
 uint64_t* mmu_walk_user_pte(AddressSpace* as, uintptr_t vaddr, int alloc);
@@ -134,14 +150,12 @@ int mmu_map_pages_batch(AddressSpace* as, const VmArea* area, uintptr_t vaddr,
 int mmu_map_user_block_2m(AddressSpace* as, uintptr_t vaddr, uintptr_t paddr,
                           uint64_t flags);
 int mmu_prepare_split_range(AddressSpace* as, uintptr_t start, uintptr_t end);
-void mmu_unmap_vmo_only_range(AddressSpace* as, uintptr_t start, uintptr_t end);
 int mmu_count_private_pages_range(AddressSpace* as, uintptr_t start,
                                   uintptr_t end, size_t* count_out);
 void mmu_hide_private_range(AddressSpace* as, uintptr_t start, uintptr_t end,
                             VmRetainedReservation* retained);
 void mmu_restore_private_range(AddressSpace* as, uintptr_t start, uintptr_t end,
                                VmProt prot);
-uintptr_t mmu_get_vmo_physical(AddressSpace* as, uintptr_t vaddr);
 #else
 static inline int mmu_map_pages_batch(AddressSpace* as, const VmArea* area,
                                       uintptr_t vaddr, const uintptr_t* paddrs,
@@ -167,14 +181,6 @@ static inline int mmu_prepare_split_range(AddressSpace* as, uintptr_t start,
                                           uintptr_t end) {
     (void)as; (void)start; (void)end;
     return 0;
-}
-static inline void mmu_unmap_vmo_only_range(AddressSpace* as, uintptr_t start,
-                                            uintptr_t end) {
-    mmu_unmap_range(as, start, end);
-}
-static inline uintptr_t mmu_get_vmo_physical(AddressSpace* as,
-                                             uintptr_t vaddr) {
-    return mmu_get_physical(as, vaddr);
 }
 #endif
 

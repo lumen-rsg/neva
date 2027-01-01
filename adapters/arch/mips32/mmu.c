@@ -631,7 +631,8 @@ static int map_page_internal(AddressSpace* as, uintptr_t vaddr,
     }
 
     *pte = make_page_entry(paddr, flags);
-    if (account_resident && materialize_commit) {
+    if (account_resident && materialize_commit
+        && (flags & PTE_BACKING_MASK) == PTE_BACKING_PRIVATE) {
         vm_quota_materialize(&as->vm, vaddr);
     }
     return 0;
@@ -792,7 +793,10 @@ uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr) {
     int account_resident = (flags & PTE_USER) != 0
         && (flags & PTE_BACKING_MASK) != PTE_BACKING_DEVICE
         && as != &kernel_as;
-    if (account_resident) vm_quota_dematerialize(&as->vm, vaddr);
+    if (account_resident
+        && (flags & PTE_BACKING_MASK) == PTE_BACKING_PRIVATE) {
+        vm_quota_dematerialize(&as->vm, vaddr);
+    }
     *pte = 0;
     mmu_tlb_invalidate_page(as, vaddr);
     mapping_frame_release(paddr, flags);
@@ -800,7 +804,14 @@ uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t vaddr) {
     return paddr;
 }
 
-void mmu_unmap_range(AddressSpace* as, uintptr_t start, uintptr_t end) {
+static int unmap_backing_matches(uint64_t pte, int vmo_only) {
+    if (!vmo_only) return 1;
+    uint64_t backing = pte & PTE_BACKING_MASK;
+    return backing == PTE_BACKING_VM_OBJECT || backing == PTE_BACKING_DEVICE;
+}
+
+static void mmu_unmap_range_filtered(AddressSpace* as, uintptr_t start,
+                                     uintptr_t end, int vmo_only) {
     if (!as || !as->pgd || start >= end) return;
     start &= ~((uintptr_t)MMU_PAGE_SIZE - 1U);
     uint32_t* pgd = (uint32_t*)as->pgd;
@@ -820,9 +831,11 @@ void mmu_unmap_range(AddressSpace* as, uintptr_t start, uintptr_t end) {
         uintptr_t slice_end = (l1_end > va && l1_end < end) ? l1_end : end;
         while (va < slice_end) {
             uint64_t* pte = &l2[pte_index(va)];
-            if (*pte & PTE_VALID) {
-                uintptr_t paddr = pte_to_paddr(*pte);
-                uint64_t flags = *pte & ~PTE_OUTPUT_ADDRESS_MASK;
+            uint64_t entry = *pte;
+            if ((entry & PTE_VALID) && unmap_backing_matches(entry, vmo_only)) {
+                uintptr_t paddr = pte_to_paddr(entry);
+                uint64_t flags = entry & ~PTE_OUTPUT_ADDRESS_MASK;
+                uint64_t backing = flags & PTE_BACKING_MASK;
                 if (!flushed_all) {
                     if (unmapped_pages < 4U) {
                         mips32_sync_user_color(va, paddr);
@@ -832,9 +845,11 @@ void mmu_unmap_range(AddressSpace* as, uintptr_t start, uintptr_t end) {
                     }
                 }
                 int account = (flags & PTE_USER) != 0
-                    && (flags & PTE_BACKING_MASK) != PTE_BACKING_DEVICE
+                    && backing != PTE_BACKING_DEVICE
                     && as != &kernel_as;
-                if (account) vm_quota_dematerialize(&as->vm, va);
+                if (account && backing == PTE_BACKING_PRIVATE) {
+                    vm_quota_dematerialize(&as->vm, va);
+                }
                 *pte = 0;
                 mapping_frame_release(paddr, flags);
                 if (account) vm_quota_resident_release(&as->vm);
@@ -847,6 +862,15 @@ void mmu_unmap_range(AddressSpace* as, uintptr_t start, uintptr_t end) {
     }
 flush:
     if (unmapped_pages > 0U) mmu_tlb_invalidate_address_space(as);
+}
+
+void mmu_unmap_range(AddressSpace* as, uintptr_t start, uintptr_t end) {
+    mmu_unmap_range_filtered(as, start, end, 0);
+}
+
+void mmu_unmap_vmo_only_range(AddressSpace* as, uintptr_t start,
+                              uintptr_t end) {
+    mmu_unmap_range_filtered(as, start, end, 1);
 }
 
 int mmu_prepare_user_tables(AddressSpace* as, uintptr_t start, uintptr_t end) {
@@ -927,6 +951,16 @@ uintptr_t mmu_get_physical(AddressSpace* as, uintptr_t vaddr) {
     if (!as || !as->pgd) return 0;
     uint64_t* pte = walk_table(as->pgd, vaddr, 0);
     if (!pte || !(*pte & PTE_VALID)) return 0;
+    return pte_to_paddr(*pte);
+}
+
+uintptr_t mmu_get_vmo_physical(AddressSpace* as, uintptr_t vaddr) {
+    if (!as || !as->pgd) return 0;
+    uint64_t* pte = walk_table(as->pgd, vaddr, 0);
+    if (!pte || !(*pte & PTE_VALID) || !(*pte & PTE_USER)
+        || (*pte & PTE_BACKING_MASK) != PTE_BACKING_VM_OBJECT) {
+        return 0;
+    }
     return pte_to_paddr(*pte);
 }
 
@@ -1234,10 +1268,13 @@ void mmu_destroy_user_mapping(AddressSpace* as) {
             if (!(pte & PTE_VALID)) continue;
             if (pte & PTE_USER) {
                 uintptr_t paddr = pte_to_paddr(pte);
-                int account = (pte & PTE_BACKING_MASK) != PTE_BACKING_DEVICE;
+                uint64_t backing = pte & PTE_BACKING_MASK;
+                int account = backing != PTE_BACKING_DEVICE;
                 uintptr_t vaddr = ((uintptr_t)idx0 << MMU_PGD_SHIFT)
                     | ((uintptr_t)idx1 << MMU_PTE_SHIFT);
-                if (account) vm_quota_dematerialize(&as->vm, vaddr);
+                if (account && backing == PTE_BACKING_PRIVATE) {
+                    vm_quota_dematerialize(&as->vm, vaddr);
+                }
                 l2[idx1] = 0ULL;
                 mapping_frame_release(paddr, pte);
                 if (account) vm_quota_resident_release(&as->vm);
