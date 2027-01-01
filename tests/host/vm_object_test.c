@@ -8,10 +8,21 @@
 #include <string.h>
 
 extern NevaStatus vm_object_resize_pager_grow(VmObject* object,
+                                              NevaThread* caller,
                                               uint64_t new_size);
 
-// Include real vm_writeback.c & pager_request.c to test multi-batch msync
-// (> NEVA_MSYNC_MAX_PAGES) and pager-death fault waiter wakeup directly!
+void event_capability_removed(NevaEvent* event, uint32_t holder_pid) {
+    (void)event;
+    (void)holder_pid;
+}
+
+// Include real capability rights/table + vm_writeback.c & pager_request.c to
+// test pager-VMO resize capability gating, multi-batch msync, concurrent
+// writeback abort safety, and pager-death fault waiter wakeup directly!
+#include "../../core/cap/global.c"
+#include "../../core/cap/rights.c"
+#include "../../core/cap/lifecycle.c"
+#include "../../core/cap/table.c"
 #include "../../core/vm_writeback.c"
 #include "../../core/pager_request.c"
 
@@ -32,6 +43,9 @@ static NevaStatus g_last_waiter_status;
 static uint32_t g_last_event_completed;
 static NevaStatus g_last_event_status;
 static uintptr_t g_fake_phys_base = 0x70000000ULL;
+static PagerObject* g_abort_on_enqueue_pager;
+static NevaStatus g_abort_on_enqueue_status = NEVA_STATUS_OK;
+static uint32_t g_abort_on_enqueue_hits;
 
 void* physical_to_kernel(uintptr_t paddr) { return (void*)paddr; }
 int pmm_frame_acquire(uintptr_t physical_address) {
@@ -50,19 +64,6 @@ uint32_t pmm_frame_pincount(uintptr_t physical_address) {
 
 void* kmalloc(size_t size) { return calloc(1, size); }
 void kfree(void* pointer) { free(pointer); }
-
-NevaObject* object_acquire(NevaObject* object) {
-    if (object) object->ref_count++;
-    return object;
-}
-
-void object_release(NevaObject* object) {
-    if (!object || object->ref_count == 0) return;
-    object->ref_count--;
-    if (object->ref_count == 0 && object->vtable && object->vtable->destroy) {
-        object->vtable->destroy(object);
-    }
-}
 
 int copy_to_rpc(const NevaMessage* message, uintptr_t destination,
                 const void* source, size_t size) {
@@ -228,6 +229,18 @@ NevaStatus service_port_enqueue_pager_fault(
         NevaObject* port, uint32_t generation, const NevaPagerFaultV1* fault,
         NevaObject* grant, ServiceKernelCallCompletion completion, void* ctx) {
     (void)port; (void)generation;
+    if (g_abort_on_enqueue_pager && fault->request == PAGER_REQUEST_WRITEBACK) {
+        // Simulate concurrent/synchronous pager retirement freeing all other
+        // active PagerWritebackRecords and their FrameGrants mid-loop (MF-1).
+        PagerObject* dead = g_abort_on_enqueue_pager;
+        NevaStatus err = g_abort_on_enqueue_status;
+        g_abort_on_enqueue_pager = NULL;
+        g_abort_on_enqueue_hits++;
+        // Touch grant before aborting to prove caller retains a live ref.
+        (void)((FrameGrant*)grant)->frame_id;
+        pager_writeback_abort_all(dead, err, NULL);
+        return err;
+    }
     if (g_queued_call_count >= 32U) return NEVA_STATUS_LIMIT_REACHED;
     g_queued_calls[g_queued_call_count++] = (TestQueuedPagerCall){
         .fault = *fault,
@@ -513,25 +526,101 @@ static int test_pager_grow_multibatch_msync_and_death(void) {
     if (!obj) return failed;
     object_acquire(&obj->base);
 
-    // 1. Pager-backed VMO grow via VM_OBJECT_RPC_RESIZE (2 -> 20 pages).
-    NevaThread rpc_caller = { 0 };
+    // 1. Pager-backed VMO grow capability + ownership gating (MF-2).
+    NevaObject other_domain = { .type = NEVA_OBJECT_SERVICE_DOMAIN, .ref_count = 1 };
+    NevaThread unpriv_client = {
+        .id = 5U,
+        .service_domain = (struct NevaServiceDomain*)&other_domain,
+    };
+    NevaThread pager_owner = {
+        .id = 6U,
+        .service_domain = (struct NevaServiceDomain*)&fake_domain,
+    };
+    failed += expect(handle_table_init(&unpriv_client) == 0
+                     && handle_table_init(&pager_owner) == 0,
+                     "handle tables initialized for pager VMO resize auth test");
+
+    // Client holding WRITE|RPC (no ADMIN) must be rejected by capability layer.
+    neva_handle_t client_wo_h = process_handle_register(
+        &unpriv_client, &obj->base,
+        HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+            | HANDLE_RIGHT_INSPECT);
+    // Client holding ADMIN from a different service domain must be rejected by RPC.
+    neva_handle_t client_admin_h = process_handle_register(
+        &unpriv_client, &obj->base,
+        HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+            | HANDLE_RIGHT_ADMIN);
+    // Owning pager holding ADMIN control handle (even without WRITE) must pass.
+    neva_handle_t owner_admin_h = process_handle_register(
+        &pager_owner, &obj->base,
+        HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT
+            | HANDLE_RIGHT_ADMIN);
+
+    failed += expect(
+        process_handle_acquire_rpc(
+            &unpriv_client, client_wo_h, VM_OBJECT_RPC_RESIZE, NULL) == NULL,
+        "pager-backed VMO rejects WRITE-only handle without ADMIN on RESIZE");
+
+    NevaObject* wrong_dom_obj = process_handle_acquire_rpc(
+        &unpriv_client, client_admin_h, VM_OBJECT_RPC_RESIZE, NULL);
+    failed += expect(wrong_dom_obj == &obj->base,
+                     "ADMIN handle acquires pager VMO for ownership check");
+    NevaMessage wrong_dom_msg = {
+        .method = VM_OBJECT_RPC_RESIZE,
+        .arg0 = 20U * USER_PAGE_SIZE,
+        .caller = &unpriv_client,
+    };
+    failed += expect((NevaStatus)(int64_t)obj->base.vtable->rpc(
+                         &obj->base, &wrong_dom_msg) == NEVA_STATUS_ACCESS_DENIED
+                     && obj->size_bytes == 2U * USER_PAGE_SIZE
+                     && obj->generation == 1ULL,
+                     "non-owning service domain rejected on pager VMO grow");
+    if (wrong_dom_obj) object_release(wrong_dom_obj);
+
+    // Anonymous VMO still allows WRITE|RPC without ADMIN.
+    VmObject* anon_vmo = vm_object_create_anonymous(
+        USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE, VM_OBJECT_FLAG_RESIZABLE);
+    failed += expect(anon_vmo != NULL, "anonymous resizable VMO created");
+    if (anon_vmo) {
+        neva_handle_t anon_h = process_handle_register(
+            &unpriv_client, &anon_vmo->base,
+            HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);
+        NevaObject* anon_acq = process_handle_acquire_rpc(
+            &unpriv_client, anon_h, VM_OBJECT_RPC_RESIZE, NULL);
+        failed += expect(anon_acq == &anon_vmo->base,
+                         "anonymous VMO still accepts WRITE|RPC RESIZE without ADMIN");
+        if (anon_acq) object_release(anon_acq);
+        process_handle_release(&unpriv_client, anon_h);
+    }
+
+    // Owning pager with ADMIN handle grows cleanly (2 -> 20 pages) and bumps generation!
+    NevaObject* owner_acq = process_handle_acquire_rpc(
+        &pager_owner, owner_admin_h, VM_OBJECT_RPC_RESIZE, NULL);
+    failed += expect(owner_acq == &obj->base,
+                     "owning pager ADMIN handle acquires VMO for RESIZE");
     NevaMessage grow_msg = {
         .method = VM_OBJECT_RPC_RESIZE,
         .arg0 = 20U * USER_PAGE_SIZE,
-        .caller = &rpc_caller,
+        .caller = &pager_owner,
     };
     failed += expect((NevaStatus)(int64_t)obj->base.vtable->rpc(
                          &obj->base, &grow_msg) == NEVA_STATUS_OK
-                     && obj->size_bytes == 20U * USER_PAGE_SIZE,
-                     "pager-backed VMO grows cleanly via VM_OBJECT_RPC_RESIZE");
+                     && obj->size_bytes == 20U * USER_PAGE_SIZE
+                     && obj->generation == 2ULL,
+                     "owning pager grows VMO via VM_OBJECT_RPC_RESIZE and increments generation");
+    if (owner_acq) object_release(owner_acq);
 
     // Shrink via RPC rejected (shrink must use PAGER_INVALIDATE_TRUNCATE).
     NevaMessage shrink_msg = grow_msg;
     shrink_msg.arg0 = 4U * USER_PAGE_SIZE;
     failed += expect((NevaStatus)(int64_t)obj->base.vtable->rpc(
                          &obj->base, &shrink_msg) == NEVA_STATUS_NOT_SUPPORTED
-                     && obj->size_bytes == 20U * USER_PAGE_SIZE,
+                     && obj->size_bytes == 20U * USER_PAGE_SIZE
+                     && obj->generation == 2ULL,
                      "pager-backed VMO rejects shrink via VM_OBJECT_RPC_RESIZE");
+
+    process_handle_release_all(&unpriv_client);
+    process_handle_release_all(&pager_owner);
 
     // 2. Multi-batch SYS_MSYNC over 20 dirty pages (> NEVA_MSYNC_MAX_PAGES=8):
     //    must chain 3 batches (8 + 8 + 4) without ever exceeding 8 concurrent!
@@ -608,11 +697,53 @@ static int test_pager_grow_multibatch_msync_and_death(void) {
                      && g_last_event_status == NEVA_STATUS_OK,
                      "20-page msync completes across 3 batches (8+8+4) with 0 dirty remaining");
 
+    // 2b. MF-1 regression: multi-page batch writeback where index 0 hits
+    //     PEER_CLOSED and aborts all remaining pager->writebacks mid-loop!
+    for (uint64_t p = 0; p < 4U; p++) {
+        VmObjectResidentPage* res = vm_object_resident_find_locked(
+            obj, obj->generation, p);
+        if (res) {
+            res->dirty_generation = 100U + p;
+            obj->dirty_pages++;
+        }
+    }
+    g_queued_call_count = 0U;
+    g_last_event_completed = 0U;
+    g_last_event_status = NEVA_STATUS_OK;
+    g_abort_on_enqueue_pager = &pager;
+    g_abort_on_enqueue_status = NEVA_STATUS_PEER_CLOSED;
+    g_abort_on_enqueue_hits = 0U;
+    blocked = 0;
+    NevaStatus uaf_st = vm_writeback_sync(
+        &msync_caller, USER_MMAP_BASE, 4U * USER_PAGE_SIZE,
+        0, NEVA_DEADLINE_INFINITE, &frame, &blocked);
+    failed += expect(uaf_st == NEVA_STATUS_IO && blocked == 0
+                     && g_abort_on_enqueue_hits == 1U
+                     && pager.writebacks == NULL
+                     && g_last_event_status == NEVA_STATUS_IO,
+                     "multi-page writeback handles mid-loop pager abort safely without UAF");
+    // Reset dirty pages for subsequent tests.
+    for (uint64_t p = 0; p < 4U; p++) {
+        VmObjectResidentPage* res = vm_object_resident_find_locked(
+            obj, obj->generation, p);
+        if (res) {
+            res->dirty_generation = 0;
+            res->dirty_error = NEVA_STATUS_OK;
+        }
+    }
+    obj->dirty_pages = 0U;
+
     // 3. Pager death after SERVICE_REPLY(OK) wakes ALL acknowledged fault waiters!
-    // Grow VMO by 2 pages so pages 20 and 21 are non-resident.
-    failed += expect(vm_object_resize_pager_grow(obj, 22U * USER_PAGE_SIZE)
-                         == NEVA_STATUS_OK,
-                     "grow pager VMO for death test");
+    // Grow VMO by 2 pages so pages 20 and 21 are non-resident (also verify
+    // existing resident pages advance to generation 3!).
+    uint64_t gen_before_grow2 = obj->generation;
+    failed += expect(vm_object_resize_pager_grow(obj, &pager_owner,
+                                                 22U * USER_PAGE_SIZE)
+                         == NEVA_STATUS_OK
+                     && obj->generation == gen_before_grow2 + 1ULL
+                     && vm_object_resident_find_locked(obj, obj->generation, 0U)
+                            != NULL,
+                     "grow pager VMO advances generation and resident page generations");
     g_queued_call_count = 0U;
     g_woken_waiters = 0U;
     g_last_waiter_status = NEVA_STATUS_OK;
@@ -676,7 +807,8 @@ static int test_pager_grow_multibatch_msync_and_death(void) {
                      && g_last_waiter_status == NEVA_STATUS_PEER_CLOSED
                      && pager.generation == 2ULL
                      && pager.in_flight_requests == 0U
-                     && vm_object_resize_pager_grow(obj, 24U * USER_PAGE_SIZE)
+                     && vm_object_resize_pager_grow(obj, &pager_owner,
+                                                    24U * USER_PAGE_SIZE)
                             == NEVA_STATUS_STALE,
                      "retiring pager binding bumps generation and wakes acknowledged waiter");
     pager_request_snapshot_release(&req_c);

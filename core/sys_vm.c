@@ -1064,6 +1064,24 @@ int64_t sys_vm_mremap(NevaThread* current, uintptr_t old_address,
         &as->vm.areas, &moved, 1, old_address, old_end, &replace);
     if (status != NEVA_STATUS_OK) goto out_object;
 
+    if (thread_cred_snapshot(current).euid != 0U) {
+        int64_t final_areas = (int64_t)as->vm.areas.area_count
+            + (int64_t)replace.net_area_delta;
+        int64_t final_uncommitted = (int64_t)as->vm.areas.uncommitted_count
+            + (int64_t)replace.net_uncommitted_delta;
+        if ((replace.net_area_delta > 0
+             && (final_areas > (int64_t)VM_UNPRIVILEGED_MAX_AREAS
+                 || vm_area_pool_available()
+                        <= VM_AREA_POOL_PRIVILEGED_RESERVE))
+            || (replace.net_uncommitted_delta > 0
+                && final_uncommitted
+                       > (int64_t)VM_UNPRIVILEGED_MAX_UNCOMMITTED_AREAS)) {
+            vm_area_replace_cancel(&replace);
+            status = NEVA_STATUS_QUOTA_EXCEEDED;
+            goto out_object;
+        }
+    }
+
     if (((flags & NEVA_MREMAP_FIXED) != 0
          && mmu_prepare_split_range(as, new_start,
                                     new_start + rounded_new_len) < 0)

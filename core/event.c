@@ -460,6 +460,7 @@ NevaStatus waitset_add(NevaWaitSet* set, NevaEvent* event, uint64_t key,
             e->set = set;
             e->event = (NevaEvent*)object_acquire(&event->base);
             e->key = key;
+            e->generation++;
             e->flags = flags;
             e->ready_status = NEVA_STATUS_OK;
             e->active = 1U;
@@ -551,6 +552,7 @@ NevaStatus waitset_del(NevaWaitSet* set, NevaEvent* event) {
         released = e->event;
         e->event = NULL;
         e->active = 0U;
+        e->generation++;
         if (set->entry_count > 0U) set->entry_count--;
         status = NEVA_STATUS_OK;
         break;

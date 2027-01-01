@@ -1,6 +1,7 @@
 #include "physical_access.h"
 #include "arch_cpu.h"
 #include "arch_mmu.h"
+#include "arch_trap.h"
 #include "vm_fault.h"
 
 #include "device_abi.h"
@@ -23,7 +24,7 @@ extern void pager_object_retire_binding(PagerObject* pager,
 #endif
 
 #define VM_FAULT_AROUND_PAGES 16U
-#define VM_USER_PAGER_TIMEOUT_MS 5000ULL
+#define VM_USER_PAGER_TIMEOUT_MS 2000ULL
 
 extern void* kmalloc(size_t size);
 extern void kfree(void* pointer);
@@ -1320,6 +1321,11 @@ static const VmArea* vm_fault_try_grow_stack_locked(
     if (min_stack_base < USER_MMAP_TOP + USER_PAGE_SIZE) {
         min_stack_base = USER_MMAP_TOP + USER_PAGE_SIZE;
     }
+    // Reject callers whose active SP is outside the grow-down stack arena
+    // (for example, executing on a pthread stack or sigaltstack in mmap).
+    if (user_sp < min_stack_base) {
+        return NULL;
+    }
     uintptr_t target_page = page_floor(address);
     if (target_page < min_stack_base) {
         return NULL;
@@ -1386,18 +1392,60 @@ void vm_fault_handle_user(NevaThread* thread, uintptr_t address,
         as, address, access, area, irq_state);
 }
 
-static int vm_user_pager_wait_allowed(void) {
 #ifndef NEVA_HOST_TEST
+// Cap concurrent non-preemptible kernel pager spin-waiters strictly below
+// online_cpus so at least one CPU always remains schedulable for EL0 pagers.
+static volatile uint32_t g_vm_user_pager_waiters = 0U;
+
+static uint32_t vm_user_online_cpu_count(void) {
     uint32_t online = 0U;
     for (uint32_t cpu = 0U; cpu < g_cpu_count && cpu < MAX_CPUS; cpu++) {
         if (__atomic_load_n(&g_cpu_locals[cpu].online, __ATOMIC_ACQUIRE)) {
             online++;
         }
     }
-    return online > 1U;
+    return online;
+}
+
+static int vm_user_pager_wait_try_acquire(void) {
+    uint32_t online = vm_user_online_cpu_count();
+    if (online <= 1U) return 0;
+    uint32_t limit = online - 1U;
+    uint32_t cur = __atomic_load_n(&g_vm_user_pager_waiters, __ATOMIC_ACQUIRE);
+    while (cur < limit) {
+        if (__atomic_compare_exchange_n(
+                &g_vm_user_pager_waiters, &cur, cur + 1U, 0,
+                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void vm_user_pager_wait_release(void) {
+    __atomic_fetch_sub(&g_vm_user_pager_waiters, 1U, __ATOMIC_RELEASE);
+}
 #else
+static int vm_user_pager_wait_try_acquire(void) {
     return 1;
+}
+
+static void vm_user_pager_wait_release(void) {}
 #endif
+
+static uintptr_t vm_user_current_sp(const AddressSpace* as) {
+    NevaThread* current = scheduler_current_thread();
+    if (!current || current->address_space != as || !current->k_stack) {
+        return 0;
+    }
+    // Both AArch64 and MIPS32 reserve the top TrapFrame slot of every user
+    // thread's 16 KiB kernel stack for its active EL0 exception/syscall frame.
+    const TrapFrame* frame = (const TrapFrame*)(const void*)(
+        (const uint8_t*)current->k_stack + 16384U - sizeof(TrapFrame));
+    if (!arch_trap_frame_is_user(frame)) {
+        return 0;
+    }
+    return arch_trap_frame_user_sp(frame);
 }
 
 static NevaStatus vm_user_prepare_pager_page(AddressSpace* as,
@@ -1439,6 +1487,7 @@ static NevaStatus vm_user_prepare_pager_page(AddressSpace* as,
     NevaStatus status = NEVA_STATUS_FAULT;
 
     if (is_shared && access == VM_ACCESS_WRITE && mapped_vmo != 0) {
+        int wait_slot = 0;
 #ifndef NEVA_HOST_TEST
         uint64_t deadline = timekeeping_deadline_after_ms_ns(
             VM_USER_PAGER_TIMEOUT_MS);
@@ -1455,10 +1504,16 @@ static NevaStatus vm_user_prepare_pager_page(AddressSpace* as,
                 status = NEVA_STATUS_BUSY;
                 break;
             }
-            if (dirty_st != NEVA_STATUS_WOULD_BLOCK
-                || !vm_user_pager_wait_allowed()) {
+            if (dirty_st != NEVA_STATUS_WOULD_BLOCK) {
                 status = NEVA_STATUS_FAULT;
                 break;
+            }
+            if (!wait_slot) {
+                if (!vm_user_pager_wait_try_acquire()) {
+                    status = NEVA_STATUS_FAULT;
+                    break;
+                }
+                wait_slot = 1;
             }
 #ifndef NEVA_HOST_TEST
             if ((current && __atomic_load_n(&current->state, __ATOMIC_ACQUIRE)
@@ -1473,6 +1528,7 @@ static NevaStatus vm_user_prepare_pager_page(AddressSpace* as,
             break;
 #endif
         }
+        if (wait_slot) vm_user_pager_wait_release();
         object_release(&pager->base);
         vm_area_backing_release(backing);
         vm_area_backing_reap_deferred();
@@ -1502,12 +1558,6 @@ static NevaStatus vm_user_prepare_pager_page(AddressSpace* as,
         return NEVA_STATUS_BUSY;
     }
 
-    if (!vm_user_pager_wait_allowed()) {
-        object_release(&pager->base);
-        vm_area_backing_release(backing);
-        vm_area_backing_reap_deferred();
-        return NEVA_STATUS_FAULT;
-    }
     if (current && pager->service_domain == (NevaObject*)current->service_domain) {
         uint64_t pager_irq = spinlock_acquire_irqsave(&pager->lock);
         if (pager->recursion_rejects != UINT64_MAX) {
@@ -1521,11 +1571,19 @@ static NevaStatus vm_user_prepare_pager_page(AddressSpace* as,
         return NEVA_STATUS_FAULT;
     }
 
+    if (!vm_user_pager_wait_try_acquire()) {
+        object_release(&pager->base);
+        vm_area_backing_release(backing);
+        vm_area_backing_reap_deferred();
+        return NEVA_STATUS_FAULT;
+    }
+
     int dep_admitted = 0;
     if (current && current->service_pager_id != 0) {
         NevaStatus dep = pager_dependency_admit(
             current, current->service_pager_id, pager->pager_id);
         if (dep != NEVA_STATUS_OK) {
+            vm_user_pager_wait_release();
             object_release(&pager->base);
             vm_area_backing_release(backing);
             vm_area_backing_reap_deferred();
@@ -1538,6 +1596,7 @@ static NevaStatus vm_user_prepare_pager_page(AddressSpace* as,
     NevaStatus req_st = pager_request_begin(
         pager, object, page_index, pager_access_from_vm(access), &snapshot);
     if (req_st == NEVA_STATUS_ALREADY_EXISTS || req_st == NEVA_STATUS_BUSY) {
+        vm_user_pager_wait_release();
         if (dep_admitted) pager_dependency_release(current);
         object_release(&pager->base);
         vm_area_backing_release(backing);
@@ -1545,6 +1604,7 @@ static NevaStatus vm_user_prepare_pager_page(AddressSpace* as,
         return NEVA_STATUS_BUSY;
     }
     if (req_st != NEVA_STATUS_OK) {
+        vm_user_pager_wait_release();
         if (dep_admitted) pager_dependency_release(current);
         object_release(&pager->base);
         vm_area_backing_release(backing);
@@ -1557,6 +1617,7 @@ static NevaStatus vm_user_prepare_pager_page(AddressSpace* as,
         NevaStatus pub = pager_request_publish(&snapshot);
         if (pub != NEVA_STATUS_OK) {
             pager_request_snapshot_release(&snapshot);
+            vm_user_pager_wait_release();
             if (dep_admitted) pager_dependency_release(current);
             object_release(&pager->base);
             vm_area_backing_release(backing);
@@ -1582,6 +1643,7 @@ static NevaStatus vm_user_prepare_pager_page(AddressSpace* as,
         arch_cpu_wait_event();
     }
 #endif
+    vm_user_pager_wait_release();
 
     int terminal = __atomic_load_n(&snapshot.request->state, __ATOMIC_ACQUIRE)
         == PAGER_REQUEST_STATE_TERMINAL;
@@ -1611,6 +1673,7 @@ static NevaStatus validate_vma_range_locked(AddressSpace* as,
                                             uintptr_t address,
                                             uintptr_t end,
                                             VmAccessType access) {
+    uintptr_t user_sp = vm_user_current_sp(as);
     uintptr_t cursor = address;
     while (cursor < end) {
         const VmArea* area = vm_area_find(&as->vm.areas, cursor);
@@ -1618,7 +1681,7 @@ static NevaStatus validate_vma_range_locked(AddressSpace* as,
                       && area->owner_id == VM_OWNER_STACK_GUARD)) {
             VmFaultResult grow_fail = VM_FAULT_INVALID;
             const VmArea* grown = vm_fault_try_grow_stack_locked(
-                as, cursor, cursor, access, &grow_fail);
+                as, cursor, user_sp, access, &grow_fail);
             if (grown) {
                 area = grown;
             } else if (grow_fail == VM_FAULT_NO_MEMORY) {

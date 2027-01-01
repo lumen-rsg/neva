@@ -237,6 +237,7 @@ void trap_sys_waitset_ctl(TrapFrame* frame) {
 
 static uint32_t waitset_pop_chunk(NevaWaitSet* set,
                                   NevaWaitSetEntry** popped_out,
+                                  uint64_t* popped_gen_out,
                                   NevaWaitSetReadyItem* items_out,
                                   uint32_t max_items) {
     uint32_t got = 0U;
@@ -255,6 +256,7 @@ static uint32_t waitset_pop_chunk(NevaWaitSet* set,
         NevaStatus st = e->event ? event_state_peek(e->event) : e->ready_status;
         if (st == NEVA_STATUS_WOULD_BLOCK) st = e->ready_status;
         popped_out[got] = e;
+        popped_gen_out[got] = e->generation;
         items_out[got].key = e->key;
         items_out[got].flags = e->flags;
         items_out[got].status = (int32_t)st;
@@ -267,16 +269,20 @@ static uint32_t waitset_pop_chunk(NevaWaitSet* set,
 
 static void waitset_requeue_chunk(NevaWaitSet* set,
                                   NevaWaitSetEntry* const* popped,
+                                  const uint64_t* popped_gen,
                                   const NevaWaitSetReadyItem* items,
                                   uint32_t count) {
-    if (!set || !popped || !items || count == 0U) return;
+    if (!set || !popped || !popped_gen || !items || count == 0U) return;
     NevaEvent* wake = NULL;
     uint64_t irq = spinlock_acquire_irqsave(&set->lock);
     if (!set->destroyed) {
         uint32_t prev_ready = set->ready_count;
         for (uint32_t i = count; i > 0U; i--) {
             NevaWaitSetEntry* e = popped[i - 1U];
-            if (!e->active || e->ready || e->set != set) continue;
+            if (!e->active || e->ready || e->set != set
+                || e->generation != popped_gen[i - 1U]) {
+                continue;
+            }
             e->ready_status = (NevaStatus)items[i - 1U].status;
             e->ready = 1U;
             e->ready_prev = NULL;
@@ -306,17 +312,18 @@ static int64_t waitset_drain_to_user(NevaWaitSet* set, AddressSpace* as,
     }
     NevaWaitSetReadyItem chunk[32];
     NevaWaitSetEntry* popped[32];
+    uint64_t popped_gen[32];
     uint32_t total = 0U;
     while (total < max_items) {
         uint32_t want = max_items - total;
         if (want > 32U) want = 32U;
-        uint32_t got = waitset_pop_chunk(set, popped, chunk, want);
+        uint32_t got = waitset_pop_chunk(set, popped, popped_gen, chunk, want);
         if (got == 0U) break;
         if (copy_to_user(as,
                          out_va + (size_t)total * sizeof(NevaWaitSetReadyItem),
                          chunk,
                          (size_t)got * sizeof(NevaWaitSetReadyItem)) < 0) {
-            waitset_requeue_chunk(set, popped, chunk, got);
+            waitset_requeue_chunk(set, popped, popped_gen, chunk, got);
             return total > 0U ? (int64_t)total : (int64_t)NEVA_STATUS_FAULT;
         }
         total += got;

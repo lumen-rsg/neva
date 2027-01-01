@@ -1,6 +1,7 @@
 #include "cap_internal.h"
 #include "event.h"
 #include "shm.h"
+#include "vm_object.h"
 
 HandleEntry* cap_entry_locked(NevaThread* t, ProcessHandleTable* table,
                               neva_handle_t handle) {
@@ -204,6 +205,17 @@ NevaObject* process_handle_acquire_rpc(NevaThread* t, neva_handle_t handle,
         // Allow non-mutating SHM_RPC_QUERY on any readable SHM capability.
         if (entry->obj->type == NEVA_OBJECT_SHM && method == SHM_RPC_QUERY) {
             required = cap_rpc_method_rights(entry->obj->type, method);
+        }
+        // Pager-backed VMO resize is a privileged pager-control operation:
+        // ordinary MAP_SHARED|PROT_WRITE clients carry HANDLE_RIGHT_WRITE
+        // without ADMIN and must never resize a file VMO unilaterally.
+        if (entry->obj->type == NEVA_OBJECT_VM_OBJECT
+            && method == VM_OBJECT_RPC_RESIZE) {
+            const VmObject* vmo = (const VmObject*)entry->obj;
+            if ((vmo->flags & VM_OBJECT_FLAG_PAGER_BACKED) != 0
+                || vmo->pager != NULL) {
+                required = HANDLE_RIGHT_RPC | HANDLE_RIGHT_ADMIN;
+            }
         }
         if ((entry->rights & required) == required) {
             obj = entry->obj;

@@ -292,6 +292,14 @@ NevaStatus vm_object_truncate(VmObject* object, uint64_t offset,
                         waiter->object_generation = new_generation;
                     }
                 }
+                for (PagerWritebackRecord* wb = object->pager->writebacks;
+                     wb; wb = wb->next) {
+                    if (wb->object != object) continue;
+                    wb->object_generation = new_generation;
+                    if (wb->grant) {
+                        wb->grant->object_generation = new_generation;
+                    }
+                }
                 for (VmObjectResidentPage* page = object->resident;
                      page; page = page->next) {
                     page->object_generation = new_generation;

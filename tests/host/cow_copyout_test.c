@@ -43,6 +43,12 @@ void object_release(NevaObject* object) {
     if (object && object->ref_count > 0) object->ref_count--;
 }
 NevaThread* scheduler_current_thread(void) { return &g_current_thread; }
+int arch_trap_frame_is_user(const TrapFrame* frame) {
+    return frame != NULL && (frame->spsr_el1 & 0xFULL) == 0ULL;
+}
+uintptr_t arch_trap_frame_user_sp(const TrapFrame* frame) {
+    return frame ? (uintptr_t)frame->sp_el0 : 0;
+}
 int fault_access_load_u8(const uint8_t* source, uint8_t* value) { *value = *source; return 0; }
 int fault_access_store_u8(uint8_t* destination, uint8_t value) { *destination = value; return 0; }
 int fault_access_copy(void* destination, const void* source, size_t size) {
@@ -280,9 +286,49 @@ static void test_copy_user_stack_growth(void) {
     assert(vm_area_insert(&as.vm.areas, &guard) == NEVA_STATUS_OK);
     assert(vm_area_insert(&as.vm.areas, &stack) == NEVA_STATUS_OK);
 
-    // Target 2 pages below initial USER_STACK_BASE: must grow stack + fault in!
+    // Prepare a real 16 KiB kernel stack with the active EL0 TrapFrame at top.
+    uint8_t* kstack = (uint8_t*)calloc(1, 16384U);
+    assert(kstack != NULL);
+    TrapFrame* user_frame = (TrapFrame*)(void*)(kstack + 16384U - sizeof(TrapFrame));
+    memset(&g_current_thread, 0, sizeof(g_current_thread));
+    g_current_thread.address_space = &as;
+    g_current_thread.k_stack = kstack;
+
     uintptr_t target = USER_STACK_BASE - 2U * USER_PAGE_SIZE + 128U;
     const uint64_t payload = 0xCAFEBABE11223344ULL;
+
+    // MF-3a: Wild pointer well below active user SP must NOT expand stack!
+    user_frame->spsr_el1 = 0ULL; // EL0t
+    user_frame->sp_el0 = USER_STACK_BASE + 2048U;
+    assert(copy_to_user(&as, target, &payload, sizeof(payload)) == -1);
+    assert(vm_area_find(&as.vm.areas, target) == NULL);
+    // Stack guard page below live SP must also fail closed without growing.
+    uintptr_t guard_va = USER_STACK_BASE - USER_PAGE_SIZE + 64U;
+    assert(copy_from_user(&as, (void*)&user_frame->x[0], guard_va, 8U) == -1);
+    assert(vm_area_find(&as.vm.areas, USER_STACK_BASE)->start == USER_STACK_BASE);
+
+    // MF-3b: Thread running on sigaltstack / pthread stack in mmap must NOT
+    // expand the main grow-down stack on a wild pointer below USER_STACK_BASE!
+    user_frame->sp_el0 = USER_MMAP_BASE + USER_PAGE_SIZE;
+    assert(copy_to_user(&as, target, &payload, sizeof(payload)) == -1);
+    assert(vm_area_find(&as.vm.areas, target) == NULL);
+
+    // MF-3c: Cross-AS copy or kernel TrapFrame must NOT expand target stack!
+    user_frame->sp_el0 = target;
+    user_frame->spsr_el1 = 0x5ULL; // EL1h kernel frame
+    assert(copy_to_user(&as, target, &payload, sizeof(payload)) == -1);
+    assert(vm_area_find(&as.vm.areas, target) == NULL);
+    user_frame->spsr_el1 = 0ULL;
+    AddressSpace other_as;
+    memset(&other_as, 0, sizeof(other_as));
+    g_current_thread.address_space = &other_as;
+    assert(copy_to_user(&as, target, &payload, sizeof(payload)) == -1);
+    assert(vm_area_find(&as.vm.areas, target) == NULL);
+    g_current_thread.address_space = &as;
+
+    // Legitimate stack buffer at active user SP (2 pages below initial
+    // USER_STACK_BASE): must grow stack + fault in cleanly!
+    user_frame->sp_el0 = target;
     assert(copy_to_user(&as, target, &payload, sizeof(payload)) == 0);
     const VmArea* grown = vm_area_find(&as.vm.areas, target);
     assert(grown != NULL && grown->kind == VM_AREA_STACK
@@ -293,7 +339,10 @@ static void test_copy_user_stack_growth(void) {
 
     // Access past USER_STACK_MAX_BYTES ceiling must still fail closed.
     uintptr_t too_low = USER_STACK_TOP - USER_STACK_MAX_BYTES - USER_PAGE_SIZE;
+    user_frame->sp_el0 = too_low;
     assert(copy_to_user(&as, too_low, &payload, sizeof(payload)) == -1);
+    g_current_thread.k_stack = NULL;
+    free(kstack);
     vm_area_map_destroy(&as.vm.areas);
 }
 

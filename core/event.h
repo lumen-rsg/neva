@@ -28,6 +28,7 @@ typedef struct NevaWaitSetEntry {
     struct NevaWaitSet* set;
     NevaEvent* event;
     uint64_t key;
+    uint64_t generation;
     uint32_t flags;
     NevaStatus ready_status;
     uint8_t active;

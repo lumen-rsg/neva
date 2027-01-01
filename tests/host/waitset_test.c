@@ -92,9 +92,18 @@ int user_range_accessible(AddressSpace* as, uintptr_t va, size_t size, int w) {
     (void)as; (void)va; (void)size; (void)w;
     return g_range_accessible;
 }
+static void (*g_copy_fault_hook)(void);
+
 int copy_to_user(AddressSpace* as, uintptr_t dst, const void* src, size_t n) {
     (void)as;
-    if (g_copy_fail_after == 0) return -1;
+    if (g_copy_fail_after == 0) {
+        if (g_copy_fault_hook) {
+            void (*hook)(void) = g_copy_fault_hook;
+            g_copy_fault_hook = NULL;
+            hook();
+        }
+        return -1;
+    }
     if (g_copy_fail_after > 0) g_copy_fail_after--;
     memcpy((void*)dst, src, n);
     return 0;
@@ -207,6 +216,15 @@ void scheduler_event_destroy(NevaEvent* event) {
 void scheduler_event_capability_removed(NevaEvent* event, uint32_t holder_pid) {
     g_cap_removed_event = event;
     g_cap_removed_pid = holder_pid;
+}
+
+static NevaWaitSet* g_aba_ws;
+static NevaEvent* g_aba_ev_a;
+static NevaEvent* g_aba_ev_b;
+
+static void aba_recycle_slot_hook(void) {
+    assert(waitset_del(g_aba_ws, g_aba_ev_a) == NEVA_STATUS_OK);
+    assert(waitset_add(g_aba_ws, g_aba_ev_b, 0xBBBBULL, 0U) == NEVA_STATUS_OK);
 }
 
 int main(void) {
@@ -364,6 +382,44 @@ int main(void) {
 
     object_release(&ws_fault->base);
     for (uint32_t i = 0U; i < 35U; i++) object_release(&fev[i]->base);
+
+    // 9d. MF-4 ABA slot-reuse regression: while copy_to_user runs unlocked and
+    //     faults, a concurrent thread deletes event_A and adds unready event_B
+    //     into the exact same WaitSet slot; requeue MUST NOT corrupt event_B!
+    NevaWaitSet* ws_aba = waitset_create(4);
+    assert(ws_aba != NULL);
+    object_acquire(&ws_aba->base);
+    NevaEvent* ev_a = event_create(0, 1);
+    NevaEvent* ev_b = event_create(0, 1);
+    assert(ev_a != NULL && ev_b != NULL);
+    object_acquire(&ev_a->base);
+    object_acquire(&ev_b->base);
+    assert(waitset_add(ws_aba, ev_a, 0xAAAAULL, 0U) == NEVA_STATUS_OK);
+    uint64_t gen_a = ws_aba->entries[0].generation;
+    assert(event_complete(ev_a, NEVA_STATUS_PEER_CLOSED) == NEVA_STATUS_OK);
+    assert(ws_aba->ready_count == 1U);
+
+    g_aba_ws = ws_aba;
+    g_aba_ev_a = ev_a;
+    g_aba_ev_b = ev_b;
+    g_range_accessible = 1;
+    g_copy_fail_after = 0;
+    g_copy_fault_hook = aba_recycle_slot_hook;
+    NevaWaitSetReadyItem aba_out[4] = { 0 };
+    int64_t aba_res = waitset_drain_to_user(
+        ws_aba, &g_cur_as, (uintptr_t)aba_out, 4U);
+    assert(aba_res == NEVA_STATUS_FAULT);
+    assert(ws_aba->ready_count == 0U);
+    assert(ws_aba->entries[0].active == 1U
+           && ws_aba->entries[0].event == ev_b
+           && ws_aba->entries[0].key == 0xBBBBULL
+           && ws_aba->entries[0].ready == 0U
+           && ws_aba->entries[0].ready_status == NEVA_STATUS_OK
+           && ws_aba->entries[0].generation > gen_a);
+    g_copy_fail_after = -1;
+    object_release(&ws_aba->base);
+    object_release(&ev_a->base);
+    object_release(&ev_b->base);
 
     // 10. Non-blocking deadline == 0 poll for service_deadline_expired,
     //     service_syscall_wait, and service_syscall_recv!

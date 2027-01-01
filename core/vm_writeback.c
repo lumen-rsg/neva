@@ -73,8 +73,10 @@ typedef struct {
     uintptr_t physical_address;
     uint64_t object_generation;
     uint64_t dirty_generation;
+    uint64_t attempt_id;
     PagerWritebackRecord* existing;
     PagerWritebackRecord* record;
+    FrameGrant* grant_ref;
     WritebackDelivery* delivery;
     WritebackBatchPageState state;
 } WritebackBatchPage;
@@ -900,12 +902,17 @@ retry_snapshot:
     record->state = PAGER_WRITEBACK_ACTIVE;
 
     PagerObject* pager = object->pager;
+    uint64_t attempt_id = 0;
+    uint64_t pager_generation = 0;
+    FrameGrant* grant_ref = NULL;
+    NevaEvent* completion_ref = NULL;
     object_irq_state = spinlock_acquire_irqsave(&object->lock);
     uint64_t pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
     resident = resident_find(
         object, object_generation, page_index, physical_address);
-    if (__atomic_load_n(&object->rmap_generation, __ATOMIC_ACQUIRE)
-            != space_set.rmap_generation
+    if (object->revoked || object->pager_generation != pager->generation
+        || __atomic_load_n(&object->rmap_generation, __ATOMIC_ACQUIRE)
+               != space_set.rmap_generation
         || !resident || resident->dirty_generation != dirty_generation
         || resident->pending_dirty_generation != 0
         || resident->writeback_generation != 0
@@ -933,7 +940,14 @@ retry_snapshot:
             physical_address, 1);
     }
     if (status == NEVA_STATUS_OK) {
-        record->attempt_id = pager->next_writeback_id++;
+        attempt_id = pager->next_writeback_id++;
+        pager_generation = pager->generation;
+        record->attempt_id = attempt_id;
+        grant_ref = (FrameGrant*)object_acquire(&grant->base);
+        if (completion_out) {
+            completion_ref = (NevaEvent*)object_acquire(
+                &record->completion_event->base);
+        }
         resident->writeback_generation = dirty_generation;
         resident->dirty_generation = 0;
         record->next = pager->writebacks;
@@ -953,10 +967,13 @@ retry_snapshot:
         }
         goto release_spaces;
     }
+    // Ownership of record (and its grant ref) transferred to pager->writebacks;
+    // use only pre-unlock snapshots and grant_ref after unlocking.
+    record = NULL;
+    grant = NULL;
 
     if (completion_out) {
-        *completion_out = (NevaEvent*)object_acquire(
-            &record->completion_event->base);
+        *completion_out = completion_ref;
     }
 
     *delivery = (WritebackDelivery){
@@ -964,7 +981,7 @@ retry_snapshot:
         .object_id = object->object_id,
         .page_index = page_index,
         .dirty_generation = dirty_generation,
-        .attempt_id = record->attempt_id,
+        .attempt_id = attempt_id,
     };
     NevaPagerFaultV1 notification = {
         .magic = NEVA_PAGER_FAULT_MAGIC,
@@ -974,21 +991,27 @@ retry_snapshot:
         .access = PAGER_ACCESS_WRITE,
         .fault_cookie = dirty_generation,
         .pager_id = pager->pager_id,
-        .pager_generation = pager->generation,
+        .pager_generation = pager_generation,
         .object_id = object->object_id,
         .object_generation = object_generation,
         .page_index = page_index,
     };
     status = service_port_enqueue_pager_fault(
         pager->service_port, pager->service_port_generation,
-        &notification, &grant->base,
+        &notification, &grant_ref->base,
         writeback_delivery_complete, delivery);
+    object_release(&grant_ref->base);
     if (status != NEVA_STATUS_OK) {
         object_release(&delivery->pager->base);
         kfree(delivery);
         (void)pager_writeback_complete_attempt(
             pager, object->object_id, page_index, dirty_generation,
-            0, NEVA_STATUS_IO, NULL, record->attempt_id);
+            0, NEVA_STATUS_IO, NULL, attempt_id);
+#ifndef NEVA_HOST_TEST
+        if (status == NEVA_STATUS_PEER_CLOSED || status == NEVA_STATUS_STALE) {
+            pager_object_retire_binding(pager, NULL);
+        }
+#endif
     }
 
 release_spaces:
@@ -1004,8 +1027,10 @@ static void writeback_batch_pages_release(
     if (!pages) return;
     for (uint32_t index = 0; index < page_count; index++) {
         WritebackBatchPage* page = &pages[index];
+        if (page->grant_ref) object_release(&page->grant_ref->base);
         if (page->record) writeback_record_release(page->record);
         kfree(page->delivery);
+        page->grant_ref = NULL;
         page->record = NULL;
         page->delivery = NULL;
     }
@@ -1143,8 +1168,10 @@ static NevaStatus vm_writeback_start_object_pages(
         object_irq_state = spinlock_acquire_irqsave(&object->lock);
         pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
         uint32_t new_pages = 0;
-        if (__atomic_load_n(&object->rmap_generation, __ATOMIC_ACQUIRE)
-            != space_set.rmap_generation) {
+        uint64_t pager_generation = pager->generation;
+        if (object->revoked || object->pager_generation != pager->generation
+            || __atomic_load_n(&object->rmap_generation, __ATOMIC_ACQUIRE)
+                   != space_set.rmap_generation) {
             status = NEVA_STATUS_STALE;
         }
         for (uint32_t index = 0;
@@ -1214,6 +1241,9 @@ static NevaStatus vm_writeback_start_object_pages(
                         object, page->object_generation, page->page_index,
                         page->physical_address);
                     record->attempt_id = pager->next_writeback_id++;
+                    page->attempt_id = record->attempt_id;
+                    page->grant_ref = (FrameGrant*)object_acquire(
+                        &record->grant->base);
                     resident->writeback_generation = page->dirty_generation;
                     resident->dirty_generation = 0;
                     record->next = pager->writebacks;
@@ -1223,6 +1253,9 @@ static NevaStatus vm_writeback_start_object_pages(
                     writeback_batch_attach_locked(
                         record, &batch->members[index], batch);
                 }
+                // Ownership transferred to pager->writebacks; never dereference
+                // page->record after unlocking.
+                page->record = NULL;
             }
             audit_metric_add(AUDIT_METRIC_PAGER_WRITEBACK_STARTED, new_pages);
         }
@@ -1235,11 +1268,23 @@ static NevaStatus vm_writeback_start_object_pages(
             goto release_batch_retry;
         }
 
+        int retire_pager = 0;
         for (uint32_t index = 0; index < page_count; index++) {
             WritebackBatchPage* page = &pages[index];
             if (page->state != WRITEBACK_BATCH_NEW) continue;
-            uint64_t attempt_id = page->record->attempt_id;
-            FrameGrant* grant = page->record->grant;
+            uint64_t attempt_id = page->attempt_id;
+            FrameGrant* grant = page->grant_ref;
+            page->grant_ref = NULL;
+            if (retire_pager) {
+                kfree(page->delivery);
+                page->delivery = NULL;
+                object_release(&grant->base);
+                (void)pager_writeback_complete_attempt(
+                    pager, object->object_id, page->page_index,
+                    page->dirty_generation, 0, NEVA_STATUS_PEER_CLOSED,
+                    NULL, attempt_id);
+                continue;
+            }
             *page->delivery = (WritebackDelivery){
                 .pager = (PagerObject*)object_acquire(&pager->base),
                 .object_id = object->object_id,
@@ -1255,7 +1300,7 @@ static NevaStatus vm_writeback_start_object_pages(
                 .access = PAGER_ACCESS_WRITE,
                 .fault_cookie = page->dirty_generation,
                 .pager_id = pager->pager_id,
-                .pager_generation = pager->generation,
+                .pager_generation = pager_generation,
                 .object_id = object->object_id,
                 .object_generation = page->object_generation,
                 .page_index = page->page_index,
@@ -1264,6 +1309,7 @@ static NevaStatus vm_writeback_start_object_pages(
                 pager->service_port, pager->service_port_generation,
                 &notification, &grant->base,
                 writeback_delivery_complete, page->delivery);
+            object_release(&grant->base);
             if (enqueue != NEVA_STATUS_OK) {
                 object_release(&page->delivery->pager->base);
                 kfree(page->delivery);
@@ -1273,16 +1319,18 @@ static NevaStatus vm_writeback_start_object_pages(
                 (void)pager_writeback_complete_attempt(
                     pager, object->object_id, page->page_index,
                     page->dirty_generation, 0, err, NULL, attempt_id);
-#ifndef NEVA_HOST_TEST
                 if (enqueue == NEVA_STATUS_PEER_CLOSED
                     || enqueue == NEVA_STATUS_STALE) {
-                    pager_object_retire_binding(pager, NULL);
+                    retire_pager = 1;
                 }
-#endif
             }
-            page->record = NULL;
             page->delivery = NULL;
         }
+#ifndef NEVA_HOST_TEST
+        if (retire_pager) {
+            pager_object_retire_binding(pager, NULL);
+        }
+#endif
         vm_object_space_set_release(&space_set);
         if (range_job) {
             NevaStatus term = NEVA_STATUS_OK;

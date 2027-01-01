@@ -2,17 +2,19 @@
 
 #include <stddef.h>
 
+#include "frame_grant.h"
 #include "handle.h"
 #include "pager_object.h"
 #include "pager_request.h"
 #include "physical_access.h"
 #include "pmm.h"
+#include "thread.h"
 #include "user_access.h"
 #include "vm.h"
+#include "vm_writeback.h"
 #ifndef NEVA_HOST_TEST
 #include "audit_metrics.h"
 #include "mmu.h"
-#include "thread.h"
 #endif
 
 extern void* kmalloc(size_t size);
@@ -999,7 +1001,8 @@ NevaStatus vm_object_revoke(VmObject* object) {
 #endif
 }
 
-static NevaStatus vm_object_resize(VmObject* object, uint64_t new_size);
+static NevaStatus vm_object_resize(VmObject* object, NevaThread* caller,
+                                   uint64_t new_size);
 
 static uint64_t vm_object_rpc(NevaObject* base, const NevaMessage* message) {
     if (!base || !message || !message->caller) {
@@ -1010,7 +1013,7 @@ static uint64_t vm_object_rpc(NevaObject* base, const NevaMessage* message) {
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
         }
         return (uint64_t)(int64_t)vm_object_resize(
-            (VmObject*)base, message->arg0);
+            (VmObject*)base, message->caller, message->arg0);
     }
     if (message->method == VM_OBJECT_RPC_PREFILL) {
 #ifndef NEVA_HOST_TEST
@@ -1265,7 +1268,8 @@ NevaStatus vm_object_resize_anonymous(VmObject* object, uint64_t new_size) {
     return NEVA_STATUS_OK;
 }
 
-NevaStatus vm_object_resize_pager_grow(VmObject* object, uint64_t new_size) {
+NevaStatus vm_object_resize_pager_grow(VmObject* object, NevaThread* caller,
+                                       uint64_t new_size) {
     if (!object || !object->pager
         || (object->flags
             & (VM_OBJECT_FLAG_PAGER_BACKED | VM_OBJECT_FLAG_RESIZABLE))
@@ -1274,19 +1278,74 @@ NevaStatus vm_object_resize_pager_grow(VmObject* object, uint64_t new_size) {
         || (new_size & (USER_PAGE_SIZE - 1U)) != 0) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
+    if (!caller || !caller->service_domain
+        || (NevaObject*)caller->service_domain
+               != object->pager->service_domain) {
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
 
     uint64_t obj_irq = spinlock_acquire_irqsave(&object->lock);
     uint64_t pager_irq = spinlock_acquire_irqsave(&object->pager->lock);
     NevaStatus status = NEVA_STATUS_OK;
+    uint64_t old_generation = object->generation;
     if (object->revoked || object->pager_generation != object->pager->generation) {
         status = NEVA_STATUS_STALE;
     } else if (new_size < object->size_bytes) {
         status = NEVA_STATUS_NOT_SUPPORTED;
-    } else if (new_size > object->size_bytes
-               && (object->seals & VM_OBJECT_SEAL_GROW) != 0) {
-        status = NEVA_STATUS_ACCESS_DENIED;
-    } else {
-        object->size_bytes = new_size;
+    } else if (new_size > object->size_bytes) {
+        if ((object->seals & VM_OBJECT_SEAL_GROW) != 0) {
+            status = NEVA_STATUS_ACCESS_DENIED;
+        } else if (old_generation == UINT64_MAX) {
+            status = NEVA_STATUS_LIMIT_REACHED;
+        } else {
+            for (PagerRequestRecord* request = object->pager->requests;
+                 request; request = request->next) {
+                if (request->object != object
+                    || request->state == PAGER_REQUEST_STATE_TERMINAL) {
+                    continue;
+                }
+                if (request->object_generation != old_generation) {
+                    status = NEVA_STATUS_BAD_STATE;
+                    break;
+                }
+                if (request->state != PAGER_REQUEST_STATE_ACTIVE) {
+                    status = NEVA_STATUS_BUSY;
+                    break;
+                }
+            }
+            if (status == NEVA_STATUS_OK) {
+                uint64_t new_generation = old_generation + 1U;
+                for (PagerRequestRecord* request = object->pager->requests;
+                     request; request = request->next) {
+                    if (request->object != object
+                        || request->state != PAGER_REQUEST_STATE_ACTIVE) {
+                        continue;
+                    }
+                    request->object_generation = new_generation;
+                    if (request->grant) {
+                        request->grant->object_generation = new_generation;
+                    }
+                    for (PagerRequestWaiter* waiter = request->wait_head;
+                         waiter; waiter = waiter->next) {
+                        waiter->object_generation = new_generation;
+                    }
+                }
+                for (PagerWritebackRecord* wb = object->pager->writebacks;
+                     wb; wb = wb->next) {
+                    if (wb->object != object) continue;
+                    wb->object_generation = new_generation;
+                    if (wb->grant) {
+                        wb->grant->object_generation = new_generation;
+                    }
+                }
+                for (VmObjectResidentPage* page = object->resident;
+                     page; page = page->next) {
+                    page->object_generation = new_generation;
+                }
+                object->size_bytes = new_size;
+                object->generation = new_generation;
+            }
+        }
     }
     spinlock_release(&object->pager->lock);
     spinlock_irq_restore(pager_irq);
@@ -1295,11 +1354,12 @@ NevaStatus vm_object_resize_pager_grow(VmObject* object, uint64_t new_size) {
     return status;
 }
 
-static NevaStatus vm_object_resize(VmObject* object, uint64_t new_size) {
+static NevaStatus vm_object_resize(VmObject* object, NevaThread* caller,
+                                   uint64_t new_size) {
     if (!object) return NEVA_STATUS_INVALID_ARGUMENT;
     if ((object->flags & VM_OBJECT_FLAG_PAGER_BACKED) != 0
         && object->pager != NULL) {
-        return vm_object_resize_pager_grow(object, new_size);
+        return vm_object_resize_pager_grow(object, caller, new_size);
     }
     return vm_object_resize_anonymous(object, new_size);
 }
