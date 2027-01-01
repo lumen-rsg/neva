@@ -213,7 +213,8 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     return next_sp;
 }
 
-[[noreturn]] static void scheduler_exit_common(int exit_code, int whole_group) {
+[[noreturn]] static void scheduler_exit_common(int exit_code, int whole_group,
+                                               NevaThread* exec_handoff_leader) {
     arch_irq_disable();
     CpuLocal* cl = cpulocal_get();
     if (cl) {
@@ -227,6 +228,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     RetiredDrainResult drained = sched_drain_stale_retired(cl, dead, now_ns);
     int need_reap = drained.need_reap;
     int stale_wake_cpu = drained.wake_cpu;
+    int handoff_wake_cpu = -1;
     sched_account_cpu(cl->cpu_id, dead, dead != NULL, now_ns);
 
     PagerRequestWaiter* pager_waiters[SCHED_PAGER_WAITERS_MAX] = { 0 };
@@ -235,12 +237,74 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     if (dead) {
         (void)ipc_rendezvous_lock();
         spinlock_acquire(&g_sched_lock);
+        if (exec_handoff_leader != NULL && exec_handoff_leader != dead) {
+            dead->clear_tid_va = 0U;
+            if (exec_handoff_leader->tg_exiting != 0U) {
+                // Fatal group exit raced with multi-threaded exec handoff.
+                // Abort leader revival and finish terminating the group with
+                // the leader's recorded exit status/signal.
+                exit_code = exec_handoff_leader->exit_code;
+                if (exec_handoff_leader->exit_signal != 0U
+                    && dead->exit_signal == 0U) {
+                    dead->exit_signal = exec_handoff_leader->exit_signal;
+                }
+                exec_handoff_leader->tg_exec_reviving = 0U;
+                exec_handoff_leader->tg_exec_in_progress = 0U;
+                exec_handoff_leader = NULL;
+                whole_group = 1;
+            }
+        } else {
+            exec_handoff_leader = NULL;
+        }
+
         dead->exit_code = exit_code;
         spinlock_acquire(&dead->state_lock);
         sched_runq_remove_state_locked(dead);
         spinlock_release(&dead->state_lock);
 
-        if (whole_group) {
+        if (exec_handoff_leader != NULL) {
+            // Atomically retire the exec'ing sibling BEFORE making the leader
+            // runnable with tg_live_threads == 1. That prevents the leader from
+            // observing a stale live count of 2 or having its exit status
+            // overwritten if it immediately calls SYS_THREAD_EXIT on another CPU.
+            sched_notify_ipc_peer_death_locked(dead->id);
+            PagerRequestWaiter* self_pw = sched_wait_cancel_sched_locked(
+                dead, NEVA_STATUS_CANCELLED, 0);
+            if (self_pw && waiter_count < SCHED_PAGER_WAITERS_MAX) {
+                pager_waiters[waiter_count++] = self_pw;
+            }
+            dead->address_space = NULL;
+            spinlock_acquire(&dead->state_lock);
+            __atomic_store_n(&dead->running_cpu, THREAD_CPU_NONE, __ATOMIC_RELEASE);
+            __atomic_store_n(&dead->state, THREAD_REAPABLE, __ATOMIC_RELEASE);
+            spinlock_release(&dead->state_lock);
+            dead->resources_released = 1;
+            dead->reap_requested = 1;
+            sched_reap_enqueue_locked(dead);
+            need_reap = 1;
+
+            sched_reap_remove_locked(exec_handoff_leader);
+            exec_handoff_leader->tg_leader_exited_early = 0U;
+            exec_handoff_leader->tg_exec_reviving = 0U;
+            exec_handoff_leader->tg_exec_in_progress = 0U;
+            exec_handoff_leader->tg_live_threads = 1U;
+            exec_handoff_leader->resources_released = 0U;
+            exec_handoff_leader->reap_requested = 0U;
+            exec_handoff_leader->exit_code = 0;
+            exec_handoff_leader->exit_signal = 0U;
+            spinlock_acquire(&exec_handoff_leader->state_lock);
+            sched_wait_reset_state_locked(exec_handoff_leader);
+            __atomic_store_n(&exec_handoff_leader->running_cpu, THREAD_CPU_NONE,
+                             __ATOMIC_RELEASE);
+            __atomic_store_n(&exec_handoff_leader->state, THREAD_READY,
+                             __ATOMIC_RELEASE);
+            uint64_t enqueue_now_ns =
+                (exec_handoff_leader->priority == THREAD_PRIORITY_LOW)
+                ? now_ns : 0ULL;
+            sched_runq_enqueue_state_locked(exec_handoff_leader, enqueue_now_ns);
+            handoff_wake_cpu = sched_pick_idle_cpu_for_thread(exec_handoff_leader);
+            spinlock_release(&exec_handoff_leader->state_lock);
+        } else if (whole_group) {
             NevaThread* leader = thread_process_leader(dead);
             leader->tg_exiting = 1;
             leader->tg_exec_reviving = 0;
@@ -367,6 +431,10 @@ uint64_t scheduler_switch(uint64_t current_sp) {
     }
 
     sched_wake_idle_cpu_if_needed(stale_wake_cpu);
+    if (handoff_wake_cpu >= 0 && incoming != exec_handoff_leader
+        && handoff_wake_cpu != stale_wake_cpu) {
+        sched_wake_idle_cpu_if_needed(handoff_wake_cpu);
+    }
     if (need_reap) sched_wake_kreaper();
     for (uint32_t i = 0; i < waiter_count; i++) {
         sched_finish_pager_wait_cancel(pager_waiters[i]);
@@ -380,11 +448,17 @@ uint64_t scheduler_switch(uint64_t current_sp) {
 }
 
 [[noreturn]] void scheduler_kill_current(int exit_code) {
-    scheduler_exit_common(exit_code, 1);
+    scheduler_exit_common(exit_code, 1, NULL);
 }
 
 [[noreturn]] void scheduler_exit_current_thread(int exit_code) {
-    scheduler_exit_common(exit_code, 0);
+    scheduler_exit_common(exit_code, 0, NULL);
+}
+
+[[noreturn]] void scheduler_exec_handoff_to_leader(NevaThread* current,
+                                                   NevaThread* leader) {
+    (void)current;
+    scheduler_exit_common(0, 0, leader);
 }
 
 void scheduler_start(void) {
