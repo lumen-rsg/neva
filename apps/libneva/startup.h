@@ -48,7 +48,7 @@ static inline NevaStatus neva_startup_find(const char* name,
             || record->name_offset > info->string_bytes
             || record->name_length > info->string_bytes - record->name_offset
             || record->object_type == 0
-            || record->object_type > NEVA_OBJECT_TYPE_PTY_SLAVE) {
+            || record->object_type > NEVA_OBJECT_TYPE_WAITSET) {
             return NEVA_STATUS_BAD_STATE;
         }
         int match = record->name_length == wanted;

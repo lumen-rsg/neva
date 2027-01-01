@@ -2,6 +2,7 @@
 //   - SHM_RPC_QUERY (core/shm.c) fail-closed rights & zeroed page allocation
 //   - SERVICE_PORT_RPC_VERIFY_REMOTE & MINT_REMOTE_V2 interface match (core/service/port.c)
 //   - cap_rpc_method_rights() enforcement for all new Wave 1/2 RPCs
+#define _GNU_SOURCE
 #include "shm.h"
 #include "service.h"
 #include "pager.h"
@@ -10,12 +11,14 @@
 #include "cap/cap_internal.h"
 #include "service/service_internal.h"
 #include "physical_access.h"
+#include "../../apps/libneva/startup.h"
 
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 // Minimal host stubs for core/shm.c + core/service/port.c + core/cap/rights.c.
 static uint8_t g_fake_ram[16][PAGE_SIZE];
@@ -372,11 +375,80 @@ static void test_cap_method_rights(void) {
            == HANDLE_RIGHT_WRITE);
 }
 
+static void test_startup_extended_types_and_tgid_meta(void) {
+    // Verify caller_tgid unpacking & legacy fallback in ports/service.h.
+    uint64_t meta_with_tgid = ((uint64_t)77U << NEVA_SERVICE_META_TGID_SHIFT)
+        | ((uint64_t)1000U << NEVA_SERVICE_META_EUID_SHIFT) | 1000ULL;
+    assert(neva_service_meta_caller_tgid(meta_with_tgid, 88U) == 77U);
+    uint64_t meta_legacy = ((uint64_t)1000U << NEVA_SERVICE_META_EUID_SHIFT)
+        | 1000ULL;
+    assert(neva_service_meta_caller_tgid(meta_legacy, 88U) == 88U);
+
+    // Map a host page at USER_STARTUP_INFO_BASE and test neva_startup_find()
+    // for object types 43..46 (BYTE_STREAM_READER/WRITER, USB_HOST, WAITSET).
+    void* page = mmap((void*)(uintptr_t)USER_STARTUP_INFO_BASE, USER_PAGE_SIZE,
+                      PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    assert(page == (void*)(uintptr_t)USER_STARTUP_INFO_BASE);
+
+    const char* names[4] = { "bs.rd", "bs.wr", "usb.host", "waitset" };
+    const uint32_t types[4] = {
+        NEVA_OBJECT_TYPE_BYTE_STREAM_READER,
+        NEVA_OBJECT_TYPE_BYTE_STREAM_WRITER,
+        NEVA_OBJECT_TYPE_USB_HOST,
+        NEVA_OBJECT_TYPE_WAITSET,
+    };
+    memset(page, 0, USER_PAGE_SIZE);
+    NevaStartupInfoV1* info = (NevaStartupInfoV1*)page;
+    info->magic = NEVA_STARTUP_INFO_MAGIC;
+    info->version = NEVA_SERVICE_ABI_VERSION;
+    info->header_size = sizeof(*info);
+    info->process_id = 42U;
+    info->domain_id = 1U;
+    info->handles_offset = sizeof(*info);
+    info->handle_count = 4U;
+    info->strings_offset = info->handles_offset
+        + (uint32_t)(4U * sizeof(NevaStartupHandleV1));
+
+    NevaStartupHandleV1* recs = (NevaStartupHandleV1*)(
+        (uint8_t*)page + info->handles_offset);
+    uint8_t* str_buf = (uint8_t*)page + info->strings_offset;
+    uint16_t str_pos = 0U;
+    for (uint16_t i = 0; i < 4U; i++) {
+        uint16_t len = (uint16_t)strlen(names[i]);
+        memcpy(str_buf + str_pos, names[i], len);
+        recs[i] = (NevaStartupHandleV1){
+            .handle = 10U + i,
+            .rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC,
+            .name_offset = str_pos,
+            .name_length = len,
+            .object_type = types[i],
+        };
+        str_pos = (uint16_t)(str_pos + len);
+    }
+    info->string_bytes = str_pos;
+    info->total_size = info->strings_offset + info->string_bytes;
+
+    for (uint16_t i = 0; i < 4U; i++) {
+        NevaStartupHandleV1 found = { 0 };
+        assert(neva_startup_find(names[i], &found) == NEVA_STATUS_OK);
+        assert(found.handle == 10U + i && found.object_type == types[i]);
+    }
+
+    // Type above NEVA_OBJECT_TYPE_WAITSET (46) must still fail closed.
+    recs[3].object_type = NEVA_OBJECT_TYPE_WAITSET + 1U;
+    NevaStartupHandleV1 bad = { 0 };
+    assert(neva_startup_find("waitset", &bad) == NEVA_STATUS_BAD_STATE);
+
+    assert(munmap(page, USER_PAGE_SIZE) == 0);
+}
+
 int main(void) {
     physical_access_init(0);
     test_shm_rpc_query();
     test_service_port_verify_and_mint_v2();
     test_cap_method_rights();
+    test_startup_extended_types_and_tgid_meta();
     puts("wave2_abi_test: PASS");
     return 0;
 }

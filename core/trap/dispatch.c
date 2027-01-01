@@ -1,6 +1,7 @@
 #include "trap_internal.h"
 #include "neva_abi.h"
 #include "service_runtime.h"
+#include "signal_runtime.h"
 
 // Outlined so its address-taken `blocked` local does not force a stack canary
 // onto trap_dispatch_syscall() for every unrelated syscall.
@@ -164,6 +165,18 @@ TrapSyscallResult trap_dispatch_syscall(TrapFrame* frame, NevaThread* current) {
 
     case SYS_KILL:
         trap_sys_kill(frame);
+        break;
+
+    case SYS_TGKILL:
+        trap_sys_tgkill(frame);
+        break;
+
+    case SYS_SIGNAL_PENDING:
+        trap_sys_signal_pending(frame);
+        break;
+
+    case SYS_SIGNAL_ALTSTACK:
+        trap_sys_signal_altstack(frame);
         break;
 
     case SYS_FORK:

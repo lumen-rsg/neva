@@ -33,17 +33,23 @@ typedef enum {
 
 // TrapFrame is defined by ports/arch/trap_frame.h.
 
-// Per-thread signal state
+// Per-thread signal state (handlers, handler_masks, and process_pending live
+// on the thread-group leader).
 typedef struct {
     sighandler_t handlers[NSIG];     // Registered handlers
-    uint32_t     pending;            // Bitmask of pending signals
-    uint32_t     blocked;            // Bitmask of blocked signals
-    uint32_t     synchronous;        // Pending faults tied to the saved EL0 frame
-    uint32_t     handler_masks[NSIG];
-    uint32_t     saved_mask;
-    uint32_t     suspend_mask;
+    uint64_t     pending;            // Per-thread pending signals (1ULL << sig)
+    uint64_t     process_pending;    // Process-wide pending signals (on leader)
+    uint64_t     blocked;            // Bitmask of blocked signals
+    uint64_t     synchronous;        // Pending faults tied to the saved EL0 frame
+    uint64_t     handler_masks[NSIG];
+    uint64_t     saved_mask;
+    uint64_t     suspend_mask;
     uint64_t     delivery_epoch;
     int          suspended_mask;
+    uint64_t     altstack_sp;        // Base VA of alternate signal stack
+    uint64_t     altstack_size;      // Size in bytes of alternate signal stack
+    uint32_t     altstack_flags;     // NEVA_SS_DISABLE when disabled, 0 when enabled
+    int          on_altstack;        // 1 = handler currently running on altstack
     TrapFrame    saved_frame;        // Saved frame for sigreturn
     NevaFpState  saved_fp_state;     // Interrupted FP/SIMD state for sigreturn
     int          in_signal;          // 1 = currently in signal handler
@@ -284,6 +290,8 @@ typedef struct NevaThread {
     uint32_t tg_unreaped_siblings;
     uint8_t  tg_exiting;
     uint8_t  tg_leader_exited_early;
+    uint8_t  tg_exec_in_progress;
+    uint8_t  tg_exec_reviving;
     uintptr_t clear_tid_va;
 
     // Lightweight per-thread telemetry for /proc and system monitors.
@@ -449,11 +457,17 @@ int scheduler_request_kill(uint32_t pid, int exit_code);
 int scheduler_request_signal_kill(uint32_t pid, int signal_number);
 int scheduler_resume_thread(uint32_t pid);
 int scheduler_signal_thread(NevaThread* thread, int signal_number);
+int scheduler_signal_specific_thread(NevaThread* thread, int signal_number);
 void scheduler_signal_orphaned(NevaThread* thread);
 void scheduler_signal_action(NevaThread* thread, int sig, sighandler_t handler,
-                             uint32_t mask, int update, TrapFrame* frame);
-uint32_t scheduler_signal_mask(NevaThread* thread, int operation, uint32_t mask);
-int scheduler_signal_suspend(NevaThread* thread, uint32_t mask, TrapFrame* frame);
+                             uint64_t mask, int update, TrapFrame* frame);
+uint64_t scheduler_signal_mask(NevaThread* thread, int operation, uint64_t mask);
+int scheduler_signal_suspend(NevaThread* thread, uint64_t mask, TrapFrame* frame);
+uint64_t scheduler_signal_pending(NevaThread* thread);
+int scheduler_exec_quiesce_group(NevaThread* current);
+void scheduler_exec_finish_group(NevaThread* leader);
+[[noreturn]] void scheduler_exec_handoff_to_leader(NevaThread* current,
+                                                   NevaThread* leader);
 NevaStatus scheduler_signal_process_group(NevaThread* const* members,
                                           uint32_t member_count,
                                           int signal_number, uint32_t unmasked_member_pid,

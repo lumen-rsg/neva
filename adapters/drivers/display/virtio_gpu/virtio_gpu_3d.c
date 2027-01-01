@@ -182,7 +182,7 @@ static void hostmem_reclaim_quarantined(VirtioGpuDevice* dev) {
 }
 
 static Gpu3DContext* find_ctx_owned(VirtioGpuDevice* dev, uint32_t ctx_id,
-                                    uint32_t caller_pid,
+                                    uint32_t caller_tgid,
                                     NevaStatus* status_out) {
     if (ctx_id == 0U || ctx_id > VGPU_3D_MAX_CONTEXTS) {
         if (status_out) *status_out = NEVA_STATUS_NOT_FOUND;
@@ -193,7 +193,7 @@ static Gpu3DContext* find_ctx_owned(VirtioGpuDevice* dev, uint32_t ctx_id,
         if (status_out) *status_out = NEVA_STATUS_NOT_FOUND;
         return NULL;
     }
-    if (ctx->owner_pid != caller_pid) {
+    if (ctx->owner_pid != caller_tgid) {
         if (status_out) *status_out = NEVA_STATUS_ACCESS_DENIED;
         return NULL;
     }
@@ -219,14 +219,14 @@ static Gpu3DResource* find_res(VirtioGpuDevice* dev, uint32_t ctx_id,
 }
 
 static Gpu3DResource* find_res_owned(VirtioGpuDevice* dev, uint32_t ctx_id,
-                                     uint32_t res_id, uint32_t caller_pid,
+                                     uint32_t res_id, uint32_t caller_tgid,
                                      NevaStatus* status_out) {
     Gpu3DResource* r = find_res(dev, ctx_id, res_id);
     if (!r) {
         if (status_out) *status_out = NEVA_STATUS_NOT_FOUND;
         return NULL;
     }
-    if (r->owner_pid != caller_pid) {
+    if (r->owner_pid != caller_tgid) {
         if (status_out) *status_out = NEVA_STATUS_ACCESS_DENIED;
         return NULL;
     }
@@ -731,7 +731,7 @@ static NevaStatus handle_ctx_create(VirtioGpuDevice* dev,
 
     dev->contexts[free_slot] = (Gpu3DContext){
         .active = 1U,
-        .owner_pid = call->caller_pid,
+        .owner_pid = call->caller_tgid,
         .ctx_id = ctx_id,
         .cmd_vmo = cmd_vmo,
         .cmd_cpu = (uint8_t*)cmd_map,
@@ -755,7 +755,7 @@ static NevaStatus handle_ctx_destroy(VirtioGpuDevice* dev,
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     NevaStatus ctx_status = NEVA_STATUS_OK;
-    Gpu3DContext* ctx = find_ctx_owned(dev, req->ctx_id, call->caller_pid,
+    Gpu3DContext* ctx = find_ctx_owned(dev, req->ctx_id, call->caller_tgid,
                                        &ctx_status);
     if (!ctx) return ctx_status;
 
@@ -802,7 +802,7 @@ static NevaStatus handle_resource_create_3d(VirtioGpuDevice* dev,
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     NevaStatus ctx_status = NEVA_STATUS_OK;
-    if (!find_ctx_owned(dev, req->ctx_id, call->caller_pid, &ctx_status)) {
+    if (!find_ctx_owned(dev, req->ctx_id, call->caller_tgid, &ctx_status)) {
         return ctx_status;
     }
 
@@ -935,7 +935,7 @@ static NevaStatus handle_resource_create_3d(VirtioGpuDevice* dev,
     Gpu3DResource* res = &st->resources[res_slot];
     *res = (Gpu3DResource){
         .active = 1U,
-        .owner_pid = call->caller_pid,
+        .owner_pid = call->caller_tgid,
         .res_id = res_id,
         .ctx_id = req->ctx_id,
         .byte_size = alloc_bytes,
@@ -1078,7 +1078,7 @@ static NevaStatus handle_resource_create_blob(VirtioGpuDevice* dev,
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     NevaStatus ctx_status = NEVA_STATUS_OK;
-    if (!find_ctx_owned(dev, req->ctx_id, call->caller_pid, &ctx_status)) {
+    if (!find_ctx_owned(dev, req->ctx_id, call->caller_tgid, &ctx_status)) {
         return ctx_status;
     }
 
@@ -1234,7 +1234,7 @@ static NevaStatus handle_resource_create_blob(VirtioGpuDevice* dev,
         .active = 1U,
         .is_blob = 1U,
         .blob_mapped = mapped ? 1U : 0U,
-        .owner_pid = call->caller_pid,
+        .owner_pid = call->caller_tgid,
         .res_id = res_id,
         .ctx_id = req->ctx_id,
         .byte_size = alloc_bytes,
@@ -1265,7 +1265,7 @@ static NevaStatus handle_resource_op(VirtioGpuDevice* dev,
     }
     NevaStatus res_status = NEVA_STATUS_OK;
     Gpu3DResource* res = find_res_owned(dev, req->ctx_id, req->res_id,
-                                        call->caller_pid, &res_status);
+                                        call->caller_tgid, &res_status);
     if (!res) return res_status;
     if (res->is_blob && !unref) return NEVA_STATUS_INVALID_ARGUMENT;
 
@@ -1311,12 +1311,12 @@ static NevaStatus handle_transfer_3d(VirtioGpuDevice* dev,
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     NevaStatus ctx_status = NEVA_STATUS_OK;
-    Gpu3DContext* ctx = find_ctx_owned(dev, req->ctx_id, call->caller_pid,
+    Gpu3DContext* ctx = find_ctx_owned(dev, req->ctx_id, call->caller_tgid,
                                        &ctx_status);
     if (!ctx) return ctx_status;
     NevaStatus res_status = NEVA_STATUS_OK;
     Gpu3DResource* res = find_res_owned(dev, req->ctx_id, req->res_id,
-                                        call->caller_pid, &res_status);
+                                        call->caller_tgid, &res_status);
     if (!res) return res_status;
     if (res->is_blob) return NEVA_STATUS_INVALID_ARGUMENT;
 
@@ -1418,7 +1418,7 @@ static NevaStatus handle_submit_3d(VirtioGpuDevice* dev,
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     NevaStatus ctx_status = NEVA_STATUS_OK;
-    Gpu3DContext* ctx = find_ctx_owned(dev, req->ctx_id, call->caller_pid,
+    Gpu3DContext* ctx = find_ctx_owned(dev, req->ctx_id, call->caller_tgid,
                                        &ctx_status);
     if (!ctx) return ctx_status;
     if (!ctx->cmd_cpu) return NEVA_STATUS_NOT_FOUND;
@@ -1460,7 +1460,7 @@ static NevaStatus handle_submit_3d(VirtioGpuDevice* dev,
         if (vgpu_submit_ctrl_cmd_async(
                 dev, (uint32_t)slot, &wire, sizeof(wire),
                 dev->submit_dma.device_address + slice_off, req->cmd_bytes,
-                req->ctx_id, call->caller_pid, fence_id) < 0) {
+                req->ctx_id, call->caller_tgid, fence_id) < 0) {
             return NEVA_STATUS_IO;
         }
         ctx->last_fence_id = fence_id;
@@ -1498,13 +1498,13 @@ static NevaStatus handle_wait(VirtioGpuDevice* dev,
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     NevaStatus ctx_status = NEVA_STATUS_OK;
-    Gpu3DContext* ctx = find_ctx_owned(dev, req->ctx_id, call->caller_pid,
+    Gpu3DContext* ctx = find_ctx_owned(dev, req->ctx_id, call->caller_tgid,
                                        &ctx_status);
     if (!ctx) return ctx_status;
     if (req->res_id != 0U) {
         NevaStatus res_status = NEVA_STATUS_OK;
         if (!find_res_owned(dev, req->ctx_id, req->res_id,
-                            call->caller_pid, &res_status)) {
+                            call->caller_tgid, &res_status)) {
             return res_status;
         }
     }

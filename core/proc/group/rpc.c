@@ -3,6 +3,18 @@
 static uint64_t process_group_rpc(NevaObject* object,
                                   const NevaMessage* message);
 
+// Normalize a member PID/TID argument to its thread-group leader TGID before
+// acquiring job->lock (preserves strict lock hierarchy: never call scheduler
+// lookups under job->lock).
+static uint32_t normalize_member_tgid(uint32_t pid) {
+    if (pid == 0U) return 0U;
+    NevaThread* thread = scheduler_find_by_pid(pid);
+    if (!thread) return pid;
+    uint32_t tgid = thread_process_leader(thread)->id;
+    scheduler_thread_release(thread);
+    return tgid;
+}
+
 static void process_group_destroy(NevaObject* object) {
     NevaProcessGroup* group = (NevaProcessGroup*)object;
     if (group->state_event) object_release(&group->state_event->base);
@@ -35,8 +47,11 @@ static uint64_t process_group_rpc(NevaObject* object,
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
         }
         NevaProcessObject* selected = NULL;
+        uint32_t pid = leader
+            ? group->session_leader_process_id
+            : normalize_member_tgid((uint32_t)message->arg0);
         uint64_t flags = spinlock_acquire_irqsave(&job->lock);
-        uint32_t pid = leader ? group->session_leader_process_id : (uint32_t)message->arg0;
+        if (leader) pid = group->session_leader_process_id;
         for (uint32_t i = 0; !group->retired && i < job->group_count && !selected; i++) {
             NevaProcessGroup* candidate = job->groups[i];
             if (candidate->session_id != group->session_id || (!leader && candidate != group)) continue;
@@ -111,13 +126,14 @@ static uint64_t process_group_rpc(NevaObject* object,
             || message->arg2 != 0 || !job) {
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
         }
+        uint32_t member_tgid = normalize_member_tgid((uint32_t)message->arg0);
         uint64_t flags = spinlock_acquire_irqsave(&job->lock);
         NevaStatus status = group->retired
                 || group->generation != (uint32_t)message->arg1
             ? NEVA_STATUS_STALE : NEVA_STATUS_NOT_FOUND;
         if (status == NEVA_STATUS_NOT_FOUND) {
             for (uint32_t i = 0; i < group->member_count; i++) {
-                if (group->members[i]->process_id == (uint32_t)message->arg0) {
+                if (group->members[i]->process_id == member_tgid) {
                     status = NEVA_STATUS_OK;
                     break;
                 }
@@ -146,6 +162,9 @@ static uint64_t process_group_rpc(NevaObject* object,
         || message->arg2 != 0 || !job) {
         return (uint64_t)(int64_t)(job ? NEVA_STATUS_INVALID_ARGUMENT
                                       : NEVA_STATUS_STALE);
+    }
+    if (signal_if_member) {
+        member_pid = normalize_member_tgid(member_pid);
     }
     uint32_t pids[NEVA_PROCESS_GROUP_MAX_MEMBERS] = { 0 };
     uint32_t generations[NEVA_PROCESS_GROUP_MAX_MEMBERS] = { 0 };

@@ -143,20 +143,17 @@ void trap_sys_fork(TrapFrame* frame) {
         child->signals.handler_masks[sig] = owner->signals.handler_masks[sig];
     }
     child->signals.pending = 0;
+    child->signals.process_pending = 0;
     child->signals.synchronous = 0;
     scheduler_signal_state_unlock(signal_flags);
 
-    // Inherit credentials from parent
-    child->uid = owner->uid;
-    child->gid = owner->gid;
-    child->euid = owner->euid;
-    child->egid = owner->egid;
-    child->suid = owner->suid;
-    child->sgid = owner->sgid;
-    child->ngroups = owner->ngroups;
+    // Inherit credentials atomically under the leader's cred_lock so
+    // concurrent multithreaded set*id/setgroups/credential_apply cannot tear
+    // the child's credential tuple.
+    uint64_t cred_irq = thread_cred_lock(owner);
+    thread_cred_copy_locked(child, owner);
     child->capability_sandboxed = owner->capability_sandboxed;
-    for (int gi = 0; gi < owner->ngroups && gi < 16; gi++)
-        child->groups[gi] = owner->groups[gi];
+    thread_cred_unlock(owner, cred_irq);
 
     neva_handle_t child_process_handle = NEVA_INVALID_HANDLE;
     NevaStatus fork_status = service_process_prepare_fork(

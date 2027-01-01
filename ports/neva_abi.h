@@ -116,6 +116,9 @@ typedef enum {
 #define SYS_WAITSET_CREATE        83
 #define SYS_WAITSET_CTL           84
 #define SYS_WAITSET_WAIT          85
+#define SYS_TGKILL                86
+#define SYS_SIGNAL_PENDING        87
+#define SYS_SIGNAL_ALTSTACK       88
 
 #define NEVA_MREMAP_MAYMOVE       (1U << 0)
 #define NEVA_MREMAP_FIXED         (1U << 1)
@@ -149,6 +152,22 @@ typedef struct {
     uint64_t parent_tid_va;
     uint64_t clear_tid_va;
 } NevaThreadCreateV1;
+
+#define NEVA_SIGALTSTACK_MAGIC    0x3153414EU // "NAS1"
+#define NEVA_SIGALTSTACK_VERSION  1U
+#define NEVA_SS_ONSTACK           (1U << 0)
+#define NEVA_SS_DISABLE           (1U << 1)
+#define NEVA_MINSIGSTKSZ          4096U
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint64_t sp;
+    uint64_t size_bytes;
+    uint32_t flags;
+    uint32_t reserved;
+} NevaSignalAltStackV1;
 
 #define NEVA_FUTEX_WAIT           0U
 #define NEVA_FUTEX_WAKE           1U
@@ -361,3 +380,8 @@ _Static_assert(NEVA_OBJECT_TYPE_WAITSET == 46U,
                "waitset object type allocation changed");
 _Static_assert(sizeof(NevaWaitSetReadyItem) == 16U,
                "NevaWaitSetReadyItem ABI layout changed");
+_Static_assert(SYS_TGKILL == 86 && SYS_SIGNAL_PENDING == 87
+               && SYS_SIGNAL_ALTSTACK == 88,
+               "Linux-compat signal syscall allocation changed");
+_Static_assert(sizeof(NevaSignalAltStackV1) == 32U,
+               "NevaSignalAltStackV1 ABI layout changed");

@@ -5,6 +5,7 @@
 #include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 static NevaThread* g_current_thread;
 static jmp_buf g_fatal_return;
@@ -25,6 +26,17 @@ static int g_switch_queue_len;
 static int g_switch_queue_pos;
 static int g_signal_thread_calls;
 static int g_last_signal_thread_sig;
+static NevaThread* g_lookup_threads[4];
+static int g_lookup_thread_count;
+static int g_tgkill_calls;
+static NevaThread* g_last_tgkill_target;
+static int g_last_tgkill_sig;
+static int g_request_kill_calls;
+static uint32_t g_last_request_kill_pid;
+static int g_last_request_kill_sig;
+static int g_may_signal_override = -1;
+static int g_copy_user_fail_read;
+static int g_copy_user_fail_write;
 
 void service_process_refresh_job_control(NevaThread* thread) { (void)thread; }
 void service_syscall_recv_resume(TrapFrame* frame, NevaThread* server) {
@@ -60,15 +72,87 @@ int scheduler_signal_thread(NevaThread* thread, int signal_number) {
     g_signal_thread_calls++;
     g_last_signal_thread_sig = signal_number;
     if (thread && signal_number > 0 && signal_number < NSIG) {
-        thread->signals.pending &= ~(1U << signal_number);
+        thread->signals.pending &= ~(1ULL << (unsigned int)signal_number);
         thread->state = THREAD_STOPPED;
     }
     return 0;
 }
-int scheduler_signal_suspend(NevaThread* thread, uint32_t mask, TrapFrame* frame) {
+int scheduler_signal_specific_thread(NevaThread* thread, int signal_number) {
+    g_tgkill_calls++;
+    g_last_tgkill_target = thread;
+    g_last_tgkill_sig = signal_number;
+    if (thread && signal_number > 0 && signal_number < NSIG) {
+        thread->signals.pending |= (1ULL << (unsigned int)signal_number);
+        return 0;
+    }
+    return (int)NEVA_STATUS_INVALID_ARGUMENT;
+}
+int scheduler_request_signal_kill(uint32_t pid, int signal_number) {
+    g_request_kill_calls++;
+    g_last_request_kill_pid = pid;
+    g_last_request_kill_sig = signal_number;
+    return 0;
+}
+uint64_t scheduler_signal_pending(NevaThread* thread) {
+    if (!thread) return 0ULL;
+    NevaThread* leader = thread_process_leader(thread);
+    return (thread->signals.pending | leader->signals.process_pending) & ~1ULL;
+}
+void scheduler_signal_action(NevaThread* thread, int sig, sighandler_t handler,
+                             uint64_t mask, int update, TrapFrame* frame) {
+    NevaThread* leader = thread_process_leader(thread);
+    frame->x[0] = (uint64_t)(uintptr_t)leader->signals.handlers[sig];
+    frame->x[1] = leader->signals.handler_masks[sig];
+    if (update) {
+        leader->signals.handlers[sig] = handler;
+        leader->signals.handler_masks[sig] = mask & NEVA_SIGNAL_MASK_ALL;
+    }
+}
+uint64_t scheduler_signal_mask(NevaThread* thread, int operation, uint64_t mask) {
+    uint64_t old = thread->signals.blocked;
+    uint64_t next = old;
+    mask &= NEVA_SIGNAL_MASK_ALL;
+    if (operation == 0) next |= mask;
+    if (operation == 1) next &= ~mask;
+    if (operation == 2) next = mask;
+    thread->signals.blocked = next;
+    return old;
+}
+int scheduler_signal_suspend(NevaThread* thread, uint64_t mask, TrapFrame* frame) {
     (void)thread;
     (void)mask;
     (void)frame;
+    return 0;
+}
+NevaThread* scheduler_find_by_pid(uint32_t pid) {
+    for (int i = 0; i < g_lookup_thread_count; i++) {
+        if (g_lookup_threads[i] && g_lookup_threads[i]->id == pid) {
+            return g_lookup_threads[i];
+        }
+    }
+    return NULL;
+}
+void scheduler_thread_release(NevaThread* thread) { (void)thread; }
+int process_may_signal(const NevaThread* caller, const NevaThread* target) {
+    if (g_may_signal_override >= 0) return g_may_signal_override;
+    if (!caller || !target || !target->address_space) return 0;
+    return thread_process_leader_const(caller)->id
+        == thread_process_leader_const(target)->id;
+}
+int vm_address_executable(VmAddressState* state, uintptr_t address) {
+    (void)state;
+    return address != 0U;
+}
+int copy_from_user(AddressSpace* as, void* dst, uintptr_t src, size_t len) {
+    (void)as;
+    if (g_copy_user_fail_read || !src) return -1;
+    memcpy(dst, (const void*)src, len);
+    return 0;
+}
+int copy_to_user(AddressSpace* as, uintptr_t dst, const void* src, size_t len) {
+    (void)as;
+    if (g_copy_user_fail_write || !dst) return -1;
+    memcpy((void*)dst, src, len);
     return 0;
 }
 
@@ -108,6 +192,8 @@ void scheduler_complete_handoff(void) {
     longjmp(g_fatal_return, 1);
 }
 
+#include "../../core/trap/signal.c"
+
 static void test_handler(int signal_number) {
     (void)signal_number;
 }
@@ -122,8 +208,8 @@ static void reset_signal(NevaThread* thread, TrapFrame* frame, int sig,
                          sighandler_t handler) {
     thread->signals = (SignalState){ 0 };
     thread->signals.handlers[sig] = handler;
-    thread->signals.pending = 1U << sig;
-    thread->signals.synchronous = 1U << sig;
+    thread->signals.pending = 1ULL << (unsigned int)sig;
+    thread->signals.synchronous = 1ULL << (unsigned int)sig;
     *frame = (TrapFrame){
         .x = { 0x1234 },
         .lr = 0x5678,
@@ -499,6 +585,218 @@ int main(void) {
                          && fatal_b.exit_signal == SIGBUS,
                          "stop-switch into fatal signal pivots stacks before killing incoming thread");
     }
+
+    // =========================================================================
+    // 64-bit RT signals (33/34/63), SIGWINCH(28), tgkill, pending & altstack
+    // =========================================================================
+    // 1. SIGWINCH(28): ignored by default, delivered when caught.
+    reset_signal(&thread, &frame, SIGWINCH, SIG_DFL);
+    thread.signals.synchronous = 0;
+    failed += expect(signal_prepare_user_frame(&frame, &thread) == 0
+                     && thread.signals.pending == 0ULL
+                     && !thread.signals.in_signal,
+                     "SIGWINCH(28) is ignored by default");
+    reset_signal(&thread, &frame, SIGWINCH, test_handler);
+    thread.signals.synchronous = 0;
+    failed += expect(signal_prepare_user_frame(&frame, &thread) == 0
+                     && frame.x[0] == SIGWINCH
+                     && thread.signals.in_signal
+                     && (thread.signals.blocked & (1ULL << SIGWINCH)) != 0ULL,
+                     "SIGWINCH(28) delivers to caught handler");
+
+    // 2. 64-bit RT signals 33 (SIGCANCEL), 34 (SIGSYNCCALL), and 63 (SIGRTMAX).
+    const int rt_sigs[] = { 33, 34, SIGRTMAX };
+    for (unsigned i = 0; i < sizeof(rt_sigs) / sizeof(rt_sigs[0]); i++) {
+        int rtsig = rt_sigs[i];
+        reset_signal(&thread, &frame, rtsig, test_handler);
+        thread.signals.synchronous = 0;
+        thread.signals.handler_masks[rtsig] = (1ULL << 34) | (1ULL << 63);
+        failed += expect(signal_prepare_user_frame(&frame, &thread) == 0
+                         && frame.x[0] == (uint64_t)rtsig
+                         && frame.elr_el1 == (uintptr_t)test_handler
+                         && thread.signals.in_signal
+                         && thread.signals.pending == 0ULL
+                         && (thread.signals.blocked
+                             == (((1ULL << (unsigned int)rtsig)
+                                  | (1ULL << 34) | (1ULL << 63))
+                                 & NEVA_SIGNAL_MASK_ALL)),
+                         "64-bit RT signal (33/34/63) delivers with 64-bit handler mask");
+    }
+
+    // 3. Process-directed pending RT signal delivered to unblocked sibling thread.
+    NevaThread mt_leader = {
+        .id = 100U,
+        .tgid = 100U,
+        .address_space = &address_space,
+        .state = THREAD_RUNNING,
+        .tg_live_threads = 2U,
+    };
+    NevaThread mt_sibling = {
+        .id = 101U,
+        .tgid = 100U,
+        .thread_group_leader = &mt_leader,
+        .address_space = &address_space,
+        .state = THREAD_RUNNING,
+    };
+    mt_leader.signals.handlers[33] = test_handler;
+    mt_leader.signals.handlers[34] = test_handler;
+    mt_leader.signals.blocked = (1ULL << 34);
+    mt_leader.signals.process_pending = (1ULL << 34);
+    mt_sibling.signals.pending = (1ULL << 33);
+    frame = (TrapFrame){ .sp_el0 = 0x9000, .elr_el1 = 0x4000, .spsr_el1 = 0x340 };
+    // SYS_SIGNAL_PENDING returns union of thread | process pending masks.
+    g_current_thread = &mt_sibling;
+    TrapFrame pend_frame = { .x = { 0ULL } };
+    trap_sys_signal_pending(&pend_frame);
+    failed += expect(pend_frame.x[0] == ((1ULL << 33) | (1ULL << 34)),
+                     "SYS_SIGNAL_PENDING returns thread | process 64-bit mask");
+    pend_frame.x[0] = 1ULL;
+    trap_sys_signal_pending(&pend_frame);
+    failed += expect((NevaStatus)(int64_t)pend_frame.x[0] == NEVA_STATUS_INVALID_ARGUMENT,
+                     "SYS_SIGNAL_PENDING rejects nonzero arg0");
+    // Delivery on sibling takes 33 (from thread pending) first, leaving 34 in process_pending.
+    failed += expect(signal_prepare_user_frame(&frame, &mt_sibling) == 0
+                     && frame.x[0] == 33ULL
+                     && mt_sibling.signals.pending == 0ULL
+                     && mt_leader.signals.process_pending == (1ULL << 34),
+                     "thread-directed RT signal 33 consumed before process-directed 34");
+    // Sigreturn then deliver process-directed 34 on sibling.
+    trap_sys_sigreturn(&frame);
+    failed += expect(!mt_sibling.signals.in_signal
+                     && signal_prepare_user_frame(&frame, &mt_sibling) == 0
+                     && frame.x[0] == 34ULL
+                     && mt_leader.signals.process_pending == 0ULL,
+                     "process-directed RT signal 34 delivered to unblocked sibling");
+
+    // 4. SYS_TGKILL validation, targeting, cross-group rejection, early-leader check.
+    g_lookup_threads[0] = &mt_leader;
+    g_lookup_threads[1] = &mt_sibling;
+    g_lookup_thread_count = 2;
+    g_current_thread = &mt_leader;
+    g_tgkill_calls = 0;
+    g_last_tgkill_target = NULL;
+    g_last_tgkill_sig = 0;
+    g_may_signal_override = -1;
+    mt_sibling.signals.pending = 0ULL;
+    TrapFrame tg_frame = { .x = { 0ULL, 101ULL, 33ULL } }; // tgid=0 -> current->tgid
+    trap_sys_tgkill(&tg_frame);
+    failed += expect((NevaStatus)(int64_t)tg_frame.x[0] == NEVA_STATUS_OK
+                     && g_tgkill_calls == 1
+                     && g_last_tgkill_target == &mt_sibling
+                     && g_last_tgkill_sig == 33
+                     && (mt_sibling.signals.pending & (1ULL << 33)) != 0ULL,
+                     "SYS_TGKILL delivers RT signal 33 to sibling with tgid=0");
+    // Mismatched tgid returns NOT_FOUND.
+    tg_frame = (TrapFrame){ .x = { 999ULL, 101ULL, 33ULL } };
+    trap_sys_tgkill(&tg_frame);
+    failed += expect((NevaStatus)(int64_t)tg_frame.x[0] == NEVA_STATUS_NOT_FOUND,
+                     "SYS_TGKILL rejects mismatched tgid");
+    // Out-of-range signal 64 returns INVALID_ARGUMENT.
+    tg_frame = (TrapFrame){ .x = { 100ULL, 101ULL, 64ULL } };
+    trap_sys_tgkill(&tg_frame);
+    failed += expect((NevaStatus)(int64_t)tg_frame.x[0] == NEVA_STATUS_INVALID_ARGUMENT,
+                     "SYS_TGKILL rejects signal >= NSIG(64)");
+    // Exited leader thread cannot be targeted by tgkill, but CAN be killed by kill(tgid, SIGKILL).
+    mt_leader.state = THREAD_ZOMBIE;
+    mt_leader.tg_leader_exited_early = 1U;
+    mt_leader.tg_live_threads = 1U;
+    g_current_thread = &mt_sibling;
+    tg_frame = (TrapFrame){ .x = { 100ULL, 100ULL, 33ULL } };
+    trap_sys_tgkill(&tg_frame);
+    failed += expect((NevaStatus)(int64_t)tg_frame.x[0] == NEVA_STATUS_NOT_FOUND,
+                     "SYS_TGKILL returns NOT_FOUND for early-exited leader thread");
+    g_request_kill_calls = 0;
+    TrapFrame kill_frame = { .x = { 100ULL, SIGKILL } };
+    trap_sys_kill(&kill_frame);
+    failed += expect(kill_frame.x[0] == 0ULL
+                     && g_request_kill_calls == 1
+                     && g_last_request_kill_pid == 100U
+                     && g_last_request_kill_sig == SIGKILL,
+                     "SYS_KILL(tgid, SIGKILL) reaches live group after early leader exit");
+
+    // 5. SYS_SIGNAL_ALTSTACK configure, query, delivery onto altstack, EPERM while on stack, disable.
+    reset_signal(&thread, &frame, 0, SIG_DFL);
+    thread.signals.pending = 0ULL;
+    thread.signals.synchronous = 0ULL;
+    g_current_thread = &thread;
+    g_copy_user_fail_read = 0;
+    g_copy_user_fail_write = 0;
+    NevaSignalAltStackV1 alt_old = { 0 };
+    NevaSignalAltStackV1 alt_new = {
+        .magic = NEVA_SIGALTSTACK_MAGIC,
+        .version = NEVA_SIGALTSTACK_VERSION,
+        .size = sizeof(alt_new),
+        .sp = 0x200000ULL,
+        .size_bytes = 8192ULL,
+        .flags = 0U,
+    };
+    TrapFrame alt_frame = {
+        .x = { (uint64_t)(uintptr_t)&alt_new, (uint64_t)(uintptr_t)&alt_old },
+        .sp_el0 = 0x9000,
+        .spsr_el1 = 0x340,
+    };
+    trap_sys_signal_altstack(&alt_frame);
+    failed += expect((NevaStatus)(int64_t)alt_frame.x[0] == NEVA_STATUS_OK
+                     && alt_old.magic == NEVA_SIGALTSTACK_MAGIC
+                     && (alt_old.flags & NEVA_SS_DISABLE) != 0U
+                     && (alt_old.flags & NEVA_SS_ONSTACK) == 0U
+                     && thread.signals.altstack_sp == 0x200000ULL
+                     && thread.signals.altstack_size == 8192ULL,
+                     "SYS_SIGNAL_ALTSTACK installs altstack and returns previous disabled state");
+    // Size below NEVA_MINSIGSTKSZ fails with NO_MEMORY.
+    NevaSignalAltStackV1 alt_small = alt_new;
+    alt_small.size_bytes = NEVA_MINSIGSTKSZ - 1U;
+    alt_frame.x[0] = (uint64_t)(uintptr_t)&alt_small;
+    alt_frame.x[1] = 0ULL;
+    trap_sys_signal_altstack(&alt_frame);
+    failed += expect((NevaStatus)(int64_t)alt_frame.x[0] == NEVA_STATUS_NO_MEMORY,
+                     "SYS_SIGNAL_ALTSTACK rejects size < NEVA_MINSIGSTKSZ");
+    // Deliver RT signal 33 onto configured altstack.
+    thread.signals.handlers[33] = test_handler;
+    thread.signals.pending = 1ULL << 33;
+    frame = (TrapFrame){ .sp_el0 = 0x9000, .elr_el1 = 0x4000, .spsr_el1 = 0x340 };
+    failed += expect(signal_prepare_user_frame(&frame, &thread) == 0
+                     && frame.x[0] == 33ULL
+                     && frame.sp_el0 == (0x200000ULL + 8192ULL)
+                     && thread.signals.on_altstack == 1
+                     && thread.signals.saved_frame.sp_el0 == 0x9000,
+                     "signal delivery switches user SP to configured altstack top");
+    // Modifying altstack while executing on it fails with ACCESS_DENIED (EPERM).
+    alt_frame.x[0] = (uint64_t)(uintptr_t)&alt_new;
+    alt_frame.x[1] = (uint64_t)(uintptr_t)&alt_old;
+    alt_frame.sp_el0 = 0x201FF0ULL;
+    trap_sys_signal_altstack(&alt_frame);
+    failed += expect((NevaStatus)(int64_t)alt_frame.x[0] == NEVA_STATUS_ACCESS_DENIED,
+                     "SYS_SIGNAL_ALTSTACK rejects modification while on altstack");
+    // Querying while on altstack succeeds and reports NEVA_SS_ONSTACK.
+    alt_frame.x[0] = 0ULL;
+    alt_frame.x[1] = (uint64_t)(uintptr_t)&alt_old;
+    trap_sys_signal_altstack(&alt_frame);
+    failed += expect((NevaStatus)(int64_t)alt_frame.x[0] == NEVA_STATUS_OK
+                     && (alt_old.flags & NEVA_SS_ONSTACK) != 0U
+                     && alt_old.sp == 0x200000ULL
+                     && alt_old.size_bytes == 8192ULL,
+                     "SYS_SIGNAL_ALTSTACK query reports NEVA_SS_ONSTACK inside handler");
+    // Sigreturn clears on_altstack and restores main SP, then disable succeeds.
+    trap_sys_sigreturn(&frame);
+    failed += expect(!thread.signals.in_signal
+                     && !thread.signals.on_altstack
+                     && frame.sp_el0 == 0x9000,
+                     "SYS_SIGRETURN clears on_altstack and restores main user SP");
+    NevaSignalAltStackV1 alt_dis = {
+        .magic = NEVA_SIGALTSTACK_MAGIC,
+        .version = NEVA_SIGALTSTACK_VERSION,
+        .size = sizeof(alt_dis),
+        .flags = NEVA_SS_DISABLE,
+    };
+    alt_frame.x[0] = (uint64_t)(uintptr_t)&alt_dis;
+    alt_frame.x[1] = (uint64_t)(uintptr_t)&alt_old;
+    alt_frame.sp_el0 = 0x9000;
+    trap_sys_signal_altstack(&alt_frame);
+    failed += expect((NevaStatus)(int64_t)alt_frame.x[0] == NEVA_STATUS_OK
+                     && !signal_altstack_enabled(&thread.signals)
+                     && alt_old.sp == 0x200000ULL,
+                     "SYS_SIGNAL_ALTSTACK disables altstack cleanly");
 
     if (failed) return 1;
     puts("signal_return_test: PASS");

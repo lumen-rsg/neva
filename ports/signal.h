@@ -32,8 +32,10 @@
 #define SIGIO     29
 #define SIGPWR    30
 #define SIGSYS    31
-#define NSIG      32
-#define NEVA_SIGNAL_MASK_ALL ((uint32_t)(((1ULL << NSIG) - 2ULL) \
+#define SIGRTMIN  32
+#define SIGRTMAX  63
+#define NSIG      64
+#define NEVA_SIGNAL_MASK_ALL ((uint64_t)((~1ULL) \
     & ~((1ULL << SIGKILL) | (1ULL << SIGSTOP))))
 
 // Signal handler type

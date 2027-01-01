@@ -11,7 +11,8 @@ uint64_t proc_object_rpc(NevaObject* object, const NevaMessage* message) {
         if (message->arg0 > UINT32_MAX || message->arg1 || message->arg2) {
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
         }
-        if (message->arg0 && message->caller->id != process->process_id) {
+        uint32_t caller_tgid = thread_process_leader(message->caller)->id;
+        if (message->arg0 && caller_tgid != process->process_id) {
             return (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED;
         }
         if (message->arg0 && message->method != PROCESS_RPC_DUP_GROUP) {
@@ -19,10 +20,11 @@ uint64_t proc_object_rpc(NevaObject* object, const NevaMessage* message) {
             // and the same credential policy as System process inspection.
             NevaThread* target = scheduler_find_by_pid((uint32_t)message->arg0);
             if (!target) return (uint64_t)(int64_t)NEVA_STATUS_NOT_FOUND;
+            NevaThread* target_leader = thread_process_leader(target);
             uint64_t result = (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED;
             if (process_may_inspect(message->caller, target)) {
-                NevaProcessGroup* peer = target->service_process
-                    ? proc_group_pin(target->service_process) : NULL;
+                NevaProcessGroup* peer = target_leader->service_process
+                    ? proc_group_pin(target_leader->service_process) : NULL;
                 result = peer ? message->method == PROCESS_RPC_GETSID
                     ? peer->session_leader_process_id : peer->leader_process_id
                     : (uint64_t)(int64_t)NEVA_STATUS_NOT_FOUND;
@@ -55,8 +57,8 @@ uint64_t proc_object_rpc(NevaObject* object, const NevaMessage* message) {
         if (message->method == PROCESS_RPC_DUP_GROUP) {
             // ADMIN over one's own or a direct child's Process scopes group
             // discovery; an inspect-only Process is never a signal delegation.
-            result = (message->caller->id == process->process_id
-                || message->caller->id == process->parent_process_id)
+            result = (caller_tgid == process->process_id
+                || caller_tgid == process->parent_process_id)
                 ? process_handle_register(message->caller, &group->base,
                     HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_TRANSFER)
                 : (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED;

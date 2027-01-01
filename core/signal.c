@@ -17,12 +17,23 @@
 
 int signal_generation_suppressed(const SignalState* state, int sig) {
     return state && sig > 0 && sig < NSIG
-        && (state->handlers[sig] == SIG_IGN || (state->blocked & (1U << sig)) != 0);
+        && (state->handlers[sig] == SIG_IGN
+            || (state->blocked & (1ULL << (unsigned int)sig)) != 0ULL);
 }
 
-static inline int lowest_signal(uint32_t pending) {
-    pending &= ~1U; // Signal 0 is invalid; NSIG == 32 covers bits 1..31.
-    return pending ? __builtin_ctz(pending) : 0;
+static inline int lowest_signal(uint64_t pending) {
+    pending &= ~1ULL; // Signal 0 is invalid; NSIG == 64 covers bits 1..63.
+    return pending ? __builtin_ctzll(pending) : 0;
+}
+
+static inline void signal_clear_pending_bit(NevaThread* t, NevaThread* leader,
+                                            int sig) {
+    uint64_t bit = 1ULL << (unsigned int)sig;
+    if ((t->signals.pending & bit) != 0ULL) {
+        t->signals.pending &= ~bit;
+    } else {
+        leader->signals.process_pending &= ~bit;
+    }
 }
 
 // Check if a signal is pending and not blocked.
@@ -31,7 +42,9 @@ int signal_check_pending(NevaThread* t) {
     if (!t || !t->address_space) return 0;
     if (t->signals.in_signal) return 0;  // No nested signals
 
-    uint32_t deliverable = t->signals.pending & ~t->signals.blocked;
+    NevaThread* leader = thread_process_leader(t);
+    uint64_t deliverable = (t->signals.pending | leader->signals.process_pending)
+        & ~t->signals.blocked;
     return lowest_signal(deliverable);
 }
 
@@ -40,10 +53,11 @@ int signal_check_pending(NevaThread* t) {
 uint64_t signal_deliver(TrapFrame* frame, int sig, NevaThread* t) {
     NevaThread* leader = thread_process_leader(t);
     sighandler_t handler = leader->signals.handlers[sig];
+    uint64_t bit = 1ULL << (unsigned int)sig;
 
     if (handler == SIG_IGN) {
-        t->signals.pending &= ~(1U << sig);
-        t->signals.synchronous &= ~(1U << sig);
+        signal_clear_pending_bit(t, leader, sig);
+        t->signals.synchronous &= ~bit;
         return (uint64_t)frame;
     }
 
@@ -61,14 +75,23 @@ uint64_t signal_deliver(TrapFrame* frame, int sig, NevaThread* t) {
     t->signals.saved_mask = t->signals.suspended_mask
         ? t->signals.suspend_mask : t->signals.blocked;
     t->signals.suspended_mask = 0;
-    t->signals.blocked |= leader->signals.handler_masks[sig] | (1U << sig);
-    t->signals.pending &= ~(1U << sig);
-    t->signals.synchronous &= ~(1U << sig);
+    t->signals.blocked |= (leader->signals.handler_masks[sig] | bit)
+        & NEVA_SIGNAL_MASK_ALL;
+    signal_clear_pending_bit(t, leader, sig);
+    t->signals.synchronous &= ~bit;
+
+    uintptr_t saved_sp = arch_trap_frame_user_sp(&t->signals.saved_frame);
+    uintptr_t handler_sp = saved_sp;
+    if (signal_altstack_enabled(&t->signals)
+        && !signal_is_on_altstack(&t->signals, saved_sp)) {
+        handler_sp = (uintptr_t)((t->signals.altstack_sp
+            + t->signals.altstack_size) & ~0xFULL);
+        t->signals.on_altstack = 1;
+    }
 
     // Forge new frame to enter signal handler
     arch_trap_frame_init_signal(
-        frame, (uintptr_t)handler, sig, USER_SIGTRAMP_BASE,
-        arch_trap_frame_user_sp(&t->signals.saved_frame));
+        frame, (uintptr_t)handler, sig, USER_SIGTRAMP_BASE, handler_sp);
 
     return (uint64_t)frame;
 }
@@ -80,14 +103,14 @@ int signal_prepare_user_frame(TrapFrame* frame, NevaThread* thread) {
     }
 
     NevaThread* leader = thread_process_leader(thread);
-    uint32_t synchronous = thread->signals.pending
+    uint64_t synchronous = thread->signals.pending
         & thread->signals.synchronous;
     int sig = lowest_signal(synchronous);
     if (sig > 0) {
-        uint32_t bit = 1U << sig;
+        uint64_t bit = 1ULL << (unsigned int)sig;
         sighandler_t handler = leader->signals.handlers[sig];
         if (thread->signals.in_signal
-            || (thread->signals.blocked & bit) != 0
+            || (thread->signals.blocked & bit) != 0ULL
             || handler == SIG_DFL || handler == SIG_IGN) {
             thread->signals.pending &= ~bit;
             thread->signals.synchronous &= ~bit;
@@ -111,7 +134,7 @@ int signal_prepare_user_frame(TrapFrame* frame, NevaThread* thread) {
             || leader->signals.handlers[sig] == SIG_IGN
             || (leader->signals.handlers[sig] == SIG_DFL
                 && (sig == SIGCHLD || sig == SIGCONT || sig == SIGWINCH))) {
-            thread->signals.pending &= ~(1U << sig);
+            signal_clear_pending_bit(thread, leader, sig);
             continue;
         }
         break;
@@ -120,7 +143,7 @@ int signal_prepare_user_frame(TrapFrame* frame, NevaThread* thread) {
         if (sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU) {
             return -sig;
         }
-        thread->signals.pending &= ~(1U << sig);
+        signal_clear_pending_bit(thread, leader, sig);
         return sig;
     }
     (void)signal_deliver(frame, sig, thread);
@@ -193,8 +216,11 @@ __attribute__((used)) uint64_t signal_prepare_user_return(TrapFrame* frame) {
             waitset_syscall_wait_resume(frame, current);
         }
         service_process_refresh_job_control(current);
+        NevaThread* leader = thread_process_leader(current);
+        uint64_t pending = __atomic_load_n(&current->signals.pending, __ATOMIC_ACQUIRE)
+            | __atomic_load_n(&leader->signals.process_pending, __ATOMIC_ACQUIRE);
         if (__builtin_expect(
-                __atomic_load_n(&current->signals.pending, __ATOMIC_ACQUIRE) == 0U
+                pending == 0ULL
                 && __atomic_load_n(&current->state, __ATOMIC_ACQUIRE) != THREAD_STOPPED,
                 1)) {
             return (uint64_t)(uintptr_t)frame;

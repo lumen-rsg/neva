@@ -255,8 +255,8 @@ static AddressSpace* exec_build_address_space(NevaThread* current,
                 new_as, (const uint8_t*)req->argv_buf, req->argv_len,
                 req->argument_count, actual_argc_out)) >= 0
         && process_copy_startup_info(
-            new_as, current->address_space, current->id,
-            current->capability_sandboxed) >= 0
+            new_as, current->address_space, thread_process_leader(current)->id,
+            thread_process_leader(current)->capability_sandboxed) >= 0
         && (req->exec_info_length == 0
             || process_copy_exec_info(
                 new_as, current->address_space, req->exec_info,
@@ -275,71 +275,78 @@ static AddressSpace* exec_build_address_space(NevaThread* current,
     return new_as;
 }
 
-static void exec_reset_signals(NevaThread* current) {
-    // Exec preserves ignored dispositions, pending signals, and the mask.
+static void exec_reset_signals(NevaThread* leader, const NevaThread* caller) {
+    // Exec preserves ignored dispositions, pending signals, and the calling
+    // thread's signal mask. Alternate signal stack is reset to disabled.
     uint64_t signal_flags = scheduler_signal_state_lock();
-    uint32_t inherited_mask = current->signals.blocked;
-    uint32_t inherited_pending = current->signals.pending;
-    uint32_t ignored = 0;
+    uint64_t inherited_mask = caller->signals.blocked;
+    uint64_t inherited_pending =
+        (caller->signals.pending | leader->signals.process_pending) & ~1ULL;
+    uint64_t ignored = 0ULL;
     for (int signal_number = 1; signal_number < NSIG; signal_number++) {
-        if (current->signals.handlers[signal_number] == SIG_IGN) {
-            ignored |= 1U << signal_number;
+        if (leader->signals.handlers[signal_number] == SIG_IGN) {
+            ignored |= 1ULL << (unsigned int)signal_number;
         }
     }
-    uint8_t* sig = (uint8_t*)&current->signals;
+    uint8_t* sig = (uint8_t*)&leader->signals;
     for (size_t i = 0; i < sizeof(SignalState); i++) sig[i] = 0;
-    current->signals.blocked = inherited_mask;
-    current->signals.pending = inherited_pending;
+    leader->signals.blocked = inherited_mask;
+    leader->signals.pending = inherited_pending;
     for (int signal_number = 1; signal_number < NSIG; signal_number++) {
-        if (ignored & (1U << signal_number)) {
-            current->signals.handlers[signal_number] = SIG_IGN;
+        if ((ignored & (1ULL << (unsigned int)signal_number)) != 0ULL) {
+            leader->signals.handlers[signal_number] = SIG_IGN;
         }
     }
     scheduler_signal_state_unlock(signal_flags);
 }
 
-static void exec_reset_thread_state(NevaThread* current) {
-    current->ipc_peer = 0;
-    current->ipc_state = IPC_NONE;
-    current->ipc_transfer_handle = 0;
-    current->ipc_retval = 0;
-    current->ipc_buf_paddr = 0;
-    current->ipc_buf_len = 0;
-    current->ipc_buf_caller_va = 0;
-    current->ipc_window_paddr = 0;
-    current->ipc_window_len = 0;
-    current->ipc_recv_async = 0;
-    current->wait.reason = BLOCK_REASON_NONE;
+static void exec_reset_thread_state(NevaThread* target, int is_current) {
+    target->ipc_peer = 0;
+    target->ipc_state = IPC_NONE;
+    target->ipc_transfer_handle = 0;
+    target->ipc_retval = 0;
+    target->ipc_buf_paddr = 0;
+    target->ipc_buf_len = 0;
+    target->ipc_buf_caller_va = 0;
+    target->ipc_window_paddr = 0;
+    target->ipc_window_len = 0;
+    target->ipc_recv_async = 0;
+    target->wait.reason = BLOCK_REASON_NONE;
+    target->clear_tid_va = 0;
+    target->service_recv_resume_handle = NEVA_INVALID_HANDLE;
+    target->waitset_resume_handle = NEVA_INVALID_HANDLE;
+    target->ipc_reply_staged = 0;
 
     for (int a = 0; a < IPC_ASYNC_SLOTS; a++) {
-        current->async_slots[a].target_pid = 0;
+        target->async_slots[a].target_pid = 0;
     }
-    current->async_count = 0;
-    current->ipc_wait_slot = 0xFF;
+    target->async_count = 0;
+    target->ipc_wait_slot = 0xFF;
 
     // Ensure stale mapping metadata cannot survive a corrupt or concurrently
     // revoked SHM handle at the commit boundary.
     for (int i = 0; i < SHM_MAX_MAPPINGS; i++) {
-        current->shm_mappings[i].handle = 0;
-        current->shm_mappings[i].vaddr = 0;
-        current->shm_mappings[i].page_count = 0;
+        target->shm_mappings[i].handle = 0;
+        target->shm_mappings[i].vaddr = 0;
+        target->shm_mappings[i].page_count = 0;
     }
 
     // A replacement image starts with a clean architectural FP environment.
-    // Clear the live bank as well as the scheduler image because this exec
-    // path may return without switching.
-    uint8_t* fp_state = (uint8_t*)&current->fp_state;
+    // Clear the live bank as well as the scheduler image when executing
+    // directly on the calling thread.
+    uint8_t* fp_state = (uint8_t*)&target->fp_state;
     for (size_t i = 0; i < sizeof(NevaFpState); i++) fp_state[i] = 0;
-    fp_context_restore(&current->fp_state);
-    current->tls_base = 0;
-    tls_context_restore(0);
+    target->tls_base = 0;
+    if (is_current) {
+        fp_context_restore(&target->fp_state);
+        tls_context_restore(0);
+    }
 }
 
 void trap_sys_exec(TrapFrame* frame, uint64_t syscall_nr) {
     NevaThread* current = scheduler_current_thread();
-    if (!current || !current->address_space
-        || current->thread_group_leader != NULL
-        || current->tg_live_threads > 1U) {
+    NevaThread* leader = thread_process_leader(current);
+    if (!current || !leader || !leader->address_space) {
         frame->x[0] = (uint64_t)-1;
         return;
     }
@@ -370,33 +377,66 @@ void trap_sys_exec(TrapFrame* frame, uint64_t syscall_nr) {
         return;
     }
 
-    service_process_exec_committed(current);
-    for (size_t i = 0; i < sizeof(current->comm); i++) {
-        current->comm[i] = next_comm[i];
+    // Terminate sibling threads (and park leader if a sibling called exec)
+    // only after the replacement address space is completely built.
+    if (scheduler_exec_quiesce_group(current) < 0) {
+        trap_destroy_address_space(new_as);
+        frame->x[0] = (uint64_t)-1;
+        return;
+    }
+
+    int is_leader = (current == leader);
+    service_process_exec_committed(leader);
+    if (!is_leader) {
+        service_process_resources_released(current);
+    }
+    for (size_t i = 0; i < sizeof(leader->comm); i++) {
+        leader->comm[i] = next_comm[i];
     }
 
     // Point of no return. Release external mappings while the old address space
     // is still active, then switch active space before reclaiming tables.
-    shm_unmap_all(current);
-    frame_grant_unmap_all(current);
-    device_resource_unmap_all(current);
-    ipc_buffer_cleanup_thread(current);
+    shm_unmap_all(leader);
+    frame_grant_unmap_all(leader);
+    if (!is_leader) frame_grant_unmap_all(current);
+    device_resource_unmap_all(leader);
+    ipc_buffer_cleanup_thread(leader);
+    if (!is_leader) ipc_buffer_cleanup_thread(current);
 
-    current->brk_floor = elf_result.brk_base;
-    current->brk_base = elf_result.brk_base;
-    current->brk_limit = elf_result.brk_base + (2048 * MMU_PAGE_SIZE);
+    leader->brk_floor = elf_result.brk_base;
+    leader->brk_base = elf_result.brk_base;
+    leader->brk_limit = elf_result.brk_base + (2048 * MMU_PAGE_SIZE);
 
-    AddressSpace* old_as = process_handle_exec_commit(current, new_as);
+    AddressSpace* old_as = process_handle_exec_commit(leader, new_as);
+    if (!is_leader) {
+        // Keep current->address_space synchronized with the active TTBR0 until
+        // current switches away in scheduler_exec_handoff_to_leader().
+        current->address_space = new_as;
+    }
     trap_destroy_address_space(old_as);
 
-    exec_reset_signals(current);
-    exec_reset_thread_state(current);
+    exec_reset_signals(leader, current);
+    exec_reset_thread_state(leader, is_leader);
 
     uintptr_t stack_aslr_offset =
         (uintptr_t)(prng_next() & EXEC_ASLR_STACK_OFFSET_MASK);
+    if (is_leader) {
+        scheduler_exec_finish_group(leader);
+        arch_trap_frame_init_user(
+            frame, elf_result.entry_point, USER_STACK_TOP - stack_aslr_offset,
+            USER_TRAMPOLINE_BASE, (uint64_t)actual_argc,
+            (actual_argc > 0) ? USER_ARGV_BASE : 0,
+            exec_info_length ? USER_EXEC_INFO_BASE : 0);
+        return;
+    }
+
+    TrapFrame* leader_frame = (TrapFrame*)(
+        (uint8_t*)leader->k_stack + 16384U - sizeof(TrapFrame));
     arch_trap_frame_init_user(
-        frame, elf_result.entry_point, USER_STACK_TOP - stack_aslr_offset,
+        leader_frame, elf_result.entry_point, USER_STACK_TOP - stack_aslr_offset,
         USER_TRAMPOLINE_BASE, (uint64_t)actual_argc,
         (actual_argc > 0) ? USER_ARGV_BASE : 0,
         exec_info_length ? USER_EXEC_INFO_BASE : 0);
+    leader->kernel_sp = (uint64_t)(uintptr_t)leader_frame;
+    scheduler_exec_handoff_to_leader(current, leader);
 }

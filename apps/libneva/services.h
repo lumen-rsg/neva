@@ -95,6 +95,7 @@ typedef struct {
     uint32_t handle;
     uint32_t second_handle;
     uint32_t caller_pid;
+    uint32_t caller_tgid;
     uint16_t caller_euid;
     uint16_t caller_egid;
     uint32_t object_type;
@@ -104,6 +105,8 @@ typedef struct {
 
 static inline NevaServiceInvocation sys_service_decode_invocation(
     const NevaArchSyscallRet13* ret) {
+    uint32_t caller_pid = (uint32_t)ret->r[7];
+    uint32_t caller_tgid = neva_service_meta_caller_tgid(ret->r[12], caller_pid);
     return (NevaServiceInvocation){
         .status = (NevaStatus)(int64_t)ret->r[0],
         .invocation = ret->r[1],
@@ -113,9 +116,11 @@ static inline NevaServiceInvocation sys_service_decode_invocation(
         .payload_length = (uint32_t)ret->r[5],
         .handle = (uint32_t)ret->r[6],
         .second_handle = (uint32_t)ret->r[8],
-        .caller_pid = (uint32_t)ret->r[7],
-        .caller_euid = (uint16_t)(ret->r[12] >> 16),
-        .caller_egid = (uint16_t)(ret->r[12] & 0xFFFFU),
+        .caller_pid = caller_pid,
+        .caller_tgid = caller_tgid,
+        .caller_euid = (uint16_t)((ret->r[12] >> NEVA_SERVICE_META_EUID_SHIFT)
+                                  & NEVA_SERVICE_META_EGID_MASK),
+        .caller_egid = (uint16_t)(ret->r[12] & NEVA_SERVICE_META_EGID_MASK),
         .object_type = (uint32_t)ret->r[11],
         .interface_id = ret->r[9],
         .object_id = ret->r[10],

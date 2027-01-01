@@ -710,6 +710,8 @@ static int scheduler_add_thread_locked(NevaThread* thread,
         thread->tg_unreaped_siblings = 0;
         thread->tg_exiting = 0;
         thread->tg_leader_exited_early = 0;
+        thread->tg_exec_in_progress = 0;
+        thread->tg_exec_reviving = 0;
     }
     sched_wait_reset_state_locked(thread);
     thread->sched_index = slot;
@@ -763,6 +765,7 @@ int scheduler_add_group_thread_no_reap(NevaThread* leader, NevaThread* sibling) 
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     int result = -1;
     if (!leader->tg_exiting
+        && !leader->tg_exec_in_progress
         && (leader->state < THREAD_DYING || leader->tg_leader_exited_early)
         && leader->tg_live_threads > 0
         && scheduler_add_thread_locked(sibling, 0) == 0) {
@@ -838,6 +841,19 @@ void scheduler_return_safe_point(void) {
     // Reaping is handled asynchronously by kreaper; nothing to run inline here.
 }
 
+static inline int sched_thread_visible_locked(const NevaThread* t,
+                                              int include_dying) {
+    if (!t) return 0;
+    ThreadState st = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
+    if (include_dying ? (st < THREAD_ZOMBIE) : (st < THREAD_DYING)) {
+        return 1;
+    }
+    return t->thread_group_leader == NULL
+        && __atomic_load_n(&t->tg_leader_exited_early, __ATOMIC_ACQUIRE) != 0U
+        && __atomic_load_n(&t->tg_live_threads, __ATOMIC_ACQUIRE) > 0U
+        && !__atomic_load_n(&t->tg_exiting, __ATOMIC_ACQUIRE);
+}
+
 // Find a thread by PID in O(1) via PID hash table and pin its lifecycle.
 NevaThread* scheduler_find_by_pid(uint32_t pid) {
     if (pid == 0U) return NULL;
@@ -845,7 +861,7 @@ NevaThread* scheduler_find_by_pid(uint32_t pid) {
     NevaThread* candidate = sched_lookup_pid_locked(pid);
     NevaThread* result = NULL;
     if (candidate
-        && __atomic_load_n(&candidate->state, __ATOMIC_ACQUIRE) < THREAD_DYING
+        && sched_thread_visible_locked(candidate, 0)
         && __atomic_load_n(&candidate->lifecycle_refs, __ATOMIC_RELAXED) < UINT16_MAX) {
         __atomic_fetch_add(&candidate->lifecycle_refs, 1U, __ATOMIC_ACQ_REL);
         result = candidate;
@@ -861,7 +877,7 @@ NevaStatus scheduler_thread_acquire(NevaThread* thread) {
     NevaStatus status = NEVA_STATUS_NOT_FOUND;
     int32_t idx = thread->sched_index;
     if (idx >= 0 && idx < g_sched_thread_count && g_sched_threads[idx] == thread) {
-        if (__atomic_load_n(&thread->state, __ATOMIC_ACQUIRE) >= THREAD_DYING) {
+        if (!sched_thread_visible_locked(thread, 0)) {
             status = NEVA_STATUS_CANCELLED;
         } else if (__atomic_load_n(&thread->lifecycle_refs, __ATOMIC_RELAXED)
                    >= UINT16_MAX) {
@@ -886,7 +902,7 @@ NevaThread* scheduler_get_thread(int idx) {
     uint64_t flags = spinlock_acquire_irqsave(&g_sched_lock);
     NevaThread* result = NULL;
     if (idx < g_sched_thread_count && g_sched_threads[idx]
-        && __atomic_load_n(&g_sched_threads[idx]->state, __ATOMIC_ACQUIRE) < THREAD_ZOMBIE
+        && sched_thread_visible_locked(g_sched_threads[idx], 1)
         && __atomic_load_n(&g_sched_threads[idx]->lifecycle_refs, __ATOMIC_RELAXED)
                < UINT16_MAX) {
         result = g_sched_threads[idx];

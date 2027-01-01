@@ -37,19 +37,24 @@ void process_destroy_unpublished(NevaThread* thread) {
 }
 
 static void init_thread_credentials(NevaThread* thread,
-                                    const NevaThread* creator) {
-    thread->uid = creator ? creator->uid : 0;
-    thread->gid = creator ? creator->gid : 0;
-    thread->euid = creator ? creator->euid : 0;
-    thread->egid = creator ? creator->egid : 0;
-    thread->suid = creator ? creator->suid : 0;
-    thread->sgid = creator ? creator->sgid : 0;
-    thread->ngroups = creator ? creator->ngroups : 0;
-    if (creator) {
-        for (uint8_t i = 0; i < creator->ngroups && i < 16; i++) {
-            thread->groups[i] = creator->groups[i];
+                                    NevaThread* creator) {
+    NevaThread* owner = thread_process_leader(creator);
+    if (!owner) {
+        thread->uid = 0;
+        thread->gid = 0;
+        thread->euid = 0;
+        thread->egid = 0;
+        thread->suid = 0;
+        thread->sgid = 0;
+        thread->ngroups = 0;
+        for (uint8_t i = 0; i < 16U; i++) {
+            thread->groups[i] = 0;
         }
+        return;
     }
+    uint64_t cred_irq = thread_cred_lock(owner);
+    thread_cred_copy_locked(thread, owner);
+    thread_cred_unlock(owner, cred_irq);
 }
 
 #define CONSTRUCT_ASLR_PIE_FLOOR_PREFERRED ((uintptr_t)0x00100000ULL)
@@ -131,7 +136,7 @@ static void init_capability_thread_state(NevaThread* thread, uint32_t pid,
                                          AddressSpace* as,
                                          uint8_t* kernel_stack,
                                          const ElfLoadResult* elf_result,
-                                         int argc, const NevaThread* creator) {
+                                         int argc, NevaThread* creator) {
     object_init(&thread->base, NULL);
     thread->id = pid;
     thread->parent_pid = 0;

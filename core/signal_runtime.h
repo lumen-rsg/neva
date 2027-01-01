@@ -11,3 +11,22 @@ uint64_t scheduler_signal_state_lock(void);
 void scheduler_signal_state_unlock(uint64_t flags);
 // Caller holds the scheduler signal-state lock; no side effects.
 int signal_generation_suppressed(const SignalState* state, int sig);
+
+static inline int signal_altstack_enabled(const SignalState* state) {
+    return state && state->altstack_sp != 0ULL
+        && state->altstack_size >= NEVA_MINSIGSTKSZ
+        && (state->altstack_flags & NEVA_SS_DISABLE) == 0U;
+}
+
+static inline int signal_is_on_altstack(const SignalState* state,
+                                        uintptr_t user_sp) {
+    if (!signal_altstack_enabled(state)) return 0;
+    if (state->on_altstack) return 1;
+    uint64_t sp64 = (uint64_t)user_sp;
+    return sp64 > state->altstack_sp
+        && sp64 <= state->altstack_sp + state->altstack_size;
+}
+
+[[gnu::noinline]] void trap_sys_tgkill(TrapFrame* frame);
+[[gnu::noinline]] void trap_sys_signal_pending(TrapFrame* frame);
+[[gnu::noinline]] void trap_sys_signal_altstack(TrapFrame* frame);

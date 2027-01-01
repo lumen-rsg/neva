@@ -9,6 +9,7 @@
 #include "tls_context.h"
 
 extern void scheduler_idle(void);
+extern void sched_notify_ipc_peer_death_locked(uint32_t dead_pid);
 [[noreturn]] extern void scheduler_enter_idle_stack(uint64_t sp);
 [[noreturn]] extern void restore_context_and_eret(uint64_t sp);
 
@@ -242,6 +243,13 @@ uint64_t scheduler_switch(uint64_t current_sp) {
         if (whole_group) {
             NevaThread* leader = thread_process_leader(dead);
             leader->tg_exiting = 1;
+            leader->tg_exec_reviving = 0;
+            if (dead->exit_signal != 0U) {
+                leader->exit_signal = dead->exit_signal;
+            }
+            if (leader->tg_leader_exited_early) {
+                leader->exit_code = exit_code;
+            }
             for (int i = 0; i < g_sched_thread_count; i++) {
                 NevaThread* member = g_sched_threads[i];
                 if (!member || member == dead || member->tgid != leader->id) {
@@ -252,6 +260,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
                     spinlock_release(&member->state_lock);
                     continue;
                 }
+                member->exit_signal = dead->exit_signal;
                 uint32_t owner_cpu = sched_thread_owner_cpu(member);
                 if (member->state == THREAD_RUNNING && owner_cpu != THREAD_CPU_NONE) {
                     __atomic_store_n(&member->state, THREAD_DYING, __ATOMIC_RELEASE);
@@ -269,6 +278,7 @@ uint64_t scheduler_switch(uint64_t current_sp) {
             if (dead->thread_group_leader != NULL) {
                 spinlock_acquire(&leader->state_lock);
                 if (leader->state < THREAD_DYING) {
+                    leader->exit_signal = dead->exit_signal;
                     uint32_t owner_cpu = sched_thread_owner_cpu(leader);
                     if (leader->state == THREAD_RUNNING && owner_cpu != THREAD_CPU_NONE) {
                         __atomic_store_n(&leader->state, THREAD_DYING, __ATOMIC_RELEASE);
@@ -295,8 +305,17 @@ uint64_t scheduler_switch(uint64_t current_sp) {
             need_reap = 1;
         } else if (dead->thread_group_leader == NULL && dead->tg_live_threads > 1U) {
             // Leader exiting early via SYS_THREAD_EXIT while siblings remain alive.
+            // Cancel any legacy IPC peers and waits tied to the leader thread,
+            // and publish tg_leader_exited_early before transitioning to ZOMBIE
+            // so the process stays findable, signalable, killable, and waitable.
+            sched_notify_ipc_peer_death_locked(dead->id);
+            PagerRequestWaiter* self_pw = sched_wait_cancel_sched_locked(
+                dead, NEVA_STATUS_CANCELLED, 0);
+            if (self_pw && waiter_count < SCHED_PAGER_WAITERS_MAX) {
+                pager_waiters[waiter_count++] = self_pw;
+            }
             dead->tg_live_threads--;
-            dead->tg_leader_exited_early = 1;
+            __atomic_store_n(&dead->tg_leader_exited_early, 1U, __ATOMIC_RELEASE);
             spinlock_acquire(&dead->state_lock);
             __atomic_store_n(&dead->state, THREAD_ZOMBIE, __ATOMIC_RELEASE);
             __atomic_store_n(&dead->running_cpu, THREAD_CPU_NONE, __ATOMIC_RELEASE);
