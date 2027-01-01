@@ -235,20 +235,89 @@ void trap_sys_waitset_ctl(TrapFrame* frame) {
     frame->x[0] = (uint64_t)(int64_t)status;
 }
 
+static uint32_t waitset_pop_chunk(NevaWaitSet* set,
+                                  NevaWaitSetEntry** popped_out,
+                                  NevaWaitSetReadyItem* items_out,
+                                  uint32_t max_items) {
+    uint32_t got = 0U;
+    uint64_t irq = spinlock_acquire_irqsave(&set->lock);
+    while (got < max_items && set->ready_head != NULL) {
+        NevaWaitSetEntry* e = set->ready_head;
+        if (e->ready_prev) e->ready_prev->ready_next = e->ready_next;
+        else set->ready_head = e->ready_next;
+        if (e->ready_next) e->ready_next->ready_prev = e->ready_prev;
+        else set->ready_tail = e->ready_prev;
+        e->ready_prev = NULL;
+        e->ready_next = NULL;
+        e->ready = 0U;
+        if (set->ready_count > 0U) set->ready_count--;
+
+        NevaStatus st = e->event ? event_state_peek(e->event) : e->ready_status;
+        if (st == NEVA_STATUS_WOULD_BLOCK) st = e->ready_status;
+        popped_out[got] = e;
+        items_out[got].key = e->key;
+        items_out[got].flags = e->flags;
+        items_out[got].status = (int32_t)st;
+        got++;
+    }
+    spinlock_release(&set->lock);
+    spinlock_irq_restore(irq);
+    return got;
+}
+
+static void waitset_requeue_chunk(NevaWaitSet* set,
+                                  NevaWaitSetEntry* const* popped,
+                                  const NevaWaitSetReadyItem* items,
+                                  uint32_t count) {
+    if (!set || !popped || !items || count == 0U) return;
+    NevaEvent* wake = NULL;
+    uint64_t irq = spinlock_acquire_irqsave(&set->lock);
+    if (!set->destroyed) {
+        uint32_t prev_ready = set->ready_count;
+        for (uint32_t i = count; i > 0U; i--) {
+            NevaWaitSetEntry* e = popped[i - 1U];
+            if (!e->active || e->ready || e->set != set) continue;
+            e->ready_status = (NevaStatus)items[i - 1U].status;
+            e->ready = 1U;
+            e->ready_prev = NULL;
+            e->ready_next = set->ready_head;
+            if (set->ready_head) set->ready_head->ready_prev = e;
+            else set->ready_tail = e;
+            set->ready_head = e;
+            set->ready_count++;
+        }
+        if (prev_ready == 0U && set->ready_count > 0U && set->wakeup_event) {
+            wake = (NevaEvent*)object_acquire(&set->wakeup_event->base);
+        }
+    }
+    spinlock_release(&set->lock);
+    spinlock_irq_restore(irq);
+    if (wake) {
+        (void)event_signal(wake, 1U);
+        object_release(&wake->base);
+    }
+}
+
 static int64_t waitset_drain_to_user(NevaWaitSet* set, AddressSpace* as,
                                      uintptr_t out_va, uint32_t max_items) {
+    if (!set || !as || max_items == 0U) return 0;
+    if (!user_range_accessible(as, out_va, sizeof(NevaWaitSetReadyItem), 1)) {
+        return NEVA_STATUS_FAULT;
+    }
     NevaWaitSetReadyItem chunk[32];
+    NevaWaitSetEntry* popped[32];
     uint32_t total = 0U;
     while (total < max_items) {
         uint32_t want = max_items - total;
         if (want > 32U) want = 32U;
-        uint32_t got = waitset_drain_ready(set, chunk, want);
+        uint32_t got = waitset_pop_chunk(set, popped, chunk, want);
         if (got == 0U) break;
         if (copy_to_user(as,
                          out_va + (size_t)total * sizeof(NevaWaitSetReadyItem),
                          chunk,
                          (size_t)got * sizeof(NevaWaitSetReadyItem)) < 0) {
-            return NEVA_STATUS_FAULT;
+            waitset_requeue_chunk(set, popped, chunk, got);
+            return total > 0U ? (int64_t)total : (int64_t)NEVA_STATUS_FAULT;
         }
         total += got;
         if (got < want) break;
@@ -317,7 +386,10 @@ TrapSyscallResult trap_sys_waitset_wait(TrapFrame* frame) {
     }
     size_t out_bytes = (size_t)max_items * sizeof(NevaWaitSetReadyItem);
     if (out_items_va == 0U || out_items_va > MMU_USER_VA_TOP
-        || out_bytes > (size_t)(MMU_USER_VA_TOP - out_items_va)) {
+        || out_bytes > (size_t)(MMU_USER_VA_TOP - out_items_va)
+        || !user_range_accessible(current->address_space,
+                                  (uintptr_t)out_items_va,
+                                  sizeof(NevaWaitSetReadyItem), 1)) {
         frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_FAULT;
         return trap_syscall_continue();
     }

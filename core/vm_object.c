@@ -694,11 +694,22 @@ static uint64_t vm_object_rpc_prefill(VmObject* object,
 }
 #endif
 
+#ifndef NEVA_HOST_TEST
+extern int vm_object_evict_mapped_clean_page(VmObject* object,
+                                             uint64_t expected_generation,
+                                             uint64_t page_index);
+#endif
+
 int pager_evict_one_clean_lru(PagerObject* pager) {
     if (!pager) return 0;
     VmObject* victim_obj = NULL;
     uint64_t victim_page_index = 0;
     uint64_t victim_gen = 0;
+#ifndef NEVA_HOST_TEST
+    VmObject* mapped_victim_obj = NULL;
+    uint64_t mapped_victim_page_index = 0;
+    uint64_t mapped_victim_gen = 0;
+#endif
 
     uint64_t pager_irq_state = spinlock_acquire_irqsave(&pager->lock);
     for (VmObjectResidentPage* page = pager->lru_tail; page;
@@ -707,7 +718,6 @@ int pager_evict_one_clean_lru(PagerObject* pager) {
             || page->dirty_generation != 0
             || page->pending_dirty_generation != 0
             || page->writeback_generation != 0
-            || pmm_frame_refcount(page->physical_address) != 1
             || pmm_frame_pincount(page->physical_address) != 0) {
             continue;
         }
@@ -720,15 +730,38 @@ int pager_evict_one_clean_lru(PagerObject* pager) {
             }
         }
         if (in_flight) continue;
-        victim_obj = (VmObject*)object_acquire(&page->owner_object->base);
-        victim_page_index = page->page_index;
-        victim_gen = page->object_generation;
-        break;
+        if (pmm_frame_refcount(page->physical_address) == 1U) {
+            victim_obj = (VmObject*)object_acquire(&page->owner_object->base);
+            victim_page_index = page->page_index;
+            victim_gen = page->object_generation;
+            break;
+        }
+#ifndef NEVA_HOST_TEST
+        if (!mapped_victim_obj) {
+            mapped_victim_obj =
+                (VmObject*)object_acquire(&page->owner_object->base);
+            mapped_victim_page_index = page->page_index;
+            mapped_victim_gen = page->object_generation;
+        }
+#endif
     }
     spinlock_release(&pager->lock);
     spinlock_irq_restore(pager_irq_state);
 
-    if (!victim_obj) return 0;
+    if (!victim_obj) {
+#ifndef NEVA_HOST_TEST
+        if (!mapped_victim_obj) return 0;
+        int evicted_mapped = vm_object_evict_mapped_clean_page(
+            mapped_victim_obj, mapped_victim_gen, mapped_victim_page_index);
+        object_release(&mapped_victim_obj->base);
+        return evicted_mapped;
+#else
+        return 0;
+#endif
+    }
+#ifndef NEVA_HOST_TEST
+    if (mapped_victim_obj) object_release(&mapped_victim_obj->base);
+#endif
 
     VmObjectResidentPage* evicted = NULL;
     uint64_t obj_irq_state = spinlock_acquire_irqsave(&victim_obj->lock);
@@ -966,6 +999,8 @@ NevaStatus vm_object_revoke(VmObject* object) {
 #endif
 }
 
+static NevaStatus vm_object_resize(VmObject* object, uint64_t new_size);
+
 static uint64_t vm_object_rpc(NevaObject* base, const NevaMessage* message) {
     if (!base || !message || !message->caller) {
         return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
@@ -974,7 +1009,7 @@ static uint64_t vm_object_rpc(NevaObject* base, const NevaMessage* message) {
         if (message->arg1 != 0 || message->arg2 != 0) {
             return (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
         }
-        return (uint64_t)(int64_t)vm_object_resize_anonymous(
+        return (uint64_t)(int64_t)vm_object_resize(
             (VmObject*)base, message->arg0);
     }
     if (message->method == VM_OBJECT_RPC_PREFILL) {
@@ -1228,6 +1263,45 @@ NevaStatus vm_object_resize_anonymous(VmObject* object, uint64_t new_size) {
         dropped = next;
     }
     return NEVA_STATUS_OK;
+}
+
+NevaStatus vm_object_resize_pager_grow(VmObject* object, uint64_t new_size) {
+    if (!object || !object->pager
+        || (object->flags
+            & (VM_OBJECT_FLAG_PAGER_BACKED | VM_OBJECT_FLAG_RESIZABLE))
+               != (VM_OBJECT_FLAG_PAGER_BACKED | VM_OBJECT_FLAG_RESIZABLE)
+        || new_size < USER_PAGE_SIZE || new_size > NEVA_VMO_MAX_SIZE
+        || (new_size & (USER_PAGE_SIZE - 1U)) != 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+
+    uint64_t obj_irq = spinlock_acquire_irqsave(&object->lock);
+    uint64_t pager_irq = spinlock_acquire_irqsave(&object->pager->lock);
+    NevaStatus status = NEVA_STATUS_OK;
+    if (object->revoked || object->pager_generation != object->pager->generation) {
+        status = NEVA_STATUS_STALE;
+    } else if (new_size < object->size_bytes) {
+        status = NEVA_STATUS_NOT_SUPPORTED;
+    } else if (new_size > object->size_bytes
+               && (object->seals & VM_OBJECT_SEAL_GROW) != 0) {
+        status = NEVA_STATUS_ACCESS_DENIED;
+    } else {
+        object->size_bytes = new_size;
+    }
+    spinlock_release(&object->pager->lock);
+    spinlock_irq_restore(pager_irq);
+    spinlock_release(&object->lock);
+    spinlock_irq_restore(obj_irq);
+    return status;
+}
+
+static NevaStatus vm_object_resize(VmObject* object, uint64_t new_size) {
+    if (!object) return NEVA_STATUS_INVALID_ARGUMENT;
+    if ((object->flags & VM_OBJECT_FLAG_PAGER_BACKED) != 0
+        && object->pager != NULL) {
+        return vm_object_resize_pager_grow(object, new_size);
+    }
+    return vm_object_resize_anonymous(object, new_size);
 }
 
 static const INevaObjectVTable vm_object_vtable = {

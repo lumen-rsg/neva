@@ -4,6 +4,106 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+// Include real trap/sync.c and service cleanup/wait/recv units so waitset_test
+// verifies WaitSet copy_to_user fault preservation AND deadline==0 polling.
+#include "../../core/trap/sync.c"
+#include "../../core/service/call/cleanup.c"
+#include "../../core/service/syscall/wait.c"
+#include "../../core/service/syscall/recv.c"
+
+uint32_t g_service_payload_bytes;
+SpinLock g_port_registry_lock;
+NevaServicePort* g_ports[64];
+
+static NevaThread g_cur_thread;
+static AddressSpace g_cur_as;
+static NevaObject* g_handle_obj;
+static NevaObjectType g_handle_type;
+static int g_range_accessible = 1;
+static int g_copy_fail_after = -1;
+static uint64_t g_uptime_ms = 500ULL;
+
+void* physical_to_kernel(uintptr_t paddr) { return (void*)paddr; }
+uint64_t scheduler_uptime_ms(void) { return g_uptime_ms; }
+NevaThread* scheduler_current_thread(void) { return &g_cur_thread; }
+uint64_t scheduler_switch(uint64_t current_sp) { return current_sp; }
+NevaThread* scheduler_find_by_pid(uint32_t pid) { (void)pid; return NULL; }
+void scheduler_thread_release(NevaThread* thread) { (void)thread; }
+void scheduler_block_thread_until(NevaThread* t, BlockReason r, uint64_t d) {
+    (void)t; (void)r; (void)d;
+}
+int scheduler_commit_current_block(NevaThread* t) { (void)t; return 0; }
+int scheduler_unblock_ipc_reply(NevaThread* t, BlockReason r,
+                                uint64_t x0, uint64_t x1, uint64_t x2,
+                                uint8_t n) {
+    (void)t; (void)r; (void)x0; (void)x1; (void)x2; (void)n;
+    return 0;
+}
+uint64_t thread_signal_delivery_epoch(const NevaThread* t) { (void)t; return 0; }
+uint64_t ipc_rendezvous_lock(void) { return 0ULL; }
+void ipc_rendezvous_unlock(uint64_t flags) { (void)flags; }
+void ipc_bounce_release(uintptr_t paddr) { (void)paddr; }
+int ipc_window_map_receive(NevaThread* t, uintptr_t pa, size_t len) {
+    (void)t; (void)pa; (void)len; return 0;
+}
+int ipc_window_deliver_payload(struct NevaThread* t, const void* src,
+                               uint32_t len, uintptr_t* out) {
+    (void)t; (void)src; (void)len;
+    if (out) *out = 0;
+    return 0;
+}
+void ipc_window_clear_active_len(NevaThread* t) { (void)t; }
+void ipc_window_release_nonpersistent(NevaThread* t) { (void)t; }
+void service_fail_dispatched_call(NevaServicePort* port,
+                                  const ServiceCall* call, NevaStatus status) {
+    (void)port; (void)call; (void)status;
+}
+int service_pager_fault_record_valid(const NevaPagerFaultV1* f) {
+    (void)f; return 0;
+}
+NevaStatus byte_stream_create(NevaThread* caller, neva_handle_t* r,
+                              neva_handle_t* w) {
+    (void)caller; (void)r; (void)w; return NEVA_STATUS_NOT_SUPPORTED;
+}
+neva_handle_t process_handle_register(NevaThread* t, NevaObject* obj,
+                                      uint32_t rights) {
+    (void)t; (void)obj; (void)rights; return NEVA_INVALID_HANDLE;
+}
+neva_handle_t process_handle_register_with_flags(NevaThread* t, NevaObject* obj,
+                                                 uint32_t rights,
+                                                 uint32_t flags) {
+    (void)t; (void)obj; (void)rights; (void)flags; return NEVA_INVALID_HANDLE;
+}
+int process_handle_release(NevaThread* t, neva_handle_t h) {
+    (void)t; (void)h; return 0;
+}
+NevaObject* process_handle_acquire_typed(NevaThread* t, neva_handle_t h,
+                                         uint32_t req, NevaObjectType expected,
+                                         uint32_t* rights_out) {
+    (void)t; (void)req; (void)rights_out;
+    if (h == 1U && g_handle_obj && g_handle_type == expected) {
+        return object_acquire(g_handle_obj);
+    }
+    return NULL;
+}
+int user_range_accessible(AddressSpace* as, uintptr_t va, size_t size, int w) {
+    (void)as; (void)va; (void)size; (void)w;
+    return g_range_accessible;
+}
+int copy_to_user(AddressSpace* as, uintptr_t dst, const void* src, size_t n) {
+    (void)as;
+    if (g_copy_fail_after == 0) return -1;
+    if (g_copy_fail_after > 0) g_copy_fail_after--;
+    memcpy((void*)dst, src, n);
+    return 0;
+}
+int copy_from_user(AddressSpace* as, void* dst, uintptr_t src, size_t n) {
+    (void)as;
+    memcpy(dst, (const void*)src, n);
+    return 0;
+}
 
 static uint32_t g_cap_removed_pid;
 static NevaEvent* g_cap_removed_event;
@@ -197,7 +297,182 @@ int main(void) {
     assert(wst == NEVA_STATUS_OK && blocked == 0);
     assert(ridx == 1U && rmask == ((1ULL << 1) | (1ULL << 2)));
 
-    // 9. Teardown releases all watched events and completes wakeup_event.
+    // 9. WaitSet copy_to_user fault preservation (upfront, chunk 0, and multi-chunk!).
+    NevaWaitSet* ws_fault = waitset_create(40);
+    assert(ws_fault != NULL);
+    object_acquire(&ws_fault->base);
+    NevaEvent* fev[35];
+    for (uint32_t i = 0U; i < 35U; i++) {
+        fev[i] = event_create(0, 1);
+        assert(fev[i] != NULL);
+        object_acquire(&fev[i]->base);
+        assert(waitset_add(ws_fault, fev[i], 1000ULL + i, 0U) == NEVA_STATUS_OK);
+    }
+    // Signal first 3 events.
+    assert(event_signal(fev[0], 1) == NEVA_STATUS_OK);
+    assert(event_signal(fev[1], 1) == NEVA_STATUS_OK);
+    assert(event_signal(fev[2], 1) == NEVA_STATUS_OK);
+
+    memset(&g_cur_thread, 0, sizeof(g_cur_thread));
+    g_cur_thread.id = 99U;
+    g_cur_thread.address_space = &g_cur_as;
+    g_handle_obj = &ws_fault->base;
+    g_handle_type = NEVA_OBJECT_WAITSET;
+
+    // 9a. Upfront inaccessible user pointer returns FAULT without losing items.
+    NevaWaitSetReadyItem user_out[40];
+    g_range_accessible = 0;
+    g_copy_fail_after = -1;
+    int64_t drained_res = waitset_drain_to_user(
+        ws_fault, &g_cur_as, (uintptr_t)user_out, 4U);
+    assert(drained_res == NEVA_STATUS_FAULT);
+    assert(ws_fault->ready_count == 3U);
+
+    // 9b. Mid-drain copy_to_user fault on chunk 0 re-queues ALL 3 items in FIFO order!
+    g_range_accessible = 1;
+    g_copy_fail_after = 0;
+    drained_res = waitset_drain_to_user(
+        ws_fault, &g_cur_as, (uintptr_t)user_out, 4U);
+    assert(drained_res == NEVA_STATUS_FAULT);
+    assert(ws_fault->ready_count == 3U);
+    // Retry with working copy_to_user: receives all 3 items in exact FIFO order!
+    g_copy_fail_after = -1;
+    memset(user_out, 0, sizeof(user_out));
+    drained_res = waitset_drain_to_user(
+        ws_fault, &g_cur_as, (uintptr_t)user_out, 4U);
+    assert(drained_res == 3 && user_out[0].key == 1000ULL
+           && user_out[1].key == 1001ULL && user_out[2].key == 1002ULL);
+    assert(ws_fault->ready_count == 0U);
+
+    // 9c. Multi-chunk partial fault: 35 ready items, chunk 0 (32) succeeds,
+    //     chunk 1 (3) faults -> returns 32 and preserves the 3 uncopied items!
+    for (uint32_t i = 0U; i < 35U; i++) {
+        (void)event_signal(fev[i], 1);
+    }
+    assert(ws_fault->ready_count == 35U);
+    g_copy_fail_after = 1; // Chunk 0 succeeds, chunk 1 fails!
+    memset(user_out, 0, sizeof(user_out));
+    drained_res = waitset_drain_to_user(
+        ws_fault, &g_cur_as, (uintptr_t)user_out, 35U);
+    assert(drained_res == 32 && ws_fault->ready_count == 3U);
+    g_copy_fail_after = -1;
+    NevaWaitSetReadyItem tail_out[8] = { 0 };
+    drained_res = waitset_drain_to_user(
+        ws_fault, &g_cur_as, (uintptr_t)tail_out, 8U);
+    assert(drained_res == 3 && tail_out[0].key == 1032ULL
+           && tail_out[1].key == 1033ULL && tail_out[2].key == 1034ULL);
+
+    object_release(&ws_fault->base);
+    for (uint32_t i = 0U; i < 35U; i++) object_release(&fev[i]->base);
+
+    // 10. Non-blocking deadline == 0 poll for service_deadline_expired,
+    //     service_syscall_wait, and service_syscall_recv!
+    g_uptime_ms = 500ULL;
+    assert(service_deadline_expired(0ULL) == 0);
+    assert(service_deadline_expired(NEVA_DEADLINE_INFINITE) == 0);
+    assert(service_deadline_expired(1ULL) == 1);
+    assert(service_deadline_expired(500ULL * 1000000ULL) == 1);
+    assert(service_deadline_expired(501ULL * 1000000ULL) == 0);
+
+    // 10a. service_syscall_wait(ANY, deadline=0): returns WOULD_BLOCK when empty,
+    //      and returns completed slot immediately when a call is already completed!
+    NevaServicePort poll_port = { 0 };
+    object_init_typed(&poll_port.base, NULL, NEVA_OBJECT_SERVICE_PORT);
+    object_acquire(&poll_port.base);
+    poll_port.queue_limit = 8;
+    poll_port.inflight_limit = 8;
+    poll_port.generation = 1U;
+    ServiceCall poll_calls[8] = { 0 };
+    poll_port.calls = poll_calls;
+    spinlock_init(&poll_port.lock);
+
+    NevaThread wait_caller = { .id = 42U };
+    TrapFrame wait_frame = { 0 };
+    wait_frame.x[0] = UINT64_MAX;
+    wait_frame.x[1] = 0ULL; // deadline == 0 non-blocking poll
+    assert(service_syscall_wait(&wait_frame, &wait_caller) == 0);
+    assert((NevaStatus)(int64_t)wait_frame.x[0] == NEVA_STATUS_WOULD_BLOCK);
+
+    // Past nonzero deadline still returns TIMED_OUT.
+    wait_frame.x[0] = UINT64_MAX;
+    wait_frame.x[1] = 1ULL;
+    assert(service_syscall_wait(&wait_frame, &wait_caller) == 0);
+    assert((NevaStatus)(int64_t)wait_frame.x[0] == NEVA_STATUS_TIMED_OUT);
+
+    // Place a completed async call in slot 0 and poll with deadline == 0!
+    uint64_t completed_inv = service_make_invocation_id(
+        1U, &poll_port.next_invocation, 0U);
+    service_port_ensure_init_locked(&poll_port);
+    poll_port.free_mask = service_port_full_mask(&poll_port) & ~1U;
+    poll_calls[0] = (ServiceCall){
+        .state = SERVICE_CALL_COMPLETED,
+        .asynchronous = 1U,
+        .async_slot = 0U,
+        .caller_pid = 42U,
+        .invocation_id = completed_inv,
+        .result = 0x1234ULL,
+        .reply_handle = 7U,
+    };
+    object_acquire(&poll_port.base); // call ownership
+    object_acquire(&poll_port.base); // async slot ownership
+    wait_caller.service_async_ports[0] = &poll_port;
+    wait_caller.service_async_invocations[0] = completed_inv;
+    wait_frame.x[0] = UINT64_MAX;
+    wait_frame.x[1] = 0ULL;
+    assert(service_syscall_wait(&wait_frame, &wait_caller) == 0);
+    assert(wait_frame.x[0] == 0ULL && wait_frame.x[1] == 0x1234ULL
+           && wait_frame.x[2] == 7ULL);
+
+    // 10b. service_syscall_recv(binding, deadline=0): returns WOULD_BLOCK when
+    //      queue empty (NOT TIMED_OUT!), and dequeues queued call immediately!
+    NevaEvent* recv_ev = event_create(0, 1);
+    object_acquire(&recv_ev->base);
+    NevaServiceBinding poll_binding = {
+        .port = &poll_port,
+        .receive_event = recv_ev,
+        .owner_pid = 99U,
+        .generation = 1U,
+        .state = NEVA_SERVICE_BINDING_CURRENT,
+    };
+    object_init_typed(&poll_binding.base, NULL, NEVA_OBJECT_SERVICE_BINDING);
+    object_acquire(&poll_binding.base);
+    poll_port.current_binding = &poll_binding;
+    g_handle_obj = &poll_binding.base;
+    g_handle_type = NEVA_OBJECT_SERVICE_BINDING;
+
+    NevaThread recv_server = { .id = 99U };
+    TrapFrame recv_frame = { 0 };
+    recv_frame.x[0] = 1U;
+    recv_frame.x[1] = 0ULL; // deadline == 0 non-blocking poll
+    assert(service_syscall_recv(&recv_frame, &recv_server) == 0);
+    assert((NevaStatus)(int64_t)recv_frame.x[0] == NEVA_STATUS_WOULD_BLOCK);
+
+    // Enqueue one call and poll again with deadline == 0 -> delivers immediately!
+    uint32_t qslot = service_port_alloc_slot_locked(&poll_port);
+    assert(qslot != SERVICE_QUEUE_INDEX_NONE);
+    uint64_t qinv = service_make_invocation_id(
+        1U, &poll_port.next_invocation, qslot);
+    poll_calls[qslot] = (ServiceCall){
+        .queue_sequence = 1ULL,
+        .state = SERVICE_CALL_QUEUED,
+        .caller_pid = 77U,
+        .caller_tgid = 77U,
+        .method = 5U,
+        .invocation_id = qinv,
+        .arg0 = 0xABCDULL,
+    };
+    service_port_enqueue_slot_locked(&poll_port, qslot);
+    poll_port.queued_calls = 1U;
+    memset(&recv_frame, 0, sizeof(recv_frame));
+    recv_frame.x[0] = 1U;
+    recv_frame.x[1] = 0ULL;
+    assert(service_syscall_recv(&recv_frame, &recv_server) == 0);
+    assert((NevaStatus)(int64_t)recv_frame.x[0] == NEVA_STATUS_OK
+           && recv_frame.x[1] == qinv && recv_frame.x[2] == 5U
+           && recv_frame.x[3] == 0xABCDULL);
+    object_release(&recv_ev->base);
+
+    // 11. Teardown releases all watched events and completes wakeup_event.
     g_completed_wakeup = 0;
     g_completed_status = NEVA_STATUS_OK;
     object_release(&ws->base);

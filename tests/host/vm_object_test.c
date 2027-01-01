@@ -1,33 +1,55 @@
 #include "vm_object.h"
+#include "pager_object.h"
 #include "thread.h"
+#include "event.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern NevaStatus vm_object_resize_pager_grow(VmObject* object,
+                                              uint64_t new_size);
+
+// Include real vm_writeback.c & pager_request.c to test multi-batch msync
+// (> NEVA_MSYNC_MAX_PAGES) and pager-death fault waiter wakeup directly!
+#include "../../core/vm_writeback.c"
+#include "../../core/pager_request.c"
+
+typedef struct {
+    NevaPagerFaultV1 fault;
+    ServiceKernelCallCompletion completion;
+    void* context;
+    uint64_t frame_id;
+} TestQueuedPagerCall;
+
+static TestQueuedPagerCall g_queued_calls[32];
+static uint32_t g_queued_call_count;
+static uint32_t g_max_concurrent_calls;
+static uint32_t g_total_writebacks_enqueued;
+static uint64_t g_next_frame_id = 100ULL;
+static uint32_t g_woken_waiters;
+static NevaStatus g_last_waiter_status;
+static uint32_t g_last_event_completed;
+static NevaStatus g_last_event_status;
+static uintptr_t g_fake_phys_base = 0x70000000ULL;
+
+void* physical_to_kernel(uintptr_t paddr) { return (void*)paddr; }
 int pmm_frame_acquire(uintptr_t physical_address) {
     return physical_address != 0 ? 0 : -1;
 }
-
 int pmm_frame_release(uintptr_t physical_address) {
     return physical_address != 0 ? 0 : -1;
 }
-
 uint32_t pmm_frame_refcount(uintptr_t physical_address) {
     return physical_address != 0 ? 1U : 0U;
 }
-
 uint32_t pmm_frame_pincount(uintptr_t physical_address) {
     (void)physical_address;
     return 0;
 }
 
-#include <stdio.h>
-#include <stdlib.h>
-
-void* kmalloc(size_t size) {
-    return calloc(1, size);
-}
-
-void kfree(void* pointer) {
-    free(pointer);
-}
+void* kmalloc(size_t size) { return calloc(1, size); }
+void kfree(void* pointer) { free(pointer); }
 
 NevaObject* object_acquire(NevaObject* object) {
     if (object) object->ref_count++;
@@ -37,15 +59,194 @@ NevaObject* object_acquire(NevaObject* object) {
 void object_release(NevaObject* object) {
     if (!object || object->ref_count == 0) return;
     object->ref_count--;
+    if (object->ref_count == 0 && object->vtable && object->vtable->destroy) {
+        object->vtable->destroy(object);
+    }
 }
 
 int copy_to_rpc(const NevaMessage* message, uintptr_t destination,
                 const void* source, size_t size) {
-    (void)message;
-    (void)destination;
-    (void)source;
-    (void)size;
+    (void)message; (void)destination; (void)source; (void)size;
     return -1;
+}
+
+static void fake_event_destroy(NevaObject* obj) { kfree(obj); }
+static const INevaObjectVTable g_fake_ev_vtable = { .destroy = fake_event_destroy };
+
+NevaEvent* event_create(uint64_t initial, uint64_t maximum) {
+    (void)initial; (void)maximum;
+    NevaEvent* ev = (NevaEvent*)kmalloc(sizeof(*ev));
+    if (ev) object_init_typed(&ev->base, &g_fake_ev_vtable, NEVA_OBJECT_EVENT);
+    return ev;
+}
+
+NevaStatus event_complete(NevaEvent* event, NevaStatus status) {
+    if (!event) return NEVA_STATUS_INVALID_ARGUMENT;
+    event->completed = 1U;
+    event->completion_status = status;
+    g_last_event_completed++;
+    g_last_event_status = status;
+    return NEVA_STATUS_OK;
+}
+
+NevaStatus event_wait(NevaEvent* event, NevaThread* thread,
+                      uint64_t deadline_ns, uint32_t flags,
+                      TrapFrame* frame, int* blocked_out) {
+    (void)thread; (void)deadline_ns; (void)flags; (void)frame;
+    if (blocked_out) *blocked_out = event && !event->completed ? 1 : 0;
+    return event && event->completed
+        ? event->completion_status : NEVA_STATUS_OK;
+}
+
+static void fake_grant_destroy(NevaObject* obj) { kfree(obj); }
+static const INevaObjectVTable g_fake_grant_vt = { .destroy = fake_grant_destroy };
+
+FrameGrant* frame_grant_create(PagerObject* pager, VmObject* object,
+                               uint64_t cookie, uint64_t gen,
+                               uint64_t page_index, NevaStatus* status_out) {
+    FrameGrant* g = (FrameGrant*)kmalloc(sizeof(*g));
+    if (!g) {
+        if (status_out) *status_out = NEVA_STATUS_NO_MEMORY;
+        return NULL;
+    }
+    object_init_typed(&g->base, &g_fake_grant_vt, NEVA_OBJECT_FRAME_GRANT);
+    g->pager = pager;
+    g->vm_object = object;
+    g->fault_cookie = cookie;
+    g->object_generation = gen;
+    g->page_index = page_index;
+    g->frame_id = g_next_frame_id++;
+    g->physical_address = g_fake_phys_base;
+    g_fake_phys_base += USER_PAGE_SIZE;
+    if (status_out) *status_out = NEVA_STATUS_OK;
+    return g;
+}
+
+FrameGrant* frame_grant_create_resident(PagerObject* pager, VmObject* object,
+                                        uint64_t cookie, uint64_t gen,
+                                        uint64_t page_index, uintptr_t phys,
+                                        NevaStatus* status_out) {
+    FrameGrant* g = frame_grant_create(
+        pager, object, cookie, gen, page_index, status_out);
+    if (g) g->physical_address = phys;
+    return g;
+}
+
+uint32_t frame_grant_mapped_process_id(FrameGrant* grant) {
+    (void)grant; return 0U;
+}
+int frame_grant_is_terminal(FrameGrant* grant) {
+    return grant && grant->terminal != 0U;
+}
+NevaStatus frame_grant_revoke(FrameGrant* grant, NevaThread* thread,
+                              NevaStatus status) {
+    (void)thread; (void)status;
+    if (grant) grant->terminal = 1U;
+    return NEVA_STATUS_OK;
+}
+NevaStatus frame_grant_take_frame(FrameGrant* grant, NevaThread* thread,
+                                  uintptr_t* phys_out) {
+    (void)thread;
+    if (!grant || !phys_out) return NEVA_STATUS_INVALID_ARGUMENT;
+    *phys_out = grant->physical_address;
+    grant->terminal = 1U;
+    return NEVA_STATUS_OK;
+}
+
+NevaStatus vm_object_space_set_collect(VmObject* object,
+                                       VmObjectSpaceSet* set) {
+    set->spaces = set->inline_spaces;
+    set->count = 0U;
+    set->rmap_generation = object->rmap_generation;
+    return NEVA_STATUS_OK;
+}
+void vm_object_space_set_release(VmObjectSpaceSet* set) {
+    set->spaces = NULL; set->count = 0U;
+}
+NevaStatus vm_address_pin(VmAddressState* state) { (void)state; return NEVA_STATUS_OK; }
+void vm_address_unpin(VmAddressState* state) { (void)state; }
+uint64_t vm_address_lock(VmAddressState* state) { (void)state; return 0ULL; }
+void vm_address_unlock(VmAddressState* state, uint64_t s) { (void)state; (void)s; }
+const VmArea* vm_area_find(const VmAreaMap* map, uintptr_t address) {
+    for (const VmArea* a = map->head; a; a = a->next) {
+        if (address >= a->start && address < a->end) return a;
+    }
+    return NULL;
+}
+NevaStatus vm_area_backing_acquire(VmAreaBacking* b) {
+    if (!b) return NEVA_STATUS_INVALID_ARGUMENT;
+    b->references++;
+    return NEVA_STATUS_OK;
+}
+void vm_area_backing_release(VmAreaBacking* b) {
+    if (b && b->references > 0) b->references--;
+}
+void vm_area_backing_reap_deferred(void) {}
+uintptr_t vm_retained_find(const VmAddressState* s, uintptr_t va) {
+    (void)s; (void)va; return 0U;
+}
+uintptr_t mmu_get_physical(AddressSpace* as, uintptr_t va) {
+    (void)as; (void)va; return 0U;
+}
+int mmu_prepare_user_tables(AddressSpace* as, uintptr_t s, uintptr_t e) {
+    (void)as; (void)s; (void)e; return 0;
+}
+int mmu_map_page(AddressSpace* as, uintptr_t va, uintptr_t pa, uint64_t fl) {
+    (void)as; (void)va; (void)pa; (void)fl; return 0;
+}
+int mmu_remap_page(AddressSpace* as, uintptr_t va, uint64_t fl) {
+    (void)as; (void)va; (void)fl; return 0;
+}
+uintptr_t mmu_unmap_page(AddressSpace* as, uintptr_t va) {
+    (void)as; (void)va; return 0U;
+}
+void mmu_unmap_range(AddressSpace* as, uintptr_t s, uintptr_t e) {
+    (void)as; (void)s; (void)e;
+}
+void mmu_prune_empty_user_tables(AddressSpace* as, uintptr_t s, uintptr_t e) {
+    (void)as; (void)s; (void)e;
+}
+void mmu_sync_instruction_page(uintptr_t pa) { (void)pa; }
+NevaStatus scheduler_thread_acquire(NevaThread* t) { (void)t; return NEVA_STATUS_OK; }
+void scheduler_thread_release(NevaThread* t) { (void)t; }
+NevaThread* scheduler_find_by_pid(uint32_t pid) { (void)pid; return NULL; }
+NevaStatus scheduler_pager_wait_begin(PagerRequestWaiter* w) {
+    (void)w; return NEVA_STATUS_OK;
+}
+NevaStatus scheduler_pager_wait_complete(PagerRequestWaiter* w,
+                                         NevaStatus status) {
+    (void)w;
+    g_woken_waiters++;
+    g_last_waiter_status = status;
+    return NEVA_STATUS_OK;
+}
+int scheduler_commit_current_block(NevaThread* t) { (void)t; return 1; }
+void scheduler_cancel_current_block(NevaThread* t) { (void)t; }
+void pager_dependency_release(NevaThread* t) { (void)t; }
+
+NevaStatus service_port_enqueue_pager_fault(
+        NevaObject* port, uint32_t generation, const NevaPagerFaultV1* fault,
+        NevaObject* grant, ServiceKernelCallCompletion completion, void* ctx) {
+    (void)port; (void)generation;
+    if (g_queued_call_count >= 32U) return NEVA_STATUS_LIMIT_REACHED;
+    g_queued_calls[g_queued_call_count++] = (TestQueuedPagerCall){
+        .fault = *fault,
+        .completion = completion,
+        .context = ctx,
+        .frame_id = grant ? ((FrameGrant*)grant)->frame_id : 0ULL,
+    };
+    if (g_queued_call_count > g_max_concurrent_calls) {
+        g_max_concurrent_calls = g_queued_call_count;
+    }
+    if (fault->request == PAGER_REQUEST_WRITEBACK) {
+        g_total_writebacks_enqueued++;
+    }
+    return NEVA_STATUS_OK;
+}
+
+NevaStatus service_port_cancel_pager_fault(NevaObject* port, uint64_t cookie) {
+    (void)port; (void)cookie;
+    return NEVA_STATUS_OK;
 }
 
 static int expect(int condition, const char* name) {
@@ -277,6 +478,213 @@ static int test_seal_and_revoke(void) {
     return failed;
 }
 
+static int test_pager_grow_multibatch_msync_and_death(void) {
+    int failed = 0;
+    NevaObject fake_port = { .type = NEVA_OBJECT_SERVICE_PORT, .ref_count = 1 };
+    NevaObject fake_domain = { .type = NEVA_OBJECT_SERVICE_DOMAIN, .ref_count = 1 };
+    PagerObject pager = {
+        .base = { .type = NEVA_OBJECT_PAGER, .ref_count = 1 },
+        .service_port = &fake_port,
+        .service_domain = &fake_domain,
+        .pager_id = 77ULL,
+        .generation = 1ULL,
+        .cache_limit_pages = 64ULL,
+        .next_writeback_id = 1ULL,
+        .service_port_generation = 1U,
+    };
+    spinlock_init(&pager.lock);
+
+    NevaPagerVmObjectCreateV1 create = {
+        .magic = NEVA_PAGER_VMO_CREATE_MAGIC,
+        .version = NEVA_PAGER_ABI_VERSION,
+        .size = sizeof(create),
+        .flags = VM_OBJECT_FLAG_RESIZABLE,
+        .max_prot = VM_PROT_READ | VM_PROT_WRITE,
+        .stable_filesystem_id = 1,
+        .stable_object_id = 2,
+        .object_generation = 1,
+        .size_bytes = 2U * USER_PAGE_SIZE,
+        .expected_pager_generation = 1,
+    };
+    NevaStatus status = NEVA_STATUS_BAD_STATE;
+    VmObject* obj = vm_object_create_pager(&pager, &create, &status);
+    failed += expect(obj != NULL && status == NEVA_STATUS_OK,
+                     "resizable writable pager VMO created");
+    if (!obj) return failed;
+    object_acquire(&obj->base);
+
+    // 1. Pager-backed VMO grow via VM_OBJECT_RPC_RESIZE (2 -> 20 pages).
+    NevaThread rpc_caller = { 0 };
+    NevaMessage grow_msg = {
+        .method = VM_OBJECT_RPC_RESIZE,
+        .arg0 = 20U * USER_PAGE_SIZE,
+        .caller = &rpc_caller,
+    };
+    failed += expect((NevaStatus)(int64_t)obj->base.vtable->rpc(
+                         &obj->base, &grow_msg) == NEVA_STATUS_OK
+                     && obj->size_bytes == 20U * USER_PAGE_SIZE,
+                     "pager-backed VMO grows cleanly via VM_OBJECT_RPC_RESIZE");
+
+    // Shrink via RPC rejected (shrink must use PAGER_INVALIDATE_TRUNCATE).
+    NevaMessage shrink_msg = grow_msg;
+    shrink_msg.arg0 = 4U * USER_PAGE_SIZE;
+    failed += expect((NevaStatus)(int64_t)obj->base.vtable->rpc(
+                         &obj->base, &shrink_msg) == NEVA_STATUS_NOT_SUPPORTED
+                     && obj->size_bytes == 20U * USER_PAGE_SIZE,
+                     "pager-backed VMO rejects shrink via VM_OBJECT_RPC_RESIZE");
+
+    // 2. Multi-batch SYS_MSYNC over 20 dirty pages (> NEVA_MSYNC_MAX_PAGES=8):
+    //    must chain 3 batches (8 + 8 + 4) without ever exceeding 8 concurrent!
+    for (uint64_t p = 0; p < 20U; p++) {
+        VmObjectResidentPage* node = (VmObjectResidentPage*)kmalloc(
+            sizeof(*node));
+        node->physical_address = (uintptr_t)((0x80000ULL + p) * USER_PAGE_SIZE);
+        node->object_generation = obj->generation;
+        node->page_index = p;
+        node->dirty_generation = p + 1U;
+        vm_object_resident_insert_locked(obj, node);
+        obj->resident_pages++;
+        obj->dirty_pages++;
+        pager.resident_pages++;
+    }
+
+    AddressSpace caller_as = { 0 };
+    VmAreaBacking backing = { .object = obj, .references = 1U };
+    VmArea area = {
+        .start = USER_MMAP_BASE,
+        .end = USER_MMAP_BASE + 20U * USER_PAGE_SIZE,
+        .prot = VM_PROT_READ | VM_PROT_WRITE,
+        .max_prot = VM_PROT_READ | VM_PROT_WRITE,
+        .map_flags = VM_MAP_SHARED | VM_MAP_INHERIT,
+        .kind = VM_AREA_VM_OBJECT,
+        .object = obj,
+        .accounting = &backing,
+        .backing_offset = 0,
+    };
+    caller_as.vm.areas.head = &area;
+    caller_as.vm.areas.tail = &area;
+    caller_as.vm.areas.area_count = 1U;
+    NevaThread msync_caller = { .id = 10U, .address_space = &caller_as };
+    TrapFrame frame = { 0 };
+    int blocked = 0;
+    g_queued_call_count = 0U;
+    g_max_concurrent_calls = 0U;
+    g_total_writebacks_enqueued = 0U;
+    g_last_event_completed = 0U;
+    g_last_event_status = NEVA_STATUS_BAD_STATE;
+
+    NevaStatus ms_st = vm_writeback_sync(
+        &msync_caller, USER_MMAP_BASE, 20U * USER_PAGE_SIZE,
+        0, NEVA_DEADLINE_INFINITE, &frame, &blocked);
+    failed += expect(ms_st == NEVA_STATUS_OK && blocked == 1
+                     && g_queued_call_count == NEVA_MSYNC_MAX_PAGES,
+                     "20-page msync starts first 8-page batch");
+
+    // Drive pager completions batch by batch (8 -> 8 -> 4 -> done!).
+    uint32_t batches_seen = 0U;
+    while (g_queued_call_count > 0U && batches_seen < 10U) {
+        batches_seen++;
+        uint32_t count = g_queued_call_count;
+        TestQueuedPagerCall batch[32];
+        memcpy(batch, g_queued_calls, count * sizeof(batch[0]));
+        g_queued_call_count = 0U;
+        for (uint32_t i = 0U; i < count; i++) {
+            failed += expect(pager_writeback_complete(
+                                 &pager, batch[i].fault.object_id,
+                                 batch[i].fault.page_index,
+                                 batch[i].fault.fault_cookie,
+                                 batch[i].frame_id, NEVA_STATUS_OK, NULL)
+                                 == NEVA_STATUS_OK,
+                             "mark_clean completes batch page");
+            if (batch[i].completion) {
+                batch[i].completion(batch[i].context, NEVA_STATUS_OK, NULL);
+            }
+        }
+    }
+    failed += expect(batches_seen == 3U
+                     && g_total_writebacks_enqueued == 20U
+                     && g_max_concurrent_calls == NEVA_MSYNC_MAX_PAGES
+                     && obj->dirty_pages == 0U
+                     && g_last_event_status == NEVA_STATUS_OK,
+                     "20-page msync completes across 3 batches (8+8+4) with 0 dirty remaining");
+
+    // 3. Pager death after SERVICE_REPLY(OK) wakes ALL acknowledged fault waiters!
+    // Grow VMO by 2 pages so pages 20 and 21 are non-resident.
+    failed += expect(vm_object_resize_pager_grow(obj, 22U * USER_PAGE_SIZE)
+                         == NEVA_STATUS_OK,
+                     "grow pager VMO for death test");
+    g_queued_call_count = 0U;
+    g_woken_waiters = 0U;
+    g_last_waiter_status = NEVA_STATUS_OK;
+
+    PagerRequestSnapshot req_a = { 0 };
+    PagerRequestSnapshot req_b = { 0 };
+    PagerRequestWaiter* waiter_a = NULL;
+    PagerRequestWaiter* waiter_b = NULL;
+    AddressSpace fault_as = { 0 };
+    NevaThread fault_t1 = { .id = 21U, .address_space = &fault_as };
+    NevaThread fault_t2 = { .id = 22U, .address_space = &fault_as };
+    failed += expect(pager_request_begin(&pager, obj, 20U, PAGER_ACCESS_READ,
+                                         &req_a) == NEVA_STATUS_OK
+                     && pager_request_waiter_enqueue_blocked(
+                            &req_a, &fault_t1, &fault_as, USER_MMAP_BASE,
+                            PAGER_ACCESS_READ, &waiter_a) == NEVA_STATUS_OK
+                     && pager_request_publish(&req_a) == NEVA_STATUS_OK,
+                     "first fault request published");
+    failed += expect(pager_request_begin(&pager, obj, 21U, PAGER_ACCESS_READ,
+                                         &req_b) == NEVA_STATUS_OK
+                     && pager_request_waiter_enqueue_blocked(
+                            &req_b, &fault_t2, &fault_as,
+                            USER_MMAP_BASE + USER_PAGE_SIZE,
+                            PAGER_ACCESS_READ, &waiter_b) == NEVA_STATUS_OK
+                     && pager_request_publish(&req_b) == NEVA_STATUS_OK,
+                     "second fault request published");
+    failed += expect(g_queued_call_count == 2U, "two page-in calls queued");
+
+    // Pager acknowledges req_a with SERVICE_REPLY(OK) (PAGER_DELIVERY_ACKNOWLEDGED),
+    // then pager dies (req_b gets NEVA_STATUS_PEER_CLOSED from binding retirement!).
+    g_queued_calls[0].completion(g_queued_calls[0].context, NEVA_STATUS_OK, NULL);
+    failed += expect(req_a.request->delivery_state == PAGER_DELIVERY_ACKNOWLEDGED
+                     && g_woken_waiters == 0U,
+                     "req_a acknowledged without waking waiter");
+    g_queued_calls[1].completion(
+        g_queued_calls[1].context, NEVA_STATUS_PEER_CLOSED, NULL);
+    failed += expect(g_woken_waiters == 2U
+                     && g_last_waiter_status == NEVA_STATUS_PEER_CLOSED
+                     && req_a.request->state == PAGER_REQUEST_STATE_TERMINAL
+                     && req_b.request->state == PAGER_REQUEST_STATE_TERMINAL
+                     && pager.in_flight_requests == 0U,
+                     "pager death wakes BOTH queued AND already-acknowledged fault waiters");
+    pager_request_snapshot_release(&req_a);
+    pager_request_snapshot_release(&req_b);
+
+    // Also test direct pager_object_retire_binding on a sole acknowledged request.
+    g_queued_call_count = 0U;
+    g_woken_waiters = 0U;
+    PagerRequestSnapshot req_c = { 0 };
+    PagerRequestWaiter* waiter_c = NULL;
+    failed += expect(pager_request_begin(&pager, obj, 20U, PAGER_ACCESS_READ,
+                                         &req_c) == NEVA_STATUS_OK
+                     && pager_request_waiter_enqueue_blocked(
+                            &req_c, &fault_t1, &fault_as, USER_MMAP_BASE,
+                            PAGER_ACCESS_READ, &waiter_c) == NEVA_STATUS_OK
+                     && pager_request_publish(&req_c) == NEVA_STATUS_OK,
+                     "sole fault request published");
+    g_queued_calls[0].completion(g_queued_calls[0].context, NEVA_STATUS_OK, NULL);
+    pager_object_retire_binding(&pager, NULL);
+    failed += expect(g_woken_waiters == 1U
+                     && g_last_waiter_status == NEVA_STATUS_PEER_CLOSED
+                     && pager.generation == 2ULL
+                     && pager.in_flight_requests == 0U
+                     && vm_object_resize_pager_grow(obj, 24U * USER_PAGE_SIZE)
+                            == NEVA_STATUS_STALE,
+                     "retiring pager binding bumps generation and wakes acknowledged waiter");
+    pager_request_snapshot_release(&req_c);
+
+    object_release(&obj->base);
+    return failed;
+}
+
 int main(void) {
     int failed = 0;
     failed += expect(vm_object_validate_anonymous(
@@ -333,6 +741,7 @@ int main(void) {
     failed += test_resident_scaling();
     failed += test_prefill_validation();
     failed += test_seal_and_revoke();
+    failed += test_pager_grow_multibatch_msync_and_death();
 
     if (failed != 0) return 1;
     puts("vm_object_test: PASS");

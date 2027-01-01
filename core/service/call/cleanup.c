@@ -1,4 +1,7 @@
 #include "service/service_internal.h"
+#ifndef NEVA_HOST_TEST
+extern void pager_reap_retired_pagers(void);
+#endif
 
 // Cacheline-isolated global payload counter for kernel pager-fault upcalls,
 // decoupled from unprivileged userspace g_service_payload_bytes.
@@ -13,7 +16,7 @@ int service_pair_payload_valid(uintptr_t payload, uint32_t length,
 }
 
 int service_deadline_expired(uint64_t deadline) {
-    return deadline != NEVA_DEADLINE_INFINITE
+    return deadline != 0ULL && deadline != NEVA_DEADLINE_INFINITE
         && deadline <= scheduler_uptime_ms() * 1000000ULL;
 }
 
@@ -97,6 +100,9 @@ void service_forget_durable_handles(NevaThread* server) {
 void service_abort_received_handles(NevaThread* server) {
     service_release_borrowed_handles(server);
     release_durable_handles(server);
+#ifndef NEVA_HOST_TEST
+    pager_reap_retired_pagers();
+#endif
 }
 
 void service_notify_kernel_completion(const ServiceCall* call,

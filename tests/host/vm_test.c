@@ -3,6 +3,7 @@
 
 #include <pthread.h>
 #include <stdio.h>
+#include <string.h>
 
 static int g_test_prng_active = 0;
 static uint64_t g_test_prng_state = 0;
@@ -1396,6 +1397,356 @@ static int test_mmap_aslr_jitter(void) {
     return failed;
 }
 
+// Include real sys_vm.c so vm_test verifies VM_MAP_FIXED atomic overwrite and
+// private anonymous mremap(MAYMOVE | FIXED) with COW & retained-page moves.
+#include "../../core/sys_vm.c"
+
+typedef struct {
+    uintptr_t va;
+    uintptr_t pa;
+    uint64_t flags;
+    uint32_t refcount;
+} TestMmuSlot;
+
+#define TEST_MMU_SLOTS 64U
+static TestMmuSlot g_test_mmu[TEST_MMU_SLOTS];
+static uint32_t g_test_icache_syncs;
+static int g_test_fail_prepare_tables;
+
+static TestMmuSlot* test_mmu_find(uintptr_t va) {
+    for (uint32_t i = 0U; i < TEST_MMU_SLOTS; i++) {
+        if (g_test_mmu[i].pa != 0 && g_test_mmu[i].va == va) {
+            return &g_test_mmu[i];
+        }
+    }
+    return NULL;
+}
+
+static void test_mmu_reset(void) {
+    memset(g_test_mmu, 0, sizeof(g_test_mmu));
+    g_test_icache_syncs = 0U;
+    g_test_fail_prepare_tables = 0;
+}
+
+static void test_mmu_install(uintptr_t va, uintptr_t pa, uint64_t flags,
+                             uint32_t refcount) {
+    for (uint32_t i = 0U; i < TEST_MMU_SLOTS; i++) {
+        if (g_test_mmu[i].pa == 0) {
+            g_test_mmu[i] = (TestMmuSlot){
+                .va = va, .pa = pa, .flags = flags, .refcount = refcount,
+            };
+            return;
+        }
+    }
+}
+
+NevaObject* object_acquire(NevaObject* object) {
+    if (object) object->ref_count++;
+    return object;
+}
+
+void object_release(NevaObject* object) {
+    if (object && object->ref_count > 0) object->ref_count--;
+}
+
+NevaObject* process_handle_acquire_typed(NevaThread* thread,
+                                         neva_handle_t handle,
+                                         uint32_t required_rights,
+                                         NevaObjectType expected_type,
+                                         uint32_t* rights_out) {
+    (void)thread; (void)handle; (void)required_rights;
+    (void)expected_type; (void)rights_out;
+    return NULL;
+}
+
+VmAreaBacking* vm_object_mapping_backing_create_owned(VmObject* object) {
+    (void)object;
+    return NULL;
+}
+
+static uintptr_t g_test_cow_pa_refcount_pa;
+static uint32_t g_test_cow_pa_refcount_val;
+
+uint32_t pmm_frame_refcount(uintptr_t paddr) {
+    if (g_test_cow_pa_refcount_pa != 0 && paddr == g_test_cow_pa_refcount_pa) {
+        return g_test_cow_pa_refcount_val;
+    }
+    for (uint32_t i = 0U; i < TEST_MMU_SLOTS; i++) {
+        if (g_test_mmu[i].pa == paddr && g_test_mmu[i].refcount > 0) {
+            return g_test_mmu[i].refcount;
+        }
+    }
+    return 1U;
+}
+
+int pmm_frame_mapping_release(uintptr_t paddr) {
+    (void)paddr;
+    return 0;
+}
+
+uint64_t mmu_private_page_flags(uintptr_t physical, VmProt prot) {
+    if ((prot & VM_PROT_EXEC) != 0) return PTE_USER_PRIVATE_RX;
+    if ((prot & VM_PROT_WRITE) != 0) {
+        return pmm_frame_refcount(physical) > 1U
+            ? (PTE_USER_PRIVATE_RO | PTE_SW_COW) : PTE_USER_PRIVATE_RW;
+    }
+    return PTE_USER_PRIVATE_RO;
+}
+
+uintptr_t mmu_get_physical(AddressSpace* as, uintptr_t vaddr) {
+    (void)as;
+    TestMmuSlot* slot = test_mmu_find(vaddr);
+    return slot ? slot->pa : 0U;
+}
+
+int mmu_prepare_user_tables(AddressSpace* as, uintptr_t start, uintptr_t end) {
+    (void)as; (void)start; (void)end;
+    return g_test_fail_prepare_tables ? -1 : 0;
+}
+
+void mmu_prune_empty_user_tables(AddressSpace* as, uintptr_t start,
+                                 uintptr_t end) {
+    (void)as; (void)start; (void)end;
+}
+
+void mmu_unmap_range(AddressSpace* as, uintptr_t start, uintptr_t end) {
+    for (uint32_t i = 0U; i < TEST_MMU_SLOTS; i++) {
+        if (g_test_mmu[i].pa != 0 && g_test_mmu[i].va >= start
+            && g_test_mmu[i].va < end) {
+            if (as) {
+                vm_quota_dematerialize(&as->vm, g_test_mmu[i].va);
+                vm_quota_resident_release(&as->vm);
+            }
+            g_test_mmu[i].pa = 0;
+            g_test_mmu[i].va = 0;
+        }
+    }
+}
+
+void mmu_remap_private_range(AddressSpace* as, uintptr_t start, uintptr_t end,
+                             VmProt prot) {
+    (void)as;
+    for (uint32_t i = 0U; i < TEST_MMU_SLOTS; i++) {
+        if (g_test_mmu[i].pa != 0 && g_test_mmu[i].va >= start
+            && g_test_mmu[i].va < end) {
+            g_test_mmu[i].flags = mmu_private_page_flags(
+                g_test_mmu[i].pa, prot);
+        }
+    }
+}
+
+uintptr_t mmu_hide_private_page(AddressSpace* as, uintptr_t vaddr) {
+    (void)as;
+    TestMmuSlot* slot = test_mmu_find(vaddr);
+    if (!slot) return 0U;
+    uintptr_t pa = slot->pa;
+    slot->va = 0;
+    slot->pa = 0;
+    return pa;
+}
+
+int mmu_restore_private_page(AddressSpace* as, uintptr_t vaddr,
+                             uintptr_t paddr, uint64_t flags) {
+    const VmArea* area = vm_area_find(&as->vm.areas, vaddr);
+    if (!area || area->kind != VM_AREA_ANONYMOUS) return -1;
+    uint32_t refc = (flags & PTE_SW_COW) != 0 ? 2U : 1U;
+    test_mmu_install(vaddr, paddr, flags, refc);
+    return 0;
+}
+
+void mmu_sync_instruction_page(uintptr_t paddr) {
+    (void)paddr;
+    g_test_icache_syncs++;
+}
+
+static int test_map_fixed_and_private_mremap(void) {
+    vm_area_pool_init();
+    int failed = 0;
+
+    // 1. VM_MAP_FIXED flag validation in ABI/layout.
+    uintptr_t rounded = 0;
+    failed += expect(vm_mmap_validate(
+                         USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+                         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT
+                             | VM_MAP_FIXED,
+                         NEVA_INVALID_HANDLE, 0, &rounded) == NEVA_STATUS_OK
+                     && rounded == USER_PAGE_SIZE,
+                     "VM_MAP_FIXED accepted by vm_mmap_validate");
+    failed += expect(vm_mmap_validate(
+                         USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+                         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT
+                             | (1U << 7),
+                         NEVA_INVALID_HANDLE, 0, &rounded)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "unknown bit above VM_MAP_FIXED rejected");
+
+    // 2. vm_area_replace_prepare/commit/cancel: middle split, quota delta,
+    //    reserved/device rejection, and same-VMA double-split.
+    failed += expect(vm_quota_system_init(2048, 2048) == NEVA_STATUS_OK,
+                     "init test quota pool");
+    VmAddressState state;
+    vm_address_state_init(&state);
+    VmAreaSpec initial = anonymous_area(TEST_PAGE(0), TEST_PAGE(6), 10U);
+    failed += expect(vm_area_insert(&state.areas, &initial) == NEVA_STATUS_OK
+                     && state.quota.reserved_pages == 6U
+                     && state.quota.committed_private_pages == 6U,
+                     "insert initial 6-page anonymous VMA");
+
+    VmAreaSpec mid_none = {
+        .start = TEST_PAGE(2),
+        .end = TEST_PAGE(4),
+        .prot = VM_PROT_NONE,
+        .max_prot = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC,
+        .map_flags = VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT,
+        .attributes = VM_AREA_UNCOMMITTED,
+        .kind = VM_AREA_ANONYMOUS,
+        .owner_id = TEST_PAGE(2),
+    };
+    VmAreaReplace rep = { 0 };
+    failed += expect(vm_area_replace_prepare(&state.areas, &mid_none, 0, 0, 0,
+                                             &rep) == NEVA_STATUS_OK,
+                     "prepare middle overwrite");
+    vm_area_replace_commit(&rep);
+    failed += expect(state.areas.area_count == 3U
+                     && state.areas.uncommitted_count == 1U
+                     && state.quota.reserved_pages == 6U
+                     && state.quota.committed_private_pages == 4U
+                     && vm_area_check_invariants(&state.areas) == 0,
+                     "middle overwrite splits and adjusts quota cleanly");
+
+    int fake_dev_obj = 1;
+    VmAreaSpec reserved_dev = {
+        .start = TEST_PAGE(10),
+        .end = TEST_PAGE(11),
+        .prot = VM_PROT_READ | VM_PROT_WRITE,
+        .max_prot = VM_PROT_READ | VM_PROT_WRITE,
+        .map_flags = VM_MAP_SHARED | VM_MAP_DONTFORK,
+        .attributes = VM_AREA_RESERVED,
+        .kind = VM_AREA_DEVICE,
+        .object = &fake_dev_obj,
+        .owner_id = 999U,
+    };
+    failed += expect(vm_area_insert(&state.areas, &reserved_dev) == NEVA_STATUS_OK,
+                     "insert reserved device VMA");
+    VmAreaSpec clobber = anonymous_area(TEST_PAGE(10), TEST_PAGE(11), 888U);
+    VmAreaReplace rep_denied = { 0 };
+    failed += expect(vm_area_replace_prepare(&state.areas, &clobber, 0, 0, 0,
+                                             &rep_denied) == NEVA_STATUS_ACCESS_DENIED,
+                     "replace rejects reserved/device VMA");
+
+    VmAreaSpec big = anonymous_area(TEST_PAGE(20), TEST_PAGE(26), 20U);
+    failed += expect(vm_area_insert(&state.areas, &big) == NEVA_STATUS_OK,
+                     "insert 6-page VMA for double-split");
+    VmAreaSpec moved_in_same = anonymous_area(TEST_PAGE(24), TEST_PAGE(25), 24U);
+    VmAreaReplace rep_split = { 0 };
+    failed += expect(vm_area_replace_prepare(&state.areas, &moved_in_same, 1,
+                                             TEST_PAGE(21), TEST_PAGE(22),
+                                             &rep_split) == NEVA_STATUS_OK,
+                     "prepare double-split move inside one VMA");
+    vm_area_replace_commit(&rep_split);
+    failed += expect(vm_area_check_invariants(&state.areas) == 0
+                     && vm_area_find(&state.areas, TEST_PAGE(21)) == NULL
+                     && vm_area_find(&state.areas, TEST_PAGE(24)) != NULL
+                     && vm_area_find(&state.areas, TEST_PAGE(25)) != NULL,
+                     "same-VMA double-split preserves invariants and slices");
+    vm_area_map_destroy(&state.areas);
+
+    // 3. Real sys_vm_mmap(VM_MAP_FIXED) + sys_vm_mremap(MAYMOVE | FIXED) with
+    //    present private pages and COW shared pages!
+    test_mmu_reset();
+    AddressSpace as;
+    memset(&as, 0, sizeof(as));
+    vm_address_state_init(&as.vm);
+    NevaThread proc = { .id = 50U, .address_space = &as };
+
+    uintptr_t base = TEST_PAGE(40);
+    int64_t mapped = sys_vm_mmap(
+        &proc, base, 2U * USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT | VM_MAP_FIXED,
+        NEVA_INVALID_HANDLE, 0);
+    failed += expect(mapped == (int64_t)base,
+                     "sys_vm_mmap(VM_MAP_FIXED) maps at base");
+    int64_t blocker = sys_vm_mmap(
+        &proc, base + 2U * USER_PAGE_SIZE, USER_PAGE_SIZE,
+        VM_PROT_READ | VM_PROT_WRITE,
+        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT
+            | VM_MAP_FIXED_NOREPLACE,
+        NEVA_INVALID_HANDLE, 0);
+    failed += expect(blocker == (int64_t)(base + 2U * USER_PAGE_SIZE),
+                     "blocker mapping placed right after source");
+
+    uintptr_t pa0 = 0x50000000ULL;
+    uintptr_t pa1 = 0x50001000ULL;
+    g_test_cow_pa_refcount_pa = (uint32_t)pa1;
+    g_test_cow_pa_refcount_val = 2U;
+    test_mmu_install(base, pa0, PTE_USER_PRIVATE_RW, 1U);
+    test_mmu_install(base + USER_PAGE_SIZE, pa1,
+                     PTE_USER_PRIVATE_RO | PTE_SW_COW, 2U);
+    vm_quota_materialize(&as.vm, base);
+    vm_quota_materialize(&as.vm, base + USER_PAGE_SIZE);
+    (void)vm_quota_resident_acquire_batch(&as.vm, 2U);
+
+    int64_t relocated = sys_vm_mremap(
+        &proc, base, 2U * USER_PAGE_SIZE, 4U * USER_PAGE_SIZE,
+        NEVA_MREMAP_MAYMOVE, 0);
+    uintptr_t new_va = (uintptr_t)relocated;
+    TestMmuSlot* moved0 = test_mmu_find(new_va);
+    TestMmuSlot* moved1 = test_mmu_find(new_va + USER_PAGE_SIZE);
+    failed += expect(relocated >= (int64_t)USER_MMAP_BASE
+                     && new_va != base
+                     && test_mmu_find(base) == NULL
+                     && test_mmu_find(base + USER_PAGE_SIZE) == NULL
+                     && moved0 != NULL && moved0->pa == pa0
+                     && moved0->flags == PTE_USER_PRIVATE_RW
+                     && moved1 != NULL && moved1->pa == pa1
+                     && moved1->flags == (PTE_USER_PRIVATE_RO | PTE_SW_COW)
+                     && vm_area_find(&as.vm.areas, base) == NULL
+                     && vm_area_find(&as.vm.areas, new_va) != NULL
+                     && vm_area_find(&as.vm.areas, new_va)->end
+                            == new_va + 4U * USER_PAGE_SIZE
+                     && as.vm.quota.reserved_pages == 5U
+                     && as.vm.quota.committed_private_pages == 5U
+                     && as.vm.quota.resident_pages == 2U
+                     && vm_area_check_invariants(&as.vm.areas) == 0,
+                     "private anonymous mremap(MAYMOVE) relocates VMA + COW PTEs");
+
+    uintptr_t pa_blk = 0x50002000ULL;
+    test_mmu_install((uintptr_t)blocker, pa_blk, PTE_USER_PRIVATE_RW, 1U);
+    vm_quota_materialize(&as.vm, (uintptr_t)blocker);
+    (void)vm_quota_resident_acquire(&as.vm);
+    int64_t over = sys_vm_mmap(
+        &proc, (uintptr_t)blocker, 2U * USER_PAGE_SIZE, VM_PROT_READ,
+        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT | VM_MAP_FIXED,
+        NEVA_INVALID_HANDLE, 0);
+    failed += expect(over == blocker
+                     && test_mmu_find((uintptr_t)blocker) == NULL
+                     && vm_area_find(&as.vm.areas, (uintptr_t)blocker) != NULL
+                     && vm_area_find(&as.vm.areas, (uintptr_t)blocker)->prot
+                            == VM_PROT_READ
+                     && as.vm.quota.resident_pages == 2U
+                     && vm_area_check_invariants(&as.vm.areas) == 0,
+                     "VM_MAP_FIXED atomically unmaps overwritten page and installs new VMA");
+
+    failed += expect(sys_vm_mmap(
+                         &proc, USER_STACK_BASE, USER_PAGE_SIZE,
+                         VM_PROT_READ | VM_PROT_WRITE,
+                         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT
+                             | VM_MAP_FIXED,
+                         NEVA_INVALID_HANDLE, 0)
+                         == NEVA_STATUS_INVALID_ARGUMENT,
+                     "VM_MAP_FIXED rejects non-MMAP_ARENA address");
+
+    (void)sys_vm_munmap(&proc, new_va, 4U * USER_PAGE_SIZE);
+    (void)sys_vm_munmap(&proc, (uintptr_t)blocker, 2U * USER_PAGE_SIZE);
+    failed += expect(as.vm.areas.area_count == 0U
+                     && as.vm.quota.reserved_pages == 0U
+                     && as.vm.quota.committed_private_pages == 0U
+                     && as.vm.quota.resident_pages == 0U
+                     && vm_area_pool_available() == VM_GLOBAL_AREA_NODES,
+                     "MAP_FIXED and private mremap cleanup restores exact baselines");
+    return failed;
+}
+
 int main(void) {
     int failed = 0;
     failed += test_range_and_layout();
@@ -1417,6 +1768,7 @@ int main(void) {
     failed += test_image_relro_mprotect();
     failed += test_retained_and_area_scaling();
     failed += test_dynamic_stack_growth();
+    failed += test_map_fixed_and_private_mremap();
     if (failed == 0) puts("vm_test: PASS");
     return failed == 0 ? 0 : 1;
 }

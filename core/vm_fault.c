@@ -14,8 +14,16 @@
 #include "vm_failure.h"
 #include "vm_object.h"
 #include "audit_metrics.h"
+#ifndef NEVA_HOST_TEST
+#include "cpulocal.h"
+#include "timekeeping.h"
+extern int pager_binding_is_live(PagerObject* pager);
+extern void pager_object_retire_binding(PagerObject* pager,
+                                        NevaThread* server);
+#endif
 
 #define VM_FAULT_AROUND_PAGES 16U
+#define VM_USER_PAGER_TIMEOUT_MS 5000ULL
 
 extern void* kmalloc(size_t size);
 extern void kfree(void* pointer);
@@ -164,12 +172,13 @@ static NevaStatus pager_mark_shared_dirty(
         NevaThread* thread, AddressSpace* as, uintptr_t virtual_page,
         VmAreaBacking* backing, VmObject* object, uint64_t page_index,
         uintptr_t mapped_physical) {
-    if (!thread || !as || !backing || !object || !object->pager
+    if (!as || !backing || !object || !object->pager
         || mapped_physical == 0) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    if (object->pager->service_domain
-        == (NevaObject*)thread->service_domain) {
+    if (thread && thread->address_space == as
+        && object->pager->service_domain
+               == (NevaObject*)thread->service_domain) {
         return NEVA_STATUS_BAD_STATE;
     }
 
@@ -297,6 +306,12 @@ static NevaStatus pager_mark_shared_dirty(
             object_release(&delivery->object->base);
             kfree(delivery);
         }
+#ifndef NEVA_HOST_TEST
+        if (status == NEVA_STATUS_PEER_CLOSED
+            || status == NEVA_STATUS_STALE) {
+            pager_object_retire_binding(object->pager, NULL);
+        }
+#endif
         if (status != NEVA_STATUS_OK) return status;
     } else {
         if (delivery) kfree(delivery);
@@ -1371,6 +1386,227 @@ void vm_fault_handle_user(NevaThread* thread, uintptr_t address,
         as, address, access, area, irq_state);
 }
 
+static int vm_user_pager_wait_allowed(void) {
+#ifndef NEVA_HOST_TEST
+    uint32_t online = 0U;
+    for (uint32_t cpu = 0U; cpu < g_cpu_count && cpu < MAX_CPUS; cpu++) {
+        if (__atomic_load_n(&g_cpu_locals[cpu].online, __ATOMIC_ACQUIRE)) {
+            online++;
+        }
+    }
+    return online > 1U;
+#else
+    return 1;
+#endif
+}
+
+static NevaStatus vm_user_prepare_pager_page(AddressSpace* as,
+                                             uintptr_t virtual_page,
+                                             VmAccessType access) {
+    uint64_t irq_state = vm_address_lock(&as->vm);
+    const VmArea* area = vm_area_find(&as->vm.areas, virtual_page);
+    if (!area || area->kind != VM_AREA_VM_OBJECT || !area->object
+        || !area->accounting || !area_allows(area, access)) {
+        vm_address_unlock(&as->vm, irq_state);
+        return NEVA_STATUS_FAULT;
+    }
+    uint64_t delta = virtual_page - area->start;
+    if (delta > UINT64_MAX - area->backing_offset) {
+        vm_address_unlock(&as->vm, irq_state);
+        return NEVA_STATUS_FAULT;
+    }
+    VmAreaBacking* backing = (VmAreaBacking*)area->accounting;
+    NevaStatus backing_status = vm_area_backing_acquire(backing);
+    if (backing_status != NEVA_STATUS_OK) {
+        vm_address_unlock(&as->vm, irq_state);
+        return NEVA_STATUS_FAULT;
+    }
+    VmObject* object = (VmObject*)area->object;
+    PagerObject* pager = object->pager;
+    if (!pager || (object->flags & VM_OBJECT_FLAG_PAGER_BACKED) == 0) {
+        vm_address_unlock(&as->vm, irq_state);
+        vm_area_backing_release(backing);
+        vm_area_backing_reap_deferred();
+        return NEVA_STATUS_FAULT;
+    }
+    uint64_t page_index = (area->backing_offset + delta) / USER_PAGE_SIZE;
+    int is_shared = (area->map_flags & VM_MAP_SHARED) != 0;
+    uintptr_t mapped_vmo = mmu_get_vmo_physical(as, virtual_page);
+    object_acquire(&pager->base);
+    vm_address_unlock(&as->vm, irq_state);
+
+    NevaThread* current = scheduler_current_thread();
+    NevaStatus status = NEVA_STATUS_FAULT;
+
+    if (is_shared && access == VM_ACCESS_WRITE && mapped_vmo != 0) {
+#ifndef NEVA_HOST_TEST
+        uint64_t deadline = timekeeping_deadline_after_ms_ns(
+            VM_USER_PAGER_TIMEOUT_MS);
+#endif
+        for (uint32_t attempt = 0U; attempt < 64U; attempt++) {
+            NevaStatus dirty_st = pager_mark_shared_dirty(
+                current, as, virtual_page, backing, object, page_index,
+                mapped_vmo);
+            if (dirty_st == NEVA_STATUS_OK) {
+                status = NEVA_STATUS_OK;
+                break;
+            }
+            if (dirty_st == NEVA_STATUS_STALE) {
+                status = NEVA_STATUS_BUSY;
+                break;
+            }
+            if (dirty_st != NEVA_STATUS_WOULD_BLOCK
+                || !vm_user_pager_wait_allowed()) {
+                status = NEVA_STATUS_FAULT;
+                break;
+            }
+#ifndef NEVA_HOST_TEST
+            if ((current && __atomic_load_n(&current->state, __ATOMIC_ACQUIRE)
+                     >= THREAD_DYING)
+                || !pager_binding_is_live(pager)
+                || timekeeping_monotonic_ns() >= deadline) {
+                status = NEVA_STATUS_FAULT;
+                break;
+            }
+            arch_cpu_wait_event();
+#else
+            break;
+#endif
+        }
+        object_release(&pager->base);
+        vm_area_backing_release(backing);
+        vm_area_backing_reap_deferred();
+        return status;
+    }
+
+    // Check if the page is already resident (race or needs mapping first).
+    uint64_t obj_irq = spinlock_acquire_irqsave(&object->lock);
+    int out_of_bounds = object->revoked
+        || page_index >= object->size_bytes / USER_PAGE_SIZE;
+    int already_resident = !out_of_bounds
+        && vm_object_resident_find_locked(
+               object, object->generation, page_index) != NULL;
+    spinlock_release(&object->lock);
+    spinlock_irq_restore(obj_irq);
+
+    if (out_of_bounds) {
+        object_release(&pager->base);
+        vm_area_backing_release(backing);
+        vm_area_backing_reap_deferred();
+        return NEVA_STATUS_FAULT;
+    }
+    if (already_resident) {
+        object_release(&pager->base);
+        vm_area_backing_release(backing);
+        vm_area_backing_reap_deferred();
+        return NEVA_STATUS_BUSY;
+    }
+
+    if (!vm_user_pager_wait_allowed()) {
+        object_release(&pager->base);
+        vm_area_backing_release(backing);
+        vm_area_backing_reap_deferred();
+        return NEVA_STATUS_FAULT;
+    }
+    if (current && pager->service_domain == (NevaObject*)current->service_domain) {
+        uint64_t pager_irq = spinlock_acquire_irqsave(&pager->lock);
+        if (pager->recursion_rejects != UINT64_MAX) {
+            pager->recursion_rejects++;
+        }
+        spinlock_release(&pager->lock);
+        spinlock_irq_restore(pager_irq);
+        object_release(&pager->base);
+        vm_area_backing_release(backing);
+        vm_area_backing_reap_deferred();
+        return NEVA_STATUS_FAULT;
+    }
+
+    int dep_admitted = 0;
+    if (current && current->service_pager_id != 0) {
+        NevaStatus dep = pager_dependency_admit(
+            current, current->service_pager_id, pager->pager_id);
+        if (dep != NEVA_STATUS_OK) {
+            object_release(&pager->base);
+            vm_area_backing_release(backing);
+            vm_area_backing_reap_deferred();
+            return NEVA_STATUS_FAULT;
+        }
+        dep_admitted = 1;
+    }
+
+    PagerRequestSnapshot snapshot = { 0 };
+    NevaStatus req_st = pager_request_begin(
+        pager, object, page_index, pager_access_from_vm(access), &snapshot);
+    if (req_st == NEVA_STATUS_ALREADY_EXISTS || req_st == NEVA_STATUS_BUSY) {
+        if (dep_admitted) pager_dependency_release(current);
+        object_release(&pager->base);
+        vm_area_backing_release(backing);
+        vm_area_backing_reap_deferred();
+        return NEVA_STATUS_BUSY;
+    }
+    if (req_st != NEVA_STATUS_OK) {
+        if (dep_admitted) pager_dependency_release(current);
+        object_release(&pager->base);
+        vm_area_backing_release(backing);
+        vm_area_backing_reap_deferred();
+        return req_st == NEVA_STATUS_NO_MEMORY
+            ? NEVA_STATUS_NO_MEMORY : NEVA_STATUS_FAULT;
+    }
+
+    if (snapshot.created) {
+        NevaStatus pub = pager_request_publish(&snapshot);
+        if (pub != NEVA_STATUS_OK) {
+            pager_request_snapshot_release(&snapshot);
+            if (dep_admitted) pager_dependency_release(current);
+            object_release(&pager->base);
+            vm_area_backing_release(backing);
+            vm_area_backing_reap_deferred();
+            return NEVA_STATUS_FAULT;
+        }
+    }
+
+#ifndef NEVA_HOST_TEST
+    uint64_t deadline = timekeeping_deadline_after_ms_ns(
+        VM_USER_PAGER_TIMEOUT_MS);
+    while (__atomic_load_n(&snapshot.request->state, __ATOMIC_ACQUIRE)
+           != PAGER_REQUEST_STATE_TERMINAL) {
+        if (current && __atomic_load_n(&current->state, __ATOMIC_ACQUIRE)
+                >= THREAD_DYING) {
+            break;
+        }
+        if (!pager_binding_is_live(pager)) {
+            pager_object_retire_binding(pager, NULL);
+            break;
+        }
+        if (timekeeping_monotonic_ns() >= deadline) break;
+        arch_cpu_wait_event();
+    }
+#endif
+
+    int terminal = __atomic_load_n(&snapshot.request->state, __ATOMIC_ACQUIRE)
+        == PAGER_REQUEST_STATE_TERMINAL;
+    NevaStatus term_status = terminal
+        ? snapshot.request->terminal_status : NEVA_STATUS_TIMED_OUT;
+    pager_request_snapshot_release(&snapshot);
+    if (dep_admitted) pager_dependency_release(current);
+    object_release(&pager->base);
+    vm_area_backing_release(backing);
+    vm_area_backing_reap_deferred();
+
+    if (term_status == NEVA_STATUS_OK) {
+        irq_state = vm_address_lock(&as->vm);
+        uintptr_t translated = 0;
+        int ready = mmu_translate_user(
+            as, virtual_page, access == VM_ACCESS_WRITE, &translated) == 0;
+        vm_address_unlock(&as->vm, irq_state);
+        return ready ? NEVA_STATUS_OK : NEVA_STATUS_BUSY;
+    }
+    if (term_status == NEVA_STATUS_CANCELLED) {
+        return NEVA_STATUS_BUSY;
+    }
+    return NEVA_STATUS_FAULT;
+}
+
 static NevaStatus validate_vma_range_locked(AddressSpace* as,
                                             uintptr_t address,
                                             uintptr_t end,
@@ -1378,6 +1614,19 @@ static NevaStatus validate_vma_range_locked(AddressSpace* as,
     uintptr_t cursor = address;
     while (cursor < end) {
         const VmArea* area = vm_area_find(&as->vm.areas, cursor);
+        if (!area || (area->kind == VM_AREA_GUARD
+                      && area->owner_id == VM_OWNER_STACK_GUARD)) {
+            VmFaultResult grow_fail = VM_FAULT_INVALID;
+            const VmArea* grown = vm_fault_try_grow_stack_locked(
+                as, cursor, cursor, access, &grow_fail);
+            if (grown) {
+                area = grown;
+            } else if (grow_fail == VM_FAULT_NO_MEMORY) {
+                return NEVA_STATUS_NO_MEMORY;
+            } else {
+                return NEVA_STATUS_FAULT;
+            }
+        }
         if (!area_allows(area, access)) return NEVA_STATUS_FAULT;
         cursor = area->end < end ? area->end : end;
     }
@@ -1418,9 +1667,27 @@ NevaStatus vm_user_range_prepare(AddressSpace* as, uintptr_t address,
         vm_address_unlock(&as->vm, irq_state);
 
         uint32_t retries = 0U;
+        uint32_t pager_rounds = 0U;
         for (;;) {
             VmFaultResult result = vm_fault_resolve(as, page, access);
-            if (result == VM_FAULT_RESOLVED) break;
+            if (result == VM_FAULT_RESOLVED) {
+                irq_state = vm_address_lock(&as->vm);
+                int satisfied = mmu_translate_user(
+                    as, page, write_access, &translated) == 0;
+                vm_address_unlock(&as->vm, irq_state);
+                if (satisfied) break;
+                // Clean shared writable pager page mapped RO: promote to dirty.
+                if (++pager_rounds > 8U) {
+                    vm_address_unpin(&as->vm);
+                    return NEVA_STATUS_FAULT;
+                }
+                NevaStatus pager_st = vm_user_prepare_pager_page(
+                    as, page, access);
+                if (pager_st == NEVA_STATUS_OK) break;
+                if (pager_st == NEVA_STATUS_BUSY) continue;
+                vm_address_unpin(&as->vm);
+                return pager_st;
+            }
             if (result == VM_FAULT_RETRY) {
                 if (++retries >= max_retries) {
                     vm_address_unpin(&as->vm);
@@ -1430,6 +1697,14 @@ NevaStatus vm_user_range_prepare(AddressSpace* as, uintptr_t address,
                 arch_cpu_wait_event();
 #endif
                 continue;
+            }
+            if (result == VM_FAULT_INVALID && ++pager_rounds <= 8U) {
+                NevaStatus pager_st = vm_user_prepare_pager_page(
+                    as, page, access);
+                if (pager_st == NEVA_STATUS_OK) break;
+                if (pager_st == NEVA_STATUS_BUSY) continue;
+                vm_address_unpin(&as->vm);
+                return pager_st;
             }
             vm_address_unpin(&as->vm);
             return result == VM_FAULT_NO_MEMORY

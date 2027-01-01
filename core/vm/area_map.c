@@ -1,4 +1,12 @@
 #include "vm_internal.h"
+#ifndef NEVA_HOST_TEST
+#include "handle.h"
+#include "vm_object.h"
+extern void vm_writeback_flush_if_last_writer(VmObject* object,
+                                              uint64_t first_page,
+                                              uint64_t page_count);
+extern void pager_reap_retired_pagers(void);
+#endif
 
 #define VM_RB_BLACK 0U
 #define VM_RB_RED   1U
@@ -375,9 +383,35 @@ void vm_area_map_init(VmAreaMap* map) {
 
 void vm_area_map_destroy(VmAreaMap* map) {
     if (!map) return;
+#ifndef NEVA_HOST_TEST
+    struct {
+        VmObject* object;
+        uint64_t first_page;
+        uint64_t page_count;
+    } flush_targets[16];
+    uint32_t flush_count = 0U;
+#endif
     VmArea* area = map->head;
     while (area) {
         VmArea* next = area->next;
+#ifndef NEVA_HOST_TEST
+        if (flush_count < 16U && area->kind == VM_AREA_VM_OBJECT
+            && (area->map_flags & VM_MAP_SHARED) != 0
+            && (area->prot & VM_PROT_WRITE) != 0
+            && area->object != NULL) {
+            VmObject* obj = (VmObject*)area->object;
+            if (obj->pager != NULL
+                && __atomic_load_n(&obj->dirty_pages, __ATOMIC_RELAXED) != 0U) {
+                flush_targets[flush_count].object =
+                    (VmObject*)object_acquire(&obj->base);
+                flush_targets[flush_count].first_page =
+                    area->backing_offset / USER_PAGE_SIZE;
+                flush_targets[flush_count].page_count =
+                    (uint64_t)((area->end - area->start) / USER_PAGE_SIZE);
+                flush_count++;
+            }
+        }
+#endif
         if (map->quota) {
             vm_quota_area_release(map->quota, area, area->start, area->end);
         }
@@ -393,6 +427,15 @@ void vm_area_map_destroy(VmAreaMap* map) {
     map->find_index_count = 0;
     map->area_count = 0;
     map->uncommitted_count = 0;
+#ifndef NEVA_HOST_TEST
+    for (uint32_t i = 0U; i < flush_count; i++) {
+        vm_writeback_flush_if_last_writer(
+            flush_targets[i].object, flush_targets[i].first_page,
+            flush_targets[i].page_count);
+        object_release(&flush_targets[i].object->base);
+    }
+    pager_reap_retired_pagers();
+#endif
 }
 
 const VmArea* vm_area_lower_bound(const VmAreaMap* map, uintptr_t address) {
@@ -680,8 +723,10 @@ void vm_area_remove_commit(VmAreaRemoval* removal) {
             continue;
         }
 
+        split_node->end = area->end;
+        split_node->backing_offset =
+            area->backing_offset + (uint64_t)(end - area->start);
         split_node->start = end;
-        split_node->backing_offset += end - area->start;
         split_node->prev = area;
         split_node->next = area->next;
         if (area->next) area->next->prev = split_node;
@@ -727,6 +772,338 @@ NevaStatus vm_area_remove_owned(VmAreaMap* map, uintptr_t start, uintptr_t end,
         map, start, end, kind, owner_id, &removal);
     if (status == NEVA_STATUS_OK) vm_area_remove_commit(&removal);
     return status;
+}
+
+static int vm_area_is_replaceable(const VmArea* area) {
+    if (!area) return 0;
+    if ((area->attributes & VM_AREA_RESERVED) != 0) return 0;
+    if (area->kind == VM_AREA_GUARD || area->kind == VM_AREA_PAGER
+        || area->kind == VM_AREA_DEVICE) {
+        return 0;
+    }
+    return 1;
+}
+
+static NevaStatus vm_area_scan_remove_delta(const VmAreaMap* map,
+                                            uintptr_t start, uintptr_t end,
+                                            VmQuota* old_quota,
+                                            int32_t* area_delta,
+                                            int32_t* uncommitted_delta) {
+    for (const VmArea* area = vm_area_lower_bound(map, start);
+         area && area->start < end; area = area->next) {
+        if (!vm_area_is_replaceable(area)) return NEVA_STATUS_ACCESS_DENIED;
+        uintptr_t ov_start = area->start > start ? area->start : start;
+        uintptr_t ov_end = area->end < end ? area->end : end;
+        if (ov_start < ov_end) {
+            VmAreaSpec slice = vm_area_spec_from_area(area);
+            slice.start = ov_start;
+            slice.end = ov_end;
+            vm_quota_area_delta(&slice, old_quota);
+        }
+        int is_uncommitted = (area->attributes & VM_AREA_UNCOMMITTED) != 0;
+        if (start <= area->start && end >= area->end) {
+            (*area_delta)--;
+            if (is_uncommitted) (*uncommitted_delta)--;
+        } else if (start > area->start && end < area->end) {
+            (*area_delta)++;
+            if (is_uncommitted) (*uncommitted_delta)++;
+        }
+    }
+    return NEVA_STATUS_OK;
+}
+
+static void vm_area_release_quota_counts(VmQuota* quota,
+                                         uint64_t reserved,
+                                         uint64_t shared,
+                                         uint64_t pinned,
+                                         uint64_t committed) {
+    if (!quota) return;
+    if (committed != 0U) {
+        vm_quota_commit_release(quota, committed);
+    }
+    uint64_t rem = shared;
+    while (rem > 0U) {
+        uint64_t chunk = rem > 65536ULL ? 65536ULL : rem;
+        VmArea synth = {
+            .start = 0,
+            .end = (uintptr_t)(chunk * USER_PAGE_SIZE),
+            .max_prot = VM_PROT_READ,
+            .map_flags = VM_MAP_SHARED | VM_MAP_DONTFORK,
+            .kind = VM_AREA_SHM,
+        };
+        vm_quota_area_release(quota, &synth, synth.start, synth.end);
+        rem -= chunk;
+    }
+    rem = pinned;
+    while (rem > 0U) {
+        uint64_t chunk = rem > 65536ULL ? 65536ULL : rem;
+        VmArea synth = {
+            .start = 0,
+            .end = (uintptr_t)(chunk * USER_PAGE_SIZE),
+            .max_prot = VM_PROT_READ,
+            .map_flags = VM_MAP_PRIVATE | VM_MAP_DONTFORK,
+            .attributes = VM_AREA_LOCKED | VM_AREA_UNCOMMITTED,
+            .kind = VM_AREA_PAGER,
+        };
+        vm_quota_area_release(quota, &synth, synth.start, synth.end);
+        rem -= chunk;
+    }
+    uint64_t plain_reserved = reserved > shared + pinned
+        ? reserved - (shared + pinned) : 0U;
+    rem = plain_reserved;
+    while (rem > 0U) {
+        uint64_t chunk = rem > 65536ULL ? 65536ULL : rem;
+        VmArea synth = {
+            .start = 0,
+            .end = (uintptr_t)(chunk * USER_PAGE_SIZE),
+            .max_prot = VM_PROT_READ,
+            .map_flags = VM_MAP_PRIVATE | VM_MAP_INHERIT,
+            .attributes = VM_AREA_UNCOMMITTED,
+            .kind = VM_AREA_ANONYMOUS,
+        };
+        vm_quota_area_release(quota, &synth, synth.start, synth.end);
+        rem -= chunk;
+    }
+}
+
+NevaStatus vm_area_replace_prepare(VmAreaMap* map, const VmAreaSpec* spec,
+                                   int has_src, uintptr_t src_start,
+                                   uintptr_t src_end,
+                                   VmAreaReplace* replacement) {
+    if (!map || !spec || !replacement || replacement->map
+        || !vm_area_spec_valid(spec)) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (has_src) {
+        if (src_start >= src_end
+            || (src_start & (USER_PAGE_SIZE - 1U)) != 0
+            || (src_end & (USER_PAGE_SIZE - 1U)) != 0
+            || (spec->end > src_start && spec->start < src_end)) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+    }
+
+    VmQuota old_quota = { 0 };
+    int32_t area_delta = 1;
+    int32_t uncommitted_delta = (spec->attributes & VM_AREA_UNCOMMITTED) != 0
+        ? 1 : 0;
+    NevaStatus status = vm_area_scan_remove_delta(
+        map, spec->start, spec->end, &old_quota,
+        &area_delta, &uncommitted_delta);
+    if (status != NEVA_STATUS_OK) return status;
+    if (has_src) {
+        status = vm_area_scan_remove_delta(
+            map, src_start, src_end, &old_quota,
+            &area_delta, &uncommitted_delta);
+        if (status != NEVA_STATUS_OK) return status;
+    }
+
+    int64_t final_areas = (int64_t)map->area_count + (int64_t)area_delta;
+    if (final_areas < 0 || (uint64_t)final_areas > VM_MAX_AREAS_PER_PROCESS) {
+        return NEVA_STATUS_NO_MEMORY;
+    }
+
+    VmAreaRemoval dst_removal = { 0 };
+    status = vm_area_remove_prepare(map, spec->start, spec->end, &dst_removal);
+    if (status != NEVA_STATUS_OK) return status;
+
+    VmAreaRemoval src_removal = { 0 };
+    if (has_src) {
+        status = vm_area_remove_prepare(map, src_start, src_end, &src_removal);
+        if (status != NEVA_STATUS_OK) {
+            vm_area_remove_cancel(&dst_removal);
+            return status;
+        }
+    }
+
+    VmArea* new_node = vm_area_node_acquire();
+    if (!new_node) {
+        vm_area_remove_cancel(&src_removal);
+        vm_area_remove_cancel(&dst_removal);
+        return NEVA_STATUS_NO_MEMORY;
+    }
+
+    VmQuota new_quota = { 0 };
+    vm_quota_area_delta(spec, &new_quota);
+    uint64_t charge_commit = new_quota.committed_private_pages
+            > old_quota.committed_private_pages
+        ? new_quota.committed_private_pages - old_quota.committed_private_pages
+        : 0U;
+    uint64_t release_commit = old_quota.committed_private_pages
+            > new_quota.committed_private_pages
+        ? old_quota.committed_private_pages - new_quota.committed_private_pages
+        : 0U;
+    uint64_t charge_shared = new_quota.shared_mapped_pages
+            > old_quota.shared_mapped_pages
+        ? new_quota.shared_mapped_pages - old_quota.shared_mapped_pages : 0U;
+    uint64_t release_shared = old_quota.shared_mapped_pages
+            > new_quota.shared_mapped_pages
+        ? old_quota.shared_mapped_pages - new_quota.shared_mapped_pages : 0U;
+    uint64_t charge_pinned = new_quota.pinned_pages > old_quota.pinned_pages
+        ? new_quota.pinned_pages - old_quota.pinned_pages : 0U;
+    uint64_t release_pinned = old_quota.pinned_pages > new_quota.pinned_pages
+        ? old_quota.pinned_pages - new_quota.pinned_pages : 0U;
+
+    uint64_t charge_reserved = new_quota.reserved_pages
+            > old_quota.reserved_pages
+        ? new_quota.reserved_pages - old_quota.reserved_pages : 0U;
+    if (charge_shared + charge_pinned > charge_reserved) {
+        charge_reserved = charge_shared + charge_pinned;
+    }
+    uint64_t need_for_release = new_quota.reserved_pages + release_shared
+            + release_pinned > old_quota.reserved_pages
+        ? (new_quota.reserved_pages + release_shared + release_pinned)
+            - old_quota.reserved_pages
+        : 0U;
+    if (need_for_release > charge_reserved) {
+        charge_reserved = need_for_release;
+    }
+    uint64_t release_reserved = old_quota.reserved_pages + charge_reserved
+        - new_quota.reserved_pages;
+
+    if (map->quota && (charge_reserved != 0U || charge_commit != 0U
+                       || charge_shared != 0U || charge_pinned != 0U)) {
+        VmQuota delta = {
+            .reserved_pages = charge_reserved,
+            .committed_private_pages = charge_commit,
+            .shared_mapped_pages = charge_shared,
+            .pinned_pages = charge_pinned,
+        };
+        status = vm_quota_area_charge_batch(map->quota, &delta);
+        if (status != NEVA_STATUS_OK) {
+            vm_area_node_release(new_node);
+            vm_area_remove_cancel(&src_removal);
+            vm_area_remove_cancel(&dst_removal);
+            return status;
+        }
+    }
+
+    if (spec->kind == VM_AREA_VM_OBJECT) {
+        status = vm_area_backing_acquire((VmAreaBacking*)spec->accounting);
+        if (status != NEVA_STATUS_OK) {
+            if (map->quota) {
+                vm_area_release_quota_counts(
+                    map->quota, charge_reserved, charge_shared,
+                    charge_pinned, charge_commit);
+            }
+            vm_area_node_release(new_node);
+            vm_area_remove_cancel(&src_removal);
+            vm_area_remove_cancel(&dst_removal);
+            return status;
+        }
+    }
+
+    vm_area_copy_spec(new_node, spec);
+    *replacement = (VmAreaReplace){
+        .map = map,
+        .new_node = new_node,
+        .dst_removal = dst_removal,
+        .src_removal = src_removal,
+        .spec = *spec,
+        .charge_reserved = charge_reserved,
+        .charge_shared = charge_shared,
+        .charge_pinned = charge_pinned,
+        .charge_commit = charge_commit,
+        .release_reserved = release_reserved,
+        .release_shared = release_shared,
+        .release_pinned = release_pinned,
+        .release_commit = release_commit,
+        .net_area_delta = area_delta,
+        .net_uncommitted_delta = uncommitted_delta,
+        .has_src = has_src ? 1U : 0U,
+        .dst_committed = 0U,
+    };
+    return NEVA_STATUS_OK;
+}
+
+void vm_area_replace_commit_insert(VmAreaReplace* replacement) {
+    if (!replacement || !replacement->map || replacement->dst_committed) {
+        return;
+    }
+    VmAreaMap* map = replacement->map;
+    VmQuota* saved_quota = map->quota;
+    map->quota = NULL;
+
+    vm_area_remove_commit(&replacement->dst_removal);
+
+    VmArea* inserted = replacement->new_node;
+    replacement->new_node = NULL;
+    VmArea* cur = map->rb_root;
+    VmArea* next = NULL;
+    while (cur) {
+        if (cur->start >= inserted->start) {
+            next = cur;
+            cur = cur->rb_left;
+        } else {
+            cur = cur->rb_right;
+        }
+    }
+    VmArea* previous = next ? next->prev : map->tail;
+
+    inserted->prev = previous;
+    inserted->next = next;
+    if (previous) previous->next = inserted;
+    else map->head = inserted;
+    if (next) next->prev = inserted;
+    else map->tail = inserted;
+    if (inserted->kind == VM_AREA_STACK
+        && (inserted->attributes & VM_AREA_GROW_DOWN) != 0) {
+        map->stack_area = inserted;
+    }
+    if ((inserted->attributes & VM_AREA_UNCOMMITTED) != 0) {
+        map->uncommitted_count++;
+    }
+    map->area_count++;
+    map->find_index_count = map->area_count;
+    vm_area_rb_insert(map, inserted);
+    vm_area_rmap_link(map, inserted);
+
+    map->quota = saved_quota;
+    replacement->dst_committed = 1U;
+}
+
+void vm_area_replace_commit_finish(VmAreaReplace* replacement) {
+    if (!replacement || !replacement->map) return;
+    if (!replacement->dst_committed) {
+        vm_area_replace_commit_insert(replacement);
+    }
+    VmAreaMap* map = replacement->map;
+    VmQuota* saved_quota = map->quota;
+    map->quota = NULL;
+    if (replacement->has_src) {
+        vm_area_remove_commit(&replacement->src_removal);
+    }
+    map->quota = saved_quota;
+
+    if (map->quota) {
+        vm_area_release_quota_counts(
+            map->quota, replacement->release_reserved,
+            replacement->release_shared, replacement->release_pinned,
+            replacement->release_commit);
+    }
+    *replacement = (VmAreaReplace){ 0 };
+}
+
+void vm_area_replace_commit(VmAreaReplace* replacement) {
+    if (!replacement || !replacement->map) return;
+    vm_area_replace_commit_insert(replacement);
+    vm_area_replace_commit_finish(replacement);
+}
+
+void vm_area_replace_cancel(VmAreaReplace* replacement) {
+    if (!replacement || !replacement->map) return;
+    VmAreaMap* map = replacement->map;
+    vm_area_remove_cancel(&replacement->src_removal);
+    vm_area_remove_cancel(&replacement->dst_removal);
+    vm_area_release_backing(replacement->new_node);
+    vm_area_node_release(replacement->new_node);
+    if (map->quota) {
+        vm_area_release_quota_counts(
+            map->quota, replacement->charge_reserved,
+            replacement->charge_shared, replacement->charge_pinned,
+            replacement->charge_commit);
+    }
+    *replacement = (VmAreaReplace){ 0 };
 }
 
 NevaStatus vm_area_clone_inheritable(VmAreaMap* destination,

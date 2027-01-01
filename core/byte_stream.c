@@ -548,6 +548,7 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
         }
         NevaByteStreamPeerCredV1 reader_cred = capture_thread_cred(msg->caller);
         ByteStreamHandleItem item = { 0 };
+        uint32_t expected_head = 0U;
         NevaEvent* event = NULL;
 #if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
         spinlock_acquire(&stream->read_lock);
@@ -562,29 +563,57 @@ static uint64_t stream_rpc(NevaObject* object, const NevaMessage* msg) {
 #endif
             return (uint64_t)empty_status;
         }
-        item = stream->handles[stream->handle_head];
-        stream->handle_head =
-            (stream->handle_head + 1U) % NEVA_BYTE_STREAM_HANDLE_CAP;
-        stream->handle_count--;
-        stream->reader_cred = reader_cred;
-        event = stream_changed_locked(stream);
+        // Peek without popping: keep the queued handle intact if tag copy-out
+        // faults or the caller's handle table is full (NO_MEMORY).
+        expected_head = stream->handle_head;
+        item = stream->handles[expected_head];
+        (void)object_acquire(item.object);
+        stream_unlock(stream, flags);
+
+        if (msg->arg0 != 0
+            && copy_to_rpc(msg, (uintptr_t)msg->arg0, &item.tag,
+                           sizeof(item.tag)) != 0) {
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
+            spinlock_release(&stream->read_lock);
+#endif
+            object_release(item.object);
+            return (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+        }
+        neva_handle_t received = process_handle_register(
+            msg->caller, item.object, item.rights);
+        if (!received) {
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
+            spinlock_release(&stream->read_lock);
+#endif
+            object_release(item.object);
+            return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
+        }
+
+        int popped = 0;
+        flags = spinlock_acquire_irqsave(&stream->lock);
+        if (stream_handle_ready_locked(stream)
+            && stream->handle_head == expected_head
+            && stream->handles[expected_head].object == item.object) {
+            stream->handle_head =
+                (stream->handle_head + 1U) % NEVA_BYTE_STREAM_HANDLE_CAP;
+            stream->handle_count--;
+            stream->reader_cred = reader_cred;
+            event = stream_changed_locked(stream);
+            popped = 1;
+        }
         stream_unlock(stream, flags);
 #if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
         spinlock_release(&stream->read_lock);
 #endif
-        stream_graph_release_edge(stream, item.object);
-        stream_notify(event);
-
-        neva_handle_t received = process_handle_register(
-            msg->caller, item.object, item.rights);
-        object_release(item.object);
-        if (!received) return (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY;
-        if (msg->arg0 != 0
-            && copy_to_rpc(msg, (uintptr_t)msg->arg0, &item.tag,
-                           sizeof(item.tag)) != 0) {
+        if (!popped) {
             (void)process_handle_release(msg->caller, received);
-            return (uint64_t)(int64_t)NEVA_STATUS_FAULT;
+            object_release(item.object);
+            return (uint64_t)(int64_t)NEVA_STATUS_WOULD_BLOCK;
         }
+        stream_graph_release_edge(stream, item.object);
+        object_release(item.object); // Queue's reference.
+        object_release(item.object); // Peek's temporary reference.
+        stream_notify(event);
         return (uint64_t)received;
     }
     if (msg->method != (reader ? BYTE_STREAM_RPC_READ : BYTE_STREAM_RPC_WRITE)) {

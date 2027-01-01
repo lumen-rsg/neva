@@ -6,11 +6,77 @@
 #include "vm.h"
 #include "vm_object.h"
 
+#ifndef NEVA_HOST_TEST
+extern void vm_writeback_flush_if_last_writer(VmObject* object,
+                                              uint64_t first_page,
+                                              uint64_t page_count);
+#endif
+
 #define VM_UNPRIVILEGED_MAX_AREAS             1024U
 #define VM_UNPRIVILEGED_MAX_UNCOMMITTED_AREAS 256U
 #define VM_UNPRIVILEGED_MAX_RETAINED          1024U
 #define VM_AREA_POOL_PRIVILEGED_RESERVE       (VM_GLOBAL_AREA_NODES / 4U)
 #define VM_RETAINED_POOL_PRIVILEGED_RESERVE   16384U
+#define VM_DIRTY_FLUSH_BATCH_MAX              16U
+
+typedef struct {
+    VmObject* object;
+    uint64_t first_page;
+    uint64_t page_count;
+} VmDirtyFlushTarget;
+
+typedef struct {
+    VmDirtyFlushTarget items[VM_DIRTY_FLUSH_BATCH_MAX];
+    uint32_t count;
+} VmDirtyFlushList;
+
+static void collect_dirty_shared_locked(const VmAreaMap* areas,
+                                        uintptr_t start, uintptr_t end,
+                                        VmDirtyFlushList* list) {
+    if (!areas || !list || start >= end) return;
+    for (const VmArea* area = vm_area_lower_bound(areas, start);
+         area && area->start < end; area = area->next) {
+        if (list->count >= VM_DIRTY_FLUSH_BATCH_MAX) break;
+        if (area->kind != VM_AREA_VM_OBJECT
+            || (area->map_flags & VM_MAP_SHARED) == 0
+            || (area->prot & VM_PROT_WRITE) == 0
+            || area->object == NULL) {
+            continue;
+        }
+        VmObject* obj = (VmObject*)area->object;
+        if (obj->pager == NULL
+            || __atomic_load_n(&obj->dirty_pages, __ATOMIC_RELAXED) == 0U) {
+            continue;
+        }
+        uintptr_t ov_start = area->start > start ? area->start : start;
+        uintptr_t ov_end = area->end < end ? area->end : end;
+        if (ov_start >= ov_end) continue;
+        uint64_t first_page = (area->backing_offset
+            + (uint64_t)(ov_start - area->start)) / USER_PAGE_SIZE;
+        uint64_t page_count = (uint64_t)((ov_end - ov_start) / USER_PAGE_SIZE);
+        list->items[list->count++] = (VmDirtyFlushTarget){
+            .object = (VmObject*)object_acquire(&obj->base),
+            .first_page = first_page,
+            .page_count = page_count,
+        };
+    }
+}
+
+static void flush_dirty_shared_unlocked(VmDirtyFlushList* list) {
+    if (!list) return;
+    for (uint32_t i = 0U; i < list->count; i++) {
+#ifndef NEVA_HOST_TEST
+        vm_writeback_flush_if_last_writer(
+            list->items[i].object, list->items[i].first_page,
+            list->items[i].page_count);
+#endif
+        object_release(&list->items[i].object->base);
+    }
+    list->count = 0U;
+}
+
+static void unmap_vm_range_locked(AddressSpace* as, uintptr_t address,
+                                  uintptr_t end);
 
 static void drain_retained_range_locked(AddressSpace* as, uintptr_t start,
                                         uintptr_t end) {
@@ -146,6 +212,11 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
         }
     }
 
+    int fixed_overwrite = (map_flags & VM_MAP_FIXED) != 0
+        && (map_flags & VM_MAP_FIXED_NOREPLACE) == 0;
+    uint32_t stored_map_flags = map_flags & ~VM_MAP_FIXED;
+    VmDirtyFlushList dirty_flushes = { 0 };
+
     AddressSpace* as = current->address_space;
     status = vm_address_pin(&as->vm);
     if (status != NEVA_STATUS_OK) {
@@ -179,7 +250,76 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
     uint32_t area_attributes = (!backing && (map_flags & VM_MAP_PRIVATE) != 0
                                 && prot == VM_PROT_NONE)
         ? VM_AREA_UNCOMMITTED : 0;
-    if (thread_cred_snapshot(current).euid != 0U) {
+    int unprivileged = thread_cred_snapshot(current).euid != 0U;
+
+    if (fixed_overwrite) {
+        if (hint == 0 || (hint & (USER_PAGE_SIZE - 1U)) != 0
+            || hint > UINTPTR_MAX - rounded_length
+            || vm_layout_classify(hint, hint + rounded_length)
+                   != VM_LAYOUT_MMAP_ARENA) {
+            status = NEVA_STATUS_INVALID_ARGUMENT;
+            goto out;
+        }
+        start = hint;
+        VmAreaSpec area = {
+            .start = start,
+            .end = start + rounded_length,
+            .prot = prot,
+            .max_prot = maximum_protection,
+            .map_flags = stored_map_flags,
+            .attributes = area_attributes,
+            .kind = backing ? VM_AREA_VM_OBJECT : VM_AREA_ANONYMOUS,
+            .object = object,
+            .backing_offset = offset,
+            .accounting = backing,
+            .owner_id = start,
+        };
+        VmAreaReplace replace = { 0 };
+        status = vm_area_replace_prepare(
+            &as->vm.areas, &area, 0, 0, 0, &replace);
+        if (status != NEVA_STATUS_OK) goto out;
+        // Backing ownership transferred to replace (ref_count incremented).
+        backing = NULL;
+        if (unprivileged) {
+            int64_t final_areas = (int64_t)as->vm.areas.area_count
+                + (int64_t)replace.net_area_delta;
+            int64_t final_uncommitted = (int64_t)as->vm.areas.uncommitted_count
+                + (int64_t)replace.net_uncommitted_delta;
+            if ((replace.net_area_delta > 0
+                 && (final_areas > (int64_t)VM_UNPRIVILEGED_MAX_AREAS
+                     || vm_area_pool_available()
+                            <= VM_AREA_POOL_PRIVILEGED_RESERVE))
+                || (replace.net_uncommitted_delta > 0
+                    && final_uncommitted
+                           > (int64_t)VM_UNPRIVILEGED_MAX_UNCOMMITTED_AREAS)) {
+                vm_area_replace_cancel(&replace);
+                status = NEVA_STATUS_QUOTA_EXCEEDED;
+                goto out;
+            }
+        }
+        if (mmu_prepare_split_range(as, start, start + rounded_length) < 0) {
+            vm_area_replace_cancel(&replace);
+            status = NEVA_STATUS_NO_MEMORY;
+            goto out;
+        }
+        collect_dirty_shared_locked(
+            &as->vm.areas, start, start + rounded_length, &dirty_flushes);
+        unmap_vm_range_locked(as, start, start + rounded_length);
+        vm_area_replace_commit(&replace);
+        mmu_prune_empty_user_tables(as, start, start + rounded_length);
+
+        vm_address_unlock(&as->vm, irq_state);
+        if (object) {
+            spinlock_release(&object->lock);
+            spinlock_irq_restore(object_irq_state);
+        }
+        vm_address_unpin(&as->vm);
+        vm_area_backing_reap_deferred();
+        flush_dirty_shared_unlocked(&dirty_flushes);
+        return (int64_t)start;
+    }
+
+    if (unprivileged) {
         if (as->vm.areas.area_count >= VM_UNPRIVILEGED_MAX_AREAS
             || vm_area_pool_available() <= VM_AREA_POOL_PRIVILEGED_RESERVE) {
             status = NEVA_STATUS_QUOTA_EXCEEDED;
@@ -193,7 +333,7 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
         }
     }
     status = vm_mmap_select_range(&as->vm.areas, hint, rounded_length,
-                                  map_flags, &start);
+                                  stored_map_flags, &start);
     if (status != NEVA_STATUS_OK) goto out;
 
     VmAreaSpec area = {
@@ -201,7 +341,7 @@ int64_t sys_vm_mmap(NevaThread* current, uintptr_t hint, size_t length,
         .end = start + rounded_length,
         .prot = prot,
         .max_prot = maximum_protection,
-        .map_flags = map_flags,
+        .map_flags = stored_map_flags,
         .attributes = area_attributes,
         .kind = backing ? VM_AREA_VM_OBJECT : VM_AREA_ANONYMOUS,
         .object = object,
@@ -229,6 +369,7 @@ out:
     }
     vm_address_unpin(&as->vm);
     vm_area_backing_discard(backing);
+    vm_area_backing_reap_deferred();
     return status;
 }
 
@@ -257,6 +398,7 @@ NevaStatus sys_vm_munmap(NevaThread* current, uintptr_t address, size_t length) 
     status = vm_address_pin(&as->vm);
     if (status != NEVA_STATUS_OK) return status;
 
+    VmDirtyFlushList dirty_flushes = { 0 };
     uint64_t irq_state = vm_address_lock(&as->vm);
     VmAreaRemoval removal = { 0 };
     status = vm_area_remove_prepare(&as->vm.areas, address, end, &removal);
@@ -267,6 +409,7 @@ NevaStatus sys_vm_munmap(NevaThread* current, uintptr_t address, size_t length) 
         goto out;
     }
 
+    collect_dirty_shared_locked(&as->vm.areas, address, end, &dirty_flushes);
     unmap_vm_range_locked(as, address, end);
     vm_area_remove_commit(&removal);
     mmu_prune_empty_user_tables(as, address, end);
@@ -275,6 +418,7 @@ out:
     vm_address_unlock(&as->vm, irq_state);
     vm_address_unpin(&as->vm);
     vm_area_backing_reap_deferred();
+    flush_dirty_shared_unlocked(&dirty_flushes);
     return status;
 }
 
@@ -677,11 +821,166 @@ int64_t sys_vm_mremap(NevaThread* current, uintptr_t old_address,
                 vm_address_unpin(&as->vm);
                 return grow_st;
             }
+            if ((flags & NEVA_MREMAP_MAYMOVE) == 0) {
+                vm_address_unlock(&as->vm, irq_state);
+                vm_address_unpin(&as->vm);
+                return NEVA_STATUS_NO_MEMORY;
+            }
         }
+
+        uintptr_t new_start = 0;
+        if ((flags & NEVA_MREMAP_FIXED) != 0) {
+            new_start = new_address;
+        } else {
+            status = vm_mmap_select_range(
+                &as->vm.areas, 0, rounded_new_len, 0, &new_start);
+            if (status != NEVA_STATUS_OK) {
+                vm_address_unlock(&as->vm, irq_state);
+                vm_address_unpin(&as->vm);
+                return status;
+            }
+        }
+
+        uintptr_t new_end = new_start + rounded_new_len;
+        uintptr_t copy_len = rounded_old_len < rounded_new_len
+            ? rounded_old_len : rounded_new_len;
+        VmAreaSpec moved = {
+            .start = new_start,
+            .end = new_end,
+            .backing_offset = 0,
+            .prot = area->prot,
+            .max_prot = area->max_prot,
+            .map_flags = area->map_flags
+                & ~(VM_MAP_FIXED_NOREPLACE | VM_MAP_FIXED),
+            .attributes = area->attributes,
+            .kind = VM_AREA_ANONYMOUS,
+            .object = NULL,
+            .accounting = NULL,
+            .owner_id = new_start,
+        };
+        VmAreaReplace replace = { 0 };
+        status = vm_area_replace_prepare(
+            &as->vm.areas, &moved, 1, old_address, old_end, &replace);
+        if (status != NEVA_STATUS_OK) {
+            vm_address_unlock(&as->vm, irq_state);
+            vm_address_unpin(&as->vm);
+            return status;
+        }
+
+        if (thread_cred_snapshot(current).euid != 0U) {
+            int64_t final_areas = (int64_t)as->vm.areas.area_count
+                + (int64_t)replace.net_area_delta;
+            int64_t final_uncommitted = (int64_t)as->vm.areas.uncommitted_count
+                + (int64_t)replace.net_uncommitted_delta;
+            if ((replace.net_area_delta > 0
+                 && (final_areas > (int64_t)VM_UNPRIVILEGED_MAX_AREAS
+                     || vm_area_pool_available()
+                            <= VM_AREA_POOL_PRIVILEGED_RESERVE))
+                || (replace.net_uncommitted_delta > 0
+                    && final_uncommitted
+                           > (int64_t)VM_UNPRIVILEGED_MAX_UNCOMMITTED_AREAS)) {
+                vm_area_replace_cancel(&replace);
+                vm_address_unlock(&as->vm, irq_state);
+                vm_address_unpin(&as->vm);
+                return NEVA_STATUS_QUOTA_EXCEEDED;
+            }
+        }
+
+        if (((flags & NEVA_MREMAP_FIXED) != 0
+             && mmu_prepare_split_range(as, new_start, new_end) < 0)
+            || mmu_prepare_split_range(as, old_address, old_end) < 0) {
+            vm_area_replace_cancel(&replace);
+            vm_address_unlock(&as->vm, irq_state);
+            vm_address_unpin(&as->vm);
+            return NEVA_STATUS_NO_MEMORY;
+        }
+
+        size_t retained_move_count = 0;
+        if (vm_retained_has_in_range(&as->vm, old_address,
+                                     old_address + copy_len)) {
+            for (const VmRetainedPage* page = as->vm.retained_pages;
+                 page; page = page->next) {
+                if (page->state == VM_PAGE_RETAINED
+                    && page->physical_address != 0
+                    && page->virtual_address >= old_address
+                    && page->virtual_address < old_address + copy_len) {
+                    retained_move_count++;
+                }
+            }
+        }
+        VmRetainedReservation retained_res = { 0 };
+        status = vm_retained_reserve(retained_move_count, &retained_res);
+        if (status != NEVA_STATUS_OK) {
+            vm_area_replace_cancel(&replace);
+            vm_address_unlock(&as->vm, irq_state);
+            vm_address_unpin(&as->vm);
+            return status;
+        }
+
+        uintptr_t prepared_end = new_start;
+        for (uintptr_t off = 0; off < copy_len; off += USER_PAGE_SIZE) {
+            if (mmu_get_physical(as, old_address + off) == 0) continue;
+            uintptr_t dst_va = new_start + off;
+            if (mmu_prepare_user_tables(as, dst_va,
+                                        dst_va + USER_PAGE_SIZE) < 0) {
+                if (prepared_end > new_start) {
+                    mmu_prune_empty_user_tables(as, new_start, prepared_end);
+                }
+                vm_retained_cancel(&retained_res);
+                vm_area_replace_cancel(&replace);
+                vm_address_unlock(&as->vm, irq_state);
+                vm_address_unpin(&as->vm);
+                return NEVA_STATUS_NO_MEMORY;
+            }
+            prepared_end = dst_va + USER_PAGE_SIZE;
+        }
+
+        // Non-failing commit phase: unmap overwritten target & shrunk tail,
+        // insert new VMA, relocate present/retained private pages, remove src.
+        VmDirtyFlushList dirty_flushes = { 0 };
+        (void)vm_fault_page_cancel_range(&as->vm, old_address, old_end);
+        if ((flags & NEVA_MREMAP_FIXED) != 0) {
+            collect_dirty_shared_locked(
+                &as->vm.areas, new_start, new_end, &dirty_flushes);
+            unmap_vm_range_locked(as, new_start, new_end);
+        }
+        if (copy_len < rounded_old_len) {
+            unmap_vm_range_locked(as, old_address + copy_len, old_end);
+        }
+
+        vm_area_replace_commit_insert(&replace);
+
+        for (uintptr_t off = 0; off < copy_len; off += USER_PAGE_SIZE) {
+            uintptr_t old_va = old_address + off;
+            uintptr_t dst_va = new_start + off;
+            uintptr_t paddr = mmu_hide_private_page(as, old_va);
+            if (paddr != 0) {
+                if ((moved.prot & VM_PROT_EXEC) != 0) {
+                    mmu_sync_instruction_page(paddr);
+                }
+                (void)mmu_restore_private_page(
+                    as, dst_va, paddr,
+                    mmu_private_page_flags(paddr, moved.prot));
+            } else {
+                uintptr_t hidden = vm_retained_take(&as->vm, old_va);
+                if (hidden != 0) {
+                    (void)vm_retained_publish(
+                        &as->vm, &retained_res, dst_va, hidden);
+                }
+            }
+        }
+        vm_retained_cancel(&retained_res);
+        vm_area_replace_commit_finish(&replace);
+        mmu_prune_empty_user_tables(as, old_address, old_end);
+        if ((flags & NEVA_MREMAP_FIXED) != 0) {
+            mmu_prune_empty_user_tables(as, new_start, new_end);
+        }
+
         vm_address_unlock(&as->vm, irq_state);
         vm_address_unpin(&as->vm);
-        return (flags & NEVA_MREMAP_MAYMOVE) != 0
-            ? NEVA_STATUS_NOT_SUPPORTED : NEVA_STATUS_NO_MEMORY;
+        vm_area_backing_reap_deferred();
+        flush_dirty_shared_unlocked(&dirty_flushes);
+        return (int64_t)new_start;
     }
 
     if (area->kind != VM_AREA_VM_OBJECT
@@ -695,6 +994,7 @@ int64_t sys_vm_mremap(NevaThread* current, uintptr_t old_address,
         &((VmObject*)area->object)->base);
     vm_address_unlock(&as->vm, irq_state);
 
+    VmDirtyFlushList dirty_flushes = { 0 };
     uint64_t object_irq_state = spinlock_acquire_irqsave(&object->lock);
     irq_state = vm_address_lock(&as->vm);
     area = vm_area_find(&as->vm.areas, old_address);
@@ -737,27 +1037,7 @@ int64_t sys_vm_mremap(NevaThread* current, uintptr_t old_address,
     }
 
     uintptr_t new_start = 0;
-    VmAreaRemoval fixed_target_removal = { 0 };
     if ((flags & NEVA_MREMAP_FIXED) != 0) {
-        status = vm_area_remove_prepare(
-            &as->vm.areas, new_address, new_address + rounded_new_len,
-            &fixed_target_removal);
-        if (status != NEVA_STATUS_OK) goto out_object;
-        if (mmu_prepare_split_range(as, new_address,
-                                    new_address + rounded_new_len) < 0) {
-            vm_area_remove_cancel(&fixed_target_removal);
-            status = NEVA_STATUS_NO_MEMORY;
-            goto out_object;
-        }
-        unmap_vm_range_locked(as, new_address, new_address + rounded_new_len);
-        vm_area_remove_commit(&fixed_target_removal);
-        mmu_prune_empty_user_tables(
-            as, new_address, new_address + rounded_new_len);
-        area = vm_area_find(&as->vm.areas, old_address);
-        if (!area) {
-            status = NEVA_STATUS_BAD_STATE;
-            goto out_object;
-        }
         new_start = new_address;
     } else {
         status = vm_mmap_select_range(
@@ -771,35 +1051,46 @@ int64_t sys_vm_mremap(NevaThread* current, uintptr_t old_address,
         .backing_offset = sub_offset,
         .prot = area->prot,
         .max_prot = area->max_prot,
-        .map_flags = area->map_flags & ~VM_MAP_FIXED_NOREPLACE,
+        .map_flags = area->map_flags
+            & ~(VM_MAP_FIXED_NOREPLACE | VM_MAP_FIXED),
         .attributes = area->attributes,
         .kind = VM_AREA_VM_OBJECT,
         .object = object,
         .accounting = area->accounting,
         .owner_id = new_start,
     };
-    status = vm_area_insert(&as->vm.areas, &moved);
+    VmAreaReplace replace = { 0 };
+    status = vm_area_replace_prepare(
+        &as->vm.areas, &moved, 1, old_address, old_end, &replace);
     if (status != NEVA_STATUS_OK) goto out_object;
 
-    VmAreaRemoval removal = { 0 };
-    status = vm_area_remove_prepare(
-        &as->vm.areas, old_address, old_end, &removal);
-    if (status != NEVA_STATUS_OK) {
-        (void)vm_area_remove(
-            &as->vm.areas, new_start, new_start + rounded_new_len);
-        goto out_object;
-    }
-    if (mmu_prepare_split_range(as, old_address, old_end) < 0) {
-        vm_area_remove_cancel(&removal);
-        (void)vm_area_remove(
-            &as->vm.areas, new_start, new_start + rounded_new_len);
+    if (((flags & NEVA_MREMAP_FIXED) != 0
+         && mmu_prepare_split_range(as, new_start,
+                                    new_start + rounded_new_len) < 0)
+        || mmu_prepare_split_range(as, old_address, old_end) < 0) {
+        vm_area_replace_cancel(&replace);
         status = NEVA_STATUS_NO_MEMORY;
         goto out_object;
     }
 
+    if ((flags & NEVA_MREMAP_FIXED) != 0) {
+        collect_dirty_shared_locked(
+            &as->vm.areas, new_start, new_start + rounded_new_len,
+            &dirty_flushes);
+        unmap_vm_range_locked(as, new_start, new_start + rounded_new_len);
+    }
+    if (rounded_new_len < rounded_old_len) {
+        collect_dirty_shared_locked(
+            &as->vm.areas, old_address + rounded_new_len, old_end,
+            &dirty_flushes);
+    }
     unmap_vm_range_locked(as, old_address, old_end);
-    vm_area_remove_commit(&removal);
+    vm_area_replace_commit(&replace);
     mmu_prune_empty_user_tables(as, old_address, old_end);
+    if ((flags & NEVA_MREMAP_FIXED) != 0) {
+        mmu_prune_empty_user_tables(
+            as, new_start, new_start + rounded_new_len);
+    }
 
     vm_address_unlock(&as->vm, irq_state);
     spinlock_release(&object->lock);
@@ -807,6 +1098,7 @@ int64_t sys_vm_mremap(NevaThread* current, uintptr_t old_address,
     vm_address_unpin(&as->vm);
     object_release(&object->base);
     vm_area_backing_reap_deferred();
+    flush_dirty_shared_unlocked(&dirty_flushes);
     return (int64_t)new_start;
 
 out_object:
@@ -816,6 +1108,7 @@ out_object:
     vm_address_unpin(&as->vm);
     object_release(&object->base);
     vm_area_backing_reap_deferred();
+    flush_dirty_shared_unlocked(&dirty_flushes);
     return status;
 }
 

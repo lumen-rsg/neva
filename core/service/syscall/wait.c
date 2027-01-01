@@ -3,10 +3,12 @@
 int service_syscall_wait(TrapFrame* frame, NevaThread* caller) {
     if (!frame || !caller
         || (frame->x[0] != UINT64_MAX
-            && frame->x[0] >= NEVA_SERVICE_CALLS_PER_PROCESS_MAX)
-        || service_deadline_expired(frame->x[1])) {
-        frame->x[0] = (uint64_t)(int64_t)(service_deadline_expired(frame->x[1])
-            ? NEVA_STATUS_TIMED_OUT : NEVA_STATUS_INVALID_ARGUMENT);
+            && frame->x[0] >= NEVA_SERVICE_CALLS_PER_PROCESS_MAX)) {
+        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        return 0;
+    }
+    if (frame->x[1] != 0ULL && service_deadline_expired(frame->x[1])) {
+        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_TIMED_OUT;
         return 0;
     }
     uint8_t requested = frame->x[0] == UINT64_MAX ? 0xFF : (uint8_t)frame->x[0];

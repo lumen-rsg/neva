@@ -293,10 +293,12 @@ typedef enum {
     VM_MAP_FIXED_NOREPLACE = 1U << 3,
     VM_MAP_INHERIT = 1U << 4,
     VM_MAP_DONTFORK = 1U << 5,
+    VM_MAP_FIXED = 1U << 6,
 } VmMapFlags;
 
 #define VM_MAP_FLAGS_MASK (VM_MAP_PRIVATE | VM_MAP_SHARED | VM_MAP_ANONYMOUS | \
-                           VM_MAP_FIXED_NOREPLACE | VM_MAP_INHERIT | VM_MAP_DONTFORK)
+                           VM_MAP_FIXED_NOREPLACE | VM_MAP_INHERIT | VM_MAP_DONTFORK | \
+                           VM_MAP_FIXED)
 
 #define VM_MADV_NORMAL            0U
 #define VM_MADV_DONTNEED          4U

@@ -166,6 +166,26 @@ typedef struct {
 } VmAreaProtection;
 
 typedef struct {
+    VmAreaMap* map;
+    VmArea* new_node;
+    VmAreaRemoval dst_removal;
+    VmAreaRemoval src_removal;
+    VmAreaSpec spec;
+    uint64_t charge_reserved;
+    uint64_t charge_shared;
+    uint64_t charge_pinned;
+    uint64_t charge_commit;
+    uint64_t release_reserved;
+    uint64_t release_shared;
+    uint64_t release_pinned;
+    uint64_t release_commit;
+    int32_t net_area_delta;
+    int32_t net_uncommitted_delta;
+    uint8_t has_src;
+    uint8_t dst_committed;
+} VmAreaReplace;
+
+typedef struct {
     VmRetainedPage* nodes;
     size_t count;
 } VmRetainedReservation;
@@ -334,6 +354,14 @@ void vm_area_remove_cancel(VmAreaRemoval* removal);
 NevaStatus vm_area_remove(VmAreaMap* map, uintptr_t start, uintptr_t end);
 NevaStatus vm_area_remove_owned(VmAreaMap* map, uintptr_t start, uintptr_t end,
                                 VmAreaKind kind, uint64_t owner_id);
+NevaStatus vm_area_replace_prepare(VmAreaMap* map, const VmAreaSpec* spec,
+                                   int has_src, uintptr_t src_start,
+                                   uintptr_t src_end,
+                                   VmAreaReplace* replacement);
+void vm_area_replace_commit_insert(VmAreaReplace* replacement);
+void vm_area_replace_commit_finish(VmAreaReplace* replacement);
+void vm_area_replace_commit(VmAreaReplace* replacement);
+void vm_area_replace_cancel(VmAreaReplace* replacement);
 NevaStatus vm_area_clone_inheritable(VmAreaMap* destination,
                                      const VmAreaMap* source);
 

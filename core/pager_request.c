@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 
+#include "arch_cpu.h"
 #include "frame_grant.h"
 #include "handle.h"
 #include "pager_object.h"
@@ -13,9 +14,108 @@
 #include "vm.h"
 #include "vm_object.h"
 #include "audit_metrics.h"
+#ifndef NEVA_HOST_TEST
+#include "service/service_internal.h"
+extern void pager_writeback_abort_all(PagerObject* pager,
+                                      NevaStatus terminal_status,
+                                      NevaThread* server);
+#endif
 
 extern void* kmalloc(size_t size);
 extern void kfree(void* pointer);
+
+#define PAGER_ACTIVE_REGISTRY_CAP 64U
+
+static struct {
+    SpinLock lock;
+    PagerObject* entries[PAGER_ACTIVE_REGISTRY_CAP];
+    uint32_t count;
+} g_active_pagers;
+
+#ifndef NEVA_HOST_TEST
+static void pager_active_registry_add(PagerObject* pager) {
+    if (!pager) return;
+    uint64_t irq = spinlock_acquire_irqsave(&g_active_pagers.lock);
+    uint32_t free_slot = PAGER_ACTIVE_REGISTRY_CAP;
+    for (uint32_t i = 0U; i < PAGER_ACTIVE_REGISTRY_CAP; i++) {
+        if (g_active_pagers.entries[i] == pager) {
+            spinlock_release(&g_active_pagers.lock);
+            spinlock_irq_restore(irq);
+            return;
+        }
+        if (g_active_pagers.entries[i] == NULL
+            && free_slot == PAGER_ACTIVE_REGISTRY_CAP) {
+            free_slot = i;
+        }
+    }
+    if (free_slot < PAGER_ACTIVE_REGISTRY_CAP) {
+        g_active_pagers.entries[free_slot] =
+            (PagerObject*)object_acquire(&pager->base);
+        __atomic_store_n(&g_active_pagers.count, g_active_pagers.count + 1U,
+                         __ATOMIC_RELEASE);
+    }
+    spinlock_release(&g_active_pagers.lock);
+    spinlock_irq_restore(irq);
+}
+#endif
+
+static void pager_active_registry_remove(PagerObject* pager) {
+    if (!pager) return;
+    if (__atomic_load_n(&g_active_pagers.count, __ATOMIC_ACQUIRE) == 0U) {
+        return;
+    }
+    PagerObject* removed = NULL;
+    uint64_t irq = spinlock_acquire_irqsave(&g_active_pagers.lock);
+    for (uint32_t i = 0U; i < PAGER_ACTIVE_REGISTRY_CAP; i++) {
+        if (g_active_pagers.entries[i] == pager) {
+            removed = g_active_pagers.entries[i];
+            g_active_pagers.entries[i] = NULL;
+            if (g_active_pagers.count > 0U) {
+                __atomic_store_n(&g_active_pagers.count,
+                                 g_active_pagers.count - 1U,
+                                 __ATOMIC_RELEASE);
+            }
+            break;
+        }
+    }
+    spinlock_release(&g_active_pagers.lock);
+    spinlock_irq_restore(irq);
+    if (removed) object_release(&removed->base);
+}
+
+static void pager_active_registry_maybe_prune(PagerObject* pager) {
+    if (!pager) return;
+    if (__atomic_load_n(&g_active_pagers.count, __ATOMIC_ACQUIRE) == 0U) {
+        return;
+    }
+    uint64_t irq = spinlock_acquire_irqsave(&pager->lock);
+    int idle = (pager->requests == NULL && pager->writebacks == NULL);
+    spinlock_release(&pager->lock);
+    spinlock_irq_restore(irq);
+    if (idle) pager_active_registry_remove(pager);
+}
+
+int pager_binding_is_live(PagerObject* pager) {
+    if (!pager || !pager->service_port) return 0;
+#ifndef NEVA_HOST_TEST
+    NevaServicePort* port = (NevaServicePort*)pager->service_port;
+    uint64_t irq = spinlock_acquire_irqsave(&port->lock);
+    NevaServiceBinding* binding = port->current_binding;
+    int live = binding != NULL
+        && binding->state == NEVA_SERVICE_BINDING_CURRENT
+        && port->generation == pager->service_port_generation
+        && binding->generation == pager->service_port_generation;
+    spinlock_release(&port->lock);
+    spinlock_irq_restore(irq);
+    return live;
+#else
+    return 1;
+#endif
+}
+
+void pager_request_abort_all(PagerObject* pager, NevaStatus terminal_status,
+                             NevaThread* server);
+void pager_object_retire_binding(PagerObject* pager, NevaThread* server);
 
 static struct {
     _Alignas(64) uint64_t next_cookie;
@@ -235,6 +335,12 @@ NevaStatus pager_request_begin(PagerObject* pager, VmObject* object,
     if (!access_allowed(object, access)) {
         return NEVA_STATUS_ACCESS_DENIED;
     }
+#ifndef NEVA_HOST_TEST
+    if (!pager_binding_is_live(pager)) {
+        pager_object_retire_binding(pager, NULL);
+        return NEVA_STATUS_PEER_CLOSED;
+    }
+#endif
 
     PagerRequestRecord* candidate = (PagerRequestRecord*)kmalloc(
         sizeof(PagerRequestRecord));
@@ -445,8 +551,88 @@ static void pager_delivery_complete(void* opaque, NevaStatus status,
         (void)pager_request_complete_failure(
             pager, context->cookie, delivery_terminal_status(status), server);
     }
+    if (status == NEVA_STATUS_PEER_CLOSED
+        || status == NEVA_STATUS_PEER_RESTARTED
+        || status == NEVA_STATUS_STALE) {
+#ifndef NEVA_HOST_TEST
+        if (!pager_binding_is_live(pager)) {
+            pager_object_retire_binding(pager, server);
+        } else {
+            pager_request_abort_all(pager, NEVA_STATUS_PEER_CLOSED, server);
+        }
+#else
+        pager_request_abort_all(pager, NEVA_STATUS_PEER_CLOSED, server);
+#endif
+    }
     object_release(&pager->base);
     kfree(context);
+}
+
+void pager_request_abort_all(PagerObject* pager, NevaStatus terminal_status,
+                             NevaThread* server) {
+    if (!pager) return;
+    NevaStatus status = delivery_terminal_status(terminal_status);
+    for (uint32_t round = 0U; round < 4U; round++) {
+        uint64_t cookies[PAGER_REQUEST_MAX_IN_FLIGHT];
+        uint32_t count = 0U;
+        uint64_t irq_state = spinlock_acquire_irqsave(&pager->lock);
+        for (PagerRequestRecord* request = pager->requests;
+             request && count < PAGER_REQUEST_MAX_IN_FLIGHT;
+             request = request->next) {
+            if (request->state == PAGER_REQUEST_STATE_ACTIVE) {
+                cookies[count++] = request->cookie;
+            }
+        }
+        spinlock_release(&pager->lock);
+        spinlock_irq_restore(irq_state);
+        if (count == 0U) break;
+        for (uint32_t i = 0U; i < count; i++) {
+            (void)pager_request_complete_failure(
+                pager, cookies[i], status, server);
+        }
+    }
+    pager_active_registry_maybe_prune(pager);
+}
+
+void pager_object_retire_binding(PagerObject* pager, NevaThread* server) {
+    if (!pager) return;
+    uint64_t irq_state = spinlock_acquire_irqsave(&pager->lock);
+    if (pager->generation == 1U) {
+        pager->generation = 2U;
+    }
+    spinlock_release(&pager->lock);
+    spinlock_irq_restore(irq_state);
+    pager_request_abort_all(pager, NEVA_STATUS_PEER_CLOSED, server);
+#ifndef NEVA_HOST_TEST
+    pager_writeback_abort_all(pager, NEVA_STATUS_PEER_CLOSED, server);
+#endif
+    pager_active_registry_remove(pager);
+}
+
+void pager_reap_retired_pagers(void) {
+    if (__atomic_load_n(&g_active_pagers.count, __ATOMIC_ACQUIRE) == 0U) {
+        return;
+    }
+    PagerObject* snapshot[PAGER_ACTIVE_REGISTRY_CAP];
+    uint32_t count = 0U;
+    uint64_t irq = spinlock_acquire_irqsave(&g_active_pagers.lock);
+    for (uint32_t i = 0U; i < PAGER_ACTIVE_REGISTRY_CAP; i++) {
+        if (g_active_pagers.entries[i] != NULL) {
+            snapshot[count++] =
+                (PagerObject*)object_acquire(&g_active_pagers.entries[i]->base);
+        }
+    }
+    spinlock_release(&g_active_pagers.lock);
+    spinlock_irq_restore(irq);
+
+    for (uint32_t i = 0U; i < count; i++) {
+        if (!pager_binding_is_live(snapshot[i])) {
+            pager_object_retire_binding(snapshot[i], NULL);
+        } else {
+            pager_active_registry_maybe_prune(snapshot[i]);
+        }
+        object_release(&snapshot[i]->base);
+    }
 }
 
 NevaStatus pager_request_publish(const PagerRequestSnapshot* snapshot) {
@@ -495,6 +681,9 @@ NevaStatus pager_request_publish(const PagerRequestSnapshot* snapshot) {
     spinlock_release(&snapshot->pager->lock);
     spinlock_irq_restore(irq_state);
     if (status == NEVA_STATUS_OK) {
+#ifndef NEVA_HOST_TEST
+        pager_active_registry_add(snapshot->pager);
+#endif
         status = service_port_enqueue_pager_fault(
             snapshot->pager->service_port,
             snapshot->pager->service_port_generation, &fault,
@@ -543,8 +732,9 @@ static NevaStatus finish_termination(PagerObject* pager,
         || request->state != PAGER_REQUEST_STATE_TERMINATING) {
         status = NEVA_STATUS_STALE;
     } else if (status == NEVA_STATUS_OK || grant_terminal) {
-        request->state = PAGER_REQUEST_STATE_TERMINAL;
         request->terminal_status = terminal_status;
+        __atomic_store_n(&request->state, PAGER_REQUEST_STATE_TERMINAL,
+                         __ATOMIC_RELEASE);
         if (pager->in_flight_requests > 0) pager->in_flight_requests--;
         if (request->snapshot_refs == 0) {
             (void)detach_request_locked(pager, request);
@@ -557,7 +747,11 @@ static NevaStatus finish_termination(PagerObject* pager,
         && find_cookie_locked(pager, cookie) != request;
     spinlock_release(&pager->lock);
     spinlock_irq_restore(pager_irq_state);
+#ifndef NEVA_HOST_TEST
+    arch_cpu_send_event();
+#endif
     if (removed) release_request(request);
+    pager_active_registry_maybe_prune(pager);
     return status;
 }
 
@@ -826,8 +1020,9 @@ NevaStatus pager_request_complete_supply(
         || request->state != PAGER_REQUEST_STATE_TERMINATING) {
         status = NEVA_STATUS_STALE;
     } else {
-        request->state = PAGER_REQUEST_STATE_TERMINAL;
         request->terminal_status = status;
+        __atomic_store_n(&request->state, PAGER_REQUEST_STATE_TERMINAL,
+                         __ATOMIC_RELEASE);
         if (pager->in_flight_requests > 0) pager->in_flight_requests--;
         if (request->snapshot_refs == 0
             && detach_request_locked(pager, request)) {
@@ -836,9 +1031,13 @@ NevaStatus pager_request_complete_supply(
     }
     spinlock_release(&pager->lock);
     spinlock_irq_restore(pager_irq_state);
+#ifndef NEVA_HOST_TEST
+    arch_cpu_send_event();
+#endif
     if (release) release_request(release);
     drain_terminal_waiters(pager, cookie);
     supply_waiters_release(waiters, waiter_count);
+    pager_active_registry_maybe_prune(pager);
     return status;
 }
 

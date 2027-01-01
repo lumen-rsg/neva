@@ -88,7 +88,7 @@ NevaObject* process_handle_acquire(NevaThread* caller, neva_handle_t handle,
 int copy_to_rpc(const NevaMessage* msg, uintptr_t destination,
                 const void* source, size_t size) {
     (void)msg;
-    if (!destination) return -1;
+    if (!destination || g_copy_fault) return -1;
     memcpy((void*)destination, source, size);
     return 0;
 }
@@ -391,6 +391,51 @@ int main(void) {
            == NEVA_STATUS_INVALID_ARGUMENT);
     process_handle_release(NULL, cred_r);
     process_handle_release(NULL, cred_w);
+
+    // Verify RECV_HANDLE preserves queued handle on FAULT and NO_MEMORY.
+    NevaMessage stage_fault_h = {
+        .method = BYTE_STREAM_RPC_STAGE_HANDLE,
+        .arg0 = pass_r,
+        .arg1 = 0xCAFEBABEULL,
+        .caller = &caller,
+    };
+    assert(stream_rpc(g_handles[writer], &stage_fault_h) == NEVA_STATUS_OK);
+    const char keep_msg[] = "keep";
+    assert(call(writer, BYTE_STREAM_RPC_WRITE, (void*)keep_msg, sizeof(keep_msg))
+           == (int64_t)sizeof(keep_msg));
+    assert(call(reader, BYTE_STREAM_RPC_READ, rbuf, sizeof(rbuf))
+           == (int64_t)sizeof(keep_msg));
+    assert((call(reader, BYTE_STREAM_RPC_QUERY, NULL, 0)
+            & NEVA_BYTE_STREAM_HANDLE_READY) != 0);
+
+    // 1) Tag copy fault must NOT pop or destroy the queued handle.
+    uint32_t refs_before = g_handles[pass_r]->ref_count;
+    g_copy_fault = 1;
+    recv_tag = 0;
+    assert((NevaStatus)(int64_t)stream_rpc(g_handles[reader], &recv_h)
+           == NEVA_STATUS_FAULT);
+    g_copy_fault = 0;
+    assert(g_handles[pass_r]->ref_count == refs_before);
+    assert((call(reader, BYTE_STREAM_RPC_QUERY, NULL, 0)
+            & NEVA_BYTE_STREAM_HANDLE_READY) != 0);
+
+    // 2) Handle table full (NO_MEMORY) must NOT pop or destroy the queued handle.
+    g_fail_handle = 0;
+    assert((NevaStatus)(int64_t)stream_rpc(g_handles[reader], &recv_h)
+           == NEVA_STATUS_NO_MEMORY);
+    g_fail_handle = -1;
+    assert(g_handles[pass_r]->ref_count == refs_before);
+    assert((call(reader, BYTE_STREAM_RPC_QUERY, NULL, 0)
+            & NEVA_BYTE_STREAM_HANDLE_READY) != 0);
+
+    // 3) Retry succeeds with exact handle and tag intact!
+    recv_tag = 0;
+    uint32_t got_kept = (uint32_t)stream_rpc(g_handles[reader], &recv_h);
+    assert(got_kept > 0 && recv_tag == 0xCAFEBABEULL);
+    assert(g_handles[got_kept] == g_handles[pass_r]);
+    process_handle_release(NULL, got_kept);
+    assert((int64_t)stream_rpc(g_handles[reader], &recv_h)
+           == NEVA_STATUS_WOULD_BLOCK);
 
     // Writer death with uncommitted staged handles drains cleanly.
     assert(stream_rpc(g_handles[writer], &stage_h2) == NEVA_STATUS_OK);

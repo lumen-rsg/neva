@@ -210,10 +210,12 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
     if (server) {
         server->service_recv_resume_handle = NEVA_INVALID_HANDLE;
     }
-    if (!frame || !server || frame->x[0] > UINT32_MAX
-        || service_deadline_expired(frame->x[1])) {
-        frame->x[0] = (uint64_t)(int64_t)(service_deadline_expired(frame->x[1])
-            ? NEVA_STATUS_TIMED_OUT : NEVA_STATUS_INVALID_ARGUMENT);
+    if (!frame || !server || frame->x[0] > UINT32_MAX) {
+        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT;
+        return 0;
+    }
+    if (frame->x[1] != 0ULL && service_deadline_expired(frame->x[1])) {
+        frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_TIMED_OUT;
         return 0;
     }
     neva_handle_t binding_handle = (neva_handle_t)frame->x[0];
@@ -245,9 +247,9 @@ int service_syscall_recv(TrapFrame* frame, NevaThread* server) {
         frame->x[10] = 0;
         frame->x[11] = 0;
         frame->x[12] = 0;
-        if (attempt > 0) {
-            // receive_event was signaled without a queued call (e.g., driver
-            // custom wake_event). Return WOULD_BLOCK so caller can poll HW.
+        if (deadline == 0ULL || attempt > 0) {
+            // Non-blocking poll (deadline == 0) or wake without a queued call
+            // (e.g., driver custom wake_event): return WOULD_BLOCK immediately.
             object_release(object);
             frame->x[0] = (uint64_t)(int64_t)NEVA_STATUS_WOULD_BLOCK;
             return 0;
